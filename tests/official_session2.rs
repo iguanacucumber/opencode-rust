@@ -1534,3 +1534,121 @@ fn session_diff_active_route() {
     let (status, body) = http_get(port, &format!("/api/session/{missing}/diff"));
     assert_eq!(status, 404, "GET diff missing session body: {body}");
 }
+
+// ---------------------------------------------------------------------------
+// Active (round 6): inbox routes, wired by the integrator from the
+// round-6 Engine inbox (subagent 3) + storage (subagent 4) work:
+//   POST   /api/session/{sessionID}/synthetic        -> 200 {data: Session.Inbox.Synthetic}
+//   GET    /api/session/{sessionID}/inbox            -> 200 {data: Session.Inbox.Info[]}
+//   PATCH  /api/session/{sessionID}/inbox/{inboxID}  -> {delivery} (spec 204)
+//   DELETE /api/session/{sessionID}/inbox/{inboxID}  -> cancel (spec 204)
+// POST /synthetic exists today but returns the legacy message_wire shape
+// ({data:{id,time,text,type}}, no sessionID/payload/delivery); the three
+// inbox routes do not exist yet. All three tests below are therefore
+// EXPECTED-RED until that wiring lands, and deliberately active (not
+// #[ignore]) so partial wiring cannot pass silently. Status tolerance:
+// PATCH/DELETE accept any 2xx (spec says 204, but 200 is tolerated where
+// the integrator returns the updated item); the authoritative check is
+// always the state observed via a subsequent GET /inbox. Synthetic is
+// seeded with resume:false so the item stays pending (not delivered)
+// for the list/PATCH/DELETE assertions.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_synthetic_returns_inbox_item_active() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Spec Session.Inbox.Synthetic: {id, sessionID, time:{created},
+    // type:"synthetic", payload:{text,...}, delivery}. `delivery` is an
+    // enum (steer|queue); either is accepted here, the PATCH lifecycle
+    // test below pins the queue transition via GET.
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/synthetic"),
+        "{\"text\":\"Inbox synthetic note\",\"resume\":false,\"delivery\":\"steer\"}",
+    );
+    assert_eq!(status, 200, "POST synthetic body: {body}");
+    assert_contains(&body, "\"data\":{", "synthetic data envelope");
+    let inbox_id = extract_id(&body);
+    assert!(inbox_id.starts_with("msg_"), "synthetic inbox id must be msg_*: {inbox_id}");
+    assert_contains(&body, &format!("\"sessionID\":\"{session_id}\""), "synthetic sessionID");
+    assert_contains(&body, "\"type\":\"synthetic\"", "synthetic type");
+    assert_contains(&body, "\"time\":{\"created\":", "synthetic time.created");
+    assert_contains(&body, "\"payload\":{", "synthetic payload object");
+    assert_contains(&body, "Inbox synthetic note", "synthetic payload text");
+    assert!(
+        body.contains("\"delivery\":\"steer\"") || body.contains("\"delivery\":\"queue\""),
+        "synthetic delivery must be steer or queue: {body}"
+    );
+}
+
+#[test]
+fn session_inbox_list_patch_delete_active() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Empty inbox shape first: {data:[...]} (contents not pinned beyond
+    // the array envelope on a freshly created session).
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/inbox"));
+    assert_eq!(status, 200, "GET inbox (empty) body: {body}");
+    assert_contains(&body, "\"data\":[", "inbox data array (empty session)");
+
+    // Seed one pending synthetic item (resume:false keeps it pending).
+    // Seeding assertions stay tolerant (200 + extractable id) so this
+    // lifecycle test measures the inbox routes even if the POST shape
+    // test above is still red; the strict POST shape is pinned there.
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/synthetic"),
+        "{\"text\":\"Inbox lifecycle note\",\"resume\":false,\"delivery\":\"steer\"}",
+    );
+    assert_eq!(status, 200, "POST synthetic seed body: {body}");
+    let inbox_id = extract_id(&body);
+    assert!(inbox_id.starts_with("msg_"), "seeded inbox id must be msg_*: {inbox_id}");
+
+    // GET inbox lists the pending synthetic item.
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/inbox"));
+    assert_eq!(status, 200, "GET inbox (seeded) body: {body}");
+    assert_contains(&body, "\"data\":[", "inbox data array (seeded session)");
+    assert_contains(&body, &inbox_id, "inbox contains synthetic item id");
+    assert_contains(&body, &format!("\"sessionID\":\"{session_id}\""), "inbox item sessionID");
+    assert_contains(&body, "\"type\":\"synthetic\"", "inbox item type");
+    assert_contains(&body, "Inbox lifecycle note", "inbox item text");
+
+    // PATCH delivery -> queue: accept any 2xx, then GET must reflect it.
+    let (status, body) = http_request(
+        "PATCH",
+        port,
+        &format!("/api/session/{session_id}/inbox/{inbox_id}"),
+        Some("{\"delivery\":\"queue\"}"),
+    );
+    assert!(
+        (200..300).contains(&status),
+        "PATCH inbox delivery must be 2xx, got {status}: {body}"
+    );
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/inbox"));
+    assert_eq!(status, 200, "GET inbox after PATCH body: {body}");
+    assert_contains(&body, &inbox_id, "inbox item still listed after PATCH");
+    assert_contains(&body, "\"delivery\":\"queue\"", "inbox item delivery after PATCH");
+
+    // DELETE cancels the pending item: accept any 2xx, then GET must
+    // no longer list it.
+    let (status, body) = http_request("DELETE", port, &format!("/api/session/{session_id}/inbox/{inbox_id}"), None);
+    assert!((200..300).contains(&status), "DELETE inbox item must be 2xx, got {status}: {body}");
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/inbox"));
+    assert_eq!(status, 200, "GET inbox after DELETE body: {body}");
+    assert!(!body.contains(&inbox_id), "cancelled inbox item must be removed from list: {body}");
+}
+
+#[test]
+fn session_inbox_missing_session_active() {
+    let server = start_server();
+    let missing = fake_id("ses");
+    let (status, body) = http_get(server.port, &format!("/api/session/{missing}/inbox"));
+    assert_eq!(status, 404, "GET inbox missing session body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "inbox missing session tag");
+    assert_contains(&body, &missing, "inbox missing sessionID");
+}

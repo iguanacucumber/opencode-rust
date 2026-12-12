@@ -442,6 +442,105 @@ fn integration_policy_provider_use_deny_empties_provider_list() {
     assert_not_contains(&body, "\"id\":\"opencode-go\"", "opencode-go denied from provider list");
 }
 
+// ---- Active (expected-red until subagent1 lands in routes_misc): integration registry ----
+//
+// Spec: docs/spec/openapi.json `integration.get`
+// (`GET /api/integration/{integrationID}`) returns 200 located
+// `{location:{directory}, data:Integration.Info}` where
+// `Integration.Info` requires exactly id/name/methods/connections
+// (additionalProperties:false); 404 is
+// `IntegrationNotFoundErrorEncoded` `{_tag:"IntegrationNotFoundError",
+// integrationID, message}` (all required). `experimental.integration
+// .wellknown.add` (`POST /api/experimental/integration/wellknown`)
+// requires `{url}` in the request body and maps missing/invalid input
+// to 400 `InvalidRequestErrorEncoded` `{_tag:"InvalidRequestError",
+// message}`. `integration.connect.key` returns 204 on success;
+// `credential.list` (`GET /api/credential`) returns
+// `{data:Credential.Entry[]}` with required
+// id/integrationID/label/active/value per entry.
+//
+// Expected-red today: routes_misc.rs registers only
+// `GET /api/integration` (accept_list) and
+// `POST /api/integration/{integrationID}/connect/key` — there is no
+// `GET /api/integration/{integrationID}` handler and no wellknown
+// route, so the first three tests below fail until subagent1 lands
+// the registry in routes_misc. The connect/key allowed-path test
+// exercises the already-registered handler (no policy config =>
+// `provider_use_denied` is false) and should be green already; it
+// pins that adding registry validation does not break the allowed
+// path for a known integration (openrouter, providers/mod.rs:17-20).
+
+/// integration.get for a known integration: 200 located wrapper,
+/// `data.id == "openrouter"`, Integration.Info required fields
+/// name (non-empty string) / methods / connections present.
+#[test]
+fn integration_get_openrouter_located_info_shape() {
+    let server = start_server();
+    let (status, body) = http_get(server.port, "/api/integration/openrouter");
+    assert_eq!(status, 200, "GET /api/integration/openrouter body: {body}");
+    assert_contains(&body, "\"location\"", "integration.get located wrapper");
+    assert_contains(
+        &body,
+        &server.directory.display().to_string(),
+        "integration.get location.directory value",
+    );
+    // Scope id/name lookups to the data object (JSON key order is alphabetical).
+    let data_start = body.find("\"data\":{").expect("integration.get data object present");
+    assert_eq!(extract_string_field(&body[data_start..], "id"), "openrouter", "integration.get data.id: {body}");
+    let name = extract_string_field(&body[data_start..], "name");
+    assert!(!name.is_empty(), "integration.get data.name must be a non-empty string: {body}");
+    assert_contains(&body, "\"methods\":[", "integration.get data.methods array");
+    assert_contains(&body, "\"connections\":[", "integration.get data.connections array");
+}
+
+/// integration.get for an unknown id: 404
+/// IntegrationNotFoundErrorEncoded `{_tag, integrationID, message}`.
+#[test]
+fn integration_get_unknown_is_404_integration_not_found() {
+    let server = start_server();
+    let (status, body) = http_get(server.port, "/api/integration/nope");
+    assert_eq!(status, 404, "GET /api/integration/nope body: {body}");
+    assert_contains(&body, "\"_tag\":\"IntegrationNotFoundError\"", "integration.get unknown tag");
+    assert_eq!(
+        extract_string_field(&body, "integrationID"),
+        "nope",
+        "integration.get unknown integrationID echoes path id: {body}"
+    );
+    let message = extract_string_field(&body, "message");
+    assert!(!message.is_empty(), "integration.get unknown message must be non-empty: {body}");
+}
+
+/// experimental.integration.wellknown.add with `{}` (missing required
+/// `url`): 400 InvalidRequestErrorEncoded `{_tag, message}`.
+#[test]
+fn experimental_integration_wellknown_empty_body_is_400_invalid_request() {
+    let server = start_server();
+    let (status, body) = http_post(server.port, "/api/experimental/integration/wellknown", "{}");
+    assert_eq!(status, 400, "POST /api/experimental/integration/wellknown {{}} body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "wellknown empty tag");
+    let message = extract_string_field(&body, "message");
+    assert!(!message.is_empty(), "wellknown empty message must be non-empty: {body}");
+}
+
+/// integration.connect.key allowed path (no policy config => nothing
+/// denied): 204, and the stored credential is visible in
+/// `GET /api/credential` as an active entry for openrouter.
+#[test]
+fn integration_connect_key_allowed_without_policy_stores_active_credential() {
+    let server = start_server();
+    let (status, body) = http_post(server.port, "/api/integration/openrouter/connect/key", r#"{"key":"sk-test"}"#);
+    assert_eq!(status, 204, "POST /api/integration/openrouter/connect/key (allowed) body: {body}");
+    let (status, body) = http_get(server.port, "/api/credential");
+    assert_eq!(status, 200, "GET /api/credential body: {body}");
+    assert_contains(&body, "\"data\":[", "credential.list data array");
+    assert_contains(
+        &body,
+        "\"integrationID\":\"openrouter\"",
+        "credential.list contains openrouter integrationID",
+    );
+    assert_contains(&body, "\"active\":true", "credential.list openrouter credential is active");
+}
+
 // ---- Ignored: upstream mcp-route.test.ts ----
 
 /// mcp-route.test.ts:7-20 — DELETE /api/experimental/mcp/{name>100 chars}

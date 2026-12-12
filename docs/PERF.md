@@ -165,3 +165,97 @@ Loaded TS service (7h45m uptime, real workload): 944-965 MiB — not like-for-li
 
 MALLOC_ARENA_MAX=1: 84,940 KiB (marginal). Remaining RSS is startup catalog parse retention
 (415 models from models.dev) + runtime; acceptable for now, revisit with lazy catalog loading.
+
+## Round 6 — 2026-12-12 17:18 UTC (lazy-startup probe, pre-round6 binary)
+
+Probe (bash + curl + `date +%s%N` + `ps -o rss=`, no cargo build):
+existing release binary spawned briefly on own port `14824` with a
+throwaway DB/dir under `/tmp/opencode/`, killed after each run
+(verified: no listener left). Startup = spawn → first `/api/info`
+200, tight poll with no sleep (curl fork-paced, ~2 ms/attempt).
+Idle RSS sampled 0.2 s after first 200. `/api/model` measured
+immediately at startup (n=10 sequential `time_total`), then polled
+every 0.25 s until `data` length >10 or 8 s from spawn, then n=20.
+Three spawns total: 1 detailed + 2 quick (startup/RSS/first model).
+Python was used only to cross-check `len(data)` on saved payloads
+(415, matches the `"modelID":` count).
+
+| Metric | Value |
+|---|---|
+| Date (UTC) | 2026-12-12 17:18 |
+| Binary | `target/release/opencode-rust`, 7,679,320 bytes, mtime 2026-12-12 21:06:59 +0400, sha256 `6500c7734b5203806b5bbb6adaf76c69de88b6500d6922d03959ea9e93b61242` |
+| Host / load | Linux x86_64, 16 logical CPUs; load average 2.83 / 2.06 / 1.83 — machine not quiet (parallel round-6 agents) |
+| Port | 14824 (own port, throwaway DB/dir per run) |
+
+Startup and idle RSS (3 spawns):
+
+| Run | Spawn → first `/api/info` 200 | Poll attempts | Idle RSS (0.2 s after ready) |
+|---|---|---|---|
+| run1 (detailed) | 570.499 ms | 267 | 87,512 KiB |
+| run2 | 562.054 ms | 257 | 86,592 KiB |
+| run3 | 551.861 ms | 252 | 90,880 KiB |
+
+`/api/model` (run1 detailed; payload 314,209 bytes, 415 models in
+every sample):
+
+- **Immediate (n=10): avg 3.020 ms, min 2.667, max 4.084**
+  (first request 3.095 ms). Every sample already carried the full
+  415-model catalog — no 3-model fallback phase was observable.
+  Run2/run3 first requests agreed: 5.802 ms / 3.228 ms, both
+  314,209 bytes, 415 models.
+- **Poll:** first poll already >10 models, at 848.180 ms after
+  spawn (that timestamp includes the 0.2 s RSS sleep and the 10
+  immediate requests before polling started, so it is **not** a
+  refresh-duration measurement; in this binary the refresh had
+  already completed before the first model response).
+- **Post-poll phase (labelled "after refresh", same population):
+  n=20 avg 2.946 ms, min 2.594, max 4.505.** RSS after the model
+  traffic: 92,840 KiB (after immediate), 92,868 KiB (after poll
+  phase) in run1.
+
+### Interpretation — no lazy-startup improvement measured here
+
+- **Startup 552–570 ms reproduces the round-4 release figure
+  (591 ms) within load noise; the ~50–150 ms bind-first target was
+  NOT observed.** This binary does not contain the lazy path:
+  sha `6500c773…` was built 21:06:59 +0400 from the `ec0a721`-era
+  tree, where `catalog::refresh` was awaited before
+  `TcpListener::bind` (`ec0a721:src/main.rs:761` await, `:811`
+  bind). HEAD (`987f744`, committed 21:15:53 +0400, after the
+  binary was built) moves the refresh into a `tokio::spawn`
+  background task before bind (`src/main.rs:875–899`, bind `:942`)
+  with the 3-model fallback catalog (`src/catalog.rs:33`,
+  `src/providers/mod.rs:442`) served in the meantime. The
+  first-model-already-415 behaviour above corroborates the
+  await-before-bind archaeology.
+- **Fallback-phase `/api/model` latency remains UNMEASURED.**
+  The immediate and post-poll samples above are the same
+  already-refreshed population (415 models / 314,209 bytes), so
+  do not quote 3.020 ms vs 2.946 ms as a fallback-vs-live
+  comparison — they are two samples of one phase.
+- Idle RSS 86,592–90,880 KiB (~5% spread) is the same level as
+  the round-4 release figure (88,652 KiB); this probe says
+  nothing about RSS after the round-6 rebuild (background refresh
+  may shift when catalog memory is retained, not whether).
+- Main session must rebuild `--release` from the current tree and
+  re-run this exact probe. Only then can the bind-first claim be
+  tested: expected signatures are startup ≪ 550 ms, first
+  `/api/model` returning the small fallback catalog (3 models),
+  then `len(data) > 10` (full live catalog) appearing on a later
+  poll within the 8 s window.
+
+### Caveats (round 6 probe)
+
+- **Pre-round6 / pre-HEAD binary.** All numbers describe sha
+  `6500c773…` only, not a build of the current tree. No cargo
+  build was run for this probe (task constraint).
+- Live models.dev catalog at probe time: 415 models, 314,209-byte
+  payload (round-4 debug measured 258,054 bytes / 415 models —
+  catalog/serialization drift between snapshots; do not compare
+  byte counts across dates).
+- Startup includes curl process spawn per poll attempt
+  (fork-paced quantization ~2 ms) and engine/DB/config init
+  before bind; it is a client-observed spawn→200 wall time.
+- Machine under parallel-agent load; treat ±10% swings as noise.
+  Only run1 got the full immediate/poll/post-poll treatment;
+  runs 2–3 confirm startup/RSS/first-model only.

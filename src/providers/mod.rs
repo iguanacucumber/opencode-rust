@@ -575,7 +575,9 @@ impl Registry {
         self.models.read().map(|g| g.clone()).unwrap_or_default()
     }
     pub fn replace_models(&self, models: Vec<ModelInfo>) {
-        if let Ok(mut g) = self.models.write() { *g = models; }
+        if let Ok(mut g) = self.models.write() {
+            *g = models;
+        }
     }
     pub fn merge_config(&mut self, cfg: &Value) {
         for info in config_provider_infos(cfg) {
@@ -1645,5 +1647,755 @@ mod go_models_tests {
         let bare = parse_go_models(&json!([{"id": "muse-ember-1.1-free", "name": "Bare"}]));
         assert_eq!(bare.len(), 1);
         assert_eq!(bare[0].name, "Bare");
+    }
+}
+
+// --- Decisions generation (`POST /api/experimental/generate/decisions`) ---
+//
+// Spec shape (docs/spec/openapi.json, `GenerateDecisionsResponse`):
+// - Request `Generate.DecisionRequest`: `{model: Model.Ref, input:
+//   [DecisionPart], questions: [DecisionQuestion]}` with `questions`
+//   minItems 1. Note `questions` is an *array* (not a map) of typed
+//   objects: predicate `{type, name, instructions, criteria?}`, choice
+//   `{type, name, instructions, choices[>=1]}`, score `{type, name,
+//   instructions, levels[>=1]}`; names are unique within the request.
+//   `input` parts are text `{type:"text", text}`, json
+//   `{type:"json", value}`, or file `{type:"file", data, mime, name?}`.
+// - Response `GenerateDecisionsResponse`: `{data: DecisionResult}`
+//   where `DecisionResult` is `{answers: [DecisionAnswer], cost?,
+//   tokens?, native?}` — `answers` is a required *array*, one typed
+//   answer per question in question order, NOT a name-keyed object.
+//   Answers echo `name` and are predicate `{type, name, probability}`,
+//   choice `{type, name, choice, probabilities, confidence}`, score
+//   `{type, name, score, probabilities, confidence}`, or error
+//   `{type:"error", name, reason, message?}` (`additionalProperties:
+//   false` on every shape).
+//
+// Honest limitation vs upstream native decision models: this is a
+// single [`generate_text`] call with a structured prompt instructing
+// JSON `{"<name>": <typed answer>}` per question, parsed client-side
+// (markdown fences / surrounding prose stripped). Probabilities and
+// confidences are therefore the chat model's self-reports, not native
+// decision-model probabilities, and typed question semantics
+// (choices/levels/criteria) are only conveyed to the model as prompt
+// text. Json/file input parts are not rendered into the text state
+// (text-only provider path). Provider usage is discarded, so the
+// optional spec fields `tokens`/`cost`/`native` are omitted.
+// Normalization to the typed answer shapes is strict: a missing or
+// malformed per-question answer becomes an `error` answer (the other
+// answers still come back, matching the spec's error-answer design)
+// instead of failing the whole call; extra reply fields are dropped.
+//
+// Mapping notes for the HTTP caller:
+// - [`parse_decisions_request`] `Err(msg)`: map to HTTP 400
+//   `InvalidRequestError` with `message: msg` and `field: "questions"`
+//   (this is the documented mapping for this slice; the duplicate-name
+//   message is exactly upstream's "Decision question names must be
+//   unique"). Run it BEFORE model resolution, as upstream does, so the
+//   400 wins over an unknown-model 404. Input-shaped errors keep an
+//   `input`-naming message even though the field stays `questions`.
+// - [`generate_decisions`] returns the inner `DecisionResult`
+//   (`{"answers": [...]}`); the caller wraps it as
+//   `{"data": result}` to satisfy `GenerateDecisionsResponse`, exactly
+//   as the text handler wraps `{"data": {"text": ...}}`.
+// - [`generate_decisions`] `GenerateError`s propagate from
+//   [`generate_text`] unchanged and map as in `run_text_generation`:
+//   `NoModel` -> 503 `ServiceUnavailableError`, `ModelNotFound` -> 404
+//   `ModelNotFoundError`, `Provider` -> 502 `ProviderRequestError`.
+//   A reply that yields no parseable JSON becomes
+//   `GenerateError::Provider` (hence 502); the empty/duplicate-question
+//   guards in `generate_decisions` are a defensive fallback for
+//   callers that bypass `parse_decisions_request` (which is the 400
+//   gatekeeper).
+
+/// Parse a decisions request body into the question list and the text
+/// evidence state for [`generate_decisions`].
+///
+/// Returns `(questions, state)` where each question is
+/// `(name, serialized_question_json)` in request order: the full
+/// question object is serialized so its typed fields (`type`,
+/// `instructions`, plus `choices`/`levels`/`criteria`) survive into
+/// the prompt builder, which can also accept a bare instructions
+/// string as the second element when callers construct pairs by hand.
+/// `state` is the `text` parts of `input` joined with `"\n"` in order;
+/// `json` and `file` parts are accepted but contribute nothing (see
+/// the limitation notes above).
+///
+/// Validation scope (schema validation of type-specific fields such as
+/// a choice question's `choices` remains the caller's layer): body must
+/// be an object, `input` must be an array of objects whose `text`
+/// parts carry a string `text`, `questions` must be an array with at
+/// least one entry, and every question needs a non-empty string `name`
+/// that is unique within the request. All failures are `Err(String)`;
+/// see the section notes for the documented 400 mapping.
+pub fn parse_decisions_request(body: &Value) -> Result<(Vec<(String, String)>, String), String> {
+    let Some(obj) = body.as_object() else {
+        return Err("decision request must be a JSON object".into());
+    };
+    let Some(input) = obj.get("input").and_then(Value::as_array) else {
+        return Err("input is required and must be an array".into());
+    };
+    let mut state_parts: Vec<String> = Vec::new();
+    for part in input {
+        let Some(part_obj) = part.as_object() else {
+            return Err("each input part must be an object".into());
+        };
+        match part_obj.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let Some(text) = part_obj.get("text").and_then(Value::as_str) else {
+                    return Err("text input part requires a string `text`".into());
+                };
+                state_parts.push(text.to_owned());
+            }
+            // Accepted per spec, silently dropped from the text state:
+            // the text-only provider path cannot render them.
+            Some("json") | Some("file") => {}
+            Some(other) => return Err(format!("unsupported input part type: {other}")),
+            None => return Err("each input part requires a string `type`".into()),
+        }
+    }
+    let state = state_parts.join("\n");
+
+    let Some(questions) = obj.get("questions").and_then(Value::as_array) else {
+        return Err("questions is required and must be an array".into());
+    };
+    if questions.is_empty() {
+        return Err("questions must have at least one question".into());
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut parsed = Vec::with_capacity(questions.len());
+    for question in questions {
+        let Some(name) = question.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty()) else {
+            return Err("each question requires a non-empty string `name`".into());
+        };
+        if !seen.insert(name.to_owned()) {
+            return Err("Decision question names must be unique".into());
+        }
+        let payload = serde_json::to_string(question).map_err(|err| format!("question {name} is not serializable: {err}"))?;
+        parsed.push((name.to_owned(), payload));
+    }
+    Ok((parsed, state))
+}
+
+/// Provider segment of a `provider/model` ref (first `/` split, as
+/// [`generate_text`] does), or the empty string when there is none.
+fn decisions_provider_id(model_ref: &str) -> String {
+    model_ref
+        .trim()
+        .split_once('/')
+        .map_or_else(String::new, |(provider_id, _)| provider_id.trim().to_owned())
+}
+
+/// Prompt asking for one typed JSON answer object per question,
+/// mapping each question name to its answer. Question payloads that
+/// parse as JSON (what [`parse_decisions_request`] produces) are
+/// embedded compactly so typed fields reach the model; anything else
+/// is treated as bare instructions text.
+fn decisions_prompt(state: &str, questions: &[(String, String)]) -> String {
+    let mut prompt = String::new();
+    prompt.push_str("Evidence:\n");
+    prompt.push_str(if state.trim().is_empty() { "(no text evidence)" } else { state });
+    prompt.push_str("\n\nQuestions (answer every one, in this order):\n");
+    for (name, payload) in questions {
+        prompt.push_str(&format!("- {name}: "));
+        if payload.trim().is_empty() {
+            prompt.push_str("(no instructions)");
+        } else if let Ok(value) = serde_json::from_str::<Value>(payload) {
+            prompt.push_str(&value.to_string());
+        } else {
+            prompt.push_str(payload.trim());
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str(
+        "\nReply with ONLY a JSON object mapping each question name to one typed answer \
+         object, with exactly one entry per question, no extra keys, no prose and no \
+         markdown fences. Example shape: {\"refund\":{\"type\":\"predicate\",\"name\":\"refund\",\"probability\":0.8}}\n\
+         Typed answers:\n\
+         - predicate: {\"type\":\"predicate\",\"name\":\"<name>\",\"probability\":<number 0..1>}\n\
+         - choice: {\"type\":\"choice\",\"name\":\"<name>\",\"choice\":<one choices.value>,\"probabilities\":[{\"value\":<choice value>,\"probability\":<0..1>}],\"confidence\":<0..1>}\n\
+         - score: {\"type\":\"score\",\"name\":\"<name>\",\"score\":<number>,\"probabilities\":[{\"value\":<level index integer>,\"label\":<level label>,\"probability\":<0..1>}],\"confidence\":<0..1>}\n\
+         - error: {\"type\":\"error\",\"name\":\"<name>\",\"reason\":\"<why this question cannot be answered>\"}\n\
+         Probabilities for a question should sum to approximately 1.",
+    );
+    prompt
+}
+
+/// Extract a JSON value from a model reply: a fenced (```) block when
+/// present, else the substring from the first `{`/`[` to the last
+/// `}`/`]`, so prose-wrapped replies still parse.
+fn extract_decisions_json(text: &str) -> Result<Value, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("decision reply is not valid JSON: empty reply".into());
+    }
+    let candidate = fenced_decisions_candidate(trimmed).unwrap_or(trimmed);
+    match serde_json::from_str::<Value>(candidate) {
+        Ok(value) => return Ok(value),
+        Err(err) => {
+            let start = candidate.find(|ch| ch == '{' || ch == '[');
+            let end = candidate.rfind(|ch| ch == '}' || ch == ']');
+            if let (Some(start), Some(end)) = (start, end) {
+                if start < end {
+                    if let Ok(value) = serde_json::from_str::<Value>(&candidate[start..=end]) {
+                        return Ok(value);
+                    }
+                }
+            }
+            Err(format!("decision reply is not valid JSON: {err}"))
+        }
+    }
+}
+
+/// Inner content of the first fenced code block in `text`, if any: the
+/// opening fence line is skipped when it is blank or a bare language
+/// tag (e.g. `json`); JSON on the fence line itself is kept.
+fn fenced_decisions_candidate(text: &str) -> Option<&str> {
+    let open = text.find("```")?;
+    let after = &text[open + 3..];
+    let body = match after.find('\n') {
+        Some(idx) => {
+            let first_line = after[..idx].trim();
+            let is_tag = first_line.is_empty()
+                || first_line
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+'));
+            if is_tag { &after[idx + 1..] } else { after }
+        }
+        None => after,
+    };
+    let end = body.find("```").unwrap_or(body.len());
+    Some(body[..end].trim())
+}
+
+/// Finite number from a JSON number or a numeric string.
+fn decisions_number(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(number)) => number.as_f64().filter(|number| number.is_finite()),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok().filter(|number| number.is_finite()),
+        _ => None,
+    }
+}
+
+/// [`decisions_number`] clamped to `0..=1`.
+fn decisions_probability(value: Option<&Value>) -> Option<f64> {
+    decisions_number(value).map(|number| number.clamp(0.0, 1.0))
+}
+
+/// Integer from a JSON integer (or an integral, in-range float).
+fn decisions_integer(value: &Value) -> Option<i64> {
+    if let Some(int) = value.as_i64() {
+        return Some(int);
+    }
+    if let Some(uint) = value.as_u64() {
+        return i64::try_from(uint).ok();
+    }
+    let float = value.as_f64()?;
+    if float.is_finite() && float.fract() == 0.0 && float >= i64::MIN as f64 && float <= i64::MAX as f64 {
+        Some(float as i64)
+    } else {
+        None
+    }
+}
+
+/// Valid spec choice value (`Generate.ChoiceValue`: string or boolean;
+/// `true` and `"true"` are different values, numbers are not choices).
+fn decisions_choice_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(_) | Value::Bool(_) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn decisions_error_answer(name: &str, reason: &str) -> Value {
+    serde_json::json!({"type": "error", "name": name, "reason": reason})
+}
+
+/// Typed question kind (`predicate`/`choice`/`score`) declared by a
+/// serialized question payload, if it parses as one.
+fn decisions_question_type(payload: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(payload).ok()?;
+    typed_decisions_kind(value.get("type").and_then(Value::as_str)?)
+}
+
+/// Lowercased `kind` when it names a typed answer/question kind.
+fn typed_decisions_kind(kind: &str) -> Option<String> {
+    let kind = kind.trim().to_ascii_lowercase();
+    if matches!(kind.as_str(), "predicate" | "choice" | "score" | "error") {
+        Some(kind)
+    } else {
+        None
+    }
+}
+
+/// Normalize one raw model answer object to its spec shape for
+/// `name`, filling `type`/`name` from the question when the reply
+/// omitted them and dropping non-spec fields. Anything that cannot
+/// meet its typed shape becomes an `error` answer.
+fn normalize_decision_answer(entry: &Value, name: &str, question_type: Option<&str>) -> Value {
+    let invalid = || decisions_error_answer(name, "invalid_model_answer");
+    let Some(obj) = entry.as_object() else {
+        // Bare numeric shorthand for a predicate question.
+        if question_type == Some("predicate") {
+            if let Some(probability) = decisions_probability(Some(entry)) {
+                return serde_json::json!({"type": "predicate", "name": name, "probability": probability});
+            }
+        }
+        return invalid();
+    };
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(typed_decisions_kind)
+        .or_else(|| question_type.map(ToOwned::to_owned))
+        .or_else(|| {
+            if obj.contains_key("choice") {
+                Some("choice".to_owned())
+            } else if obj.contains_key("score") {
+                Some("score".to_owned())
+            } else if obj.contains_key("probability") {
+                Some("predicate".to_owned())
+            } else {
+                None
+            }
+        });
+    match kind.as_deref() {
+        Some("error") => {
+            let reason = obj
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.trim().is_empty())
+                .unwrap_or("model_error");
+            let mut answer = serde_json::json!({"type": "error", "name": name, "reason": reason});
+            if let Some(message) = obj.get("message").and_then(Value::as_str) {
+                answer["message"] = Value::String(message.to_owned());
+            }
+            answer
+        }
+        Some("predicate") => match decisions_probability(obj.get("probability")) {
+            Some(probability) => serde_json::json!({"type": "predicate", "name": name, "probability": probability}),
+            None => invalid(),
+        },
+        Some("choice") => {
+            let Some(choice) = obj.get("choice").and_then(decisions_choice_value) else {
+                return invalid();
+            };
+            let Some(probabilities) = decisions_choice_probabilities(obj.get("probabilities")) else {
+                return invalid();
+            };
+            let Some(confidence) = decisions_probability(obj.get("confidence")) else {
+                return invalid();
+            };
+            serde_json::json!({
+                "type": "choice",
+                "name": name,
+                "choice": choice,
+                "probabilities": probabilities,
+                "confidence": confidence,
+            })
+        }
+        Some("score") => {
+            let Some(score) = decisions_number(obj.get("score")) else {
+                return invalid();
+            };
+            let Some(probabilities) = decisions_score_probabilities(obj.get("probabilities")) else {
+                return invalid();
+            };
+            let Some(confidence) = decisions_probability(obj.get("confidence")) else {
+                return invalid();
+            };
+            serde_json::json!({
+                "type": "score",
+                "name": name,
+                "score": score,
+                "probabilities": probabilities,
+                "confidence": confidence,
+            })
+        }
+        _ => invalid(),
+    }
+}
+
+/// Normalized choice `probabilities` (`[{value, probability}]`), or
+/// `None` when the raw value is not a non-empty array of valid entries
+/// (invalid entries are dropped first).
+fn decisions_choice_probabilities(raw: Option<&Value>) -> Option<Vec<Value>> {
+    let items = raw.and_then(Value::as_array)?;
+    let mut out: Vec<Value> = Vec::new();
+    for item in items {
+        let (Some(value), Some(probability)) = (
+            item.get("value").and_then(decisions_choice_value),
+            decisions_probability(item.get("probability")),
+        ) else {
+            continue;
+        };
+        out.push(serde_json::json!({"value": value, "probability": probability}));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Normalized score `probabilities`
+/// (`[{value: int, label, probability}]`), or `None` likewise.
+fn decisions_score_probabilities(raw: Option<&Value>) -> Option<Vec<Value>> {
+    let items = raw.and_then(Value::as_array)?;
+    let mut out: Vec<Value> = Vec::new();
+    for item in items {
+        let (Some(value), Some(label), Some(probability)) = (
+            item.get("value").and_then(decisions_integer),
+            item.get("label").and_then(Value::as_str),
+            decisions_probability(item.get("probability")),
+        ) else {
+            continue;
+        };
+        out.push(serde_json::json!({"value": value, "label": label, "probability": probability}));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Parse a decisions model reply into the inner `DecisionResult`
+/// (`{"answers": [...]}`) in question order. Accepts a
+/// name-to-answer object, an `{"answers": <object|array>}` envelope,
+/// or a bare array of answer objects carrying `name`; see
+/// [`extract_decisions_json`] for fence/prose tolerance.
+fn decisions_result_from_reply(text: &str, questions: &[(String, String)]) -> Result<Value, String> {
+    let value = extract_decisions_json(text)?;
+    let source: &Value = match &value {
+        Value::Object(obj) => match obj.get("answers") {
+            Some(answers) if answers.is_object() || answers.is_array() => answers,
+            Some(_) => return Err("decision reply `answers` must be an object or array".into()),
+            None => &value,
+        },
+        _ => &value,
+    };
+    let mut by_name: serde_json::Map<String, Value> = serde_json::Map::new();
+    match source {
+        Value::Object(map) => {
+            for (key, entry) in map {
+                by_name.insert(key.clone(), entry.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                    by_name.insert(name.to_owned(), item.clone());
+                }
+            }
+        }
+        _ => {
+            return Err("decision reply JSON must be an object mapping question names to answers, or an array of answer objects".into());
+        }
+    }
+    let answers: Vec<Value> = questions
+        .iter()
+        .map(|(name, payload)| match by_name.get(name) {
+            Some(entry) => normalize_decision_answer(entry, name, decisions_question_type(payload).as_deref()),
+            None => decisions_error_answer(name, "no_answer"),
+        })
+        .collect();
+    Ok(serde_json::json!({"answers": answers}))
+}
+
+/// Generate typed decisions answers for `questions` about the text
+/// evidence `state`, via a single [`generate_text`] call; see the
+/// section notes for the spec shapes, the honest limitation, and the
+/// HTTP mapping. `questions` pairs are `(name, payload)` as produced
+/// by [`parse_decisions_request`] (payload = serialized question JSON;
+/// a bare instructions string also works). Returns the inner
+/// `DecisionResult`, `{"answers": [...]}` in question order.
+pub async fn generate_decisions(
+    registry: &Registry,
+    model_ref: &str,
+    state: &str,
+    questions: &[(String, String)],
+) -> Result<Value, GenerateError> {
+    let provider_error = |message: String| GenerateError::Provider {
+        providerID: decisions_provider_id(model_ref),
+        message,
+    };
+    if questions.is_empty() {
+        return Err(provider_error("questions must have at least one question".into()));
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (name, _) in questions {
+        if !seen.insert(name.as_str()) {
+            return Err(provider_error("Decision question names must be unique".into()));
+        }
+    }
+    let prompt = decisions_prompt(state, questions);
+    let system = "You answer typed decision questions about evidence. Follow the requested JSON format exactly and reply with JSON only.";
+    let (text, _usage) = generate_text(registry, model_ref, &prompt, Some(system)).await?;
+    decisions_result_from_reply(&text, questions).map_err(provider_error)
+}
+
+#[cfg(test)]
+mod decisions_tests {
+    use super::*;
+    use crate::types::{BoxStream, ToolDef};
+    use serde_json::json;
+
+    fn decisions_body() -> Value {
+        json!({
+            "model": {"providerID": "fake", "id": "anthropic/claude-test"},
+            "input": [
+                {"type": "text", "text": "I was charged twice."},
+                {"type": "json", "value": {"order": 1}},
+                {"type": "text", "text": "Second evidence."},
+                {"type": "file", "data": "aGk=", "mime": "text/plain"}
+            ],
+            "questions": [
+                {"type": "predicate", "name": "refund", "instructions": "Is this a refund request?"},
+                {"type": "choice", "name": "channel", "instructions": "Which channel?", "choices": [{"value": "phone"}, {"value": "email"}]}
+            ]
+        })
+    }
+
+    #[test]
+    fn parse_decisions_request_joins_text_parts_and_preserves_questions() {
+        let (questions, state) = parse_decisions_request(&decisions_body()).expect("valid decisions request");
+        // Text parts joined in order; json/file parts contribute nothing.
+        assert_eq!(state, "I was charged twice.\nSecond evidence.");
+        let names: Vec<String> = questions.iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(names, vec!["refund".to_string(), "channel".to_string()]);
+        // Payloads round-trip to the original typed question objects.
+        let body = decisions_body();
+        for (index, (_, payload)) in questions.iter().enumerate() {
+            let reparsed: Value = serde_json::from_str(payload).expect("payload is JSON");
+            assert_eq!(reparsed, body["questions"][index]);
+        }
+    }
+
+    #[test]
+    fn parse_decisions_request_rejects_duplicates_and_empty_questions() {
+        let duplicate = parse_decisions_request(&json!({
+            "input": [{"type": "text", "text": "x"}],
+            "questions": [
+                {"type": "predicate", "name": "refund", "instructions": "One?"},
+                {"type": "predicate", "name": "refund", "instructions": "Two?"}
+            ]
+        }));
+        assert_eq!(duplicate, Err("Decision question names must be unique".to_string()));
+
+        let empty = parse_decisions_request(&json!({"input": [], "questions": []}));
+        assert_eq!(empty, Err("questions must have at least one question".to_string()));
+    }
+
+    #[test]
+    fn parse_decisions_request_rejects_malformed_shapes() {
+        for malformed in [
+            Value::Null,
+            json!([]),
+            json!({"questions": [{"name": "q"}]}),
+            json!({"input": "nope", "questions": [{"name": "q"}]}),
+            json!({"input": [{"type": "text"}], "questions": [{"name": "q"}]}),
+            json!({"input": [], "questions": "nope"}),
+            json!({"input": [], "questions": [{"instructions": "no name"}]}),
+            json!({"input": [], "questions": [{"name": "  "}]}),
+            json!({"input": [], "questions": [{"name": 42}]}),
+        ] {
+            assert!(parse_decisions_request(&malformed).is_err(), "input: {malformed}");
+        }
+    }
+
+    #[test]
+    fn extract_decisions_json_from_fenced_and_plain_text() {
+        let plain = extract_decisions_json(r#"{"refund": {"probability": 0.8}}"#).expect("plain JSON");
+        assert_eq!(plain, json!({"refund": {"probability": 0.8}}));
+
+        let fenced = extract_decisions_json("```json\n{\"refund\": {\"probability\": 0.8}}\n```").expect("fenced JSON");
+        assert_eq!(fenced, plain);
+
+        let fenced_no_lang = extract_decisions_json("```\n{\"a\": 1}\n```").expect("unlabelled fence");
+        assert_eq!(fenced_no_lang, json!({"a": 1}));
+
+        let prose = extract_decisions_json("Here is the result:\n{\"a\": 1}\nHope that helps.").expect("prose-wrapped JSON");
+        assert_eq!(prose, json!({"a": 1}));
+
+        assert!(extract_decisions_json("not json at all").is_err());
+        assert!(extract_decisions_json("   ").is_err());
+    }
+
+    #[test]
+    fn decisions_result_normalizes_to_typed_answers_in_question_order() {
+        let (questions, _) = parse_decisions_request(&decisions_body()).expect("valid request");
+        // Reply keys are in reverse question order and carry extra
+        // fields; output must follow question order and drop extras.
+        let reply = "```json\n\
+            {\"channel\": {\"type\": \"choice\", \"name\": \"channel\", \"choice\": \"email\", \
+             \"probabilities\": [{\"value\": \"phone\", \"probability\": 0.25}, {\"value\": \"email\", \"probability\": 0.75}], \
+             \"confidence\": 0.7, \"extra\": \"drop me\"}, \
+            \"refund\": {\"probability\": 0.9, \"explanation\": \"drop me too\"}}\n\
+            ```";
+        assert_eq!(
+            decisions_result_from_reply(reply, &questions).expect("normalized result"),
+            json!({
+                "answers": [
+                    {"type": "predicate", "name": "refund", "probability": 0.9},
+                    {"type": "choice", "name": "channel", "choice": "email",
+                     "probabilities": [{"value": "phone", "probability": 0.25}, {"value": "email", "probability": 0.75}],
+                     "confidence": 0.7}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn decisions_result_missing_or_malformed_answers_become_error_answers() {
+        let (questions, _) = parse_decisions_request(&decisions_body()).expect("valid request");
+        let missing = decisions_result_from_reply(
+            r#"{"refund": {"type": "predicate", "name": "refund", "probability": 2.5}}"#,
+            &questions,
+        )
+        .expect("partial reply still normalizes");
+        assert_eq!(
+            missing,
+            json!({
+                "answers": [
+                    // Out-of-range probabilities are clamped into 0..=1.
+                    {"type": "predicate", "name": "refund", "probability": 1.0},
+                    {"type": "error", "name": "channel", "reason": "no_answer"}
+                ]
+            })
+        );
+
+        let malformed = decisions_result_from_reply(r#"{"refund": {"type": "predicate", "name": "refund"}}"#, &questions)
+            .expect("malformed answer still normalizes");
+        assert_eq!(
+            malformed["answers"][0],
+            json!({"type": "error", "name": "refund", "reason": "invalid_model_answer"})
+        );
+        assert!(decisions_result_from_reply("no JSON here", &questions).is_err());
+    }
+
+    /// Canned-reply provider for `generate_decisions` tests: records
+    /// the `(role, text)` of every message it is handed.
+    struct DecisionsFakeProvider {
+        reply: String,
+        seen: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Provider for DecisionsFakeProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        fn stream_chat<'a>(
+            &'a self,
+            _model: &'a ModelInfo,
+            messages: &'a [ChatMessage],
+            _tools: &'a [ToolDef],
+            _session_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
+            if let Ok(mut seen) = self.seen.lock() {
+                for message in messages {
+                    seen.push((
+                        message.role.clone(),
+                        message.content.as_ref().and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    ));
+                }
+            }
+            let items: Vec<anyhow::Result<StreamEvent>> = vec![
+                Ok(StreamEvent::TextDelta(self.reply.clone())),
+                Ok(StreamEvent::Done {
+                    finish_reason: Some("stop".into()),
+                }),
+            ];
+            Box::pin(async move {
+                use futures_util::StreamExt as _;
+                Ok(futures_util::stream::iter(items).boxed())
+            })
+        }
+    }
+
+    fn decisions_fake_model() -> ModelInfo {
+        ModelInfo {
+            id: "anthropic/claude-test".into(),
+            model_id: "anthropic/claude-test".into(),
+            provider_id: "fake".into(),
+            model_type: "chat".into(),
+            family: None,
+            name: "Fake Claude".into(),
+            package: None,
+            settings: json!({}),
+            headers: BTreeMap::new(),
+            capabilities: json!({}),
+            variants: vec![],
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: None,
+        }
+    }
+
+    fn decisions_fake_registry(reply: &str) -> (Registry, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = DecisionsFakeProvider {
+            reply: reply.to_owned(),
+            seen: Arc::clone(&seen),
+        };
+        let registry = Registry {
+            providers: vec![Arc::new(provider)],
+            infos: vec![],
+            models: std::sync::RwLock::new(vec![decisions_fake_model()]),
+        };
+        (registry, seen)
+    }
+
+    #[tokio::test]
+    async fn generate_decisions_prompts_model_and_returns_typed_answers() {
+        let (questions, state) = parse_decisions_request(&decisions_body()).expect("valid request");
+        let (registry, seen) = decisions_fake_registry(
+            "```json\n{\"refund\": {\"type\": \"predicate\", \"name\": \"refund\", \"probability\": 0.8}, \
+             \"channel\": {\"type\": \"choice\", \"name\": \"channel\", \"choice\": \"phone\", \
+             \"probabilities\": [{\"value\": \"phone\", \"probability\": 1.0}], \"confidence\": 0.6}}\n```",
+        );
+
+        let result = generate_decisions(&registry, "fake/anthropic/claude-test", &state, &questions)
+            .await
+            .expect("generate_decisions succeeds");
+        assert_eq!(
+            result,
+            json!({
+                "answers": [
+                    {"type": "predicate", "name": "refund", "probability": 0.8},
+                    {"type": "choice", "name": "channel", "choice": "phone",
+                     "probabilities": [{"value": "phone", "probability": 1.0}], "confidence": 0.6}
+                ]
+            })
+        );
+
+        let seen = seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "system");
+        assert!(seen[0].1.contains("JSON"), "system prompt: {}", seen[0].1);
+        assert_eq!(seen[1].0, "user");
+        assert!(seen[1].1.contains("I was charged twice."), "prompt carries state: {}", seen[1].1);
+        assert!(seen[1].1.contains("refund"), "prompt carries question: {}", seen[1].1);
+        assert!(seen[1].1.contains("ONLY a JSON object"), "prompt instructs JSON: {}", seen[1].1);
+    }
+
+    #[tokio::test]
+    async fn generate_decisions_unknown_model_is_model_not_found() {
+        let (questions, state) = parse_decisions_request(&decisions_body()).expect("valid request");
+        let (registry, _) = decisions_fake_registry("{}");
+        assert_eq!(
+            generate_decisions(&registry, "fake/unknown", &state, &questions).await,
+            Err(GenerateError::ModelNotFound {
+                providerID: "fake".into(),
+                modelID: "unknown".into(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_decisions_invalid_reply_is_provider_error() {
+        let (questions, state) = parse_decisions_request(&decisions_body()).expect("valid request");
+        let (registry, _) = decisions_fake_registry("sorry, no JSON here");
+        match generate_decisions(&registry, "fake/anthropic/claude-test", &state, &questions).await {
+            Err(GenerateError::Provider { providerID, message }) => {
+                assert_eq!(providerID, "fake");
+                assert!(message.contains("not valid JSON"), "message: {message}");
+            }
+            other => panic!("expected Provider error, got {other:?}"),
+        }
     }
 }

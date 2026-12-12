@@ -664,6 +664,83 @@ pub fn tool_part(id: &str, name: &str, input: Value, state: Value) -> Value {
     })
 }
 
+/// `Session.Inbox.User` (the user variant of `Session.Inbox.Info`, openapi
+/// `additionalProperties: false`): required `id`, `sessionID`, `time{created}`,
+/// `type: "user"`, `payload`, `delivery`. `payload` is the minimal
+/// `Session.Inbox.UserPayload` — required `text` only; optional
+/// `agents`/`files`/`metadata`/`skills` are omitted. `delivery` is the
+/// `Session.Inbox.Delivery` enum (`"steer"` | `"queue"`), emitted verbatim.
+pub fn inbox_user_wire(id: &str, session_id: &str, text: &str, delivery: &str, created: i64) -> Value {
+    serde_json::json!({
+        "id": id,
+        "sessionID": session_id,
+        "time": {"created": created},
+        "type": "user",
+        "payload": {"text": text},
+        "delivery": delivery,
+    })
+}
+
+/// `Session.Inbox.Item` (generic): every variant requires only
+/// `type`, `payload`, `delivery` (`additionalProperties: false`) — unlike
+/// `Session.Inbox.Info` there is no `id`/`sessionID`/`time`. `kind` becomes
+/// `type` verbatim (upstream: `"user"` | `"synthetic"` | `"compaction"` |
+/// `"move"`); `payload` is emitted verbatim against the per-kind payload
+/// schema (`UserPayload`/`SyntheticPayload`: required `text`;
+/// `CompactionPayload`: any non-null; `MovePayload{_1}`: required
+/// `projectID` + `location`, optional `subpath`).
+pub fn inbox_item_wire(kind: &str, payload: Value, delivery: &str) -> Value {
+    serde_json::json!({"type": kind, "payload": payload, "delivery": delivery})
+}
+
+/// `Session.Revert` (`additionalProperties: false`): required `messageID`
+/// only; optional `files` (`FileDiff.Info[]`), `partID` (string), and
+/// `snapshot` (`Snapshot.ID`). There is no `type` enum and no `state` key,
+/// so `state` is accepted for call-site compatibility but intentionally not
+/// emitted, and the optional fields are omitted (never fabricated).
+pub fn revert_wire(state: &str, message_id: &str) -> Value {
+    let _ = state;
+    serde_json::json!({"messageID": message_id})
+}
+
+/// `Permission.Request` (`additionalProperties: false`): required `id`
+/// (`Permission.ID`, e.g. a `per_...` id), `sessionID`, `action`,
+/// `resources` (string array); optional `message`, `metadata` (object),
+/// `save` (string array), `source` (`Permission.Source`:
+/// `{type: "tool", messageID, id}`). This matches the inline entry built in
+/// `routes_misc::permission_create` (`save`/`metadata` always present,
+/// `source`/`message` only when supplied), except that helper also copies an
+/// optional `agent`, which the schema does not allow — it is not emitted
+/// here. `effect` is likewise absent: it appears only in the create
+/// response (`{id, effect}`), not in the stored request. `source` is
+/// emitted only when `Some` and non-null; `resources`/`save`/`metadata` are
+/// emitted verbatim (callers pass `[]`/`{}` for the routes_misc defaults).
+pub fn permission_request_wire(
+    id: &str,
+    session_id: &str,
+    action: &str,
+    resources: Value,
+    save: Value,
+    metadata: Value,
+    source: Option<Value>,
+    message: Option<&str>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), Value::String(id.into()));
+    map.insert("sessionID".into(), Value::String(session_id.into()));
+    map.insert("action".into(), Value::String(action.into()));
+    map.insert("resources".into(), resources);
+    map.insert("save".into(), save);
+    map.insert("metadata".into(), metadata);
+    if let Some(source) = source.filter(|v| !v.is_null()) {
+        map.insert("source".into(), source);
+    }
+    if let Some(message) = message {
+        map.insert("message".into(), Value::String(message.into()));
+    }
+    Value::Object(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,5 +1084,91 @@ mod tests {
         touch_session_times(&mut info, true);
         assert!(info["time"]["busy"].is_number());
         assert_eq!(info["id"], "ses_2");
+    }
+
+    #[test]
+    fn inbox_user_wire_exact_keys() {
+        let v = inbox_user_wire("msg_1", "ses_1", "hi", "steer", 42);
+        assert_eq!(
+            v,
+            json!({
+                "id": "msg_1", "sessionID": "ses_1", "time": {"created": 42},
+                "type": "user", "payload": {"text": "hi"}, "delivery": "steer",
+            })
+        );
+        assert_eq!(keys(&v), BTreeSet::from(["delivery", "id", "payload", "sessionID", "time", "type"]));
+        assert_eq!(keys(&v["payload"]), BTreeSet::from(["text"]));
+        assert_eq!(keys(&v["time"]), BTreeSet::from(["created"]));
+        // `queue` delivery passes through verbatim.
+        let v = inbox_user_wire("msg_2", "ses_1", "", "queue", 0);
+        assert_eq!(v["delivery"], "queue");
+        assert_eq!(v["payload"], json!({"text": ""}));
+    }
+
+    #[test]
+    fn inbox_item_wire_exact_keys_generic() {
+        // `Session.Inbox.Item`: only `type`/`payload`/`delivery` (no id/sessionID/time).
+        let v = inbox_item_wire("synthetic", json!({"text": "note", "description": "d"}), "queue");
+        assert_eq!(keys(&v), BTreeSet::from(["delivery", "payload", "type"]));
+        assert_eq!(
+            v,
+            json!({"type": "synthetic", "payload": {"text": "note", "description": "d"}, "delivery": "queue"})
+        );
+        let v = inbox_item_wire("move", json!({"projectID": "p1", "location": {"directory": "/a"}}), "steer");
+        assert_eq!(keys(&v), BTreeSet::from(["delivery", "payload", "type"]));
+        assert_eq!(v["type"], "move");
+        assert_eq!(v["payload"]["projectID"], "p1");
+    }
+
+    #[test]
+    fn revert_wire_exact_keys_message_id_only() {
+        // `Session.Revert` has no `type`/`state` key; only `messageID` is required.
+        for state in ["staged", ""] {
+            let v = revert_wire(state, "msg_1");
+            assert_eq!(keys(&v), BTreeSet::from(["messageID"]));
+            assert_eq!(v, json!({"messageID": "msg_1"}));
+        }
+    }
+
+    #[test]
+    fn permission_request_wire_exact_keys() {
+        // Minimal/routes_misc shape: save + metadata always present, no source/message.
+        let v = permission_request_wire("per_1", "ses_1", "shell", json!(["pwd"]), json!([]), json!({}), None, None);
+        assert_eq!(
+            keys(&v),
+            BTreeSet::from(["action", "id", "metadata", "resources", "save", "sessionID"])
+        );
+        assert_eq!(v["id"], "per_1");
+        assert_eq!(v["sessionID"], "ses_1");
+        assert_eq!(v["resources"], json!(["pwd"]));
+        // Null source is treated as absent.
+        let v = permission_request_wire("per_2", "ses_1", "shell", json!([]), json!([]), json!({}), Some(Value::Null), None);
+        assert_eq!(
+            keys(&v),
+            BTreeSet::from(["action", "id", "metadata", "resources", "save", "sessionID"])
+        );
+    }
+
+    #[test]
+    fn permission_request_wire_optional_source_and_message() {
+        let source = json!({"type": "tool", "messageID": "msg_1", "id": "call_1"});
+        let v = permission_request_wire(
+            "per_1",
+            "ses_1",
+            "shell",
+            json!(["pwd"]),
+            json!(["pwd"]),
+            json!({"k": 1}),
+            Some(source.clone()),
+            Some("allow?"),
+        );
+        assert_eq!(
+            keys(&v),
+            BTreeSet::from(["action", "id", "message", "metadata", "resources", "save", "sessionID", "source"])
+        );
+        assert_eq!(v["source"], source);
+        assert_eq!(v["message"], "allow?");
+        assert_eq!(v["save"], json!(["pwd"]));
+        assert_eq!(v["metadata"], json!({"k": 1}));
     }
 }

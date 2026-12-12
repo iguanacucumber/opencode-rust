@@ -58,7 +58,7 @@ async fn list_flags_out(State(s): State<crate::AppState>, axum::extract::RawQuer
     let dir = crate::query_one(&pairs, "location[directory]")
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| s.directory.clone());
-    Json(located(&dir, crate::config::feature_flags(&dir)))
+    Json(serde_json::to_value(crate::config::feature_flags_response(&dir)).unwrap_or(Value::Null))
 }
 stub_get!(voice_models, json!([]));
 stub_get!(search_providers, json!([]));
@@ -78,7 +78,9 @@ async fn usage_limits(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, data))
 }
 stub_get!(migration_status, json!({"status":"done"}));
-stub_get!(debug_locations, json!([]));
+async fn debug_locations() -> Json<Value> {
+    Json(json!([]))
+}
 
 // --- in-memory stores (no seeded secrets) ---
 
@@ -722,14 +724,15 @@ fn walk_files(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<Value
     }
 }
 
-async fn fs_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn fs_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>, axum::extract::RawQuery(raw): axum::extract::RawQuery, headers: HeaderMap, body: axum::body::Bytes) -> impl IntoResponse {
+    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let mut rel = q.get("path").cloned();
     if rel.is_none() && !body.is_empty() {
         let parsed = body_json(&body);
         rel = parsed.get("path").and_then(|v| v.as_str()).map(|v| v.to_owned());
     }
     let rel = rel.unwrap_or_else(|| ".".to_string());
-    let target = match confine(&s.directory, &rel) {
+    let target = match confine(&root_dir, &rel) {
         Ok(p) => p,
         Err(e) => {
             return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", e).into_response();
@@ -738,16 +741,16 @@ async fn fs_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<Strin
     if !target.exists() {
         return err_body(StatusCode::NOT_FOUND, "FileNotFoundError", format!("not found: {rel}")).into_response();
     }
-    let base = base_path(&s.directory);
+    let base = base_path(&root_dir);
     if target.is_file() {
-        return Json(located(&s.directory, json!([fs_entry(&base, &target)]))).into_response();
+        return Json(located(&root_dir, json!([fs_entry(&base, &target)]))).into_response();
     }
     match std::fs::read_dir(&target) {
         Ok(rd) => {
             let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
             entries.sort();
             let data: Vec<Value> = entries.iter().map(|p| fs_entry(&base, p)).collect();
-            Json(located(&s.directory, json!(data))).into_response()
+            Json(located(&root_dir, json!(data))).into_response()
         }
         Err(e) => err_body(StatusCode::INTERNAL_SERVER_ERROR, "UnknownError", e.to_string()).into_response(),
     }
@@ -925,9 +928,10 @@ fn read_slice(path: &std::path::Path, start: u64, len: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-async fn fs_read(State(s): State<crate::AppState>, method: Method, headers: HeaderMap, Path(path): Path<String>) -> impl IntoResponse {
+async fn fs_read(State(s): State<crate::AppState>, method: Method, headers: HeaderMap, axum::extract::RawQuery(raw): axum::extract::RawQuery, Path(path): Path<String>) -> impl IntoResponse {
+    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     // Upstream (handlers/fs.ts): missing/escape/symlink/dir all map to 404 FileNotFoundError.
-    let target = match confine(&s.directory, &path) {
+    let target = match confine(&root_dir, &path) {
         Ok(p) => p,
         Err(_) => return file_not_found(&path).into_response(),
     };
@@ -1062,7 +1066,8 @@ async fn fs_watch_delete() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn fs_find(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+async fn fs_find(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>, axum::extract::RawQuery(raw): axum::extract::RawQuery, headers: HeaderMap) -> impl IntoResponse {
+    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let pattern = q
         .get("pattern")
         .or_else(|| q.get("query"))
@@ -1071,7 +1076,7 @@ async fn fs_find(State(s): State<crate::AppState>, Query(q): Query<HashMap<Strin
         .unwrap_or_default();
     let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100).clamp(1, 1000);
     let rel = q.get("path").cloned().unwrap_or_else(|| ".".to_string());
-    let root = match confine(&s.directory, &rel) {
+    let root = match confine(&root_dir, &rel) {
         Ok(p) => p,
         Err(e) => {
             return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", e).into_response();
@@ -1080,21 +1085,24 @@ async fn fs_find(State(s): State<crate::AppState>, Query(q): Query<HashMap<Strin
     if !root.exists() {
         return err_body(StatusCode::NOT_FOUND, "FileNotFoundError", format!("not found: {rel}")).into_response();
     }
-    let base = base_path(&s.directory);
+    let base = base_path(&root_dir);
     let mut data: Vec<Value> = Vec::new();
     if root.is_file() {
         data.push(fs_entry(&base, &root));
     } else {
         walk_files(&root, &base, &mut data, &pattern, q.get("type").map(|v| v.as_str()), limit);
     }
-    Json(located(&s.directory, json!(data))).into_response()
+    Json(located(&root_dir, json!(data))).into_response()
 }
 
 async fn fs_write(
     State(s): State<crate::AppState>,
     Query(q): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let mut content = body.to_vec();
     let mut raw_path = q.get("path").cloned();
     // Accept either spec-style raw body + ?path=, or a JSON {path, content} body.
@@ -1117,7 +1125,7 @@ async fn fs_write(
     let Some(raw_path) = raw_path.filter(|p| !p.is_empty()) else {
         return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", "path is required".to_string()).into_response();
     };
-    let target = match confine(&s.directory, &raw_path) {
+    let target = match confine(&root_dir, &raw_path) {
         Ok(p) => p,
         Err(e) => {
             return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", e).into_response();
@@ -1131,7 +1139,7 @@ async fn fs_write(
         }
     }
     match std::fs::write(&target, &content) {
-        Ok(()) => Json(located(&s.directory, json!({"path": target.display().to_string()}))).into_response(),
+        Ok(()) => Json(located(&root_dir, json!({"path": target.display().to_string()}))).into_response(),
         Err(e) => err_body(StatusCode::INTERNAL_SERVER_ERROR, "UnknownError", e.to_string()).into_response(),
     }
 }
@@ -4795,6 +4803,775 @@ async fn pty_connect_token(State(s): State<crate::AppState>, Path(_id): Path<Str
     ))
 }
 
+// --- persistent PTY control plane (docs/r5-persistent-pty-notes.md) ---
+// Hub-backed via state.pty_hub (create_with_id `pty_persistent_<n>`); the
+// ordinary /api/pty stubs above stay untouched (pid:0 shapes pinned by
+// official_pty). Hub children spawn with null output, so snapshot text /
+// output offsets are honest empties; env replacement is not supported by
+// PtyHub::spawn (process env inherited) — documented divergence.
+
+struct PersistentMeta {
+    id: String,
+    session_id: String,
+    create_title: String,
+    user_title: Option<String>,
+    command: String,
+    args: Vec<String>,
+    cwd: String,
+    cols: u16,
+    rows: u16,
+}
+
+static PERSISTENT_PTYS: Mutex<Vec<PersistentMeta>> = Mutex::new(Vec::new());
+static PERSISTENT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static PERSISTENT_CURRENT: std::sync::LazyLock<Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_persistent() -> MutexGuard<'static, Vec<PersistentMeta>> {
+    PERSISTENT_PTYS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn pty_not_found(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body("PtyNotFoundError", &format!("Pty not found: {id}"), vec![("ptyID", json!(id))]),
+    )
+}
+
+fn persistent_info(s: &crate::AppState, meta: &PersistentMeta) -> Value {
+    let (pid, status) = match s.pty_hub.get(&meta.id) {
+        Some(h) => (h.pid, h.status()),
+        None => (0, "exited"),
+    };
+    json!({
+        "id": meta.id,
+        "title": meta.user_title.clone().unwrap_or_else(|| meta.create_title.clone()),
+        "command": meta.command,
+        "args": meta.args,
+        "cwd": meta.cwd,
+        "status": status,
+        "pid": pid,
+        "sessionID": meta.session_id,
+        "userTitle": meta.user_title,
+        "foregroundProcess": Value::Null,
+        "size": {"cols": meta.cols, "rows": meta.rows},
+        "output": {"head": 0, "tail": 0},
+    })
+}
+
+fn persistent_find(s: &crate::AppState, id: &str) -> Option<Value> {
+    let guard = lock_persistent();
+    guard.iter().find(|m| m.id == id).map(|m| persistent_info(s, m))
+}
+
+fn persistent_size(body: &Value) -> Result<Option<(u16, u16)>, axum::response::Response> {
+    match body.get("size") {
+        None | Some(Value::Null) => Ok(None),
+        Some(size) => {
+            let dim = |k: &str| -> Option<u16> {
+                size.get(k)
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|n| *n > 0)
+            };
+            match (dim("cols"), dim("rows")) {
+                (Some(c), Some(r)) => Ok(Some((c, r))),
+                _ => Err(payload_error("size requires positive integer cols and rows").into_response()),
+            }
+        }
+    }
+}
+
+async fn persistent_create_impl(s: &crate::AppState, session_from_path: Option<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => return payload_error("request body must be a JSON object").into_response(),
+        }
+    };
+    if let Some(v) = parsed.get("args") {
+        if !v.is_array() || v.as_array().is_some_and(|a| a.iter().any(|x| !x.is_string())) {
+            return payload_error("args must be an array of strings").into_response();
+        }
+    }
+    if let Some(v) = parsed.get("env") {
+        if !v.is_object() {
+            return payload_error("env must be an object").into_response();
+        }
+    }
+    let args: Vec<String> = parsed
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let command = parsed
+        .get("command")
+        .and_then(|v| v.as_str())
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            std::env::var("SHELL")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "/bin/sh".to_string())
+        });
+    let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let (cols, rows) = match persistent_size(&parsed) {
+        Ok(Some(sz)) => sz,
+        Ok(None) => (80, 24),
+        Err(resp) => return resp,
+    };
+    // cwd: absent -> "/" (upstream resolution); present must be an
+    // existing directory, rejected before any spawn (exact upstream shape).
+    let cwd_raw = parsed.get("cwd").and_then(|v| v.as_str()).unwrap_or("/").to_owned();
+    let cwd_path = {
+        let p = PathBuf::from(&cwd_raw);
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        }
+    };
+    if !cwd_path.is_dir() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!("cwd is not a directory: {cwd_raw}"),
+                vec![("kind", json!("invalid_cwd")), ("field", json!("cwd"))],
+            ),
+        )
+        .into_response();
+    }
+    let cwd_string = cwd_path.display().to_string();
+    let session_id = session_from_path
+        .filter(|v| !v.is_empty())
+        .or_else(|| parsed.get("sessionID").and_then(|v| v.as_str()).map(str::to_owned))
+        .or_else(|| parsed.get("sessionId").and_then(|v| v.as_str()).map(str::to_owned))
+        .unwrap_or_default();
+    let mut cmd = vec![command.clone()];
+    cmd.extend(args.iter().cloned());
+    // Spawn under pty_persistent_<n>; retry on the (rare) id collision.
+    let mut spawned_id = None;
+    for _ in 0..16 {
+        let n = PERSISTENT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("pty_persistent_{n}");
+        match s.pty_hub.create_with_id(id.clone(), cmd.clone(), cwd_path.clone()) {
+            Ok(id) => {
+                spawned_id = Some(id);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return err_status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    crate::types::err_body(
+                        "ServiceUnavailableError",
+                        &format!("failed to start persistent PTY: {e}"),
+                        vec![("service", json!("opencode-pty"))],
+                    ),
+                )
+                .into_response();
+            }
+        }
+    }
+    let Some(id) = spawned_id else {
+        return err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                "failed to allocate persistent PTY id",
+                vec![("service", json!("opencode-pty"))],
+            ),
+        )
+        .into_response();
+    };
+    let meta = PersistentMeta {
+        id: id.clone(),
+        session_id,
+        create_title: title,
+        user_title: None,
+        command,
+        args,
+        cwd: cwd_string,
+        cols,
+        rows,
+    };
+    let info = persistent_info(s, &meta);
+    lock_persistent().push(meta);
+    Json(json!({"data": info})).into_response()
+}
+
+async fn persistent_create_no_session(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    persistent_create_impl(&s, None, body).await.into_response()
+}
+
+async fn persistent_create_session(
+    State(s): State<crate::AppState>,
+    Path(session_id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    persistent_create_impl(&s, Some(session_id), body).await.into_response()
+}
+
+fn persistent_list_infos(s: &crate::AppState, session_filter: Option<&str>) -> Vec<Value> {
+    let guard = lock_persistent();
+    let mut metas: Vec<&PersistentMeta> = guard.iter().collect();
+    metas.sort_by(|a, b| a.id.cmp(&b.id));
+    metas
+        .into_iter()
+        .filter(|m| session_filter.is_none_or(|f| m.session_id == f))
+        .map(|m| persistent_info(s, m))
+        .collect()
+}
+
+async fn persistent_list_all(State(s): State<crate::AppState>) -> Json<Value> {
+    Json(json!({"data": persistent_list_infos(&s, None)}))
+}
+
+async fn persistent_list_session(State(s): State<crate::AppState>, Path(session_id): Path<String>) -> Json<Value> {
+    Json(json!({"data": persistent_list_infos(&s, Some(&session_id))}))
+}
+
+async fn persistent_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match persistent_find(&s, &id) {
+        Some(info) => Json(json!({"data": info})).into_response(),
+        None => pty_not_found(&id),
+    }
+}
+
+async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => return payload_error("request body must be a JSON object").into_response(),
+        }
+    };
+    // Unknown id -> 404 on either path (checked before applying).
+    {
+        let guard = lock_persistent();
+        if !guard.iter().any(|m| m.id == id) {
+            return pty_not_found(&id);
+        }
+    }
+    // Resize first (record-only against the stdio hub), then rename.
+    match persistent_size(&parsed) {
+        Err(resp) => return resp,
+        Ok(None) => {}
+        Ok(Some((cols, rows))) => {
+            s.pty_hub.resize(&id, crate::pty_ws::TerminalSize::new(cols, rows));
+            let mut guard = lock_persistent();
+            if let Some(m) = guard.iter_mut().find(|m| m.id == id) {
+                m.cols = cols;
+                m.rows = rows;
+            }
+        }
+    }
+    // title present: null clears user title; string sets it (empty -> None).
+    let title_patch: Option<Option<String>> = match parsed.get("title") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(t)) => Some(if t.is_empty() { None } else { Some(t.clone()) }),
+        Some(_) => return payload_error("title must be a string or null").into_response(),
+    };
+    if let Some(new_title) = title_patch {
+        let mut guard = lock_persistent();
+        if let Some(m) = guard.iter_mut().find(|m| m.id == id) {
+            m.user_title = new_title;
+        }
+    }
+    match persistent_find(&s, &id) {
+        Some(info) => Json(json!({"data": info})).into_response(),
+        None => pty_not_found(&id),
+    }
+}
+
+async fn persistent_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let existed = {
+        let mut guard = lock_persistent();
+        let before = guard.len();
+        guard.retain(|m| m.id != id);
+        guard.len() != before
+    };
+    if !existed {
+        return pty_not_found(&id);
+    }
+    s.pty_hub.kill(&id);
+    PERSISTENT_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, v| v != &id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match persistent_find(&s, &id) {
+        Some(info) => Json(json!({"data": {"info": info, "text": "", "checkpoint": "", "cursor": {"x": 0, "y": 0}}})).into_response(),
+        None => pty_not_found(&id),
+    }
+}
+
+async fn persistent_read(
+    State(s): State<crate::AppState>,
+    Path(session_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if let Some(raw) = q.get("lines") {
+        let valid = raw.parse::<i64>().is_ok_and(|n| (1..=65535).contains(&n)) && !raw.contains('.');
+        if !valid {
+            return payload_error("lines must be an integer between 1 and 65535").into_response();
+        }
+    }
+    let current = PERSISTENT_CURRENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&session_id)
+        .cloned();
+    let result = current.and_then(|pty_id| {
+        let guard = lock_persistent();
+        guard.iter().find(|m| m.id == pty_id).map(|m| {
+            json!({
+                "ptyID": m.id,
+                "title": m.user_title.clone().unwrap_or_else(|| m.create_title.clone()),
+                "cwd": m.cwd,
+                "foregroundProcess": Value::Null,
+                "screen": {"text": "", "cols": m.cols, "rows": m.rows, "cursor": {"x": 0, "y": 0}},
+            })
+        })
+    });
+    Json(json!({"data": result})).into_response()
+}
+
+async fn persistent_connect_token(State(s): State<crate::AppState>, Path(id): Path<String>, headers: HeaderMap) -> impl IntoResponse {
+    // Guard before existence: custom header (forces CORS preflight) and,
+    // when both Origin+Host are present, a same-host Origin. Absent Origin
+    // (non-browser fetch) is allowed, matching upstream tests.
+    let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
+    let origin_ok = match (header_str(&headers, "origin"), header_str(&headers, "host")) {
+        (Some(origin), Some(host)) => origin.contains(&host),
+        _ => true,
+    };
+    if !header_ok || !origin_ok {
+        return err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "Invalid persistent PTY connect token request", Vec::new()),
+        );
+    }
+    if persistent_find(&s, &id).is_none() {
+        return pty_not_found(&id);
+    }
+    let ticket = s.pty_tickets.mint(&id);
+    Json(json!({"data": {"ticket": ticket, "expires_in": crate::pty_ws::TICKET_TTL_SECS}})).into_response()
+}
+
+async fn persistent_connect(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> impl IntoResponse {
+    // Ticket consumed atomically BEFORE existence check / upgrade.
+    if let Some(ticket) = q.get("ticket") {
+        if !s.pty_tickets.consume(ticket, &id) {
+            return err_status(
+                StatusCode::FORBIDDEN,
+                crate::types::err_body("ForbiddenError", "Invalid persistent PTY connect ticket", Vec::new()),
+            )
+            .into_response();
+        }
+    }
+    if let Some(raw) = q.get("cursor") {
+        let valid = raw.parse::<i64>().is_ok_and(|n| n >= 0);
+        if !valid {
+            return payload_error("cursor must be a non-negative integer").into_response();
+        }
+    }
+    let Some(handle) = s.pty_hub.get(&id) else {
+        return pty_not_found(&id);
+    };
+    // Controller activity selects this terminal as the session's current.
+    if q.get("role").map(|r| r.as_str()) != Some("observer") {
+        let session_id = lock_persistent()
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.session_id.clone())
+            .unwrap_or_default();
+        if !session_id.is_empty() {
+            PERSISTENT_CURRENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_id, id.clone());
+        }
+    }
+    let cmd = handle.cmd.clone();
+    let cwd = handle.cwd.clone();
+    ws.on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd))
+        .into_response()
+}
+
+async fn persistent_shutdown(State(s): State<crate::AppState>) -> StatusCode {
+    let ids: Vec<String> = lock_persistent().drain(..).map(|m| m.id).collect();
+    for id in ids {
+        s.pty_hub.kill(&id);
+    }
+    PERSISTENT_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    StatusCode::NO_CONTENT
+}
+
+async fn persistent_handoff() -> Json<Value> {
+    // No daemon process in this server: honest null handoff (both the
+    // spec's bare {handoff} wrapper and {data:{handoff}} are carried).
+    Json(json!({"handoff": Value::Null, "data": {"handoff": Value::Null}}))
+}
+
+// --- integration registry (docs/spec/openapi.json Integration.*) ---
+
+static INTEGRATION_ATTEMPTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static WELLKNOWN_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn lock_integration_attempts() -> MutexGuard<'static, Vec<Value>> {
+    INTEGRATION_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn known_integration(id: &str) -> Option<(&'static str, Value)> {
+    match id {
+        "openrouter" => Some((
+            "OpenRouter",
+            json!([{"type": "key"}, {"type": "env", "names": ["OPENROUTER_API_KEY"]}]),
+        )),
+        "opencode" => Some((
+            "OpenCode",
+            json!([{"id": "oauth", "type": "oauth", "label": "Sign in to OpenCode"}, {"type": "key"}]),
+        )),
+        _ => None,
+    }
+}
+
+fn integration_info(directory: &str, id: &str) -> Option<Value> {
+    let _ = directory;
+    let (name, methods) = known_integration(id)?;
+    let connections: Vec<Value> = lock_credentials()
+        .iter()
+        .filter(|e| e.get("integrationID").and_then(|v| v.as_str()) == Some(id))
+        .map(|e| {
+            let method = match e.pointer("/value/type").and_then(|v| v.as_str()) {
+                Some("oauth") => "oauth",
+                Some("external") => "external",
+                _ => "key",
+            };
+            json!({
+                "type": "credential",
+                "id": e.get("id").cloned().unwrap_or(Value::Null),
+                "label": e.get("label").and_then(|v| v.as_str()).unwrap_or(""),
+                "method": method,
+            })
+        })
+        .collect();
+    Some(json!({"id": id, "name": name, "methods": methods, "connections": connections}))
+}
+
+fn integration_not_found(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "IntegrationNotFoundError",
+            &format!("Integration not found: {id}"),
+            vec![("integrationID", json!(id))],
+        ),
+    )
+}
+
+fn integration_attempt_not_found(integration_id: &str, attempt_id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "IntegrationAttemptNotFoundError",
+            &format!("Integration attempt not found: {attempt_id}"),
+            vec![("integrationID", json!(integration_id)), ("attemptID", json!(attempt_id))],
+        ),
+    )
+}
+
+fn attempt_times(entry: &Value) -> Value {
+    json!({"created": entry.get("created").cloned().unwrap_or(json!(0)), "expires": entry.get("expires").cloned().unwrap_or(json!(0))})
+}
+
+fn new_attempt(integration_id: &str, kind: &str, method_id: &str, label: &str) -> Value {
+    let now = crate::types::now_ms();
+    let entry = json!({
+        "integrationID": integration_id,
+        "attemptID": crate::types::gen_id("attempt"),
+        "kind": kind,
+        "methodID": method_id,
+        "label": label,
+        "status": "pending",
+        "created": now,
+        "expires": now + 600_000,
+    });
+    lock_integration_attempts().push(entry.clone());
+    entry
+}
+
+fn find_attempt<'a>(guard: &'a [Value], integration_id: &str, attempt_id: &str, kind: &str) -> Option<&'a Value> {
+    guard.iter().find(|e| {
+        e.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id)
+            && e.get("attemptID").and_then(|v| v.as_str()) == Some(attempt_id)
+            && e.get("kind").and_then(|v| v.as_str()) == Some(kind)
+    })
+}
+
+async fn integration_list(State(s): State<crate::AppState>) -> Json<Value> {
+    let data: Vec<Value> = ["openrouter", "opencode"]
+        .iter()
+        .filter_map(|id| integration_info(&s.directory, id))
+        .collect();
+    Json(located(&s.directory, json!(data)))
+}
+
+async fn integration_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match integration_info(&s.directory, &id) {
+        Some(info) => Json(located(&s.directory, info)).into_response(),
+        None => integration_not_found(&id),
+    }
+}
+
+async fn integration_wellknown(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let url = parsed.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+    let valid = (url.starts_with("https://") && url.len() > 8) || (url.starts_with("http://") && url.len() > 7);
+    if !valid {
+        return bad_request("url is required and must be an http(s) URL").into_response();
+    }
+    if provider_use_denied(&s.directory, "*") {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                "Policy denied provider.use for wellknown integration",
+                vec![("kind", json!("integration_policy"))],
+            ),
+        )
+        .into_response();
+    }
+    WELLKNOWN_URLS.lock().unwrap_or_else(|e| e.into_inner()).push(url);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn integration_connect_external(
+    State(s): State<crate::AppState>,
+    Path(integration_id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
+        return resp;
+    }
+    if known_integration(&integration_id).is_none() {
+        return integration_not_found(&integration_id);
+    }
+    let parsed = body_json(&body);
+    let Some(method_id) = parsed.get("methodID").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) else {
+        return bad_request("methodID is required and must be a non-empty string").into_response();
+    };
+    let method_id = method_id.to_owned();
+    let label = parsed.get("label").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let entry = json!({
+        "id": crate::types::gen_id("cred"),
+        "integrationID": integration_id.clone(),
+        "label": label,
+        "active": true,
+        "value": {"type": "external", "methodID": method_id},
+    });
+    {
+        let mut guard = lock_credentials();
+        for existing in guard.iter_mut() {
+            if existing.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()) {
+                if let Some(obj) = existing.as_object_mut() {
+                    obj.insert("active".to_string(), Value::Bool(false));
+                }
+            }
+        }
+        guard.push(entry);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn integration_oauth_begin(
+    State(s): State<crate::AppState>,
+    Path(integration_id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
+        return resp;
+    }
+    if known_integration(&integration_id).is_none() {
+        return integration_not_found(&integration_id);
+    }
+    let parsed = body_json(&body);
+    let Some(method_id) = parsed.get("methodID").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) else {
+        return bad_request("methodID is required and must be a non-empty string").into_response();
+    };
+    let label = parsed.get("label").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let entry = new_attempt(&integration_id, "oauth", method_id, &label);
+    let data = json!({
+        "attemptID": entry.get("attemptID").cloned().unwrap_or(Value::Null),
+        "url": "",
+        "instructions": "Complete sign-in, then poll status or call complete.",
+        "mode": "auto",
+        "time": attempt_times(&entry),
+    });
+    Json(located(&s.directory, data)).into_response()
+}
+
+async fn integration_oauth_status(
+    State(s): State<crate::AppState>,
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if known_integration(&integration_id).is_none() {
+        return integration_not_found(&integration_id);
+    }
+    let guard = lock_integration_attempts();
+    match find_attempt(&guard, &integration_id, &attempt_id, "oauth") {
+        Some(entry) => {
+            let status = entry.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+            let data = if status == "complete" {
+                json!({"status": "complete", "time": attempt_times(entry)})
+            } else {
+                json!({"status": "pending", "time": attempt_times(entry)})
+            };
+            Json(located(&s.directory, data)).into_response()
+        }
+        None => integration_attempt_not_found(&integration_id, &attempt_id),
+    }
+}
+
+async fn integration_oauth_complete(
+    State(s): State<crate::AppState>,
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+    _body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if known_integration(&integration_id).is_none() {
+        return integration_not_found(&integration_id);
+    }
+    let mut guard = lock_integration_attempts();
+    let Some(index) = guard.iter().position(|e| {
+        e.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str())
+            && e.get("attemptID").and_then(|v| v.as_str()) == Some(attempt_id.as_str())
+            && e.get("kind").and_then(|v| v.as_str()) == Some("oauth")
+    }) else {
+        return integration_attempt_not_found(&integration_id, &attempt_id);
+    };
+    if let Some(obj) = guard[index].as_object_mut() {
+        obj.insert("status".to_string(), json!("complete"));
+    }
+    let label = guard[index].get("label").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    drop(guard);
+    let entry = json!({
+        "id": crate::types::gen_id("cred"),
+        "integrationID": integration_id.clone(),
+        "label": label,
+        "active": true,
+        "value": {"type": "oauth"},
+    });
+    {
+        let mut creds = lock_credentials();
+        for existing in creds.iter_mut() {
+            if existing.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()) {
+                if let Some(obj) = existing.as_object_mut() {
+                    obj.insert("active".to_string(), Value::Bool(false));
+                }
+            }
+        }
+        creds.push(entry);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn integration_oauth_cancel(
+    State(s): State<crate::AppState>,
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if known_integration(&integration_id).is_none() {
+        return integration_not_found(&integration_id);
+    }
+    let mut guard = lock_integration_attempts();
+    let before = guard.len();
+    guard.retain(|e| {
+        !(e.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str())
+            && e.get("attemptID").and_then(|v| v.as_str()) == Some(attempt_id.as_str())
+            && e.get("kind").and_then(|v| v.as_str()) == Some("oauth"))
+    });
+    if guard.len() == before {
+        return integration_attempt_not_found(&integration_id, &attempt_id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn integration_command_begin(
+    State(s): State<crate::AppState>,
+    Path(integration_id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
+        return resp;
+    }
+    if known_integration(&integration_id).is_none() {
+        return integration_not_found(&integration_id);
+    }
+    let parsed = body_json(&body);
+    let Some(method_id) = parsed.get("methodID").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) else {
+        return bad_request("methodID is required and must be a non-empty string").into_response();
+    };
+    let label = parsed.get("label").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let entry = new_attempt(&integration_id, "command", method_id, &label);
+    let data = json!({
+        "attemptID": entry.get("attemptID").cloned().unwrap_or(Value::Null),
+        "time": attempt_times(&entry),
+    });
+    Json(located(&s.directory, data)).into_response()
+}
+
+async fn integration_command_status(
+    State(s): State<crate::AppState>,
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if known_integration(&integration_id).is_none() {
+        return integration_not_found(&integration_id);
+    }
+    let guard = lock_integration_attempts();
+    match find_attempt(&guard, &integration_id, &attempt_id, "command") {
+        Some(entry) => {
+            let status = entry.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+            let data = if status == "complete" {
+                json!({"status": "complete", "time": attempt_times(entry)})
+            } else {
+                json!({"status": "pending", "time": attempt_times(entry)})
+            };
+            Json(located(&s.directory, data)).into_response()
+        }
+        None => integration_attempt_not_found(&integration_id, &attempt_id),
+    }
+}
+
+async fn integration_command_cancel(
+    State(s): State<crate::AppState>,
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if known_integration(&integration_id).is_none() {
+        return integration_not_found(&integration_id);
+    }
+    let mut guard = lock_integration_attempts();
+    let before = guard.len();
+    guard.retain(|e| {
+        !(e.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str())
+            && e.get("attemptID").and_then(|v| v.as_str()) == Some(attempt_id.as_str())
+            && e.get("kind").and_then(|v| v.as_str()) == Some("command"))
+    });
+    if guard.len() == before {
+        return integration_attempt_not_found(&integration_id, &attempt_id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn shell_info(entry: &Value) -> Value {
     let mut out = entry.clone();
     if let Some(obj) = out.as_object_mut() {
@@ -5827,20 +6604,94 @@ async fn push_session_remove(Path(session_id): Path<String>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn space_subscribe(body: axum::body::Bytes) -> impl IntoResponse {
-    let parsed = body_json(&body);
-    if parsed.get("stream").and_then(|v| v.as_str()).is_none() || parsed.get("spaces").and_then(|v| v.as_array()).is_none() {
-        return bad_request("stream (string) and spaces (array) are required").into_response();
-    }
-    StatusCode::NO_CONTENT.into_response()
+fn space_stream_not_found() -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(crate::types::err_body("InvalidRequestError", "stream_not_found", vec![("kind", json!("stream_not_found")), ("field", json!("stream"))])),
+    ).into_response()
 }
 
-async fn space_unsubscribe(body: axum::body::Bytes) -> impl IntoResponse {
+async fn space_write(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
-    if parsed.get("stream").and_then(|v| v.as_str()).is_none() || parsed.get("spaces").and_then(|v| v.as_array()).is_none() {
-        return bad_request("stream (string) and spaces (array) are required").into_response();
+    let Some(changes) = parsed.get("changes").and_then(|v| v.as_array()) else {
+        return bad_request("changes (array) is required").into_response();
+    };
+    let mut batch: Vec<crate::space::WriteChange> = Vec::new();
+    for c in changes {
+        let (Some(space), Some(key)) = (c.get("space").and_then(|v| v.as_str()), c.get("key").and_then(|v| v.as_str())) else {
+            return bad_request("each change requires space and key").into_response();
+        };
+        let value = match c.get("value") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())),
+        };
+        batch.push(crate::space::WriteChange::new(space, key, value));
     }
-    StatusCode::NO_CONTENT.into_response()
+    match s.space_store.write_batch(&batch) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e).into_response(),
+    }
+}
+
+async fn space_sync(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let Some(spaces) = parsed.get("spaces").and_then(|v| v.as_array()) else {
+        return bad_request("spaces (array) is required").into_response();
+    };
+    let mut reqs: Vec<crate::space::SyncRequest> = Vec::new();
+    for sp in spaces {
+        let Some(name) = sp.get("space").and_then(|v| v.as_str()) else {
+            return bad_request("each space requires a name").into_response();
+        };
+        reqs.push(crate::space::SyncRequest { space: name.to_string(), cursor: sp.get("cursor").and_then(|v| v.as_str()).map(|x| x.to_string()) });
+    }
+    match s.space_store.sync_spaces(&reqs) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(&e).into_response(),
+    }
+}
+
+async fn space_reset(State(s): State<crate::AppState>) -> impl IntoResponse {
+    s.space_store.reset();
+    StatusCode::NO_CONTENT
+}
+
+async fn space_subscribe(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let Some(stream) = parsed.get("stream").and_then(|v| v.as_str()) else {
+        return bad_request("stream (string) and spaces (array) are required").into_response();
+    };
+    let Some(spaces) = parsed.get("spaces").and_then(|v| v.as_array()) else {
+        return bad_request("stream (string) and spaces (array) are required").into_response();
+    };
+    let mut reqs: Vec<crate::space::SubscribeRequest> = Vec::new();
+    for sp in spaces {
+        let Some(name) = sp.get("space").and_then(|v| v.as_str()) else {
+            return bad_request("each space requires a name and cursor").into_response();
+        };
+        reqs.push(crate::space::SubscribeRequest { space: name.to_string(), cursor: sp.get("cursor").and_then(|v| v.as_str()).unwrap_or("").to_string() });
+    }
+    match s.space_store.subscribe(stream, &reqs) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if e == crate::space::STREAM_NOT_FOUND => space_stream_not_found(),
+        Err(e) => bad_request(&e).into_response(),
+    }
+}
+
+async fn space_unsubscribe(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let Some(stream) = parsed.get("stream").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
+        return bad_request("stream (string) and spaces (array) are required").into_response();
+    };
+    let Some(spaces) = parsed.get("spaces").and_then(|v| v.as_array()) else {
+        return bad_request("stream (string) and spaces (array) are required").into_response();
+    };
+    let names: Vec<String> = spaces.iter().filter_map(|sp| sp.get("space").and_then(|v| v.as_str()).map(|x| x.to_string())).collect();
+    match s.space_store.unsubscribe(&stream, &names) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if e == crate::space::STREAM_NOT_FOUND => space_stream_not_found(),
+        Err(e) => bad_request(&e).into_response(),
+    }
 }
 
 pub fn router() -> Router<crate::AppState> {
@@ -5956,11 +6807,54 @@ pub fn router() -> Router<crate::AppState> {
             put(push_session_set).delete(push_session_remove),
         )
         .route("/api/experimental/push/settings", put(push_settings_set))
-        .route("/api/experimental/space/reset", post(no_content))
+        .route("/api/experimental/space/reset", post(space_reset))
+        .route("/api/experimental/space/write", post(space_write))
+        .route("/api/experimental/space/sync", post(space_sync))
         .route("/api/experimental/space/subscribe", post(space_subscribe))
         .route("/api/experimental/space/unsubscribe", post(space_unsubscribe))
-        .route("/api/integration", get(accept_list))
+        .route(
+            "/api/experimental/persistent-pty",
+            get(persistent_list_all).post(persistent_create_no_session),
+        )
+        .route("/api/experimental/persistent-pty/shutdown", post(persistent_shutdown))
+        .route("/api/experimental/persistent-pty/handoff", post(persistent_handoff))
+        .route(
+            "/api/experimental/persistent-pty/{ptyID}",
+            get(persistent_get).put(persistent_update).delete(persistent_delete),
+        )
+        .route("/api/experimental/persistent-pty/{ptyID}/snapshot", get(persistent_snapshot))
+        .route(
+            "/api/experimental/persistent-pty/{ptyID}/connect-token",
+            post(persistent_connect_token),
+        )
+        .route("/api/experimental/persistent-pty/{ptyID}/connect", get(persistent_connect))
+        .route(
+            "/api/experimental/session/{sessionID}/terminal",
+            get(persistent_list_session).post(persistent_create_session),
+        )
+        .route("/api/experimental/session/{sessionID}/terminal/read", get(persistent_read))
+        .route("/api/integration", get(integration_list))
+        .route("/api/integration/{integrationID}", get(integration_get))
+        .route("/api/experimental/integration/wellknown", post(integration_wellknown))
         .route("/api/integration/{integrationID}/connect/key", post(integration_connect_key))
+        .route(
+            "/api/integration/{integrationID}/connect/external",
+            post(integration_connect_external),
+        )
+        .route("/api/integration/{integrationID}/connect/oauth", post(integration_oauth_begin))
+        .route(
+            "/api/integration/{integrationID}/connect/oauth/{attemptID}",
+            get(integration_oauth_status).delete(integration_oauth_cancel),
+        )
+        .route(
+            "/api/integration/{integrationID}/connect/oauth/{attemptID}/complete",
+            post(integration_oauth_complete),
+        )
+        .route("/api/integration/{integrationID}/connect/command", post(integration_command_begin))
+        .route(
+            "/api/integration/{integrationID}/connect/command/{attemptID}",
+            get(integration_command_status).delete(integration_command_cancel),
+        )
         .route("/api/debug/location", get(debug_locations).delete(accept_empty))
         .route("/api/debug/heap-dump", post(heap_dump))
 }

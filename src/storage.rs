@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
 
-const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated, parent_id, location_json, metadata_json, permissions_json, time_archived";
+const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated, parent_id, location_json, metadata_json, permissions_json, time_archived, revert_json";
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -61,6 +61,12 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }
     if let Some(ta) = time_archived {
         v["time"]["archived"] = Value::from(ta);
+    }
+    // `revert` is an allowed `Session.Info` key; emit it only when set.
+    if let Some(revert) = parse(15) {
+        if !revert.is_null() {
+            v["revert"] = revert;
+        }
     }
     Ok(v)
 }
@@ -657,9 +663,9 @@ fn sanitize_export(data: &mut Value) {
 
 fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-         ON CONFLICT(id) DO UPDATE SET agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived",
+        "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived,revert_json)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+         ON CONFLICT(id) DO UPDATE SET agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json)",
         rusqlite::params![
             s.get("id").and_then(|v| v.as_str()),
             s.get("projectID").and_then(|v| v.as_str()),
@@ -676,6 +682,9 @@ fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
             s.get("metadata").map(|v| v.to_string()),
             s.get("permissions").map(|v| v.to_string()),
             s.pointer("/time/archived").and_then(|v| v.as_i64()),
+            // Absent/null `revert` leaves any stored revert state intact
+            // (COALESCE above); clearing is `Db::set_revert(None)`.
+            s.get("revert").filter(|v| !v.is_null()).map(|v| v.to_string()),
         ],
     )
 }
@@ -709,10 +718,13 @@ impl Db {
              CREATE TABLE IF NOT EXISTS sessions (
                id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT,
                model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}',
-               time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER);
+               time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT);
              CREATE TABLE IF NOT EXISTS messages (
                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER);
              CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, time_created);
+             CREATE TABLE IF NOT EXISTS inbox_items (
+               id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_id, time_created);
              CREATE TABLE IF NOT EXISTS events (
                seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);",
         )?;
@@ -724,6 +736,7 @@ impl Db {
             "metadata_json TEXT",
             "permissions_json TEXT",
             "time_archived INTEGER",
+            "revert_json TEXT",
         ] {
             let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
         }
@@ -742,8 +755,11 @@ impl Db {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
             "PRAGMA busy_timeout=5000;
-             CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT, model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}', time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER);
+             CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT, model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}', time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT);
              CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER);
+             CREATE INDEX idx_messages_session ON messages(session_id, time_created);
+             CREATE TABLE inbox_items (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
+             CREATE INDEX idx_inbox_session ON inbox_items(session_id, time_created);
              CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);",
         )?;
         // Migration guard (see `open`): stamp fresh DBs (version 0) as v1;
@@ -960,10 +976,98 @@ impl Db {
         Ok(())
     }
 
+    /// Set or clear a session's revert state (`Session.Info.revert`).
+    /// `None` (or a null value) clears it, so `session_from_row` omits the
+    /// key entirely; a missing session is a no-op like `set_archived`.
+    pub fn set_revert(&self, session_id: &str, revert: Option<&Value>) -> anyhow::Result<()> {
+        let stored = revert.filter(|v| !v.is_null()).map(|v| v.to_string());
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE sessions SET revert_json = ?1 WHERE id = ?2",
+            rusqlite::params![stored, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Insert (or replace, resetting `consumed`) one inbox item from its
+    /// wire shape: `id`, `sessionID`, `type` (-> `kind`), `payload`,
+    /// `delivery`, `time.created` (defaults to now when absent).
+    pub fn insert_inbox(&self, item: &Value) -> anyhow::Result<()> {
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("inbox item missing string `id`"))?;
+        let session_id = item
+            .get("sessionID")
+            .or_else(|| item.get("session_id"))
+            .and_then(|v| v.as_str())
+            .filter(|session_id| !session_id.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("inbox item missing string `sessionID`"))?;
+        let kind = item.get("type").or_else(|| item.get("kind")).and_then(|v| v.as_str());
+        let payload = item.get("payload").map(|v| v.to_string());
+        let delivery = item.get("delivery").and_then(|v| v.as_str());
+        let created = item
+            .pointer("/time/created")
+            .and_then(|v| v.as_i64())
+            .or_else(|| item.get("time_created").and_then(|v| v.as_i64()))
+            .or_else(|| item.get("created").and_then(|v| v.as_i64()))
+            .unwrap_or_else(now_ms);
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO inbox_items(id, session_id, kind, payload_json, delivery, time_created, consumed) VALUES(?1,?2,?3,?4,?5,?6,0)",
+            rusqlite::params![id, session_id, kind, payload, delivery, created],
+        )?;
+        Ok(())
+    }
+
+    /// Pending (unconsumed) inbox items for `session_id`, oldest first.
+    /// Wire shape: `{"id", "sessionID", "type", "payload", "delivery",
+    /// "time": {"created"}}` (`type` is the stored `kind`).
+    pub fn list_inbox(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT id, session_id, kind, payload_json, delivery, time_created FROM inbox_items \
+             WHERE session_id = ?1 AND COALESCE(consumed, 0) = 0 ORDER BY time_created ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([session_id], |r| {
+            let id: Option<String> = r.get(0)?;
+            let session_id: Option<String> = r.get(1)?;
+            let kind: Option<String> = r.get(2)?;
+            let payload: Value = r
+                .get::<_, Option<String>>(3)?
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or(Value::Null);
+            let delivery: Option<String> = r.get(4)?;
+            let created: i64 = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
+            Ok(serde_json::json!({
+                "id": id, "sessionID": session_id, "type": kind, "payload": payload,
+                "delivery": delivery, "time": {"created": created}
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Delete an inbox item by id; `Ok(true)` iff a row was removed.
+    pub fn delete_inbox(&self, id: &str) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute("DELETE FROM inbox_items WHERE id = ?1", [id])?;
+        Ok(n > 0)
+    }
+
+    /// Mark an inbox item consumed, so `list_inbox` no longer returns it.
+    /// Unknown ids are a no-op.
+    pub fn mark_inbox_consumed(&self, id: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("UPDATE inbox_items SET consumed = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         c.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
+        c.execute("DELETE FROM inbox_items WHERE session_id=?1", [id])?;
         Ok(())
     }
 
@@ -1346,10 +1450,11 @@ mod tests {
         walked.extend(page3.iter().cloned());
         assert_eq!(walked, durable);
         // Past the end, and a zero limit, are empty pages.
-        assert!(db
-            .list_messages_durable_page("ses_1", 4, None, Some(last_rowid(&page3)))
-            .unwrap()
-            .is_empty());
+        assert!(
+            db.list_messages_durable_page("ses_1", 4, None, Some(last_rowid(&page3)))
+                .unwrap()
+                .is_empty()
+        );
         assert!(db.list_messages_durable_page("ses_1", 0, None, None).unwrap().is_empty());
         assert!(db.list_messages_durable_page("missing", 3, None, None).unwrap().is_empty());
 
@@ -1360,10 +1465,11 @@ mod tests {
             durable[3..6]
         );
         let msg0_rowid = db.message_rowid_by_id("ses_1", "msg_0").unwrap().unwrap();
-        assert!(db
-            .list_messages_durable_page("ses_1", 3, Some(msg0_rowid), None)
-            .unwrap()
-            .is_empty());
+        assert!(
+            db.list_messages_durable_page("ses_1", 3, Some(msg0_rowid), None)
+                .unwrap()
+                .is_empty()
+        );
 
         // Both cursors bound a window: exclusive on both ends, ASC.
         let msg2_rowid = db.message_rowid_by_id("ses_1", "msg_2").unwrap().unwrap();
@@ -1765,5 +1871,137 @@ mod tests {
         // Redaction happens on the exported copy only.
         assert_eq!(db.export_session("ses_1").unwrap().expect("session exists"), plain);
         assert!(db.export_session_sanitized("missing", true).unwrap().is_none());
+    }
+
+    #[test]
+    fn inbox_roundtrip() {
+        let db = Db::in_memory().unwrap();
+        db.insert_inbox(&serde_json::json!({
+            "id": "inbox_2", "sessionID": "ses_1", "type": "compaction",
+            "payload": {"summary": "s"}, "delivery": "queue", "time": {"created": 200},
+        }))
+        .unwrap();
+        db.insert_inbox(&serde_json::json!({
+            "id": "inbox_1", "sessionID": "ses_1", "type": "user",
+            "payload": {"text": "hi"}, "delivery": "steer", "time": {"created": 100},
+        }))
+        .unwrap();
+        db.insert_inbox(&serde_json::json!({
+            "id": "inbox_other", "sessionID": "ses_2", "type": "user",
+            "payload": {"text": "other"}, "delivery": "steer", "time": {"created": 50},
+        }))
+        .unwrap();
+
+        // Pending only, oldest first, in the wire shape session.rs expects
+        // (`type` is the stored `kind`).
+        assert_eq!(
+            db.list_inbox("ses_1").unwrap(),
+            vec![
+                serde_json::json!({
+                    "id": "inbox_1", "sessionID": "ses_1", "type": "user",
+                    "payload": {"text": "hi"}, "delivery": "steer", "time": {"created": 100},
+                }),
+                serde_json::json!({
+                    "id": "inbox_2", "sessionID": "ses_1", "type": "compaction",
+                    "payload": {"summary": "s"}, "delivery": "queue", "time": {"created": 200},
+                }),
+            ]
+        );
+        assert_eq!(db.list_inbox("ses_2").unwrap().len(), 1);
+        assert!(db.list_inbox("missing").unwrap().is_empty());
+
+        // Consumed items leave the pending list; unknown ids are no-ops.
+        db.mark_inbox_consumed("inbox_1").unwrap();
+        db.mark_inbox_consumed("inbox_missing").unwrap();
+        let listed = db.list_inbox("ses_1").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], "inbox_2");
+
+        assert!(db.delete_inbox("inbox_2").unwrap());
+        assert!(!db.delete_inbox("inbox_2").unwrap());
+        assert!(db.list_inbox("ses_1").unwrap().is_empty());
+        assert_eq!(db.list_inbox("ses_2").unwrap().len(), 1);
+
+        // `id` and `sessionID` are required.
+        assert!(db.insert_inbox(&serde_json::json!({"sessionID": "ses_1"})).is_err());
+        assert!(db.insert_inbox(&serde_json::json!({"id": "inbox_x"})).is_err());
+    }
+
+    #[test]
+    fn revert_roundtrip() {
+        let db = Db::in_memory().unwrap();
+        db.upsert_session(&sample_session("ses_1", 100)).unwrap();
+        // No revert stored yet: the `session_from_row` shape omits the key.
+        assert!(db.get_session("ses_1").unwrap().expect("session exists").get("revert").is_none());
+
+        let revert = serde_json::json!({
+            "messageID": "msg_1", "snapshot": "snap1",
+            "files": [{"file": "a.txt", "patch": "p"}],
+        });
+        db.set_revert("ses_1", Some(&revert)).unwrap();
+        let got = db.get_session("ses_1").unwrap().expect("session exists");
+        assert_eq!(got["revert"], revert);
+        // Same `session_from_row` shape via list and export.
+        assert_eq!(db.list_sessions().unwrap()[0]["revert"], revert);
+        assert_eq!(
+            db.export_session("ses_1").unwrap().expect("session exists")["info"]["revert"],
+            revert
+        );
+
+        // A plain upsert without `revert` preserves the stored state; an
+        // upsert carrying `revert` replaces it.
+        db.upsert_session(&sample_session("ses_1", 100)).unwrap();
+        assert_eq!(db.get_session("ses_1").unwrap().expect("session exists")["revert"], revert);
+        let mut with_revert = sample_session("ses_1", 100);
+        with_revert["revert"] = serde_json::json!({"messageID": "msg_2"});
+        db.upsert_session(&with_revert).unwrap();
+        assert_eq!(
+            db.get_session("ses_1").unwrap().expect("session exists")["revert"],
+            serde_json::json!({"messageID": "msg_2"})
+        );
+
+        // Clearing (None or null) drops the key entirely again.
+        db.set_revert("ses_1", Some(&revert)).unwrap();
+        db.set_revert("ses_1", None).unwrap();
+        assert!(db.get_session("ses_1").unwrap().expect("session exists").get("revert").is_none());
+        db.set_revert("ses_1", Some(&revert)).unwrap();
+        let null = Value::Null;
+        db.set_revert("ses_1", Some(&null)).unwrap();
+        assert!(db.get_session("ses_1").unwrap().expect("session exists").get("revert").is_none());
+    }
+
+    #[test]
+    fn open_migrates_pre_revert_schema() {
+        let path = std::env::temp_dir().join(format!("opencode-storage-migration-{}-{}.db", std::process::id(), now_ms()));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        // A pre-`revert_json`/`inbox_items` database, as created by an
+        // older binary.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, \
+                 agent TEXT, model_json TEXT, title TEXT, cost REAL DEFAULT 0, \
+                 tokens_json TEXT DEFAULT '{}', time_created INTEGER, time_updated INTEGER, parent_id TEXT); \
+                 INSERT INTO sessions(id, title, time_created, time_updated) VALUES('ses_1', 'old', 100, 110);",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let revert = serde_json::json!({"messageID": "msg_1"});
+        db.set_revert("ses_1", Some(&revert)).unwrap();
+        assert_eq!(db.get_session("ses_1").unwrap().expect("migrated session")["revert"], revert);
+        db.insert_inbox(&serde_json::json!({
+            "id": "inbox_1", "sessionID": "ses_1", "type": "user",
+            "payload": {"text": "hi"}, "delivery": "steer", "time": {"created": 100},
+        }))
+        .unwrap();
+        assert_eq!(db.list_inbox("ses_1").unwrap().len(), 1);
+        drop(db);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

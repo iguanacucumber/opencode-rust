@@ -6,6 +6,7 @@ mod providers;
 mod pty_ws;
 mod routes_misc;
 mod session;
+mod space;
 mod storage;
 mod tools;
 mod types;
@@ -44,6 +45,9 @@ pub struct AppState {
     /// catalog per request).
     pub models_json: Arc<std::sync::RwLock<String>>,
     pub pty_hub: Arc<pty_ws::PtyHub>,
+    pub pty_tickets: Arc<pty_ws::TicketStore>,
+    pub pty_persistent: Arc<pty_ws::PersistentPtyHub>,
+    pub space_store: Arc<space::SpaceStore>,
 }
 
 fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
@@ -71,11 +75,55 @@ fn hostname() -> String {
         .unwrap_or_else(|_| "localhost".into())
 }
 
-async fn location(State(s): State<AppState>) -> Json<Value> {
+
+/// Percent-decode without `+` handling (header values use encodeURIComponent).
+fn percent_decode_or_raw(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Location resolution precedence (upstream location.ts): non-empty
+/// `location[directory]` query > `x-opencode-directory` header > server dir.
+fn request_dir(s: &AppState, pairs: &[(String, String)], headers: &axum::http::HeaderMap) -> String {
+    if query_one(pairs, "location[directory]").is_some_and(|v| !v.is_empty()) {
+        return config::resolve_location_dir(&s.directory, pairs);
+    }
+    if let Some(h) = headers.get("x-opencode-directory").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
+        let decoded = percent_decode_or_raw(h);
+        return config::resolve_location_dir(&s.directory, &[("location[directory]".to_string(), decoded)]);
+    }
+    s.directory.clone()
+}
+
+fn loc_gate(dir: &str) -> Option<axum::response::Response> {
+    config::location_error(dir).map(|v| (StatusCode::NOT_FOUND, Json(v)).into_response())
+}
+
+async fn location(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = request_dir(&s, &pairs, &headers);
+    if let Some(g) = loc_gate(&dir) { return g; }
     Json(json!({
-        "directory": s.directory,
-        "project": {"id":"global","directory":s.directory,"canonical":s.directory}
-    }))
+        "directory": dir,
+        "project": {"id":"global","directory":dir,"canonical":dir}
+    })).into_response()
 }
 
 async fn location_reload(State(_s): State<AppState>) -> impl IntoResponse {
@@ -131,11 +179,16 @@ fn query_one(pairs: &[(String, String)], key: &str) -> Option<String> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
-async fn list_models(State(s): State<AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> impl IntoResponse {
+async fn list_models(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
     let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
     let types = query_vals(&pairs, "types");
-    let loc_dir = query_one(&pairs, "location[directory]");
-    let dir = loc_dir.as_deref().unwrap_or(&s.directory);
+    let dir_holder = request_dir(&s, &pairs, &headers);
+    let dir = dir_holder.as_str();
+    if let Some(g) = loc_gate(dir) { return g; }
     if types.is_empty() && dir == s.directory {
         // Pre-serialized cache: per-request cost is a memcpy of the body.
         let body = s.models_json.read().map(|g| g.clone()).unwrap_or_default();
@@ -160,21 +213,43 @@ async fn list_models(State(s): State<AppState>, axum::extract::RawQuery(raw): ax
     located(dir, models).into_response()
 }
 
-async fn default_model(State(s): State<AppState>) -> Json<Value> {
+async fn default_model(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = request_dir(&s, &pairs, &headers);
+    if let Some(g) = loc_gate(&dir) { return g; }
     let (pid, mid) = s.engine.default_model();
     match s.registry.model(&pid, &mid) {
-        Some(m) => located(&s.directory, m),
-        None => located(&s.directory, s.registry.models_snapshot().first().cloned()),
+        Some(m) => located(&dir, m).into_response(),
+        None => located(&dir, s.registry.models_snapshot().first().cloned()).into_response(),
     }
 }
 
-async fn list_providers(State(s): State<AppState>) -> Json<Value> {
-    located(&s.directory, s.registry.infos.clone())
+async fn list_providers(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = request_dir(&s, &pairs, &headers);
+    if let Some(g) = loc_gate(&dir) { return g; }
+    located(&dir, s.registry.infos.clone()).into_response()
 }
 
-async fn get_provider(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+async fn get_provider(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = request_dir(&s, &pairs, &headers);
+    if let Some(g) = loc_gate(&dir) { return g; }
     match s.registry.infos.iter().find(|p| p.id == id) {
-        Some(p) => located(&s.directory, p.clone()).into_response(),
+        Some(p) => located(&dir, p.clone()).into_response(),
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({"_tag":"ProviderNotFoundError","providerID":id,"message":format!("provider not found: {id}")})),
@@ -186,35 +261,87 @@ async fn get_provider(State(s): State<AppState>, Path(id): Path<String>) -> impl
 async fn get_config(
     State(s): State<AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> Json<Value> {
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
     let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
-    let dir = query_one(&pairs, "location[directory]").unwrap_or_else(|| s.directory.clone());
-    Json(Value::Array(config::config_documents(&dir)))
+    let dir = request_dir(&s, &pairs, &headers);
+    if let Some(g) = loc_gate(&dir) { return g; }
+    Json(Value::Array(config::config_documents(&dir))).into_response()
 }
 
-async fn list_agents(State(s): State<AppState>) -> Json<Value> {
-    located(&s.directory, config::discover_agents(&s.directory))
+
+/// Agents for a location dir, with the server (global) directory's config
+/// `permissions` rules overlaid (upstream: instance config applies to every
+/// location; per-location config would merge on top in discovery).
+fn agents_for_dir(s: &AppState, dir: &str) -> Vec<Value> {
+    let mut agents = config::discover_agents(dir);
+    if dir != s.directory {
+        let cfg = config::load(&s.directory);
+        let mut rules: Vec<Value> = Vec::new();
+        for key in ["permissions", "permission"] {
+            if let Some(arr) = cfg.raw.get(key).and_then(|v| v.as_array()) {
+                rules.extend(arr.iter().cloned());
+            }
+        }
+        if !rules.is_empty() {
+            for agent in agents.iter_mut() {
+                let perms = agent.get_mut("permissions").and_then(|v| v.as_array_mut());
+                if let Some(perms) = perms {
+                    for rule in &rules {
+                        if !perms.contains(rule) { perms.push(rule.clone()); }
+                    }
+                }
+            }
+        }
+    }
+    agents
 }
 
-async fn get_agent(State(s): State<AppState>, Path(id): Path<String>) -> Json<Value> {
-    let all = list_agents(State(s.clone())).await;
-    let arr = all.0.get("data").cloned().unwrap_or(json!([]));
-    let found = arr.as_array().and_then(|a| {
-        a.iter()
-            .find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-            .cloned()
-    });
-    Json(json!({"location":{"directory":s.directory},"data":found}))
-}
-
-async fn list_commands(State(s): State<AppState>) -> Json<Value> {
-    located(&s.directory, json!([{"name":"init","description":"guided AGENTS.md setup"}]))
-}
-
-async fn list_skills(State(s): State<AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> Json<Value> {
+async fn list_agents(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
     let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
-    let dir = query_one(&pairs, "location[directory]").unwrap_or_else(|| s.directory.clone());
-    located(&dir, config::discover_skills(&dir))
+    let dir = request_dir(&s, &pairs, &headers);
+    if let Some(g) = loc_gate(&dir) { return g; }
+    located(&dir, agents_for_dir(&s, &dir)).into_response()
+}
+
+async fn get_agent(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = request_dir(&s, &pairs, &headers);
+    if let Some(g) = loc_gate(&dir) { return g; }
+    let all = agents_for_dir(&s, &dir);
+    let found = all.iter().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())).cloned();
+    Json(json!({"location":{"directory":dir},"data":found})).into_response()
+}
+
+async fn list_commands(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = request_dir(&s, &pairs, &headers);
+    if let Some(g) = loc_gate(&dir) { return g; }
+    located(&dir, json!([{"name":"init","description":"guided AGENTS.md setup"}])).into_response()
+}
+
+async fn list_skills(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = request_dir(&s, &pairs, &headers);
+    if let Some(g) = loc_gate(&dir) { return g; }
+    located(&dir, config::discover_skills(&dir)).into_response()
 }
 
 async fn skill_file_route(State(s): State<AppState>, Path((skill_id, rel)): Path<(String, String)>) -> impl IntoResponse {
@@ -313,6 +440,18 @@ async fn delete_session(State(s): State<AppState>, Path(id): Path<String>) -> im
 }
 
 async fn patch_session(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    // Title generation (empty title) resolves the session location upstream;
+    // a deleted session directory surfaces LocationNotFoundError there.
+    if body.get("title").and_then(|v| v.as_str()) == Some("") {
+        if let Some(info) = s.engine.get(&id) {
+            let loc = info.pointer("/location/directory").and_then(|v| v.as_str())
+                .or_else(|| info.get("directory").and_then(|v| v.as_str()))
+                .unwrap_or(&s.directory);
+            if let Some(err) = config::location_error(loc) {
+                return (StatusCode::NOT_FOUND, Json(err)).into_response();
+            }
+        }
+    }
     match s.engine.patch_session(&id, &body) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(session::SessionError::NotFound(id)) => {
@@ -322,6 +461,36 @@ async fn patch_session(State(s): State<AppState>, Path(id): Path<String>, Json(b
     }
 }
 
+
+
+async fn session_revert_stage(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let Some(message_id) = body.get("messageID").and_then(|v| v.as_str()).map(|x| x.to_string()).filter(|x| !x.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("missing messageID"))).into_response();
+    };
+    match s.engine.stage_revert(&id, &message_id) {
+        Ok(revert) => Json(json!({"data": revert})).into_response(),
+        Err(session::SessionError::NotFound(sid)) => (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &sid))).into_response(),
+        Err(session::SessionError::MessageNotFound(mid)) => (StatusCode::NOT_FOUND, Json(json!({"_tag": "MessageNotFoundError", "sessionID": id, "messageID": mid, "message": format!("message not found: {mid}")}))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
+    }
+}
+
+async fn session_revert_clear(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match s.engine.clear_revert(&id) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(session::SessionError::NotFound(sid)) => (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &sid))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
+    }
+}
+
+async fn session_revert_commit(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match s.engine.commit_revert(&id) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(session::SessionError::NotFound(sid)) => (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &sid))).into_response(),
+        Err(session::SessionError::MessageNotFound(mid)) => (StatusCode::NOT_FOUND, Json(json!({"_tag": "MessageNotFoundError", "sessionID": id, "messageID": mid, "message": format!("message not found: {mid}")}))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
+    }
+}
 
 async fn session_move(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
     let Some(directory) = body.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()).filter(|x| !x.trim().is_empty()) else {
@@ -340,6 +509,7 @@ async fn session_move(State(s): State<AppState>, Path(id): Path<String>, Json(bo
             StatusCode::BAD_REQUEST,
             Json(crate::types::invalid_request(&e.to_string())),
         ).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
     }
 }
 
@@ -391,13 +561,51 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
 
 async fn session_synthetic(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    match s.engine.add_synthetic(&id, text) {
-        Ok(msg) => Json(json!({"data": crate::types::message_wire(&msg)})).into_response(),
+    let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer").to_string();
+    match s.engine.add_synthetic(&id, text.clone()) {
+        Ok(msg) => {
+            let item_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let created = msg.pointer("/time/created").cloned().unwrap_or(json!(crate::types::now_ms()));
+            // deliver through inbox machinery so list/patch/cancel see it
+            let item = s.engine.enqueue(&id, "synthetic", json!({"text": text}), &delivery);
+            Json(json!({"data": {
+                "id": if item_id.is_empty() { item.id.clone() } else { item.id.clone() },
+                "sessionID": id,
+                "time": {"created": created},
+                "type": "synthetic",
+                "payload": {"text": text},
+                "delivery": delivery,
+            }})).into_response()
+        }
         Err(_) => (
             StatusCode::NOT_FOUND,
-            Json(json!({"_tag": "SessionNotFoundError", "sessionID": id})),
-        )
-            .into_response(),
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
+        ).into_response(),
+    }
+}
+
+async fn session_inbox_list(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !s.engine.exists(&id) {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
+    }
+    Json(json!({"data": s.engine.list_inbox(&id)})).into_response()
+}
+
+async fn session_inbox_patch(State(s): State<AppState>, Path((id, inbox_id)): Path<(String, String)>, Json(body): Json<Value>) -> impl IntoResponse {
+    let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer");
+    if s.engine.patch_inbox(&id, &inbox_id, delivery) {
+        let item = s.engine.list_inbox(&id).into_iter().find(|i| i.get("id").and_then(|v| v.as_str()) == Some(inbox_id.as_str()));
+        Json(json!({"data": item})).into_response()
+    } else {
+        (StatusCode::NOT_FOUND, Json(crate::types::err_body("InvalidRequestError", "inbox item not found", vec![]))).into_response()
+    }
+}
+
+async fn session_inbox_delete(State(s): State<AppState>, Path((id, inbox_id)): Path<(String, String)>) -> impl IntoResponse {
+    if s.engine.cancel_inbox(&id, &inbox_id) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::NOT_FOUND, Json(crate::types::err_body("InvalidRequestError", "inbox item not found", vec![]))).into_response()
     }
 }
 
@@ -428,7 +636,11 @@ async fn session_prompt(State(s): State<AppState>, Path(id): Path<String>, Json(
         }
     }
     let text = prompt_text(&body).await;
-    // V2 semantics: prompt enqueues an inbox item, returns immediately; execution async.
+    // V2 semantics: enqueue inbox item first (its id becomes the stored
+    // user message id), return it immediately; execution async.
+    let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer");
+    let item = s.engine.enqueue(&id, "user", json!({"text": text.clone()}), delivery);
+    let wire = item.to_wire();
     let engine = s.engine.clone();
     let sid = id.clone();
     let run_text = text.clone();
@@ -439,15 +651,7 @@ async fn session_prompt(State(s): State<AppState>, Path(id): Path<String>, Json(
                 .session_event("session.execution.failed", &sid, json!({"error": e.to_string()}));
         }
     });
-    Json(json!({"data": {
-        "id": crate::types::gen_id("msg"),
-        "sessionID": id,
-        "time": {"created": crate::types::now_ms()},
-        "type": "user",
-        "payload": {"text": text},
-        "delivery": "steer"
-    }}))
-    .into_response()
+    Json(json!({"data": wire})).into_response()
 }
 
 async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -621,6 +825,22 @@ async fn session_context_usage(State(s): State<AppState>, Path(id): Path<String>
         return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
     }
     Json(json!({"data": s.engine.context_usage(&id)})).into_response()
+}
+
+
+async fn session_view(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !s.engine.exists(&id) {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
+    }
+    let now = crate::types::now_ms();
+    if let Some(sess) = s.engine.sessions.lock().unwrap().get_mut(&id) {
+        sess.info["time"]["viewed"] = json!(now);
+    }
+    if let Ok(Some(mut info)) = s.engine.db.get_session(&id) {
+        info["time"]["viewed"] = json!(now);
+        s.engine.db.upsert_session(&info).ok();
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn session_messages(
@@ -868,31 +1088,20 @@ async fn main() -> anyhow::Result<()> {
         directory,
         models_json,
         pty_hub: Arc::new(pty_ws::PtyHub::default()),
+        pty_tickets: Arc::new(pty_ws::TicketStore::default()),
+        pty_persistent: Arc::new(pty_ws::PersistentPtyHub::default()),
+        space_store: Arc::new(space::SpaceStore::new()),
     };
 
-    // Background catalog refresh: listener binds immediately with the fallback
-    // catalog; live models.dev data swaps in when ready (config merge reapplied).
+    // Background catalog refresh loop: listener binds immediately with the
+    // fallback catalog; live models.dev data swaps in when ready (config
+    // merge reapplied each cycle, failures back off).
     {
         let reg = state.registry.clone();
         let cache = state.models_json.clone();
         let dir = state.directory.clone();
         tokio::spawn(async move {
-            let fallback = reg.models_snapshot();
-            let denied_all = config::load(&dir).raw.get("policies").and_then(|v| v.as_array()).map(|rules| {
-                rules.iter().any(|r| r.get("action").and_then(|v| v.as_str()) == Some("provider.use")
-                    && r.get("effect").and_then(|v| v.as_str()) == Some("deny")
-                    && r.get("resource").and_then(|v| v.as_str()) == Some("*"))
-            }).unwrap_or(false);
-            if denied_all { return; }
-            if let Ok(models) = tokio::time::timeout(std::time::Duration::from_secs(10), catalog::refresh(&fallback)).await {
-                if !models.is_empty() {
-                    let extra = catalog::config_models(&config::load(&dir).raw);
-                    let merged = catalog::merge_models(models, extra);
-                    reg.replace_models(merged);
-                    let body = serde_json::to_string(&json!({"location": {"directory": dir}, "data": reg.models_snapshot()})).unwrap_or_default();
-                    if let Ok(mut g) = cache.write() { *g = body; }
-                }
-            }
+            catalog::refresh_loop(&reg, &cache, dir.clone(), dir).await;
         });
     }
 
@@ -922,7 +1131,12 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/session/{sessionID}/prompt", post(session_prompt))
         .route("/api/session/{sessionID}/shell", post(session_shell))
         .route("/api/session/{sessionID}/move", post(session_move))
+        .route("/api/session/{sessionID}/revert/stage", post(session_revert_stage))
+        .route("/api/session/{sessionID}/revert", delete(session_revert_clear))
+        .route("/api/session/{sessionID}/revert/commit", post(session_revert_commit))
         .route("/api/session/{sessionID}/synthetic", post(session_synthetic))
+        .route("/api/session/{sessionID}/inbox", get(session_inbox_list))
+        .route("/api/session/{sessionID}/inbox/{inboxID}", patch(session_inbox_patch).delete(session_inbox_delete))
         .route("/api/session/{sessionID}/interrupt", post(session_interrupt))
         .route("/api/session/{sessionID}/fork", post(session_fork))
         .route("/api/session/{sessionID}/agent", post(session_switch_agent))
@@ -930,6 +1144,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/session/{sessionID}/compact", post(session_compact))
         .route("/api/session/{sessionID}/context", get(session_context))
         .route("/api/session/{sessionID}/diff", get(session_diff))
+        .route("/api/session/{sessionID}/view", post(session_view))
         .route("/api/experimental/session/{sessionID}/context/usage", get(session_context_usage))
         .route("/api/event", get(event_stream))
         .merge(routes_misc::router())
