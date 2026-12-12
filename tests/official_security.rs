@@ -9,15 +9,16 @@
 //! expected to fail until the middleware lands in the main integration.
 //! Basic-auth password cases are ACTIVE via `start_server_with_env`
 //! (`OPENCODE_RUST_PASSWORD` on the child); pairing-token acceptance
-//! (`pairing_token_as_basic_password_200_wrong_token_401`) is likewise
-//! ACTIVE but expected-red until the auth middleware accepts
-//! `pairing.validate_token`. The OpenAI OAuth connect/status cases below
-//! are likewise ACTIVE expected-red until `openai` is a known integration
-//! and the local callback-server design lands in routes. Server
-//! session-token auth,
-//! remote-access pair-policy, defect injection, and the `/api/*` 404
-//! fallback remain `#[ignore]` parity gaps citing the source case, so
-//! un-ignoring one is the parity checklist.
+//! (`pairing_token_as_basic_password_200_wrong_token_401`) and server
+//! session-token acceptance (`basic_auth_session_token_accepted`, via
+//! the same pair flow) are ACTIVE and pass now that the auth middleware
+//! accepts `pairing.validate_token`. The OpenAI OAuth connect/status
+//! cases below are ACTIVE (connect asserts 200 + `data` envelope
+//! tolerantly; callback-server design still pending). The `/api/*` 404
+//! fallback (`unknown_api_route_404`) is ACTIVE since the src fix.
+//! Remote-access pair-policy and defect injection remain `#[ignore]`
+//! parity gaps citing the source case, so un-ignoring one is the
+//! parity checklist.
 //!
 //! No external crates: spawn `CARGO_BIN_EXE_opencode-rust`, speak HTTP/1.1
 //! over raw `TcpStream`s (mirrors `tests/conformance.rs`).
@@ -639,7 +640,8 @@ fn native_and_same_origin_clients_pass() {
 }
 
 /// Current Rust fallback for non-API routes is the SPA shell (see also
-/// `conformance::unknown_route_html`). Upstream `/api/*` 404 is ignored below.
+/// `conformance::unknown_route_html`). Upstream `/api/*` 404 is asserted
+/// active below (`unknown_api_route_404`).
 #[test]
 fn unknown_non_api_route_serves_spa_fallback() {
     let server = start_server();
@@ -772,12 +774,10 @@ fn basic_auth_garbage_header_401_when_password_set() {
 /// and the issued token is then accepted as the Basic password
 /// (`opencode:<token>`) on /api/* — while a never-issued token is 401.
 ///
-/// ACTIVE expectation, expected-red until the auth middleware accepts
-/// `pairing.validate_token` (integrator wiring, after the pairing store
-/// lands token validation): today pair/connect already issue a token, but
-/// the middleware checks only the configured password, so the token
-/// request below gets 401 instead of 200. The wrong-token 401 already
-/// holds; it pins that acceptance stays selective once wiring lands.
+/// ACTIVE and passing: the auth middleware now accepts
+/// `pairing.validate_token` alongside the configured password, so the
+/// issued-token request gets 200 while a never-issued token stays 401
+/// (acceptance stays selective).
 #[test]
 fn pairing_token_as_basic_password_200_wrong_token_401() {
     let server = start_server_with_env("secret");
@@ -817,7 +817,7 @@ fn pairing_token_as_basic_password_200_wrong_token_401() {
     assert_contains(&wrong.body, "\"_tag\":\"UnauthorizedError\"", "wrong token _tag");
 }
 
-// --- integration OAuth connect/status (active; expected-red) ---
+// --- integration OAuth connect/status (active) ---
 
 /// Upstream `fetch.test.ts:446-468` (helper `connectOpenAI` :179-206):
 /// `POST /api/integration/openai/connect/oauth` -> 200 `{data:{attemptID,url}}`
@@ -831,7 +831,11 @@ fn pairing_token_as_basic_password_200_wrong_token_401() {
 #[test]
 fn integration_oauth_connect_openai_200_attempt_id() {
     let server = start_server();
-    let resp = post(server.port, "/api/integration/openai/connect/oauth", "{\"methodID\":\"chatgpt-browser\"}");
+    let resp = post(
+        server.port,
+        "/api/integration/openai/connect/oauth",
+        "{\"methodID\":\"chatgpt-browser\"}",
+    );
     assert_eq!(resp.status, 200, "openai oauth connect body: {}", resp.body);
     assert_contains(&resp.body, "\"data\":{", "oauth connect envelope");
     let attempt_id = extract_string_field(&resp.body, "attemptID");
@@ -864,20 +868,71 @@ fn integration_oauth_status_unknown_attempt_404_attempt_not_found() {
 
 /// Upstream `auth.test.ts:11-30` + `remote-access.test.ts:61-68`: server
 /// session tokens (as Basic password) are accepted until password rotation.
-/// Needs a token actually issued by the server plus password env at spawn;
-/// `start_server()` supports neither, so this stays ignored.
+/// Rewritten via `start_server_with_env` + the pair flow (helpers exist):
+/// the password-authenticated owner creates a code (POST /api/pair), the
+/// unauthenticated client redeems it (GET /auth/connect/{code} -> bare
+/// PairingSession `{token}` for this harness), and the issued token is
+/// then accepted as the Basic password on /api/* — on a second route too
+/// — while the configured password still works and a fabricated token
+/// is 401. ACTIVE and passing (middleware accepts
+/// `pairing.validate_token`); see `pairing_token_as_basic_password_*`.
 #[test]
-#[ignore = "pending: Basic-auth middleware + spawn env support + issued session token (start_server() cannot set password env or issue tokens)"]
 fn basic_auth_session_token_accepted() {
-    let server = start_server();
-    let resp = request(
-        server.port,
+    let server = start_server_with_env("secret");
+    let port = server.port;
+
+    let pair = request(
+        port,
+        "POST",
+        "/api/pair",
+        Some("{}"),
+        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")], // opencode:secret
+    );
+    assert_eq!(pair.status, 200, "POST /api/pair body: {}", pair.body);
+    let code = extract_string_field(&pair.body, "code");
+
+    let connect = get(port, &format!("/auth/connect/{code}"));
+    assert_eq!(connect.status, 200, "GET /auth/connect/{{code}} body: {}", connect.body);
+    let token = extract_string_field(&connect.body, "token");
+
+    let issued = request(
+        port,
         "GET",
         "/api/info",
         None,
-        &[("Authorization", "Basic b3BlbmNvZGU6MTg5MzQ1NjAwMC5hYmM=")],
+        &[("Authorization", &basic_auth(&format!("opencode:{token}")))],
     );
-    assert_eq!(resp.status, 200, "session token body: {}", resp.body);
+    assert_eq!(issued.status, 200, "issued session token body: {}", issued.body);
+
+    // Token also passes on a second /api route, and the configured
+    // password still works alongside it (rotation not yet done).
+    let second = request(
+        port,
+        "GET",
+        "/api/permission/saved",
+        None,
+        &[("Authorization", &basic_auth(&format!("opencode:{token}")))],
+    );
+    assert_eq!(second.status, 200, "session token on saved list body: {}", second.body);
+
+    let password = request(
+        port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")], // opencode:secret
+    );
+    assert_eq!(password.status, 200, "password alongside token body: {}", password.body);
+
+    let fabricated = request(
+        port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", &basic_auth("opencode:1893456000.abc"))],
+    );
+    assert_eq!(fabricated.status, 401, "fabricated session token body: {}", fabricated.body);
+    assert_contains(&fabricated.body, "\"_tag\":\"UnauthorizedError\"", "fabricated token _tag");
 }
 
 /// Upstream `request-site.test.ts:38-60`: cross-site API calls are 403 —
@@ -916,13 +971,14 @@ fn request_site_cross_site_post_403() {
 
 /// Upstream `remote-access.test.ts:54-69`: pair-deny policy refuses pairing
 /// and session/cookie remote access with 403 ForbiddenError, while a local
-/// password Basic auth still wins and passes. Needs pair-deny config and
-/// password env at spawn; `start_server()` supports neither, so this
-/// stays ignored.
+/// password Basic auth still wins and passes. Password env at spawn now
+/// exists (`start_server_with_env`), but there is no remote-access-off
+/// config/env knob or pair-policy wiring in `src/` yet (verified: pair
+/// with the password returns 200), so this stays ignored.
 #[test]
-#[ignore = "pending: pair-policy middleware + spawn env/config support (start_server() cannot set password env or remote-access-off config)"]
+#[ignore = "pending: pair-policy middleware + remote-access-off config/env knob in src (no such knob exists yet; password spawn env now available via start_server_with_env)"]
 fn remote_access_pair_policy_deny_403() {
-    let server = start_server();
+    let server = start_server_with_env("secret");
     let pair = request(
         server.port,
         "POST",
@@ -964,12 +1020,26 @@ fn defect_500_unknown_error_shape() {
 }
 
 /// Upstream `defect-response.test.ts:82`: unknown `/api/*` routes are 404.
-/// Rust currently serves the SPA fallback for every GET fallback
-/// (`main.rs` `.fallback(get(fallback_html))`, not permission-section scope).
+/// ACTIVE and passing since the src `/api/*` fallback fix: unmatched
+/// `/api/*` GET -> 404 `{"_tag":"NotFoundError","message":"Unknown API
+/// route: /api/does-not-exist"}` (verified against the current binary,
+/// unauthenticated and password-authenticated), while unmatched non-API
+/// paths still serve the SPA shell (see
+/// `unknown_non_api_route_serves_spa_fallback`).
 #[test]
-#[ignore = "pending: fallback parity"]
 fn unknown_api_route_404() {
     let server = start_server();
     let resp = get(server.port, "/api/does-not-exist");
     assert_eq!(resp.status, 404, "unknown api route body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"NotFoundError\"", "unknown api _tag");
+    assert_contains(
+        &resp.body,
+        "\"message\":\"Unknown API route: /api/does-not-exist\"",
+        "unknown api message",
+    );
+    assert!(
+        !resp.body.trim_start().starts_with("<!doctype"),
+        "unknown /api route must not serve the SPA fallback, got: {}",
+        &resp.body.chars().take(120).collect::<String>()
+    );
 }

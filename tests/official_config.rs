@@ -9,12 +9,11 @@
 //! `location[directory]` overrides the server directory for fs
 //! read/list/find/write (see `fs_location_directory_*` below), fs paths are
 //! confined to the resolved directory (read escape = 404
-//! `FileNotFoundError`, other endpoints = 400), fs read is a
-//! plain octet-stream body (no Range/etag), and the flag stub returns an
+//! `FileNotFoundError`, other endpoints = 400), and the flag stub returns an
 //! empty `data` object. The skill test expects `/api/skill` to be wired to
 //! `config::discover_skills`. Range/HEAD/conditional/download-header and watch
-//! cases from `fs.test.ts` are `#[ignore]`d pending handler work — see
-//! `docs/r3-fs-notes.md`.
+//! cases from `fs.test.ts` run against `serve_file`/`fs_watch_*` in
+//! `routes_misc.rs` — see `docs/r3-fs-notes.md`.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -387,7 +386,11 @@ fn fs_list_and_find() {
     // Upstream: list navigation is unconfined (can leave cwd, Location stays).
     let (status, body) = http_get(server.port, "/api/fs/list?path=..");
     assert_eq!(status, 200, "GET /api/fs/list parent body: {body}");
-    assert_contains(&body, &server.cleanup.display().to_string(), "fs_list_and_find parent location stays");
+    assert_contains(
+        &body,
+        &server.cleanup.display().to_string(),
+        "fs_list_and_find parent location stays",
+    );
     let (status, body) = http_get(server.port, "/api/fs/list?path=../outside");
     assert_eq!(status, 404, "GET /api/fs/list missing-outside body: {body}");
     assert_contains(&body, "\"_tag\":\"FileNotFoundError\"", "fs_list_and_find missing outside");
@@ -594,11 +597,9 @@ fn fs_read_rejects_symlink_escape() {
 
 // Upstream fs.test.ts:81-300 "streams files with Range, conditional requests,
 // confinement, and multi-megabyte byte integrity" (sections 1,3,4,5,6,7 below).
-// Pending: routes_misc fs_read serves plain 200 octet-stream only — no Range,
-// ETag/Last-Modified, conditional, or 206/416/304 handling yet (docs/r3-fs-notes.md §3).
-// Confinement (§8) cases stay in the non-ignored tests above (Rust 400 vs upstream 404; see r3 notes §3.1).
+// `serve_file` (routes_misc.rs) implements Range/ETag/conditional/206/416/304;
+// confinement (§8) cases stay in the non-ignored tests above (see r3 notes §3.1).
 #[test]
-#[ignore = "pending: fs range/head"]
 fn fs_read_range_and_conditionals() {
     let root = temp_root("fsrange");
     write_file(&root.join("clip.mp4"), "0123456789");
@@ -836,10 +837,10 @@ fn fs_read_range_and_conditionals() {
 }
 
 // Upstream fs.test.ts:133-142 (HEAD, §2) + 302-373 (download headers, Test 3) + 273-278 (gzip §9).
-// Pending: same fs_read gap as above (docs/r3-fs-notes.md §3.5-3.6). HEAD fd/abort semantics
-// (fs.test.ts:375-414) are not portable black-box and are intentionally not asserted here.
+// `serve_file` HEAD + `download_headers` (routes_misc.rs; docs/r3-fs-notes.md §3.5-3.6).
+// HEAD fd/abort semantics (fs.test.ts:375-414) are not portable black-box and are
+// intentionally not asserted here.
 #[test]
-#[ignore = "pending: fs range/head"]
 fn fs_read_head_and_download_headers() {
     let root = temp_root("fshead");
     write_file(&root.join("clip.mp4"), "0123456789");
@@ -973,9 +974,9 @@ fn fs_read_head_and_download_headers() {
 }
 
 // Upstream fs.test.ts:416-443 "confines watch requests like read and reports a disabled watcher".
-// Pending: no /api/experimental/fs/watch route in Rust (405 today); spec in docs/r3-fs-notes.md §4.
+// `fs_watch_create` (routes_misc.rs) confines → 404 escape/missing, 503 disabled;
+// `fs_watch_delete` → 204 (docs/r3-fs-notes.md §4).
 #[test]
-#[ignore = "pending: fs watch"]
 fn fs_watch_confinement_and_disabled() {
     let root = temp_root("fswatch");
     let project = root.join("project");
@@ -1146,7 +1147,7 @@ fn skill_listing_from_config_skills_entries() {
 // `config::discover_commands` into GET /api/command: `list_commands`
 // (src/main.rs) currently hardcodes only the `init` builtin, so the
 // `review`/`deploy` assertions fail today. Deliberately active (not
-// #[ignore]), same expected-red pattern as the pending fs cases above.
+// #[ignore]).
 // Response shape per docs/spec/openapi.json `Command.Info`: required
 // `name`, optional `description` (so the deploy template itself is not
 // asserted — it is not part of the list payload).

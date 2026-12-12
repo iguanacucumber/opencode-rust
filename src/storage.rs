@@ -854,7 +854,9 @@ impl Db {
              CREATE TABLE IF NOT EXISTS blob_catalog (
                id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT, name TEXT, session_id TEXT, type TEXT, updated INTEGER);
              CREATE TABLE IF NOT EXISTS blob_refs (
-               blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));",
+               blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));
+             CREATE TABLE IF NOT EXISTS automations (
+               id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
         )?;
         // DBs created before `archived` existed: add the column (no-op if present).
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
@@ -895,7 +897,8 @@ impl Db {
              CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
              CREATE TABLE blobs (hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
              CREATE TABLE blob_catalog (id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT, name TEXT, session_id TEXT, type TEXT, updated INTEGER);
-             CREATE TABLE blob_refs (blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));",
+             CREATE TABLE blob_refs (blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));
+             CREATE TABLE automations (id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
         )?;
         // Fresh schema above already carries the r10 columns; the guarded
         // ALTERs are a no-op here but keep one migration path for both.
@@ -1830,6 +1833,68 @@ impl Db {
             Err(_) => return Vec::new(),
         };
         rows.filter_map(std::result::Result::ok).collect()
+    }
+
+    /// Insert (or update) one automation, keyed by its `id` field, which
+    /// must be a non-empty string. The stored automation object is kept
+    /// verbatim as JSON (`data_json`): no fields are added, renamed or
+    /// stripped — in particular `_`-prefixed internal keys (e.g.
+    /// `_failures`, which `routes_misc` strips only on the wire) survive a
+    /// restart. The `updated` column is storage bookkeeping stamped with
+    /// `now_ms()` on every put; it is never injected into the returned
+    /// automation Value. `ON CONFLICT DO UPDATE` (not `INSERT OR REPLACE`)
+    /// keeps the row's `rowid`, so `list_automations` insertion order is
+    /// stable across updates, matching the in-memory Vec (`AUTOMATIONS`)
+    /// this table backs durably.
+    pub fn put_automation(&self, automation: &Value) -> anyhow::Result<()> {
+        let id = automation
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("automation missing string `id`"))?;
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO automations(id, data_json, updated) VALUES(?1, ?2, ?3) \
+             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated = excluded.updated",
+            rusqlite::params![id, automation.to_string(), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The stored automation object under `id`, exactly as put (wire shape
+    /// as-is; see [`Db::put_automation`]); `None` if absent.
+    pub fn get_automation(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        let data: Option<Option<String>> = c
+            .query_row("SELECT data_json FROM automations WHERE id = ?1", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?;
+        Ok(data.flatten().map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
+    }
+
+    /// All stored automations (each exactly as put), in insertion order
+    /// (`rowid ASC`; updates keep their original position — see
+    /// [`Db::put_automation`]). This is the load-on-startup sequence for
+    /// rebuilding the in-memory automation list after a restart.
+    pub fn list_automations(&self) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT data_json FROM automations ORDER BY rowid ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(s) = row? {
+                out.push(serde_json::from_str::<Value>(&s).unwrap_or(Value::Null));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete the automation under `id`; `Ok(true)` iff a row was removed.
+    pub fn delete_automation(&self, id: &str) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute("DELETE FROM automations WHERE id = ?1", [id])?;
+        Ok(n > 0)
     }
 }
 
@@ -3207,6 +3272,116 @@ mod tests {
         assert_eq!(wire["time"]["updated"], legacy_created + 42);
         assert!(reopened.get_catalog_wire("blob_new").unwrap().is_some());
         drop(reopened);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    fn sample_automation(id: &str) -> Value {
+        serde_json::json!({
+            "id": id, "name": "nightly", "projectID": "global", "directory": "/tmp",
+            "trigger": {"type": "every", "every": "1h"}, "tz": "UTC",
+            "action": {"type": "shell", "command": "echo hi"},
+            "status": "active", "runCount": 0, "nextDueAt": 200,
+            "_failures": 2,
+            "time": {"created": 100, "updated": 100},
+        })
+    }
+
+    #[test]
+    fn automation_roundtrip() {
+        let db = Db::in_memory().unwrap();
+        assert!(db.get_automation("aut_missing").unwrap().is_none());
+        assert!(db.list_automations().unwrap().is_empty());
+        assert!(!db.delete_automation("aut_missing").unwrap());
+
+        let a = sample_automation("aut_aaa");
+        let b = sample_automation("aut_bbb");
+        db.put_automation(&a).unwrap();
+        db.put_automation(&b).unwrap();
+
+        // Wire shape is the stored object as-is: every field round-trips
+        // verbatim, including the internal `_failures` key that
+        // `routes_misc` strips only when serving HTTP.
+        assert_eq!(db.get_automation("aut_aaa").unwrap().expect("stored"), a);
+        assert_eq!(db.get_automation("aut_bbb").unwrap().expect("stored"), b);
+        // List is insertion order.
+        assert_eq!(db.list_automations().unwrap(), vec![a.clone(), b.clone()]);
+        // The `updated` bookkeeping column is stamped (and not leaked
+        // into the returned Value above, which equals `a`/`b` exactly).
+        {
+            let c = db.conn.lock().unwrap();
+            let updated: i64 = c
+                .query_row("SELECT updated FROM automations WHERE id = ?1", ["aut_bbb"], |r| r.get::<_, i64>(0))
+                .unwrap();
+            assert!(updated > 0, "updated stamped, got {updated}");
+        }
+
+        // Re-put updates in place: new value, no duplicate row, original
+        // list position kept.
+        let mut a2 = a.clone();
+        a2["status"] = serde_json::json!("paused");
+        a2["runCount"] = serde_json::json!(3);
+        db.put_automation(&a2).unwrap();
+        assert_eq!(db.get_automation("aut_aaa").unwrap().expect("stored"), a2);
+        assert_eq!(db.list_automations().unwrap(), vec![a2, b.clone()]);
+
+        // Missing/empty/non-object `id` is rejected and stores nothing.
+        for bad in [
+            serde_json::json!({"name": "x"}),
+            serde_json::json!({"id": ""}),
+            serde_json::json!({"id": 7}),
+            serde_json::json!("aut_nope"),
+        ] {
+            assert!(db.put_automation(&bad).is_err(), "expected Err for {bad}");
+        }
+        assert_eq!(db.list_automations().unwrap().len(), 2);
+
+        assert!(db.delete_automation("aut_aaa").unwrap());
+        assert!(!db.delete_automation("aut_aaa").unwrap());
+        assert!(db.get_automation("aut_aaa").unwrap().is_none());
+        assert_eq!(db.list_automations().unwrap(), vec![b]);
+    }
+
+    #[test]
+    fn automation_roundtrip_survives_reopen_and_migrates_old_db() {
+        let path = std::env::temp_dir().join(format!("opencode-storage-automation-{}-{}.db", std::process::id(), now_ms()));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+
+        // A pre-automations DB file, as created by an older binary: no
+        // `automations` table at all. `Db::open`'s CREATE TABLE IF NOT
+        // EXISTS batch must migrate it in place.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT); \
+                 INSERT INTO sessions(id, title) VALUES('ses_old', 'old');",
+            )
+            .unwrap();
+        }
+
+        let automation = sample_automation("aut_persist");
+        {
+            let db = Db::open(&path).unwrap();
+            assert!(db.list_automations().unwrap().is_empty());
+            db.put_automation(&automation).unwrap();
+            assert_eq!(db.get_automation("aut_persist").unwrap().expect("stored"), automation);
+        }
+
+        // Reopen (restart): the automation is still there, verbatim.
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(reopened.get_automation("aut_persist").unwrap().expect("stored"), automation);
+        assert_eq!(reopened.list_automations().unwrap(), vec![automation.clone()]);
+        assert!(reopened.delete_automation("aut_persist").unwrap());
+        drop(reopened);
+
+        // The delete is durable too.
+        let again = Db::open(&path).unwrap();
+        assert!(again.get_automation("aut_persist").unwrap().is_none());
+        assert!(again.list_automations().unwrap().is_empty());
+        drop(again);
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

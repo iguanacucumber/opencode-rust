@@ -37,6 +37,14 @@
 # temp dir, whose full path is printed with the table. Per-file logs +
 # server log are kept under the printed temp dir. Exit 1 if any test
 # fails/errors, 2 on harness/setup errors, 0 only if every file passes.
+#
+# Baseline-delta: the last completed run's summary JSON is saved to
+# ~/.cache/opencode-rust/upstream-b.json. On the next run, a pass/fail
+# delta vs that baseline (totals + per-file status changes) is printed
+# after the results table and before the JSONL block, then the baseline
+# is replaced with the current run (every completed run, including
+# filtered ones). The JSONL lines and exit codes are
+# unchanged; baseline I/O or parse failures only warn on stderr.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -52,6 +60,11 @@ PORT="${RUST_TEST_PORT:-14311}"
 BASE="http://127.0.0.1:$PORT"
 SERVER_DIR="${UPSTREAM_SERVER_DIR:-/tmp/opencode/upstream/packages/server}"
 RUN_DATE="$(date '+%Y-%m-%d %H:%M %Z')"
+# Baseline-delta file (see header); empty when HOME is unset.
+BASELINE_FILE=""
+if [ -n "${HOME:-}" ]; then
+	BASELINE_FILE="$HOME/.cache/opencode-rust/upstream-b.json"
+fi
 
 FILES=(
 	flag
@@ -80,6 +93,7 @@ for arg in "$@"; do
 		printf 'files: %s\n' "${FILES[*]}" >&2
 		printf 'env: RUST_TEST_PORT (default 14311), OPENCODE_RUST_BIN, UPSTREAM_SERVER_DIR\n' >&2
 		printf 'env passthrough (exported unchanged, never defaulted): OPENCODE_FLAGS, RUST_SHIM_CHANNEL, RUST_SHIM_OAUTH\n' >&2
+		printf 'baseline: ~/.cache/opencode-rust/upstream-b.json (last run summary; next run prints pass/fail delta vs it, then saves current run)\n' >&2
 		exit 2
 		;;
 	-*)
@@ -270,6 +284,203 @@ parse_counts() {
 	' "$1"
 }
 
+# --- baseline-delta ----------------------------------------------------------
+# Summary JSON format (one line, fixed field order, built from $RESULTS;
+# file names come from the fixed FILES list, so no JSON escaping needed):
+#   {"summary":true,"pass":P,"fail":F,"errors":E,"files":N,"results":[
+#     {"file":"x.test.ts","pass":p,"fail":f,"status":"PASS"},...]}
+# It is persisted at $BASELINE_FILE, never printed to stdout or appended
+# to $RESULTS_JSON, so the JSONL output is unchanged.
+baseline_summary_totals() {
+	awk '
+		match($0, /"summary":true,"pass":[0-9]+,"fail":[0-9]+,"errors":[0-9]+,"files":[0-9]+/) {
+			s = substr($0, RSTART, RLENGTH)
+			n = 1
+			while (match(s, /[0-9]+/)) {
+				v[n++] = substr(s, RSTART, RLENGTH)
+				s = substr(s, RSTART + RLENGTH)
+			}
+			printf "%s %s %s %s", v[1], v[2], v[3], v[4]
+			exit
+		}
+	' "$1"
+}
+
+baseline_summary_files() {
+	awk '
+	{
+		rest = $0
+		while (match(rest, /"file":"[^"]+","pass":[0-9]+,"fail":[0-9]+,"status":"[^"]+"/)) {
+			entry = substr(rest, RSTART, RLENGTH)
+			rest = substr(rest, RSTART + RLENGTH)
+			match(entry, /"file":"[^"]+"/)
+			f = substr(entry, RSTART, RLENGTH)
+			sub(/"file":"/, "", f)
+			sub(/"$/, "", f)
+			match(entry, /"pass":[0-9]+/)
+			p = substr(entry, RSTART, RLENGTH)
+			sub(/"pass":/, "", p)
+			match(entry, /"fail":[0-9]+/)
+			fl = substr(entry, RSTART, RLENGTH)
+			sub(/"fail":/, "", fl)
+			match(entry, /"status":"[^"]+"/)
+			st = substr(entry, RSTART, RLENGTH)
+			sub(/"status":"/, "", st)
+			sub(/"$/, "", st)
+			printf "%s\t%s\t%s\t%s\n", f, p, fl, st
+		}
+	}
+	' "$1"
+}
+
+join_by_comma() {
+	local out="" item
+	for item in "$@"; do
+		if [ -n "$out" ]; then
+			out="$out, $item"
+		else
+			out="$item"
+		fi
+	done
+	printf '%s' "$out"
+}
+
+# Print the pass/fail delta vs the previous baseline (when one exists and
+# parses), then save the current summary as the new baseline. Always
+# returns 0: baseline problems warn on stderr and never affect exit code.
+print_baseline_delta() {
+	local cur_summary="$TMP/baseline-summary.json"
+	local prev_tsv="$TMP/baseline-prev.tsv" cur_tsv="$TMP/baseline-cur.tsv"
+	local prev_totals="" prev_pass="" prev_fail="" prev_errors="" prev_files=""
+	local unchanged=0 valid_prev=1 v pf pp pfl pst cf cp cfl cst i found
+	local -a prev_names=() prev_passes=() prev_fails=() prev_statuses=()
+	local -a improved_list=() regressed_list=() changed_list=() new_list=() missing_list=()
+
+	if [ -z "$BASELINE_FILE" ]; then
+		err "baseline: HOME unset; skipping baseline-delta"
+		return 0
+	fi
+
+	awk -F '\t' -v pass="$total_pass" -v fail="$total_fail" -v errors="$total_err" -v files="${#FILES[@]}" '
+		BEGIN {
+			printf "{\"summary\":true,\"pass\":%s,\"fail\":%s,\"errors\":%s,\"files\":%s,\"results\":[", pass, fail, errors, files
+			first = 1
+		}
+		{
+			if (!first) printf ","
+			first = 0
+			printf "{\"file\":\"%s.test.ts\",\"pass\":%s,\"fail\":%s,\"status\":\"%s\"}", $1, $2, $3, $4
+		}
+		END { print "]}" }
+	' "$RESULTS" >"$cur_summary" || {
+		err "baseline: could not build summary JSON; skipping baseline-delta"
+		return 0
+	}
+	baseline_summary_files "$cur_summary" >"$cur_tsv" || : >"$cur_tsv"
+
+	if [ -f "$BASELINE_FILE" ]; then
+		prev_totals="$(baseline_summary_totals "$BASELINE_FILE")"
+		read -r prev_pass prev_fail prev_errors prev_files <<<"$prev_totals"
+		for v in "$prev_pass" "$prev_fail" "$prev_errors" "$prev_files"; do
+			case "$v" in
+			'' | *[!0-9]*) valid_prev=0 ;;
+			esac
+		done
+		if [ "$valid_prev" != 1 ]; then
+			err "baseline: previous baseline $BASELINE_FILE could not be parsed; overwriting it"
+			prev_pass=""
+		fi
+	else
+		printf 'baseline: no previous baseline at %s\n' "$BASELINE_FILE"
+	fi
+
+	if [ -n "$prev_pass" ]; then
+		baseline_summary_files "$BASELINE_FILE" >"$prev_tsv" || : >"$prev_tsv"
+		while IFS=$'\t' read -r pf pp pfl pst; do
+			[ -n "$pf" ] || continue
+			prev_names+=("$pf")
+			prev_passes+=("$pp")
+			prev_fails+=("$pfl")
+			prev_statuses+=("$pst")
+		done <"$prev_tsv"
+
+		while IFS=$'\t' read -r cf cp cfl cst; do
+			[ -n "$cf" ] || continue
+			found=""
+			for ((i = 0; i < ${#prev_names[@]}; i++)); do
+				if [ "${prev_names[i]}" = "$cf" ]; then
+					found="$i"
+					break
+				fi
+			done
+			if [ -z "$found" ]; then
+				new_list+=("$cf")
+			elif [ "${prev_statuses[found]}" != "$cst" ]; then
+				if [ "$cst" = "PASS" ]; then
+					improved_list+=("$cf (${prev_statuses[found]} -> $cst)")
+				elif [ "${prev_statuses[found]}" = "PASS" ]; then
+					regressed_list+=("$cf (${prev_statuses[found]} -> $cst)")
+				else
+					changed_list+=("$cf (${prev_statuses[found]} -> $cst)")
+				fi
+			elif [ "${prev_passes[found]}" != "$cp" ] || [ "${prev_fails[found]}" != "$cfl" ]; then
+				changed_list+=("$cf (pass ${prev_passes[found]} -> $cp, fail ${prev_fails[found]} -> $cfl)")
+			else
+				unchanged=$((unchanged + 1))
+			fi
+		done <"$cur_tsv"
+
+		for ((i = 0; i < ${#prev_names[@]}; i++)); do
+			found=0
+			while IFS=$'\t' read -r cf cp cfl cst; do
+				if [ "$cf" = "${prev_names[i]}" ]; then
+					found=1
+					break
+				fi
+			done <"$cur_tsv"
+			if [ "$found" != 1 ]; then
+				missing_list+=("${prev_names[i]}")
+			fi
+		done
+
+		printf '\n'
+		printf 'baseline delta vs previous run (%s):\n' "$BASELINE_FILE"
+		printf '  totals: pass %s -> %s (%+d), fail %s -> %s (%+d), errors %s -> %s (%+d), files %s -> %s (%+d)\n' \
+			"$prev_pass" "$total_pass" "$((total_pass - prev_pass))" \
+			"$prev_fail" "$total_fail" "$((total_fail - prev_fail))" \
+			"$prev_errors" "$total_err" "$((total_err - prev_errors))" \
+			"$prev_files" "${#FILES[@]}" "$((${#FILES[@]} - prev_files))"
+		if [ "${#improved_list[@]}" -gt 0 ]; then
+			printf '  improved: %s\n' "$(join_by_comma "${improved_list[@]}")"
+		fi
+		if [ "${#regressed_list[@]}" -gt 0 ]; then
+			printf '  regressed: %s\n' "$(join_by_comma "${regressed_list[@]}")"
+		fi
+		if [ "${#changed_list[@]}" -gt 0 ]; then
+			printf '  changed: %s\n' "$(join_by_comma "${changed_list[@]}")"
+		fi
+		if [ "${#new_list[@]}" -gt 0 ]; then
+			printf '  new in this run: %s\n' "$(join_by_comma "${new_list[@]}")"
+		fi
+		if [ "${#missing_list[@]}" -gt 0 ]; then
+			printf '  only in previous baseline (not run now): %s\n' "$(join_by_comma "${missing_list[@]}")"
+		fi
+		printf '  unchanged: %s file(s)\n' "$unchanged"
+	fi
+
+	if ! mkdir -p "${BASELINE_FILE%/*}" 2>/dev/null; then
+		err "baseline: could not create baseline directory for $BASELINE_FILE"
+		return 0
+	fi
+	if ! cp "$cur_summary" "$BASELINE_FILE" 2>/dev/null; then
+		err "baseline: could not save current summary to $BASELINE_FILE"
+		return 0
+	fi
+	printf 'baseline: saved current summary to %s\n' "$BASELINE_FILE"
+	return 0
+}
+# --- end baseline-delta ---
+
 # Append one per-file JSON object to $RESULTS_JSON (echoed at the end).
 # File names come from the fixed FILES list and pass/fail are numeric by
 # construction in the run loop, so no JSON escaping is needed.
@@ -356,12 +567,19 @@ printf 'binary: %s\n' "$BIN"
 printf 'upstream server dir: %s\n' "$SERVER_DIR"
 printf 'logs: %s (server.log: %s/server.log)\n' "$LOGDIR" "$TMP"
 printf 'results.json: %s\n' "$RESULTS_JSON"
+if [ -n "$BASELINE_FILE" ]; then
+	printf 'baseline: %s\n' "$BASELINE_FILE"
+fi
 printf '\n'
 printf '| File | Pass | Fail | Result |\n'
 printf '|---|---:|---:|---|\n'
 awk -F '\t' '{printf "| %s.test.ts | %s | %s | %s |\n", $1, $2, $3, $4}' "$RESULTS"
 printf '| **Total** | **%s** | **%s** | %s |\n' \
 	"$total_pass" "$total_fail" "$(if [ "$total_err" = 0 ]; then printf 'no harness errors'; else printf '%s ERR (unparsed/aborted)' "$total_err"; fi)"
+
+# Baseline-delta after the table, before the JSONL block below so the
+# JSONL stays the final stdout lines, unchanged; never alters exit code.
+print_baseline_delta || true
 
 # Summary JSON line last in the file, then echo the whole JSONL as the
 # final stdout lines (per-file objects were appended as each file ran).

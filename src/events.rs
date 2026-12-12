@@ -196,6 +196,54 @@ pub fn matches_types(event_type: &str, filter: &Option<Vec<String>>) -> bool {
     }
 }
 
+/// Whether bus `event` passes a `types` filter — the [`Value`]-taking
+/// form of [`matches_types`], with upstream `EventFeed` semantics
+/// (`event-feed.ts:76,103`): no filter (`None`) or an empty filter
+/// stores `undefined` upstream, so **every** event passes; otherwise
+/// the filter is a set of exact, case-sensitive strings and only
+/// events whose **top-level** `type` is in the set pass
+/// (`if (types && !types.has(event.type)) continue`).
+///
+/// The type is read from the envelope's top-level `type` field only
+/// — the shape every frame in this crate uses ([`EventBus::envelope`],
+/// [`EventBus::connected_envelope`], `space.rs::frame` all emit
+/// `{id, created, type, data}`). There is no fallback to
+/// `data.type`/payload `type`: a `type` key inside `data` is payload
+/// (e.g. a session-status object), never the event type. An event
+/// with a missing or non-string top-level `type` (or a non-object
+/// event) therefore never matches a non-empty filter, though it
+/// still passes an absent/empty one.
+///
+/// No prefix or wildcard patterns exist upstream — membership is
+/// `Set.has`, not `starts_with`: the filter value `"space.*"` (or
+/// `"experimental.space.*"`, `"session.*"`) matches nothing, only the
+/// literal `"experimental.space.updated"` matches an
+/// `experimental.space.updated` event. Values are compared exact,
+/// with no trimming (callers pass the already-trimmed output of
+/// [`parse_event_types`]); unknown values simply never match.
+///
+/// Scope: main-channel bus frames only. Two producers bypass this
+/// check by design and must not be run through it: the initial
+/// `server.connected` seed (prepended ahead of filtering,
+/// `handlers/event.ts:18-24`) and per-stream extension frames —
+/// upstream `EventFeed.Extension.send` reaches its stream "whatever
+/// its `types`" (`event-feed.ts:31-33,112`), which is how
+/// `experimental.space.*` catch-up frames (the space store's
+/// extension, `space-store.ts:296`) reach a `?types=session.created`
+/// stream that subscribed to a space; in main.rs that is the
+/// space-store `store_rx` branch of `event_stream`, left unfiltered.
+#[must_use]
+pub fn event_matches_filter(event: &Value, types: Option<&[String]>) -> bool {
+    match types {
+        None => true,
+        Some([]) => true,
+        Some(types) => event
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|ty| types.iter().any(|filter| filter == ty)),
+    }
+}
+
 /// Fresh per-connection stream ID for the `server.connected` seed
 /// frame (`data.stream`), in upstream's format: `crypto.randomUUID()`
 /// lowercase hyphenated UUIDv4 (`8-4-4-4-12`, version nibble `4`,
@@ -725,6 +773,122 @@ mod tests {
         let filter = parse_event_types(&query(&[("types", "")]));
         assert!(matches_types("session.created", &filter));
         assert_eq!(filter, None);
+    }
+
+    #[test]
+    fn event_matches_filter_none_or_empty_matches_every_shape() {
+        // Upstream: `types?.length ? new Set(types) : undefined` — an
+        // omitted or empty filter never skips, even typeless or
+        // non-object frames.
+        let events = [
+            json!({"id": "evt_1", "created": 1, "type": "session.created", "data": {}}),
+            json!({"type": "experimental.space.updated", "data": {"space": "alpha"}}),
+            json!({"type": 1}),
+            json!({}),
+            json!("session.created"),
+            json!(["session.created"]),
+            Value::Null,
+        ];
+        for ev in &events {
+            assert!(event_matches_filter(ev, None), "None matches {ev}");
+            assert!(event_matches_filter(ev, Some(&[])), "empty matches {ev}");
+        }
+    }
+
+    #[test]
+    fn event_matches_filter_is_exact_top_level_type_membership() {
+        let cases: Vec<(Value, Vec<String>, bool)> = vec![
+            // Exact top-level `type` in the set passes; anything else fails.
+            (json!({"type": "session.created"}), type_values(&["session.created"]), true),
+            (json!({"type": "session.created"}), type_values(&["credential.switched"]), false),
+            (
+                json!({"type": "credential.switched"}),
+                type_values(&["session.created", "credential.switched"]),
+                true,
+            ),
+            // Case-sensitive literals, no trimming.
+            (json!({"type": "session.created"}), type_values(&["Session.Created"]), false),
+            (json!({"type": "session.created"}), type_values(&[" session.created "]), false),
+            // Top-level type only: a `type` inside `data` is payload, ignored.
+            (
+                json!({"data": {"type": "session.created"}}),
+                type_values(&["session.created"]),
+                false,
+            ),
+            (
+                json!({"type": "session.deleted", "data": {"type": "session.created"}}),
+                type_values(&["session.created"]),
+                false,
+            ),
+            (
+                json!({"type": "session.deleted", "data": {"type": "session.created"}}),
+                type_values(&["session.deleted"]),
+                true,
+            ),
+            // Missing/non-string type and non-objects never match a real filter.
+            (json!({}), type_values(&["session.created"]), false),
+            (json!({"type": 1}), type_values(&["session.created"]), false),
+            (json!({"type": null}), type_values(&["session.created"]), false),
+            (json!("session.created"), type_values(&["session.created"]), false),
+            (json!(["session.created"]), type_values(&["session.created"]), false),
+            (Value::Null, type_values(&["session.created"]), false),
+            // The seed frame is not in the query enum; filtered through
+            // here it would drop, which is why handlers send it ahead
+            // of filtering (see fn docs) — with no filter it passes.
+            (json!({"type": "server.connected"}), type_values(&["session.created"]), false),
+            (json!({"type": "server.connected"}), type_values(&["server.connected"]), true),
+        ];
+        for (ev, filter, want) in &cases {
+            assert_eq!(event_matches_filter(ev, Some(filter)), *want, "event {ev} filter {filter:?}");
+        }
+    }
+
+    #[test]
+    fn event_matches_filter_has_no_prefix_or_wildcard_patterns() {
+        // Upstream is `Set.has(event.type)`: `*` is a literal character,
+        // there is no `space.*`-style prefix matching.
+        let space_updated = json!({"type": "experimental.space.updated", "data": {"space": "alpha"}});
+        for pattern in ["space.*", "experimental.space.*", "experimental.*", "*"] {
+            assert!(
+                !event_matches_filter(&space_updated, Some(&type_values(&[pattern]))),
+                "pattern {pattern:?} must not match experimental.space.updated"
+            );
+        }
+        // Even a bare prefix without `*` is not a prefix match.
+        assert!(!event_matches_filter(&space_updated, Some(&type_values(&["experimental.space"]))));
+        let created = json!({"type": "session.created"});
+        assert!(!event_matches_filter(&created, Some(&type_values(&["session.*"]))));
+        assert!(!event_matches_filter(&created, Some(&type_values(&["session"]))));
+        // The exact literal does match — and only its own literal.
+        assert!(event_matches_filter(
+            &space_updated,
+            Some(&type_values(&["experimental.space.updated"]))
+        ));
+        assert!(!event_matches_filter(
+            &space_updated,
+            Some(&type_values(&["experimental.space.deleted"]))
+        ));
+    }
+
+    #[test]
+    fn event_matches_filter_composes_with_parse_and_envelopes() {
+        let bus = EventBus::new();
+        let ev = bus.envelope("session.created", Some("ses_1"), Value::Null);
+        assert_eq!(ev["type"], "session.created");
+
+        let filter = parse_event_types(&query(&[("types", "credential.switched")]));
+        assert!(!event_matches_filter(&ev, filter.as_deref()));
+        let filter = parse_event_types(&query(&[("types", "session.created")]));
+        assert!(event_matches_filter(&ev, filter.as_deref()));
+        // Absent param parses to None = unfiltered.
+        let filter = parse_event_types(&query(&[]));
+        assert!(event_matches_filter(&ev, filter.as_deref()));
+
+        // Real `connected_envelope` shape carries its type top-level too.
+        let seed = bus.connected_envelope("stream-1");
+        assert!(event_matches_filter(&seed, None));
+        let filter = parse_event_types(&query(&[("types", "session.created")]));
+        assert!(!event_matches_filter(&seed, filter.as_deref()));
     }
 
     #[test]
