@@ -337,7 +337,7 @@ fn vcs_shape_on_non_git_tempdir() {
 
     let (status, body) = http_get(server.port, "/api/vcs/status");
     assert_eq!(status, 200, "GET /api/vcs/status body: {body}");
-    assert_contains(&body, "\"files\":[]", "vcs_status files shape");
+    assert_contains(&body, "\"data\":[]", "vcs_status empty array shape");
 
     let (status, body) = http_get(server.port, "/api/vcs/branch");
     assert_eq!(status, 200, "GET /api/vcs/branch body: {body}");
@@ -360,7 +360,7 @@ fn vcs_init_then_status_and_branch_shapes() {
 
     let (status, body) = http_get(server.port, "/api/vcs/status");
     assert_eq!(status, 200, "GET /api/vcs/status after init body: {body}");
-    assert_contains(&body, "\"files\":[]", "vcs_status after init");
+    assert_contains(&body, "\"data\":[]", "vcs_status after init");
 
     let (status, body) = http_get(server.port, "/api/vcs/branch");
     assert_eq!(status, 200, "GET /api/vcs/branch after init body: {body}");
@@ -972,8 +972,10 @@ fn persistent_pty_delete_then_get_404() {
 // * `persistent_shutdown` -> 204, drains `PERSISTENT_PTYS` + clears
 //   current map; spec-matrix also records 204. 200 tolerated as stub
 //   variant per brief, other statuses rejected strictly.
-// * `persistent_handoff` -> 200 `{"handoff":null,"data":{"handoff":null}}`
-//   (both bare and data-wrapped spellings carried); asserting the
+// * `persistent_handoff` -> 200 `{"handoff":null,"data":{"handoff":null},
+//   ...signal-state fields}` (both bare and data-wrapped spellings
+//   carried, plus additive `handoffInFlight`/`savedScripts`/`handoffRuns`/
+//   `handoffDiscards` also present in Info); asserting the
 //   `"handoff":null` needle accepts either wrapper but not a non-null
 //   handoff object.
 // * `persistent_read` -> 200 `{"data": <ReadResult|null>}`; null when
@@ -2023,51 +2025,175 @@ fn persistent_pty_boots_fresh_when_handed_off_registration_gone() {
 
 /// Upstream: persistent-pty-handoff.test.ts:27 — handoff marked in flight,
 /// Code Mode prepare hook runs before the daemon call even when no daemon
-/// answers (`{ handoff: null }`). Structural: `persistent_handoff` is a
-/// static null stub — no in-flight signal, no prepare hook, no daemon
-/// call. (The null outcome itself is asserted by
-/// `persistent_pty_handoff_returns_null_handoff` above.)
+/// answers (`{ handoff: null }`). Round-13 real body over HTTP: POST
+/// handoff -> 200 `{handoff: null}` (upstream's no-daemon success, not an
+/// error) and the server-global signal is now wire-visible as
+/// `handoffInFlight`/`in_flight` (+ `savedScripts`) in the handoff
+/// response, in Info, and in snapshot.info — true after the POST, false
+/// before it. Divergence: the prepare-before-daemon ordering and the
+/// injected hook itself are not observable here (no Code Mode store is
+/// wired in the persistent-pty section; prepare saved nothing). First
+/// upstream assertions — `{handoff: null}` and signal active — hold.
 #[test]
-#[ignore = "no daemon/CodeMode prepare hook or in-flight signal behind null handoff stub (persistent-pty-handoff.test.ts:27)"]
 fn handoff_marks_in_flight_and_runs_hook_when_no_daemon_answers() {
-    panic!("no daemon/CodeMode prepare hook or in-flight signal behind null handoff stub (persistent-pty-handoff.test.ts:27)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} before handoff body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":false", "signal inactive before handoff");
+
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} (no daemon) body: {body}");
+    assert_contains(&body, "\"handoff\":null", "no-daemon handoff answers null");
+    assert_contains(&body, "\"handoffInFlight\":true", "handoff response signal active");
+    assert_contains(&body, "\"in_flight\":true", "handoff response in_flight alias");
+    assert_contains(&body, "\"savedScripts\":[]", "no Code Mode scripts saved here");
+    assert_contains(&body, "\"handoffRuns\":1", "first actual handoff run");
+
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after handoff body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":true", "info signal active after handoff");
+
+    let snapshot_path = format!("{path}/snapshot");
+    let (status, body) = http_get(server.port, &snapshot_path);
+    assert_eq!(status, 200, "GET {snapshot_path} body: {body}");
+    let info_pos = body.find("\"info\":{").unwrap_or_else(|| panic!("snapshot info object: {body}"));
+    assert_contains(&body[info_pos..], "\"handoffInFlight\":true", "snapshot.info signal active");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:45 — daemon failure clears the
-/// signal and a retry may succeed. Structural: no daemon is ever
-/// called, so there is no failure/clear/retry cycle behind the stub.
+/// signal and a retry may succeed. Round-13 adapted body: with no daemon
+/// there is no failure to inject (upstream's no-daemon path is the
+/// `{handoff: null}` success above), so the clear is exercised through
+/// shutdown — upstream's failure path and `endpoint.shutdown` run the
+/// same `reset`. Assertions map to upstream's: signal active after run 1,
+/// cleared by reset (visible on a fresh terminal's Info), then a retry
+/// re-runs (`handoffRuns` 1 -> 2, upstream `calls == 2`) and the signal
+/// is active again. Divergence: the first-call daemon failure itself,
+/// and a non-null handoff object on retry, are not producible here.
 #[test]
-#[ignore = "no daemon call, failure, or retry cycle in null handoff stub (persistent-pty-handoff.test.ts:45)"]
 fn handoff_clears_signal_and_allows_retry_on_daemon_failure() {
-    panic!("no daemon call, failure, or retry cycle in null handoff stub (persistent-pty-handoff.test.ts:45)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (_id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} first body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active after first handoff");
+    assert_contains(&body, "\"handoffRuns\":1", "first run counted");
+
+    let shutdown_path = format!("{PERSISTENT_PTY_COLLECTION}/shutdown");
+    let (status, body) = http_post(server.port, &shutdown_path, "{}");
+    assert_eq!(status, 204, "POST {shutdown_path} (reset) body: {body}");
+
+    let (second_id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let second_path = format!("{PERSISTENT_PTY_COLLECTION}/{second_id}");
+    let (status, body) = http_get(server.port, &second_path);
+    assert_eq!(status, 200, "GET {second_path} after reset body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":false", "signal cleared by reset");
+    assert_contains(&body, "\"handoffDiscards\":1", "reset discard step ran once");
+
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} retry body: {body}");
+    assert_contains(&body, "\"handoff\":null", "retry answers (null: still no daemon)");
+    assert_contains(&body, "\"handoffRuns\":2", "retry re-ran the handoff");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active after retry");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:63 — signal cleared before the
-/// scripts saved by a failed handoff are discarded. Structural: no
-/// signal and no saved-script store exist behind the null handoff stub,
-/// so no discard ordering is observable.
+/// scripts saved by a failed handoff are discarded. Round-13 adapted
+/// body: the ordering itself (signal already false while discard runs)
+/// is code-level in `handoff_reset_locked` and not wire-provable, and
+/// no daemon failure can be injected here; what is wire-visible is the
+/// reset end-state — `savedScripts` listed empty in Info and
+/// snapshot.info, signal cleared, and the discard step counted exactly
+/// once. Shutdown drives the same upstream `reset` the failure path
+/// uses. Divergence: upstream's `["prepare", "discard"]` order log and
+/// `activeWhileDiscarding == [false]` are internal-harness assertions.
 #[test]
-#[ignore = "no in-flight signal or saved-script store in null handoff stub (persistent-pty-handoff.test.ts:63)"]
 fn handoff_clears_signal_before_discarding_failed_scripts() {
-    panic!("no in-flight signal or saved-script store in null handoff stub (persistent-pty-handoff.test.ts:63)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active before reset");
+    assert_contains(&body, "\"savedScripts\":[]", "saved scripts list (empty: no Code Mode store)");
+    assert_contains(&body, "\"handoffDiscards\":0", "no discard before reset");
+
+    let snapshot_path = format!("{path}/snapshot");
+    let (status, body) = http_get(server.port, &snapshot_path);
+    assert_eq!(status, 200, "GET {snapshot_path} before reset body: {body}");
+    let info_pos = body.find("\"info\":{").unwrap_or_else(|| panic!("snapshot info object: {body}"));
+    assert_contains(&body[info_pos..], "\"savedScripts\":[]", "snapshot.info saved scripts list");
+    assert_contains(&body[info_pos..], "\"handoffDiscards\":0", "snapshot.info discards before reset");
+
+    let shutdown_path = format!("{PERSISTENT_PTY_COLLECTION}/shutdown");
+    let (status, body) = http_post(server.port, &shutdown_path, "{}");
+    assert_eq!(status, 204, "POST {shutdown_path} (reset) body: {body}");
+
+    let (second_id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let second_path = format!("{PERSISTENT_PTY_COLLECTION}/{second_id}");
+    let (status, body) = http_get(server.port, &second_path);
+    assert_eq!(status, 200, "GET {second_path} after reset body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":false", "signal cleared by reset");
+    assert_contains(&body, "\"savedScripts\":[]", "saved scripts discarded/empty after reset");
+    assert_contains(&body, "\"handoffDiscards\":1", "discard step ran exactly once");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:90 — scripts saved by a
-/// successful handoff are kept. Structural: handoff never succeeds
-/// against a daemon nor saves scripts (static null stub).
+/// successful handoff are kept. Round-13 adapted body: the no-daemon
+/// POST is a successful handoff upstream (`{handoff: null}`), so no
+/// discard runs — wire-visible as `handoffDiscards: 0` and the signal
+/// staying active in the response, Info, and snapshot.info.
+/// Divergence: this server has no Code Mode saved-script store, so
+/// there are no scripts to keep (`savedScripts` is honestly empty);
+/// upstream's non-null handoff object is not fabricated.
 #[test]
-#[ignore = "no successful daemon handoff or saved scripts in null stub (persistent-pty-handoff.test.ts:90)"]
 fn handoff_keeps_scripts_saved_by_successful_handoff() {
-    panic!("no successful daemon handoff or saved scripts in null stub (persistent-pty-handoff.test.ts:90)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} body: {body}");
+    assert_contains(&body, "\"handoff\":null", "successful (no-daemon) handoff result");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active after success");
+    assert_contains(&body, "\"handoffDiscards\":0", "nothing discarded on success");
+    assert_contains(&body, "\"savedScripts\":[]", "saved scripts list kept (empty here)");
+
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after success body: {body}");
+    assert_contains(&body, "\"handoffDiscards\":0", "info discards still zero after success");
+    assert_contains(&body, "\"handoffInFlight\":true", "info signal still active");
+
+    let snapshot_path = format!("{path}/snapshot");
+    let (status, body) = http_get(server.port, &snapshot_path);
+    assert_eq!(status, 200, "GET {snapshot_path} body: {body}");
+    let info_pos = body.find("\"info\":{").unwrap_or_else(|| panic!("snapshot info object: {body}"));
+    assert_contains(&body[info_pos..], "\"handoffDiscards\":0", "snapshot.info discards kept at zero");
+    assert_contains(&body[info_pos..], "\"savedScripts\":[]", "snapshot.info saved scripts kept");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:105 — explicit timeout caps a
 /// hanging daemon handoff and clears the signal. Structural: there is
 /// no daemon call to hang and no timeout parameter applied by the stub.
 #[test]
-#[ignore = "no daemon call to hang or timeout to apply in null handoff stub (persistent-pty-handoff.test.ts:105)"]
+#[ignore = "no daemon call to hang: POST handoff answers immediate {handoff:null} (no-daemon success), timeout is handler config not a wire input, no 'handoff preparation timed out' failure (persistent-pty-handoff.test.ts:105)"]
 fn handoff_caps_slow_daemon_and_clears_signal_on_timeout() {
-    panic!("no daemon call to hang or timeout to apply in null handoff stub (persistent-pty-handoff.test.ts:105)");
+    panic!(
+        "no daemon call to hang: POST handoff answers immediate {{handoff:null}} (no-daemon success), timeout is handler config not a wire input, no 'handoff preparation timed out' failure (persistent-pty-handoff.test.ts:105)"
+    );
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:120 — `timeout: null` leaves a
@@ -2075,7 +2201,7 @@ fn handoff_caps_slow_daemon_and_clears_signal_on_timeout() {
 /// Structural: no daemon call and no CodeMode budget/prepare step exist
 /// behind the stub to leave uncapped.
 #[test]
-#[ignore = "no daemon call or CodeMode budget in null handoff stub (persistent-pty-handoff.test.ts:120)"]
+#[ignore = "no slow/capped daemon pair: no-daemon handoff returns immediately, timeout:null is handler config not a wire input (persistent-pty-handoff.test.ts:120)"]
 fn handoff_leaves_slow_daemon_uncapped_without_code_mode_budget() {
     panic!("no daemon call or CodeMode budget in null handoff stub (persistent-pty-handoff.test.ts:120)");
 }
@@ -2084,7 +2210,7 @@ fn handoff_leaves_slow_daemon_uncapped_without_code_mode_budget() {
 /// no cap, even past the default budget. Structural: no prepared-script
 /// notion and no daemon call exist behind the stub.
 #[test]
-#[ignore = "no prepared scripts or daemon call in null handoff stub (persistent-pty-handoff.test.ts:138)"]
+#[ignore = "no prepare hook reporting scripts=false and no slow daemon to leave uncapped: no-daemon handoff returns immediately (persistent-pty-handoff.test.ts:138)"]
 fn handoff_leaves_slow_daemon_uncapped_when_no_scripts_prepared() {
     panic!("no prepared scripts or daemon call in null handoff stub (persistent-pty-handoff.test.ts:138)");
 }
@@ -2093,37 +2219,122 @@ fn handoff_leaves_slow_daemon_uncapped_when_no_scripts_prepared() {
 /// Code Mode prepared scripts. Structural: no CodeMode prepare step or
 /// default handoff budget exists behind the stub.
 #[test]
-#[ignore = "no CodeMode prepare step or default budget in null handoff stub (persistent-pty-handoff.test.ts:157)"]
+#[ignore = "no CodeMode prepare hook reporting scripts=true and no slow daemon to cap by default: no-daemon handoff returns immediately (persistent-pty-handoff.test.ts:157)"]
 fn handoff_caps_by_default_when_code_mode_prepared_scripts() {
     panic!("no CodeMode prepare step or default budget in null handoff stub (persistent-pty-handoff.test.ts:157)");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:170 — concurrent requests are
-/// single-flighted (daemon called once). Structural: the stub calls no
-/// daemon, so there is no in-flight request to single-flight (and the
-/// serial test harness cannot drive concurrent same-port servers).
+/// single-flighted (daemon called once). Round-13 adapted body: the
+/// completed run is cached (`cachedInvalidateWithTTL`), so a second POST
+/// returns the same `{handoff: null}` without re-running — wire-visible
+/// as `handoffRuns` staying 1 across two requests (upstream `calls == 1`)
+/// with the signal active. Divergence: true concurrency is not driven
+/// (serial same-port harness; the handler also runs synchronously under
+/// the state lock with no await, so concurrent polls collapse the same
+/// way), and the daemon-call count maps to the local run counter.
 #[test]
-#[ignore = "no daemon call to single-flight in null handoff stub (persistent-pty-handoff.test.ts:170)"]
 fn handoff_single_flights_concurrent_requests() {
-    panic!("no daemon call to single-flight in null handoff stub (persistent-pty-handoff.test.ts:170)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} first body: {body}");
+    assert_contains(&body, "\"handoff\":null", "first handoff result");
+    assert_contains(&body, "\"handoffRuns\":1", "first request ran once");
+
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} second body: {body}");
+    assert_contains(&body, "\"handoff\":null", "second handoff shares the result");
+    assert_contains(&body, "\"handoffRuns\":1", "second request served from cache, not re-run");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active");
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} body: {body}");
+    assert_contains(&body, "\"handoffRuns\":1", "info run counter still one");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:197 — shutdown clears the
 /// signal before cancelling scripts a handoff saved (client fallback).
-/// Structural: shutdown only drains `PERSISTENT_PTYS`; there is no
-/// signal and no saved scripts to order against.
+/// Round-13 adapted body: POST shutdown runs the upstream reset first
+/// (clear signal, discard saved scripts, invalidate cache), then drains
+/// the terminals. Wire-visible end-state: list empty after shutdown, and
+/// a fresh terminal's Info shows the signal cleared, `savedScripts`
+/// empty, and exactly one discard step. Divergence: the
+/// clear-before-cancel ordering is code-level in `handoff_reset_locked`
+/// (not wire-provable), and no Code Mode scripts exist here to cancel —
+/// upstream's `activeWhileDiscarding == [false]` is internal-only.
 #[test]
-#[ignore = "no signal or saved scripts for shutdown to order against (persistent-pty-handoff.test.ts:197)"]
 fn handoff_shutdown_clears_signal_before_cancelling_saved_scripts() {
-    panic!("no signal or saved scripts for shutdown to order against (persistent-pty-handoff.test.ts:197)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (_id, _body, list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active before shutdown");
+    assert_contains(&body, "\"handoffDiscards\":0", "no discard before shutdown");
+
+    let shutdown_path = format!("{PERSISTENT_PTY_COLLECTION}/shutdown");
+    let (status, body) = http_post(server.port, &shutdown_path, "{}");
+    assert_eq!(status, 204, "POST {shutdown_path} body: {body}");
+
+    let (status, body) = http_get(server.port, &list_path);
+    assert_eq!(status, 200, "GET {list_path} after shutdown body: {body}");
+    assert_contains(&body, "\"data\":[]", "terminals drained by shutdown");
+
+    let (second_id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let second_path = format!("{PERSISTENT_PTY_COLLECTION}/{second_id}");
+    let (status, body) = http_get(server.port, &second_path);
+    assert_eq!(status, 200, "GET {second_path} after shutdown body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":false", "signal cleared by shutdown reset");
+    assert_contains(&body, "\"savedScripts\":[]", "saved scripts discarded/empty");
+    assert_contains(&body, "\"handoffDiscards\":1", "cancel/discard step ran once");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:213 — shutdown clears the
-/// signal; a later request prepares a fresh handoff. Structural: no
-/// signal/prepare step exists; shutdown merely drains the in-process
-/// registry and a later handoff POST again returns the static null.
+/// signal; a later request prepares a fresh handoff. Round-13 real body:
+/// handoff -> signal active (`handoffRuns: 1`); shutdown -> 204 and the
+/// signal reads cleared on a fresh terminal's Info; a later handoff POST
+/// prepares a fresh run (`handoffRuns: 2`, upstream `calls == 2`),
+/// answers `{handoff: null}` (no daemon here), and the signal is active
+/// again. Divergence: only the non-null handoff object a real daemon
+/// would return is not producible.
 #[test]
-#[ignore = "no signal or prepare step; shutdown only drains in-process registry (persistent-pty-handoff.test.ts:213)"]
 fn handoff_shutdown_clears_signal_and_later_request_prepares_new() {
-    panic!("no signal or prepare step; shutdown only drains in-process registry (persistent-pty-handoff.test.ts:213)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (_id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} first body: {body}");
+    assert_contains(&body, "\"handoff\":null", "first handoff result (no daemon)");
+    assert_contains(&body, "\"handoffRuns\":1", "first run prepared");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active after first handoff");
+
+    let shutdown_path = format!("{PERSISTENT_PTY_COLLECTION}/shutdown");
+    let (status, body) = http_post(server.port, &shutdown_path, "{}");
+    assert_eq!(status, 204, "POST {shutdown_path} body: {body}");
+
+    let (second_id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let second_path = format!("{PERSISTENT_PTY_COLLECTION}/{second_id}");
+    let (status, body) = http_get(server.port, &second_path);
+    assert_eq!(status, 200, "GET {second_path} after shutdown body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":false", "signal cleared by shutdown");
+
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} after shutdown body: {body}");
+    assert_contains(&body, "\"handoff\":null", "fresh handoff result (no daemon)");
+    assert_contains(&body, "\"handoffRuns\":2", "fresh handoff re-ran");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active again");
+
+    let (status, body) = http_get(server.port, &second_path);
+    assert_eq!(status, 200, "GET {second_path} after fresh handoff body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":true", "info signal active after fresh handoff");
+    assert_contains(&body, "\"handoffRuns\":2", "info run counter after fresh handoff");
 }

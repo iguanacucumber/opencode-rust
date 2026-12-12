@@ -62,27 +62,46 @@ fn unique_suffix() -> String {
     format!("{}-{nanos}-{counter}", std::process::id())
 }
 
-fn spawn_server_child(directory: &std::path::Path, db_path: &std::path::Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+fn spawn_server_child(directory: &std::path::Path, db_path: &std::path::Path, password: Option<&str>) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
+    command
         .env("OPENCODE_RUST_PORT", PORT.to_string())
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", db_path)
         .env("OPENCODE_RUST_DIRECTORY", directory)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn opencode-rust binary")
+        .stderr(Stdio::null());
+    match password {
+        Some(password) => {
+            command.env("OPENCODE_RUST_PASSWORD", password);
+        }
+        None => {
+            command.env_remove("OPENCODE_RUST_PASSWORD");
+        }
+    }
+    command.spawn().expect("spawn opencode-rust binary")
 }
 
 fn start_server() -> Server {
+    start_server_inner(None)
+}
+
+/// Spawn variant setting `OPENCODE_RUST_PASSWORD` on the child so the
+/// password gate is engaged (pattern: `official_security.rs`).
+/// `wait_until_ready` accepts the resulting unauthenticated 401.
+fn start_server_with_password(password: &str) -> Server {
+    start_server_inner(Some(password))
+}
+
+fn start_server_inner(password: Option<&str>) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-experimental-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory for official-experimental server");
     let db_path = std::env::temp_dir().join(format!("opencode-rust-official-experimental-{suffix}.db"));
 
-    let child = spawn_server_child(&directory, &db_path);
+    let child = spawn_server_child(&directory, &db_path, password);
 
     let mut server = Server {
         child,
@@ -101,7 +120,7 @@ impl Server {
     fn restart(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.child = spawn_server_child(&self.directory.clone(), &self.db_path.clone());
+        self.child = spawn_server_child(&self.directory.clone(), &self.db_path.clone(), None);
         self.wait_until_ready();
     }
 
@@ -116,7 +135,8 @@ impl Server {
                 Err(err) => panic!("failed to poll opencode-rust child process: {err}"),
             }
             if let Ok((status, _)) = try_http_request("GET", self.port, "/api/info", None) {
-                if status == 200 {
+                // 401 = password-spawned server whose auth middleware is live.
+                if status == 200 || status == 401 {
                     return;
                 }
             }
@@ -1127,19 +1147,17 @@ fn heap_dump_snapshot() {
     );
 }
 
-/// C: injected Job service — `job.test.ts:29-60` captures
-/// `Job.Service` via a `Layer.effect` override; lists by session,
-/// kind, descendants until completion notice clears them.
-/// First failing assertion (verified): listing jobs for an unknown
-/// session must reject `SessionNotFoundError` (`job.test.ts:57-59`);
-/// the Rust route is the `accept_list` stub (`src/routes_misc.rs:9265`,
-/// `job_cancel` l.7270 always 204) and answers 200
-/// `{location, data:[]}` ignoring the query. Fix: a job store +
-/// session validation behind `GET /api/experimental/job` in
-/// `src/routes_misc.rs` (plus an injection point replacing the fake
-/// `Job.Service` Layer for the populated cases).
+/// Partial port of `job.test.ts:29-60` (injected `Job.Service` via a
+/// `Layer.effect` override; lists by session, kind, descendants until
+/// completion notice clears them): the unknown-session rejection
+/// (`job.test.ts:57-59`) and the empty known-session/unfiltered
+/// listings. `job_list` (`src/routes_misc.rs`) validates `sessionID`
+/// against the engine when present and answers the empty located
+/// list otherwise. Deliberately excluded (still class C): the
+/// populated cases needing a fake `Job.Service` Layer override / job
+/// store — kind/descendant filtering and completion clearing have no
+/// Rust injection point yet (`job_cancel` remains always-204).
 #[test]
-#[ignore = "C: fake Job.Service Layer override required to populate jobs; first failure: unknown-session list 200 data:[] != 404 SessionNotFoundError (job.test.ts:57-59)"]
 fn job_list_ignored() {
     let server = start_server();
     let (status, body) = http_request(
@@ -1150,10 +1168,22 @@ fn job_list_ignored() {
     );
     assert_eq!(
         status, 404,
-        "job list for unknown session must be 404 SessionNotFoundError, got {status} with body {body} \
-         (accept_list stub, src/routes_misc.rs:9265)"
+        "job list for unknown session must be 404 SessionNotFoundError, got {status} with body {body}"
     );
     assert_contains(&body, "\"SessionNotFoundError\"", "job unknown-session tag");
+
+    // No sessionID: the unfiltered (empty) list.
+    let (status, body) = http_request("GET", server.port, "/api/experimental/job", None);
+    assert_eq!(status, 200, "job list unfiltered body: {body}");
+    assert_contains(&body, "\"data\":[]", "job list unfiltered data");
+
+    // A known session lists (empty) instead of rejecting.
+    let (status, body) = http_request("POST", server.port, "/api/session", Some("{}"));
+    assert_eq!(status, 200, "job session create body: {body}");
+    let session_id = json_id_with_prefix(&body, "ses_");
+    let (status, body) = http_request("GET", server.port, &format!("/api/experimental/job?sessionID={session_id}"), None);
+    assert_eq!(status, 200, "job list known session body: {body}");
+    assert_contains(&body, "\"data\":[]", "job list known-session data");
 }
 
 /// C: native Iroh binding — `machine-iroh.test.ts:10-25` imports
@@ -1196,29 +1226,64 @@ fn machine_link_ignored() {
     );
 }
 
-/// C (+WS): `machine-routes.test.ts:34-53` — `Iroh.Testing`
-/// `provideService({offline, load: loadBinding})` injection and a
-/// `ws:` dial of `MACHINE_LINK_PATH` against the real server.
-/// First failing assertion (verified): every management route
-/// without the server password must be 401 (list/add/remove/update,
-/// `machine-routes.test.ts:82-105`); the Rust handlers gate only on
-/// `experimental.machines` (`machines_gate`, l.7353) and answer the
-/// unauthenticated list with 200 `data:[]` (`machine_list`, l.7434)
-/// — `server_password()` (l.7366) is consulted only by the file
-/// routes. Next divergence behind it: a freshly added machine lists
-/// as `online` (l.7443), upstream expects `unpaired`. Fix: password
-/// gate on the management handlers + paired/unpaired status in
-/// `src/routes_misc.rs`.
+/// Partial port (+WS remainder class C) of
+/// `machine-routes.test.ts:34-53,82-105`: every management route
+/// without the server password is 401 (list/add/remove/update), the
+/// authenticated add succeeds, and a freshly added machine lists as
+/// `unpaired` (known, never paired — no link session exists in the
+/// `src/routes_misc.rs` store). The server is spawned with
+/// `OPENCODE_RUST_PASSWORD=secret` (the `AUTH` header above), except
+/// the wrong-password probe. Deliberately excluded (still class
+/// C+B): the `Iroh.Testing` `provideService` injection and the `ws:`
+/// dial of `MACHINE_LINK_PATH`, plus any paired/online transition.
 #[test]
-#[ignore = "C+B: Iroh.Testing injection and ws link dial; first failure: unauthenticated machine list 200 != 401 (machine-routes.test.ts:82-105)"]
 fn machine_routes_ignored() {
-    let server = start_server();
-    let (status, body) = http_request("GET", server.port, "/api/experimental/machine", None);
-    assert_eq!(
-        status, 401,
-        "machine management routes without the server password must be 401 (machine-routes.test.ts:82-105), \
-         got {status} with body {body} (machines_gate only, src/routes_misc.rs:7434)"
+    let server = start_server_with_password("secret");
+
+    // Unauthenticated: all four management routes are 401.
+    for (label, method, path, body) in [
+        ("list", "GET", "/api/experimental/machine", None),
+        (
+            "add",
+            "POST",
+            "/api/experimental/machine",
+            Some("{\"name\":\"ws1\",\"reach\":[{\"type\":\"url\",\"url\":\"https://x\"}]}"),
+        ),
+        ("remove", "DELETE", "/api/experimental/machine/ws1", None),
+        ("update", "POST", "/api/experimental/machine/ws1/update", Some("{}")),
+    ] {
+        let (status, body) = http_request(method, server.port, path, body);
+        assert_eq!(
+            status, 401,
+            "machine {label} without the server password must be 401 (machine-routes.test.ts:82-105), got {status} with body {body}"
+        );
+        assert_contains(&body, "\"UnauthorizedError\"", "machine unauthenticated tag");
+    }
+
+    // A wrong Basic password is likewise 401 (`opencode:wrong`).
+    let (status, body) = http_request_auth(
+        "GET",
+        server.port,
+        "/api/experimental/machine",
+        None,
+        Some("Basic b3BlbmNvZGU6d3Jvbmc="),
     );
+    assert_eq!(status, 401, "machine list wrong password body: {body}");
+
+    // Authenticated add, then the machine lists as unpaired.
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine",
+        Some("{\"name\":\"ws1\",\"reach\":[{\"type\":\"url\",\"url\":\"https://x\"}]}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "machine add authenticated body: {body}");
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 200, "machine list authenticated body: {body}");
+    assert_contains(&body, "\"id\":\"ws1\"", "machine list contains added machine");
+    assert_contains(&body, "\"type\":\"unpaired\"", "machine list freshly added is unpaired");
+    assert!(!body.contains("\"type\":\"online\""), "machine list must not claim online: {body}");
 }
 
 /// C: replaced workspace driver — `machine-workspace-routes.test.ts:18-51`

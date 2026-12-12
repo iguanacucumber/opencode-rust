@@ -43,6 +43,14 @@
 //! prompt `files` attachment -> user message content carries a
 //! 64-hex media hash, media GET by sha256(`"hello"`) seeded via a
 //! blob POST -> 200 `"hello"`.
+//!
+//! Round 13 live-provider slices (still `#[ignore]` for CI hermeticity):
+//! `generate_text_returns_data_text_envelope` runs a real OpenRouter
+//! free-model call via per-test env passthrough (default harness stays
+//! key-stripped); `voice_session_transports_and_errors` probes the Go key
+//! against the `accept_empty` stub (no broker, no 403 decision);
+//! `video_generate_lifecycle_and_blob_range` seeds its blob leg via
+//! `blob_create` while the job-lifecycle leg stays blocked.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -86,6 +94,15 @@ fn unique_suffix() -> String {
 }
 
 fn start_server() -> Server {
+    start_server_with_passthrough(&[])
+}
+
+/// Round 13 live-provider variant: `passthrough` env names are copied from
+/// the parent test process into the child when present and non-empty; every
+/// other provider key stays stripped. Default `start_server` stays hermetic
+/// (no-key expectations hold even when the parent env carries secrets), so
+/// only explicitly live `#[ignore]`d tests opt a key in.
+fn start_server_with_passthrough(passthrough: &[&str]) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-events-{suffix}"));
@@ -109,10 +126,17 @@ fn start_server() -> Server {
         // the usage/limits no-key expectation holds regardless of the
         // parent test process env (`Command` inherits by default, but
         // `env_remove` guarantees the child never sees either key).
-        .env_remove("OPENCODE_GO_API_KEY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .env_remove("OPENCODE_GO_API_KEY");
+    // Opt-in live passthrough (Round 13): re-set only named keys the parent
+    // process actually has, after the strips above.
+    for key in passthrough {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                cmd.env(key, value);
+            }
+        }
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let child = cmd.spawn().expect("spawn opencode-rust binary");
 
     let mut server = Server {
@@ -177,10 +201,27 @@ fn post_json(port: u16, path: &str, body: &str) -> Response {
     http_request(port, "POST", path, Some(body))
 }
 
+/// Round 13: live-provider calls (handler-side 30s upstream deadline in
+/// `run_text_generation`) need a client read timeout above the default 5s.
+fn post_json_timeout(port: u16, path: &str, body: &str, timeout: Duration) -> Response {
+    try_request_timeout(port, "POST", path, Some(body), &[], timeout).unwrap_or_else(|err| panic!("POST {path} failed: {err}"))
+}
+
 fn try_request(port: u16, method: &str, path: &str, body: Option<&str>, headers: &[(&str, &str)]) -> std::io::Result<Response> {
+    try_request_timeout(port, method, path, body, headers, Duration::from_secs(5))
+}
+
+fn try_request_timeout(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> std::io::Result<Response> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let payload = body.unwrap_or("");
@@ -1466,16 +1507,29 @@ fn event_global_credential_event_delivered() {
     );
 }
 
+/// TS-internal. Upstream `event-feed.test.ts:162-174`: `capacity: 1`
+/// injected via `EventFeed.make` options, `Bus.ephemeral`
+/// `test.internal` events (`:11`) published through stub source
+/// (`makeSource`, `:27-39`); `event-feed.ts:73` drops
+/// non-`isOpenCodeEvent` before queue offer. Rust `EventBus` carries
+/// only public V2 envelopes — no HTTP route publishes ephemeral/
+/// internal events or sets capacity 1. No wire trigger.
 #[test]
-#[ignore = "pending: internal-event capacity filtering is EventFeed-internal with no HTTP trigger; upstream event-feed.test.ts"]
+#[ignore = "pending: TS-internal — upstream capacity/ephemeral injection (event-feed.test.ts:162-174), no HTTP trigger"]
 fn event_internal_events_do_not_consume_capacity() {
-    todo!("pending: internal events filtered before subscriber capacity; upstream event-feed.test.ts")
+    todo!("pending: TS-internal capacity filtering; upstream event-feed.test.ts:162-174")
 }
 
+/// TS-internal. Upstream `event-feed.test.ts:176-200`: injected
+/// `encode` throws on `evt_bad`; `event-feed.ts:77-86` fails current
+/// subscribers with `EncodingError`, later subscribers recover. Rust
+/// `encode_event` (`src/events.rs`) is `serde_json::to_string(&Value)`
+/// with `"{}"` fallback — a JSON-wire `Value` cannot be unencodable
+/// (no cyclic refs), and no HTTP trigger injects a failing encoder.
 #[test]
-#[ignore = "pending: no HTTP trigger injects an unencodable event, and disconnect-on-encode-failure is absent; upstream event-feed.test.ts"]
+#[ignore = "pending: TS-internal — upstream injected throwing encoder (event-feed.test.ts:176-200), no HTTP trigger"]
 fn event_encoding_failure_disconnects_then_recovers() {
-    todo!("pending: encoding-failure disconnect/recovery; upstream event-feed.test.ts")
+    todo!("pending: TS-internal encoding-failure disconnect/recovery; upstream event-feed.test.ts:176-200")
 }
 
 /// Upstream `event-feed.test.ts` live test: each stream gets its own ID
@@ -1498,11 +1552,57 @@ fn event_stream_ids_are_unique_per_connection() {
     assert_ne!(stream_a, stream_b, "each stream gets its own ID");
 }
 
-/// Upstream `sse-failure.test.ts`: mid-stream failure is encoded as the
-/// reserved `event: effect/http-api/stream/failure`; no session-log
-/// stream route exists in Rust yet (fallback HTML).
+/// ACTIVE Round 13. Real-server `session.log` wire slice (upstream
+/// `handlers/session.ts:671-678`): unknown session -> 404
+/// `SessionNotFoundError` JSON pre-stream; created session -> 200
+/// `text/event-stream` stored frames (`event: session.created` from
+/// the `Db` events table via `Engine::session_log` in
+/// `routes_misc.rs::session_log`) terminated by `event: log.synced`.
+/// The mid-stream `Stream.die` failure frame is fake-app-only (see
+/// ignored test below).
 #[test]
-#[ignore = "pending: no session log SSE route / failure event encoding; upstream sse-failure.test.ts"]
+fn session_log_streams_stored_session_created_then_log_synced() {
+    let server = start_server();
+
+    let missing = http_request(server.port, "GET", "/api/experimental/session/ses_test/log", None);
+    assert_eq!(missing.status, 404, "session log unknown session body: {}", missing.body);
+    assert_contains(&missing.body, "\"_tag\":\"SessionNotFoundError\"", "unknown session log error tag");
+    assert_contains(&missing.body, "\"sessionID\":\"ses_test\"", "unknown session log sessionID");
+
+    let session_id = create_session(server.port);
+    let resp = http_request(server.port, "GET", &format!("/api/experimental/session/{session_id}/log"), None);
+    assert_eq!(resp.status, 200, "session log body: {}", resp.body);
+    let ct = resp.header("content-type").unwrap_or("");
+    assert!(
+        ct.contains("text/event-stream"),
+        "session log content-type text/event-stream, got {ct:?}"
+    );
+    assert_contains(&resp.body, "event: session.created\n", "stored session.created frame");
+    assert_contains(&resp.body, &format!("\"sessionID\":\"{session_id}\""), "stored frame sessionID");
+    assert_contains(&resp.body, "event: log.synced\n", "log.synced terminator frame");
+    assert_contains(&resp.body, "\"type\":\"log.synced\"", "log.synced data type");
+    assert_contains(&resp.body, &format!("\"aggregateID\":\"{session_id}\""), "log.synced aggregateID");
+    let created_pos = resp.body.find("event: session.created").expect("session.created frame present");
+    let synced_pos = resp.body.find("event: log.synced").expect("log.synced frame present");
+    assert!(created_pos < synced_pos, "session.created precedes log.synced: {}", resp.body);
+    assert!(
+        !resp.body.contains("effect/http-api/stream/failure"),
+        "success log has no failure frame: {}",
+        resp.body
+    );
+}
+
+/// TS-internal. Upstream `sse-failure.test.ts:42-49` builds its OWN
+/// `HttpApi` app (`:15-38`) whose handler is
+/// `Stream.make(synced).concat(Stream.die(...))` (`:24-25`) — never
+/// the real server handler (`handlers/session.ts:671-678`, which
+/// 404s unknown sessions pre-stream). Rust `session_log`
+/// (`routes_misc.rs`) is stored-only SSE from `Db` events: no
+/// mid-stream failure is injectable over HTTP, and vs the existing
+/// binary `ses_test` yields 404 JSON (first assertion below fails on
+/// content-type). Fake-app injection, no wire trigger.
+#[test]
+#[ignore = "pending: TS-internal — upstream fake HttpApi Stream.die injection (sse-failure.test.ts:15-49), no wire trigger"]
 fn session_log_failure_uses_reserved_failure_event() {
     let server = start_server();
     let mut conn = connect_sse(server.port, "/api/experimental/session/ses_test/log");
@@ -1518,22 +1618,42 @@ fn session_log_failure_uses_reserved_failure_event() {
     assert_contains(&joined, "event: effect/http-api/stream/failure", "reserved SSE failure event");
 }
 
+/// TS-internal. Upstream `sse-failure.test.ts:51-71`: generated
+/// Effect client (`OpenCode.make`, `@opencode/client/effect`) over a
+/// mock `HttpClient` wrapping the same fake handler; asserts
+/// `Cause.hasDies` + defect message. Rust std black-box client has
+/// no Effect `Cause` semantics: client-internal, no wire trigger.
 #[test]
-#[ignore = "pending: generated Effect client does not exist in Rust (stream defect propagation is client-internal); upstream sse-failure.test.ts"]
+#[ignore = "pending: TS-internal — generated Effect client defect propagation (sse-failure.test.ts:51-71), no Rust Effect client"]
 fn session_log_failure_propagates_to_client() {
-    todo!("pending: generated client fails stream with server defect; upstream sse-failure.test.ts")
+    todo!("pending: TS-internal generated client defect propagation; upstream sse-failure.test.ts:51-71")
 }
 
-/// Upstream `generate.test.ts` text shape: 200 `{data:{text}}`. Rust
-/// `generate_stub` returns a bare fake payload — real generation absent.
+/// LIVE Round 13. Upstream `generate.test.ts` text shape: 200
+/// `{data:{text}}` from a real provider call
+/// (`generate_text_handler` -> `run_text_generation` -> `providers::
+/// generate_text`). Explicit model ref pins the OpenRouter free model
+/// `meta/muse-ember-1.1:free` (fallback catalog, `providerID:"openrouter"`),
+/// so the child needs `OPENROUTER_API_KEY`: opt-in passthrough copies it
+/// from the parent env (all other keys stripped; default `start_server`
+/// stays hermetic for the no-key 503 test below). Without the key the
+/// provider errors before any text, hence `#[ignore]` for CI hermeticity;
+/// run locally with the key in the parent env plus `--ignored`.
+/// Client read timeout 35s covers the handler's 30s provider deadline.
 #[test]
-#[ignore = "pending: real text generation absent (routes_misc generate_stub); upstream generate.test.ts"]
+#[ignore = "needs-live-provider: set OPENROUTER_API_KEY"]
 fn generate_text_returns_data_text_envelope() {
-    let server = start_server();
-    let resp = post_json(server.port, "/api/experimental/generate/text", r#"{"prompt":"hello"}"#);
+    let server = start_server_with_passthrough(&["OPENROUTER_API_KEY"]);
+    let resp = post_json_timeout(
+        server.port,
+        "/api/experimental/generate/text",
+        r#"{"model":{"providerID":"openrouter","id":"meta/muse-ember-1.1:free"},"prompt":"Say hello in one short sentence."}"#,
+        Duration::from_secs(35),
+    );
     assert_eq!(resp.status, 200, "generate/text body: {}", resp.body);
-    assert_contains(&resp.body, "\"data\"", "generate/text data wrapper");
-    assert_contains(&resp.body, "\"text\"", "generate/text data.text");
+    assert_contains(&resp.body, "\"data\":{\"text\":\"", "generate/text data.text envelope");
+    let text = field_str(&resp.body, "\"text\":\"");
+    assert!(!text.trim().is_empty(), "generated text non-empty: {}", resp.body);
 }
 
 /// ACTIVE Round 3 (expected red until routes_misc lands; see
@@ -1691,10 +1811,67 @@ fn video_unknown_job_404_video_not_found() {
 
 /// Upstream `video-generate.test.ts` (condensed): background job
 /// lifecycle, blob Range/ETag serving, unknown video 404.
+///
+/// Round 13 rewrite: the blob Range/ETag/content-type leg is now seeded
+/// hermetically via `blob_create` (20-byte `clip.mp4` fixture, same bytes
+/// as `blob_upload_label_and_metadata_edit`) instead of depending on a
+/// generated video blob — `blob_content` Range/ETag serving is real. The
+/// lifecycle leg still needs a live/fake video provider: the upstream
+/// fake `test/video` provider does not exist in Rust (404
+/// `ModelNotFoundError`), the fallback catalog has no video model, and
+/// even with a live-catalog video model `generate_video_create`
+/// (`routes_misc.rs`) only pushes `{status:"running"}` — the job never
+/// completes and never attaches a blob. Keep `#[ignore]`; do not
+/// fake-complete the job to weaken the upstream lifecycle assertions.
 #[test]
-#[ignore = "pending: video generation jobs and blob store absent; upstream video-generate.test.ts"]
+#[ignore = "needs-live-provider: video job lifecycle absent (create never completes/attaches blob; no fake test provider); blob Range leg seeded via blob_create"]
 fn video_generate_lifecycle_and_blob_range() {
     let server = start_server();
+    let session_id = create_session(server.port);
+
+    // Blob leg, seeded via blob_create: 20-byte mp4-claimed fixture ->
+    // GET content 200 video/mp4 + ETag, Range bytes=2-5 -> 206 slice.
+    let created = http_request_with_headers(
+        server.port,
+        "POST",
+        &format!("/api/experimental/blob?name=clip.mp4&sessionID={session_id}"),
+        Some("0123456789abcdefghij"),
+        &[("Content-Type", "application/octet-stream")],
+    );
+    assert_eq!(created.status, 200, "blob seed create body: {}", created.body);
+    assert_contains(&created.body, "\"type\":\"video\"", "blob seed type video");
+    assert_contains(&created.body, "\"mime\":\"video/mp4\"", "blob seed mime video/mp4");
+    let seeded_blob_id = field_str(&created.body, "\"id\":\"");
+    assert!(
+        seeded_blob_id.starts_with("blob_"),
+        "seeded blob id prefix blob_, got {seeded_blob_id}"
+    );
+
+    let seeded_path = format!("/api/experimental/blob/{seeded_blob_id}/content");
+    let seeded_full = http_request(server.port, "GET", &seeded_path, None);
+    assert_eq!(seeded_full.status, 200, "seeded blob content body: {}", seeded_full.body);
+    assert_eq!(seeded_full.body, "0123456789abcdefghij", "seeded blob bytes round-trip");
+    let seeded_ct = seeded_full.header("content-type").unwrap_or("");
+    assert!(
+        seeded_ct.contains("video/mp4"),
+        "seeded blob content-type video/mp4, got {seeded_ct:?}"
+    );
+    assert_eq!(
+        seeded_full.header("etag").unwrap_or(""),
+        format!("\"{seeded_blob_id}\""),
+        "seeded blob etag"
+    );
+
+    let seeded_slice = http_request_with_headers(server.port, "GET", &seeded_path, None, &[("Range", "bytes=2-5")]);
+    assert_eq!(seeded_slice.status, 206, "seeded range slice status");
+    assert_contains(
+        seeded_slice.header("content-range").unwrap_or(""),
+        "bytes 2-5/20",
+        "seeded range content-range",
+    );
+    assert_eq!(seeded_slice.body, "2345", "seeded range slice bytes");
+
+    // Lifecycle leg (upstream-faithful; blocked as documented above).
     let started = post_json(
         server.port,
         "/api/experimental/generate/video",
@@ -1949,10 +2126,21 @@ fn voice_models_exact_catalog_shape() {
 
 /// Upstream `voice.test.ts` session transports + error mapping
 /// (`handlers/voice.ts`: InvalidRequest 400, Unavailable 503).
+///
+/// Round 13 check with the OpenCode Go key: this test now spawns with
+/// `OPENCODE_GO_API_KEY` passed through from the parent env, but the route
+/// is still `post(accept_empty)` (`routes_misc.rs`) — it ignores model,
+/// transport, and credentials entirely and returns 200 located `{data:{}}`
+/// for every body (probe-verified with the Go key in the child env: the
+/// webrtc, websocket, invalid, and unavailable bodies all answered 200
+/// `{data:{}}`, and `voice/models` answered `data:[]`; no 403 model-access
+/// decision is reachable because no broker/provider call exists). Keep
+/// the upstream assertions unweakened; un-ignore only when a real SDP/WS
+/// voice broker backs this route.
 #[test]
-#[ignore = "pending: voice transport sessions absent (accept_empty stub); upstream voice.test.ts"]
+#[ignore = "needs-live-provider: voice transport broker absent (accept_empty stub ignores credentials incl. Go key); upstream voice.test.ts"]
 fn voice_session_transports_and_errors() {
-    let server = start_server();
+    let server = start_server_with_passthrough(&["OPENCODE_GO_API_KEY"]);
     let rtc = post_json(
         server.port,
         "/api/experimental/voice/session",

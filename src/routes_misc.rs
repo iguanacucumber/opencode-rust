@@ -7,7 +7,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Component, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -5604,6 +5604,7 @@ fn persistent_info(s: &crate::AppState, meta: &PersistentMeta) -> Value {
         Some(h) => (h.pid, h.status()),
         None => (0, "exited"),
     };
+    let hs = handoff_snapshot();
     json!({
         "id": meta.id,
         "title": meta.user_title.clone().unwrap_or_else(|| meta.create_title.clone()),
@@ -5617,6 +5618,13 @@ fn persistent_info(s: &crate::AppState, meta: &PersistentMeta) -> Value {
         "foregroundProcess": Value::Null,
         "size": {"cols": meta.cols, "rows": meta.rows},
         "output": {"head": 0, "tail": 0},
+        // Additive local fields (not in upstream Info schema): the
+        // server-global handoff signal, visible here and in snapshot.info.
+        "handoffInFlight": hs.in_flight,
+        "in_flight": hs.in_flight,
+        "savedScripts": hs.saved_scripts,
+        "handoffRuns": hs.runs,
+        "handoffDiscards": hs.discards,
     })
 }
 
@@ -5999,7 +6007,110 @@ async fn persistent_connect(
     }
 }
 
+// --- persistent-pty handoff signal (upstream persistent-pty-handoff.ts) ---
+// Server-global "being replaced" signal (ServerHandoff, TTL 120 s): set
+// first by POST handoff whether or not a daemon exists, a completed run
+// is cached single-flight-style until TTL/reset, and reset (upstream
+// failure path and shutdown share it) clears the signal, then discards
+// saved scripts, then invalidates the cache — in that order. This server
+// has no daemon and no Code Mode saved-script store wired in this
+// section, so the daemon step answers `{handoff: null}` (upstream's
+// no-daemon success — not an error, not a fabricated ticket) and
+// `savedScripts` stays honestly empty; `handoffRuns`/`handoffDiscards`
+// count actual runs and discard-step executions so the cache/reset
+// cycle is wire-visible in Info/snapshot.info and the handoff response.
+struct HandoffSignalState {
+    active_until_ms: i64,
+    cached: bool,
+    runs: u64,
+    discards: u64,
+    saved_scripts: Vec<String>,
+}
+
+struct HandoffSnapshot {
+    in_flight: bool,
+    saved_scripts: Vec<String>,
+    runs: u64,
+    discards: u64,
+}
+
+static HANDOFF_SIGNAL: std::sync::LazyLock<Mutex<HandoffSignalState>> = std::sync::LazyLock::new(|| {
+    Mutex::new(HandoffSignalState {
+        active_until_ms: 0,
+        cached: false,
+        runs: 0,
+        discards: 0,
+        saved_scripts: Vec::new(),
+    })
+});
+
+/// Upstream `ServerHandoff.TTL` / daemon ticket lifetime: 120 s.
+const HANDOFF_TTL_MS: i64 = 120_000;
+
+fn lock_handoff() -> MutexGuard<'static, HandoffSignalState> {
+    HANDOFF_SIGNAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn handoff_expire_locked(state: &mut HandoffSignalState, now_ms: i64) {
+    if now_ms >= state.active_until_ms {
+        state.active_until_ms = 0;
+        state.cached = false;
+        state.saved_scripts.clear();
+    }
+}
+
+fn handoff_snapshot_of(state: &HandoffSignalState, now_ms: i64) -> HandoffSnapshot {
+    HandoffSnapshot {
+        in_flight: now_ms < state.active_until_ms,
+        saved_scripts: state.saved_scripts.clone(),
+        runs: state.runs,
+        discards: state.discards,
+    }
+}
+
+/// Current signal state, applying TTL expiry lazily (signal and cached
+/// result expire together, as upstream `cachedInvalidateWithTTL`).
+fn handoff_snapshot() -> HandoffSnapshot {
+    let now_ms = crate::types::now_ms();
+    let mut state = lock_handoff();
+    handoff_expire_locked(&mut state, now_ms);
+    handoff_snapshot_of(&state, now_ms)
+}
+
+/// Upstream `reset` (uninterruptible): clear the signal BEFORE discarding
+/// saved scripts, then invalidate the cached result.
+fn handoff_reset_locked(state: &mut HandoffSignalState) {
+    state.active_until_ms = 0;
+    state.saved_scripts.clear();
+    state.discards += 1;
+    state.cached = false;
+}
+
+/// POST handoff run: a completed (cached, unexpired) run is returned
+/// without re-running the prepare/daemon steps (single-flight/cache);
+/// otherwise begin the signal first, then the (here no-op) prepare step,
+/// then the absent daemon answers `{handoff: null}`.
+fn handoff_begin_or_cached() -> HandoffSnapshot {
+    let now_ms = crate::types::now_ms();
+    let mut state = lock_handoff();
+    handoff_expire_locked(&mut state, now_ms);
+    if !state.cached {
+        state.active_until_ms = now_ms + HANDOFF_TTL_MS;
+        state.runs += 1;
+        // Prepare step: no Code Mode saved-script store in this server,
+        // so nothing is saved (upstream prepare only reports scripts it
+        // saved) and `saved_scripts` remains empty. Daemon step: no
+        // daemon/owner connection here, so upstream answers
+        // `{handoff: null}` — a success, and the signal stays active.
+        state.cached = true;
+    }
+    handoff_snapshot_of(&state, now_ms)
+}
+
 async fn persistent_shutdown(State(s): State<crate::AppState>) -> StatusCode {
+    // Upstream `endpoint.shutdown` reset runs before `pty.shutdown`:
+    // signal cleared first, saved scripts discarded, cache invalidated.
+    handoff_reset_locked(&mut lock_handoff());
     let ids: Vec<String> = lock_persistent().drain(..).map(|m| m.id).collect();
     for id in ids {
         s.pty_hub.kill(&id);
@@ -6009,9 +6120,26 @@ async fn persistent_shutdown(State(s): State<crate::AppState>) -> StatusCode {
 }
 
 async fn persistent_handoff() -> Json<Value> {
+    let snap = handoff_begin_or_cached();
     // No daemon process in this server: honest null handoff (both the
-    // spec's bare {handoff} wrapper and {data:{handoff}} are carried).
-    Json(json!({"handoff": Value::Null, "data": {"handoff": Value::Null}}))
+    // spec's bare {handoff} wrapper and {data:{handoff}} are carried,
+    // as before), plus additive signal-state fields also carried in Info.
+    Json(json!({
+        "handoff": Value::Null,
+        "data": {
+            "handoff": Value::Null,
+            "handoffInFlight": snap.in_flight,
+            "in_flight": snap.in_flight,
+            "savedScripts": snap.saved_scripts.clone(),
+            "handoffRuns": snap.runs,
+            "handoffDiscards": snap.discards,
+        },
+        "handoffInFlight": snap.in_flight,
+        "in_flight": snap.in_flight,
+        "savedScripts": snap.saved_scripts,
+        "handoffRuns": snap.runs,
+        "handoffDiscards": snap.discards,
+    }))
 }
 
 // --- integration registry (docs/spec/openapi.json Integration.*) ---
@@ -6702,22 +6830,111 @@ fn lock_worktree_inventory() -> MutexGuard<'static, HashMap<String, Vec<Value>>>
     WORKTREE_INVENTORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn git_worktree_dirs(root: &str) -> Vec<String> {
-    let mut dirs = Vec::new();
-    if let Ok(out) = std::process::Command::new("git").args(["-C", root, "worktree", "list", "--porcelain"]).output() {
+/// `(directory, is_main)` per `git worktree list --porcelain` entry.
+/// Index 0 is the main worktree (mirrors upstream `Git.worktree.list`
+/// kind assignment: `index === 0 ? "main" : "linked"`), even when the
+/// command runs from a linked worktree.
+fn git_worktree_entries(root: &str) -> Vec<(String, bool)> {
+    let mut entries = Vec::new();
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["-C", root, "worktree", "list", "--porcelain"])
+        .output()
+    {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 if let Some(p) = line.strip_prefix("worktree ") {
-                    dirs.push(p.trim().to_string());
+                    let is_main = entries.is_empty();
+                    entries.push((p.trim().to_string(), is_main));
                 }
             }
         }
     }
-    dirs
+    entries
+}
+
+/// Main checkout owning `dir` (itself when `dir` is a main checkout).
+/// `None` when git cannot list the repo (e.g. the main checkout was
+/// deleted out from under a linked worktree).
+fn git_main_worktree(dir: &str) -> Option<String> {
+    git_worktree_entries(dir).into_iter().next().map(|(d, _)| d)
+}
+
+fn worktree_entry(directory: &str, strategy: Option<&str>) -> Value {
+    match strategy {
+        Some(s) => json!({"directory": directory, "strategy": s}),
+        None => json!({"directory": directory}),
+    }
+}
+
+/// Insert-or-claim mirroring upstream `ops.create` conflict rules:
+/// a plain (unowned) row is claimed by a strategy discovery, an owned
+/// row is never downgraded or re-owned, and a root discovery never
+/// overwrites an existing row.
+fn worktree_upsert(entries: &mut Vec<Value>, directory: &str, strategy: Option<&str>) {
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|e| e.get("directory").and_then(|v| v.as_str()) == Some(directory))
+    {
+        if let Some(s) = strategy {
+            if existing.get("strategy").and_then(|v| v.as_str()).is_none() {
+                if let Some(obj) = existing.as_object_mut() {
+                    obj.insert("strategy".to_string(), json!(s));
+                }
+            }
+        }
+    } else {
+        entries.push(worktree_entry(directory, strategy));
+    }
+}
+
+/// Normalized `host/path` identity for a remote URL, mirroring upstream
+/// project `url()`/`parts()` (scp-like and URL forms collapse; `.git`
+/// and trailing slashes stripped; host lower-cased). `None` for
+/// `file:` URLs and host-less local paths.
+fn git_origin_key(origin: &str) -> Option<String> {
+    let value = origin.trim();
+    if value.is_empty() || value.starts_with("file:") {
+        return None;
+    }
+    let (host, path) = if let Some(rest) = value.split_once("://").map(|(_, r)| r) {
+        // URL form: [user@]host[:port][/path]
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let host_part = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_part.split(':').next().unwrap_or("");
+        (host, path)
+    } else {
+        // scp-like form: [user@]host:path (host part carries no '/')
+        let (host_part, path) = value.split_once(':')?;
+        if host_part.contains('/') {
+            return None;
+        }
+        (host_part.rsplit('@').next().unwrap_or(host_part), path)
+    };
+    let mut pathname = path.trim_start_matches('/').trim_end_matches('/').to_string();
+    if let Some(stripped) = pathname.strip_suffix(".git") {
+        pathname = stripped.trim_end_matches('/').to_string();
+    }
+    if host.is_empty() || pathname.is_empty() {
+        return None;
+    }
+    Some(format!("{}/{}", host.to_ascii_lowercase(), pathname))
+}
+
+fn origins_match(a: &str, b: &str) -> bool {
+    match (git_origin_key(a), git_origin_key(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.trim() == b.trim(),
+    }
 }
 
 fn git_origin(root: &str) -> Option<String> {
-    let out = std::process::Command::new("git").args(["-C", root, "remote", "get-url", "origin"]).output().ok()?;
+    let out = std::process::Command::new("git")
+        .args(["-C", root, "remote", "get-url", "origin"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -6740,15 +6957,21 @@ pub fn seed_worktree_inventory(info: &Value) {
         return;
     };
     let pid = info.get("projectID").and_then(|v| v.as_str()).unwrap_or("global").to_string();
-    let mut dirs = git_worktree_dirs(&root);
-    if dirs.is_empty() {
-        dirs.push(root.clone());
+    // Canonical main checkout is the first porcelain entry; the session's
+    // own checkout (`root`, the git toplevel) differs from it only when
+    // the session opened inside a linked worktree (mirrors upstream
+    // project persist: canonical row unowned, own linked row `"git"`).
+    let main = git_main_worktree(&root).unwrap_or_else(|| root.clone());
+    // Merge, never replace: clones sharing a project (same origin) each
+    // register their own root, like upstream's onConflictDoNothing rows.
+    // Replacing here dropped the first clone as soon as a session opened
+    // in the second, so `list` reported one root where two were saved.
+    let mut guard = lock_worktree_inventory();
+    let entries = guard.entry(pid).or_default();
+    worktree_upsert(entries, &main, None);
+    if root != main {
+        worktree_upsert(entries, &root, Some("git"));
     }
-    if !dirs.iter().any(|d| d == &root) {
-        dirs.insert(0, root);
-    }
-    let entries: Vec<Value> = dirs.iter().map(|d| json!({"directory": d})).collect();
-    lock_worktree_inventory().insert(pid, entries);
 }
 
 fn worktree_error_body(message: &str) -> Value {
@@ -6759,17 +6982,17 @@ fn worktree_project_known(s: &crate::AppState, pid: &str) -> bool {
     if lock_worktree_inventory().contains_key(pid) {
         return true;
     }
-    s.engine.list().iter().any(|i| i.get("projectID").and_then(|v| v.as_str()) == Some(pid))
+    s.engine
+        .list()
+        .iter()
+        .any(|i| i.get("projectID").and_then(|v| v.as_str()) == Some(pid))
 }
 
 fn worktree_not_found(pid: &str) -> axum::response::Response {
     err_status(StatusCode::NOT_FOUND, worktree_error_body(&format!("Project not found: {pid}")))
 }
 
-async fn worktree_list(
-    State(s): State<crate::AppState>,
-    axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> impl IntoResponse {
+async fn worktree_list(State(s): State<crate::AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> impl IntoResponse {
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let Some(pid) = crate::query_one(&pairs, "projectID") else {
         if crate::query_one(&pairs, "location[directory]").is_some() {
@@ -6800,10 +7023,37 @@ async fn worktree_create_route(State(s): State<crate::AppState>, body: axum::bod
     if !worktree_project_known(&s, &pid) {
         return worktree_not_found(&pid);
     }
-    let root = lock_worktree_inventory()
-        .get(&pid)
-        .and_then(|e| e.first())
-        .and_then(|x| x.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()));
+    let stored = lock_worktree_inventory().get(&pid).cloned().unwrap_or_default();
+    let plain_dirs: Vec<String> = stored
+        .iter()
+        .filter(|e| e.get("strategy").and_then(|v| v.as_str()).is_none())
+        .filter_map(|e| e.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+        .collect();
+    // Canonical checkout: first surviving plain root, else the first
+    // plain root (named in the unavailable error below), else any stored
+    // row, else a session checkout for this project.
+    let root = plain_dirs
+        .iter()
+        .find(|d| std::path::Path::new(*d).exists())
+        .cloned()
+        .or_else(|| plain_dirs.first().cloned())
+        .or_else(|| {
+            stored
+                .first()
+                .and_then(|x| x.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+        })
+        .or_else(|| {
+            s.engine
+                .list()
+                .iter()
+                .find(|i| i.get("projectID").and_then(|v| v.as_str()) == Some(pid.as_str()))
+                .and_then(|i| {
+                    i.get("directory")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| i.pointer("/location/directory").and_then(|v| v.as_str()))
+                        .map(|d| git_toplevel(d).unwrap_or_else(|| d.to_string()))
+                })
+        });
     let Some(root) = root else {
         return err_status(StatusCode::BAD_REQUEST, worktree_error_body("Worktree directory unavailable"));
     };
@@ -6813,34 +7063,99 @@ async fn worktree_create_route(State(s): State<crate::AppState>, body: axum::bod
             worktree_error_body(&format!("Worktree directory unavailable: {root}")),
         );
     }
-    let target = parsed
+    // Source checkout: explicit `from` must be a stored row of this
+    // project (upstream `source()`), otherwise the canonical root.
+    let source = match parsed.get("from").and_then(|v| v.as_str()).filter(|f| !f.is_empty()) {
+        Some(from) => {
+            if stored.iter().any(|e| e.get("directory").and_then(|v| v.as_str()) == Some(from)) {
+                from.to_string()
+            } else {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    worktree_error_body(&format!(
+                        "Cannot create a worktree from {from}: it is not a checkout of this project that supports worktrees, such as a git repository"
+                    )),
+                );
+            }
+        }
+        None => root.clone(),
+    };
+    // Parent directory: explicit `directory`, else the project config's
+    // `worktree.directory` (loaded from the checkout, then the server
+    // directory — never the request location), else a server-local
+    // default. The target is `<parent>/<name ?? slug>` (upstream).
+    let configured_directory = |dir: &str| {
+        crate::config::load(dir)
+            .raw
+            .pointer("/worktree/directory")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.to_string())
+    };
+    let parent_dir = parsed
         .get("directory")
         .and_then(|v| v.as_str())
-        .map(|x| x.to_string())
-        .or_else(|| {
-            parsed.get("name").and_then(|v| v.as_str()).map(|n| {
-                std::path::Path::new(&root)
-                    .parent()
-                    .map(|p| p.join(n).display().to_string())
-                    .unwrap_or_else(|| n.to_string())
-            })
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.to_string())
+        .or_else(|| configured_directory(&root))
+        .or_else(|| configured_directory(&s.directory))
+        .unwrap_or_else(|| {
+            let short: String = pid.chars().take(6).collect();
+            std::path::Path::new(&s.directory)
+                .join("worktree")
+                .join(short)
+                .display()
+                .to_string()
         });
-    let Some(target) = target else {
-        return err_status(
-            StatusCode::BAD_REQUEST,
-            crate::types::err_body("InvalidRequestError", "directory is required", vec![("field", json!("directory"))]),
-        );
-    };
-    match std::process::Command::new("git").args(["-C", &root, "worktree", "add", &target]).output() {
+    let name = parsed
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| crate::types::gen_id("wt"));
+    let parent_path = std::path::Path::new(&parent_dir);
+    let mut target_path = parent_path.join(&name);
+    let mut suffix = 1u32;
+    while target_path.exists() {
+        suffix += 1;
+        if suffix > 10 {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                worktree_error_body(&format!("Worktree destination already exists: {}", target_path.display())),
+            );
+        }
+        target_path = parent_path.join(format!("{name}-{suffix}"));
+    }
+    let target = target_path.display().to_string();
+    let git_ref = parsed
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or("HEAD");
+    if let Some(parent) = target_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::process::Command::new("git")
+        .args(["-C", &source, "worktree", "add", "--detach", "--", &target, git_ref])
+        .output()
+    {
         Ok(out) if out.status.success() => {
-            lock_worktree_inventory().entry(pid.clone()).or_default().push(json!({"directory": target}));
-            Json(located(&s.directory, json!({"directory": target}))).into_response()
+            // Created rows carry the builtin strategy; success is the
+            // bare `Worktree.Info` ({directory} only), no envelope.
+            {
+                let mut guard = lock_worktree_inventory();
+                worktree_upsert(guard.entry(pid.clone()).or_default(), &target, Some("git"));
+            }
+            Json(json!({"directory": target})).into_response()
         }
         Ok(out) => err_status(
             StatusCode::BAD_REQUEST,
             worktree_error_body(&format!("git worktree add failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
         ),
-        Err(e) => err_status(StatusCode::BAD_REQUEST, worktree_error_body(&format!("git worktree add unavailable: {e}"))),
+        Err(e) => err_status(
+            StatusCode::BAD_REQUEST,
+            worktree_error_body(&format!("git worktree add unavailable: {e}")),
+        ),
     }
 }
 
@@ -6851,13 +7166,18 @@ async fn worktree_delete_route(
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let pid = crate::query_one(&pairs, "projectID").unwrap_or_default();
     let dir = crate::query_one(&pairs, "directory").unwrap_or_default();
-    let root = lock_worktree_inventory().get(&pid).and_then(|e| e.first()).and_then(|x| x.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()));
+    let root = lock_worktree_inventory()
+        .get(&pid)
+        .and_then(|e| e.first())
+        .and_then(|x| x.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()));
     if let Some(entries) = lock_worktree_inventory().get_mut(&pid) {
         entries.retain(|e| e.get("directory").and_then(|v| v.as_str()) != Some(dir.as_str()));
     }
     if let Some(root) = root {
         if std::path::Path::new(&dir).exists() {
-            let _ = std::process::Command::new("git").args(["-C", &root, "worktree", "remove", "--force", &dir]).output();
+            let _ = std::process::Command::new("git")
+                .args(["-C", &root, "worktree", "remove", "--force", &dir])
+                .output();
         }
     }
     let _ = &s;
@@ -6869,38 +7189,96 @@ async fn worktree_refresh(State(s): State<crate::AppState>, body: axum::body::By
     let Some(pid) = parsed.get("projectID").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    let root = lock_worktree_inventory()
-        .get(&pid)
-        .and_then(|e| e.first())
-        .and_then(|x| x.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()));
-    let Some(root) = root else {
+    // Prune-only-missing + discover-from-every-root (upstream refresh):
+    // roots are the stored unowned (strategy-less) checkouts that still
+    // exist — every registered clone, not just the first entry. Using
+    // only the first entry wiped the whole inventory when that clone
+    // was deleted, losing surviving clones and their worktrees.
+    let stored = lock_worktree_inventory().get(&pid).cloned().unwrap_or_default();
+    if stored.is_empty() {
         return StatusCode::NO_CONTENT.into_response();
+    }
+    let mut entries: Vec<Value> = stored
+        .iter()
+        .filter(|e| {
+            e.get("directory")
+                .and_then(|v| v.as_str())
+                .is_some_and(|d| std::path::Path::new(d).is_dir())
+        })
+        .cloned()
+        .collect();
+    let roots: Vec<String> = stored
+        .iter()
+        .filter(|e| e.get("strategy").and_then(|v| v.as_str()).is_none())
+        .filter_map(|e| e.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+        .filter(|d| std::path::Path::new(d).is_dir())
+        .collect();
+    // A root's own repository: main checkout plain, linked
+    // worktrees strategy `"git"` (existing on disk only).
+    let discover_repo = |entries: &mut Vec<Value>, repo_root: &str| {
+        for (dir, is_main) in git_worktree_entries(repo_root) {
+            if !std::path::Path::new(&dir).is_dir() {
+                continue;
+            }
+            if is_main {
+                worktree_upsert(entries, &dir, None);
+            } else {
+                worktree_upsert(entries, &dir, Some("git"));
+            }
+        }
     };
-    if !std::path::Path::new(&root).exists() {
-        lock_worktree_inventory().insert(pid, Vec::new());
-        return StatusCode::NO_CONTENT.into_response();
+    for root in &roots {
+        discover_repo(&mut entries, root);
     }
-    let mut dirs = git_worktree_dirs(&root);
-    if dirs.is_empty() {
-        dirs.push(root.clone());
-    }
-    // Discover clones: sibling repositories sharing this repo's origin.
-    if let Some(origin) = git_origin(&root) {
-        if let Some(parent) = std::path::Path::new(&root).parent() {
-            if let Ok(rd) = std::fs::read_dir(parent) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() && path.join(".git").exists() {
-                        let pstr = path.display().to_string();
-                        if !dirs.contains(&pstr) && git_origin(&pstr).as_deref() == Some(origin.as_str()) {
-                            dirs.push(pstr);
-                        }
-                    }
-                }
+    // Sibling clones sharing a root's origin (covers a clone whose
+    // session never seeded a row): scan each root's parent, resolve
+    // every candidate to its main checkout, and match by normalized
+    // origin. Candidates that are themselves linked worktrees resolve
+    // to their main checkout, so they are never registered as roots.
+    let mut scanned_parents: Vec<(PathBuf, String)> = Vec::new();
+    for root in &roots {
+        let Some(origin) = git_origin(root) else {
+            continue;
+        };
+        let Some(parent) = std::path::Path::new(root).parent() else {
+            continue;
+        };
+        if scanned_parents
+            .iter()
+            .any(|(p, o)| p.as_path() == parent && origins_match(o, &origin))
+        {
+            continue;
+        }
+        scanned_parents.push((parent.to_path_buf(), origin.clone()));
+        let Ok(rd) = std::fs::read_dir(parent) else {
+            continue;
+        };
+        let mut candidates: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.join(".git").exists())
+            .collect();
+        candidates.sort();
+        for candidate in candidates {
+            let candidate_str = candidate.display().to_string();
+            let Some(main) = git_main_worktree(&candidate_str) else {
+                continue;
+            };
+            if !std::path::Path::new(&main).is_dir() {
+                continue;
+            }
+            if entries
+                .iter()
+                .any(|e| e.get("directory").and_then(|v| v.as_str()) == Some(main.as_str()))
+            {
+                continue;
+            }
+            if git_origin(&main).is_some_and(|o| origins_match(&o, &origin)) {
+                worktree_upsert(&mut entries, &main, None);
+                discover_repo(&mut entries, &main);
             }
         }
     }
-    let entries: Vec<Value> = dirs.iter().map(|d| json!({"directory": d})).collect();
     lock_worktree_inventory().insert(pid, entries);
     let _ = &s;
     StatusCode::NO_CONTENT.into_response()
@@ -7011,7 +7389,10 @@ fn find_git_root(dir: &str) -> Option<String> {
 }
 
 fn git_toplevel(dir: &str) -> Option<String> {
-    let out = std::process::Command::new("git").args(["-C", dir, "rev-parse", "--show-toplevel"]).output().ok()?;
+    let out = std::process::Command::new("git")
+        .args(["-C", dir, "rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -7040,7 +7421,11 @@ async fn vcs_init(
         if p != "git" {
             return err_status(
                 StatusCode::BAD_REQUEST,
-                crate::types::err_body("InvalidRequestError", &format!("Unsupported VCS provider: {p}"), vec![("field", json!("provider"))]),
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    &format!("Unsupported VCS provider: {p}"),
+                    vec![("field", json!("provider"))],
+                ),
             )
             .into_response();
         }
@@ -7057,10 +7442,32 @@ async fn vcs_init(
         .into_response();
     }
     match std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).output() {
-        Ok(out) if out.status.success() => StatusCode::NO_CONTENT.into_response(),
+        Ok(out) if out.status.success() => {
+            // Register the directory as a git project for /api/project.
+            let canon = std::fs::canonicalize(&dir).map(|p| p.display().to_string()).unwrap_or_else(|_| dir.clone());
+            let hash = crate::storage::sha256_hex(canon.as_bytes());
+            let pid = format!("proj_{}", &hash[..16.min(hash.len())]);
+            let now = crate::types::now_ms();
+            let mut projects = lock_projects();
+            let created0 = projects.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid.as_str())).and_then(|p| p.pointer("/time/created").cloned()).unwrap_or_else(|| json!(now));
+            if let Some(existing) = projects.iter_mut().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid.as_str())) {
+                if let Some(obj) = existing.as_object_mut() {
+                    obj.insert("vcs".to_string(), json!("git"));
+                    obj.insert("directory".to_string(), json!(dir));
+                    obj.insert("time".to_string(), json!({"created": created0, "updated": now}));
+                }
+            } else {
+                projects.push(json!({"id": pid, "vcs": "git", "directory": dir, "canonical": dir, "time": {"created": now, "updated": now}, "sandboxes": []}));
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(out) => err_status(
             StatusCode::INTERNAL_SERVER_ERROR,
-            crate::types::err_body("UnknownError", &format!("git init failed: {}", String::from_utf8_lossy(&out.stderr).trim()), Vec::new()),
+            crate::types::err_body(
+                "UnknownError",
+                &format!("git init failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
+                Vec::new(),
+            ),
         )
         .into_response(),
         Err(e) => err_status(
@@ -7070,13 +7477,515 @@ async fn vcs_init(
         .into_response(),
     }
 }
-async fn vcs_status(State(s): State<crate::AppState>) -> Json<Value> {
-    Json(located(&s.directory, json!({"files":[]})))
+// --- git-backed vcs base/status/branches/diff ---
+// Mirrors upstream core/src/plugin/vcs/git.ts (FileDiff.Info / FileStatus /
+// Base / BranchList schemas). Commands run at the repo root, so file paths
+// are root-relative; `git_raw` always reports status 1 on spawn failure.
+
+fn git_raw(root: &str, args: &[&str]) -> (i32, String) {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.longpaths=true",
+        "-c",
+        "core.quotepath=false",
+        "-C",
+        root,
+    ])
+    .args(args);
+    match cmd.output() {
+        Ok(out) => (out.status.code().unwrap_or(1), String::from_utf8_lossy(&out.stdout).into_owned()),
+        Err(_) => (1, String::new()),
+    }
 }
-async fn vcs_branches(State(s): State<crate::AppState>) -> Json<Value> {
-    Json(located(&s.directory, json!([])))
+
+fn git_ok_text(root: &str, args: &[&str]) -> Option<String> {
+    let (code, text) = git_raw(root, args);
+    if code == 0 { Some(text) } else { None }
 }
-async fn vcs_diff(
+
+fn git_lines(root: &str, args: &[&str]) -> Vec<String> {
+    git_ok_text(root, args)
+        .map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// Upstream `kind(code)`: porcelain/name-status code -> FileStatus status.
+fn vcs_kind(code: &str) -> &'static str {
+    if code == "??" {
+        "added"
+    } else if code.contains('U') {
+        "modified"
+    } else if code.contains('A') && !code.contains('D') {
+        "added"
+    } else if code.contains('D') && !code.contains('A') {
+        "deleted"
+    } else {
+        "modified"
+    }
+}
+
+fn primary_remote(remotes: &[String]) -> Option<String> {
+    if remotes.iter().any(|r| r == "origin") {
+        Some("origin".to_string())
+    } else if remotes.len() == 1 {
+        Some(remotes[0].clone())
+    } else if remotes.iter().any(|r| r == "upstream") {
+        Some("upstream".to_string())
+    } else {
+        remotes.first().cloned()
+    }
+}
+
+/// Pure upstream `defaultBranch` selection: primary remote's HEAD first
+/// (`remote_head` is the stripped `refs/remotes/<remote>/<branch>` value,
+/// e.g. `origin/main`), then configured `init.defaultBranch` when present
+/// locally, then `main`, then `master`. Returns `(name, ref)`.
+fn select_default_branch(
+    remotes: &[String],
+    remote_head: Option<&str>,
+    configured: Option<&str>,
+    heads: &[String],
+) -> Option<(String, String)> {
+    if let Some(remote) = primary_remote(remotes) {
+        if let Some(head) = remote_head {
+            if let Some(name) = head.strip_prefix(&format!("{remote}/")) {
+                if !name.is_empty() {
+                    return Some((name.to_string(), head.to_string()));
+                }
+            }
+        }
+    }
+    if let Some(cfg) = configured {
+        if heads.iter().any(|h| h == cfg) {
+            return Some((cfg.to_string(), cfg.to_string()));
+        }
+    }
+    if heads.iter().any(|h| h == "main") {
+        return Some(("main".to_string(), "main".to_string()));
+    }
+    if heads.iter().any(|h| h == "master") {
+        return Some(("master".to_string(), "master".to_string()));
+    }
+    None
+}
+
+/// Pure reflog creation-hint extraction: a rename anywhere in the history
+/// disqualifies the creation entry (upstream `base`).
+fn creation_hint(history: &[(String, String)]) -> Option<(String, String)> {
+    if history.iter().any(|(_, msg)| msg.starts_with("Branch: renamed ")) {
+        return None;
+    }
+    history.iter().find_map(|(commit, msg)| {
+        msg.strip_prefix("branch: Created from ")
+            .filter(|origin| !origin.is_empty())
+            .map(|origin| (commit.clone(), origin.to_string()))
+    })
+}
+
+/// Creation hints must name a branch, not HEAD or a revision expression.
+fn creation_origin_valid(input: &str) -> bool {
+    !input.is_empty()
+        && input != "HEAD"
+        && !input.ends_with("/HEAD")
+        && !input
+            .chars()
+            .any(|c| matches!(c, '~' | '^' | ':' | '@' | '{' | '}') || c.is_whitespace())
+}
+
+/// Branch name from a full ref (`refs/heads/x` / `refs/remotes/<remote>/x`).
+fn branch_name_from_full_ref(full: &str) -> Option<String> {
+    if full.ends_with("/HEAD") {
+        return None;
+    }
+    if let Some(rest) = full.strip_prefix("refs/heads/") {
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+    }
+    if let Some(rest) = full.strip_prefix("refs/remotes/") {
+        if let Some((_, tail)) = rest.split_once('/') {
+            if !tail.is_empty() {
+                return Some(tail.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_hex_commit(s: &str) -> bool {
+    (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn parse_count(s: &str) -> u64 {
+    if s == "-" || s.is_empty() {
+        0
+    } else {
+        s.trim().parse::<u64>().unwrap_or(0)
+    }
+}
+
+#[derive(Clone)]
+struct VcsItem {
+    file: String,
+    code: String,
+    status: String,
+}
+
+fn parse_status_z(text: &str) -> Vec<VcsItem> {
+    text.split('\0')
+        .filter(|item| item.len() >= 3)
+        .filter_map(|item| {
+            let file = &item[3..];
+            if file.is_empty() {
+                return None;
+            }
+            let code = &item[..2];
+            Some(VcsItem {
+                file: file.to_string(),
+                code: code.to_string(),
+                status: vcs_kind(code).to_string(),
+            })
+        })
+        .collect()
+}
+
+fn parse_name_status_z(text: &str) -> Vec<VcsItem> {
+    let fields: Vec<&str> = text.split('\0').filter(|f| !f.is_empty()).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < fields.len() {
+        let (code, file) = (fields[i], fields[i + 1]);
+        if !code.is_empty() && !file.is_empty() {
+            out.push(VcsItem {
+                file: file.to_string(),
+                code: code.to_string(),
+                status: vcs_kind(code).to_string(),
+            });
+        }
+        i += 2;
+    }
+    out
+}
+
+fn parse_numstat_z(text: &str) -> Vec<(String, u64, u64)> {
+    text.split('\0')
+        .filter_map(|item| {
+            let mut parts = item.splitn(3, '\t');
+            let add = parts.next()?;
+            let del = parts.next()?;
+            let file = parts.next()?;
+            if file.is_empty() {
+                return None;
+            }
+            Some((file.to_string(), parse_count(add), parse_count(del)))
+        })
+        .collect()
+}
+
+fn parse_branch_refs(lines: &[String], search: Option<&str>, limit: usize) -> Vec<String> {
+    let needle = search.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for line in lines {
+        let Some(sep) = line.find('\0') else { continue };
+        let name = &line[..sep];
+        if name.is_empty() || !line[sep + 1..].is_empty() {
+            continue;
+        }
+        if let Some(n) = &needle {
+            if !name.to_lowercase().contains(n.as_str()) {
+                continue;
+            }
+        }
+        out.push(name.to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn git_has_head(root: &str) -> bool {
+    git_raw(root, &["rev-parse", "--verify", "HEAD"]).0 == 0
+}
+
+fn git_current_branch(root: &str) -> Option<String> {
+    let text = git_ok_text(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let name = text.trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn git_resolve(root: &str, reference: &str) -> Option<String> {
+    let expr = format!("{reference}^{{commit}}");
+    let text = git_ok_text(root, &["rev-parse", "--verify", "--end-of-options", &expr])?;
+    let sha = text.trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
+}
+
+fn git_is_ancestor(root: &str, commit: &str, reference: &str) -> bool {
+    is_hex_commit(commit) && git_raw(root, &["merge-base", "--is-ancestor", commit, reference]).0 == 0
+}
+
+/// Resolve a creation/default hint to `(branch name, full ref)`, requiring
+/// a heads/remotes ref (never `/HEAD`) with a resolvable commit.
+fn git_named_ref(root: &str, input: &str) -> Option<(String, String)> {
+    if !creation_origin_valid(input) {
+        return None;
+    }
+    let full = git_ok_text(root, &["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", input])?;
+    let full = full.trim().to_string();
+    if full.ends_with("/HEAD") || git_resolve(root, &full).is_none() {
+        return None;
+    }
+    branch_name_from_full_ref(&full).map(|name| (name, full))
+}
+
+fn git_default_branch(root: &str) -> Option<(String, String)> {
+    let remotes = git_lines(root, &["remote"]);
+    let remote_head = primary_remote(&remotes).and_then(|remote| {
+        let r = format!("refs/remotes/{remote}/HEAD");
+        let text = git_ok_text(root, &["symbolic-ref", &r])?;
+        text.trim().strip_prefix("refs/remotes/").map(str::to_owned)
+    });
+    let configured = git_ok_text(root, &["config", "init.defaultBranch"])
+        .map(|t| t.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let heads = git_lines(root, &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]);
+    select_default_branch(&remotes, remote_head.as_deref(), configured.as_deref(), &heads)
+}
+
+/// Upstream `base()`: reflog creation branch wins; otherwise the default
+/// branch only when currently on it. `Ok(None)` = no HEAD yet (data:null);
+/// `Err(message)` = DiffError text (-> 503, service "vcs").
+fn git_review_base(root: &str) -> Result<Option<Value>, String> {
+    if !git_has_head(root) {
+        return Ok(None);
+    }
+    let Some(current) = git_current_branch(root) else {
+        return Err("Choose a review base".to_string());
+    };
+    let history: Vec<(String, String)> = git_lines(
+        root,
+        &[
+            "reflog",
+            "show",
+            "--max-count=256",
+            "--format=%H%x00%gs",
+            &format!("refs/heads/{current}"),
+        ],
+    )
+    .iter()
+    .filter_map(|line| {
+        let (commit, msg) = line.split_once('\0')?;
+        if commit.bytes().all(|b| b.is_ascii_hexdigit()) && !commit.is_empty() && !msg.is_empty() {
+            Some((commit.to_string(), msg.to_string()))
+        } else {
+            None
+        }
+    })
+    .collect();
+    if let Some((commit, origin)) = creation_hint(&history) {
+        if creation_origin_valid(&origin) {
+            if let Some((name, full)) = git_named_ref(root, &origin) {
+                if name != current && git_is_ancestor(root, &commit, "HEAD") && git_is_ancestor(root, &commit, &full) {
+                    return Ok(Some(json!({"name": name, "ref": full, "source": "reflog"})));
+                }
+            }
+        }
+    }
+    let Some((default_name, default_ref)) = git_default_branch(root) else {
+        return Err("Choose a review base".to_string());
+    };
+    if current != default_name {
+        return Err("Choose a review base".to_string());
+    }
+    let Some((_, full)) = git_named_ref(root, &default_ref) else {
+        return Err("The default review base is unavailable".to_string());
+    };
+    Ok(Some(json!({"name": default_name, "ref": full, "source": "default"})))
+}
+
+fn git_status_items(root: &str) -> Vec<VcsItem> {
+    let (_, text) = git_raw(
+        root,
+        &["status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z", "--", "."],
+    );
+    parse_status_z(&text)
+}
+
+fn git_diff_items_against(root: &str, reference: &str, target: Option<&str>) -> Vec<VcsItem> {
+    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-renames", "--name-status", "-z", reference];
+    if let Some(t) = target {
+        args.push(t);
+    }
+    args.extend(["--", "."]);
+    let (code, text) = git_raw(root, &args);
+    if code != 0 {
+        return Vec::new();
+    }
+    parse_name_status_z(&text)
+}
+
+fn git_diff_items_cached(root: &str, head: bool) -> Vec<VcsItem> {
+    let mut args: Vec<&str> = vec!["diff", "--cached", "--no-ext-diff", "--no-renames", "--name-status", "-z"];
+    if head {
+        args.push("HEAD");
+    }
+    args.extend(["--", "."]);
+    let (code, text) = git_raw(root, &args);
+    if code != 0 {
+        return Vec::new();
+    }
+    parse_name_status_z(&text)
+}
+
+fn git_stats_against(root: &str, reference: &str, target: Option<&str>) -> HashMap<String, (u64, u64)> {
+    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", reference];
+    if let Some(t) = target {
+        args.push(t);
+    }
+    args.extend(["--", "."]);
+    let (_, text) = git_raw(root, &args);
+    parse_numstat_z(&text).into_iter().map(|(f, a, d)| (f, (a, d))).collect()
+}
+
+fn git_stats_cached(root: &str, head: bool) -> HashMap<String, (u64, u64)> {
+    let mut args: Vec<&str> = vec!["diff", "--cached", "--no-ext-diff", "--no-renames", "--numstat", "-z"];
+    if head {
+        args.push("HEAD");
+    }
+    args.extend(["--", "."]);
+    let (_, text) = git_raw(root, &args);
+    parse_numstat_z(&text).into_iter().map(|(f, a, d)| (f, (a, d))).collect()
+}
+
+fn git_patch_against(root: &str, reference: &str, target: Option<&str>, file: &str, context: u64) -> String {
+    let unified = format!("--unified={context}");
+    let mut args: Vec<&str> = vec!["diff", "--patch", "--no-ext-diff", "--no-renames", &unified, reference];
+    if let Some(t) = target {
+        args.push(t);
+    }
+    args.extend(["--", file]);
+    git_raw(root, &args).1
+}
+
+fn git_patch_cached(root: &str, head: bool, file: &str, context: u64) -> String {
+    let unified = format!("--unified={context}");
+    let mut args: Vec<&str> = vec!["diff", "--cached", "--patch", "--no-ext-diff", "--no-renames", &unified];
+    if head {
+        args.push("HEAD");
+    }
+    args.extend(["--", file]);
+    git_raw(root, &args).1
+}
+
+fn git_patch_untracked(root: &str, file: &str, context: u64) -> String {
+    // A folder entry (untracked directory) has no patch of its own.
+    if file.ends_with('/') {
+        return String::new();
+    }
+    let unified = format!("--unified={context}");
+    // `git diff --no-index` exits 1 when files differ; the patch is stdout.
+    git_raw(
+        root,
+        &[
+            "diff",
+            "--no-index",
+            "--patch",
+            "--no-ext-diff",
+            "--no-renames",
+            &unified,
+            "--",
+            "/dev/null",
+            file,
+        ],
+    )
+    .1
+}
+
+fn git_untracked_stat(root: &str, file: &str) -> (u64, u64) {
+    let (_, text) = git_raw(root, &["diff", "--no-index", "--numstat", "--", "/dev/null", file]);
+    let mut parts = text.trim().split('\t');
+    (parse_count(parts.next().unwrap_or("")), parse_count(parts.next().unwrap_or("")))
+}
+
+fn fill_untracked_stats(root: &str, items: &[VcsItem], stats: &mut HashMap<String, (u64, u64)>) {
+    for item in items {
+        if item.status == "added" && !stats.contains_key(&item.file) && !item.file.ends_with('/') {
+            let stat = git_untracked_stat(root, &item.file);
+            stats.insert(item.file.clone(), stat);
+        }
+    }
+}
+
+fn merge_items(primary: Vec<VcsItem>, extra: Vec<VcsItem>) -> Vec<VcsItem> {
+    let mut out: Vec<VcsItem> = Vec::new();
+    for item in primary.into_iter().chain(extra) {
+        if !out.iter().any(|i| i.file == item.file) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn vcs_empty_patch(file: &str) -> String {
+    format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n")
+}
+
+/// Sorted, de-duplicated FileDiff.Info rows for `items`.
+fn build_vcs_entries(mut items: Vec<VcsItem>, stats: &HashMap<String, (u64, u64)>, patch_for: &dyn Fn(&VcsItem) -> String) -> Vec<Value> {
+    items.sort_by(|a, b| a.file.cmp(&b.file));
+    items.dedup_by(|a, b| a.file == b.file);
+    items
+        .iter()
+        .map(|item| {
+            let (additions, deletions) = stats.get(&item.file).copied().unwrap_or((0, 0));
+            let patch = patch_for(item);
+            json!({
+                "file": item.file,
+                "patch": if patch.is_empty() { vcs_empty_patch(&item.file) } else { patch },
+                "additions": additions,
+                "deletions": deletions,
+                "status": item.status,
+            })
+        })
+        .collect()
+}
+
+fn vcs_working_entries(root: &str, context: u64) -> Vec<Value> {
+    if git_has_head(root) {
+        let untracked: Vec<VcsItem> = git_status_items(root).into_iter().filter(|i| i.code == "??").collect();
+        let items = merge_items(git_diff_items_against(root, "HEAD", None), untracked);
+        let mut stats = git_stats_against(root, "HEAD", None);
+        fill_untracked_stats(root, &items, &mut stats);
+        let patch_for = |item: &VcsItem| {
+            if item.code == "??" {
+                git_patch_untracked(root, &item.file, context)
+            } else {
+                git_patch_against(root, "HEAD", None, &item.file, context)
+            }
+        };
+        build_vcs_entries(items, &stats, &patch_for)
+    } else {
+        let items = git_status_items(root);
+        let mut stats = HashMap::new();
+        fill_untracked_stats(root, &items, &mut stats);
+        let patch_for = |item: &VcsItem| git_patch_untracked(root, &item.file, context);
+        build_vcs_entries(items, &stats, &patch_for)
+    }
+}
+
+fn vcs_unavailable(message: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::types::err_body("ServiceUnavailableError", message, vec![("service", json!("vcs"))]),
+    )
+}
+
+async fn vcs_status(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
@@ -7086,35 +7995,276 @@ async fn vcs_diff(
     let Some(root) = git_toplevel(&dir) else {
         return Json(located(&dir, json!([])));
     };
-    let mode = crate::query_one(&pairs, "mode").unwrap_or_else(|| "working".to_string());
-    let args: Vec<&str> = if mode == "staged" {
-        vec!["-C", &root, "diff", "--cached", "--name-only"]
+    let mut items = git_status_items(&root);
+    let mut stats = if git_has_head(&root) {
+        git_stats_against(&root, "HEAD", None)
     } else {
-        vec!["-C", &root, "status", "--porcelain"]
+        HashMap::new()
     };
-    let mut files: Vec<Value> = Vec::new();
-    if let Ok(out) = std::process::Command::new("git").args(&args).output() {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let file = if mode == "staged" {
-                    line.trim().to_string()
-                } else {
-                    let rest = line.get(3..).unwrap_or(line).trim();
-                    match rest.rsplit_once(" -> ") {
-                        Some((_, new)) => new.to_string(),
-                        None => rest.to_string(),
+    fill_untracked_stats(&root, &items, &mut stats);
+    items.sort_by(|a, b| a.file.cmp(&b.file));
+    let data: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            let (additions, deletions) = stats.get(&item.file).copied().unwrap_or((0, 0));
+            json!({"file": item.file, "additions": additions, "deletions": deletions, "status": item.status})
+        })
+        .collect();
+    Json(located(&dir, json!(data)))
+}
+
+async fn vcs_branches(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let Some(root) = git_toplevel(&dir) else {
+        return Json(located(&dir, json!([])));
+    };
+    let limit = crate::query_one(&pairs, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .map(|n| n.min(100))
+        .unwrap_or(50);
+    let search = crate::query_one(&pairs, "search");
+    let lines = git_lines(
+        &root,
+        &[
+            "for-each-ref",
+            "--sort=refname",
+            "--sort=-committerdate",
+            "--format=%(refname:lstrip=2)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    );
+    Json(located(&dir, json!(parse_branch_refs(&lines, search.as_deref(), limit))))
+}
+
+async fn vcs_diff(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let Some(root) = git_toplevel(&dir) else {
+        return Json(located(&dir, json!([]))).into_response();
+    };
+    let mode = crate::query_one(&pairs, "mode").unwrap_or_else(|| "working".to_string());
+    let context = crate::query_one(&pairs, "context").and_then(|v| v.parse::<u64>().ok()).unwrap_or(3);
+    let entries: Vec<Value> = if mode == "staged" {
+        // Legacy r12 mode (not in upstream Mode): index vs HEAD.
+        let head = git_has_head(&root);
+        let items = git_diff_items_cached(&root, head);
+        let stats = git_stats_cached(&root, head);
+        let patch_for = |item: &VcsItem| git_patch_cached(&root, head, &item.file, context);
+        build_vcs_entries(items, &stats, &patch_for)
+    } else if mode == "committed" || mode == "branch" {
+        if !git_has_head(&root) {
+            if mode == "committed" {
+                Vec::new()
+            } else {
+                vcs_working_entries(&root, context)
+            }
+        } else {
+            let base_ref = crate::query_one(&pairs, "base")
+                .filter(|b| !b.is_empty())
+                .or_else(|| git_default_branch(&root).map(|(_, r)| r));
+            let merge_commit = base_ref.as_ref().and_then(|b| git_resolve(&root, b)).and_then(|resolved| {
+                git_ok_text(&root, &["merge-base", &resolved, "HEAD"])
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+            });
+            let Some(merge_commit) = merge_commit else {
+                let message = match &base_ref {
+                    Some(b) => format!("No merge base available for {b}"),
+                    None => "No review base available".to_string(),
+                };
+                return vcs_unavailable(&message);
+            };
+            if mode == "committed" {
+                let items = git_diff_items_against(&root, &merge_commit, Some("HEAD"));
+                let stats = git_stats_against(&root, &merge_commit, Some("HEAD"));
+                let patch_for = |item: &VcsItem| git_patch_against(&root, &merge_commit, Some("HEAD"), &item.file, context);
+                build_vcs_entries(items, &stats, &patch_for)
+            } else {
+                let untracked: Vec<VcsItem> = git_status_items(&root).into_iter().filter(|i| i.code == "??").collect();
+                let items = merge_items(git_diff_items_against(&root, &merge_commit, None), untracked);
+                let mut stats = git_stats_against(&root, &merge_commit, None);
+                fill_untracked_stats(&root, &items, &mut stats);
+                let patch_for = |item: &VcsItem| {
+                    if item.code == "??" {
+                        git_patch_untracked(&root, &item.file, context)
+                    } else {
+                        git_patch_against(&root, &merge_commit, None, &item.file, context)
                     }
                 };
-                if !file.is_empty() {
-                    files.push(json!({"file": file}));
-                }
+                build_vcs_entries(items, &stats, &patch_for)
             }
         }
-    }
-    Json(located(&dir, json!(files)))
+    } else {
+        vcs_working_entries(&root, context)
+    };
+    Json(located(&dir, json!(entries))).into_response()
 }
-async fn vcs_base(State(s): State<crate::AppState>) -> Json<Value> {
-    Json(located(&s.directory, json!({})))
+
+async fn vcs_base(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let Some(root) = git_toplevel(&dir) else {
+        return Json(located(&dir, Value::Null)).into_response();
+    };
+    match git_review_base(&root) {
+        Ok(base) => Json(located(&dir, base.unwrap_or(Value::Null))).into_response(),
+        Err(message) => vcs_unavailable(&message),
+    }
+}
+
+#[cfg(test)]
+mod vcs_tests {
+    use super::*;
+
+    #[test]
+    fn kind_mapping() {
+        assert_eq!(vcs_kind("??"), "added");
+        assert_eq!(vcs_kind("A "), "added");
+        assert_eq!(vcs_kind("AM"), "added");
+        assert_eq!(vcs_kind(" D"), "deleted");
+        assert_eq!(vcs_kind("AD"), "modified");
+        assert_eq!(vcs_kind(" M"), "modified");
+        assert_eq!(vcs_kind("UU"), "modified");
+    }
+
+    #[test]
+    fn default_branch_remote_head_wins() {
+        let remotes = vec!["origin".to_string()];
+        let heads = vec!["main".to_string(), "feature".to_string()];
+        assert_eq!(
+            select_default_branch(&remotes, Some("origin/develop"), Some("main"), &heads),
+            Some(("develop".to_string(), "origin/develop".to_string()))
+        );
+    }
+
+    #[test]
+    fn default_branch_fallbacks() {
+        let none: Vec<String> = Vec::new();
+        let heads = vec!["main".to_string(), "master".to_string()];
+        assert_eq!(
+            select_default_branch(&none, None, None, &heads),
+            Some(("main".into(), "main".into()))
+        );
+        let heads = vec!["feature".to_string(), "master".to_string()];
+        assert_eq!(
+            select_default_branch(&none, None, None, &heads),
+            Some(("master".into(), "master".into()))
+        );
+        assert_eq!(select_default_branch(&none, None, None, &["feature".to_string()]), None);
+        // Configured default beats main/master when it exists locally.
+        let heads = vec!["trunk".to_string(), "main".to_string()];
+        assert_eq!(
+            select_default_branch(&none, None, Some("trunk"), &heads),
+            Some(("trunk".into(), "trunk".into()))
+        );
+        // Configured name absent locally falls through to main.
+        assert_eq!(
+            select_default_branch(&none, None, Some("missing"), &heads),
+            Some(("main".into(), "main".into()))
+        );
+    }
+
+    #[test]
+    fn default_branch_primary_remote() {
+        assert_eq!(primary_remote(&["upstream".into(), "origin".into()]), Some("origin".into()));
+        assert_eq!(primary_remote(&["fork".into()]), Some("fork".into()));
+        assert_eq!(primary_remote(&["fork".into(), "upstream".into()]), Some("upstream".into()));
+        assert_eq!(primary_remote(&[]), None);
+        // Single non-origin remote HEAD.
+        let remotes = vec!["fork".to_string()];
+        assert_eq!(
+            select_default_branch(&remotes, Some("fork/dev"), None, &[]),
+            Some(("dev".to_string(), "fork/dev".to_string()))
+        );
+        // Remote HEAD naming a different remote is ignored.
+        assert_eq!(
+            select_default_branch(&remotes, Some("other/dev"), None, &["main".to_string()]),
+            Some(("main".into(), "main".into()))
+        );
+    }
+
+    #[test]
+    fn creation_hint_rules() {
+        let created = vec![
+            ("abc123".to_string(), "commit: feature".to_string()),
+            ("def456".to_string(), "branch: Created from main".to_string()),
+        ];
+        assert_eq!(creation_hint(&created), Some(("def456".into(), "main".into())));
+        let renamed = vec![
+            (
+                "abc123".to_string(),
+                "Branch: renamed refs/heads/feature to refs/heads/ambiguous".to_string(),
+            ),
+            ("def456".to_string(), "branch: Created from main".to_string()),
+        ];
+        assert_eq!(creation_hint(&renamed), None);
+        assert_eq!(creation_hint(&[]), None);
+    }
+
+    #[test]
+    fn origin_and_ref_name_rules() {
+        assert!(creation_origin_valid("main"));
+        assert!(creation_origin_valid("refs/heads/main"));
+        assert!(creation_origin_valid("origin/main"));
+        assert!(!creation_origin_valid("HEAD"));
+        assert!(!creation_origin_valid("origin/HEAD"));
+        assert!(!creation_origin_valid("main~1"));
+        assert!(!creation_origin_valid("a b"));
+        assert!(!creation_origin_valid(""));
+        assert_eq!(branch_name_from_full_ref("refs/heads/main"), Some("main".into()));
+        assert_eq!(branch_name_from_full_ref("refs/heads/feature/x"), Some("feature/x".into()));
+        assert_eq!(branch_name_from_full_ref("refs/remotes/origin/main"), Some("main".into()));
+        assert_eq!(branch_name_from_full_ref("refs/remotes/origin/HEAD"), None);
+        assert_eq!(branch_name_from_full_ref("refs/tags/v1"), None);
+    }
+
+    #[test]
+    fn parse_status_and_name_status() {
+        let items = parse_status_z(" M file.txt\0?? new.txt\0A  staged.txt\0");
+        assert_eq!(items.len(), 3);
+        assert_eq!((items[0].file.as_str(), items[0].status.as_str()), ("file.txt", "modified"));
+        assert_eq!((items[1].file.as_str(), items[1].status.as_str()), ("new.txt", "added"));
+        assert_eq!((items[2].file.as_str(), items[2].status.as_str()), ("staged.txt", "added"));
+        let items = parse_name_status_z("M\0file.txt\0A\0new.txt\0");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].status, "added");
+    }
+
+    #[test]
+    fn parse_numstat() {
+        assert_eq!(
+            parse_numstat_z("1\t2\tfile.txt\0-\t-\tbin.dat\0"),
+            vec![("file.txt".to_string(), 1, 2), ("bin.dat".to_string(), 0, 0)]
+        );
+    }
+
+    #[test]
+    fn parse_branches_filters_symref_and_limits() {
+        let lines = vec![
+            "feature\0".to_string(),
+            "main\0".to_string(),
+            "origin\0refs/remotes/origin/main".to_string(),
+            "origin/main\0".to_string(),
+        ];
+        assert_eq!(parse_branch_refs(&lines, None, 50), vec!["feature", "main", "origin/main"]);
+        assert_eq!(parse_branch_refs(&lines, Some("MAIN"), 50), vec!["main", "origin/main"]);
+        assert_eq!(parse_branch_refs(&lines, None, 2), vec!["feature", "main"]);
+    }
 }
 async fn config_shell(_s: State<crate::AppState>) -> Json<Value> {
     // Upstream: bare array of ConfigShell.Option {path,name,acceptable}.
@@ -7608,8 +8758,9 @@ async fn form_cancel(
 }
 
 // --- experimental leftovers (docs/route-coverage.md, cheap shapes only) ---
-// Artifacts have no store behind the existing list stubs, so item
-// routes answer the spec's absent-entity 404s. Push keeps a small in-memory
+// Artifacts persist per directory under `.opencode/artifacts/<id>/`
+// (`meta.json` + `files/...` snapshot); the `local` provider is the only
+// registered provider (no JS plugin runtime). Push keeps a small in-memory
 // store so register/get/patch/session shapes stay coherent. Machines are
 // implemented below as the local subset of docs/r6-machine-notes.md §4.
 // Space sync/write needs real sync semantics: still stubbed.
@@ -7629,68 +8780,1119 @@ fn artifact_not_found(id: &str) -> axum::response::Response {
     )
 }
 
-fn artifacts_gate(s: &crate::AppState) -> Option<axum::response::Response> {
-    if crate::config::artifacts_enabled(&s.directory) {
+fn artifacts_gate_dir(dir: &str) -> Option<axum::response::Response> {
+    if crate::config::artifacts_enabled(dir) {
         None
     } else {
         Some(err_status(
             StatusCode::FORBIDDEN,
-            crate::types::err_body("ForbiddenError", "Artifacts are disabled; set experimental.artifacts in config", Vec::new()),
+            crate::types::err_body(
+                "ForbiddenError",
+                "Artifacts are disabled; set experimental.artifacts in config",
+                Vec::new(),
+            ),
         ))
     }
 }
 
-async fn artifact_list(State(s): State<crate::AppState>) -> impl IntoResponse {
-    if let Some(g) = artifacts_gate(&s) {
-        return g;
-    }
-    Json(located(&s.directory, json!([]))).into_response()
+fn artifact_session_not_found(sid: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "SessionNotFoundError",
+            &format!("Session not found: {sid}"),
+            vec![("sessionID", json!(sid))],
+        ),
+    )
 }
 
-async fn artifact_providers_list(State(s): State<crate::AppState>) -> impl IntoResponse {
-    if let Some(g) = artifacts_gate(&s) {
-        return g;
+/// Upstream `Artifact.InvalidError` -> `400 InvalidRequestError{kind:"artifact_invalid",field?}`.
+fn artifact_invalid(reason: &str, field: Option<&str>) -> axum::response::Response {
+    let mut extra = vec![("kind", json!("artifact_invalid"))];
+    if let Some(f) = field {
+        extra.push(("field", json!(f)));
     }
-    Json(located(&s.directory, Value::Array(crate::config::artifact_providers(&s.directory)))).into_response()
+    err_status(
+        StatusCode::BAD_REQUEST,
+        crate::types::err_body("InvalidRequestError", reason, extra),
+    )
 }
 
-async fn artifact_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    if let Some(g) = artifacts_gate(&s) {
-        return g;
-    }
-    artifact_not_found(&id)
+fn artifact_provider_not_found(provider: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "ProviderNotFoundError",
+            &format!("Artifact provider not found: {provider}"),
+            vec![("providerID", json!(provider))],
+        ),
+    )
 }
 
-async fn artifact_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    if let Some(g) = artifacts_gate(&s) {
-        return g;
-    }
-    artifact_not_found(&id)
+// --- local artifact store: <directory>/.opencode/artifacts/<id>/ ---
+// `meta.json` carries the wire Info fields plus internal `directory`,
+// `destination` and parsed `manifest`; `files/<relpath>` is the published
+// snapshot (upstream keeps the row in its DB and the snapshot under the
+// global data dir; here the owning directory scopes the record, matching
+// upstream's per-project `requireRecord`). A process-local index maps
+// id -> directory so location-less get/update/delete/view can locate the
+// record (upstream `Artifact.locate`); on a miss the served directory's
+// store is probed directly, which also covers a restart.
+
+static ARTIFACT_INDEX: std::sync::LazyLock<Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn artifact_index_insert(id: &str, dir: &str) {
+    ARTIFACT_INDEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_string(), dir.to_string());
 }
 
-async fn artifact_patch(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
-    if let Some(g) = artifacts_gate(&s) {
+fn artifact_index_remove(id: &str) {
+    ARTIFACT_INDEX.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+}
+
+fn artifact_root(dir: &str) -> PathBuf {
+    PathBuf::from(dir).join(".opencode").join("artifacts")
+}
+
+fn safe_artifact_id(id: &str) -> bool {
+    id.starts_with("art_") && id.len() > 4 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn artifact_item_dir(dir: &str, id: &str) -> PathBuf {
+    artifact_root(dir).join(id)
+}
+
+fn artifact_files_dir(dir: &str, id: &str) -> PathBuf {
+    artifact_item_dir(dir, id).join("files")
+}
+
+fn artifact_load_meta(dir: &str, id: &str) -> Option<Value> {
+    if !safe_artifact_id(id) {
+        return None;
+    }
+    let text = std::fs::read_to_string(artifact_item_dir(dir, id).join("meta.json")).ok()?;
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .filter(|v| v.get("id").and_then(|v| v.as_str()) == Some(id))
+}
+
+fn artifact_save_meta(dir: &str, id: &str, meta: &Value) -> Result<(), String> {
+    let item = artifact_item_dir(dir, id);
+    std::fs::create_dir_all(&item).map_err(|e| e.to_string())?;
+    let tmp = item.join("meta.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, item.join("meta.json")).map_err(|e| e.to_string())
+}
+
+fn artifact_write_snapshot(dir: &str, id: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    let root = artifact_files_dir(dir, id);
+    if root.exists() {
+        std::fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    for (rel, bytes) in files {
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn artifact_read_snapshot(dir: &str, id: &str) -> BTreeMap<String, Vec<u8>> {
+    fn walk(cur: &std::path::Path, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(rd) = std::fs::read_dir(cur) else { return };
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        entries.sort();
+        for p in entries {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if p.is_dir() {
+                walk(&p, &rel, out);
+            } else if p.is_file() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    out.insert(rel, bytes);
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&artifact_files_dir(dir, id), "", &mut out);
+    out
+}
+
+fn artifact_list_metas(dir: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(artifact_root(dir)) {
+        let mut ids: Vec<String> = Vec::new();
+        for entry in rd.filter_map(|e| e.ok()) {
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    ids.push(name.to_string());
+                }
+            }
+        }
+        ids.sort();
+        for id in ids {
+            if let Some(meta) = artifact_load_meta(dir, &id) {
+                out.push(meta);
+            }
+        }
+    }
+    // Upstream list order: time_updated desc, id desc.
+    out.sort_by(|a, b| {
+        let ua = a.pointer("/time/updated").and_then(Value::as_i64).unwrap_or(0);
+        let ub = b.pointer("/time/updated").and_then(Value::as_i64).unwrap_or(0);
+        let ia = a.get("id").and_then(Value::as_str).unwrap_or("");
+        let ib = b.get("id").and_then(Value::as_str).unwrap_or("");
+        ub.cmp(&ua).then_with(|| ib.cmp(ia))
+    });
+    out
+}
+
+fn artifact_locate_dir(s: &crate::AppState, id: &str) -> Option<String> {
+    let indexed = ARTIFACT_INDEX.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
+    if let Some(dir) = indexed {
+        if artifact_load_meta(&dir, id).is_some() {
+            return Some(dir);
+        }
+        artifact_index_remove(id);
+    }
+    if artifact_load_meta(&s.directory, id).is_some() {
+        artifact_index_insert(id, &s.directory);
+        return Some(s.directory.clone());
+    }
+    None
+}
+
+fn artifact_explicit_dir(pairs: &[(String, String)], headers: &HeaderMap) -> bool {
+    pairs.iter().any(|(k, v)| k == "location[directory]" && !v.is_empty())
+        || headers
+            .get("x-opencode-directory")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.is_empty())
+}
+
+/// Upstream handler `resolveLocation`: explicit location > session's
+/// location (missing session fails here, before the service gate) >
+/// artifact's stored directory > server directory.
+fn artifact_resolve_dir(
+    s: &crate::AppState,
+    pairs: &[(String, String)],
+    headers: &HeaderMap,
+    session_id: Option<&str>,
+    artifact_id: Option<&str>,
+) -> Result<String, axum::response::Response> {
+    if artifact_explicit_dir(pairs, headers) {
+        return Ok(crate::request_dir(s, pairs, headers));
+    }
+    if let Some(sid) = session_id {
+        return match session_info(s, sid) {
+            Some(info) => Ok(session_directory(&info).unwrap_or_else(|| s.directory.clone())),
+            None => Err(artifact_session_not_found(sid)),
+        };
+    }
+    if let Some(id) = artifact_id {
+        if let Some(dir) = artifact_locate_dir(s, id) {
+            return Ok(dir);
+        }
+    }
+    Ok(crate::request_dir(s, pairs, headers))
+}
+
+/// Upstream core `checkSession`, called after `requireEnabled` when the
+/// location came from an explicit directory (session-based resolution
+/// already proved existence in `artifact_resolve_dir`).
+fn artifact_check_session(s: &crate::AppState, sid: &str) -> Option<axum::response::Response> {
+    if session_exists(s, sid) {
+        None
+    } else {
+        Some(artifact_session_not_found(sid))
+    }
+}
+
+/// Upstream `normalizePath`; the `Err` string is the `InvalidError` reason.
+fn artifact_normalize_path(raw: &str) -> Result<String, String> {
+    let quoted = serde_json::to_string(raw).unwrap_or_else(|_| format!("\"{raw}\""));
+    let replaced = raw.replace('\\', "/");
+    let mut t = replaced.as_str();
+    while let Some(rest) = t.strip_prefix("./") {
+        t = rest;
+    }
+    while let Some(rest) = t.strip_prefix('/') {
+        t = rest;
+    }
+    if t.is_empty() || t.contains('\0') {
+        return Err(format!("Invalid artifact file path: {quoted}"));
+    }
+    if t.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Err(format!("Artifact file path must stay relative: {quoted}"));
+    }
+    Ok(t.to_string())
+}
+
+fn artifact_normalize_files(obj: &serde_json::Map<String, Value>) -> Result<BTreeMap<String, Vec<u8>>, axum::response::Response> {
+    if obj.is_empty() {
+        return Err(artifact_invalid("Artifact must include at least one file", Some("files")));
+    }
+    let mut out = BTreeMap::new();
+    for (raw, content) in obj {
+        let Some(text) = content.as_str() else {
+            return Err(bad_request("files values must be strings"));
+        };
+        let clean = match artifact_normalize_path(raw) {
+            Ok(c) => c,
+            Err(reason) => return Err(artifact_invalid(&reason, Some("files"))),
+        };
+        out.insert(clean, text.as_bytes().to_vec());
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Default)]
+struct ArtifactManifest {
+    assets: Option<String>,
+    server: Option<String>,
+    spa: bool,
+    bindings: Vec<Value>,
+    crons: Vec<Value>,
+}
+
+impl ArtifactManifest {
+    fn migrations(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for binding in &self.bindings {
+            if let Some(ms) = binding.get("migrations").and_then(Value::as_array) {
+                for m in ms {
+                    if let Some(s) = m.as_str() {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn to_json(&self) -> Value {
+        let mut o = serde_json::Map::new();
+        if let Some(a) = &self.assets {
+            o.insert("assets".to_string(), json!(a));
+        }
+        if let Some(sv) = &self.server {
+            o.insert("server".to_string(), json!(sv));
+        }
+        o.insert("spa".to_string(), json!(self.spa));
+        o.insert("bindings".to_string(), json!(self.bindings));
+        o.insert("crons".to_string(), json!(self.crons));
+        Value::Object(o)
+    }
+}
+
+fn artifact_manifest_from_meta(meta: &Value) -> ArtifactManifest {
+    let m = meta.get("manifest");
+    ArtifactManifest {
+        assets: m.and_then(|v| v.get("assets")).and_then(Value::as_str).map(str::to_owned),
+        server: m.and_then(|v| v.get("server")).and_then(Value::as_str).map(str::to_owned),
+        spa: m.and_then(|v| v.get("spa")).and_then(Value::as_bool).unwrap_or(false),
+        bindings: m
+            .and_then(|v| v.get("bindings"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        crons: m
+            .and_then(|v| v.get("crons"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+fn artifact_parse_manifest(raw: &[u8]) -> Result<ArtifactManifest, axum::response::Response> {
+    let invalid = |e: String| artifact_invalid(&format!("Invalid artifact.json: {e}"), Some("files"));
+    let v: Value = serde_json::from_slice(raw).map_err(|e| invalid(e.to_string()))?;
+    if !v.is_object() {
+        return Err(invalid("expected an object".to_string()));
+    }
+    let norm = |key: &str| -> Result<Option<String>, axum::response::Response> {
+        match v.get(key).and_then(Value::as_str) {
+            Some(s) => artifact_normalize_path(s)
+                .map(Some)
+                .map_err(|r| artifact_invalid(&r, Some("files"))),
+            None => Ok(None),
+        }
+    };
+    let manifest = ArtifactManifest {
+        assets: norm("assets")?,
+        server: norm("server")?,
+        spa: v.get("spa").and_then(Value::as_bool).unwrap_or(false),
+        bindings: v.get("bindings").and_then(Value::as_array).cloned().unwrap_or_default(),
+        crons: v.get("crons").and_then(Value::as_array).cloned().unwrap_or_default(),
+    };
+    for m in manifest.migrations() {
+        artifact_normalize_path(&m).map_err(|r| artifact_invalid(&r, Some("files")))?;
+    }
+    Ok(manifest)
+}
+
+fn artifact_within(root: &str, path: &str) -> bool {
+    path == root || path.starts_with(&format!("{root}/"))
+}
+
+fn artifact_resolve_entry(files: &BTreeMap<String, Vec<u8>>, requested: Option<&str>) -> Result<String, axum::response::Response> {
+    if let Some(r) = requested {
+        let clean = artifact_normalize_path(r).map_err(|e| artifact_invalid(&e, Some("files")))?;
+        if files.contains_key(&clean) {
+            return Ok(clean);
+        }
+        return Err(artifact_invalid(&format!("Entry file not found in files: {clean}"), Some("entry")));
+    }
+    for candidate in ["index.html", "index.md"] {
+        if files.contains_key(candidate) {
+            return Ok(candidate.to_string());
+        }
+    }
+    if files.len() == 1 {
+        if let Some(k) = files.keys().next() {
+            return Ok(k.clone());
+        }
+    }
+    Err(artifact_invalid(
+        "Include \"index.html\" or \"index.md\", or specify \"entry\" when publishing multiple files",
+        Some("entry"),
+    ))
+}
+
+fn artifact_push_unique(needs: &mut Vec<String>, n: &str) {
+    if !needs.iter().any(|x| x == n) {
+        needs.push(n.to_string());
+    }
+}
+
+fn artifact_needs(manifest: &ArtifactManifest, has_static: bool) -> Vec<String> {
+    let mut needs: Vec<String> = Vec::new();
+    if has_static {
+        artifact_push_unique(&mut needs, "static");
+    }
+    if manifest.spa {
+        artifact_push_unique(&mut needs, "spa");
+    }
+    if manifest.server.is_some() {
+        artifact_push_unique(&mut needs, "server-code");
+    }
+    for b in &manifest.bindings {
+        if let Some(k) = b.get("kind").and_then(Value::as_str) {
+            artifact_push_unique(&mut needs, k);
+        }
+    }
+    if !manifest.crons.is_empty() {
+        artifact_push_unique(&mut needs, "cron");
+    }
+    needs
+}
+
+struct ArtifactBundle {
+    entry: String,
+    manifest: ArtifactManifest,
+    needs: Vec<String>,
+    published: BTreeMap<String, Vec<u8>>,
+}
+
+/// Upstream `readBundle` (local subset: full manifest validation, but only
+/// the `local` provider exists so non-`static` needs fail `requireSupport`).
+fn artifact_bundle(
+    files: &BTreeMap<String, Vec<u8>>,
+    requested: Option<&str>,
+    previous: Option<&str>,
+) -> Result<ArtifactBundle, axum::response::Response> {
+    let invalid = |reason: String| artifact_invalid(&reason, Some("files"));
+    let Some(raw) = files.get("artifact.json") else {
+        let req = requested.or_else(|| previous.filter(|p| files.contains_key(*p)));
+        let entry = artifact_resolve_entry(files, req)?;
+        let manifest = ArtifactManifest::default();
+        let needs = artifact_needs(&manifest, !files.is_empty());
+        return Ok(ArtifactBundle {
+            entry,
+            manifest,
+            needs,
+            published: files.clone(),
+        });
+    };
+    let parsed = artifact_parse_manifest(raw)?;
+    if parsed.assets.is_none() && parsed.server.is_none() {
+        return Err(invalid(
+            "artifact.json must name an assets folder, a server bundle, or both".to_string(),
+        ));
+    }
+    if parsed.server.is_none() && (!parsed.bindings.is_empty() || !parsed.crons.is_empty()) {
+        return Err(invalid("artifact.json's bindings and crons need a server bundle".to_string()));
+    }
+    let migrations = parsed.migrations();
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(a) = &parsed.assets {
+        roots.push(a.clone());
+    }
+    if let Some(sv) = &parsed.server {
+        roots.push(sv.clone());
+    }
+    roots.extend(migrations.iter().cloned());
+    roots.push("artifact.json".to_string());
+    for i in 0..roots.len() {
+        for j in (i + 1)..roots.len() {
+            if artifact_within(&roots[i], &roots[j]) || artifact_within(&roots[j], &roots[i]) {
+                return Err(invalid(format!(
+                    "artifact.json's {} and {} overlap; keep assets, server and migrations apart",
+                    roots[i], roots[j]
+                )));
+            }
+        }
+    }
+    let asset_files: BTreeMap<String, Vec<u8>> = match &parsed.assets {
+        Some(a) => files
+            .iter()
+            .filter(|(k, _)| k.starts_with(&format!("{a}/")))
+            .map(|(k, v)| (k[a.len() + 1..].to_string(), v.clone()))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    if parsed.assets.is_some() && asset_files.is_empty() {
+        return Err(invalid(format!(
+            "artifact.json's assets folder {} has no files",
+            parsed.assets.as_deref().unwrap_or("")
+        )));
+    }
+    if let Some(sv) = &parsed.server {
+        if !files.contains_key(sv) {
+            return Err(invalid(format!("artifact.json's server bundle {sv} is missing")));
+        }
+    }
+    for m in &migrations {
+        if !files.keys().any(|k| k.starts_with(&format!("{m}/"))) {
+            return Err(invalid(format!("artifact.json's migrations folder {m} has no files")));
+        }
+    }
+    if parsed.spa && !asset_files.contains_key("index.html") {
+        return Err(invalid(format!(
+            "A single-page app needs {}/index.html",
+            parsed.assets.as_deref().unwrap_or("its assets folder")
+        )));
+    }
+    let mut server_roots: Vec<String> = Vec::new();
+    if let Some(sv) = &parsed.server {
+        server_roots.push(sv.clone());
+    }
+    server_roots.extend(migrations.iter().cloned());
+    let entry = if parsed.spa {
+        "index.html".to_string()
+    } else if parsed.assets.is_none() {
+        parsed.server.clone().unwrap_or_else(|| "artifact.json".to_string())
+    } else {
+        let req = requested.or_else(|| previous.filter(|p| asset_files.contains_key(*p)));
+        artifact_resolve_entry(&asset_files, req)?
+    };
+    let published: BTreeMap<String, Vec<u8>> = files
+        .iter()
+        .filter(|(k, _)| {
+            *k == "artifact.json"
+                || parsed.assets.as_ref().is_some_and(|a| artifact_within(a, k))
+                || server_roots.iter().any(|r| artifact_within(r, k))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let needs = artifact_needs(&parsed, !asset_files.is_empty());
+    Ok(ArtifactBundle {
+        entry,
+        manifest: parsed,
+        needs,
+        published,
+    })
+}
+
+/// Upstream `requireSupport` with the single `local` provider
+/// (`capabilities:["static"]`, `audiences:["local"]`).
+fn artifact_require_support(needs: &[String], visibility: &str, chosen: Option<&str>) -> Result<(), axum::response::Response> {
+    let caps = ["static"];
+    let caps_ok = needs.iter().all(|n| caps.contains(&n.as_str()));
+    if caps_ok && visibility == "local" {
+        return Ok(());
+    }
+    let mut lacks: Vec<String> = needs.iter().filter(|n| !caps.contains(&n.as_str())).cloned().collect();
+    if visibility != "local" {
+        lacks.push(format!("{visibility} artifacts"));
+    }
+    let capable = caps_ok && chosen.map(|c| c == "local").unwrap_or(true);
+    let suffix = if capable {
+        "Active providers that can: local."
+    } else {
+        "No active provider can."
+    };
+    Err(artifact_invalid(
+        &format!(
+            "Provider local can't publish this artifact: it doesn't support {}. {suffix}",
+            lacks.join(", ")
+        ),
+        Some("provider"),
+    ))
+}
+
+fn artifact_info_of(meta: &Value) -> Value {
+    let mut o = serde_json::Map::new();
+    let get = |k: &str| meta.get(k).cloned().unwrap_or(Value::Null);
+    o.insert("id".to_string(), get("id"));
+    o.insert("provider".to_string(), get("provider"));
+    if let Some(sid) = meta.get("sessionID").filter(|v| !v.is_null()) {
+        o.insert("sessionID".to_string(), sid.clone());
+    }
+    o.insert("title".to_string(), get("title"));
+    o.insert("entry".to_string(), get("entry"));
+    o.insert("url".to_string(), get("url"));
+    if let Some(v) = meta.get("visibility").filter(|v| !v.is_null()) {
+        o.insert("visibility".to_string(), v.clone());
+    }
+    o.insert(
+        "time".to_string(),
+        meta.get("time").cloned().unwrap_or(json!({"created": 0, "updated": 0})),
+    );
+    Value::Object(o)
+}
+
+fn artifact_snapshot_entry(meta: &Value) -> String {
+    let entry = meta.get("entry").and_then(Value::as_str).unwrap_or("").to_string();
+    match artifact_manifest_from_meta(meta).assets {
+        Some(a) => format!("{a}/{entry}"),
+        None => entry,
+    }
+}
+
+/// Upstream `inlineFiles` (entry first, then path order; 64 KiB per file,
+/// 256 KiB total, UTF-8 only; the rest is `omitted` with byte sizes).
+fn artifact_inline(files: &BTreeMap<String, Vec<u8>>, entry: &str) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+    let mut keys: Vec<&String> = files.keys().collect();
+    keys.sort_by(|a, b| {
+        let ea = a.as_str() == entry;
+        let eb = b.as_str() == entry;
+        eb.cmp(&ea).then_with(|| a.cmp(b))
+    });
+    let mut inlined = serde_json::Map::new();
+    let mut omitted = serde_json::Map::new();
+    let mut total: usize = 0;
+    for k in keys {
+        let bytes = &files[k];
+        match std::str::from_utf8(bytes) {
+            Ok(text) if bytes.len() <= 64 * 1024 && total + bytes.len() <= 256 * 1024 => {
+                inlined.insert(k.clone(), json!(text));
+                total += bytes.len();
+            }
+            _ => {
+                omitted.insert(k.clone(), json!(bytes.len()));
+            }
+        }
+    }
+    (inlined, omitted)
+}
+
+/// Upstream `detectFileMime`: mime-types lookup by extension (text-ish
+/// types gain `; charset=utf-8`), else byte sniffing fallback.
+fn artifact_mime(path: &str, bytes: &[u8]) -> String {
+    let ext = if path.contains('.') {
+        path.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let known = match ext.as_str() {
+        "html" | "htm" => "text/html",
+        "txt" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "css" => "text/css",
+        "js" | "mjs" => "application/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        _ => "",
+    };
+    if !known.is_empty() {
+        if known.starts_with("text/") || known == "application/javascript" || known == "application/json" {
+            return format!("{known}; charset=utf-8");
+        }
+        return known.to_string();
+    }
+    if bytes.starts_with(b"\x89PNG") {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg".to_string();
+    }
+    if bytes.starts_with(b"GIF8") {
+        return "image/gif".to_string();
+    }
+    if bytes.starts_with(b"%PDF") {
+        return "application/pdf".to_string();
+    }
+    "application/octet-stream".to_string()
+}
+
+fn artifact_view_url(id: &str) -> String {
+    format!("/api/experimental/artifacts/{}/view/", percent_encode_component(id))
+}
+
+fn artifact_store_error(e: String) -> axum::response::Response {
+    err_status(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        crate::types::err_body("UnknownError", &e, Vec::new()),
+    )
+}
+
+async fn artifact_list(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let session_id = crate::query_one(&pairs, "sessionID").filter(|v| !v.is_empty());
+    let provider = crate::query_one(&pairs, "provider").filter(|v| !v.is_empty());
+    let dir = match artifact_resolve_dir(&s, &pairs, &headers, session_id.as_deref(), None) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Some(g) = artifacts_gate_dir(&dir) {
         return g;
     }
+    if let Some(sid) = &session_id {
+        if let Some(r) = artifact_check_session(&s, sid) {
+            return r;
+        }
+    }
+    let data: Vec<Value> = artifact_list_metas(&dir)
+        .into_iter()
+        .filter(|m| {
+            session_id
+                .as_ref()
+                .is_none_or(|sid| m.get("sessionID").and_then(Value::as_str) == Some(sid.as_str()))
+        })
+        .filter(|m| {
+            provider
+                .as_ref()
+                .is_none_or(|p| m.get("provider").and_then(Value::as_str) == Some(p.as_str()))
+        })
+        .map(|m| artifact_info_of(&m))
+        .collect();
+    Json(located(&dir, json!(data))).into_response()
+}
+
+async fn artifact_providers_list(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = artifacts_gate_dir(&dir) {
+        return g;
+    }
+    Json(located(&dir, Value::Array(crate::config::artifact_providers(&dir)))).into_response()
+}
+
+async fn artifact_create(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
     let parsed = body_json(&body);
-    if parsed.get("files").and_then(|v| v.as_object()).is_none() {
-        return bad_request("files is required and must be an object").into_response();
-    }
-    artifact_not_found(&id)
-}
-
-async fn artifact_view(State(s): State<crate::AppState>, Path((id, _path)): Path<(String, String)>) -> impl IntoResponse {
-    if let Some(g) = artifacts_gate(&s) {
+    let session_id = parsed
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = match artifact_resolve_dir(&s, &pairs, &headers, session_id.as_deref(), None) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Some(g) = artifacts_gate_dir(&dir) {
         return g;
     }
-    artifact_not_found(&id)
+    if let Some(sid) = &session_id {
+        if let Some(r) = artifact_check_session(&s, sid) {
+            return r;
+        }
+    }
+    let Some(files_obj) = parsed.get("files").and_then(Value::as_object) else {
+        return bad_request("files is required and must be an object");
+    };
+    let visibility_input = parsed.get("visibility").and_then(Value::as_str).map(str::to_owned);
+    if let Some(v) = &visibility_input {
+        if !matches!(v.as_str(), "local" | "private" | "public") {
+            return bad_request("visibility must be one of \"local\", \"private\", \"public\"");
+        }
+    }
+    let title = parsed.get("title").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    if title.is_empty() {
+        return artifact_invalid("Artifact title must not be empty", Some("title"));
+    }
+    let files = match artifact_normalize_files(files_obj) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    let bundle = match artifact_bundle(&files, parsed.get("entry").and_then(Value::as_str), None) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let provider = parsed
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("local")
+        .to_owned();
+    if provider != "local" {
+        return artifact_provider_not_found(&provider);
+    }
+    let visibility = visibility_input.clone().unwrap_or_else(|| "local".to_string());
+    if let Err(r) = artifact_require_support(&bundle.needs, &visibility, visibility_input.as_deref()) {
+        return r;
+    }
+    let id = crate::types::gen_id("art");
+    let now = crate::types::now_ms();
+    let mut meta = json!({
+        "id": id,
+        "provider": "local",
+        "title": title,
+        "entry": bundle.entry,
+        "url": artifact_view_url(&id),
+        "visibility": visibility,
+        "directory": dir,
+        "destination": "local",
+        "manifest": bundle.manifest.to_json(),
+        "time": {"created": now, "updated": now},
+    });
+    if let Some(sid) = &session_id {
+        if let Some(o) = meta.as_object_mut() {
+            o.insert("sessionID".to_string(), json!(sid));
+        }
+    }
+    if let Err(e) = artifact_write_snapshot(&dir, &id, &bundle.published) {
+        return artifact_store_error(e);
+    }
+    if let Err(e) = artifact_save_meta(&dir, &id, &meta) {
+        return artifact_store_error(e);
+    }
+    artifact_index_insert(&id, &dir);
+    Json(located(&dir, artifact_info_of(&meta))).into_response()
 }
 
-async fn artifact_view_empty(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    if let Some(g) = artifacts_gate(&s) {
+async fn artifact_get(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = match artifact_resolve_dir(&s, &pairs, &headers, None, Some(&id)) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Some(g) = artifacts_gate_dir(&dir) {
         return g;
     }
-    artifact_not_found(&id)
+    let Some(meta) = artifact_load_meta(&dir, &id) else {
+        return artifact_not_found(&id);
+    };
+    let snapshot = artifact_read_snapshot(&dir, &id);
+    let provider = meta.get("provider").and_then(Value::as_str).unwrap_or("local").to_string();
+    if provider != "local" && snapshot.is_empty() {
+        return artifact_provider_not_found(&provider);
+    }
+    if !artifact_files_dir(&dir, &id).exists() {
+        return artifact_provider_not_found(&provider);
+    }
+    let (files, omitted) = artifact_inline(&snapshot, &artifact_snapshot_entry(&meta));
+    let content = json!({
+        "info": artifact_info_of(&meta),
+        "files": Value::Object(files),
+        "omitted": Value::Object(omitted),
+        "source": "snapshot",
+    });
+    Json(located(&dir, content)).into_response()
+}
+
+async fn artifact_patch(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let session_id = parsed
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = match artifact_resolve_dir(&s, &pairs, &headers, session_id.as_deref(), Some(&id)) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Some(g) = artifacts_gate_dir(&dir) {
+        return g;
+    }
+    if let Some(sid) = &session_id {
+        if let Some(r) = artifact_check_session(&s, sid) {
+            return r;
+        }
+    }
+    let Some(files_obj) = parsed.get("files").and_then(Value::as_object) else {
+        return bad_request("files is required and must be an object");
+    };
+    let Some(mut meta) = artifact_load_meta(&dir, &id) else {
+        return artifact_not_found(&id);
+    };
+    let existing_title = meta.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+    let title_owned = parsed.get("title").and_then(Value::as_str).map(|t| t.trim().to_owned());
+    let title = match &title_owned {
+        Some(t) => {
+            if t.is_empty() {
+                return artifact_invalid("Artifact title must not be empty", Some("title"));
+            }
+            t.clone()
+        }
+        None => existing_title,
+    };
+    let supplied = match artifact_normalize_files(files_obj) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    // Omitted (binary/oversized) files carry over unless replaced, only
+    // into the same manifest layout (upstream `update`).
+    let previous = artifact_read_snapshot(&dir, &id);
+    let existing_manifest = artifact_manifest_from_meta(&meta);
+    let same_layout = match supplied.get("artifact.json") {
+        None => !previous.contains_key("artifact.json"),
+        Some(raw) => {
+            previous.contains_key("artifact.json")
+                && existing_manifest.assets.is_some()
+                && artifact_parse_manifest(raw)
+                    .map(|m| m.assets == existing_manifest.assets)
+                    .unwrap_or(false)
+        }
+    };
+    let (_, omitted) = artifact_inline(&previous, &artifact_snapshot_entry(&meta));
+    let mut merged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if same_layout {
+        for (k, v) in &previous {
+            let prior_ok = omitted.contains_key(k) && existing_manifest.assets.as_ref().is_none_or(|a| k.starts_with(&format!("{a}/")));
+            if prior_ok {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in supplied {
+        merged.insert(k, v);
+    }
+    let previous_entry = meta.get("entry").and_then(Value::as_str).map(str::to_owned);
+    let bundle = match artifact_bundle(&merged, parsed.get("entry").and_then(Value::as_str), previous_entry.as_deref()) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let provider = meta.get("provider").and_then(Value::as_str).unwrap_or("local").to_string();
+    if provider != "local" {
+        return artifact_provider_not_found(&provider);
+    }
+    let visibility = meta.get("visibility").and_then(Value::as_str).unwrap_or("local").to_string();
+    if let Err(r) = artifact_require_support(&bundle.needs, &visibility, Some(&visibility)) {
+        return r;
+    }
+    let now = crate::types::now_ms();
+    let existing_sid = meta.get("sessionID").and_then(Value::as_str).map(str::to_owned);
+    let created_at = meta.pointer("/time/created").and_then(Value::as_i64).unwrap_or(now);
+    let final_sid = session_id.clone().or(existing_sid);
+    if let Some(o) = meta.as_object_mut() {
+        o.insert("title".to_string(), json!(title));
+        o.insert("entry".to_string(), json!(bundle.entry));
+        o.insert("url".to_string(), json!(artifact_view_url(&id)));
+        o.insert("manifest".to_string(), bundle.manifest.to_json());
+        match &final_sid {
+            Some(sid) => {
+                o.insert("sessionID".to_string(), json!(sid));
+            }
+            None => {
+                o.remove("sessionID");
+            }
+        }
+        o.insert("time".to_string(), json!({"created": created_at, "updated": now}));
+    }
+    if let Err(e) = artifact_write_snapshot(&dir, &id, &bundle.published) {
+        return artifact_store_error(e);
+    }
+    if let Err(e) = artifact_save_meta(&dir, &id, &meta) {
+        return artifact_store_error(e);
+    }
+    artifact_index_insert(&id, &dir);
+    Json(located(&dir, artifact_info_of(&meta))).into_response()
+}
+
+async fn artifact_delete(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = match artifact_resolve_dir(&s, &pairs, &headers, None, Some(&id)) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Some(g) = artifacts_gate_dir(&dir) {
+        return g;
+    }
+    let Some(meta) = artifact_load_meta(&dir, &id) else {
+        return artifact_not_found(&id);
+    };
+    let provider = meta.get("provider").and_then(Value::as_str).unwrap_or("local").to_string();
+    if provider != "local" {
+        return artifact_provider_not_found(&provider);
+    }
+    if safe_artifact_id(&id) {
+        let _ = std::fs::remove_dir_all(artifact_item_dir(&dir, &id));
+    }
+    artifact_index_remove(&id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn artifact_serve_file(
+    s: &crate::AppState,
+    pairs: &[(String, String)],
+    headers: &HeaderMap,
+    id: &str,
+    subpath: Option<&str>,
+) -> axum::response::Response {
+    let dir = match artifact_resolve_dir(s, pairs, headers, None, Some(id)) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Some(g) = artifacts_gate_dir(&dir) {
+        return g;
+    }
+    let Some(meta) = artifact_load_meta(&dir, id) else {
+        return artifact_not_found(id);
+    };
+    let provider = meta.get("provider").and_then(Value::as_str).unwrap_or("local").to_string();
+    if provider != "local" {
+        return artifact_invalid(
+            &format!("Artifact {id} is hosted by provider \"{provider}\", not the local server"),
+            Some("artifactID"),
+        );
+    }
+    let requested = match subpath.filter(|p| !p.trim().is_empty()) {
+        Some(p) => match artifact_normalize_path(p.trim()) {
+            Ok(c) => c,
+            Err(reason) => return artifact_invalid(&reason, Some("files")),
+        },
+        None => meta.get("entry").and_then(Value::as_str).unwrap_or("").to_string(),
+    };
+    let assets = artifact_manifest_from_meta(&meta).assets;
+    let rel = match &assets {
+        Some(a) => format!("{a}/{requested}"),
+        None => requested.clone(),
+    };
+    let target = artifact_files_dir(&dir, id).join(&rel);
+    let bytes = if target.is_file() {
+        match std::fs::read(&target) {
+            Ok(b) => b,
+            Err(_) => {
+                return err_status(
+                    StatusCode::NOT_FOUND,
+                    crate::types::err_body(
+                        "FileNotFoundError",
+                        &format!("Artifact file not found: {requested}"),
+                        vec![("path", json!(requested))],
+                    ),
+                );
+            }
+        }
+    } else {
+        return err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "FileNotFoundError",
+                &format!("Artifact file not found: {requested}"),
+                vec![("path", json!(requested))],
+            ),
+        );
+    };
+    let mime = artifact_mime(&requested, &bytes);
+    bytes_response(
+        StatusCode::OK,
+        vec![
+            ("content-type".to_string(), mime),
+            ("access-control-allow-origin".to_string(), "*".to_string()),
+            ("cache-control".to_string(), "private, no-cache".to_string()),
+            ("content-security-policy".to_string(), "sandbox allow-scripts".to_string()),
+            ("x-content-type-options".to_string(), "nosniff".to_string()),
+        ],
+        bytes,
+    )
+}
+
+async fn artifact_view(
+    State(s): State<crate::AppState>,
+    Path((id, path)): Path<(String, String)>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    artifact_serve_file(&s, &pairs, &headers, &id, Some(&path))
+}
+
+async fn artifact_view_empty(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    artifact_serve_file(&s, &pairs, &headers, &id, None)
+}
+
+/// Bare `/view` (no trailing slash): upstream checks `info()` first
+/// (403 disabled / 404 missing), then `308` to `/view/` preserving the
+/// query string so relative `./assets/*` references resolve.
+async fn artifact_view_bare(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let raw_q = raw.as_deref().unwrap_or("").to_string();
+    let pairs = crate::parse_raw_query(&raw_q);
+    let dir = match artifact_resolve_dir(&s, &pairs, &headers, None, Some(&id)) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Some(g) = artifacts_gate_dir(&dir) {
+        return g;
+    }
+    if artifact_load_meta(&dir, &id).is_none() {
+        return artifact_not_found(&id);
+    }
+    let suffix = if raw_q.is_empty() { String::new() } else { format!("?{raw_q}") };
+    bytes_response(
+        StatusCode::PERMANENT_REDIRECT,
+        vec![("location".to_string(), format!("{}{suffix}", artifact_view_url(&id)))],
+        Vec::new(),
+    )
+    .into_response()
 }
 
 async fn browser_tunnel(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
@@ -7699,6 +9901,18 @@ async fn browser_tunnel(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoRes
 
 async fn machine_link_upgrade(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
     ws.on_upgrade(|socket| crate::tunnel_ws::machine_link_ws(socket))
+}
+
+async fn job_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    if let Some(session_id) = q.get("sessionID") {
+        if !session_exists(&s, session_id) {
+            return session_not_found_resp(session_id);
+        }
+    }
+    // No job store behind this route yet (populated listings need the
+    // injected Job.Service equivalent): known-session and unfiltered
+    // listings are the empty located list, as the former stub answered.
+    Json(located(&s.directory, json!([]))).into_response()
 }
 
 async fn job_cancel(Path(_id): Path<String>) -> StatusCode {
@@ -7803,6 +10017,34 @@ fn server_password() -> Option<String> {
     None
 }
 
+/// Machine-management auth gate: when a server password is configured
+/// (any `server_password` env var), require `Basic opencode:<password>`
+/// or a live pairing token as `<password>` (`credential_authorized`
+/// parity with `src/main.rs`). No password configured -> open.
+/// Checked before `machines_gate` (auth precedes the flag gate).
+fn machines_auth_gate(s: &crate::AppState, headers: &HeaderMap) -> Option<axum::response::Response> {
+    let password = server_password()?;
+    if basic_auth_matches(headers, &password) {
+        return None;
+    }
+    let paired = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic ")))
+        .and_then(|enc| base64_decode(enc.trim()))
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|decoded| decoded.split_once(':').map(|(u, p)| (u.to_owned(), p.to_owned())))
+        .is_some_and(|(u, p)| u == "opencode" && s.pairing.validate_token(&p));
+    if paired {
+        None
+    } else {
+        Some(err_status(
+            StatusCode::UNAUTHORIZED,
+            crate::types::err_body("UnauthorizedError", "Authentication required", Vec::new()),
+        ))
+    }
+}
+
 fn valid_machine_name(name: &str) -> bool {
     if name == "local" || !(2..=63).contains(&name.len()) {
         return false;
@@ -7862,22 +10104,29 @@ fn machine_not_found(name: &str) -> axum::response::Response {
     )
 }
 
-async fn machine_list(State(s): State<crate::AppState>) -> impl IntoResponse {
+async fn machine_list(State(s): State<crate::AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(resp) = machines_auth_gate(&s, &headers) {
+        return resp;
+    }
     if let Some(resp) = machines_gate(&s) {
         return resp;
     }
     let mut names: Vec<String> = lock_machines().iter().map(|m| m.name.clone()).collect();
     names.sort();
+    // Records here only ever hold a pending invite — no link session
+    // ever binds in this store — so every entry is known-but-never-
+    // paired, the spec `unpaired` variant (exactly `{"type": "unpaired"}`).
     let data: Vec<Value> = names
         .iter()
-        .map(|name| {
-            json!({"id": name, "status": {"type": "online", "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "version": env!("CARGO_PKG_VERSION")}})
-        })
+        .map(|name| json!({"id": name, "status": {"type": "unpaired"}}))
         .collect();
     Json(json!({"data": data})).into_response()
 }
 
-async fn machine_add(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) = machines_auth_gate(&s, &headers) {
+        return resp;
+    }
     if let Some(resp) = machines_gate(&s) {
         return resp;
     }
@@ -7960,7 +10209,10 @@ async fn machine_add(State(s): State<crate::AppState>, body: axum::body::Bytes) 
     Json(json!({"data": {"name": name, "join": join, "expires": expires, "reach": reach_arr}})).into_response()
 }
 
-async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<String>) -> impl IntoResponse {
+async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<String>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(resp) = machines_auth_gate(&s, &headers) {
+        return resp;
+    }
     if let Some(resp) = machines_gate(&s) {
         return resp;
     }
@@ -7977,7 +10229,15 @@ async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<Strin
     }
 }
 
-async fn machine_update(State(s): State<crate::AppState>, Path(name): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn machine_update(
+    State(s): State<crate::AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Some(resp) = machines_auth_gate(&s, &headers) {
+        return resp;
+    }
     if let Some(resp) = machines_gate(&s) {
         return resp;
     }
@@ -9636,8 +11896,162 @@ async fn client_mcp_attach(
     }
 }
 
+// ---- CodeMode `opencode://` self-router (minimal HTTP transport) ----
+//
+// Upstream has no HTTP endpoint for this: Code Mode JS `fetch` is
+// intercepted in-process (core/src/codemode/fetch.ts:45,107-136),
+// `CodeModeApi.path` rewrites `/api/session/current` to the calling
+// session (core/src/codemode/api.ts:32-40), the server router injects
+// its own Basic credential after handover (server/src/routes.ts:
+// 176,187-191), and the session's directory is sent as
+// `x-opencode-directory` (fetch.ts:124-127). POST /api/codemode/fetch
+// is the black-box transport for that same dispatch: the outer auth
+// gate still applies, the credential/directory are re-injected for
+// the inner request, and it dispatches to the existing main.rs
+// handlers. Only the routes codemode-api.test.ts calls are
+// dispatchable; anything else is an honest 404 envelope, not a
+// stubbed success. Executing arbitrary Code Mode JS remains
+// unported (no JS runtime).
+
+fn codemode_percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn codemode_invalid_uri(raw_url: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "status": 400,
+            "body": {"message": format!("Invalid opencode URI \"{raw_url}\": use opencode:///api/..., for example \"opencode:///api/session\".")}
+        })),
+    )
+        .into_response()
+}
+
+async fn codemode_dispatch_inner(
+    s: &crate::AppState,
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: HeaderMap,
+    body: Value,
+) -> (StatusCode, Value) {
+    let resp = match (method, path) {
+        ("GET", "/api/info") => crate::info(State(s.clone())).await.into_response(),
+        ("GET", "/api/location") => crate::location(
+            State(s.clone()),
+            axum::extract::RawQuery(if query.is_empty() { None } else { Some(query.to_string()) }),
+            headers,
+        )
+        .await
+        .into_response(),
+        ("POST", "/api/session") => crate::create_session(State(s.clone()), Some(Json(body))).await.into_response(),
+        ("GET", _) if path.starts_with("/api/session/") && !path["/api/session/".len()..].contains('/') => {
+            crate::get_session(State(s.clone()), Path(path["/api/session/".len()..].to_string()))
+                .await
+                .into_response()
+        }
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                json!({"_tag": "NotFoundError", "message": format!("unsupported codemode path: {method} {path}")}),
+            );
+        }
+    };
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    (status, value)
+}
+
+async fn codemode_fetch(State(s): State<crate::AppState>, body: Option<Json<Value>>) -> impl IntoResponse {
+    let b = body.map(|j| j.0).unwrap_or(json!({}));
+    let raw_url = b.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    // Only `opencode:///api/...` is accepted (codemode/api.ts:34-37):
+    // no host, nothing outside /api/.
+    let Some(rest) = raw_url.strip_prefix("opencode:///") else {
+        return codemode_invalid_uri(&raw_url);
+    };
+    let full = format!("/{rest}");
+    let (mut path, query) = match full.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (full, String::new()),
+    };
+    if !path.starts_with("/api/") {
+        return codemode_invalid_uri(&raw_url);
+    }
+    let method = b.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_uppercase();
+    let session_id = b.get("sessionID").and_then(|v| v.as_str()).map(|x| x.to_string());
+    // `/api/session/current` names the calling session (api.ts:38).
+    if let Some(tail) = path.strip_prefix("/api/session/current") {
+        if tail.is_empty() || tail.starts_with('/') {
+            match &session_id {
+                Some(id) => path = format!("/api/session/{id}{tail}"),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "status": 400,
+                            "body": {"message": "opencode:///api/session/current requires sessionID (the calling session)"}
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+    let mut headers = HeaderMap::new();
+    if let Some(obj) = b.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                if let Ok(name) = axum::http::HeaderName::try_from(k.as_str()) {
+                    if let Ok(val) = axum::http::HeaderValue::try_from(vs) {
+                        headers.insert(name, val);
+                    }
+                }
+            }
+        }
+    }
+    // Without a directory the server would answer for its own default
+    // location, not the session's (fetch.ts:124-127).
+    if !headers.contains_key("x-opencode-directory")
+        && !query.contains("location[directory]=")
+        && !query.contains("location%5Bdirectory%5D=")
+    {
+        if let Some(id) = &session_id {
+            if let Some(info) = s.engine.get(id) {
+                if let Some(dir) = info.get("location").and_then(|l| l.get("directory")).and_then(|d| d.as_str()) {
+                    if let Ok(val) = axum::http::HeaderValue::try_from(codemode_percent_encode(dir)) {
+                        headers.insert("x-opencode-directory", val);
+                    }
+                }
+            }
+        }
+    }
+    // The script never sees the credential; the server adds its own
+    // after handover (routes.ts:176,187).
+    if let Some(pw) = &s.password {
+        let cred = format!("Basic {}", base64_encode(format!("opencode:{pw}").as_bytes()));
+        if let Ok(val) = axum::http::HeaderValue::try_from(cred) {
+            headers.insert("authorization", val);
+        }
+    }
+    let inner_body = b.get("body").cloned().unwrap_or(json!({}));
+    let (status, value) = codemode_dispatch_inner(&s, &method, &path, &query, headers, inner_body).await;
+    (status, Json(json!({"status": status.as_u16(), "body": value}))).into_response()
+}
+
 pub fn router() -> Router<crate::AppState> {
     Router::new()
+        .route("/api/codemode/fetch", post(codemode_fetch))
         .route("/api/plugin", get(list_plugins))
         .route("/api/plugin/gui", get(accept_empty))
         .route("/api/plugin/check", post(accept_empty))
@@ -9704,7 +12118,10 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/shell/{id}", get(shell_get).delete(shell_delete))
         .route("/api/shell/{id}/output", get(shell_output))
         .route("/api/reference", get(list_references))
-        .route("/api/worktree", get(worktree_list).post(worktree_create_route).delete(worktree_delete_route))
+        .route(
+            "/api/worktree",
+            get(worktree_list).post(worktree_create_route).delete(worktree_delete_route),
+        )
         .route("/api/worktree/refresh", post(worktree_refresh))
         .route("/api/vcs", get(vcs_info))
         .route("/api/vcs/status", get(vcs_status))
@@ -9742,17 +12159,17 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/automation/{automationID}/pause", post(automation_pause))
         .route("/api/experimental/automation/{automationID}/resume", post(automation_resume))
         .route("/api/experimental/automation/{automationID}/run", post(automation_run))
-        .route("/api/experimental/artifacts", get(artifact_list).post(artifact_list))
+        .route("/api/experimental/artifacts", get(artifact_list).post(artifact_create))
         .route("/api/experimental/artifacts/providers", get(artifact_providers_list))
         .route(
             "/api/experimental/artifacts/{artifactID}",
             get(artifact_get).patch(artifact_patch).delete(artifact_delete),
         )
         .route("/api/experimental/artifacts/{artifactID}/view/{*path}", get(artifact_view))
-        .route("/api/experimental/artifacts/{artifactID}/view", get(artifact_view_empty))
+        .route("/api/experimental/artifacts/{artifactID}/view", get(artifact_view_bare))
         .route("/api/experimental/artifacts/{artifactID}/view/", get(artifact_view_empty))
         .route("/api/experimental/browser/tunnel", get(browser_tunnel))
-        .route("/api/experimental/job", get(accept_list))
+        .route("/api/experimental/job", get(job_list))
         .route("/api/experimental/job/{id}/cancel", post(job_cancel))
         .route("/api/experimental/machine", get(machine_list).post(machine_add))
         .route("/api/experimental/machine/file/ticket", post(machine_file_ticket))
