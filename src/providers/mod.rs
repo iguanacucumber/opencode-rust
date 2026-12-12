@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub struct Registry {
     pub providers: Vec<Arc<dyn Provider>>,
     pub infos: Vec<ProviderInfo>,
-    pub models: Vec<ModelInfo>,
+    pub models: std::sync::RwLock<Vec<ModelInfo>>,
 }
 
 pub fn provider_infos() -> Vec<ProviderInfo> {
@@ -18,7 +18,7 @@ pub fn provider_infos() -> Vec<ProviderInfo> {
             id: "openrouter".into(),
             integration_id: Some("openrouter".into()),
             name: "OpenRouter".into(),
-            activation: Some("auto".into()),
+            activation: Some(crate::catalog::activation_for("openrouter").into()),
             package: Some("@opencode/ai/providers/openrouter".into()),
             settings: serde_json::json!({"baseURL":"https://openrouter.ai/api/v1"}),
             headers: BTreeMap::from([
@@ -30,7 +30,7 @@ pub fn provider_infos() -> Vec<ProviderInfo> {
             id: "opencode-go".into(),
             integration_id: Some("opencode".into()),
             name: "OpenCode Go".into(),
-            activation: Some("enabled".into()),
+            activation: Some(crate::catalog::activation_for("opencode-go").into()),
             package: Some("@opencode/ai/providers/openai-compatible".into()),
             settings: serde_json::json!({"baseURL":"https://opencode.ai/inference/go/openai/v1"}),
             headers: BTreeMap::new(),
@@ -439,7 +439,7 @@ pub fn build_registry() -> Registry {
     Registry {
         providers,
         infos: provider_infos(),
-        models: crate::catalog::fallback_models(),
+        models: std::sync::RwLock::new(crate::catalog::fallback_models()),
     }
 }
 
@@ -571,6 +571,12 @@ impl Registry {
     /// Merge a merged-config value (`config::load(...).raw`): upsert its
     /// provider infos and append/replace its models (see
     /// `catalog::config_models`).
+    pub fn models_snapshot(&self) -> Vec<ModelInfo> {
+        self.models.read().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn replace_models(&self, models: Vec<ModelInfo>) {
+        if let Ok(mut g) = self.models.write() { *g = models; }
+    }
     pub fn merge_config(&mut self, cfg: &Value) {
         for info in config_provider_infos(cfg) {
             if let Some(existing) = self.infos.iter_mut().find(|existing| existing.id == info.id) {
@@ -580,7 +586,9 @@ impl Registry {
             }
         }
         let extra = crate::catalog::config_models(cfg);
-        self.models = crate::catalog::merge_models(std::mem::take(&mut self.models), extra);
+        let cur = self.models_snapshot();
+        let merged = crate::catalog::merge_models(cur, extra);
+        self.replace_models(merged);
     }
 
     /// Models filtered by `types` (raw query values, normalized via
@@ -590,10 +598,10 @@ impl Registry {
     pub fn filtered_models(&self, types: &[String]) -> Vec<ModelInfo> {
         let wanted = normalize_model_types(types);
         if wanted.is_empty() {
-            return self.models.clone();
+            return self.models_snapshot();
         }
         let wanted: HashSet<String> = wanted.into_iter().collect();
-        self.models
+        self.models_snapshot()
             .iter()
             .filter(|model| wanted.contains(&model.model_type.to_ascii_lowercase()))
             .cloned()
@@ -604,7 +612,7 @@ impl Registry {
         self.providers.iter().find(|p| p.id() == provider_id).cloned()
     }
     pub fn model(&self, provider_id: &str, model_id: &str) -> Option<ModelInfo> {
-        self.models
+        self.models_snapshot()
             .iter()
             .find(|m| m.provider_id == provider_id && (m.id == model_id || m.model_id == model_id))
             .cloned()
@@ -738,17 +746,17 @@ mod tests {
     #[test]
     fn merge_config_appends_custom_model_and_provider_idempotently() {
         let mut registry = build_registry();
-        let base_models = registry.models.len();
+        let base_models = registry.models_snapshot().len();
         let base_infos = registry.infos.len();
         registry.merge_config(&custom_cfg());
-        assert_eq!(registry.models.len(), base_models + 2);
+        assert_eq!(registry.models_snapshot().len(), base_models + 2);
         assert_eq!(registry.infos.len(), base_infos + 1);
         let chat = registry.model("custom", "chat").expect("custom chat model");
         assert_eq!(chat.model_type, "chat");
         assert!(registry.infos.iter().any(|info| info.id == "custom"));
 
         registry.merge_config(&custom_cfg());
-        assert_eq!(registry.models.len(), base_models + 2);
+        assert_eq!(registry.models_snapshot().len(), base_models + 2);
         assert_eq!(registry.infos.len(), base_infos + 1);
     }
 
@@ -767,8 +775,8 @@ mod tests {
         assert!(both.iter().any(|model| model.provider_id == "custom" && model.id == "chat"));
         assert!(!both.iter().any(|model| model.model_type == "embedding"));
 
-        assert_eq!(registry.filtered_models(&[]).len(), registry.models.len());
-        assert_eq!(registry.filtered_models(&[" ".into()]).len(), registry.models.len());
+        assert_eq!(registry.filtered_models(&[]).len(), registry.models_snapshot().len());
+        assert_eq!(registry.filtered_models(&[" ".into()]).len(), registry.models_snapshot().len());
     }
 
     /// Production shape of `GET /v1/usage` (bearer Go key): wrappers
@@ -931,7 +939,7 @@ mod tests {
         let registry = Registry {
             providers: vec![Arc::new(provider)],
             infos: vec![],
-            models: vec![fake_model()],
+            models: std::sync::RwLock::new(vec![fake_model()]),
         };
         (registry, seen)
     }
@@ -1419,6 +1427,222 @@ mod openrouter_models_tests {
 
         // A bare top-level array (no `data` envelope) is also accepted.
         let bare = parse_openrouter_models(&json!([{"id": "a/b", "name": "Bare"}]));
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].name, "Bare");
+    }
+}
+
+// --- Live model list merge (OpenRouter + OpenCode Go) ---
+//
+// [`parse_go_models`] is the minimal analogue of
+// [`parse_openrouter_models`] for the Go `GET /v1/models` payload
+// (`{"data": [{"id": ..., "name": ..., ...}]}` returned by
+// `go::GoProvider::fetch_models`): only `id`/`name` are read, every
+// other field is ignored. Provider-wide constants mirror the catalog's
+// Go entries (`catalog::fallback_models` / `parse_models_dev`, package
+// `@opencode/ai/providers/openai/responses`, baseURL
+// `https://opencode.ai/inference/go/openai/v1`) so live and curated Go
+// models are interchangeable. No capabilities/cost/limit/variants are
+// invented or carried over: `capabilities` is `{}`, `cost`/`limit` are
+// `None`, `family` is `None`, `variants` is empty.
+
+const GO_PACKAGE: &str = "@opencode/ai/providers/openai/responses";
+const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+
+/// Parse a Go `GET /v1/models` response (`{"data": [...]}`) into catalog
+/// [`ModelInfo`]s; a bare top-level array is also accepted. Pure:
+/// malformed entries are skipped and missing fields become `None` /
+/// fallbacks per the mapping notes above; this never panics.
+#[must_use]
+pub fn parse_go_models(v: &Value) -> Vec<ModelInfo> {
+    let entries: &[Value] = if let Some(data) = v.get("data").and_then(Value::as_array) {
+        data.as_slice()
+    } else if let Value::Array(items) = v {
+        items.as_slice()
+    } else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for raw in entries {
+        if !raw.is_object() {
+            continue;
+        }
+        let Some(id) = raw
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            continue;
+        };
+        let name = raw
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| id.clone(), ToOwned::to_owned);
+        models.push(ModelInfo {
+            id: id.clone(),
+            model_id: id,
+            provider_id: "opencode-go".into(),
+            model_type: "chat".into(),
+            family: None,
+            name,
+            package: Some(GO_PACKAGE.into()),
+            settings: serde_json::json!({"baseURL": GO_BASE_URL}),
+            headers: BTreeMap::new(),
+            capabilities: serde_json::json!({}),
+            variants: vec![],
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: Some("active".into()),
+        });
+    }
+    models
+}
+
+/// Per-source timeout for [`fetch_all_live_models`].
+const LIVE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Fetch live models from OpenRouter and OpenCode Go and merge them over
+/// `registry.models` (the curated fallback/config catalog).
+///
+/// - OpenRouter: [`fetch_openrouter_models_live`] against
+///   `openrouter::OpenRouterProvider::from_env` (client/baseURL from the
+///   environment). The API key is optional — a present non-blank
+///   `OPENROUTER_API_KEY` is sent as a bearer token, but the model list
+///   is public, so the fetch is attempted either way.
+/// - Go: `go::GoProvider::from_env().fetch_models()`, parsed with
+///   [`parse_go_models`]. Without an env API key that call fails
+///   immediately, so Go simply contributes nothing.
+///
+/// Each source is bounded by a 5s `tokio::time::timeout`
+/// (`LIVE_FETCH_TIMEOUT`) and the two run concurrently; a timed-out or
+/// failed source contributes nothing and the registry's existing entries
+/// for that provider are kept. The function never returns an error.
+/// Live entries are merged with [`crate::catalog::merge_models`]:
+/// deduplicated by `(provider_id, id)`, a live entry replaces the
+/// registry entry with the same key in place (live wins; within the
+/// live results a later duplicate replaces an earlier one), and new
+/// live entries are appended in fetch order (OpenRouter, then Go).
+///
+/// Caller-side timeout: the per-source 5s bound above is the only
+/// timeout applied internally (total wall time is therefore ~5s);
+/// callers needing a tighter bound can wrap this call in their own
+/// `tokio::time::timeout`.
+pub async fn fetch_all_live_models(registry: &Registry) -> Vec<ModelInfo> {
+    let openrouter = openrouter::OpenRouterProvider::from_env();
+    let openrouter_live = async move {
+        match tokio::time::timeout(
+            LIVE_FETCH_TIMEOUT,
+            fetch_openrouter_models_live(&openrouter.client, &openrouter.base_url, openrouter.api_key.as_deref()),
+        )
+        .await
+        {
+            Ok(Ok(models)) => models,
+            _ => Vec::new(),
+        }
+    };
+    let go_provider = go::GoProvider::from_env();
+    let go_live = async move {
+        match tokio::time::timeout(LIVE_FETCH_TIMEOUT, go_provider.fetch_models()).await {
+            Ok(Ok(value)) => parse_go_models(&value),
+            _ => Vec::new(),
+        }
+    };
+    let (openrouter_models, go_models) = futures_util::future::join(openrouter_live, go_live).await;
+    let mut live = openrouter_models;
+    live.extend(go_models);
+    crate::catalog::merge_models(registry.models_snapshot(), live)
+}
+
+#[cfg(test)]
+mod go_models_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Two-model Go `GET /v1/models` fixture: one fully populated, one
+    /// with every optional field missing.
+    fn go_fixture() -> Value {
+        json!({
+            "data": [
+                {
+                    "id": "muse-ember-1.1-free",
+                    "name": "Muse Ember 1.1 Free",
+                    "object": "model",
+                    "owned_by": "opencode"
+                },
+                {"id": "gpt-5"}
+            ]
+        })
+    }
+
+    #[test]
+    fn parse_go_models_maps_full_and_minimal_models() {
+        let models = parse_go_models(&go_fixture());
+        assert_eq!(models.len(), 2);
+
+        let full = &models[0];
+        assert_eq!(full.id, "muse-ember-1.1-free");
+        assert_eq!(full.model_id, "muse-ember-1.1-free");
+        assert_eq!(full.provider_id, "opencode-go");
+        assert_eq!(full.model_type, "chat");
+        assert_eq!(full.family, None);
+        assert_eq!(full.name, "Muse Ember 1.1 Free");
+        assert_eq!(full.package.as_deref(), Some("@opencode/ai/providers/openai/responses"));
+        assert_eq!(full.settings, json!({"baseURL": "https://opencode.ai/inference/go/openai/v1"}));
+        assert!(full.headers.is_empty());
+        // Minimal mapping: nothing beyond id/name is carried over.
+        assert_eq!(full.capabilities, json!({}));
+        assert!(full.variants.is_empty());
+        assert_eq!(full.cost, None);
+        assert_eq!(full.limit, None);
+        assert!(full.enabled);
+        assert_eq!(full.status.as_deref(), Some("active"));
+
+        // Missing name falls back to the id.
+        let minimal = &models[1];
+        assert_eq!(minimal.id, "gpt-5");
+        assert_eq!(minimal.provider_id, "opencode-go");
+        assert_eq!(minimal.name, "gpt-5");
+        assert_eq!(minimal.package.as_deref(), Some("@opencode/ai/providers/openai/responses"));
+        assert_eq!(minimal.settings, json!({"baseURL": "https://opencode.ai/inference/go/openai/v1"}));
+        assert_eq!(minimal.cost, None);
+        assert_eq!(minimal.limit, None);
+        assert!(minimal.enabled);
+        assert_eq!(minimal.status.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn parse_go_models_tolerates_missing_and_malformed() {
+        for malformed in [
+            Value::Null,
+            json!(42),
+            json!("nope"),
+            json!({}),
+            json!({"data": {}}),
+            json!({"data": "nope"}),
+            json!({"data": []}),
+        ] {
+            assert!(parse_go_models(&malformed).is_empty(), "input: {malformed}");
+        }
+
+        // Non-object entries and entries without a usable id are skipped.
+        let models = parse_go_models(&json!({
+            "data": [
+                null,
+                42,
+                {"name": "No id"},
+                {"id": ""},
+                {"id": "vendor/ok"}
+            ]
+        }));
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "vendor/ok");
+        assert_eq!(models[0].name, "vendor/ok");
+
+        // A bare top-level array (no `data` envelope) is also accepted.
+        let bare = parse_go_models(&json!([{"id": "muse-ember-1.1-free", "name": "Bare"}]));
         assert_eq!(bare.len(), 1);
         assert_eq!(bare[0].name, "Bare");
     }

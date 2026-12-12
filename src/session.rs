@@ -167,7 +167,7 @@ impl Engine {
                 return (p.into(), id.into());
             }
         }
-        match self.registry.models.first() {
+        match self.registry.models_snapshot().first() {
             Some(m) => (m.provider_id.clone(), m.model_id.clone()),
             None => ("openrouter".into(), String::new()),
         }
@@ -580,6 +580,375 @@ impl Engine {
         self.bus.session_event("session.created", &new_id, info.clone());
         self.record_event(&new_id, "session.created", &info);
         Ok(info)
+    }
+
+    /// Estimated context usage for a session, in the exact wire shape of
+    /// spec `SessionContextUsage.Info` (required fields only; no extras,
+    /// as that schema is `additionalProperties: false`).
+    ///
+    /// This is an estimate, not a provider measurement: per-message
+    /// tokens are `ceil(chars / 4)` where `chars` counts the message's
+    /// text parts (plus a compaction `summary`, plus the serialized
+    /// length of any tool `input`s), computed over the active epoch —
+    /// the durable messages from the last completed compaction message
+    /// onward (all messages when there is none). `prompt.system` holds
+    /// the `AGENTS.md` chain for the session directory (when non-empty)
+    /// and `prompt.tools` one entry per built-in tool definition, both
+    /// estimated the same way and both without verbatim `text`;
+    /// `estimatedTotal`/`window.measured` are the sum of those prompt
+    /// estimates and the epoch message estimates. `steps` covers the
+    /// epoch's assistant messages, taking `input`/`output`/`reasoning`/
+    /// cache counts from the stored provider `tokens` when present
+    /// (else 0, the estimate is in `prompt`); `window.limit` is the
+    /// registered model's `limit.context` when known, else 0 (unknown,
+    /// never invented). An unknown session yields the same shape with
+    /// zeroed message-derived fields — callers that must 404 check
+    /// [`Engine::exists`] first.
+    pub fn context_usage(&self, id: &str) -> Value {
+        let all = self.durable_messages(id);
+        let through_seq = all.len() as u64;
+        let compaction_count = all.iter().filter(|m| is_completed_compaction(m)).count() as u64;
+        let epoch_start = all.iter().rposition(is_completed_compaction).unwrap_or(0);
+        let epoch: Vec<(usize, &Value)> = all.iter().enumerate().skip(epoch_start).collect();
+
+        // Prompt estimate: AGENTS.md chain + built-in tool definitions.
+        let info = self.find_info(id);
+        let session_dir = info
+            .as_ref()
+            .and_then(session_location_directory)
+            .unwrap_or_else(|| self.directory.clone());
+        let mut prompt_tokens: u64 = 0;
+        let mut system_parts: Vec<Value> = Vec::new();
+        let system_text = system_prompt(&session_dir);
+        if !system_text.is_empty() {
+            let chars = system_text.chars().count() as u64;
+            let tokens = estimate_tokens(chars);
+            prompt_tokens += tokens;
+            system_parts.push(serde_json::json!({
+                "label": "system", "source": "AGENTS.md", "chars": chars, "tokens": tokens
+            }));
+        }
+        let mut tool_parts: Vec<Value> = Vec::new();
+        for tool in tools::tool_defs() {
+            let body = serde_json::json!({
+                "name": tool.name, "description": tool.description, "parameters": tool.parameters
+            })
+            .to_string();
+            let chars = body.len() as u64;
+            let tokens = estimate_tokens(chars);
+            prompt_tokens += tokens;
+            tool_parts.push(serde_json::json!({
+                "label": tool.name, "source": "tools", "chars": chars, "tokens": tokens
+            }));
+        }
+
+        // Buckets + steps over the active epoch.
+        let mut bucket_order: Vec<&'static str> = Vec::new();
+        let mut buckets: Vec<Value> = Vec::new();
+        let mut epoch_tokens: u64 = 0;
+        let mut steps: Vec<Value> = Vec::new();
+        let mut cumulative: u64 = 0;
+        let mut session_input: u64 = 0;
+        let mut session_cache_read: u64 = 0;
+        let mut session_cache_write: u64 = 0;
+        let mut cache_misses: u64 = 0;
+        let mut last_cache: (u64, u64, u64) = (0, 0, 0);
+        let mut media_count: u64 = 0;
+        let mut media_bytes: u64 = 0;
+        for (seq, m) in &epoch {
+            let chars = message_char_estimate(m);
+            let tokens = estimate_tokens(chars);
+            epoch_tokens += tokens;
+            cumulative += tokens;
+            let category = usage_bucket(m);
+            if !bucket_order.contains(&category) {
+                bucket_order.push(category);
+                buckets.push(serde_json::json!({
+                    "id": category, "tokens": 0, "count": 0, "items": []
+                }));
+            }
+            let bucket = buckets
+                .iter_mut()
+                .find(|b| b.get("id").and_then(|v| v.as_str()) == Some(category))
+                .unwrap();
+            bucket["tokens"] = serde_json::json!(bucket.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0) + tokens);
+            bucket["count"] = serde_json::json!(bucket.get("count").and_then(|v| v.as_u64()).unwrap_or(0) + 1);
+            let message_id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let mut item_ref = serde_json::json!({"kind": "message"});
+            if !message_id.is_empty() && message_id.starts_with("msg_") {
+                item_ref["messageID"] = serde_json::json!(message_id);
+            }
+            bucket["items"].as_array_mut().unwrap().push(serde_json::json!({
+                "id": message_id,
+                "label": message_role(m),
+                "tokens": tokens,
+                "chars": chars,
+                "ref": item_ref,
+            }));
+            if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
+                for part in parts {
+                    let ty = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(ty, "file" | "image" | "media") || part.get("mime").is_some() {
+                        media_count += 1;
+                        media_bytes += part
+                            .get("bytes")
+                            .and_then(|v| v.as_u64())
+                            .or_else(|| part.get("size").and_then(|v| v.as_u64()))
+                            .unwrap_or(0);
+                    }
+                }
+            }
+            if message_role(m) == "assistant" {
+                let input = token_field(m, "input");
+                let output = token_field(m, "output");
+                let reasoning = token_field(m, "reasoning");
+                let cache_read = token_field(m, "cache.read");
+                let cache_write = token_field(m, "cache.write");
+                session_input += input;
+                session_cache_read += cache_read;
+                session_cache_write += cache_write;
+                if input > 0 && cache_read == 0 {
+                    cache_misses += 1;
+                }
+                last_cache = (input, cache_read, cache_write);
+                let previous = steps.last().and_then(|s| s.get("prompt")).and_then(|v| v.as_u64()).unwrap_or(0);
+                steps.push(serde_json::json!({
+                    "seq": *seq as u64,
+                    "messageID": message_id,
+                    "prompt": cumulative,
+                    "input": input,
+                    "output": output,
+                    "reasoning": reasoning,
+                    "cacheRead": cache_read,
+                    "cacheWrite": cache_write,
+                    "delta": cumulative as i64 - previous as i64,
+                    "label": message_role(m),
+                }));
+            }
+        }
+
+        let estimated_total = prompt_tokens + epoch_tokens;
+        let (last_output, last_reasoning) = epoch
+            .iter()
+            .rev()
+            .find(|(_, m)| message_role(m) == "assistant")
+            .map(|(_, m)| (token_field(m, "output"), token_field(m, "reasoning")))
+            .unwrap_or((0, 0));
+        let model_ref = info.as_ref().and_then(|i| i.get("model")).filter(|v| v.is_object());
+        let window_limit = model_ref
+            .and_then(|model| {
+                let pid = model.get("providerID").and_then(|v| v.as_str())?;
+                let mid = model.get("id").and_then(|v| v.as_str())?;
+                let found = self.registry.model(pid, mid)?;
+                let limit = found.limit.as_ref()?;
+                limit.get("context").and_then(|v| v.as_u64()).or_else(|| limit.as_u64())
+            })
+            .unwrap_or(0);
+        let mut window = serde_json::json!({
+            "measured": estimated_total,
+            "limit": window_limit,
+            "lastOutput": last_output,
+            "lastReasoning": last_reasoning,
+        });
+        if let Some(model) = model_ref {
+            if model.get("id").and_then(|v| v.as_str()).is_some() && model.get("providerID").and_then(|v| v.as_str()).is_some() {
+                window["model"] = model.clone();
+            }
+        }
+
+        serde_json::json!({
+            "sessionID": id,
+            "throughSeq": through_seq,
+            "compacted": compaction_count > 0,
+            "compactionCount": compaction_count,
+            "estimatedTotal": estimated_total,
+            "window": window,
+            "cache": {
+                "last": {"input": last_cache.0, "cacheRead": last_cache.1, "cacheWrite": last_cache.2},
+                "session": {"input": session_input, "cacheRead": session_cache_read, "cacheWrite": session_cache_write},
+                "misses": cache_misses,
+            },
+            "media": {"count": media_count, "bytes": media_bytes},
+            "prompt": {"source": "estimated", "system": system_parts, "tools": tool_parts},
+            "buckets": buckets,
+            "steps": steps,
+        })
+    }
+
+    /// The messages forming the session's active context: durable
+    /// messages from the last completed compaction message onward
+    /// (inclusive — the compaction summary replaces the earlier
+    /// history), or every message when there is none. Backs
+    /// `GET /api/session/{sessionID}/context`.
+    pub fn context_messages(&self, id: &str) -> Vec<Value> {
+        let all = self.durable_messages(id);
+        match all.iter().rposition(is_completed_compaction) {
+            Some(start) => all[start..].to_vec(),
+            None => all,
+        }
+    }
+
+    /// Per-file diffs reconstructed from the recorded `write`/`edit`
+    /// tool calls in this session's assistant messages, in spec
+    /// `FileDiff.Info` shape (`file`, `patch`, `additions`,
+    /// `deletions`, `status`). There are no stored file snapshots in
+    /// this engine, so `patch` is honest reconstruction from the tool
+    /// inputs only: `+` lines for written/added text, `-` lines for
+    /// an edit's `oldString` (and for a `write` overwriting an earlier
+    /// recorded `write` to the same file, whose line count is
+    /// subtracted). No `@@` hunks are emitted (line numbers of the
+    /// pre-edit file are not recorded). `status` is `added` for a
+    /// file only ever written before, else `modified`; `deleted` is
+    /// never produced (no recorded tool deletes files). One entry per
+    /// file, in first-touched order; `[]` when no file-changing tool
+    /// call was recorded. Backs `GET /api/session/{sessionID}/diff`
+    /// (its `from`/`to`/`context` query params are not honored here —
+    /// no per-turn snapshot range exists to honor them against).
+    pub fn diff_turns(&self, id: &str) -> Vec<Value> {
+        #[derive(Default)]
+        struct Acc {
+            additions: u64,
+            deletions: u64,
+            modified: bool,
+            patch_lines: Vec<String>,
+        }
+        fn line_count(s: &str) -> u64 {
+            if s.is_empty() { 0 } else { s.lines().count() as u64 }
+        }
+        let messages = self.durable_messages(id);
+        let mut order: Vec<String> = Vec::new();
+        let mut accs: HashMap<String, Acc> = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut prior_write_lines: HashMap<String, u64> = HashMap::new();
+        for m in &messages {
+            if message_role(m) != "assistant" {
+                continue;
+            }
+            let Some(parts) = m.get("content").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for part in parts {
+                if part.get("type").and_then(|v| v.as_str()) != Some("tool") {
+                    continue;
+                }
+                let name = part.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(name, "write" | "edit") {
+                    continue;
+                }
+                let Some(input) = part.get("input") else { continue };
+                let Some(file) = input
+                    .get("filePath")
+                    .or_else(|| input.get("path"))
+                    .or_else(|| input.get("file"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                let already_seen = seen.contains(&file);
+                if !accs.contains_key(&file) {
+                    order.push(file.clone());
+                    accs.insert(file.clone(), Acc::default());
+                }
+                seen.insert(file.clone());
+                let acc = accs.get_mut(&file).unwrap();
+                match name {
+                    "write" => {
+                        let content = input.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                        acc.additions += line_count(content);
+                        if let Some(prev) = prior_write_lines.get(&file) {
+                            acc.deletions += *prev;
+                        }
+                        if already_seen {
+                            acc.modified = true;
+                        }
+                        for line in content.lines() {
+                            acc.patch_lines.push(format!("+{line}"));
+                        }
+                        prior_write_lines.insert(file, line_count(content));
+                    }
+                    _ => {
+                        let old = input.get("oldString").and_then(|v| v.as_str()).unwrap_or("");
+                        let new = input.get("newString").and_then(|v| v.as_str()).unwrap_or("");
+                        acc.additions += line_count(new);
+                        acc.deletions += line_count(old);
+                        acc.modified = true;
+                        for line in old.lines() {
+                            acc.patch_lines.push(format!("-{line}"));
+                        }
+                        for line in new.lines() {
+                            acc.patch_lines.push(format!("+{line}"));
+                        }
+                        prior_write_lines.remove(&file);
+                    }
+                }
+            }
+        }
+        order
+            .iter()
+            .map(|file| {
+                let acc = &accs[file];
+                let mut patch = format!("--- {file}\n+++ {file}\n");
+                for line in &acc.patch_lines {
+                    patch.push_str(line);
+                    patch.push('\n');
+                }
+                serde_json::json!({
+                    "file": file,
+                    "patch": patch,
+                    "additions": acc.additions,
+                    "deletions": acc.deletions,
+                    "status": if acc.modified { "modified" } else { "added" },
+                })
+            })
+            .collect()
+    }
+
+    /// Compact a session: append a completed compaction message whose
+    /// `summary` is the first user message's text truncated to 500
+    /// chars (empty when the session has no user text) and store it
+    /// (DB + memory, via `push_message`). This is a deterministic
+    /// local summary, not a model-generated one — no provider is
+    /// called. The returned value is the stored message
+    /// (spec `Session.Message.Compaction.Completed` shape, plus the
+    /// internal `sessionID`/`role` fields the other stored messages
+    /// carry); the HTTP layer maps it onto `Session.Inbox.Compaction`
+    /// for `POST /api/session/{sessionID}/compact`. Earlier messages
+    /// are kept; consumers reading the active context start at this
+    /// message (see [`Engine::context_messages`]).
+    pub fn compact(&self, id: &str) -> Result<Value, SessionError> {
+        let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
+        self.ensure_loaded(id, &info);
+        let messages = self.durable_messages(id);
+        let first_user_text = messages
+            .iter()
+            .find(|m| message_role(m) == "user")
+            .map(|m| content_text(m))
+            .unwrap_or_default();
+        let summary: String = first_user_text.chars().take(500).collect();
+        let now = now_ms();
+        let mut msg = serde_json::json!({
+            "id": gen_id("msg"),
+            "sessionID": id,
+            "role": "compaction",
+            "type": "compaction",
+            "status": "completed",
+            "reason": "manual",
+            "summary": summary,
+            "cost": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "time": {"created": now},
+        });
+        if let Some(model) = info.get("model") {
+            if model.get("id").and_then(|v| v.as_str()).is_some() && model.get("providerID").and_then(|v| v.as_str()).is_some() {
+                msg["model"] = model.clone();
+            }
+        }
+        self.push_message(id, msg.clone());
+        self.bus.session_event("session.compaction", id, msg.clone());
+        self.record_event(id, "session.compaction", &msg);
+        Ok(msg)
     }
 
     fn update_info(&self, id: &str, mutate: impl FnOnce(&mut Value)) -> anyhow::Result<Value> {
@@ -1228,6 +1597,83 @@ fn content_text(m: &Value) -> String {
         .to_string()
 }
 
+/// A stored message's role: `role` when present, else V2 `type`
+/// (mirrors the interop in `to_chat`).
+fn message_role(m: &Value) -> String {
+    m.get("role")
+        .and_then(|v| v.as_str())
+        .or_else(|| m.get("type").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Whether a message is a completed compaction marker (an upstream
+/// `running` compaction would have been dropped by import, and a
+/// `failed` one summarizes nothing, so neither starts an epoch).
+fn is_completed_compaction(m: &Value) -> bool {
+    m.get("type").and_then(|v| v.as_str()) == Some("compaction") && m.get("status").and_then(|v| v.as_str()) == Some("completed")
+}
+
+/// `SessionContextUsage.BucketID` for a message: compactions get
+/// their own bucket, system messages `baseline`, everything else
+/// (user/assistant/tool/synthetic/shell/skill/idle) `chat`.
+fn usage_bucket(m: &Value) -> &'static str {
+    match m
+        .get("type")
+        .and_then(|v| v.as_str())
+        .or_else(|| m.get("role").and_then(|v| v.as_str()))
+    {
+        Some("compaction") => "compaction",
+        Some("system") => "baseline",
+        _ => "chat",
+    }
+}
+
+/// Rough token estimate used by [`Engine::context_usage`]:
+/// `ceil(chars / 4)`, the usual ~4-chars-per-token heuristic.
+/// Documented as an estimate everywhere it is surfaced
+/// (`prompt.source: "estimated"`).
+fn estimate_tokens(chars: u64) -> u64 {
+    chars.div_ceil(4)
+}
+
+/// Char count behind [`estimate_tokens`] for one stored message:
+/// its text parts, a compaction's `summary`, and each tool part's
+/// serialized `input` length.
+fn message_char_estimate(m: &Value) -> u64 {
+    let mut chars = content_text(m).chars().count() as u64;
+    if m.get("type").and_then(|v| v.as_str()) == Some("compaction") {
+        chars += m
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(|s| s.chars().count() as u64)
+            .unwrap_or(0);
+    }
+    if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
+        for part in parts {
+            if let Some(input) = part.get("input") {
+                chars += input.to_string().len() as u64;
+            }
+        }
+    }
+    chars
+}
+
+/// A stored assistant `tokens` count (`input`/`output`/`reasoning`/
+/// `cache.read`/`cache.write`); 0 when absent or not a non-negative
+/// integer (imported transcripts may carry none).
+fn token_field(m: &Value, key: &str) -> u64 {
+    let tokens = m.get("tokens");
+    let value = if let Some(rest) = key.strip_prefix("cache.") {
+        tokens.and_then(|t| t.get("cache")).and_then(|c| c.get(rest))
+    } else {
+        tokens.and_then(|t| t.get(key))
+    };
+    value
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().filter(|n| *n >= 0).map(|n| n as u64)))
+        .unwrap_or(0)
+}
+
 /// `AGENTS.md` contents from filesystem root down to `directory`, joined.
 fn system_prompt(directory: &str) -> String {
     let mut chain: Vec<PathBuf> = Vec::new();
@@ -1294,7 +1740,7 @@ mod tests {
             Arc::new(Registry {
                 providers: Vec::new(),
                 infos: Vec::new(),
-                models: Vec::new(),
+                models: std::sync::RwLock::new(Vec::new()),
             }),
             EventBus::new(),
             db,
@@ -1468,7 +1914,7 @@ mod tests {
             Arc::new(Registry {
                 providers: Vec::new(),
                 infos: Vec::new(),
-                models: Vec::new(),
+                models: std::sync::RwLock::new(Vec::new()),
             }),
             EventBus::new(),
             Arc::new(Db::in_memory().unwrap()),
@@ -1643,5 +2089,220 @@ mod tests {
         assert_eq!(location_of(&engine, &grandchild_id), dest_str);
         assert_eq!(location_of(&engine, &outsider_id), other_str);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Store a message in both the DB and the in-memory session (which
+    /// must already exist in memory, e.g. via `create_session`).
+    fn push_stored(engine: &Engine, id: &str, msg: Value) {
+        engine.db.insert_message(id, &msg).unwrap();
+        engine.sessions.lock().unwrap().get_mut(id).unwrap().messages.push(msg);
+    }
+
+    fn created_id(engine: &Engine) -> String {
+        let info = engine.create_session(None, None, Some("usage test".to_string()));
+        info["id"].as_str().unwrap().to_string()
+    }
+
+    /// `context_usage` returns exactly the required
+    /// `SessionContextUsage.Info` fields, estimates tokens at
+    /// chars/4 over the active epoch, and takes step/cache counts
+    /// from the stored provider tokens.
+    #[test]
+    fn context_usage_estimates_active_epoch_and_matches_spec_shape() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u1","sessionID":id,"role":"user","type":"user","text":"12345678","content":[{"type":"text","text":"12345678"}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_a1","sessionID":id,"role":"assistant","type":"assistant","agent":"build","model":{"providerID":"test","id":"test"},"content":[{"type":"text","text":"abcd"}],"tokens":{"input":100,"output":5,"reasoning":2,"cache":{"read":3,"write":4}}}),
+        );
+
+        let usage = engine.context_usage(&id);
+        // Exact SessionContextUsage.Info required field set, no extras.
+        let mut keys: Vec<&str> = usage.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "buckets",
+                "cache",
+                "compacted",
+                "compactionCount",
+                "estimatedTotal",
+                "media",
+                "prompt",
+                "sessionID",
+                "steps",
+                "throughSeq",
+                "window"
+            ]
+        );
+        assert_eq!(usage["sessionID"], serde_json::json!(id));
+        assert_eq!(usage["throughSeq"], serde_json::json!(2));
+        assert_eq!(usage["compacted"], serde_json::json!(false));
+        assert_eq!(usage["compactionCount"], serde_json::json!(0));
+        assert_eq!(usage["prompt"]["source"], serde_json::json!("estimated"));
+        assert_eq!(usage["prompt"]["tools"].as_array().unwrap().len(), tools::tool_defs().len());
+
+        // 8 chars -> 2 tokens, 4 chars -> 1 token (ceil(chars/4)).
+        let buckets = usage["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0]["id"], serde_json::json!("chat"));
+        assert_eq!(buckets[0]["tokens"], serde_json::json!(3));
+        assert_eq!(buckets[0]["count"], serde_json::json!(2));
+        let items = buckets[0]["items"].as_array().unwrap();
+        assert_eq!(items[0]["tokens"], serde_json::json!(2));
+        assert_eq!(items[0]["chars"], serde_json::json!(8));
+        assert_eq!(items[0]["ref"]["messageID"], serde_json::json!("msg_u1"));
+        assert_eq!(items[1]["tokens"], serde_json::json!(1));
+
+        // One assistant step, provider counts taken verbatim, prompt =
+        // cumulative epoch estimate up to and including that message.
+        let steps = usage["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["seq"], serde_json::json!(1));
+        assert_eq!(steps[0]["messageID"], serde_json::json!("msg_a1"));
+        assert_eq!(steps[0]["prompt"], serde_json::json!(3));
+        assert_eq!(steps[0]["delta"], serde_json::json!(3));
+        assert_eq!(steps[0]["input"], serde_json::json!(100));
+        assert_eq!(steps[0]["output"], serde_json::json!(5));
+        assert_eq!(steps[0]["reasoning"], serde_json::json!(2));
+        assert_eq!(steps[0]["cacheRead"], serde_json::json!(3));
+        assert_eq!(steps[0]["cacheWrite"], serde_json::json!(4));
+
+        assert_eq!(usage["cache"]["session"]["input"], serde_json::json!(100));
+        assert_eq!(usage["cache"]["last"]["cacheWrite"], serde_json::json!(4));
+        assert_eq!(usage["cache"]["misses"], serde_json::json!(0));
+        assert_eq!(usage["media"], serde_json::json!({"count": 0, "bytes": 0}));
+        // measured == estimatedTotal == prompt estimate + epoch (3).
+        assert_eq!(usage["window"]["measured"], usage["estimatedTotal"]);
+        assert!(usage["estimatedTotal"].as_u64().unwrap() >= 3);
+        assert_eq!(usage["window"]["lastOutput"], serde_json::json!(5));
+        assert_eq!(usage["window"]["lastReasoning"], serde_json::json!(2));
+        // No registered model in this fixture: limit stays honestly 0.
+        assert_eq!(usage["window"]["limit"], serde_json::json!(0));
+    }
+
+    /// After a completed compaction, usage and context cover only the
+    /// active epoch starting at the compaction message; a pre-compaction
+    /// assistant step disappears, `compacted`/`compactionCount` report it.
+    #[test]
+    fn context_usage_starts_new_epoch_at_compaction() {
+        let engine = engine_with_fixture();
+        let usage = engine.context_usage("ses_test");
+        assert_eq!(usage["throughSeq"], serde_json::json!(9));
+        assert_eq!(usage["compacted"], serde_json::json!(true));
+        assert_eq!(usage["compactionCount"], serde_json::json!(1));
+        // Epoch: compaction summary (20 chars -> 5), system text (20 -> 5),
+        // "Third request" (13 -> 4), "Fourth request" (14 -> 4), idle (0).
+        assert_eq!(usage["steps"].as_array().unwrap().len(), 0);
+        let by_id: std::collections::HashMap<&str, &Value> = usage["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["id"].as_str().unwrap(), b))
+            .collect();
+        assert_eq!(by_id["compaction"]["tokens"], serde_json::json!(5));
+        assert_eq!(by_id["baseline"]["tokens"], serde_json::json!(5));
+        assert_eq!(by_id["chat"]["tokens"], serde_json::json!(8));
+        assert_eq!(by_id["chat"]["count"], serde_json::json!(3));
+
+        let context = engine.context_messages("ses_test");
+        assert_eq!(context.len(), 5);
+        assert_eq!(context[0]["id"], serde_json::json!("msg_compaction"));
+
+        // Unknown session: same shape, zeroed message-derived fields.
+        let unknown = engine.context_usage("ses_nope");
+        assert_eq!(unknown["sessionID"], serde_json::json!("ses_nope"));
+        assert_eq!(unknown["throughSeq"], serde_json::json!(0));
+        assert_eq!(unknown["buckets"].as_array().unwrap().len(), 0);
+        assert_eq!(unknown["steps"].as_array().unwrap().len(), 0);
+    }
+
+    /// `compact` stores a completed manual compaction message whose
+    /// summary is the first user text truncated to 500 chars, becomes
+    /// the active-context boundary, and 404s (NotFound) when missing.
+    #[test]
+    fn compact_stores_truncated_first_user_text() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        // An assistant message first: the summary must come from the
+        // first *user* message, not the first message overall.
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_pre","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"text","text":"early answer"}]}),
+        );
+        let long = "a".repeat(600);
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_long","sessionID":id,"role":"user","type":"user","text":long,"content":[{"type":"text","text":long}]}),
+        );
+
+        let msg = engine.compact(&id).unwrap();
+        assert_eq!(msg["type"], serde_json::json!("compaction"));
+        assert_eq!(msg["status"], serde_json::json!("completed"));
+        assert_eq!(msg["reason"], serde_json::json!("manual"));
+        assert_eq!(msg["sessionID"], serde_json::json!(id));
+        assert!(msg["id"].as_str().unwrap().starts_with("msg_"));
+        let summary = msg["summary"].as_str().unwrap();
+        assert_eq!(summary.chars().count(), 500);
+        assert!(summary.chars().all(|c| c == 'a'));
+        assert_eq!(msg["tokens"]["cache"], serde_json::json!({"read": 0, "write": 0}));
+
+        // Stored: visible in memory, in the DB, and via the type filter.
+        let stored = engine.messages(&id);
+        assert_eq!(stored.last().unwrap(), &msg);
+        let persisted = engine.db.list_messages(&id).unwrap();
+        assert!(persisted.iter().any(|m| m == &msg));
+        let (page, _, _) = engine.list_messages_page(&id, Some("compaction".to_string()), 50, None).unwrap();
+        assert_eq!(page, vec![msg.clone()]);
+
+        // The compaction message starts the new active context.
+        let context = engine.context_messages(&id);
+        assert_eq!(context, vec![msg]);
+
+        let err = engine.compact("ses_nope").unwrap_err();
+        assert!(matches!(&err, SessionError::NotFound(mid) if mid == "ses_nope"), "err={err:?}");
+    }
+
+    /// `diff_turns` reconstructs per-file entries from recorded
+    /// write/edit tool inputs only, and is honestly empty otherwise.
+    #[test]
+    fn diff_turns_reconstructs_from_recorded_tool_inputs() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        assert_eq!(engine.diff_turns(&id), Vec::<Value>::new());
+        assert_eq!(engine.diff_turns("ses_nope"), Vec::<Value>::new());
+
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_w","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_1","name":"write","input":{"filePath":"a.txt","content":"l1\nl2"}}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_e","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_2","name":"edit","input":{"filePath":"a.txt","oldString":"l1","newString":"x\ny"}},{"type":"tool","id":"call_3","name":"read","input":{"filePath":"a.txt"}}]}),
+        );
+        let diffs = engine.diff_turns(&id);
+        assert_eq!(diffs.len(), 1);
+        // Exact FileDiff.Info field set.
+        let mut keys: Vec<&str> = diffs[0].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["additions", "deletions", "file", "patch", "status"]);
+        assert_eq!(diffs[0]["file"], serde_json::json!("a.txt"));
+        assert_eq!(diffs[0]["additions"], serde_json::json!(4));
+        assert_eq!(diffs[0]["deletions"], serde_json::json!(1));
+        assert_eq!(diffs[0]["status"], serde_json::json!("modified"));
+        let patch = diffs[0]["patch"].as_str().unwrap();
+        assert!(patch.starts_with("--- a.txt\n+++ a.txt\n"));
+        assert!(patch.contains("+l1\n+l2\n-l1\n+x\n+y\n"), "patch={patch:?}");
     }
 }

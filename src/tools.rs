@@ -30,7 +30,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "edit".into(),
-            description: "Replace exact text in a file".into(),
+            description: "Replace exact text in a file. oldString must match exactly once unless replaceAll is true; if there is no exact match, the edit retries ignoring typographic quote/dash/space variants, then trailing whitespace on each line. Existing CRLF or LF line endings are preserved.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"filePath":{"type":"string"},"oldString":{"type":"string"},"newString":{"type":"string"},"replaceAll":{"type":"boolean"}},"required":["filePath","oldString","newString"]}),
         },
         ToolDef {
@@ -100,6 +100,467 @@ fn usize_arg(args: &Value, key: &str) -> Option<usize> {
 
 fn bool_arg(args: &Value, key: &str) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Signed integer argument (upstream `read` offset is a signed `Int`:
+/// negative counts back from the end of a file). Fractional values
+/// truncate toward zero, like the `bash` timeout tolerance below.
+fn i64_arg(args: &Value, key: &str) -> Option<i64> {
+    let v = args.get(key)?;
+    v.as_i64()
+        .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+}
+
+/// File path argument for `read`/`write`/`edit`: the local `filePath`
+/// name wins, upstream core's `path` is accepted as an alias
+/// (`packages/core/src/tool/plugin/read.ts`, `edit.ts`, `write.ts`).
+fn file_path_arg<'a>(args: &'a Value) -> Option<&'a str> {
+    non_empty_str_arg(args, "filePath").or_else(|| non_empty_str_arg(args, "path"))
+}
+
+/// Display name upstream calls the target `resource`: the path as given
+/// for relative input, or relative to the working directory when an
+/// absolute path inside it was given (upstream
+/// `tool-write.test.ts` "Created file successfully: absolute.txt").
+fn resource_name(cwd: &Path, resolved: &Path, given: &str) -> String {
+    if Path::new(given).is_absolute() {
+        if let Ok(rel) = resolved.strip_prefix(cwd) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    given.to_string()
+}
+
+/// One-char-to-one-char typography folding used by upstream edit's
+/// second matching tier (`plugin/edit.ts:43-48`): curly quotes, dash
+/// variants, and Unicode spaces fold to ASCII. Char-level folding keeps
+/// offsets aligned with the original text.
+fn normalize_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{2212}' => '-',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        other => other,
+    }
+}
+
+fn normalize_for_match(value: &str) -> String {
+    value.chars().map(normalize_char).collect()
+}
+
+/// Non-overlapping occurrences of `needle` in `haystack`, as char ranges
+/// (upstream `findOccurrences`, `plugin/edit.ts:50-58`).
+fn find_occurrences_chars(haystack: &[char], needle: &[char]) -> Vec<(usize, usize)> {
+    let mut result = Vec::new();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return result;
+    }
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        match haystack[offset..].windows(needle.len()).position(|w| w == needle) {
+            Some(rel) => {
+                let start = offset + rel;
+                result.push((start, start + needle.len()));
+                offset = start + needle.len();
+            }
+            None => break,
+        }
+    }
+    result
+}
+
+struct SrcLine {
+    start: usize,
+    end: usize,
+    text: String,
+    content_end: usize,
+    newline: bool,
+}
+
+/// Split into physical lines (char indices), mirroring upstream
+/// `findLineOccurrences` (`plugin/edit.ts:64-76`): a trailing segment
+/// after a final newline is not a line.
+fn src_lines(chars: &[char]) -> Vec<SrcLine> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\n' {
+            let text_end = i;
+            let text: String = chars[start..text_end].iter().collect();
+            let content_end = if text.ends_with('\r') { text_end - 1 } else { text_end };
+            lines.push(SrcLine {
+                start,
+                end: i + 1,
+                text,
+                content_end,
+                newline: true,
+            });
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < chars.len() {
+        let text: String = chars[start..].iter().collect();
+        let content_end = if text.ends_with('\r') { chars.len() - 1 } else { chars.len() };
+        lines.push(SrcLine {
+            start,
+            end: chars.len(),
+            text,
+            content_end,
+            newline: false,
+        });
+    }
+    lines
+}
+
+/// Upstream edit's third matching tier (`plugin/edit.ts:60-96`):
+/// line-by-line comparison ignoring trailing whitespace (and applying
+/// the typography folding), non-overlapping, char ranges in `view`.
+fn find_line_occurrences(view: &[char], search: &str) -> Vec<(usize, usize)> {
+    let trailing_newline = search.ends_with('\n');
+    let mut expected: Vec<&str> = search.split('\n').collect();
+    if trailing_newline {
+        expected.pop();
+    }
+    if expected.is_empty() {
+        return Vec::new();
+    }
+    let lines = src_lines(view);
+    let mut candidates = Vec::new();
+    if lines.len() >= expected.len() {
+        for index in 0..=(lines.len() - expected.len()) {
+            let actual = &lines[index..index + expected.len()];
+            if !actual
+                .iter()
+                .zip(expected.iter())
+                .all(|(item, exp)| normalize_for_match(item.text.trim_end()) == normalize_for_match(exp.trim_end()))
+            {
+                continue;
+            }
+            let last = actual.last().expect("non-empty window");
+            if trailing_newline && !last.newline {
+                continue;
+            }
+            candidates.push((actual[0].start, if trailing_newline { last.end } else { last.content_end }));
+        }
+    }
+    let mut result: Vec<(usize, usize)> = Vec::new();
+    for candidate in candidates {
+        if result.iter().any(|m| m.1 > candidate.0 && m.0 < candidate.1) {
+            continue;
+        }
+        result.push(candidate);
+    }
+    result
+}
+
+fn has_bare_lf(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, b)| *b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+}
+
+/// Dominant line ending in `text`, or `fallback` (upstream
+/// `plugin/edit.ts:106-112`); ties and no-newline fall back.
+fn line_ending(text: &str, fallback: &str) -> String {
+    if !text.contains("\r\n") {
+        return if text.contains('\n') {
+            "\n".to_string()
+        } else {
+            fallback.to_string()
+        };
+    }
+    let crlf_count = text.matches("\r\n").count();
+    let lf_count = text.matches('\n').count() - crlf_count;
+    if crlf_count == lf_count {
+        fallback.to_string()
+    } else if crlf_count > lf_count {
+        "\r\n".to_string()
+    } else {
+        "\n".to_string()
+    }
+}
+
+/// Split on LF or CRLF (upstream `split(/\r?\n/)`).
+fn split_flex_lines(text: &str) -> Vec<String> {
+    let parts: Vec<&str> = text.split('\n').collect();
+    let last = parts.len() - 1;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if i < last {
+                p.strip_suffix('\r').unwrap_or(p).to_string()
+            } else {
+                (*p).to_string()
+            }
+        })
+        .collect()
+}
+
+fn flush_gap(result: &mut [Option<usize>], before: &mut Vec<usize>, after: &mut Vec<usize>) {
+    for (k, &j) in after.iter().enumerate() {
+        if let Some(&b) = before.get(k) {
+            result[j] = Some(b);
+        }
+    }
+    before.clear();
+    after.clear();
+}
+
+/// For each `after` line, the index of the `before` line it keeps
+/// (longest common subsequence) or, between kept lines, the line it
+/// takes the place of; `None` for lines with no counterpart
+/// (upstream `alignLines`, `plugin/edit.ts:139-170`).
+fn align_lines(before: &[String], after: &[String]) -> Vec<Option<usize>> {
+    let width = after.len() + 1;
+    let mut table = vec![0u32; (before.len() + 1) * width];
+    for i in (0..before.len()).rev() {
+        for j in (0..after.len()).rev() {
+            table[i * width + j] = if before[i] == after[j] {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let mut result = vec![None; after.len()];
+    let mut gap_before: Vec<usize> = Vec::new();
+    let mut gap_after: Vec<usize> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < before.len() && j < after.len() {
+        if before[i] == after[j] {
+            flush_gap(&mut result, &mut gap_before, &mut gap_after);
+            result[j] = Some(i);
+            j += 1;
+            i += 1;
+        } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            gap_before.push(i);
+            i += 1;
+        } else {
+            gap_after.push(j);
+            j += 1;
+        }
+    }
+    while i < before.len() {
+        gap_before.push(i);
+        i += 1;
+    }
+    while j < after.len() {
+        gap_after.push(j);
+        j += 1;
+    }
+    flush_gap(&mut result, &mut gap_before, &mut gap_after);
+    result
+}
+
+/// Join the replacement's lines with endings from the matched region
+/// (upstream `withRegionEndings`, `plugin/edit.ts:120-133`).
+fn with_region_endings(region: &str, replacement: &str, fallback: &str) -> String {
+    if !replacement.contains('\n') {
+        return replacement.to_string();
+    }
+    if !region.contains('\n') {
+        return if fallback == "\n" {
+            replacement.to_string()
+        } else {
+            replacement.replace('\n', fallback)
+        };
+    }
+    if fallback == "\n" && !region.contains("\r\n") {
+        return replacement.to_string();
+    }
+    if fallback == "\r\n" && !has_bare_lf(region) {
+        return replacement.replace('\n', "\r\n");
+    }
+    let before: Vec<String> = split_flex_lines(region).iter().map(|l| normalize_for_match(l.trim_end())).collect();
+    let bytes = region.as_bytes();
+    let mut endings: Vec<String> = Vec::new();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\n' {
+            endings.push(if i > 0 && bytes[i - 1] == b'\r' {
+                "\r\n".to_string()
+            } else {
+                "\n".to_string()
+            });
+        }
+    }
+    let after: Vec<String> = replacement.split('\n').map(|s| s.to_string()).collect();
+    let after_keys: Vec<String> = after.iter().map(|l| normalize_for_match(l.trim_end())).collect();
+    let source = align_lines(&before, &after_keys);
+    let mut out = String::new();
+    for (index, line) in after.iter().enumerate() {
+        out.push_str(line);
+        if index + 1 == after.len() {
+            break;
+        }
+        match source.get(index).and_then(|o| *o).and_then(|src| endings.get(src)) {
+            Some(ending) => out.push_str(ending),
+            None => out.push_str(fallback),
+        }
+    }
+    out
+}
+
+/// Match `old` in `source` the way upstream `matchView`
+/// (`plugin/edit.ts:176-204`) does: exact matches in the LF view, then
+/// typography-folded matches, then trailing-whitespace line matches;
+/// offsets map back to `source` bytes and each replacement takes the
+/// matched region's line endings. Returns `(byte ranges, replacements)`.
+fn match_view(source: &str, old: &str, new: &str) -> (Vec<(usize, usize)>, Vec<String>) {
+    let source_chars: Vec<char> = source.chars().collect();
+    let mut byte_of_char: Vec<usize> = source.char_indices().map(|(i, _)| i).collect();
+    byte_of_char.push(source.len());
+
+    // LF view. Each CRLF collapses to one `\n`; `removed` holds the view
+    // indices of those collapsed newlines so a view offset maps back to
+    // a source offset by adding the collapsed `\r`s strictly before it
+    // (upstream `countBefore`, `plugin/edit.ts:192-198,260-269`). This
+    // keeps a match ending at a line's content end ahead of its `\r`.
+    let mut view_chars: Vec<char> = Vec::with_capacity(source_chars.len());
+    let mut removed: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < source_chars.len() {
+        if source_chars[i] == '\r' && source_chars.get(i + 1) == Some(&'\n') {
+            removed.push(view_chars.len());
+            view_chars.push('\n');
+            i += 2;
+        } else {
+            view_chars.push(source_chars[i]);
+            i += 1;
+        }
+    }
+    let to_source = |view_idx: usize| view_idx + removed.iter().filter(|&&p| p < view_idx).count();
+
+    let search_str = old.replace("\r\n", "\n");
+    let replacement = new.replace("\r\n", "\n");
+    let search_chars: Vec<char> = search_str.chars().collect();
+
+    let exact = find_occurrences_chars(&view_chars, &search_chars);
+    let found = if !exact.is_empty() {
+        exact
+    } else {
+        let folded_view: Vec<char> = view_chars.iter().map(|c| normalize_char(*c)).collect();
+        let folded_search: Vec<char> = search_chars.iter().map(|c| normalize_char(*c)).collect();
+        let unicode = find_occurrences_chars(&folded_view, &folded_search);
+        if !unicode.is_empty() {
+            unicode
+        } else {
+            find_line_occurrences(&view_chars, &search_str)
+        }
+    };
+
+    if !source.contains('\r') {
+        let matches = found.iter().map(|(s, e)| (byte_of_char[*s], byte_of_char[*e])).collect::<Vec<_>>();
+        let replacements = found.iter().map(|_| replacement.clone()).collect();
+        return (matches, replacements);
+    }
+
+    let file_ending = line_ending(source, "\n");
+    let mut matches = Vec::with_capacity(found.len());
+    let mut replacements = Vec::with_capacity(found.len());
+    for (view_start, view_end) in &found {
+        let start = to_source(*view_start);
+        let end = to_source(*view_end);
+        let region: String = source_chars[start..end].iter().collect();
+        let fallback = line_ending(&region, &file_ending);
+        replacements.push(with_region_endings(&region, &replacement, &fallback));
+        matches.push((byte_of_char[start], byte_of_char[end]));
+    }
+    (matches, replacements)
+}
+
+/// Non-overlapping exact occurrences of `needle` in `source`, byte ranges.
+fn find_occurrences(source: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut result = Vec::new();
+    if needle.is_empty() {
+        return result;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = source[offset..].find(needle) {
+        let start = offset + rel;
+        result.push((start, start + needle.len()));
+        offset = start + needle.len();
+    }
+    result
+}
+
+/// Hint for a missed `oldString` (upstream `missHint`,
+/// `plugin/edit.ts:215-257`): `newString` already applied, or the
+/// closest numbered lines. Lines vote by whitespace-folded content;
+/// at least half of the distinct search lines must agree.
+fn miss_hint(source: &str, old: &str, new: &str) -> Option<String> {
+    let view = source.replace("\r\n", "\n");
+    let replacement = new.replace("\r\n", "\n");
+    if replacement.trim().chars().count() >= 20 && normalize_for_match(&view).contains(&normalize_for_match(&replacement)) {
+        return Some("newString is already in the file, so this edit may already be applied.".to_string());
+    }
+    let key = |line: &str| -> String { normalize_for_match(line).split_whitespace().collect::<Vec<_>>().join(" ") };
+    let distinct = |value: &str| value.chars().any(|c| c.is_alphanumeric());
+    let lines: Vec<&str> = view.split('\n').collect();
+    let normalized = old.replace("\r\n", "\n");
+    let search: Vec<&str> = normalized.split('\n').collect();
+
+    let mut positions: Vec<(String, Vec<usize>)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let value = key(line);
+        if !distinct(&value) {
+            continue;
+        }
+        match positions.iter_mut().find(|(v, _)| *v == value) {
+            Some((_, found)) => found.push(index),
+            None => positions.push((value, vec![index])),
+        }
+    }
+    let mut votes: Vec<(i64, usize)> = Vec::new();
+    let mut wanted = 0usize;
+    for (offset, line) in search.iter().enumerate() {
+        let value = key(line);
+        if !distinct(&value) {
+            continue;
+        }
+        wanted += 1;
+        if let Some((_, found)) = positions.iter().find(|(v, _)| *v == value) {
+            for &index in found {
+                let start = index as i64 - offset as i64;
+                match votes.iter_mut().find(|(s, _)| *s == start) {
+                    Some((_, count)) => *count += 1,
+                    None => votes.push((start, 1)),
+                }
+            }
+        }
+    }
+    let (start, count) = votes
+        .iter()
+        .fold((0i64, 0usize), |best, vote| if vote.1 > best.1 { *vote } else { best });
+    if count == 0 || count * 2 < wanted {
+        return None;
+    }
+    let mut matched: Vec<usize> = Vec::new();
+    for (offset, line) in search.iter().enumerate() {
+        let value = key(line);
+        let index = start + offset as i64;
+        if !value.is_empty() && index >= 0 && (index as usize) < lines.len() && key(lines[index as usize]) == value {
+            matched.push(index as usize);
+        }
+    }
+    let from = *matched.first()?;
+    let to = matched.last().map(|l| (*l + 1).min(from + 12)).unwrap_or(from);
+    let mut hint = vec!["The closest lines in the file:".to_string()];
+    for (n, line) in lines[from..to].iter().enumerate() {
+        if line.chars().count() > 200 {
+            let truncated: String = line.chars().take(200).collect();
+            hint.push(format!("{}: {}…", from + n + 1, truncated));
+        } else {
+            hint.push(format!("{}: {}", from + n + 1, line));
+        }
+    }
+    Some(hint.join("\n"))
 }
 
 /// Resolve `workdir` against `cwd` and verify it is an existing directory,
@@ -663,75 +1124,303 @@ fn run_webfetch(url: &str, format: &str, timeout_ms: u64) -> String {
 pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
     match name {
         "read" => {
-            let Some(file_path) = non_empty_str_arg(args, "filePath") else {
+            let Some(file_path) = file_path_arg(args) else {
                 return "Error: filePath is required".to_string();
             };
+            // Upstream rejects a zero limit before touching the filesystem
+            // (`plugin/read.ts:70`, `tool-read.test.ts` "rejects a zero
+            // limit before reading") and caps any page at 2000 lines
+            // (`read-filesystem.ts:185`, `MAX_READ_LINES`).
+            if usize_arg(args, "limit") == Some(0) {
+                return "Limit must be a positive integer".to_string();
+            }
+            let provided_limit = usize_arg(args, "limit").map(|l| l.min(DEFAULT_READ_LIMIT));
+            let limit = provided_limit.unwrap_or(DEFAULT_READ_LIMIT);
+            // Offset is a signed Int upstream (`read-filesystem.ts:184-185`):
+            // 0 behaves as 1, negative counts back from the end of a file,
+            // and past-the-end falls back to the file's tail.
+            let requested = i64_arg(args, "offset").unwrap_or(1);
             let path = resolve(cwd, file_path);
-            // Plain content (the TUI numbers lines); offset is 1-based.
-            let offset = usize_arg(args, "offset").unwrap_or(1).max(1);
-            let limit = usize_arg(args, "limit").unwrap_or(DEFAULT_READ_LIMIT);
-            match std::fs::read_to_string(&path) {
-                Ok(contents) => {
-                    let selected = contents.lines().skip(offset - 1).take(limit).collect::<Vec<_>>().join("\n");
-                    cap_bytes(&selected, MAX_OUTPUT_BYTES)
+            let resource = resource_name(cwd, &path, file_path);
+            // Reading a directory lists it (upstream `read-filesystem.ts:
+            // 357-373`): directories first, then names; signed-negative
+            // offsets are an error there (`read.ts` directory tests).
+            if path.is_dir() {
+                if requested < 0 {
+                    return format!("A negative offset only works for files, and {resource} is a directory");
                 }
-                Err(e) => format!("Error reading file '{}': {e}", path.display()),
+                let start = if requested == 0 { 1 } else { requested as usize };
+                let mut entries: Vec<(String, bool)> = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(&path) {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        entries.push((name, entry.path().is_dir()));
+                    }
+                }
+                entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let total = entries.len();
+                let selected: Vec<String> = entries
+                    .iter()
+                    .skip(start - 1)
+                    .take(limit)
+                    .map(|(name, is_dir)| if *is_dir { format!("{name}/") } else { name.clone() })
+                    .collect();
+                let mut out = selected.join("\n");
+                if start - 1 + selected.len() < total {
+                    let next = start + selected.len();
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!("[Output truncated. Continue reading with offset: {next}]"));
+                }
+                return out;
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    // Byte offset just past each physical line's newline
+                    // (the upstream `consumed` watermark for the NUL scan).
+                    let mut line_ends: Vec<usize> = Vec::new();
+                    for (i, b) in bytes.iter().enumerate() {
+                        if *b == b'\n' {
+                            line_ends.push(i + 1);
+                        }
+                    }
+                    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
+                        line_ends.push(bytes.len());
+                    }
+                    // Malformed UTF-8 decodes lossily upstream
+                    // (`tool-read-filesystem.test.ts`: "hi\uFFFD");
+                    // binary is decided by NUL bytes, not UTF-8 validity
+                    // or extension.
+                    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+                    let text = decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let total = lines.len();
+
+                    let mut start_idx = 0usize;
+                    let mut end_idx = 0usize;
+                    let mut consumed = 0usize;
+                    let mut past_end = false;
+                    if total > 0 {
+                        if requested > 0 && (requested as usize) <= total {
+                            start_idx = requested as usize - 1;
+                            end_idx = (start_idx + limit).min(total);
+                            consumed = line_ends[end_idx - 1];
+                        } else if requested > 0 {
+                            // Past the end: the last lines, at most
+                            // min(limit, 100) of them (`read-filesystem.ts:
+                            // 326`, TAIL_LINES), scanning the whole file.
+                            past_end = true;
+                            let tail_count = provided_limit.unwrap_or(100).min(100);
+                            start_idx = total.saturating_sub(tail_count);
+                            end_idx = total;
+                            consumed = bytes.len();
+                        } else if requested < 0 {
+                            let start = (total as i64 + 1 + requested).max(1) as usize;
+                            start_idx = start - 1;
+                            end_idx = (start_idx + limit).min(total);
+                            consumed = line_ends[end_idx - 1];
+                        } else {
+                            // requested == 0 behaves as 1.
+                            start_idx = 0;
+                            end_idx = limit.min(total);
+                            consumed = line_ends[end_idx - 1];
+                        }
+                    }
+
+                    // NUL at or after `consumed` (past the selected page)
+                    // does not make the read binary; NUL within the
+                    // scanned region does (`read-filesystem.ts:345`).
+                    if bytes.iter().position(|b| *b == 0).is_some_and(|p| p < consumed) {
+                        return format!("Cannot read binary file: {resource}");
+                    }
+
+                    let mut selected: Vec<&str> = lines[start_idx..end_idx].to_vec();
+                    // Local byte cap: forward pages drop trailing lines,
+                    // past-end tails drop earliest lines so the last
+                    // lines stay visible (upstream trims tails likewise).
+                    let joined_len = |sel: &[&str]| sel.iter().map(|l| l.len()).sum::<usize>() + sel.len().saturating_sub(1);
+                    if past_end {
+                        while selected.len() > 1 && joined_len(&selected) > MAX_OUTPUT_BYTES {
+                            selected.remove(0);
+                            start_idx += 1;
+                        }
+                    } else {
+                        while selected.len() > 1 && joined_len(&selected) > MAX_OUTPUT_BYTES {
+                            selected.pop();
+                        }
+                    }
+                    let end_idx = start_idx + selected.len();
+                    let mut out = cap_bytes(&selected.join("\n"), MAX_OUTPUT_BYTES);
+                    if end_idx < total {
+                        let next = end_idx + 1;
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(&format!("[Output truncated. Continue reading with offset: {next}]"));
+                    }
+                    out
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    format!("File not found: {resource}")
+                }
+                Err(_) => format!("Unable to read {file_path}"),
             }
         }
         "write" => {
-            let Some(file_path) = non_empty_str_arg(args, "filePath") else {
+            let Some(file_path) = file_path_arg(args) else {
                 return "Error: filePath is required".to_string();
             };
             let Some(content) = str_arg(args, "content") else {
                 return "Error: content is required".to_string();
             };
             let path = resolve(cwd, file_path);
+            let resource = resource_name(cwd, &path, file_path);
+            // Missing parent directories are created automatically
+            // (`plugin/write.ts:48,54`; `tool-write.test.ts` creates
+            // `src/new.txt` in a fresh temp dir).
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let _ = std::fs::create_dir_all(parent);
+                if std::fs::create_dir_all(parent).is_err() {
+                    return format!("Unable to write {file_path}");
+                }
             }
-            match std::fs::write(&path, content) {
-                Ok(_) => format!("Wrote {} bytes", content.len()),
-                Err(e) => format!("Error writing '{}': {e}", path.display()),
+            let existed = path.exists();
+            // Keep exactly one UTF-8 BOM when overwriting a BOM file or
+            // when the content itself carries one
+            // (`file-mutation.ts:160-175` `writeTextPreservingBom`;
+            // `tool-write.test.ts` "preserves exactly one BOM").
+            let existing_bom = {
+                let mut head = [0u8; 3];
+                std::fs::File::open(&path)
+                    .and_then(|mut f| f.read_exact(&mut head))
+                    .is_ok_and(|()| head == [0xEF, 0xBB, 0xBF])
+            };
+            let content_bom = content.starts_with('\u{FEFF}');
+            let text = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+            let final_content = if existing_bom || content_bom {
+                format!("\u{FEFF}{text}")
+            } else {
+                text.to_string()
+            };
+            match std::fs::write(&path, final_content) {
+                Ok(_) => {
+                    if existed {
+                        format!("Wrote file successfully: {resource}")
+                    } else {
+                        format!("Created file successfully: {resource}")
+                    }
+                }
+                Err(_) => format!("Unable to write {file_path}"),
             }
         }
         "edit" => {
-            let Some(file_path) = non_empty_str_arg(args, "filePath") else {
+            let Some(file_path) = file_path_arg(args) else {
                 return "Error: filePath is required".to_string();
             };
             let Some(old) = str_arg(args, "oldString") else {
                 return "Error: oldString is required".to_string();
             };
-            if old.is_empty() {
-                return "Error: oldString must not be empty".to_string();
-            }
             let Some(new) = str_arg(args, "newString") else {
                 return "Error: newString is required".to_string();
             };
+            // Upstream checks identity before emptiness
+            // (`plugin/edit.ts:304-313`).
+            if old == new {
+                return "No changes to apply: oldString and newString are identical.".to_string();
+            }
+            if old.is_empty() {
+                return "oldString must not be empty. Use write to create or overwrite a file.".to_string();
+            }
             let replace_all = bool_arg(args, "replaceAll") || bool_arg(args, "replace_all");
             let path = resolve(cwd, file_path);
-            match std::fs::read_to_string(&path) {
-                Ok(contents) => {
-                    let count = contents.matches(old).count();
-                    if count == 0 {
-                        "Error: oldString not found".to_string()
-                    } else if count > 1 && !replace_all {
-                        format!(
-                            "Error: oldString occurs {count} times; \
-                             set replaceAll to true to replace every occurrence"
-                        )
-                    } else {
-                        let updated = if replace_all {
-                            contents.replace(old, new)
-                        } else {
-                            contents.replacen(old, new, 1)
-                        };
-                        match std::fs::write(&path, updated) {
-                            Ok(_) => "Edited".to_string(),
-                            Err(e) => format!("Error writing '{}': {e}", path.display()),
+            let resource = resource_name(cwd, &path, file_path);
+            if path.is_dir() {
+                return format!("Path is a directory, not a file: {file_path}");
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    // Refuse to rewrite non-UTF-8 files rather than
+                    // lossily mangling every invalid byte
+                    // (`file-mutation.ts:56-73`; `tool-edit.test.ts`
+                    // "refuses to rewrite a file that is not valid UTF-8").
+                    let source_full = match String::from_utf8(bytes) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            return format!(
+                                "Unable to edit {file_path}: file is not valid UTF-8. \
+                                 It was left unchanged because rewriting it as text would replace \
+                                 every byte that is not UTF-8 with U+FFFD; change it with a tool \
+                                 that preserves its bytes, or convert it to UTF-8 first"
+                            );
                         }
+                    };
+                    // A leading BOM is carried outside the editable text
+                    // and restored on write (`file-mutation.ts:69-72`).
+                    let bom = source_full.starts_with('\u{FEFF}');
+                    let source = source_full.strip_prefix('\u{FEFF}').unwrap_or(&source_full);
+
+                    // Strings differing only in `\r` ask to change line
+                    // endings themselves and apply to the exact bytes;
+                    // every other edit matches the LF view and keeps the
+                    // file's endings (`plugin/edit.ts:331-336`).
+                    let endings_only = old.replace('\r', "") == new.replace('\r', "");
+                    let (matches, replacements) = if endings_only {
+                        let found = find_occurrences(source, old);
+                        let reps = vec![new.to_string(); found.len()];
+                        (found, reps)
+                    } else {
+                        match_view(source, old, new)
+                    };
+                    let replacements_count = matches.len();
+                    if replacements_count == 0 {
+                        let hint = miss_hint(source, old, new);
+                        return format!(
+                            "Could not find oldString in {file_path}. It must match exactly, \
+                             including whitespace and indentation.{}",
+                            hint.map(|h| format!("\n\n{h}")).unwrap_or_default()
+                        );
+                    }
+                    if replacements_count > 1 && !replace_all {
+                        return format!(
+                            "Found {replacements_count} matches for oldString, but expected exactly one. \
+                             Add more surrounding context to make oldString unique, or set replaceAll \
+                             to true to replace every occurrence."
+                        );
+                    }
+                    let selected: Vec<usize> = if replace_all { (0..matches.len()).collect() } else { vec![0] };
+                    let mut replaced = String::new();
+                    let mut prev = 0usize;
+                    for &index in &selected {
+                        let (start, end) = matches[index];
+                        replaced.push_str(&source[prev..start]);
+                        replaced.push_str(&replacements[index]);
+                        prev = end;
+                    }
+                    replaced.push_str(&source[prev..]);
+                    if replaced == source {
+                        return if endings_only {
+                            format!("No changes to apply: {file_path} already has those line endings.")
+                        } else {
+                            format!(
+                                "No changes to apply: the edit leaves {file_path} unchanged. \
+                                 Line endings follow the file; to change them, write \\r explicitly \
+                                 in oldString or newString."
+                            )
+                        };
+                    }
+                    let final_content = if bom { format!("\u{FEFF}{replaced}") } else { replaced };
+                    match std::fs::write(&path, final_content) {
+                        Ok(_) => format!(
+                            "Edited {resource} ({replacements_count} replacement{})",
+                            if replacements_count == 1 { "" } else { "s" }
+                        ),
+                        Err(_) => format!("Unable to edit {file_path}"),
                     }
                 }
-                Err(e) => format!("Error reading file '{}': {e}", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    format!("File not found: {file_path}")
+                }
+                Err(_) => format!("Unable to edit {file_path}"),
             }
         }
         // Upstream names this tool "shell"; accept it as an alias for "bash".
@@ -881,20 +1570,113 @@ mod tests {
     fn write_then_read_honors_offset_and_limit() {
         let dir = temp_root("read");
         let out = execute("write", &json!({"filePath": "a.txt", "content": "line1\nline2\nline3\n"}), &dir);
-        assert!(out.contains("Wrote"), "{out}");
+        assert_eq!(out, "Created file successfully: a.txt");
 
         assert_eq!(execute("read", &json!({"filePath": "a.txt"}), &dir), "line1\nline2\nline3");
         assert_eq!(
             execute("read", &json!({"filePath": "a.txt", "offset": 2, "limit": 1}), &dir),
-            "line2"
+            "line2\n[Output truncated. Continue reading with offset: 3]"
         );
         assert!(
             execute("read", &json!({}), &dir).contains("filePath is required"),
             "missing filePath must be reported"
         );
+        assert_eq!(
+            execute("read", &json!({"filePath": "missing.txt"}), &dir),
+            "File not found: missing.txt"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn read_zero_limit_negative_and_past_end_offsets_and_continuation() {
+        let dir = temp_root("read-edges");
+        write_fixture(&dir, "lines.txt", "one\ntwo\nthree\nfour\nfive\n");
+
+        // Zero limit is rejected before reading (upstream).
+        assert_eq!(
+            execute("read", &json!({"filePath": "lines.txt", "limit": 0}), &dir),
+            "Limit must be a positive integer"
+        );
+        // Offset 0 behaves as 1.
+        assert_eq!(
+            execute("read", &json!({"filePath": "lines.txt", "offset": 0, "limit": 1}), &dir),
+            "one\n[Output truncated. Continue reading with offset: 2]"
+        );
+        // Negative offset counts back from the end.
+        assert_eq!(execute("read", &json!({"filePath": "lines.txt", "offset": -2}), &dir), "four\nfive");
+        assert_eq!(
+            execute("read", &json!({"filePath": "lines.txt", "offset": -50}), &dir),
+            "one\ntwo\nthree\nfour\nfive"
+        );
+        assert_eq!(
+            execute("read", &json!({"filePath": "lines.txt", "offset": -4, "limit": 2}), &dir),
+            "two\nthree\n[Output truncated. Continue reading with offset: 4]"
+        );
+        // Past-the-end offset returns the last `limit` lines.
+        assert_eq!(
+            execute("read", &json!({"filePath": "lines.txt", "offset": 9, "limit": 2}), &dir),
+            "four\nfive"
+        );
+        // `path` is accepted as an alias for `filePath`.
+        assert_eq!(
+            execute("read", &json!({"path": "lines.txt", "offset": 2, "limit": 1}), &dir),
+            "two\n[Output truncated. Continue reading with offset: 3]"
+        );
+        // A selected trailing blank line is preserved before continuation.
+        write_fixture(&dir, "blank.txt", "alpha\n\nomega\n");
+        assert_eq!(
+            execute("read", &json!({"filePath": "blank.txt", "limit": 2}), &dir),
+            "alpha\n\n[Output truncated. Continue reading with offset: 3]"
+        );
+        // Default page is capped at 2000 lines with a continuation marker.
+        let big: Vec<String> = (1..=2001).map(|n| n.to_string()).collect();
+        write_fixture(&dir, "big.txt", &big.join("\n"));
+        let page = execute("read", &json!({"filePath": "big.txt"}), &dir);
         assert!(
-            execute("read", &json!({"filePath": "missing.txt"}), &dir).contains("Error"),
-            "missing file must error"
+            page.ends_with("[Output truncated. Continue reading with offset: 2001]"),
+            "{page:.80}…"
+        );
+        assert!(page.contains("\n2000"), "line 2000 must be in the first page");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn read_binary_nul_lossy_utf8_and_directory_listing() {
+        let dir = temp_root("read-binary");
+
+        // NUL inside the selected page: upstream binary error string.
+        std::fs::write(dir.join("bin.dat"), b"one\narch\x00ive\n").expect("write binary");
+        assert_eq!(
+            execute("read", &json!({"filePath": "bin.dat", "offset": 2, "limit": 1}), &dir),
+            "Cannot read binary file: bin.dat"
+        );
+        // NUL after the requested page does not reject the read.
+        std::fs::write(dir.join("nul-after.txt"), b"one\n\x00\n").expect("write nul-after");
+        assert_eq!(
+            execute("read", &json!({"filePath": "nul-after.txt", "limit": 1}), &dir),
+            "one\n[Output truncated. Continue reading with offset: 2]"
+        );
+        // Malformed UTF-8 decodes lossily; a binary-sounding extension
+        // does not matter when the content is plain text.
+        std::fs::write(dir.join("malformed.txt"), [0x68u8, 0x69, 0x80]).expect("write malformed");
+        assert_eq!(execute("read", &json!({"filePath": "malformed.txt"}), &dir), "hi\u{FFFD}");
+        write_fixture(&dir, "notes.docx", "plain text");
+        assert_eq!(execute("read", &json!({"filePath": "notes.docx"}), &dir), "plain text");
+
+        // Directory reads list entries (directories first), paged, and
+        // reject negative offsets with the upstream message.
+        write_fixture(&dir, "src/b.txt", "x");
+        write_fixture(&dir, "src/a.txt", "x");
+        std::fs::create_dir_all(dir.join("src/subdir")).expect("create subdir");
+        assert_eq!(execute("read", &json!({"filePath": "src"}), &dir), "subdir/\na.txt\nb.txt");
+        assert_eq!(
+            execute("read", &json!({"filePath": "src", "offset": 2, "limit": 1}), &dir),
+            "a.txt\n[Output truncated. Continue reading with offset: 3]"
+        );
+        assert_eq!(
+            execute("read", &json!({"filePath": "src", "offset": -1}), &dir),
+            "A negative offset only works for files, and src is a directory"
         );
         cleanup(&dir);
     }
@@ -909,7 +1691,12 @@ mod tests {
             &json!({"filePath": "a.txt", "oldString": "foo", "newString": "baz", "replaceAll": false}),
             &dir,
         );
-        assert!(ambiguous.contains("occurs 2 times"), "{ambiguous}");
+        assert_eq!(
+            ambiguous,
+            "Found 2 matches for oldString, but expected exactly one. \
+             Add more surrounding context to make oldString unique, or set replaceAll \
+             to true to replace every occurrence."
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).expect("read back"),
             "foo bar foo\nunique\n",
@@ -921,7 +1708,7 @@ mod tests {
             &json!({"filePath": "a.txt", "oldString": "foo", "newString": "baz", "replaceAll": true}),
             &dir,
         );
-        assert_eq!(replaced, "Edited");
+        assert_eq!(replaced, "Edited a.txt (2 replacements)");
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).expect("read back"),
             "baz bar baz\nunique\n"
@@ -932,14 +1719,236 @@ mod tests {
             &json!({"filePath": "a.txt", "oldString": "unique", "newString": "only"}),
             &dir,
         );
-        assert_eq!(single, "Edited");
+        assert_eq!(single, "Edited a.txt (1 replacement)");
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).expect("read back"),
             "baz bar baz\nonly\n"
         );
 
         assert!(execute("edit", &json!({"filePath": "a.txt", "oldString": "", "newString": "x"}), &dir,).contains("must not be empty"));
-        assert!(execute("edit", &json!({"filePath": "a.txt", "oldString": "absent", "newString": "x"}), &dir,).contains("not found"));
+        assert_eq!(
+            execute("edit", &json!({"filePath": "a.txt", "oldString": "absent", "newString": "x"}), &dir),
+            "Could not find oldString in a.txt. It must match exactly, including whitespace and indentation."
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn edit_upstream_messages_and_fallback_tiers() {
+        let dir = temp_root("edit-fallbacks");
+
+        // Identical old/new is a no-op error, checked before emptiness.
+        write_fixture(&dir, "ident.txt", "same same");
+        assert_eq!(
+            execute(
+                "edit",
+                &json!({"filePath": "ident.txt", "oldString": "same", "newString": "same"}),
+                &dir
+            ),
+            "No changes to apply: oldString and newString are identical."
+        );
+        assert_eq!(
+            execute("edit", &json!({"filePath": "ident.txt", "oldString": "", "newString": ""}), &dir),
+            "No changes to apply: oldString and newString are identical."
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("ident.txt")).expect("read back"), "same same");
+
+        // Trailing-whitespace tier: untouched lines keep their bytes,
+        // matched lines take the replacement verbatim. Also covers the
+        // upstream `path` argument alias.
+        write_fixture(&dir, "whitespace.txt", "before  \nmatch  \nnext\t\nafter  \n");
+        assert_eq!(
+            execute(
+                "edit",
+                &json!({"path": "whitespace.txt", "oldString": "match\nnext", "newString": "changed"}),
+                &dir
+            ),
+            "Edited whitespace.txt (1 replacement)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("whitespace.txt")).expect("read back"),
+            "before  \nchanged\nafter  \n"
+        );
+
+        // Typography tier runs only after exact matching fails, and an
+        // exact match wins over folded matches elsewhere in the file.
+        write_fixture(
+            &dir,
+            "unicode.txt",
+            "exact - match\ncurly \u{201C}quotes\u{201D}\nminus \u{2212} one\nspace\u{00A0}here\nexact \u{2212} match\n",
+        );
+        let folded = execute(
+            "edit",
+            &json!({"filePath": "unicode.txt", "oldString": "curly \"quotes\"\nminus - one\nspace here", "newString": "normalized"}),
+            &dir,
+        );
+        assert_eq!(folded, "Edited unicode.txt (1 replacement)", "{folded}");
+        let exact = execute(
+            "edit",
+            &json!({"filePath": "unicode.txt", "oldString": "exact - match", "newString": "selected"}),
+            &dir,
+        );
+        assert_eq!(exact, "Edited unicode.txt (1 replacement)", "{exact}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("unicode.txt")).expect("read back"),
+            "selected\nnormalized\nexact \u{2212} match\n"
+        );
+
+        // CRLF is preserved through the trailing-whitespace tier.
+        std::fs::write(dir.join("windows.txt"), b"a  \r\nb\t\r\n").expect("write crlf");
+        let crlf = execute(
+            "edit",
+            &json!({"filePath": "windows.txt", "oldString": "a\nb", "newString": "x"}),
+            &dir,
+        );
+        assert_eq!(crlf, "Edited windows.txt (1 replacement)", "{crlf}");
+        assert_eq!(std::fs::read(dir.join("windows.txt")).expect("read back"), b"x\r\n");
+
+        // Mixed endings: each region keeps its own endings.
+        std::fs::write(dir.join("mostly-crlf.txt"), b"one\r\ntwo\r\nthree\nfour\r\n").expect("write mixed");
+        for (old, new) in [("o\nthree\nfo", "O\nTHREE\nFO"), ("one", "ONE\nUNO")] {
+            let out = execute(
+                "edit",
+                &json!({"filePath": "mostly-crlf.txt", "oldString": old, "newString": new}),
+                &dir,
+            );
+            assert!(out.starts_with("Edited mostly-crlf.txt"), "{out}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mostly-crlf.txt")).expect("read back"),
+            "ONE\r\nUNO\r\ntwO\r\nTHREE\nFOur\r\n"
+        );
+
+        // Edits differing only in `\r` apply to the exact bytes.
+        std::fs::write(dir.join("strip.txt"), b"a\r\nb\r\n").expect("write strip");
+        assert_eq!(
+            execute(
+                "edit",
+                &json!({"filePath": "strip.txt", "oldString": "\r", "newString": "", "replaceAll": true}),
+                &dir,
+            ),
+            "Edited strip.txt (2 replacements)"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("strip.txt")).expect("read back"), "a\nb\n");
+
+        // A folded match that writes back identical bytes is a no-op error.
+        write_fixture(&dir, "quote.txt", "it\u{2019}s here\n");
+        let noop = execute(
+            "edit",
+            &json!({"filePath": "quote.txt", "oldString": "it's here", "newString": "it\u{2019}s here"}),
+            &dir,
+        );
+        assert!(noop.contains("No changes to apply: the edit leaves quote.txt unchanged."), "{noop}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("quote.txt")).expect("read back"),
+            "it\u{2019}s here\n"
+        );
+
+        // Non-UTF-8 files are refused and left byte-identical.
+        let latin1: &[u8] = b"// Jos\xe9\nint MAX = 10;\n";
+        std::fs::write(dir.join("Invoice.java"), latin1).expect("write latin1");
+        let refused = execute(
+            "edit",
+            &json!({"filePath": "Invoice.java", "oldString": "MAX = 10", "newString": "MAX = 25"}),
+            &dir,
+        );
+        assert!(
+            refused.contains("Unable to edit Invoice.java: file is not valid UTF-8."),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(dir.join("Invoice.java")).expect("read back"), latin1);
+
+        // Specific missing-file and directory errors.
+        assert_eq!(
+            execute(
+                "edit",
+                &json!({"filePath": "missing.ts", "oldString": "before", "newString": "after"}),
+                &dir
+            ),
+            "File not found: missing.ts"
+        );
+        std::fs::create_dir_all(dir.join("edit_src")).expect("create edit_src");
+        assert_eq!(
+            execute(
+                "edit",
+                &json!({"filePath": "edit_src", "oldString": "before", "newString": "after"}),
+                &dir
+            ),
+            "Path is a directory, not a file: edit_src"
+        );
+
+        // Miss hints: closest lines, and newString-already-applied.
+        write_fixture(
+            &dir,
+            "miss.ts",
+            "import { a } from './a'\n\nexport function run() {\n  const value = a()\n  return value + 1\n}\n",
+        );
+        let missed = execute(
+            "edit",
+            &json!({"filePath": "miss.ts", "oldString": "export function run() {\n\tconst value = a()\n\treturn value + 2\n}", "newString": "x"}),
+            &dir,
+        );
+        assert!(
+            missed.contains(
+                "The closest lines in the file:\n3: export function run() {\n4:   const value = a()\n5:   return value + 1\n6: }"
+            ),
+            "{missed}"
+        );
+        let applied = execute(
+            "edit",
+            &json!({"filePath": "miss.ts", "oldString": "const value = b()", "newString": "  const value = a()\n  return value + 1"}),
+            &dir,
+        );
+        assert!(
+            applied.contains("newString is already in the file, so this edit may already be applied."),
+            "{applied}"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn write_creates_parents_reports_created_vs_wrote_and_preserves_bom() {
+        let dir = temp_root("write-messages");
+
+        // Parent directories are created; the `path` alias works.
+        assert_eq!(
+            execute("write", &json!({"path": "src/new.txt", "content": "created"}), &dir),
+            "Created file successfully: src/new.txt"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("src/new.txt")).expect("read back"), "created");
+        assert_eq!(
+            execute("write", &json!({"filePath": "src/new.txt", "content": "after"}), &dir),
+            "Wrote file successfully: src/new.txt"
+        );
+
+        // An absolute path inside the working directory is reported
+        // relative to it.
+        let absolute = dir.join("abs.txt").display().to_string();
+        assert_eq!(
+            execute("write", &json!({"filePath": absolute, "content": "inside"}), &dir),
+            "Created file successfully: abs.txt"
+        );
+
+        // Overwriting a BOM file keeps exactly one BOM, with or without
+        // a BOM in the new content.
+        std::fs::write(dir.join("bom.txt"), "\u{FEFF}before").expect("write bom");
+        execute("write", &json!({"filePath": "bom.txt", "content": "after"}), &dir);
+        assert_eq!(std::fs::read_to_string(dir.join("bom.txt")).expect("read back"), "\u{FEFF}after");
+        std::fs::write(dir.join("bom2.txt"), "before").expect("seed bom2");
+        execute("write", &json!({"filePath": "bom2.txt", "content": "\u{FEFF}after"}), &dir);
+        assert_eq!(std::fs::read(dir.join("bom2.txt")).expect("read back"), "\u{FEFF}after".as_bytes());
+
+        // Write failures use the upstream plugin's generic message.
+        std::fs::create_dir_all(dir.join("adir")).expect("create adir");
+        assert_eq!(
+            execute("write", &json!({"filePath": "adir", "content": "x"}), &dir),
+            "Unable to write adir"
+        );
+        write_fixture(&dir, "blocker.txt", "x");
+        assert_eq!(
+            execute("write", &json!({"filePath": "blocker.txt/inner.txt", "content": "x"}), &dir),
+            "Unable to write blocker.txt/inner.txt"
+        );
         cleanup(&dir);
     }
 

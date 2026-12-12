@@ -21,6 +21,10 @@
 //! - `integration-policy.test.ts`: needs a policy engine in the HTTP layer
 //!   (connect/credential/wellknown denies). That is not reachable through
 //!   this binary yet, so the ported assertions live in an `#[ignore]`d test.
+//! - Round-5 additions (no direct upstream counterpart):
+//!   `model_reasoning_models_carry_variants` (tolerant unfiltered-list
+//!   variant substring), `model_default_returns_located_go_or_openrouter_model`,
+//!   and the `message` field assertion on the provider-not-found error.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -334,6 +338,51 @@ fn model_types_filter_excludes_and_includes_custom_chat() {
 }
 
 #[test]
+fn model_reasoning_models_carry_variants() {
+    let server = start_server(false);
+    // No `types` filter: the unfiltered model list.
+    let path = server.located_path("/api/model");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} body: {body}");
+    assert_contains(&body, "\"data\":[", "model list data");
+    // Preferred shape (live catalog): some opencode-go/openrouter reasoning
+    // model starts its variants with `low` (the default/deepseek effort
+    // sets, serialized as `{id, settings}` per variant).
+    let has_low_variant = body.contains("\"variants\":[{\"id\":\"low\"");
+    // Tolerant arm: any variant object at all. The live catalog is fetched
+    // from models.dev at startup (3s timeout, then the fallback catalog is
+    // kept; on success it replaces the fallback), so explicit-variant key
+    // order and effort sets can vary with upstream data.
+    let has_any_variant = body.contains("\"variants\":[{\"id\":");
+    // Fallback arm: the curated fallback catalog's muse models carry the
+    // muse effort set, whose first variant id is `minimal`.
+    let has_fallback_muse_variant = body.contains("\"id\":\"minimal\"");
+    assert!(
+        has_low_variant || has_any_variant || has_fallback_muse_variant,
+        "GET {path}: expected a reasoning variant (low / any variant / fallback muse minimal)"
+    );
+}
+
+#[test]
+fn model_default_returns_located_go_or_openrouter_model() {
+    let server = start_server(false);
+    let path = server.located_path("/api/model/default");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} body: {body}");
+    assert_contains(&body, "\"location\":{\"directory\":", "model default location wrapper");
+    assert_contains(&body, &server.directory.display().to_string(), "model default location");
+    // `data` must be a model object (not null) from a supported provider:
+    // the handler resolves the engine default against the registry, whose
+    // models are only opencode-go/openrouter (plus config, absent here).
+    assert_contains(&body, "\"data\":{", "model default data is a model object");
+    assert_contains(&body, "\"modelID\":\"", "model default modelID present");
+    assert!(
+        body.contains("\"providerID\":\"opencode-go\"") || body.contains("\"providerID\":\"openrouter\""),
+        "GET {path}: expected providerID opencode-go or openrouter in body: {body}"
+    );
+}
+
+#[test]
 fn provider_list_shape_includes_configured_custom() {
     let server = start_server(true);
     let path = server.located_path("/api/provider");
@@ -367,6 +416,10 @@ fn provider_get_and_not_found_shape() {
     assert_eq!(status, 404, "GET /api/provider/nope-provider body: {body}");
     assert_contains(&body, "\"_tag\":\"ProviderNotFoundError\"", "provider not found tag");
     assert_contains(&body, "\"providerID\":\"nope-provider\"", "provider not found providerID");
+    // Encoded shape also carries `message` (spec: `_tag`*, `providerID`*,
+    // `message`*); assert the field, not the exact wording.
+    assert_contains(&body, "\"message\":\"", "provider not found message field");
+    assert_not_contains(&body, "\"message\":\"\"", "provider not found message non-empty");
 }
 
 #[test]

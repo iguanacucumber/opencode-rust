@@ -79,6 +79,11 @@ fn start_server() -> Server {
         .env_remove("GOOGLE_API_KEY")
         .env_remove("GEMINI_API_KEY")
         .env_remove("OPENCODE_API_KEY")
+        // `GoProvider::from_env` falls back to this name; strip it too so
+        // the usage/limits no-key expectation holds regardless of the
+        // parent test process env (`Command` inherits by default, but
+        // `env_remove` guarantees the child never sees either key).
+        .env_remove("OPENCODE_GO_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -538,6 +543,45 @@ fn voice_models_envelope_200() {
     assert_contains(&resp.body, "\"data\"", "voice models data wrapper");
 }
 
+/// ACTIVE Round 5. Upstream `GET /api/experimental/flag`
+/// (`experimental.flag.get`, openapi.json): 200 `{location, data}` where
+/// `data` is an object (`additionalProperties: {type: boolean}` — a
+/// flag-name -> bool record). No `docs/r5-flag-notes.md` exists, so the
+/// spec shape is the contract. Current Rust stub (`routes_misc.rs`
+/// `list_flags_out`) returns `data: {}`, which satisfies "data is an
+/// object"; assert the object opener, not the empty literal, so future
+/// populated flags stay green.
+#[test]
+fn flag_get_envelope_data_object_200() {
+    let server = start_server();
+    let resp = http_request(server.port, "GET", "/api/experimental/flag", None);
+    assert_eq!(resp.status, 200, "flag body: {}", resp.body);
+    let ct = resp.header("content-type").unwrap_or("");
+    assert!(ct.contains("application/json"), "flag content-type JSON, got {ct:?}");
+    assert_contains(&resp.body, "\"location\":{", "flag location envelope");
+    assert_contains(&resp.body, "\"data\":{", "flag data is an object");
+    assert!(!resp.body.contains("\"data\":null"), "flag data must not be null: {}", resp.body);
+    assert!(!resp.body.contains("\"data\":["), "flag data must not be an array: {}", resp.body);
+}
+
+/// ACTIVE Round 5. Upstream `GET /api/experimental/usage/limits` with no
+/// signed-in OpenCode Go workspace -> 200 `{location, data: null}`
+/// (openapi.json description; `docs/r3-usage-notes.md`). `start_server`
+/// strips `OPENCODE_API_KEY` and the `OPENCODE_GO_API_KEY` fallback
+/// (`GoProvider::from_env`) from the child env, so this is deterministic
+/// regardless of the parent test process env — strict `data:null`, not
+/// the tolerant shape-only check in `official_providers.rs`.
+#[test]
+fn usage_limits_no_key_data_null_200() {
+    let server = start_server();
+    let resp = http_request(server.port, "GET", "/api/experimental/usage/limits", None);
+    assert_eq!(resp.status, 200, "usage limits body: {}", resp.body);
+    let ct = resp.header("content-type").unwrap_or("");
+    assert!(ct.contains("application/json"), "usage limits content-type JSON, got {ct:?}");
+    assert_contains(&resp.body, "\"location\":{", "usage limits location envelope");
+    assert_contains(&resp.body, "\"data\":null", "usage limits no-key data is null");
+}
+
 // ================= Class B: pending (ignored) =================
 
 /// Upstream `handlers/event.ts:18-24`: first frame is `server.connected`
@@ -743,6 +787,33 @@ fn generate_unknown_text_and_video_models_404() {
             "unknown model message",
         );
     }
+}
+
+/// ACTIVE Round 5 (dedicated legacy-alias slice). The legacy
+/// `POST /api/experimental/generate` already appears as a case in
+/// `generate_unknown_text_and_video_models_404` above; this pins it
+/// standalone (distinct model ids) because the alias is registered
+/// separately (`routes_misc.rs` -> `generate_text_handler`, same as
+/// `/generate/text`) and must not silently lose its 404 path if that
+/// loop case is ever trimmed. Explicit unknown model ->
+/// 404 `ModelNotFoundError` before any provider call.
+#[test]
+fn generate_legacy_alias_unknown_model_404() {
+    let server = start_server();
+    let resp = post_json(
+        server.port,
+        "/api/experimental/generate",
+        r#"{"model":{"providerID":"legacy-nowhere","id":"legacy-nothing"},"prompt":"hello"}"#,
+    );
+    assert_eq!(resp.status, 404, "legacy generate body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"ModelNotFoundError\"", "legacy generate unknown model tag");
+    assert_contains(&resp.body, "\"providerID\":\"legacy-nowhere\"", "legacy generate providerID");
+    assert_contains(&resp.body, "\"modelID\":\"legacy-nothing\"", "legacy generate modelID");
+    assert_contains(
+        &resp.body,
+        "\"message\":\"Model not found: legacy-nowhere/legacy-nothing\"",
+        "legacy generate unknown model message",
+    );
 }
 
 /// ACTIVE Round 3 (expected red until routes_misc lands; notes G4).

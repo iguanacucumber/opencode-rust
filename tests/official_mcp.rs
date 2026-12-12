@@ -26,6 +26,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const PORT: u16 = 14217;
 const HOST: &str = "127.0.0.1";
 
+/// Deny-all provider policy fixture for the integration-policy tests below.
+/// Rust `config::load(directory)` reads `<directory>/opencode.json`
+/// (src/config.rs:61-88) and `provider.use` is a normalized policy action
+/// (src/config.rs:1606-1618,2148), so this file is the config input the
+/// routes owner is expected to enforce.
+const PROVIDER_USE_DENY_ALL_CONFIG: &str = r#"{"policies":[{"action":"provider.use","resource":"*","effect":"deny"}]}"#;
+
 /// Serializes tests in this binary: every server binds the same fixed
 /// `PORT`, so holding this lock for a server's whole lifetime keeps
 /// servers sequential.
@@ -60,10 +67,27 @@ fn unique_suffix() -> String {
 }
 
 fn start_server() -> Server {
+    start_server_with_config(None)
+}
+
+/// Variant spawn helper: the base helper already sets
+/// `OPENCODE_RUST_DIRECTORY` to a fresh temp directory, but it creates that
+/// directory empty, so a server started through it cannot see a fixture
+/// `opencode.json` (policies included). This variant writes `opencode_json`
+/// as `<directory>/opencode.json` before spawning, which is exactly the
+/// file `config::load(directory)` merges (src/config.rs:73-88).
+fn spawn_with_dir(opencode_json: &str) -> Server {
+    start_server_with_config(Some(opencode_json))
+}
+
+fn start_server_with_config(opencode_json: Option<&str>) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory for official-mcp server");
+    if let Some(content) = opencode_json {
+        std::fs::write(directory.join("opencode.json"), content).expect("write fixture opencode.json");
+    }
     let db_path = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}.db"));
 
     let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
@@ -125,6 +149,32 @@ fn try_http_get(port: u16, path: &str) -> std::io::Result<(u16, String)> {
 
 fn http_get(port: u16, path: &str) -> (u16, String) {
     try_http_get(port, path).unwrap_or_else(|err| panic!("GET {path} failed: {err}"))
+}
+
+fn try_http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> std::io::Result<(u16, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let payload = body.unwrap_or("");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: application/json\r\nConnection: close\r\n");
+    if body.is_some() {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+    stream.write_all(request.as_bytes())?;
+    let raw = read_response(&mut stream)?;
+    parse_response(&raw)
+}
+
+fn http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> (u16, String) {
+    try_http_request(method, port, path, body).unwrap_or_else(|err| panic!("{method} {path} failed: {err}"))
+}
+
+fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
+    http_request("POST", port, path, Some(body))
 }
 
 fn read_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
@@ -245,6 +295,10 @@ fn assert_contains(body: &str, needle: &str, context: &str) {
     assert!(body.contains(needle), "{context}: expected {needle:?} in body: {body}");
 }
 
+fn assert_not_contains(body: &str, needle: &str, context: &str) {
+    assert!(!body.contains(needle), "{context}: did not expect {needle:?} in body: {body}");
+}
+
 fn extract_string_field(body: &str, field: &str) -> String {
     let marker = format!("\"{field}\":\"");
     let start = body
@@ -333,6 +387,59 @@ fn plugin_list_empty_located_shape() {
         &server.directory.display().to_string(),
         "plugin_list_empty_located_shape location.directory value",
     );
+}
+
+// ---- Active (expected-red): upstream integration-policy.test.ts HTTP slices ----
+//
+// Upstream fixture (integration-policy.test.ts:18-37) is config-content
+// JSON (`content: JSON.stringify({... policies: [...]})`, :21-37) served
+// over HTTP with `location[directory]` on every request (:44-60); the
+// denied-connect slice is :77-79 (POST /api/integration/anthropic/connect/key
+// with {key:"sk-test"} -> 400, {_tag:"InvalidRequestError",
+// kind:"integration_policy"}) and the denied-provider slice is :90-91
+// (GET /api/provider -> data []). The Rust-port adaptation pinned by the
+// round-2 ignored test (tests/official_providers.rs:391-431) uses the
+// deny-all `provider.use` policy below instead of upstream's
+// `integration.connect`/`integration.use` pair (:31-36), and the
+// openrouter integration (providers/mod.rs:17-20: provider id/integration
+// openrouter) instead of anthropic.
+//
+// Expected-red today: routes_misc.rs registers only
+// `GET /api/integration` (accept_list, :5274) — there is no
+// `/api/integration/{id}/connect/key` route and no policy check in
+// `credential_create` (:399-447) — and main.rs `list_providers`
+// (:173-175) returns `registry.infos` unfiltered. Both tests are ACTIVE
+// (not ignored) so they go green exactly when the routes owner implements
+// the policy check; they fail until then.
+
+/// integration-policy.test.ts:77-79 shape, via the round-2 ignored test
+/// (official_providers.rs:401-412): with
+/// `policies:[{action:"provider.use",resource:"*",effect:"deny"}]` in the
+/// fixture `opencode.json`, POSTing a key for the (denied) openrouter
+/// integration must be 400 InvalidRequestError / kind integration_policy,
+/// not a stored credential.
+#[test]
+fn integration_policy_provider_use_deny_blocks_openrouter_connect_key() {
+    let server = spawn_with_dir(PROVIDER_USE_DENY_ALL_CONFIG);
+    let (status, body) = http_post(server.port, "/api/integration/openrouter/connect/key", r#"{"key":"sk-test"}"#);
+    assert_eq!(status, 400, "POST /api/integration/openrouter/connect/key body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "integration_policy deny tag");
+    assert_contains(&body, "\"kind\":\"integration_policy\"", "integration_policy deny kind");
+}
+
+/// integration-policy.test.ts:90-91: "The signed-out free tier and the
+/// authored provider are both denied" — GET /api/provider data is [].
+/// Under the deny-all `provider.use` fixture every built-in provider
+/// (openrouter, opencode-go; providers/mod.rs:15-39) is denied, so the
+/// located provider list must be empty, not merely filtered down to one.
+#[test]
+fn integration_policy_provider_use_deny_empties_provider_list() {
+    let server = spawn_with_dir(PROVIDER_USE_DENY_ALL_CONFIG);
+    let (status, body) = http_get(server.port, "/api/provider");
+    assert_eq!(status, 200, "GET /api/provider body: {body}");
+    assert_contains(&body, "\"data\":[]", "provider list empty under provider.use deny-all");
+    assert_not_contains(&body, "\"id\":\"openrouter\"", "openrouter denied from provider list");
+    assert_not_contains(&body, "\"id\":\"opencode-go\"", "opencode-go denied from provider list");
 }
 
 // ---- Ignored: upstream mcp-route.test.ts ----

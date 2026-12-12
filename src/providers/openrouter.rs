@@ -1059,3 +1059,586 @@ mod tests {
         assert_eq!(body["max_output_tokens"], json!(456));
     }
 }
+
+// ---------------------------------------------------------------------------
+// OpenAI Responses SSE parsing (pure; not wired into `stream_chat` yet).
+//
+// Same event vocabulary and `StreamEvent` shapes as the sibling native
+// Responses parser intended for `providers::go`: line-level `data:` frames
+// carrying JSON whose `type` is one of `response.created` /
+// `response.output_text.delta` / `response.function_call_arguments.delta` /
+// `response.output_item.done` / `response.completed` / `error` (plus the
+// reasoning deltas and lifecycle events handled below). Unrecognised
+// events (`response.in_progress`, `response.content_part.*`,
+// `response.output_text.done`, ...) produce no output.
+//
+// Function calls: `response.output_item.added` for a `function_call`
+// item carries `call_id`/`name` (and usually empty `arguments`), while
+// `response.function_call_arguments.delta` carries only `item_id`,
+// `output_index`, and the argument fragment. This parser therefore keeps
+// per-call state for the duration of one `parse_responses_sse` call,
+// mapping both `item_id` and `output_index` to the call so argument
+// deltas are emitted with the tracked `id`/`name`. Full-argument
+// terminals (`response.output_item.done`, `function_call_arguments.done`)
+// emit only the suffix not already streamed via deltas, so downstream
+// concatenation of `args_delta` never duplicates arguments.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ResponsesCall {
+    id: Option<String>,
+    name: Option<String>,
+    /// Arguments already emitted via deltas, for suffix computation.
+    emitted_args: String,
+    /// Whether any `ToolCallDelta` was emitted for this index.
+    announced: bool,
+}
+
+#[derive(Default)]
+struct ResponsesCallTracker {
+    by_index: std::collections::HashMap<usize, ResponsesCall>,
+    index_by_item_id: std::collections::HashMap<String, usize>,
+}
+
+fn responses_nonempty_str(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn responses_output_index(value: &Value) -> Option<usize> {
+    value.get("output_index").and_then(Value::as_u64).map(|index| index as usize)
+}
+
+/// Arguments in `full` not already streamed, assuming streamed fragments
+/// are a prefix of the final arguments (the Responses wire contract). A
+/// diverged prefix yields no suffix rather than corrupting the call.
+fn responses_args_suffix(call: &ResponsesCall, full: &str) -> String {
+    if let Some(suffix) = full.strip_prefix(call.emitted_args.as_str()) {
+        suffix.to_owned()
+    } else if call.emitted_args.is_empty() {
+        full.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+impl ResponsesCallTracker {
+    fn index_for(&self, event: &Value) -> usize {
+        if let Some(index) = responses_output_index(event) {
+            return index;
+        }
+        if let Some(item_id) = event.get("item_id").and_then(Value::as_str) {
+            if let Some(index) = self.index_by_item_id.get(item_id) {
+                return *index;
+            }
+        }
+        0
+    }
+
+    fn note_item_id(&mut self, index: usize, item_id: Option<&str>) {
+        if let Some(item_id) = item_id.filter(|id| !id.is_empty()) {
+            self.index_by_item_id.insert(item_id.to_owned(), index);
+        }
+    }
+
+    /// `response.output_item.added` for a `function_call` item: announces
+    /// `id`/`name` (plus any arguments carried on the item itself).
+    fn item_added(&mut self, event: &Value) -> Option<StreamEvent> {
+        let item = event.get("item")?;
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            return None;
+        }
+        let index = self.index_for(event);
+        let id = responses_nonempty_str(item, "call_id").or_else(|| responses_nonempty_str(item, "id"));
+        let name = responses_nonempty_str(item, "name");
+        self.note_item_id(index, item.get("id").and_then(Value::as_str));
+
+        let args_delta = item.get("arguments").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let call = self.by_index.entry(index).or_default();
+        if id.is_some() {
+            call.id.clone_from(&id);
+        }
+        if name.is_some() {
+            call.name.clone_from(&name);
+        }
+        call.emitted_args.push_str(&args_delta);
+        call.announced = true;
+        Some(StreamEvent::ToolCallDelta {
+            index,
+            id,
+            name,
+            args_delta,
+        })
+    }
+
+    /// `response.function_call_arguments.delta`: fragment only on the
+    /// wire, augmented with the tracked `id`/`name` when known.
+    fn args_delta(&mut self, event: &Value) -> StreamEvent {
+        let index = self.index_for(event);
+        let event_id = responses_nonempty_str(event, "call_id").or_else(|| responses_nonempty_str(event, "id"));
+        let event_name = responses_nonempty_str(event, "name");
+        let args_delta = event.get("delta").and_then(Value::as_str).unwrap_or_default().to_owned();
+
+        let call = self.by_index.entry(index).or_default();
+        let id = event_id.or_else(|| call.id.clone());
+        let name = event_name.or_else(|| call.name.clone());
+        if id.is_some() {
+            call.id.clone_from(&id);
+        }
+        if name.is_some() {
+            call.name.clone_from(&name);
+        }
+        call.emitted_args.push_str(&args_delta);
+        call.announced = true;
+        StreamEvent::ToolCallDelta {
+            index,
+            id,
+            name,
+            args_delta,
+        }
+    }
+
+    /// Shared terminal handling: emit only the unstreamed argument suffix,
+    /// or nothing when deltas already announced the call and streamed the
+    /// full arguments.
+    fn finish_call(&mut self, index: usize, full_args: &str, id: Option<String>, name: Option<String>) -> Option<StreamEvent> {
+        let call = self.by_index.entry(index).or_default();
+        let merged_id = id.or_else(|| call.id.clone());
+        let merged_name = name.or_else(|| call.name.clone());
+        let suffix = responses_args_suffix(call, full_args);
+        let was_announced = call.announced;
+        if merged_id.is_some() {
+            call.id.clone_from(&merged_id);
+        }
+        if merged_name.is_some() {
+            call.name.clone_from(&merged_name);
+        }
+        call.emitted_args.push_str(&suffix);
+        call.announced = true;
+        if suffix.is_empty() && was_announced {
+            return None;
+        }
+        Some(StreamEvent::ToolCallDelta {
+            index,
+            id: merged_id,
+            name: merged_name,
+            args_delta: suffix,
+        })
+    }
+
+    /// `response.function_call_arguments.done` (`arguments` is complete).
+    fn args_done(&mut self, event: &Value) -> Option<StreamEvent> {
+        let index = self.index_for(event);
+        let full_args = event.get("arguments").and_then(Value::as_str).unwrap_or_default();
+        let id = responses_nonempty_str(event, "call_id");
+        let name = responses_nonempty_str(event, "name");
+        self.finish_call(index, full_args, id, name)
+    }
+
+    /// `response.output_item.done` for a `function_call` item.
+    fn item_done(&mut self, event: &Value) -> Option<StreamEvent> {
+        let item = event.get("item")?;
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            return None;
+        }
+        let index = self.index_for(event);
+        let id = responses_nonempty_str(item, "call_id").or_else(|| responses_nonempty_str(item, "id"));
+        let name = responses_nonempty_str(item, "name");
+        let full_args = item.get("arguments").and_then(Value::as_str).unwrap_or_default().to_owned();
+        self.note_item_id(index, item.get("id").and_then(Value::as_str));
+        self.finish_call(index, &full_args, id, name)
+    }
+}
+
+fn responses_usage(event: &Value) -> Option<Value> {
+    event
+        .get("response")
+        .and_then(|response| response.get("usage"))
+        .or_else(|| event.get("usage"))
+        .filter(|usage| !usage.is_null())
+        .cloned()
+}
+
+fn responses_status(event: &Value) -> Option<String> {
+    event
+        .get("response")
+        .and_then(|response| response.get("status"))
+        .or_else(|| event.get("status"))
+        .and_then(Value::as_str)
+        .filter(|status| !status.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn responses_error_text(container: &Value) -> Option<String> {
+    let error = container.get("error").filter(|error| !error.is_null())?;
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| error.as_str())
+        .filter(|message| !message.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Human-readable message for an `error` / `response.failed` event,
+/// truncated to 512 chars on a char boundary.
+fn responses_error_message(event: &Value) -> String {
+    let message = responses_error_text(event)
+        .or_else(|| event.get("response").and_then(responses_error_text))
+        .or_else(|| responses_nonempty_str(event, "message"))
+        .unwrap_or_else(|| "unknown error".to_owned());
+    let code = event
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .or_else(|| event.get("code"))
+        .and_then(Value::as_str)
+        .filter(|code| !code.is_empty());
+    let full = match code {
+        Some(code) => format!("{message} [{code}]"),
+        None => message,
+    };
+    let truncated: String = full.chars().take(512).collect();
+    if truncated.len() < full.len() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+fn responses_error(event: &Value) -> anyhow::Result<StreamEvent> {
+    anyhow::bail!("openrouter responses stream error: {}", responses_error_message(event))
+}
+
+/// Parse a complete OpenAI Responses SSE payload into `StreamEvent`s.
+/// Pure and line-level: no I/O, and call-tracking state lives only for
+/// the duration of this call.
+///
+/// Handles `data:` lines (bare JSON lines and `[DONE]` are also accepted),
+/// using the JSON `type`, or the preceding SSE `event:` line when the
+/// JSON carries no `type`:
+///
+/// - `response.output_text.delta` → [`StreamEvent::TextDelta`] (non-empty)
+/// - `response.reasoning_summary_text.delta` /
+///   `response.reasoning_text.delta` → [`StreamEvent::ReasoningDelta`]
+/// - `response.output_item.added` (`function_call` item),
+///   `response.function_call_arguments.delta`, and the suffix-only
+///   terminals `response.function_call_arguments.done` /
+///   `response.output_item.done` → [`StreamEvent::ToolCallDelta`]
+/// - `response.completed` (and `response.incomplete`) → `Usage` when the
+///   response carries one, then [`StreamEvent::Done`]
+/// - `error` / `response.error` / `response.failed`, and any event with a
+///   non-null top-level `error` → `Err`
+/// - `[DONE]` → `Done { finish_reason: None }`
+///
+/// Malformed JSON lines and all other events are skipped. Not wired into
+/// `stream_chat`.
+#[must_use]
+pub fn parse_responses_sse(data: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    let mut events: Vec<anyhow::Result<StreamEvent>> = Vec::new();
+    let mut calls = ResponsesCallTracker::default();
+    let mut pending_event: Option<String> = None;
+
+    for raw_line in data.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(event_name) = line.strip_prefix("event:") {
+            pending_event = Some(event_name.trim().to_owned());
+            continue;
+        }
+        let payload = if let Some(data) = line.strip_prefix("data:") {
+            data.trim()
+        } else if line.starts_with('{') || line == "[DONE]" {
+            line
+        } else {
+            continue;
+        };
+        if payload == "[DONE]" {
+            pending_event = None;
+            events.push(Ok(StreamEvent::Done { finish_reason: None }));
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(payload) else {
+            pending_event = None;
+            continue;
+        };
+        let event_type = event
+            .get("type")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| pending_event.take());
+        pending_event = None;
+
+        // `response.failed` and any non-null top-level `error` are stream
+        // errors, whatever (or no) `type` says.
+        let has_top_level_error = event.get("error").is_some_and(|error| !error.is_null());
+        if event_type.as_deref() == Some("response.failed") || has_top_level_error {
+            events.push(responses_error(&event));
+            continue;
+        }
+
+        match event_type.as_deref() {
+            Some("response.output_text.delta") => {
+                let delta = event
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .or_else(|| event.get("text").and_then(Value::as_str));
+                if let Some(text) = delta.filter(|text| !text.is_empty()) {
+                    events.push(Ok(StreamEvent::TextDelta(text.to_owned())));
+                }
+            }
+            Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+                if let Some(text) = event.get("delta").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                    events.push(Ok(StreamEvent::ReasoningDelta(text.to_owned())));
+                }
+            }
+            Some("response.output_item.added") => {
+                if let Some(tool_call) = calls.item_added(&event) {
+                    events.push(Ok(tool_call));
+                }
+            }
+            Some("response.function_call_arguments.delta") => {
+                events.push(Ok(calls.args_delta(&event)));
+            }
+            Some("response.function_call_arguments.done") => {
+                if let Some(tool_call) = calls.args_done(&event) {
+                    events.push(Ok(tool_call));
+                }
+            }
+            Some("response.output_item.done") => {
+                if let Some(tool_call) = calls.item_done(&event) {
+                    events.push(Ok(tool_call));
+                }
+            }
+            Some("response.completed" | "response.incomplete") => {
+                if let Some(usage) = responses_usage(&event) {
+                    events.push(Ok(StreamEvent::Usage(usage)));
+                }
+                let fallback = if event_type.as_deref() == Some("response.completed") {
+                    "completed"
+                } else {
+                    "incomplete"
+                };
+                events.push(Ok(StreamEvent::Done {
+                    finish_reason: Some(responses_status(&event).unwrap_or_else(|| fallback.to_owned())),
+                }));
+            }
+            Some("error" | "response.error") => {
+                events.push(responses_error(&event));
+            }
+            // Lifecycle, part/item bookkeeping, `*.done` text events, and
+            // anything unrecognised: no `StreamEvent`.
+            _ => {}
+        }
+    }
+    events
+}
+
+/// Byte-slice counterpart of [`parse_responses_sse`] for a complete
+/// payload: invalid UTF-8 is replaced lossily rather than failing.
+/// Pure and one-shot (returns the parsed events, not a live stream);
+/// not wired into `stream_chat`.
+#[must_use]
+pub fn responses_stream_from_bytes(bytes: &[u8]) -> Vec<anyhow::Result<StreamEvent>> {
+    parse_responses_sse(&String::from_utf8_lossy(bytes))
+}
+
+#[cfg(test)]
+mod responses_sse_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sse_frame(event: &Value) -> String {
+        format!("event: {}\ndata: {}\n\n", event["type"].as_str().expect("type"), event)
+    }
+
+    fn unwrap_events(data: &str) -> Vec<StreamEvent> {
+        parse_responses_sse(data).into_iter().map(|result| result.expect("event")).collect()
+    }
+
+    fn text_deltas(events: &[StreamEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn responses_sse_text_delta_sequence_skips_lifecycle_events() {
+        let payload = format!(
+            "{}{}{}{}{}",
+            sse_frame(&json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}})),
+            sse_frame(&json!({"type": "response.in_progress", "response": {"id": "resp_1", "status": "in_progress"}})),
+            sse_frame(
+                &json!({"type": "response.output_text.delta", "delta": "Hel", "item_id": "msg_1", "output_index": 0, "sequence_number": 2})
+            ),
+            sse_frame(
+                &json!({"type": "response.output_text.delta", "delta": "lo", "item_id": "msg_1", "output_index": 0, "sequence_number": 3})
+            ),
+            sse_frame(&json!({"type": "response.output_text.done", "text": "Hello", "item_id": "msg_1", "output_index": 0})),
+        );
+        // Fully-formed JSON line, a malformed line, and a keep-alive
+        // comment are tolerated without extra events.
+        let payload = format!("{payload}data: not-json\n: keepalive\n");
+
+        let events = unwrap_events(&payload);
+
+        assert_eq!(text_deltas(&events), ["Hel", "lo"]);
+        assert_eq!(events.len(), 2, "lifecycle/done events emit nothing: {events:?}");
+    }
+
+    #[test]
+    fn responses_sse_function_call_assembly_across_deltas() {
+        let payload = format!(
+            "{}{}{}{}{}",
+            sse_frame(&json!({"type": "response.created", "response": {"id": "resp_2", "status": "in_progress"}})),
+            sse_frame(&json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"id": "fc_1", "type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "", "status": "in_progress"},
+            })),
+            sse_frame(&json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": "{\"ci"})),
+            sse_frame(
+                &json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": "ty\":\"SF\"}"})
+            ),
+            // Terminal repeats the full arguments; must not duplicate them.
+            sse_frame(&json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {"id": "fc_1", "type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"SF\"}", "status": "completed"},
+            })),
+        );
+
+        let events = unwrap_events(&payload);
+        let calls: Vec<&StreamEvent> = events
+            .iter()
+            .filter(|event| matches!(event, StreamEvent::ToolCallDelta { .. }))
+            .collect();
+
+        // Item-added announces id/name; argument deltas reuse them.
+        assert_eq!(calls.len(), 3, "added + 2 deltas, terminal suppressed: {events:?}");
+        match calls[0] {
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            } => {
+                assert_eq!(*index, 1);
+                assert_eq!(id.as_deref(), Some("call_1"));
+                assert_eq!(name.as_deref(), Some("get_weather"));
+                assert_eq!(args_delta, "");
+            }
+            other => panic!("expected ToolCallDelta, got {other:?}"),
+        }
+        let mut assembled_args = String::new();
+        for call in &calls {
+            let StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            } = call
+            else {
+                unreachable!()
+            };
+            assert_eq!(*index, 1);
+            assert_eq!(id.as_deref(), Some("call_1"));
+            assert_eq!(name.as_deref(), Some("get_weather"));
+            assembled_args.push_str(args_delta);
+        }
+        assert_eq!(assembled_args, "{\"city\":\"SF\"}");
+    }
+
+    #[test]
+    fn responses_sse_completed_emits_usage_then_done() {
+        let payload = sse_frame(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_3",
+                "status": "completed",
+                "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18},
+            },
+        }));
+        let payload = format!("{payload}data: [DONE]\n");
+
+        let events = unwrap_events(&payload);
+
+        assert_eq!(events.len(), 3, "usage, done(completed), done([DONE]): {events:?}");
+        match &events[0] {
+            StreamEvent::Usage(usage) => {
+                assert_eq!(*usage, json!({"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}));
+            }
+            other => panic!("expected Usage, got {other:?}"),
+        }
+        match &events[1] {
+            StreamEvent::Done { finish_reason } => assert_eq!(finish_reason.as_deref(), Some("completed")),
+            other => panic!("expected Done, got {other:?}"),
+        }
+        match &events[2] {
+            StreamEvent::Done { finish_reason } => assert_eq!(*finish_reason, None),
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn responses_sse_error_event_is_err() {
+        let payload = sse_frame(&json!({
+            "type": "error",
+            "code": "rate_limit",
+            "message": "too many requests",
+            "param": null,
+        }));
+
+        let results = parse_responses_sse(&payload);
+
+        assert_eq!(results.len(), 1);
+        let error = results.into_iter().next().expect("one result").expect_err("error event must fail");
+        let message = format!("{error:#}");
+        assert!(message.contains("too many requests"), "{message}");
+        assert!(message.contains("rate_limit"), "{message}");
+
+        // `response.failed` carries its error nested under `response`.
+        let payload = sse_frame(&json!({
+            "type": "response.failed",
+            "response": {"id": "resp_4", "status": "failed", "error": {"code": "server_error", "message": "upstream exploded"}},
+        }));
+        let results = parse_responses_sse(&payload);
+        let error = results
+            .into_iter()
+            .next()
+            .expect("one result")
+            .expect_err("failed response must fail");
+        assert!(format!("{error:#}").contains("upstream exploded"));
+    }
+
+    #[test]
+    fn responses_stream_from_bytes_handles_reasoning_and_bad_utf8() {
+        let mut bytes = sse_frame(&json!({
+            "type": "response.reasoning_summary_text.delta",
+            "delta": "thinking…",
+            "item_id": "rs_1",
+            "output_index": 0,
+        }))
+        .into_bytes();
+        // Trailing invalid UTF-8 is replaced lossily, not an error.
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+
+        let events: Vec<StreamEvent> = responses_stream_from_bytes(&bytes)
+            .into_iter()
+            .map(|result| result.expect("event"))
+            .collect();
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        match &events[0] {
+            StreamEvent::ReasoningDelta(text) => assert_eq!(text, "thinking…"),
+            other => panic!("expected ReasoningDelta, got {other:?}"),
+        }
+    }
+}

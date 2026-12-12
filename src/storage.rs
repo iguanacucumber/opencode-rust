@@ -1008,6 +1008,73 @@ impl Db {
         Ok(seq)
     }
 
+    /// Durable insertion sequence (`rowid`) of `message_id` within
+    /// `session_id` — alias of [`Db::message_seq`] under the rowid name, so
+    /// callers paging by cursor do not need the `seq` terminology. `None` if
+    /// no such message is stored under that session.
+    pub fn message_rowid_by_id(&self, session_id: &str, message_id: &str) -> anyhow::Result<Option<i64>> {
+        self.message_seq(session_id, message_id)
+    }
+
+    /// One page of messages in durable insertion order (`rowid` ASC), pushed
+    /// into SQL (`ORDER BY rowid LIMIT ?`) so a page costs O(page), not
+    /// O(transcript) — unlike `list_messages_durable`, which loads every row.
+    ///
+    /// Cursors are exclusive `rowid`s (see [`Db::message_rowid_by_id`]):
+    /// - `after_rowid` alone (or both cursors): the first `limit` rows with
+    ///   `rowid > after_rowid` (and `rowid < before_rowid` when also given),
+    ///   ASC — a forward walk chaining `after_rowid` off each page's last row.
+    /// - `before_rowid` alone: the latest `limit` rows with
+    ///   `rowid < before_rowid`, returned ASC — the page immediately
+    ///   preceding the cursor, mirroring [`Db::list_messages_page`].
+    /// - Neither: the first `limit` rows. `limit = 0`, an unknown session, or
+    ///   a cursor at/past the boundary yields an empty page.
+    pub fn list_messages_durable_page(
+        &self,
+        session_id: &str,
+        limit: usize,
+        before_rowid: Option<i64>,
+        after_rowid: Option<i64>,
+    ) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        // Backward page: fetch the `limit` rows nearest the cursor in DESC
+        // rowid order, then flip back to ASC presentation (as
+        // `list_messages_page` does for its `before` cursor).
+        if after_rowid.is_none() {
+            if let Some(before) = before_rowid {
+                let mut stmt =
+                    c.prepare("SELECT data_json FROM messages WHERE session_id = ?1 AND rowid < ?2 ORDER BY rowid DESC LIMIT ?3")?;
+                let rows = stmt.query_map(rusqlite::params![session_id, before, limit], |r| r.get::<_, String>(0))?;
+                let mut out: Vec<Value> = rows
+                    .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                out.reverse();
+                return Ok(out);
+            }
+        }
+        let mut stmt = c.prepare(
+            "SELECT data_json FROM messages \
+             WHERE session_id = ?1 \
+             AND (?2 IS NULL OR rowid > ?2) \
+             AND (?3 IS NULL OR rowid < ?3) \
+             ORDER BY rowid ASC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id, after_rowid, before_rowid, limit], |r| {
+            r.get::<_, String>(0)
+        })?;
+        Ok(rows
+            .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Number of stored messages in `session_id` (0 for an unknown session),
+    /// via SQL `COUNT(*)` — no transcript load.
+    pub fn count_messages(&self, session_id: &str) -> anyhow::Result<i64> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row("SELECT COUNT(*) FROM messages WHERE session_id = ?1", [session_id], |r| r.get(0))?)
+    }
+
     /// Latest `limit` messages strictly before `before` (a message id; `None` =
     /// latest overall), returned in ASC `(time_created, id)` order like
     /// `list_messages`. An unknown `before` id yields an empty page.
@@ -1234,6 +1301,78 @@ mod tests {
         assert!(late > 0 && late < early && early < mid, "{late} < {early} < {mid}");
         assert!(db.message_seq("ses_1", "msg_missing").unwrap().is_none());
         assert!(db.message_seq("ses_other", "msg_late").unwrap().is_none());
+    }
+
+    #[test]
+    fn durable_page_walks_scrambled_transcript() {
+        let db = Db::in_memory().unwrap();
+        // Scrambled `time.created` vs insertion order: durable paging must
+        // follow rowid (insertion), never time.
+        let times = [50, 10, 90, 30, 70, 20, 100, 40, 80, 60];
+        for (i, created) in times.iter().enumerate() {
+            db.insert_message("ses_1", &sample_message(&format!("msg_{i}"), *created)).unwrap();
+        }
+        db.insert_message("ses_other", &sample_message("msg_other", 1)).unwrap();
+
+        let durable = db.list_messages_durable("ses_1").unwrap();
+        assert_eq!(durable.len(), 10);
+        assert_eq!(db.count_messages("ses_1").unwrap(), 10);
+        assert_eq!(db.count_messages("ses_other").unwrap(), 1);
+        assert_eq!(db.count_messages("missing").unwrap(), 0);
+
+        // `message_rowid_by_id` is `message_seq`'s rowid, session-scoped.
+        for id in ["msg_0", "msg_5", "msg_9"] {
+            assert_eq!(db.message_rowid_by_id("ses_1", id).unwrap(), db.message_seq("ses_1", id).unwrap());
+        }
+        assert!(db.message_rowid_by_id("ses_1", "msg_9").unwrap().unwrap() > 0);
+        assert!(db.message_rowid_by_id("ses_1", "msg_missing").unwrap().is_none());
+        assert!(db.message_rowid_by_id("ses_other", "msg_9").unwrap().is_none());
+
+        let last_rowid = |page: &[Value]| {
+            let id = page.last().unwrap()["id"].as_str().unwrap();
+            db.message_rowid_by_id("ses_1", id).unwrap().expect("stored")
+        };
+
+        // Forward walk 3 + 3 + 4 via `after_rowid` cursors reassembles the
+        // durable list exactly.
+        let page1 = db.list_messages_durable_page("ses_1", 3, None, None).unwrap();
+        assert_eq!(page1, durable[0..3]);
+        let page2 = db.list_messages_durable_page("ses_1", 3, None, Some(last_rowid(&page1))).unwrap();
+        assert_eq!(page2, durable[3..6]);
+        let page3 = db.list_messages_durable_page("ses_1", 4, None, Some(last_rowid(&page2))).unwrap();
+        assert_eq!(page3, durable[6..10]);
+        let mut walked = page1.clone();
+        walked.extend(page2.iter().cloned());
+        walked.extend(page3.iter().cloned());
+        assert_eq!(walked, durable);
+        // Past the end, and a zero limit, are empty pages.
+        assert!(db
+            .list_messages_durable_page("ses_1", 4, None, Some(last_rowid(&page3)))
+            .unwrap()
+            .is_empty());
+        assert!(db.list_messages_durable_page("ses_1", 0, None, None).unwrap().is_empty());
+        assert!(db.list_messages_durable_page("missing", 3, None, None).unwrap().is_empty());
+
+        // `before_rowid` alone: the page immediately preceding the cursor.
+        let msg6_rowid = db.message_rowid_by_id("ses_1", "msg_6").unwrap().unwrap();
+        assert_eq!(
+            db.list_messages_durable_page("ses_1", 3, Some(msg6_rowid), None).unwrap(),
+            durable[3..6]
+        );
+        let msg0_rowid = db.message_rowid_by_id("ses_1", "msg_0").unwrap().unwrap();
+        assert!(db
+            .list_messages_durable_page("ses_1", 3, Some(msg0_rowid), None)
+            .unwrap()
+            .is_empty());
+
+        // Both cursors bound a window: exclusive on both ends, ASC.
+        let msg2_rowid = db.message_rowid_by_id("ses_1", "msg_2").unwrap().unwrap();
+        let msg8_rowid = db.message_rowid_by_id("ses_1", "msg_8").unwrap().unwrap();
+        assert_eq!(
+            db.list_messages_durable_page("ses_1", 10, Some(msg8_rowid), Some(msg2_rowid))
+                .unwrap(),
+            durable[3..8]
+        );
     }
 
     #[test]

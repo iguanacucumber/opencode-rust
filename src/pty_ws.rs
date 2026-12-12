@@ -47,7 +47,8 @@
 //!   persistence across disconnects. Hub sessions are control-plane
 //!   records only (their output goes to null); merging the two planes so
 //!   `POST /api/pty` + `connect` share one process with replay is future
-//!   work, as are the connect-ticket store and the `4404`/`1012` codes.
+//!   work, as are wiring the connect-ticket store ([`TicketStore`]) into
+//!   the routes and the `4404`/`1012` codes.
 //! - Kill is `Child::kill` (SIGKILL) on the direct child only. There is
 //!   no process-group kill, so grandchildren that outlive a shell (for
 //!   example `bash -c sleep 30` without `exec`) can survive as orphans.
@@ -65,6 +66,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Shell spawned when the caller passes an empty `cmd`.
@@ -510,6 +512,117 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
     .await;
 }
 
+/// Lifetime of a connect ticket, in seconds (matches the `expires_in: 300`
+/// reported by the connect-token routes).
+pub const TICKET_TTL_SECS: u64 = 300;
+
+/// Lifetime of a connect ticket.
+pub const TICKET_TTL: Duration = Duration::from_secs(TICKET_TTL_SECS);
+
+/// Store of single-use PTY connect tickets, mapping ticket -> `(pty_id,
+/// expiry)`. Minting returns a `ticket_...` id ([`crate::types::gen_id`])
+/// bound to one PTY session; a connect attempt must present it to [`TicketStore::consume`].
+///
+/// Consumption semantics (upstream behaviour for a wrong-pty attempt is
+/// unverified, so this is the documented choice):
+///
+/// - A matching, unexpired ticket is removed on success: single-use, so
+///   replay fails.
+/// - An expired ticket (expiry `<= now`, i.e. at or after `mint + 300s`)
+///   is rejected *and* removed on sight. Expired entries are also pruned
+///   opportunistically on every mint.
+/// - A ticket presented for the wrong PTY is rejected but **not** removed
+///   or consumed: a misrouted or mistyped attempt does not burn the
+///   legitimate ticket, which stays usable by the correct PTY until it
+///   expires (or is pruned on a later mint).
+/// - An unknown ticket is rejected; there is nothing to remove.
+pub struct TicketStore {
+    /// Live tickets by id: ticket -> `(pty_id, expiry instant)`.
+    pub inner: Mutex<HashMap<String, (String, Instant)>>,
+}
+
+impl Default for TicketStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TicketStore {
+    /// An empty ticket store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn prune_expired(inner: &mut HashMap<String, (String, Instant)>, now: Instant) {
+        inner.retain(|_, (_, expiry)| *expiry > now);
+    }
+
+    /// Mint a ticket for `pty_id`, expiring [`TICKET_TTL`] from now.
+    /// Expired tickets are pruned first.
+    #[must_use]
+    pub fn mint(&self, pty_id: &str) -> String {
+        self.mint_at(pty_id, Instant::now())
+    }
+
+    /// Like [`TicketStore::mint`], but stamped at the injected `now`
+    /// (deterministic tests / clock injection).
+    #[must_use]
+    pub fn mint_at(&self, pty_id: &str, now: Instant) -> String {
+        let expiry = now + TICKET_TTL;
+        let mut inner = lock(&self.inner);
+        Self::prune_expired(&mut inner, now);
+        loop {
+            let ticket = crate::types::gen_id("ticket");
+            if !inner.contains_key(&ticket) {
+                inner.insert(ticket.clone(), (pty_id.to_owned(), expiry));
+                return ticket;
+            }
+        }
+    }
+
+    /// Consume `ticket` for `pty_id` at the current instant. See the
+    /// struct docs for the single-use / expired / wrong-PTY semantics.
+    pub fn consume(&self, ticket: &str, pty_id: &str) -> bool {
+        self.consume_at(ticket, pty_id, Instant::now())
+    }
+
+    /// Like [`TicketStore::consume`], but evaluated at the injected
+    /// `now` (deterministic tests / clock injection).
+    pub fn consume_at(&self, ticket: &str, pty_id: &str, now: Instant) -> bool {
+        let mut inner = lock(&self.inner);
+        let Some((bound_pty, expiry)) = inner.get(ticket).cloned() else {
+            return false;
+        };
+        if expiry <= now {
+            inner.remove(ticket);
+            return false;
+        }
+        if bound_pty != pty_id {
+            // Wrong PTY: rejected, but the ticket is NOT consumed
+            // (documented choice; see struct docs).
+            return false;
+        }
+        inner.remove(ticket);
+        true
+    }
+
+    /// Number of stored tickets (including expired ones not yet pruned
+    /// by a mint or a consume attempt).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        lock(&self.inner).len()
+    }
+
+    /// Whether no tickets are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +749,90 @@ mod tests {
         assert!(hub.kill("pty_aaa"));
         assert!(hub.kill("pty_bbb"));
         assert!(hub.is_empty());
+    }
+
+    #[test]
+    fn ticket_mint_then_consume_once_and_replay_fails() {
+        let store = TicketStore::new();
+        assert!(store.is_empty());
+
+        let ticket = store.mint("pty_1");
+        assert!(ticket.starts_with("ticket_"), "ticket prefix: {ticket}");
+        assert_eq!(store.len(), 1);
+
+        assert!(store.consume(&ticket, "pty_1"), "first consume succeeds");
+        assert!(store.is_empty(), "successful consume removes the ticket");
+        assert!(!store.consume(&ticket, "pty_1"), "replay of a consumed ticket fails");
+    }
+
+    #[test]
+    fn ticket_mints_are_distinct_and_unknown_ticket_fails() {
+        let store = TicketStore::default();
+        let first = store.mint("pty_1");
+        let second = store.mint("pty_1");
+        assert_ne!(first, second, "successive mints must differ");
+
+        assert!(!store.consume("ticket_never_minted", "pty_1"));
+        assert_eq!(store.len(), 2, "unknown-ticket attempt stores and removes nothing");
+
+        assert!(store.consume(&first, "pty_1"));
+        assert!(store.consume(&second, "pty_1"));
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn ticket_wrong_pty_rejected_but_not_consumed() {
+        let store = TicketStore::new();
+        let ticket = store.mint("pty_right");
+
+        assert!(!store.consume(&ticket, "pty_wrong"), "wrong PTY is rejected");
+        assert_eq!(store.len(), 1, "wrong-PTY attempt must not burn the ticket");
+
+        assert!(
+            store.consume(&ticket, "pty_right"),
+            "ticket still usable by the correct PTY after a wrong-PTY attempt"
+        );
+        assert!(!store.consume(&ticket, "pty_right"), "and only once");
+    }
+
+    #[test]
+    fn ticket_valid_before_expiry_and_expired_at_ttl() {
+        let store = TicketStore::new();
+        let t0 = Instant::now();
+
+        let just_in_time = store.mint_at("pty_1", t0);
+        assert!(
+            store.consume_at(&just_in_time, "pty_1", t0 + (TICKET_TTL - Duration::from_secs(1))),
+            "valid one second before expiry"
+        );
+
+        let stale = store.mint_at("pty_1", t0);
+        assert!(
+            !store.consume_at(&stale, "pty_1", t0 + TICKET_TTL),
+            "expired at exactly mint + 300s"
+        );
+        assert!(store.is_empty(), "expired ticket is removed on the consume attempt");
+        assert!(
+            !store.consume_at(&stale, "pty_1", t0),
+            "removed ticket is not revivable, even at an earlier injected now"
+        );
+    }
+
+    #[test]
+    fn ticket_mint_prunes_expired_but_keeps_valid() {
+        let store = TicketStore::new();
+        let t0 = Instant::now();
+        let stale = store.mint_at("pty_old", t0);
+
+        let later = t0 + TICKET_TTL + Duration::from_secs(1);
+        let fresh = store.mint_at("pty_fresh", later);
+
+        assert_eq!(store.len(), 1, "mint pruned the expired ticket, kept only the fresh one");
+        assert!(
+            !store.consume_at(&stale, "pty_old", t0),
+            "pruned ticket is gone, even at an earlier injected now"
+        );
+        assert!(store.consume_at(&fresh, "pty_fresh", later), "fresh ticket is valid");
+        assert!(store.is_empty());
     }
 }

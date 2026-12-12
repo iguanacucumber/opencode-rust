@@ -1,4 +1,4 @@
-use crate::types::{BoxStream, ChatMessage, ModelInfo, Provider, ToolDef};
+use crate::types::{BoxStream, ChatMessage, ModelInfo, Provider, StreamEvent, ToolDef};
 use anyhow::Context;
 use serde_json::{Map, Value, json};
 use std::future::Future;
@@ -429,6 +429,412 @@ impl Provider for GoProvider {
             }
             Ok(crate::providers::sse_openai_stream(response.bytes_stream()))
         })
+    }
+}
+
+// --- Native Anthropic Messages / OpenAI Responses SSE parsers ---
+//
+// Pure, stateless line translators from native SSE payloads to
+// [`StreamEvent`]s for the native Go endpoints (see [`native_path`]).
+// They are not wired into the live chat path, which stays on the
+// translated `chat/completions` shape. Each function takes one SSE
+// line or data payload (`data: {...}`, bare JSON, or an
+// `event:`/`data:` pair) and returns zero or more events; a payload
+// that is malformed JSON yields a single `Err` entry instead of
+// panicking. Unknown event types are ignored for forward
+// compatibility, and `*_done`/`*_stop`-style repeats are ignored
+// where their payload repeats text or arguments already carried by
+// deltas (emitting them would duplicate output).
+
+fn sse_data_payloads(input: &str) -> Vec<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return Vec::new();
+    }
+    if trimmed.contains('\n') {
+        return trimmed.lines().flat_map(sse_data_payloads).collect();
+    }
+    if let Some(payload) = trimmed.strip_prefix("data:") {
+        let payload = payload.trim();
+        return if payload.is_empty() { Vec::new() } else { vec![payload.to_owned()] };
+    }
+    // `event:` lines only name the following payload (its JSON `type`
+    // repeats the name); `id:`/`retry:` lines carry no events.
+    if trimmed.starts_with("event:") || trimmed.starts_with("id:") || trimmed.starts_with("retry:") {
+        return Vec::new();
+    }
+    vec![trimmed.to_owned()]
+}
+
+fn native_str(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(ToOwned::to_owned)
+}
+
+fn native_nonempty_str(value: Option<&Value>) -> Option<String> {
+    native_str(value).filter(|text| !text.is_empty())
+}
+
+/// Tool-call index: Anthropic's content-block `index`, or the
+/// Responses `output_index`. Missing/invalid values fall back to 0.
+fn native_index(event: &Value) -> usize {
+    event
+        .get("index")
+        .or_else(|| event.get("output_index"))
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+        .unwrap_or(0)
+}
+
+/// String carried by a Responses `delta` field (a string fragment,
+/// or an object with a `text` string). Falls back to a top-level
+/// `text` field.
+fn native_delta_text(event: &Value) -> Option<String> {
+    match event.get("delta") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(other) => native_str(other.get("text")),
+        None => native_str(event.get("text")),
+    }
+}
+
+fn anthropic_error_message(event: &Value) -> String {
+    let error = event.get("error");
+    let kind = native_str(error.and_then(|error| error.get("type")));
+    let message = native_str(error.and_then(|error| error.get("message")));
+    match (kind, message) {
+        (Some(kind), Some(message)) => format!("{kind}: {message}"),
+        (Some(kind), None) => kind,
+        (None, Some(message)) => message,
+        (None, None) => match error {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => truncate_body(&other.to_string(), 512),
+            None => truncate_body(&event.to_string(), 512),
+        },
+    }
+}
+
+fn responses_error_message(event: &Value) -> String {
+    // Bare error events carry `code`/`message` at the top level;
+    // wrapped shapes nest them under `error` or `response.error`.
+    let nested = event
+        .get("error")
+        .or_else(|| event.get("response").and_then(|response| response.get("error")));
+    let code = native_str(nested.and_then(|error| error.get("code"))).or_else(|| native_str(event.get("code")));
+    let message = native_str(nested.and_then(|error| error.get("message"))).or_else(|| native_str(event.get("message")));
+    match (code, message) {
+        (Some(code), Some(message)) => format!("{code}: {message}"),
+        (Some(code), None) => code,
+        (None, Some(message)) => message,
+        (None, None) => match nested {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => truncate_body(&other.to_string(), 512),
+            None => truncate_body(&event.to_string(), 512),
+        },
+    }
+}
+
+/// Normalise an Anthropic `stop_reason` to the chat-completions
+/// finish-reason vocabulary; unrecognised values (e.g. `pause_turn`)
+/// pass through verbatim.
+fn anthropic_finish_reason(stop_reason: &str) -> String {
+    match stop_reason {
+        "end_turn" | "stop_sequence" => "stop".to_owned(),
+        "tool_use" => "tool_calls".to_owned(),
+        "max_tokens" => "length".to_owned(),
+        "refusal" => "content_filter".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// The initial `input` of a streaming Anthropic `tool_use` block is
+/// almost always `{}`; only a non-empty value carries argument text.
+fn anthropic_initial_tool_args(input: Option<&Value>) -> String {
+    match input {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Object(map)) if map.is_empty() => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Normalise a Responses `response` object's status to the
+/// chat-completions finish-reason vocabulary: `completed` becomes
+/// `tool_calls` when the output holds a function call, else `stop`;
+/// `incomplete` maps its detail reason (`max_output_tokens` ->
+/// `length`, `content_filter` -> `content_filter`, other reasons
+/// verbatim). Other statuses pass through verbatim.
+fn responses_finish_reason(response: &Value) -> String {
+    match response.get("status").and_then(Value::as_str) {
+        Some("incomplete") => {
+            match response
+                .get("incomplete_details")
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str)
+            {
+                Some("max_output_tokens") => "length".to_owned(),
+                Some("content_filter") => "content_filter".to_owned(),
+                Some(other) => other.to_owned(),
+                None => "incomplete".to_owned(),
+            }
+        }
+        Some("completed") | None => {
+            let has_tool_call = response.get("output").and_then(Value::as_array).is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+            });
+            if has_tool_call {
+                "tool_calls".to_owned()
+            } else {
+                "stop".to_owned()
+            }
+        }
+        Some(other) => other.to_owned(),
+    }
+}
+
+/// Parse one Anthropic Messages SSE line (or bare `data:` payload)
+/// into zero or more [`StreamEvent`]s. Blank, comment (`:`), `event:`,
+/// `id:` and `retry:` lines yield nothing; the JSON `type` drives
+/// the mapping.
+///
+/// | payload `type` | output |
+/// | --- | --- |
+/// | `message_start` | `Usage(message.usage)` when present |
+/// | `content_block_start` (`tool_use`) | `ToolCallDelta { index, id, name, args_delta }` from the block (`args_delta` = serialized initial `input`, empty for `{}`) |
+/// | `content_block_start` (`text`/`thinking`, non-empty) | `TextDelta` / `ReasoningDelta` |
+/// | `content_block_delta` (`text_delta`/`thinking_delta`) | `TextDelta(delta.text)` / `ReasoningDelta(delta.thinking)`; empty text skipped |
+/// | `content_block_delta` (`input_json_delta`) | `ToolCallDelta { index, id: None, name: None, args_delta: delta.partial_json }` |
+/// | `message_delta` | `Usage(usage)` when present, then `Done` when `delta.stop_reason` is non-null |
+/// | `message_stop` | `Done { finish_reason: None }` |
+/// | `ping`, `content_block_stop`, signature/citation deltas, unknown types | nothing |
+/// | `error` | single `Err` entry |
+///
+/// `index` is the content-block index; callers stitch a tool call by
+/// index, taking `id`/`name` from the `content_block_start` delta and
+/// argument fragments from later `input_json_delta`s. Usage objects
+/// pass through raw and unmerged (`message_start` carries the input
+/// tokens, `message_delta` the cumulative output tokens), so a
+/// caller wanting totals must merge across lines. `[DONE]` (never
+/// sent by Anthropic; accepted defensively) yields `Done { None }`.
+#[must_use]
+pub fn parse_anthropic_sse_line(line: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    sse_data_payloads(line)
+        .iter()
+        .flat_map(|payload| parse_anthropic_payload(payload))
+        .collect()
+}
+
+fn parse_anthropic_payload(payload: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    let payload = payload.trim();
+    if payload == "[DONE]" {
+        return vec![Ok(StreamEvent::Done { finish_reason: None })];
+    }
+    let event: Value = match serde_json::from_str(payload) {
+        Ok(event) => event,
+        Err(err) => {
+            return vec![Err(anyhow::anyhow!(
+                "anthropic stream error: invalid JSON ({err}): {}",
+                truncate_body(payload, 512)
+            ))];
+        }
+    };
+    if !event.is_object() {
+        return vec![Err(anyhow::anyhow!(
+            "anthropic stream error: payload is not a JSON object: {}",
+            truncate_body(payload, 512)
+        ))];
+    }
+    let event_type = event.get("type").and_then(Value::as_str);
+    if event_type == Some("error") || event.get("error").is_some_and(|error| !error.is_null()) {
+        return vec![Err(anyhow::anyhow!("anthropic stream error: {}", anthropic_error_message(&event)))];
+    }
+    match event_type {
+        Some("message_start") => {
+            match event
+                .get("message")
+                .and_then(|message| message.get("usage"))
+                .filter(|usage| !usage.is_null())
+            {
+                Some(usage) => vec![Ok(StreamEvent::Usage(usage.clone()))],
+                None => Vec::new(),
+            }
+        }
+        Some("content_block_start") => {
+            let block = event.get("content_block");
+            match block.and_then(|block| block.get("type")).and_then(Value::as_str) {
+                Some("tool_use") => {
+                    vec![Ok(StreamEvent::ToolCallDelta {
+                        index: native_index(&event),
+                        id: native_str(block.and_then(|block| block.get("id"))),
+                        name: native_str(block.and_then(|block| block.get("name"))),
+                        args_delta: anthropic_initial_tool_args(block.and_then(|block| block.get("input"))),
+                    })]
+                }
+                Some("text") => native_nonempty_str(block.and_then(|block| block.get("text")))
+                    .map_or_else(Vec::new, |text| vec![Ok(StreamEvent::TextDelta(text))]),
+                Some("thinking") => native_nonempty_str(block.and_then(|block| block.get("thinking")))
+                    .map_or_else(Vec::new, |text| vec![Ok(StreamEvent::ReasoningDelta(text))]),
+                _ => Vec::new(),
+            }
+        }
+        Some("content_block_delta") => {
+            let delta = event.get("delta");
+            match delta.and_then(|delta| delta.get("type")).and_then(Value::as_str) {
+                Some("text_delta") => native_nonempty_str(delta.and_then(|delta| delta.get("text")))
+                    .map_or_else(Vec::new, |text| vec![Ok(StreamEvent::TextDelta(text))]),
+                Some("thinking_delta") => native_nonempty_str(delta.and_then(|delta| delta.get("thinking")))
+                    .map_or_else(Vec::new, |text| vec![Ok(StreamEvent::ReasoningDelta(text))]),
+                Some("input_json_delta") => {
+                    native_nonempty_str(delta.and_then(|delta| delta.get("partial_json"))).map_or_else(Vec::new, |text| {
+                        vec![Ok(StreamEvent::ToolCallDelta {
+                            index: native_index(&event),
+                            id: None,
+                            name: None,
+                            args_delta: text,
+                        })]
+                    })
+                }
+                _ => Vec::new(),
+            }
+        }
+        Some("message_delta") => {
+            let mut events = Vec::new();
+            if let Some(usage) = event.get("usage").filter(|usage| !usage.is_null()) {
+                events.push(Ok(StreamEvent::Usage(usage.clone())));
+            }
+            if let Some(stop_reason) = event
+                .get("delta")
+                .and_then(|delta| delta.get("stop_reason"))
+                .and_then(Value::as_str)
+            {
+                events.push(Ok(StreamEvent::Done {
+                    finish_reason: Some(anthropic_finish_reason(stop_reason)),
+                }));
+            }
+            events
+        }
+        Some("message_stop") => vec![Ok(StreamEvent::Done { finish_reason: None })],
+        _ => Vec::new(),
+    }
+}
+
+/// Parse one OpenAI Responses SSE `data:` payload into zero or more
+/// [`StreamEvent`]s. Blank, comment (`:`), `event:`, `id:` and
+/// `retry:` lines yield nothing; the JSON `type` drives the mapping.
+///
+/// | payload `type` | output |
+/// | --- | --- |
+/// | `response.output_text.delta` | `TextDelta(delta)`; empty skipped |
+/// | `response.reasoning_text.delta`, `response.reasoning_summary_text.delta` | `ReasoningDelta(delta)`; empty skipped |
+/// | `response.function_call_arguments.delta` | `ToolCallDelta { index: output_index, id: None, name: None, args_delta: delta }` |
+/// | `response.output_item.added` (`function_call`) | `ToolCallDelta { index: output_index, id: call_id (else item id), name, args_delta: item.arguments }` |
+/// | `response.completed` | `Usage(response.usage)` when present, then `Done` (see `responses_finish_reason` mapping) |
+/// | `error`, `response.failed`, any other payload with a non-null `error` | single `Err` entry |
+/// | `response.created`/`in_progress`/`queued`, `*_done` variants, part/item lifecycle events, unknown types | nothing |
+///
+/// `index` is `output_index`; callers stitch a tool call by index,
+/// taking `id`/`name` from the `output_item.added` delta and
+/// argument fragments from later `function_call_arguments.delta`s.
+/// The `*_done` events are ignored because they repeat the full text
+/// or arguments the deltas already carried. `[DONE]` (not part of
+/// the Responses wire format; accepted defensively) yields
+/// `Done { None }`.
+#[must_use]
+pub fn parse_responses_sse_line(data: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    sse_data_payloads(data)
+        .iter()
+        .flat_map(|payload| parse_responses_payload(payload))
+        .collect()
+}
+
+fn parse_responses_payload(payload: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    let payload = payload.trim();
+    if payload == "[DONE]" {
+        return vec![Ok(StreamEvent::Done { finish_reason: None })];
+    }
+    let event: Value = match serde_json::from_str(payload) {
+        Ok(event) => event,
+        Err(err) => {
+            return vec![Err(anyhow::anyhow!(
+                "openai responses stream error: invalid JSON ({err}): {}",
+                truncate_body(payload, 512)
+            ))];
+        }
+    };
+    if !event.is_object() {
+        return vec![Err(anyhow::anyhow!(
+            "openai responses stream error: payload is not a JSON object: {}",
+            truncate_body(payload, 512)
+        ))];
+    }
+    let event_type = event.get("type").and_then(Value::as_str);
+    if event_type == Some("error") || event_type == Some("response.failed") {
+        return vec![Err(anyhow::anyhow!(
+            "openai responses stream error: {}",
+            responses_error_message(&event)
+        ))];
+    }
+    if event_type == Some("response.completed") {
+        let response = event.get("response");
+        if response
+            .and_then(|response| response.get("error"))
+            .is_some_and(|error| !error.is_null())
+        {
+            return vec![Err(anyhow::anyhow!(
+                "openai responses stream error: {}",
+                responses_error_message(&event)
+            ))];
+        }
+        let mut events = Vec::new();
+        if let Some(usage) = response.and_then(|response| response.get("usage")).filter(|usage| !usage.is_null()) {
+            events.push(Ok(StreamEvent::Usage(usage.clone())));
+        }
+        events.push(Ok(StreamEvent::Done {
+            finish_reason: Some(responses_finish_reason(response.unwrap_or(&event))),
+        }));
+        return events;
+    }
+    if event.get("error").is_some_and(|error| !error.is_null()) {
+        return vec![Err(anyhow::anyhow!(
+            "openai responses stream error: {}",
+            responses_error_message(&event)
+        ))];
+    }
+    match event_type {
+        Some("response.output_text.delta") => native_delta_text(&event)
+            .filter(|text| !text.is_empty())
+            .map_or_else(Vec::new, |text| vec![Ok(StreamEvent::TextDelta(text))]),
+        Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => native_delta_text(&event)
+            .filter(|text| !text.is_empty())
+            .map_or_else(Vec::new, |text| vec![Ok(StreamEvent::ReasoningDelta(text))]),
+        Some("response.function_call_arguments.delta") => {
+            native_delta_text(&event)
+                .filter(|text| !text.is_empty())
+                .map_or_else(Vec::new, |text| {
+                    vec![Ok(StreamEvent::ToolCallDelta {
+                        index: native_index(&event),
+                        id: None,
+                        name: None,
+                        args_delta: text,
+                    })]
+                })
+        }
+        Some("response.output_item.added") => {
+            let item = event.get("item");
+            match item.and_then(|item| item.get("type")).and_then(Value::as_str) {
+                Some("function_call") => {
+                    vec![Ok(StreamEvent::ToolCallDelta {
+                        index: native_index(&event),
+                        id: native_str(item.and_then(|item| item.get("call_id")))
+                            .or_else(|| native_str(item.and_then(|item| item.get("id")))),
+                        name: native_str(item.and_then(|item| item.get("name"))),
+                        args_delta: native_str(item.and_then(|item| item.get("arguments"))).unwrap_or_default(),
+                    })]
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1021,5 +1427,297 @@ mod tests {
         assert!(captured.starts_with("POST /openai/v1/chat/completions"), "request: {captured}");
         assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer test-key-chat-429"));
         assert_eq!(server.captured_header("x-opencode-session").as_deref(), Some("ses_chat_429"));
+    }
+
+    /// Collect a parser result that must carry no `Err` entries.
+    fn parser_events(events: Vec<anyhow::Result<StreamEvent>>) -> Vec<StreamEvent> {
+        events
+            .into_iter()
+            .collect::<anyhow::Result<Vec<StreamEvent>>>()
+            .expect("parser yielded no error")
+    }
+
+    #[test]
+    fn anthropic_message_start_emits_raw_usage_and_non_data_lines_are_ignored() {
+        let events = parser_events(parse_anthropic_sse_line(
+            r#"data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":25,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}"#,
+        ));
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            StreamEvent::Usage(usage) => {
+                assert_eq!(usage["input_tokens"], json!(25));
+                assert_eq!(usage["output_tokens"], json!(1));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // `event:` lines only name the following payload; blank and
+        // comment lines carry nothing.
+        assert!(parse_anthropic_sse_line("event: message_start").is_empty());
+        assert!(parse_anthropic_sse_line("").is_empty());
+        assert!(parse_anthropic_sse_line(": keep-alive comment").is_empty());
+    }
+
+    #[test]
+    fn anthropic_block_deltas_map_text_thinking_and_tool_json_by_index() {
+        let mut events = Vec::new();
+        events.extend(parse_anthropic_sse_line(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        ));
+        events.extend(parse_anthropic_sse_line(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan "}}"#,
+        ));
+        events.extend(parse_anthropic_sse_line(
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        ));
+        events.extend(parse_anthropic_sse_line(
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello"}}"#,
+        ));
+        events.extend(parse_anthropic_sse_line(
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_01","name":"get_weather","input":{}}}"#,
+        ));
+        events.extend(parse_anthropic_sse_line(
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"location\":"}}"#,
+        ));
+        events.extend(parse_anthropic_sse_line(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"SF\\\"}\"}}",
+        ));
+        // Signature deltas carry no displayable text.
+        events.extend(parse_anthropic_sse_line(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}"#,
+        ));
+        let events = parser_events(events);
+        assert_eq!(events.len(), 5);
+        assert!(matches!(&events[0], StreamEvent::ReasoningDelta(text) if text == "Plan "));
+        assert!(matches!(&events[1], StreamEvent::TextDelta(text) if text == "Hello"));
+        match &events[2] {
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            } => {
+                assert_eq!(*index, 2);
+                assert_eq!(id.as_deref(), Some("toolu_01"));
+                assert_eq!(name.as_deref(), Some("get_weather"));
+                assert!(args_delta.is_empty(), "initial {{}} input carries no args: {args_delta}");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[3] {
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            } => {
+                assert_eq!(*index, 2);
+                assert_eq!(*id, None);
+                assert_eq!(*name, None);
+                assert_eq!(args_delta, "{\"location\":");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[4] {
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            } => {
+                assert_eq!(*index, 2);
+                assert_eq!(*id, None);
+                assert_eq!(*name, None);
+                assert_eq!(args_delta, "\"SF\"}");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anthropic_message_delta_emits_usage_then_done_and_message_stop_finishes() {
+        let events = parser_events(parse_anthropic_sse_line(
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":42}}"#,
+        ));
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            StreamEvent::Usage(usage) => assert_eq!(usage["output_tokens"], json!(42)),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(matches!(&events[1], StreamEvent::Done { finish_reason: Some(reason) } if reason == "tool_calls"));
+
+        let events = parser_events(parse_anthropic_sse_line(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":3}}"#,
+        ));
+        assert!(matches!(&events[1], StreamEvent::Done { finish_reason: Some(reason) } if reason == "stop"));
+
+        // No stop_reason yet: usage only, no `Done`.
+        let events = parser_events(parse_anthropic_sse_line(
+            r#"{"type":"message_delta","delta":{"stop_reason":null,"stop_sequence":null},"usage":{"output_tokens":7}}"#,
+        ));
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], StreamEvent::Usage(_)));
+
+        let events = parser_events(parse_anthropic_sse_line(r#"{"type":"message_stop"}"#));
+        assert!(matches!(&events[0], StreamEvent::Done { finish_reason: None }));
+
+        assert!(parse_anthropic_sse_line(r#"{"type":"ping"}"#).is_empty());
+        assert!(parse_anthropic_sse_line("event: ping\ndata: {\"type\":\"ping\"}").is_empty());
+        assert!(parse_anthropic_sse_line(r#"{"type":"content_block_stop","index":0}"#).is_empty());
+    }
+
+    #[test]
+    fn anthropic_error_and_malformed_payloads_are_single_errors() {
+        let mut events = parse_anthropic_sse_line(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#);
+        assert_eq!(events.len(), 1);
+        let message = format!("{:#}", events.pop().expect("one event").expect_err("error event"));
+        assert!(message.contains("overloaded_error"), "error: {message}");
+        assert!(message.contains("Overloaded"), "error: {message}");
+
+        let mut events = parse_anthropic_sse_line("data: {not json");
+        assert_eq!(events.len(), 1);
+        assert!(events.pop().expect("one event").is_err());
+    }
+
+    #[test]
+    fn responses_text_and_reasoning_deltas_map_to_text_and_reasoning() {
+        let mut events = Vec::new();
+        events.extend(parse_responses_sse_line(
+            r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hel","sequence_number":2}"#,
+        ));
+        events.extend(parse_responses_sse_line(
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"lo","sequence_number":3}"#,
+        ));
+        events.extend(parse_responses_sse_line(
+            r#"{"type":"response.reasoning_text.delta","item_id":"rs_1","output_index":0,"content_index":0,"delta":"thinking...","sequence_number":1}"#,
+        ));
+        events.extend(parse_responses_sse_line(
+            r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":" summary","sequence_number":4}"#,
+        ));
+        let events = parser_events(events);
+        assert_eq!(events.len(), 4);
+        assert!(matches!(&events[0], StreamEvent::TextDelta(text) if text == "Hel"));
+        assert!(matches!(&events[1], StreamEvent::TextDelta(text) if text == "lo"));
+        assert!(matches!(&events[2], StreamEvent::ReasoningDelta(text) if text == "thinking..."));
+        assert!(matches!(&events[3], StreamEvent::ReasoningDelta(text) if text == " summary"));
+    }
+
+    #[test]
+    fn responses_function_call_added_and_argument_deltas_stitch_by_output_index() {
+        let mut events = Vec::new();
+        events.extend(parse_responses_sse_line(
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_123","type":"function_call","call_id":"call_123","name":"get_weather","arguments":"","status":"in_progress"}}"#,
+        ));
+        events.extend(parse_responses_sse_line(
+            r#"{"type":"response.function_call_arguments.delta","item_id":"fc_123","output_index":1,"delta":"{\"location\":"}"#,
+        ));
+        events.extend(parse_responses_sse_line(
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_123\",\"output_index\":1,\"delta\":\"\\\"SF\\\"}\"}",
+        ));
+        let events = parser_events(events);
+        assert_eq!(events.len(), 3);
+        match &events[0] {
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            } => {
+                assert_eq!(*index, 1);
+                assert_eq!(id.as_deref(), Some("call_123"));
+                assert_eq!(name.as_deref(), Some("get_weather"));
+                assert!(args_delta.is_empty(), "added arguments start empty: {args_delta}");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[1] {
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            } => {
+                assert_eq!(*index, 1);
+                assert_eq!(*id, None);
+                assert_eq!(*name, None);
+                assert_eq!(args_delta, "{\"location\":");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[2] {
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            } => {
+                assert_eq!(*index, 1);
+                assert_eq!(*id, None);
+                assert_eq!(*name, None);
+                assert_eq!(args_delta, "\"SF\"}");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn responses_completed_emits_usage_then_done_stop_tool_calls_or_length() {
+        let events = parser_events(parse_responses_sse_line(
+            r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","model":"gpt-test","output":[{"type":"message","id":"msg_1"}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}"#,
+        ));
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            StreamEvent::Usage(usage) => assert_eq!(usage["total_tokens"], json!(15)),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(matches!(&events[1], StreamEvent::Done { finish_reason: Some(reason) } if reason == "stop"));
+
+        let events = parser_events(parse_responses_sse_line(
+            r#"{"type":"response.completed","response":{"id":"resp_2","status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{}"}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}"#,
+        ));
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[1], StreamEvent::Done { finish_reason: Some(reason) } if reason == "tool_calls"));
+
+        let events = parser_events(parse_responses_sse_line(
+            r#"{"type":"response.completed","response":{"id":"resp_3","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}"#,
+        ));
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], StreamEvent::Done { finish_reason: Some(reason) } if reason == "length"));
+    }
+
+    #[test]
+    fn responses_done_variants_are_ignored_and_errors_surface() {
+        // `*_done` payloads repeat the full text/arguments the deltas
+        // already carried; lifecycle and metadata events carry nothing.
+        for line in [
+            r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#,
+            r#"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"Hello"}"#,
+            r#"{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{}"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","content":[{"type":"output_text","text":"Hello"}]}}"#,
+            "event: response.output_text.delta",
+            "",
+        ] {
+            assert!(parse_responses_sse_line(line).is_empty(), "line: {line}");
+        }
+        assert!(matches!(
+            parser_events(parse_responses_sse_line("[DONE]")).as_slice(),
+            [StreamEvent::Done { finish_reason: None }]
+        ));
+
+        let mut events =
+            parse_responses_sse_line(r#"{"type":"error","code":"server_error","message":"boom","param":null,"sequence_number":9}"#);
+        assert_eq!(events.len(), 1);
+        let message = format!("{:#}", events.pop().expect("one event").expect_err("error event"));
+        assert!(message.contains("server_error"), "error: {message}");
+        assert!(message.contains("boom"), "error: {message}");
+
+        let mut events = parse_responses_sse_line(
+            r#"{"type":"response.failed","response":{"id":"resp_9","status":"failed","error":{"code":"rate_limit","message":"slow down"}}}"#,
+        );
+        assert_eq!(events.len(), 1);
+        assert!(events.pop().expect("one event").is_err());
+
+        let mut events = parse_responses_sse_line("data: {oops");
+        assert_eq!(events.len(), 1);
+        assert!(events.pop().expect("one event").is_err());
     }
 }

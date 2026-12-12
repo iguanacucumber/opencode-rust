@@ -1,0 +1,449 @@
+# Startup: blocking catalog refresh before bind
+
+Status: **proposal (docs only)**. No `src/` change in this document; code
+sketches in §5 are the intended diff, with `src/providers/mod.rs`
+`Registry.models` type change called out as the required spec change.
+
+Scope: `src/main.rs` `main()` (`src/main.rs:731-817`), `src/catalog.rs`
+`refresh`/`fetch_live_models` (`src/catalog.rs:446-469`), the
+`Registry` type (`src/providers/mod.rs:9-13`), and bench data in
+`docs/PERF.md` / `scripts/bench-release.sh`.
+
+## 1. Current flow
+
+`main()` (all line refs to the current tree):
+
+1. Init tracing, parse env/args (`OPENCODE_RUST_PORT`/`--port`, host,
+   directory), resolve DB path, `Db::open` (`src/main.rs:731-759`) —
+   local, fast.
+2. `providers::build_registry()` (`src/main.rs:761`,
+   `src/providers/mod.rs:434-444`): two env-constructed providers,
+   static `infos`, and `models = catalog::fallback_models()` — the
+   curated 3-model catalog (`src/catalog.rs:33-91`:
+   `muse-ember-1.1-free` + `deepseek-v4.1-flash` on `opencode-go`,
+   `meta/muse-ember-1.1:free` on `openrouter`).
+3. **Blocking live refresh** (`src/main.rs:762-765`):
+
+   ```rust
+   match tokio::time::timeout(Duration::from_secs(3),
+                              catalog::refresh(&registry.models)).await {
+       Ok(models) if !models.is_empty() => registry.models = models,
+       _ => {}
+   }
+   ```
+
+   `catalog::refresh` (`src/catalog.rs:460-469`) ignores its
+   `_existing` argument and calls `fetch_live_models`
+   (`src/catalog.rs:446-455`): build a **fresh** `reqwest::Client`
+   via `http_client()` (`src/main.rs:29-35`, 600 s client timeout),
+   `GET https://models.dev/api.json`, `error_for_status()`,
+   `.json::<Value>()` (parse the whole payload into a generic
+   `serde_json::Value` tree), then `parse_models_dev`
+   (`src/catalog.rs:290-308`) keeps only `opencode-go` +
+   `openrouter` and synthesizes `ModelInfo`s. On any error/empty,
+   `refresh` itself returns `fallback_models()`, so the `main` guard
+   only matters for the 3 s timeout arm (keep pre-refresh fallback).
+4. `registry.merge_config(&config::load(&directory).raw)`
+   (`src/main.rs:766`): upsert config provider infos + models on top
+   of live/fallback (`src/providers/mod.rs:574-584`). Order is an
+   invariant — the `build_registry_with_config` doc
+   (`src/providers/mod.rs:446-450`) warns config must be merged
+   *after* assigning refreshed models or the refresh overwrites it.
+5. `Arc::new(registry)`, `EventBus`, `Engine::new`, `AppState`
+   (incl. empty `models_json: OnceLock`, `src/main.rs:767-777`),
+   router build (`src/main.rs:779-811`).
+6. **Only now**: `TcpListener::bind(...).await?` (`src/main.rs:813`),
+   log "listening", `axum::serve` (`src/main.rs:814-815`).
+
+Consequences of the ordering:
+
+- Nothing is served during step 3 — not even `/api/info`, which needs
+  no catalog. Clients/harnesses polling the port get
+  `ECONNREFUSED` until `bind` runs. `scripts/bench-release.sh:93-106`
+  polls with `--max-time 2` every 50 ms for up to ~30 s.
+- The registry is immutable after step 4 (`Arc<Registry>`, `&mut self`
+  only used pre-`Arc`). That immutability is what makes the
+  `models_json: OnceLock<String>` fast path in `list_models`
+  (`src/main.rs:139-149`) safe today: serialize once on first
+  unfiltered request, serve forever. **Any background-swap design
+  must replace this cache discipline (§4, §5).**
+
+## 2. Measured cost
+
+- Release bench (`docs/PERF.md:156-163`, `scripts/bench-release.sh
+  --skip-build`, sha `6500c773…`): **startup 591 ms**
+  (launch → first OK `/api/info`; poll granularity adds ≤50 ms,
+  `bench-release.sh:89-113`), idle RSS 88,652 KiB, `/api/model`
+  415 models / 258,054-byte payload (round-4 probe,
+  `docs/PERF.md:111-116`), `/api/info` 0.15 ms avg.
+- Independent single-sample probe of the refresh URL on this host
+  (2026-12-12, `curl` write-out, fresh process):
+
+  | Point | Cumulative | Derived segment |
+  |---|---|---|
+  | DNS (`time_namelookup`) | 332 ms | DNS resolution |
+  | TCP connect (`time_connect`) | 378 ms | +46 ms |
+  | TLS done (`time_appconnect`) | 379 ms | +1 ms (sample) |
+  | TTFB (`time_starttransfer`) | 481 ms | +102 ms (server/CDN) |
+  | Total (`time_total`) | 734 ms | +253 ms (6,951,669-byte body) |
+
+  Payload verified: **6,951,669 bytes (~6.9 MB)**, 330 providers;
+  only `opencode-go` (49) + `openrouter` (366) = **415 models**
+  survive the filter — matching PERF. Single-sample and
+  CDN/cache-dependent (this download-only 734 ms already exceeds
+  the 591 ms whole-process bench on that run), which is itself the
+  point: the network segment varies run to run and dominates.
+- JSON parse: the 6.9 MB body is parsed into a generic `Value`
+  tree for **all 330 providers**, then ~99% is discarded by
+  `parse_models_dev`. Python's C JSON parser loads the same file
+  in ~81 ms (proxy only, not serde); serde_json release parse is
+  the same order (10² ms), plus per-model allocation in
+  `to_model_info`/`capabilities_for`/`variants_for`
+  (`src/catalog.rs:129-283`) for the retained 415. In a debug
+  (`opt-level 0`) build this is several× worse. Retained payload
+  (415 `ModelInfo`, 258 KiB serialized) is permanent RSS;
+  `docs/PERF.md:166-167` already flags "startup catalog parse
+  retention … revisit with lazy catalog loading".
+- Fresh `reqwest::Client` per refresh (`src/catalog.rs:447`):
+  rebuilds TLS/pool config each attempt; no connection reuse to
+  amortize (single GET anyway). Minor vs DNS+transfer, but the
+  background retry should reuse one client.
+
+Breakdown vs the 591 ms bench: local work (exec, tokio runtime,
+tracing, `Db::open`, fallback build, config load, router, bind) is
+the unmeasured minority; the refresh (DNS + TCP + TLS + TTFB +
+6.9 MB transfer + `Value` parse + 415-model synthesis) is the
+variable majority, capped at **3,000 ms** by the outer timeout
+(§3). Note the timeout only bites at await points; the synchronous
+parse/filter after `.json()` runs to completion inside the future.
+
+## 3. Risks
+
+| Risk | Mechanism | Impact |
+|---|---|---|
+| Offline/slow startup | DNS blackhole, captive portal, slow CDN, trickling body: `main` awaits up to the full 3 s before `bind` | Server unusable for 3 s although the 3-model fallback + config would serve immediately. Supervisors/readiness probes time out or retry-spawn. |
+| Stale catalog, permanently | Refresh is one-shot at startup; failure → fallback (3 models) for the life of the process. No retry, no periodic refresh, no disk cache. | A transient outage at boot silently degrades `/api/model`, default-model resolution, and generation until restart. Conversely a long-lived process never sees new/deprecated models or cost/limit changes. |
+| Slow-but-working > 3 s | Timeout drops the future mid-transfer; fallback kept | Worse than offline: wasted 3 s *and* stale catalog, even though the live catalog was seconds away. |
+| Peak memory churn | 6.9 MB text → full `Value` tree (several× expansion) for 330 providers, freed after filtering | Transient RSS/allocator arena retention on top of the retained 415-model catalog; matters for the low-memory goal (`docs/PERF.md:166-167`). |
+| Invariants that break under a naive background swap | (a) config-after-refresh ordering (`src/main.rs:766`, `src/providers/mod.rs:449-450`); (b) `OnceLock` `models_json` assumes immutable registry (`src/main.rs:45,141-143`) | (a) Installing raw `refresh()` output drops config-defined models ~0.5 s after boot. (b) Leaving `OnceLock` in place serves the fallback 3-model body forever after a swap. Both must be handled explicitly (§5). |
+
+Transient-semantics note for the fallback window: fallback ids
+(`muse-ember-1.1-free`, `deepseek-v4.1-flash`,
+`meta/muse-ember-1.1:free`) also exist in the live catalog, and
+fallback-first is `muse-ember-1.1-free`/`opencode-go`, so the
+default model (`Engine::default_model`, `src/session.rs:164-174`;
+`src/main.rs:165-171`) is stable across the swap. A config default
+pointing at a live-only model resolves to fallback-first during
+the window (or `503` in the generate path,
+`src/routes_misc.rs:3967-3976`) — acceptable for <1 s, and no
+worse than today's connection-refused window.
+
+## 4. Recommendation
+
+**Bind first, refresh in the background, serve fallback until ready.**
+
+1. Build registry from `fallback_models()` + synchronous
+   `merge_config` (local file IO only), build state/router,
+   **`TcpListener::bind`**, then `tokio::spawn` the refresh, then
+   `axum::serve`. Startup becomes network-independent and
+   deterministic; the socket's backlog accepts connections as soon
+   as `serve` starts.
+2. Spec change: `Registry.models: Vec<ModelInfo>` →
+   `RwLock<Vec<ModelInfo>>` (`std::sync`, since every accessor is
+   sync and guards are never held across `.await` — clones leave
+   the lock, see §5). The background task computes the new `Vec`
+   entirely off-lock (network + parse + config merge), then swaps
+   under the write lock. `merge_config` stays `&mut self`
+   startup-only (it also mutates `infos`); the refresh task uses
+   the pure `catalog::config_models` + `catalog::merge_models`
+   instead, preserving config-on-top ordering.
+3. `models_json: OnceLock<String>` → `Arc<RwLock<String>>`,
+   prebuilt at startup from fallback+config, **rebuilt and
+   replaced by the refresh task on install** (eager invalidation —
+   no lazy recompute races in `list_models`).
+4. Add `catalog::try_refresh() -> anyhow::Result<Vec<ModelInfo>>`
+   so the task can distinguish live success from fallback-on-error
+   (`refresh()` currently conflates them, `src/catalog.rs:460-469`)
+   and retry with backoff until first success. Raise the
+   background attempt timeout (e.g. 10 s): decoupled from startup,
+   a slow-but-working CDN should win over fallback-forever.
+5. Expected effect: online startup drops by the refresh duration
+   (typically ~0.5 s of the measured 591 ms; up to the full 3 s
+   worst case offline) to local-work-only, with collapsed
+   variance; offline startup becomes identical to online.
+
+## 5. Code sketch (exact intended diff, not applied)
+
+### 5.1 `src/providers/mod.rs` — `Registry.models` spec change
+
+```rust
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+pub struct Registry {
+    pub providers: Vec<Arc<dyn Provider>>,
+    pub infos: Vec<ProviderInfo>,
+    pub models: RwLock<Vec<ModelInfo>>, // was: Vec<ModelInfo>
+}
+```
+
+`build_registry` (`src/providers/mod.rs:434-444`):
+
+```rust
+Registry {
+    providers,
+    infos: provider_infos(),
+    models: RwLock::new(crate::catalog::fallback_models()),
+}
+```
+
+Accessors/installers on `impl Registry` (guards never held across
+an await; poison recovered exactly like the codebase's
+`lock().unwrap()` style):
+
+```rust
+fn models_read(&self) -> RwLockReadGuard<'_, Vec<ModelInfo>> {
+    self.models.read().unwrap_or_else(|e| e.into_inner())
+}
+fn models_write(&self) -> RwLockWriteGuard<'_, Vec<ModelInfo>> {
+    self.models.write().unwrap_or_else(|e| e.into_inner())
+}
+#[must_use] pub fn models_snapshot(&self) -> Vec<ModelInfo> { self.models_read().clone() }
+#[must_use] pub fn model_count(&self) -> usize { self.models_read().len() }
+#[must_use] pub fn first_model(&self) -> Option<ModelInfo> { self.models_read().first().cloned() }
+
+/// Atomically install a fully-built catalog (background refresh).
+/// Caller must build `models` off-lock (config already merged in).
+pub fn replace_models(&self, models: Vec<ModelInfo>) {
+    *self.models_write() = models;
+}
+```
+
+`merge_config` (startup-only; signature `&mut self` unchanged,
+only the models line changes, `src/providers/mod.rs:582-583`):
+
+```rust
+let extra = crate::catalog::config_models(cfg);
+let mut models = self.models_write();
+let cur = std::mem::take(&mut *models);
+*models = crate::catalog::merge_models(cur, extra);
+```
+
+`filtered_models` / `model` (`src/providers/mod.rs:590-611`) —
+bodies unchanged except the lock is taken first and the guard
+replaces `self.models`:
+
+```rust
+#[must_use]
+pub fn filtered_models(&self, types: &[String]) -> Vec<ModelInfo> {
+    let wanted = normalize_model_types(types);
+    let models = self.models_read();
+    if wanted.is_empty() { return models.clone(); }
+    let wanted: HashSet<String> = wanted.into_iter().collect();
+    models.iter()
+        .filter(|m| wanted.contains(&m.model_type.to_ascii_lowercase()))
+        .cloned().collect()
+}
+
+pub fn model(&self, provider_id: &str, model_id: &str) -> Option<ModelInfo> {
+    self.models_read().iter()
+        .find(|m| m.provider_id == provider_id
+               && (m.id == model_id || m.model_id == model_id))
+        .cloned()
+}
+```
+
+Callers of `.model()` / `.get()` / `.infos` need **no** change
+(`src/providers/mod.rs:665`, `src/session.rs:874-875`,
+`src/routes_misc.rs:3852,3890,3967`) — the lock is inside the
+method. Optional constructor `Registry::new(providers, infos,
+models)` to shrink the test literals in §6.
+
+### 5.2 `src/catalog.rs` — distinguish live success from fallback
+
+```rust
+/// Live fetch only; error/empty is Err (background refresh path).
+pub async fn try_refresh() -> anyhow::Result<Vec<ModelInfo>> {
+    let models = fetch_live_models().await?;
+    anyhow::ensure!(!models.is_empty(), "models.dev returned no supported models");
+    Ok(models)
+}
+
+/// Fallback-tolerant wrapper (existing callers/tests unchanged).
+pub async fn refresh(_existing: &[ModelInfo]) -> Vec<ModelInfo> {
+    match try_refresh().await {
+        Ok(models) => models,
+        Err(err) => {
+            tracing::warn!("models.dev refresh failed ({err}); using fallback catalog");
+            fallback_models()
+        }
+    }
+}
+```
+
+### 5.3 `src/main.rs` — bind first, spawn, cache invalidation
+
+`AppState` field (`src/main.rs:43-45`):
+
+```rust
+/// Pre-serialized full model list; rebuilt + replaced atomically
+/// with `registry.models` when the background refresh installs.
+pub models_json: Arc<std::sync::RwLock<String>>,
+```
+
+`list_models` fast path (`src/main.rs:139-149`) — drop
+`get_or_init`, read the prebuilt string; slow path uses a snapshot:
+
+```rust
+if types.is_empty() && dir == s.directory {
+    let body = s.models_json.read().unwrap_or_else(|e| e.into_inner()).clone();
+    return axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+}
+let mut models = if dir == s.directory {
+    s.registry.models_snapshot() // was: s.registry.models.clone()
+} else { /* unchanged */ };
+```
+
+`default_model` fallback (`src/main.rs:169`):
+`s.registry.first_model()` instead of `s.registry.models.first().cloned()`.
+
+`main()` tail — replaces `src/main.rs:761-766` and reorders
+bind/spawn/serve (`src/main.rs:813-815`):
+
+```rust
+let mut registry = providers::build_registry(); // fallback catalog
+registry.merge_config(&config::load(&directory).raw);
+let registry = Arc::new(registry);
+let bus = EventBus::new();
+let engine = Arc::new(session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
+let models_json = Arc::new(std::sync::RwLock::new(
+    serde_json::to_string(&json!({
+        "location": {"directory": directory},
+        "data": registry.models_snapshot()
+    })).unwrap_or_default(),
+));
+let state = AppState {
+    registry: registry.clone(), engine, bus, directory: directory.clone(),
+    models_json: models_json.clone(),
+    pty_hub: Arc::new(pty_ws::PtyHub::default()),
+};
+// ... router build unchanged ...
+let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
+// Socket is listening; serve fallback+config catalog immediately.
+spawn_catalog_refresh(registry.clone(), models_json.clone(), directory);
+tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());
+axum::serve(listener, app).await?;
+```
+
+Background task (new fn in `src/main.rs`):
+
+```rust
+fn spawn_catalog_refresh(
+    registry: Arc<Registry>,
+    models_json: Arc<std::sync::RwLock<String>>,
+    directory: String,
+) {
+    tokio::spawn(async move {
+        for attempt in 0..4 {
+            // Reload config per attempt so config-on-top stays fresh;
+            // pure Vec building happens entirely off-lock.
+            let cfg = config::load(&directory).raw;
+            let fetched = tokio::time::timeout(
+                std::time::Duration::from_secs(10), catalog::try_refresh()).await;
+            match fetched {
+                Ok(Ok(live)) => {
+                    let merged = catalog::merge_models(live, catalog::config_models(&cfg));
+                    let body = serde_json::to_string(&json!({
+                        "location": {"directory": directory},
+                        "data": merged
+                    })).unwrap_or_default();
+                    registry.replace_models(merged);
+                    // Cache invalidation: replace pre-serialized body.
+                    // (µs window where slow path is new / fast path old;
+                    // no representation is ever torn.)
+                    *models_json.write().unwrap_or_else(|e| e.into_inner()) = body;
+                    tracing::info!("catalog refreshed: {} models", registry.model_count());
+                    return;
+                }
+                Ok(Err(e)) => tracing::warn!("catalog refresh attempt {} failed: {e}", attempt + 1),
+                Err(_) => tracing::warn!("catalog refresh attempt {} timed out", attempt + 1),
+            }
+            if attempt < 3 {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            }
+        }
+        tracing::warn!("catalog refresh exhausted retries; serving fallback catalog");
+    });
+}
+```
+
+Lock discipline: no path holds `registry.models` while acquiring
+`models_json` (the task takes them sequentially, releasing each),
+so no lock-ordering deadlock; readers clone out from under a
+single read guard. `std` (not `tokio`) `RwLock` because all
+accessors are sync and contention is one writer per refresh.
+
+## 6. Migration checklist
+
+| Site | Change |
+|---|---|
+| `src/providers/mod.rs:9-13` | `models: Vec<ModelInfo>` → `RwLock<Vec<ModelInfo>>`; imports |
+| `src/providers/mod.rs:439-443` (`build_registry`) | wrap fallback in `RwLock::new` |
+| `src/providers/mod.rs:574-584` (`merge_config`) | write-lock + `mem::take` on guard (§5.1); signature unchanged |
+| `src/providers/mod.rs:590-611` (`filtered_models`, `model`) | read guard first (§5.1) |
+| `src/providers/mod.rs:741-771` (tests) | `registry.models.len()` → `registry.model_count()` |
+| `src/providers/mod.rs:931-935` (`fake_registry` test) | literal → `RwLock::new(vec![fake_model()])` or `Registry::new` |
+| `src/main.rs:45,141-143,775` | `OnceLock<String>` → `Arc<RwLock<String>>`, prebuilt (§5.3) |
+| `src/main.rs:151,169` | `models_snapshot()` / `first_model()` |
+| `src/main.rs:761-766` | delete blocking timeout block; sync fallback+config only |
+| `src/main.rs:813-815` | bind → spawn → serve (§5.3) |
+| `src/session.rs:170` (`Engine::default_model`) | `registry.first_model()` |
+| `src/session.rs:1294-1298,1468-1472` (test literals) | `models: RwLock::new(Vec::new())` |
+| `src/routes_misc.rs:2318` (code-mode `total`) | `s.registry.model_count()` |
+| `src/catalog.rs:457-469` | split `try_refresh` / `refresh` (§5.2); no other change |
+
+Unchanged call sites (lock hidden in methods): `Registry::model`
+in `src/session.rs:874`, `src/routes_misc.rs:3852,3967`,
+`src/providers/mod.rs:665` (`generate_text`); `Registry::get`,
+`infos` everywhere.
+
+## 7. Alternatives considered
+
+- **Shorten the timeout (3 s → 200 ms):** still blocks every
+  startup, and usually converts "slow" into "fallback forever"
+  (§3). Rejected.
+- **Lazy refresh on first `/api/model`:** first request pays
+  0.5–3 s, concurrent first-hits stampede, `/api/info` stays
+  blocked behind listener ordering anyway unless combined with
+  bind-first — at which point spawning is strictly simpler.
+  Rejected.
+- **Disk-cached last-good catalog (stale-while-revalidate):**
+  complementary phase 2 — persist the installed 415-model catalog
+  (or raw payload) and serve it before any network success, then
+  refresh in background. Fixes offline-permanent-fallback fully,
+  which bind-first+retry only mitigates. Worth doing after this
+  change; larger (path/invalidation/permissions) and not required
+  for the startup-latency fix.
+- **`arc-swap` / `Arc<[ModelInfo]>` snapshot:** cheaper clones
+  than `Vec` snapshot (415 × `ModelInfo` clones on the slow path
+  only; fast path unaffected). Revisit if `filtered_models`
+  profiling demands it; `RwLock<Vec>` keeps the diff minimal and
+  mechanical.
+
+## 8. Verification (acceptance for the implementing change)
+
+1. `scripts/bench-release.sh --skip-build`: `startup_ms` drops by
+   roughly the refresh duration and run-to-run variance collapses;
+   offline (models.dev unresolvable) startup ≈ online startup.
+2. Cold start: `GET /api/info` OK immediately after bind;
+   `GET /api/model` returns fallback+config models, then the full
+   415-model body after refresh (count + `models_json` body both
+   change — regression test for §3 cache invalidation).
+3. Config-defined model present both before and after the swap
+   (config-on-top invariant, §3).
+4. `cargo test` + clippy clean, incl. updated `Registry` literals;
+   a unit test for `replace_models` + `models_snapshot` visibility
+   and `merge_config` idempotence under the lock.
