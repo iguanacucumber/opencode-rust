@@ -1,7 +1,7 @@
 pub mod go;
 pub mod openrouter;
 
-use crate::types::{ModelInfo, Provider, ProviderInfo};
+use crate::types::{ChatMessage, ModelInfo, Provider, ProviderInfo, StreamEvent};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -611,9 +611,97 @@ impl Registry {
     }
 }
 
+/// Failure mode of [`generate_text`]. Field casing follows the wire
+/// `providerID`/`modelID` names the HTTP layer maps them back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(non_snake_case)]
+pub enum GenerateError {
+    /// No usable `provider/model` ref (empty, no `/`, or an empty side).
+    NoModel,
+    /// Ref parsed but no catalog model matches it on that provider.
+    ModelNotFound { providerID: String, modelID: String },
+    /// Provider call or stream failure.
+    Provider { providerID: String, message: String },
+}
+
+impl std::fmt::Display for GenerateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoModel => f.write_str("no model specified"),
+            Self::ModelNotFound { providerID, modelID } => write!(f, "model not found: {providerID}/{modelID}"),
+            Self::Provider { providerID, message } => write!(f, "provider {providerID} error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for GenerateError {}
+
+/// One-shot text generation against `registry`: parse `model_ref`
+/// (`provider/model`, split on the first `/` so model ids may contain
+/// slashes, as OpenRouter ids do), resolve it, run `stream_chat` with an
+/// optional system message plus the user `prompt`, and collect the reply.
+///
+/// Text deltas are concatenated; reasoning and tool-call deltas are
+/// ignored; the last `Usage` event wins (`Value::Null` when the provider
+/// reports none). The stream is drained to its end rather than stopping
+/// at the first `Done`: OpenAI-compatible providers emit the finish
+/// chunk before the final usage chunk. A stream-creation or stream-item
+/// error becomes [`GenerateError::Provider`]; a catalog model whose
+/// provider has no registered [`Provider`] impl does the same.
+pub async fn generate_text(
+    registry: &Registry,
+    model_ref: &str,
+    prompt: &str,
+    system: Option<&str>,
+) -> Result<(String, Value), GenerateError> {
+    let model_ref = model_ref.trim();
+    let Some((provider_id, model_id)) = model_ref.split_once('/') else {
+        return Err(GenerateError::NoModel);
+    };
+    let (provider_id, model_id) = (provider_id.trim(), model_id.trim());
+    if provider_id.is_empty() || model_id.is_empty() {
+        return Err(GenerateError::NoModel);
+    }
+    let Some(model) = registry.model(provider_id, model_id) else {
+        return Err(GenerateError::ModelNotFound {
+            providerID: provider_id.to_owned(),
+            modelID: model_id.to_owned(),
+        });
+    };
+    let provider_error = |message: String| GenerateError::Provider {
+        providerID: provider_id.to_owned(),
+        message,
+    };
+    let Some(provider) = registry.get(provider_id) else {
+        return Err(provider_error(format!("provider not registered: {provider_id}")));
+    };
+    let mut messages = Vec::new();
+    if let Some(system) = system.filter(|system| !system.is_empty()) {
+        messages.push(ChatMessage::text("system", system.to_owned()));
+    }
+    messages.push(ChatMessage::text("user", prompt.to_owned()));
+    let mut stream = provider
+        .stream_chat(&model, &messages, &[], "generate")
+        .await
+        .map_err(|e| provider_error(e.to_string()))?;
+    use futures_util::StreamExt;
+    let mut text = String::new();
+    let mut usage = Value::Null;
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(StreamEvent::TextDelta(delta)) => text.push_str(&delta),
+            Ok(StreamEvent::Usage(u)) => usage = u,
+            Ok(_) => {}
+            Err(e) => return Err(provider_error(e.to_string())),
+        }
+    }
+    Ok((text, usage))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{BoxStream, ToolDef};
     use serde_json::json;
 
     fn custom_cfg() -> Value {
@@ -770,5 +858,568 @@ mod tests {
         // Explicit `limited` wins over `status`.
         assert_eq!(limits["go"]["monthly"], json!({"percent": 50, "limited": false, "resetsAt": 0}));
         assert_eq!(limits["budgets"], json!([]));
+    }
+
+    /// Canned-stream provider for `generate_text` tests: no network, no
+    /// credentials. Records the `(role, text)` of every message it is
+    /// handed so tests can pin system/user assembly.
+    struct FakeProvider {
+        events: Vec<StreamEvent>,
+        stream_err: bool,
+        seen: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Provider for FakeProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        fn stream_chat<'a>(
+            &'a self,
+            _model: &'a ModelInfo,
+            messages: &'a [ChatMessage],
+            _tools: &'a [ToolDef],
+            _session_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
+            if let Ok(mut seen) = self.seen.lock() {
+                for message in messages {
+                    seen.push((
+                        message.role.clone(),
+                        message.content.as_ref().and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    ));
+                }
+            }
+            let items: Vec<anyhow::Result<StreamEvent>> = if self.stream_err {
+                vec![Err(anyhow::anyhow!("boom"))]
+            } else {
+                self.events.iter().cloned().map(Ok).collect()
+            };
+            Box::pin(async move {
+                use futures_util::StreamExt as _;
+                Ok(futures_util::stream::iter(items).boxed())
+            })
+        }
+    }
+
+    fn fake_model() -> ModelInfo {
+        ModelInfo {
+            id: "anthropic/claude-test".into(),
+            model_id: "anthropic/claude-test".into(),
+            provider_id: "fake".into(),
+            model_type: "chat".into(),
+            family: None,
+            name: "Fake Claude".into(),
+            package: None,
+            settings: json!({}),
+            headers: BTreeMap::new(),
+            capabilities: json!({}),
+            variants: vec![],
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: None,
+        }
+    }
+
+    fn fake_registry(events: Vec<StreamEvent>, stream_err: bool) -> (Registry, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            events,
+            stream_err,
+            seen: Arc::clone(&seen),
+        };
+        let registry = Registry {
+            providers: vec![Arc::new(provider)],
+            infos: vec![],
+            models: vec![fake_model()],
+        };
+        (registry, seen)
+    }
+
+    #[tokio::test]
+    async fn generate_text_concatenates_text_deltas_and_returns_last_usage() {
+        // `Done` precedes `Usage` here on purpose: real
+        // OpenAI-compatible streams send the finish chunk before the
+        // final usage chunk, and `generate_text` drains to stream end.
+        let (registry, seen) = fake_registry(
+            vec![
+                StreamEvent::TextDelta("Hel".into()),
+                StreamEvent::ReasoningDelta("secret reasoning".into()),
+                StreamEvent::TextDelta("lo".into()),
+                StreamEvent::Done {
+                    finish_reason: Some("stop".into()),
+                },
+                StreamEvent::Usage(json!({"promptTokens": 3, "completionTokens": 2})),
+            ],
+            false,
+        );
+
+        let (text, usage) = generate_text(&registry, "fake/anthropic/claude-test", "Say hi", Some("Be terse"))
+            .await
+            .expect("generate_text succeeds");
+
+        assert_eq!(text, "Hello");
+        assert_eq!(usage, json!({"promptTokens": 3, "completionTokens": 2}));
+        let seen = seen.lock().expect("seen lock");
+        assert_eq!(
+            *seen,
+            vec![
+                ("system".to_string(), "Be terse".to_string()),
+                ("user".to_string(), "Say hi".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_text_unknown_model_is_model_not_found() {
+        let (registry, _) = fake_registry(vec![], false);
+
+        // Remainder after the first `/` is the model id, slashes included.
+        assert_eq!(
+            generate_text(&registry, "fake/anthropic/unknown", "hi", None).await,
+            Err(GenerateError::ModelNotFound {
+                providerID: "fake".into(),
+                modelID: "anthropic/unknown".into(),
+            })
+        );
+        assert_eq!(
+            generate_text(&registry, "nope/anthropic/claude-test", "hi", None).await,
+            Err(GenerateError::ModelNotFound {
+                providerID: "nope".into(),
+                modelID: "anthropic/claude-test".into(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_text_empty_ref_is_no_model() {
+        let (registry, _) = fake_registry(vec![], false);
+        for model_ref in ["", "   ", "noslash", "fake/", "/anthropic/claude-test"] {
+            assert_eq!(
+                generate_text(&registry, model_ref, "hi", None).await,
+                Err(GenerateError::NoModel),
+                "ref {model_ref:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_text_stream_error_is_provider_error() {
+        let (registry, _) = fake_registry(vec![], true);
+        let err = generate_text(&registry, "fake/anthropic/claude-test", "hi", None)
+            .await
+            .expect_err("stream error surfaces");
+        assert_eq!(
+            err,
+            GenerateError::Provider {
+                providerID: "fake".into(),
+                message: "boom".into(),
+            }
+        );
+    }
+}
+
+// --- OpenRouter live model list (`GET /v1/models`) ---
+//
+// Mapping decisions (mirroring the curated openrouter entries in
+// `catalog::fallback_models` / `parse_models_dev`, so live and
+// models.dev models are interchangeable):
+//
+// - Provider-wide constants on every model: `provider_id` "openrouter",
+//   `package` `@opencode/ai/providers/openrouter`, `settings`
+//   `{"baseURL": "https://openrouter.ai/api/v1"}`, and the
+//   `HTTP-Referer` / `X-Title` headers. `model_type` is always "chat"
+//   (every live entry generates text); `family` is `None` (the id's
+//   vendor prefix is not a family) and `variants` is empty (no effort
+//   values are invented).
+// - `id`/`model_id` come from `id` (entries without a non-empty string
+//   id are skipped); `name` falls back to the id. `data` order is
+//   preserved; a bare top-level array is also accepted.
+// - `pricing.prompt`/`pricing.completion` are per-token prices
+//   (decimal strings in the live payload; JSON numbers tolerated).
+//   Converted to the catalog's per-million convention (`input`/
+//   `output`) by multiplying by 1e6 and rounding to 6 decimal places
+//   (hides binary-float artifacts: 0.0000004/token -> 0.4, not
+//   0.39999999999999997). A side that is missing, unparseable, or
+//   negative is omitted; no parseable side means `cost: None`. Other
+//   pricing keys (cache reads/writes, request, web search, overrides)
+//   are ignored.
+// - `limit` is `{"context": context_length}` only — no `output` limit
+//   is invented from `top_provider`. Missing/invalid `context_length`
+//   (number or numeric string) means `limit: None`.
+// - `capabilities.tools` is always present and means exactly
+//   "`supported_parameters` contains \"tools\"" (false when the field
+//   is absent or not an array). `capabilities.input`/`output` split
+//   `architecture.modality` on `->` then `+` (falling back to the
+//   `input_modalities`/`output_modalities` arrays) and are omitted
+//   when not derivable. No `temperature`/`reasoning` capabilities are
+//   synthesized: presence in `supported_parameters` is not a reliable
+//   boolean for those on the live payload.
+
+const OPENROUTER_PACKAGE: &str = "@opencode/ai/providers/openrouter";
+const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+/// Per-token price -> per-million price as `f64`, rounded to 6 decimal
+/// places. Rejects missing, unparseable, non-finite, and negative input.
+fn openrouter_per_million(raw: Option<&Value>) -> Option<f64> {
+    let per_token = match raw? {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse().ok()?,
+        _ => return None,
+    };
+    if !per_token.is_finite() || per_token < 0.0 {
+        return None;
+    }
+    let rounded = (per_token * 1_000_000.0 * 1_000_000.0).round() / 1_000_000.0;
+    Some(if rounded == 0.0 { 0.0 } else { rounded })
+}
+
+fn openrouter_cost(raw: &Value) -> Option<Value> {
+    let pricing = raw.get("pricing")?;
+    let mut cost = serde_json::Map::new();
+    if let Some(input) = openrouter_per_million(pricing.get("prompt")) {
+        cost.insert("input".into(), serde_json::json!(input));
+    }
+    if let Some(output) = openrouter_per_million(pricing.get("completion")) {
+        cost.insert("output".into(), serde_json::json!(output));
+    }
+    if cost.is_empty() { None } else { Some(Value::Object(cost)) }
+}
+
+fn f64_to_u64(value: f64) -> Option<u64> {
+    if value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= u64::MAX as f64 {
+        Some(value as u64)
+    } else {
+        None
+    }
+}
+
+/// `context_length` as a non-negative integer (JSON number or numeric
+/// string).
+fn openrouter_context_length(raw: Option<&Value>) -> Option<u64> {
+    match raw? {
+        Value::Number(number) => number.as_u64().or_else(|| number.as_f64().and_then(f64_to_u64)),
+        Value::String(text) => {
+            let text = text.trim();
+            text.parse::<u64>().ok().or_else(|| text.parse::<f64>().ok().and_then(f64_to_u64))
+        }
+        _ => None,
+    }
+}
+
+/// Deduplicated, lowercased, non-empty string list from a modality
+/// side (`"text+image"`) or a string array value.
+fn modality_side_values(values: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for value in values {
+        let value = value.trim().to_ascii_lowercase();
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn string_array_values(value: Option<&Value>) -> Vec<String> {
+    let items = value.and_then(Value::as_array);
+    items.map_or_else(Vec::new, |items| {
+        modality_side_values(items.iter().filter_map(|item| item.as_str().map(ToOwned::to_owned)))
+    })
+}
+
+/// `(input, output)` modalities from `architecture.modality`
+/// (`"text+image->text"`), falling back per side to
+/// `architecture.input_modalities` / `output_modalities`.
+fn openrouter_modalities(raw: &Value) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let architecture = raw.get("architecture");
+    let mut input = None;
+    let mut output = None;
+    if let Some(modality) = architecture.and_then(|arch| arch.get("modality")).and_then(Value::as_str) {
+        if let Some((input_side, output_side)) = modality.split_once("->") {
+            let input_values = modality_side_values(input_side.split('+').map(ToOwned::to_owned));
+            if !input_values.is_empty() {
+                input = Some(input_values);
+            }
+            let output_values = modality_side_values(output_side.split('+').map(ToOwned::to_owned));
+            if !output_values.is_empty() {
+                output = Some(output_values);
+            }
+        }
+    }
+    if input.is_none() {
+        let values = string_array_values(architecture.and_then(|arch| arch.get("input_modalities")));
+        if !values.is_empty() {
+            input = Some(values);
+        }
+    }
+    if output.is_none() {
+        let values = string_array_values(architecture.and_then(|arch| arch.get("output_modalities")));
+        if !values.is_empty() {
+            output = Some(values);
+        }
+    }
+    (input, output)
+}
+
+fn openrouter_capabilities(raw: &Value) -> Value {
+    let tools = raw
+        .get("supported_parameters")
+        .and_then(Value::as_array)
+        .is_some_and(|params| params.iter().any(|param| param.as_str() == Some("tools")));
+    let mut capabilities = serde_json::Map::new();
+    capabilities.insert("tools".into(), serde_json::json!(tools));
+    let (input, output) = openrouter_modalities(raw);
+    if let Some(input) = input {
+        capabilities.insert("input".into(), serde_json::json!(input));
+    }
+    if let Some(output) = output {
+        capabilities.insert("output".into(), serde_json::json!(output));
+    }
+    Value::Object(capabilities)
+}
+
+/// Parse an OpenRouter `GET /v1/models` response (`{"data": [...]}`,
+/// a bare array is also accepted) into catalog [`ModelInfo`]s. Pure:
+/// malformed entries are skipped, missing fields become `None` /
+/// fallbacks per the mapping notes above; this never panics.
+#[must_use]
+pub fn parse_openrouter_models(v: &Value) -> Vec<ModelInfo> {
+    let entries: &[Value] = if let Some(data) = v.get("data").and_then(Value::as_array) {
+        data.as_slice()
+    } else if let Value::Array(items) = v {
+        items.as_slice()
+    } else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for raw in entries {
+        if !raw.is_object() {
+            continue;
+        }
+        let Some(id) = raw
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            continue;
+        };
+        let name = raw
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| id.clone(), ToOwned::to_owned);
+        models.push(ModelInfo {
+            id: id.clone(),
+            model_id: id,
+            provider_id: "openrouter".into(),
+            model_type: "chat".into(),
+            family: None,
+            name,
+            package: Some(OPENROUTER_PACKAGE.into()),
+            settings: serde_json::json!({"baseURL": OPENROUTER_BASE_URL}),
+            headers: BTreeMap::from([
+                ("HTTP-Referer".into(), "https://opencode.ai/".into()),
+                ("X-Title".into(), "opencode".into()),
+            ]),
+            capabilities: openrouter_capabilities(raw),
+            variants: vec![],
+            cost: openrouter_cost(raw),
+            limit: openrouter_context_length(raw.get("context_length")).map(|context| serde_json::json!({"context": context})),
+            enabled: true,
+            status: Some("active".into()),
+        });
+    }
+    models
+}
+
+/// Fetch `GET {base}/models` from OpenRouter (a `base` already ending
+/// in `/models` is used as-is; an empty `base` falls back to
+/// `https://openrouter.ai/api/v1`) and parse it with
+/// [`parse_openrouter_models`]. Sends the `HTTP-Referer`/`X-Title`
+/// headers the chat provider uses, plus a bearer `Authorization` only
+/// when `key` is a non-blank `Some` — the model list is public, so a
+/// missing key is not an error here (unlike chat completions). The
+/// `base` only selects the request URL: returned models always carry
+/// the canonical baseURL from [`parse_openrouter_models`].
+pub async fn fetch_openrouter_models_live(client: &reqwest::Client, base: &str, key: Option<&str>) -> anyhow::Result<Vec<ModelInfo>> {
+    use anyhow::Context as _;
+
+    let trimmed = base.trim().trim_end_matches('/');
+    let base = if trimmed.is_empty() { OPENROUTER_BASE_URL } else { trimmed };
+    let url = if base.ends_with("/models") {
+        base.to_owned()
+    } else {
+        format!("{base}/models")
+    };
+    let mut request = client
+        .get(&url)
+        .header("HTTP-Referer", "https://opencode.ai/")
+        .header("X-Title", "opencode");
+    if let Some(key) = key.map(|key| key.trim()).filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("fetch openrouter models from {url}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = match response.text().await {
+            Ok(text) => text,
+            Err(error) => format!("<failed to read openrouter models error body: {error}>"),
+        };
+        let text: String = text.chars().take(512).collect();
+        anyhow::bail!("openrouter models {status}: {text}");
+    }
+    let value = response
+        .json::<Value>()
+        .await
+        .with_context(|| format!("parse openrouter models response from {url}"))?;
+    Ok(parse_openrouter_models(&value))
+}
+
+#[cfg(test)]
+mod openrouter_models_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Two-model OpenRouter `GET /v1/models` fixture: one fully
+    /// populated, one with every optional field missing.
+    fn openrouter_fixture() -> Value {
+        json!({
+            "data": [
+                {
+                    "id": "anthropic/claude-test",
+                    "name": "Claude Test",
+                    "context_length": 200000,
+                    "pricing": {"prompt": "0.000003", "completion": "0.000015", "web_search": "0.01"},
+                    "architecture": {"modality": "text+image->text"},
+                    "supported_parameters": ["temperature", "tools", "tool_choice"]
+                },
+                {"id": "vendor/minimal-model"}
+            ]
+        })
+    }
+
+    #[test]
+    fn parse_openrouter_models_maps_full_and_minimal_models() {
+        let models = parse_openrouter_models(&openrouter_fixture());
+        assert_eq!(models.len(), 2);
+
+        let full = &models[0];
+        assert_eq!(full.id, "anthropic/claude-test");
+        assert_eq!(full.model_id, "anthropic/claude-test");
+        assert_eq!(full.provider_id, "openrouter");
+        assert_eq!(full.model_type, "chat");
+        assert_eq!(full.family, None);
+        assert_eq!(full.name, "Claude Test");
+        assert_eq!(full.package.as_deref(), Some("@opencode/ai/providers/openrouter"));
+        assert_eq!(full.settings, json!({"baseURL": "https://openrouter.ai/api/v1"}));
+        assert_eq!(full.headers.get("HTTP-Referer").map(String::as_str), Some("https://opencode.ai/"));
+        assert_eq!(full.headers.get("X-Title").map(String::as_str), Some("opencode"));
+        // Per-token strings -> per-million f64: 0.000003 * 1e6, 0.000015 * 1e6.
+        assert_eq!(full.cost, Some(json!({"input": 3.0, "output": 15.0})));
+        assert_eq!(full.limit, Some(json!({"context": 200000})));
+        assert_eq!(
+            full.capabilities,
+            json!({"tools": true, "input": ["text", "image"], "output": ["text"]})
+        );
+        assert!(full.variants.is_empty());
+        assert!(full.enabled);
+        assert_eq!(full.status.as_deref(), Some("active"));
+
+        // Missing name/context/pricing/architecture/supported_parameters
+        // are tolerated: name falls back to the id, cost/limit are None,
+        // and tools is explicitly false.
+        let minimal = &models[1];
+        assert_eq!(minimal.id, "vendor/minimal-model");
+        assert_eq!(minimal.provider_id, "openrouter");
+        assert_eq!(minimal.name, "vendor/minimal-model");
+        assert_eq!(minimal.package.as_deref(), Some("@opencode/ai/providers/openrouter"));
+        assert_eq!(minimal.settings, json!({"baseURL": "https://openrouter.ai/api/v1"}));
+        assert_eq!(minimal.cost, None);
+        assert_eq!(minimal.limit, None);
+        assert_eq!(minimal.capabilities, json!({"tools": false}));
+        assert!(minimal.enabled);
+        assert_eq!(minimal.status.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn parse_openrouter_models_partial_pricing_and_numeric_forms() {
+        let models = parse_openrouter_models(&json!({
+            "data": [
+                {
+                    "id": "vendor/cache-priced",
+                    "context_length": "128000",
+                    "pricing": {"prompt": "0.0000004"},
+                    "architecture": {"input_modalities": ["text", "audio"], "output_modalities": ["text"]},
+                    "supported_parameters": ["temperature"]
+                },
+                {
+                    "id": "vendor/numeric",
+                    "pricing": {"prompt": 0.000002, "completion": 0.000008}
+                }
+            ]
+        }));
+        assert_eq!(models.len(), 2);
+
+        // Only the prompt side parses: cost carries just `input`, the
+        // 0.4/product float artifact is rounded away, a numeric-string
+        // context_length is accepted, and modalities fall back to the
+        // array fields. No "tools" parameter means tools: false.
+        let cache_priced = &models[0];
+        assert_eq!(cache_priced.cost, Some(json!({"input": 0.4})));
+        assert_eq!(cache_priced.limit, Some(json!({"context": 128000})));
+        assert_eq!(
+            cache_priced.capabilities,
+            json!({"tools": false, "input": ["text", "audio"], "output": ["text"]})
+        );
+
+        // JSON-number prices (not just decimal strings) convert the same way.
+        assert_eq!(models[1].cost, Some(json!({"input": 2.0, "output": 8.0})));
+    }
+
+    #[test]
+    fn parse_openrouter_models_tolerates_missing_and_malformed() {
+        for malformed in [
+            Value::Null,
+            json!(42),
+            json!("nope"),
+            json!({}),
+            json!({"data": {}}),
+            json!({"data": "nope"}),
+            json!({"data": []}),
+        ] {
+            assert!(parse_openrouter_models(&malformed).is_empty(), "input: {malformed}");
+        }
+
+        // Non-object entries and entries without a usable id are
+        // skipped; bad pricing sides and a non-array
+        // supported_parameters degrade to None/false, never a panic.
+        let models = parse_openrouter_models(&json!({
+            "data": [
+                null,
+                42,
+                {"name": "No id"},
+                {"id": ""},
+                {
+                    "id": "vendor/ok",
+                    "pricing": {"prompt": "bogus", "completion": -1},
+                    "supported_parameters": "tools"
+                }
+            ]
+        }));
+        assert_eq!(models.len(), 1);
+        let ok = &models[0];
+        assert_eq!(ok.id, "vendor/ok");
+        assert_eq!(ok.cost, None);
+        assert_eq!(ok.limit, None);
+        assert_eq!(ok.capabilities, json!({"tools": false}));
+
+        // A bare top-level array (no `data` envelope) is also accepted.
+        let bare = parse_openrouter_models(&json!([{"id": "a/b", "name": "Bare"}]));
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].name, "Bare");
     }
 }

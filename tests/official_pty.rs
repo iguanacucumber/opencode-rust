@@ -405,6 +405,159 @@ fn pty_crud_shape_stubs() {
     assert_eq!(status, 204, "DELETE {path} body: {body}");
 }
 
+// --- /api/pty HTTP surface, granular (round 4) ---
+//
+// Granted cases split out of `pty_crud_shape_stubs` above. Upstream
+// shapes are cited inline; where the stateless stubs in `routes_misc.rs`
+// diverge from upstream the verified stub shape is asserted and the
+// divergence flagged — flip those assertions when the hub wiring in
+// docs/r4-pty-notes.md (item 2) lands. WS frame behaviour stays in the
+// ignored cases below.
+
+/// Create echoes command/args/cwd/title under a located `data` wrapper,
+/// with a fresh `pty_...` id and `status: "running"`
+/// (pty-transport.test.ts:36 create; fetch.test.ts POST /api/pty ->
+/// `{data: {id}}`). `pid: 0` is the stub: the HTTP plane spawns nothing.
+#[test]
+fn pty_create_shape_fields_echo_command_cwd_args_title() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+
+    let create = format!("{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"sleep 30\"],\"cwd\":\"{dir}\",\"title\":\"term\"}}");
+    let (status, body) = http_post(server.port, "/api/pty", &create);
+    assert_eq!(status, 200, "POST /api/pty body: {body}");
+    let id = extract_field(&body, "id");
+    assert!(id.starts_with("pty_"), "pty id prefix: {id}");
+    assert_contains(&body, "\"data\":{", "pty create located data wrapper");
+    assert_contains(
+        &body,
+        &format!("\"location\":{{\"directory\":\"{dir}\"}}"),
+        "pty create location wrapper",
+    );
+    assert_contains(&body, "\"command\":\"/bin/sh\"", "pty create command echo");
+    assert_contains(&body, "\"args\":[\"-c\",\"sleep 30\"]", "pty create args echo");
+    assert_contains(&body, &format!("\"cwd\":\"{dir}\""), "pty create cwd echo");
+    assert_contains(&body, "\"title\":\"term\"", "pty create title echo");
+    assert_contains(&body, "\"status\":\"running\"", "pty create status");
+    assert_contains(&body, "\"pid\":0", "pty create pid stub");
+}
+
+/// Defaults: an empty create body echoes `title: "pty"`, `command: ""`,
+/// `args: []`, and the server directory as cwd (routes_misc `pty_create`
+/// fallbacks), and successive creates mint distinct ids.
+#[test]
+fn pty_create_defaults_and_distinct_ids() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+
+    let (status, body) = http_post(server.port, "/api/pty", "{}");
+    assert_eq!(status, 200, "POST /api/pty defaults body: {body}");
+    let first = extract_field(&body, "id");
+    assert!(first.starts_with("pty_"), "pty default id prefix: {first}");
+    assert_contains(&body, "\"title\":\"pty\"", "pty create default title");
+    assert_contains(&body, "\"command\":\"\"", "pty create default command");
+    assert_contains(&body, "\"args\":[]", "pty create default args");
+    assert_contains(&body, &format!("\"cwd\":\"{dir}\""), "pty create default cwd is server directory");
+    assert_contains(&body, "\"status\":\"running\"", "pty create default status");
+
+    let (status, body) = http_post(server.port, "/api/pty", "{}");
+    assert_eq!(status, 200, "POST /api/pty second body: {body}");
+    let second = extract_field(&body, "id");
+    assert_ne!(first, second, "successive pty creates must mint distinct ids");
+}
+
+/// List after create. Upstream lists live terminals, so the created id
+/// should appear here; the local `list_pty` stub is stateless and always
+/// answers `data: []` (divergence flagged — flip to contains-created
+/// when hub-backed listing lands).
+#[test]
+fn pty_list_shape_after_create_stub_retains_nothing() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+
+    let (status, body) = http_get(server.port, "/api/pty");
+    assert_eq!(status, 200, "GET /api/pty before create body: {body}");
+    assert_contains(&body, "\"data\":[]", "pty list before create");
+
+    let create = format!("{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"sleep 30\"],\"cwd\":\"{dir}\"}}");
+    let (status, body) = http_post(server.port, "/api/pty", &create);
+    assert_eq!(status, 200, "POST /api/pty body: {body}");
+    let id = extract_field(&body, "id");
+    assert!(id.starts_with("pty_"), "pty id prefix: {id}");
+
+    let (status, body) = http_get(server.port, "/api/pty");
+    assert_eq!(status, 200, "GET /api/pty after create body: {body}");
+    assert_contains(&body, "\"location\"", "pty list location wrapper");
+    assert_contains(
+        &body,
+        "\"data\":[]",
+        "pty list stub after create (upstream would contain the created id)",
+    );
+}
+
+/// Connect-token shape: located `{ticket: "ticket_...", expires_in: 300}`
+/// (fetch.test.ts POST /api/pty/{id}/connect-token -> `{data: {ticket}}`;
+/// pty-transport.test.ts:50 consumes `token.data.ticket`). The stub mints
+/// without storing, so no consumption is asserted here — that needs the
+/// WS connect route (ignored cases below). Successive mints differ.
+#[test]
+fn pty_connect_token_shape() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+
+    let create = format!("{{\"command\":\"/bin/sh\",\"cwd\":\"{dir}\"}}");
+    let (status, body) = http_post(server.port, "/api/pty", &create);
+    assert_eq!(status, 200, "POST /api/pty body: {body}");
+    let id = extract_field(&body, "id");
+
+    let token_path = format!("/api/pty/{id}/connect-token");
+    let (status, body) = http_post(server.port, &token_path, "{}");
+    assert_eq!(status, 200, "POST {token_path} body: {body}");
+    let ticket = extract_field(&body, "ticket");
+    assert!(ticket.starts_with("ticket_"), "ticket prefix: {ticket}");
+    assert_contains(&body, "\"expires_in\":300", "pty connect-token expires_in");
+    assert_contains(&body, "\"location\"", "pty connect-token location wrapper");
+
+    let (status, body) = http_post(server.port, &token_path, "{}");
+    assert_eq!(status, 200, "POST {token_path} again body: {body}");
+    let second = extract_field(&body, "ticket");
+    assert_ne!(ticket, second, "successive connect-tokens must differ");
+}
+
+/// Delete-then-get. DELETE is a bare 204. Upstream, a gone terminal's
+/// get errors: pty-transport.test.ts:176 expects the client get to
+/// reject once the terminal is killed, and workerd.test.ts:340 pins
+/// `Pty.NotFoundError` for an unknown id (a still-registered exited
+/// terminal instead GETs 200 "exited", pty-transport.test.ts:114). The
+/// stub `pty_get` synthesizes 200 "exited" for any id — deleted or
+/// never-created alike — so that verified shape is asserted here and
+/// the 404 divergence flagged.
+#[test]
+fn pty_delete_then_get_stub_shape() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+
+    let create = format!("{{\"command\":\"/bin/sh\",\"cwd\":\"{dir}\"}}");
+    let (status, body) = http_post(server.port, "/api/pty", &create);
+    assert_eq!(status, 200, "POST /api/pty body: {body}");
+    let id = extract_field(&body, "id");
+
+    let path = format!("/api/pty/{id}");
+    let (status, body) = http_delete(server.port, &path);
+    assert_eq!(status, 204, "DELETE {path} body: {body}");
+
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after delete (stub) body: {body}");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "pty get after delete id echo");
+    assert_contains(&body, "\"status\":\"exited\"", "pty get after delete status stub");
+
+    let missing = "/api/pty/pty_doesnotexist";
+    let (status, body) = http_get(server.port, missing);
+    assert_eq!(status, 200, "GET {missing} (stub) body: {body}");
+    assert_contains(&body, "\"id\":\"pty_doesnotexist\"", "pty get unknown id echo");
+    assert_contains(&body, "\"status\":\"exited\"", "pty get unknown status stub");
+}
+
 // --- /api/shell routes (shell-machine-cwd.test.ts) ---
 
 /// Upstream `shell-machine-cwd.test.ts:40-54` creates a shell in a plain
@@ -445,7 +598,9 @@ fn shell_routes_shapes() {
     // real spawn is async: poll until exited
     let mut body = body;
     for _ in 0..30 {
-        if body.contains("\"status\":\"exited\"") { break; }
+        if body.contains("\"status\":\"exited\"") {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(100));
         let (_, b) = http_get(server.port, &path);
         body = b;

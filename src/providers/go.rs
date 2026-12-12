@@ -437,6 +437,9 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     fn model_with(settings: Value, headers: BTreeMap<String, String>) -> ModelInfo {
         ModelInfo {
@@ -809,5 +812,214 @@ mod tests {
         assert!(body.get("api").is_none());
         assert!(body.get("package").is_none());
         assert!(body.get("nativeApi").is_none());
+    }
+
+    /// One-shot fake HTTP server on an ephemeral port: captures the
+    /// raw request (before responding, so assertions after the client
+    /// call see it) and replies with a canned status/body.
+    struct FakeServer {
+        base_url: String,
+        captured_request: Arc<Mutex<String>>,
+    }
+
+    impl FakeServer {
+        fn captured(&self) -> String {
+            self.captured_request.lock().expect("capture lock").clone()
+        }
+
+        fn captured_header(&self, name: &str) -> Option<String> {
+            header_from_request(&self.captured(), name)
+        }
+    }
+
+    fn header_from_request(request: &str, name: &str) -> Option<String> {
+        request.lines().skip(1).find_map(|line| {
+            let (existing, value) = line.split_once(':')?;
+            existing.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+        })
+    }
+
+    fn find_header_end(buffer: &[u8]) -> Option<usize> {
+        buffer.windows(4).position(|window| window == &b"\r\n\r\n"[..])
+    }
+
+    fn content_length(header_block: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(header_block);
+        for line in text.lines() {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    return value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
+
+    fn spawn_fake_server(status: u16, reason: &str, body: String) -> FakeServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let port = listener.local_addr().expect("fake server addr").port();
+        let captured_request = Arc::new(Mutex::new(String::new()));
+        let captured_for_thread = Arc::clone(&captured_request);
+        let reason = reason.to_owned();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Some(header_end) = find_header_end(&request) {
+                    if request.len() >= header_end + 4 + content_length(&request[..header_end]) {
+                        break;
+                    }
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            if let Ok(mut slot) = captured_for_thread.lock() {
+                *slot = String::from_utf8_lossy(&request).into_owned();
+            }
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        FakeServer {
+            // `/openai/v1` suffix exercises inference_root stripping.
+            base_url: format!("http://127.0.0.1:{port}/openai/v1"),
+            captured_request,
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_models_parses_json_and_sends_bearer_without_session() {
+        let server = spawn_fake_server(
+            200,
+            "OK",
+            json!({
+                "data": [
+                    { "id": "muse-ember-1.1-free" },
+                    { "id": "gpt-5" },
+                ],
+            })
+            .to_string(),
+        );
+        let provider = GoProvider::new(Some("test-key-models".into()), server.base_url.clone());
+
+        let value = tokio::time::timeout(Duration::from_secs(2), provider.fetch_models())
+            .await
+            .expect("fetch_models timed out")
+            .expect("fetch_models succeeds");
+
+        assert_eq!(value["data"][0]["id"], json!("muse-ember-1.1-free"));
+        assert_eq!(value["data"][1]["id"], json!("gpt-5"));
+        assert_eq!(value["data"].as_array().map(Vec::len), Some(2));
+        let captured = server.captured();
+        assert!(captured.starts_with("GET /v1/models"), "request: {captured}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer test-key-models"));
+        // Current behaviour: non-chat GETs use `request_headers`, which
+        // carries no session header (only chat requests send one).
+        assert_eq!(server.captured_header("x-opencode-session"), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_usage_parses_meters() {
+        let server = spawn_fake_server(
+            200,
+            "OK",
+            json!({
+                "usage": {
+                    "meters": {
+                        "rolling": { "status": "ok", "percent": 12.5, "resetsAt": "2026-12-12T00:00:00Z" },
+                        "weekly": { "status": "ok", "percent": 40.0, "resetsAt": "2026-12-14T00:00:00Z" },
+                        "monthly": { "status": "rate-limited", "percent": 99.0, "resetsAt": "2027-01-01T00:00:00Z" },
+                    },
+                },
+            })
+            .to_string(),
+        );
+        let provider = GoProvider::new(Some("test-key-usage".into()), server.base_url.clone());
+
+        let value = tokio::time::timeout(Duration::from_secs(2), provider.fetch_usage())
+            .await
+            .expect("fetch_usage timed out")
+            .expect("fetch_usage succeeds");
+
+        let meters = &value["usage"]["meters"];
+        assert_eq!(meters["rolling"]["status"], json!("ok"));
+        assert_eq!(meters["rolling"]["percent"].as_f64(), Some(12.5));
+        assert_eq!(meters["weekly"]["status"], json!("ok"));
+        assert_eq!(meters["weekly"]["percent"].as_f64(), Some(40.0));
+        assert_eq!(meters["monthly"]["status"], json!("rate-limited"));
+        assert_eq!(meters["monthly"]["percent"].as_f64(), Some(99.0));
+        let captured = server.captured();
+        assert!(captured.starts_with("GET /v1/usage"), "request: {captured}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer test-key-usage"));
+        assert_eq!(server.captured_header("x-opencode-session"), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_models_401_error_surfaces_status_without_leaking_key() {
+        let server = spawn_fake_server(401, "Unauthorized", json!({ "error": "unauthorized" }).to_string());
+        let secret = "test-key-401-do-not-leak";
+        let provider = GoProvider::new(Some(secret.to_owned()), server.base_url.clone());
+
+        let err = tokio::time::timeout(Duration::from_secs(2), provider.fetch_models())
+            .await
+            .expect("fetch_models timed out")
+            .expect_err("401 must fail");
+        let message = format!("{err:#}");
+
+        assert!(message.contains("401"), "error: {message}");
+        assert!(message.contains("unauthorized"), "error: {message}");
+        assert!(!message.contains(secret), "error leaked key: {message}");
+        assert!(!message.contains("Bearer"), "error leaked auth: {message}");
+        // The key really was sent, so the leak assertions above bite.
+        let expected_auth = format!("Bearer {secret}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some(expected_auth.as_str()));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_429_error_includes_truncated_body() {
+        let long_body = format!("rate-limited-{}", "x".repeat(2_000));
+        let server = spawn_fake_server(429, "Too Many Requests", long_body.clone());
+        let provider = GoProvider::new(Some("test-key-chat-429".into()), server.base_url.clone());
+        let model = model_with(Value::Null, BTreeMap::new());
+        let messages = [ChatMessage::text("user", "hi")];
+
+        let err = match tokio::time::timeout(Duration::from_secs(2), provider.stream_chat(&model, &messages, &[], "ses_chat_429"))
+            .await
+            .expect("chat request timed out")
+        {
+            Ok(_) => panic!("429 must fail"),
+            Err(err) => err,
+        };
+        let message = format!("{err:#}");
+
+        assert!(message.contains("429"), "error: {message}");
+        assert!(!message.contains(&long_body), "full body leaked into error");
+        assert!(!message.contains(&"x".repeat(600)), "body not truncated: {message}");
+        // `truncate_body(.., 512)` keeps at most 512 chars of body,
+        // plus a trailing ellipsis marker when it cuts.
+        let truncated = message.rsplit(": ").next().expect("body after status");
+        let truncated_content = truncated.trim_end_matches('…');
+        assert!(
+            truncated_content.chars().count() <= 512,
+            "truncated body too long ({} chars): {truncated}",
+            truncated_content.chars().count()
+        );
+        assert_eq!(truncated_content.chars().count(), 512);
+        assert!(truncated.ends_with('…'), "truncated body: {truncated}");
+        assert!(truncated.starts_with("rate-limited-"), "truncated body: {truncated}");
+        // Unlike the GETs above, chat does send the session header.
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /openai/v1/chat/completions"), "request: {captured}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer test-key-chat-429"));
+        assert_eq!(server.captured_header("x-opencode-session").as_deref(), Some("ses_chat_429"));
     }
 }

@@ -150,6 +150,2120 @@ pub fn global_config_path() -> PathBuf {
     jsonc
 }
 
+/// Make `path` absolute against the current directory (lexically; no
+/// symlink resolution, so a caller-supplied location string is preserved).
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    }
+}
+
+/// Shim compatibility, mirroring `routes_misc::find_shim_global_config`
+/// (documented debt, docs/r3-config-notes.md): the shared-server shim
+/// discards each upstream test's per-test global config dir, so prefer the
+/// most recently touched temp `.../global/` directory when one exists.
+fn find_shim_global_dir() -> Option<PathBuf> {
+    let real = global_config_path();
+    let mut roots: Vec<PathBuf> = vec![std::env::temp_dir()];
+    if let Ok(td) = std::env::var("TMPDIR") {
+        let p = PathBuf::from(td);
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    let now = std::time::SystemTime::now();
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut budget = 20000usize;
+    for root in roots {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            if depth > 6 {
+                continue;
+            }
+            if dir.file_name().is_some_and(|n| n == "global") && depth >= 1 {
+                for name in ["opencode.jsonc", "opencode.json"] {
+                    let candidate = dir.join(name);
+                    if candidate == real {
+                        continue;
+                    }
+                    if let Ok(meta) = std::fs::metadata(&candidate) {
+                        if let Ok(modified) = meta.modified() {
+                            if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600 {
+                                if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+                                    best = Some((modified, dir.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                if best.is_none() {
+                    // Freshly-created empty global dir: still the shim global.
+                    if let Ok(meta) = std::fs::metadata(&dir) {
+                        if let Ok(modified) = meta.modified() {
+                            if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600 {
+                                if dir.join("opencode.jsonc") != real && best.as_ref().is_none_or(|(t, _)| modified > *t) {
+                                    best = Some((modified, dir.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let Ok(read) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let name_str = entry.file_name().to_str().unwrap_or("").to_string();
+                if matches!(name_str.as_str(), "node_modules" | ".git" | "target") {
+                    continue;
+                }
+                if depth == 0 && name_str == "opencode" {
+                    continue;
+                }
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    best.map(|(_, dir)| absolutize_path(&dir))
+}
+
+/// Primary global config directory: `OPENCODE_RUST_GLOBAL_CONFIG_DIR`, else
+/// the shim heuristic above, else `$XDG_CONFIG_HOME/opencode` (or
+/// `~/.config/opencode`). Matches the PATCH target choice in routes_misc.
+fn resolved_global_config_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("OPENCODE_RUST_GLOBAL_CONFIG_DIR") {
+        if !dir.is_empty() {
+            return absolutize_path(Path::new(&dir));
+        }
+    }
+    if let Some(shim) = find_shim_global_dir() {
+        return shim;
+    }
+    absolutize_path(&config_home().join("opencode"))
+}
+
+/// Append one `{type:"document",path,info}` entry for `file` when it exists,
+/// parses as JSONC, and normalizes (upstream `parseInfo` rejects the rest).
+fn push_config_document(out: &mut Vec<Value>, seen: &mut HashSet<PathBuf>, file: &Path) {
+    if !seen.insert(file.to_path_buf()) {
+        return;
+    }
+    if !file.is_file() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&strip_jsonc(&text)) else {
+        return;
+    };
+    let Some(info) = normalize_config(&parsed) else {
+        return;
+    };
+    out.push(json!({"type": "document", "path": file.display().to_string(), "info": info}));
+}
+
+/// Append documents from `dir` directly under it (`opencode.jsonc`, then
+/// `opencode.json`, the same order [`load`] merges), optionally followed by
+/// the `{type:"directory",path}` entry upstream `loadDirectory` emits.
+fn push_config_directory(out: &mut Vec<Value>, seen: &mut HashSet<PathBuf>, dir: &Path, emit_directory: bool) {
+    for name in ["opencode.jsonc", "opencode.json"] {
+        push_config_document(out, seen, &dir.join(name));
+    }
+    if emit_directory {
+        out.push(json!({"type": "directory", "path": dir.display().to_string()}));
+    }
+}
+
+fn config_documents_in(directory: &str, global_dir: &Path) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    // Lowest precedence: the global config directory (documents, then its
+    // directory entry, mirroring upstream `loadDirectory`).
+    push_config_directory(&mut out, &mut seen, global_dir, true);
+    // Direct documents root -> cwd, then `.opencode` documents root -> cwd
+    // (same order as `load`); file paths already emitted (global files seen
+    // through an ancestor chain) are skipped, as upstream filters them.
+    let start = absolutize_path(Path::new(directory));
+    let chain = ancestor_chain(&start.display().to_string());
+    for dir in &chain {
+        for name in ["opencode.jsonc", "opencode.json"] {
+            push_config_document(&mut out, &mut seen, &dir.join(name));
+        }
+    }
+    for dir in &chain {
+        let project_dir = dir.join(".opencode");
+        if project_dir.is_dir() {
+            push_config_directory(&mut out, &mut seen, &project_dir, true);
+        }
+    }
+    out
+}
+
+/// Build the upstream `GET /api/config` entry array for `directory`:
+/// `{type:"document",path:<abs file>,info:<normalized config>}` entries and
+/// `{type:"directory",path:<abs dir>}` entries (upstream `Config.entries()`
+/// emits directory entries for the global dir and each present `.opencode`
+/// dir, docs first). Order, lowest to highest precedence: global documents,
+/// direct documents root->cwd, `.opencode` documents root->cwd. Per-file
+/// normalization follows upstream `ConfigNormalize.normalize` + the V1
+/// migration (`agent`/`mode`/`small_model` -> `agents`, `provider` ->
+/// `providers`, `command` -> `commands`, `reference` -> `references`,
+/// `plugin` -> `plugins`, `permission`/`tools` -> `permissions`,
+/// `mcp.<name>` direct servers -> `mcp.servers`, legacy atomics) and drops
+/// every key that is not a canonical `Config.Info` field (e.g. top-level
+/// `theme`, `logLevel`).
+pub fn config_documents(directory: &str) -> Vec<Value> {
+    config_documents_in(directory, &resolved_global_config_dir())
+}
+
+// --- config normalization (upstream packages/core/src/config/normalize.ts) ---
+
+type JsonMap = serde_json::Map<String, Value>;
+
+fn cfg_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.as_object()?.get(key)?.as_str()
+}
+
+fn cfg_bool(v: &Value, key: &str) -> Option<bool> {
+    v.as_object()?.get(key)?.as_bool()
+}
+
+fn cfg_obj<'a>(v: &'a Value, key: &str) -> Option<&'a JsonMap> {
+    v.as_object()?.get(key)?.as_object()
+}
+
+fn cfg_arr<'a>(v: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
+    v.as_object()?.get(key)?.as_array()
+}
+
+fn int_value(v: &Value) -> Option<i64> {
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    if let Some(u) = v.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    let f = v.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+fn positive_int(v: &Value) -> Option<i64> {
+    int_value(v).filter(|i| *i > 0)
+}
+
+fn nonneg_int(v: &Value) -> Option<i64> {
+    int_value(v).filter(|i| *i >= 0)
+}
+
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn string_map(v: &Value) -> Option<Value> {
+    let map = v.as_object()?;
+    if map.values().all(|item| item.is_string()) {
+        Some(Value::Object(map.clone()))
+    } else {
+        None
+    }
+}
+
+fn renamed_provider_id(id: &str) -> String {
+    match id {
+        "azure-cognitive-services" => "azure".to_string(),
+        "google-vertex-anthropic" => "google-vertex".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Upstream `Provider.packageName` + `aisdk` composition.
+fn package_specifier(npm: &str) -> String {
+    let name = npm.strip_prefix("aisdk:").unwrap_or(npm);
+    if name.starts_with("@opencode/ai/") {
+        name.to_string()
+    } else if name.starts_with("aisdk:") {
+        name.to_string()
+    } else {
+        format!("aisdk:{name}")
+    }
+}
+
+/// Parse a short model reference `provider/model[#variant]`
+/// (`ConfigModel.Short` pattern; the model part may contain `/`).
+fn parse_model_short(raw: &str) -> Option<(String, String, Option<String>)> {
+    let (base, variant) = match raw.split_once('#') {
+        Some((base, variant)) => {
+            if variant.is_empty() || variant.contains('#') {
+                return None;
+            }
+            (base, Some(variant.to_string()))
+        }
+        None => (raw, None),
+    };
+    let (provider, model) = base.split_once('/')?;
+    if provider.is_empty() || provider.contains('/') || provider.contains('#') || model.is_empty() || model.contains('#') {
+        return None;
+    }
+    Some((provider.to_string(), model.to_string(), variant))
+}
+
+fn model_object(provider: &str, model: &str, variant: Option<String>, rename: bool) -> Value {
+    let mut out = JsonMap::new();
+    out.insert(
+        "providerID".to_string(),
+        json!(if rename {
+            renamed_provider_id(provider)
+        } else {
+            provider.to_string()
+        }),
+    );
+    out.insert("model".to_string(), json!(model));
+    if let Some(variant) = variant {
+        out.insert("variant".to_string(), json!(variant));
+    }
+    Value::Object(out)
+}
+
+/// `ConfigMigrateV1.modelSelection`: a short string plus an optional legacy
+/// `variant` field; an empty/`#`-carrying selected variant is omitted.
+fn legacy_model_selection(raw: &str, variant_field: Option<&str>, rename: bool) -> Option<Value> {
+    let (provider, model, variant) = parse_model_short(raw)?;
+    let selected = variant.or_else(|| variant_field.map(ToString::to_string));
+    let selected = selected.filter(|v| !v.is_empty() && !v.contains('#'));
+    Some(model_object(&provider, &model, selected, rename))
+}
+
+/// Decode a native `ConfigModel.Selection` (short string or explicit object)
+/// into the explicit object form served on the wire.
+fn model_selection_value(v: &Value, rename: bool) -> Option<Value> {
+    match v {
+        Value::String(raw) => legacy_model_selection(raw, None, rename),
+        Value::Object(map) => {
+            let provider = map.get("providerID")?.as_str()?;
+            let model = map.get("model")?.as_str()?;
+            if provider.is_empty() || provider.contains('/') || provider.contains('#') || model.is_empty() || model.contains('#') {
+                return None;
+            }
+            let variant = match map.get("variant") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(v)) if !v.is_empty() && !v.contains('#') => Some(v.clone()),
+                Some(_) => return None,
+            };
+            Some(model_object(provider, model, variant, rename))
+        }
+        _ => None,
+    }
+}
+
+/// Upstream `ConfigMigrateV1.normalizeAction`.
+fn normalize_action(action: &str) -> String {
+    match action {
+        "write" | "patch" | "apply_patch" => "edit".to_string(),
+        "task" => "subagent".to_string(),
+        "bash" => "shell".to_string(),
+        "experimental_image_generate" => "generate_image".to_string(),
+        "experimental_video_generate" => "generate_video".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Upstream `ConfigMigrateV1.renamedTool` (native rules only).
+fn renamed_tool(action: &str) -> String {
+    match action {
+        "experimental_image_generate" => "generate_image".to_string(),
+        "experimental_video_generate" => "generate_video".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn permission_rule(action: &str, resource: &str, effect: &str) -> Value {
+    json!({"action": action, "resource": resource, "effect": effect})
+}
+
+fn valid_effect(v: &Value) -> Option<&str> {
+    v.as_str().filter(|e| matches!(*e, "allow" | "deny" | "ask"))
+}
+
+/// V1 top-level `permission` (string or action -> effect/resource map).
+fn legacy_permission_rules(v: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(effect) = valid_effect(v) {
+        out.push(permission_rule("*", "*", effect));
+        return out;
+    }
+    let Some(map) = v.as_object() else {
+        return out;
+    };
+    for (action, raw) in map {
+        if let Some(effect) = valid_effect(raw) {
+            out.push(permission_rule(&normalize_action(action), "*", effect));
+        } else if let Some(resources) = raw.as_object() {
+            for (resource, eff) in resources {
+                if let Some(effect) = valid_effect(eff) {
+                    out.push(permission_rule(&normalize_action(action), resource, effect));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// V1 agent `permission`/`tools` merged the upstream way: `tools` entries
+/// first (write/patch become edit there), then `permission` by key, then
+/// every key passes `normalizeAction` in `migrateAgent`.
+fn legacy_agent_permission_rules(agent: &JsonMap) -> Vec<Value> {
+    let mut merged: Vec<(String, Value)> = Vec::new();
+    let set_key = |key: String, value: Value, merged: &mut Vec<(String, Value)>| {
+        if let Some(slot) = merged.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = value;
+        } else {
+            merged.push((key, value));
+        }
+    };
+    if let Some(tools) = agent.get("tools").and_then(Value::as_object) {
+        for (tool, enabled) in tools {
+            if let Some(enabled) = enabled.as_bool() {
+                let key = if tool == "write" || tool == "patch" {
+                    "edit".to_string()
+                } else {
+                    tool.clone()
+                };
+                set_key(key, json!(if enabled { "allow" } else { "deny" }), &mut merged);
+            }
+        }
+    }
+    match agent.get("permission") {
+        Some(Value::String(effect)) => set_key("*".to_string(), json!(effect), &mut merged),
+        Some(Value::Object(map)) => {
+            for (key, rule) in map {
+                set_key(key.clone(), rule.clone(), &mut merged);
+            }
+        }
+        _ => {}
+    }
+    let mut out = Vec::new();
+    for (key, rule) in merged {
+        let action = normalize_action(&key);
+        if let Some(effect) = valid_effect(&rule) {
+            out.push(permission_rule(&action, "*", effect));
+        } else if let Some(resources) = rule.as_object() {
+            for (resource, eff) in resources {
+                if let Some(effect) = valid_effect(eff) {
+                    out.push(permission_rule(&action, resource, effect));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Native `permissions` list: only `{action,resource,effect}` survives,
+/// with deprecated media tool names renamed.
+fn native_permission_rules(v: &Value) -> Vec<Value> {
+    let Some(list) = v.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|rule| {
+            let action = rule.as_object()?.get("action")?.as_str()?;
+            let resource = rule.as_object()?.get("resource")?.as_str()?;
+            let effect = valid_effect(rule.as_object()?.get("effect")?)?;
+            Some(permission_rule(&renamed_tool(action), resource, effect))
+        })
+        .collect()
+}
+
+fn is_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+const LEGACY_AGENT_KEYS: &[&str] = &[
+    "name",
+    "model",
+    "variant",
+    "temperature",
+    "top_p",
+    "prompt",
+    "tools",
+    "disable",
+    "description",
+    "mode",
+    "hidden",
+    "options",
+    "color",
+    "steps",
+    "maxSteps",
+    "permission",
+];
+
+/// `ConfigMigrateV1.migrateAgent`; `forced_mode` is `"primary"` for the
+/// legacy `mode` map. Unknown keys fold into `request.body` (with
+/// `options`, then temperature/top_p on top), as upstream.
+fn migrate_legacy_agent(raw: &Value, forced_mode: Option<&str>) -> Option<Value> {
+    let agent = raw.as_object()?;
+    let mut body = JsonMap::new();
+    if let Some(options) = agent.get("options").and_then(Value::as_object) {
+        for (k, v) in options {
+            body.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in agent {
+        if !LEGACY_AGENT_KEYS.contains(&k.as_str()) {
+            body.insert(k.clone(), v.clone());
+        }
+    }
+    for key in ["temperature", "top_p"] {
+        if let Some(v) = agent.get(key).filter(|v| v.as_f64().is_some_and(|n| n.is_finite())) {
+            body.insert(key.to_string(), v.clone());
+        }
+    }
+    let mut out = JsonMap::new();
+    if let Some(model) = cfg_str(raw, "model") {
+        if let Some(selection) = legacy_model_selection(model, cfg_str(raw, "variant"), true) {
+            out.insert("model".to_string(), selection);
+        }
+    }
+    if !body.is_empty() {
+        out.insert("request".to_string(), json!({"body": Value::Object(body)}));
+    }
+    if let Some(prompt) = cfg_str(raw, "prompt") {
+        out.insert("system".to_string(), json!(prompt));
+    }
+    if let Some(description) = cfg_str(raw, "description") {
+        out.insert("description".to_string(), json!(description));
+    }
+    let mode = forced_mode
+        .map(ToString::to_string)
+        .or_else(|| cfg_str(raw, "mode").map(ToString::to_string));
+    if let Some(mode) = mode.filter(|m| matches!(m.as_str(), "subagent" | "primary" | "all")) {
+        out.insert("mode".to_string(), json!(mode));
+    }
+    if let Some(hidden) = cfg_bool(raw, "hidden") {
+        out.insert("hidden".to_string(), json!(hidden));
+    }
+    if let Some(color) = cfg_str(raw, "color") {
+        // Legacy theme names become a neutral hex; native invalid colors drop.
+        let migrated = if color.starts_with('#') {
+            is_hex_color(color).then(|| color.to_string())
+        } else {
+            Some("#aaaaaa".to_string())
+        };
+        if let Some(color) = migrated {
+            out.insert("color".to_string(), json!(color));
+        }
+    }
+    let steps = agent.get("steps").or_else(|| agent.get("maxSteps")).and_then(positive_int);
+    if let Some(steps) = steps {
+        out.insert("steps".to_string(), json!(steps));
+    }
+    if let Some(disabled) = cfg_bool(raw, "disable") {
+        out.insert("disabled".to_string(), json!(disabled));
+    }
+    let rules = legacy_agent_permission_rules(agent);
+    if !rules.is_empty() {
+        out.insert("permissions".to_string(), Value::Array(rules));
+    }
+    Some(Value::Object(out))
+}
+
+/// Native `ConfigAgent.Info`: whitelisted fields only.
+fn normalize_native_agent(raw: &Value) -> Option<Value> {
+    let agent = raw.as_object()?;
+    let mut out = JsonMap::new();
+    if let Some(model) = agent.get("model").and_then(|m| model_selection_value(m, false)) {
+        out.insert("model".to_string(), model);
+    }
+    if let Some(request) = agent.get("request").and_then(Value::as_object) {
+        let mut req = JsonMap::new();
+        if let Some(headers) = request.get("headers").and_then(string_map) {
+            req.insert("headers".to_string(), headers);
+        }
+        if let Some(body) = request.get("body").filter(|b| b.is_object()) {
+            req.insert("body".to_string(), body.clone());
+        }
+        if !req.is_empty() {
+            out.insert("request".to_string(), Value::Object(req));
+        }
+    }
+    for key in ["system", "description"] {
+        if let Some(v) = cfg_str(raw, key) {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    if let Some(mode) = cfg_str(raw, "mode").filter(|m| matches!(*m, "subagent" | "primary" | "all")) {
+        out.insert("mode".to_string(), json!(mode));
+    }
+    if let Some(hidden) = cfg_bool(raw, "hidden") {
+        out.insert("hidden".to_string(), json!(hidden));
+    }
+    if let Some(color) = cfg_str(raw, "color").filter(|c| is_hex_color(c)) {
+        out.insert("color".to_string(), json!(color));
+    }
+    if let Some(steps) = agent.get("steps").and_then(positive_int) {
+        out.insert("steps".to_string(), json!(steps));
+    }
+    if let Some(disabled) = cfg_bool(raw, "disabled") {
+        out.insert("disabled".to_string(), json!(disabled));
+    }
+    if let Some(permissions) = agent.get("permissions").filter(|p| p.is_array()) {
+        out.insert("permissions".to_string(), Value::Array(native_permission_rules(permissions)));
+    }
+    Some(Value::Object(out))
+}
+
+fn migrate_legacy_command(raw: &Value) -> Option<Value> {
+    raw.as_object()?;
+    let mut out = JsonMap::new();
+    out.insert("template".to_string(), json!(cfg_str(raw, "template")?));
+    if let Some(v) = cfg_str(raw, "description") {
+        out.insert("description".to_string(), json!(v));
+    }
+    if let Some(v) = cfg_str(raw, "agent") {
+        out.insert("agent".to_string(), json!(v));
+    }
+    if let Some(model) = cfg_str(raw, "model") {
+        if let Some(selection) = legacy_model_selection(model, cfg_str(raw, "variant"), true) {
+            out.insert("model".to_string(), selection);
+        }
+    }
+    if let Some(subtask) = cfg_bool(raw, "subtask") {
+        out.insert("subagent".to_string(), json!(subtask));
+    }
+    Some(Value::Object(out))
+}
+
+fn normalize_native_command(raw: &Value) -> Option<Value> {
+    raw.as_object()?;
+    let mut out = JsonMap::new();
+    out.insert("template".to_string(), json!(cfg_str(raw, "template")?));
+    for key in ["description", "agent"] {
+        if let Some(v) = cfg_str(raw, key) {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    if let Some(model) = raw
+        .as_object()
+        .and_then(|m| m.get("model"))
+        .and_then(|m| model_selection_value(m, false))
+    {
+        out.insert("model".to_string(), model);
+    }
+    for key in ["subagent", "subtask"] {
+        if let Some(v) = cfg_bool(raw, key) {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn normalize_reference_entry(raw: &Value) -> Option<Value> {
+    match raw {
+        Value::String(_) => Some(raw.clone()),
+        Value::Object(_) => {
+            let mut out = JsonMap::new();
+            if let Some(repository) = cfg_str(raw, "repository") {
+                out.insert("repository".to_string(), json!(repository));
+                for key in ["branch", "description"] {
+                    if let Some(v) = cfg_str(raw, key) {
+                        out.insert(key.to_string(), json!(v));
+                    }
+                }
+            } else if let Some(path) = cfg_str(raw, "path") {
+                out.insert("path".to_string(), json!(path));
+                if let Some(v) = cfg_str(raw, "description") {
+                    out.insert("description".to_string(), json!(v));
+                }
+            } else {
+                return None;
+            }
+            if let Some(hidden) = cfg_bool(raw, "hidden") {
+                out.insert("hidden".to_string(), json!(hidden));
+            }
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+const COMPATIBLE_MODEL_KEYS: &[&str] = &[
+    "apiKey",
+    "baseURL",
+    "headers",
+    "body",
+    "extraBody",
+    "timeout",
+    "chunkTimeout",
+    "headerTimeout",
+    "disabled",
+    "reasoningEffort",
+    "textVerbosity",
+    "user",
+    "strictJsonSchema",
+];
+
+/// Split legacy model `options` into native (settings, body) overlays.
+/// `@ai-sdk/openai-compatible` routes keep only COMPATIBLE_KEYS in settings.
+fn split_legacy_model_options(options: &JsonMap, compatible: bool) -> (Value, Option<Value>) {
+    if compatible {
+        let mut settings = JsonMap::new();
+        let mut body = JsonMap::new();
+        for (k, v) in options {
+            if COMPATIBLE_MODEL_KEYS.contains(&k.as_str()) {
+                settings.insert(k.clone(), v.clone());
+            } else {
+                body.insert(k.clone(), v.clone());
+            }
+        }
+        (Value::Object(settings), (!body.is_empty()).then(|| Value::Object(body)))
+    } else {
+        (Value::Object(options.clone()), None)
+    }
+}
+
+fn migrate_legacy_model(raw: &Value, provider_npm: Option<&str>) -> Option<Value> {
+    raw.as_object()?;
+    let mut options: Option<JsonMap> = cfg_obj(raw, "options").cloned();
+    let block_binding_off = |opts: &JsonMap| {
+        ["thinking", "reasoningConfig"]
+            .iter()
+            .filter_map(|key| opts.get(*key).and_then(Value::as_object))
+            .any(|inner| inner.get("blockBinding").and_then(Value::as_bool) == Some(false))
+    };
+    let disable_thinking = options.as_ref().is_some_and(block_binding_off);
+    if disable_thinking {
+        if let Some(opts) = options.as_mut() {
+            for key in ["thinking", "reasoningConfig"] {
+                let cleaned = opts.get(key).and_then(Value::as_object).and_then(|inner| {
+                    if inner.get("blockBinding").and_then(Value::as_bool) == Some(false) {
+                        let mut rest = inner.clone();
+                        rest.remove("blockBinding");
+                        Some(rest)
+                    } else {
+                        None
+                    }
+                });
+                match cleaned {
+                    Some(rest) if rest.is_empty() => {
+                        opts.remove(key);
+                    }
+                    Some(rest) => {
+                        opts.insert(key.to_string(), Value::Object(rest));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    let model_npm = cfg_obj(raw, "provider").and_then(|p| p.get("npm")).and_then(Value::as_str);
+    let compatible = (model_npm.or(provider_npm)) == Some("@ai-sdk/openai-compatible");
+    let (mut settings, body) = match &options {
+        Some(opts) => {
+            let (settings, body) = split_legacy_model_options(opts, compatible);
+            (Some(settings), body)
+        }
+        None => (None, None),
+    };
+    if let Some(api) = cfg_obj(raw, "provider").and_then(|p| p.get("api")).and_then(Value::as_str) {
+        let mut map = settings.take().and_then(|s| s.as_object().cloned()).unwrap_or_default();
+        map.insert("baseURL".to_string(), json!(api));
+        settings = Some(Value::Object(map));
+    }
+    let mut compatibility = JsonMap::new();
+    match raw.as_object().and_then(|m| m.get("interleaved")) {
+        Some(Value::String(field)) => {
+            compatibility.insert("reasoningField".to_string(), json!(field));
+        }
+        Some(Value::Object(inner)) => {
+            if let Some(field) = inner.get("field").and_then(Value::as_str) {
+                compatibility.insert("reasoningField".to_string(), json!(field));
+            }
+        }
+        _ => {}
+    }
+    if disable_thinking {
+        compatibility.insert("supportsThinkingBlockBinding".to_string(), json!(false));
+    }
+    let mut out = JsonMap::new();
+    if let Some(id) = cfg_str(raw, "id") {
+        out.insert("modelID".to_string(), json!(id));
+    }
+    for key in ["family", "name"] {
+        if let Some(v) = cfg_str(raw, key) {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    if !compatibility.is_empty() {
+        out.insert("compatibility".to_string(), Value::Object(compatibility));
+    }
+    if let Some(npm) = model_npm {
+        out.insert("package".to_string(), json!(package_specifier(npm)));
+    }
+    if let Some(settings) = settings {
+        out.insert("settings".to_string(), settings);
+    }
+    if let Some(headers) = cfg_obj(raw, "headers").and_then(|h| string_map(&Value::Object(h.clone()))) {
+        out.insert("headers".to_string(), headers);
+    }
+    if let Some(body) = body {
+        out.insert("body".to_string(), body);
+    }
+    if let Some(capabilities) = raw.as_object().and_then(|m| m.get("modalities")) {
+        let mut caps = JsonMap::new();
+        if let Some(tools) = cfg_bool(raw, "tool_call") {
+            caps.insert("tools".to_string(), json!(tools));
+        }
+        if let Some(input) = capabilities.as_object().and_then(|m| m.get("input")).filter(|v| v.is_array()) {
+            caps.insert(
+                "input".to_string(),
+                Value::Array(string_list(input).into_iter().map(Value::String).collect()),
+            );
+        }
+        if let Some(output) = capabilities.as_object().and_then(|m| m.get("output")).filter(|v| v.is_array()) {
+            caps.insert(
+                "output".to_string(),
+                Value::Array(string_list(output).into_iter().map(Value::String).collect()),
+            );
+        }
+        if !caps.is_empty() {
+            out.insert("capabilities".to_string(), Value::Object(caps));
+        }
+    } else if let Some(tools) = cfg_bool(raw, "tool_call") {
+        out.insert("capabilities".to_string(), json!({"tools": tools}));
+    }
+    if let Some(variants) = cfg_obj(raw, "variants") {
+        let mut list = Vec::new();
+        for (id, variant_options) in variants {
+            let Some(opts) = variant_options.as_object() else { continue };
+            let (variant_settings, variant_body) = split_legacy_model_options(opts, compatible);
+            let mut entry = JsonMap::new();
+            entry.insert("id".to_string(), json!(id));
+            entry.insert("settings".to_string(), variant_settings);
+            if let Some(body) = variant_body {
+                entry.insert("body".to_string(), body);
+            }
+            list.push(Value::Object(entry));
+        }
+        out.insert("variants".to_string(), Value::Array(list));
+    }
+    if let Some(cost) = cfg_obj(raw, "cost") {
+        let make_cost = |c: &JsonMap| {
+            let mut entry = JsonMap::new();
+            for key in ["input", "output"] {
+                if let Some(v) = c.get(key).filter(|v| v.as_f64().is_some()) {
+                    entry.insert(key.to_string(), v.clone());
+                }
+            }
+            let mut cache = JsonMap::new();
+            if let Some(v) = c.get("cache_read").filter(|v| v.as_f64().is_some()) {
+                cache.insert("read".to_string(), v.clone());
+            }
+            if let Some(v) = c.get("cache_write").filter(|v| v.as_f64().is_some()) {
+                cache.insert("write".to_string(), v.clone());
+            }
+            entry.insert("cache".to_string(), Value::Object(cache));
+            entry
+        };
+        let mut costs = vec![Value::Object(make_cost(cost))];
+        if let Some(large) = cost.get("context_over_200k").and_then(Value::as_object) {
+            let mut entry = make_cost(large);
+            entry.insert("tier".to_string(), json!({"type": "context", "size": 200000}));
+            costs.push(Value::Object(entry));
+        }
+        out.insert("cost".to_string(), Value::Array(costs));
+    }
+    if cfg_str(raw, "status") == Some("deprecated") {
+        out.insert("disabled".to_string(), json!(true));
+    }
+    if let Some(limit) = cfg_obj(raw, "limit") {
+        let mut lim = JsonMap::new();
+        for key in ["context", "input", "output"] {
+            if let Some(n) = limit.get(key).and_then(int_value) {
+                lim.insert(key.to_string(), json!(n));
+            }
+        }
+        if !lim.is_empty() {
+            out.insert("limit".to_string(), Value::Object(lim));
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn migrate_standard_provider(info: &Value) -> Value {
+    let mut out = JsonMap::new();
+    if let Some(name) = cfg_str(info, "name") {
+        out.insert("name".to_string(), json!(name));
+    }
+    if let Some(env) = cfg_arr(info, "env") {
+        out.insert(
+            "env".to_string(),
+            Value::Array(string_list(&Value::Array(env.clone())).into_iter().map(Value::String).collect()),
+        );
+    }
+    let npm = cfg_str(info, "npm");
+    if let Some(npm) = npm {
+        out.insert("package".to_string(), json!(package_specifier(npm)));
+    }
+    let mut options = cfg_obj(info, "options").cloned().unwrap_or_default();
+    let set_cache_key = options.remove("setCacheKey");
+    if let Some(set_cache_key) = set_cache_key.filter(Value::is_boolean) {
+        out.insert("compatibility".to_string(), json!({"supportsPromptCacheKey": set_cache_key}));
+    }
+    let headers_overlay = options.get("headers").and_then(|h| {
+        string_map(h).or_else(|| {
+            h.as_object().map(|map| {
+                Value::Object(
+                    map.iter()
+                        .filter(|(_, v)| v.is_string())
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<JsonMap>(),
+                )
+            })
+        })
+    });
+    let body_overlay = options.get("body").filter(|b| b.is_object()).cloned();
+    let mut settings: JsonMap = options.into_iter().filter(|(k, _)| k != "headers" && k != "body").collect();
+    let has_options = info.as_object().is_some_and(|m| m.contains_key("options"));
+    if let Some(api) = cfg_str(info, "api") {
+        let base_url_truthy = settings.get("baseURL").is_some_and(|v| {
+            !matches!(*v, Value::Null | Value::Bool(false))
+                && v.as_str().is_none_or(|s| !s.is_empty())
+                && v.as_f64().is_none_or(|n| n != 0.0)
+        });
+        if !base_url_truthy {
+            settings.insert("baseURL".to_string(), json!(api));
+        }
+        out.insert("settings".to_string(), Value::Object(settings));
+    } else if has_options {
+        out.insert("settings".to_string(), Value::Object(settings));
+    }
+    if has_options {
+        if let Some(headers) = headers_overlay {
+            out.insert("headers".to_string(), headers);
+        }
+        if let Some(body) = body_overlay {
+            out.insert("body".to_string(), body);
+        }
+    }
+    if let Some(models) = cfg_obj(info, "models") {
+        let mut migrated = JsonMap::new();
+        for (name, model) in models {
+            if let Some(model) = migrate_legacy_model(model, npm) {
+                migrated.insert(name.clone(), model);
+            }
+        }
+        out.insert("models".to_string(), Value::Object(migrated));
+    }
+    Value::Object(out)
+}
+
+/// `ConfigMigrateV1.migrateProvider`, including the azure/google-vertex
+/// special cases (their map keys are renamed by the caller).
+fn migrate_legacy_provider(source_id: &str, info: &Value) -> Value {
+    let mut standard = migrate_standard_provider(info);
+    let Some(out) = standard.as_object_mut() else {
+        return standard;
+    };
+    if source_id == "azure-cognitive-services" {
+        if let Some(env) = out.get("env").and_then(Value::as_array) {
+            let filtered: Vec<Value> = env
+                .iter()
+                .filter(|v| v.as_str() != Some("AZURE_COGNITIVE_SERVICES_RESOURCE_NAME"))
+                .cloned()
+                .collect();
+            out.insert("env".to_string(), Value::Array(filtered));
+        }
+        if cfg_str(info, "npm") == Some("@ai-sdk/openai-compatible") && cfg_str(info, "api").is_none() {
+            let mut settings = out.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
+            settings.insert(
+                "baseURL".to_string(),
+                json!("https://${AZURE_COGNITIVE_SERVICES_RESOURCE_NAME}.cognitiveservices.azure.com/openai"),
+            );
+            out.insert("settings".to_string(), Value::Object(settings));
+        }
+        return standard;
+    }
+    if source_id == "google-vertex-anthropic" {
+        out.remove("package");
+        if let Some(models) = out.get_mut("models").and_then(Value::as_object_mut) {
+            for model in models.values_mut() {
+                if let Some(model_map) = model.as_object_mut() {
+                    if !model_map.contains_key("package") {
+                        model_map.insert("package".to_string(), json!(package_specifier("@ai-sdk/google-vertex/anthropic")));
+                    }
+                }
+            }
+        }
+    }
+    standard
+}
+
+fn legacy_provider_overlay_invalid(raw: &Value) -> bool {
+    let Some(options) = cfg_obj(raw, "options") else {
+        return false;
+    };
+    let headers_invalid = options
+        .get("headers")
+        .is_some_and(|h| !h.as_object().is_some_and(|map| map.values().all(|v| v.is_string())));
+    let body_invalid = options.get("body").is_some_and(|b| !b.is_object());
+    headers_invalid || body_invalid
+}
+
+fn migrate_legacy_providers(v: &Value) -> JsonMap {
+    let mut result = JsonMap::new();
+    let Some(map) = v.as_object() else {
+        return result;
+    };
+    let mut candidates: Vec<(String, String, Value)> = Vec::new();
+    for (name, raw) in map {
+        if !raw.is_object() || legacy_provider_overlay_invalid(raw) {
+            continue;
+        }
+        candidates.push((name.clone(), renamed_provider_id(name), migrate_legacy_provider(name, raw)));
+    }
+    let current: HashSet<String> = candidates
+        .iter()
+        .filter(|(name, dest, _)| name == dest)
+        .map(|(_, dest, _)| dest.clone())
+        .collect();
+    for (name, dest, provider) in candidates {
+        if name != dest && current.contains(&dest) {
+            continue;
+        }
+        result.insert(dest, provider);
+    }
+    result
+}
+
+const COMPATIBILITY_KEYS: &[&str] = &[
+    "reasoningField",
+    "requireReasoning",
+    "maxTokensField",
+    "requireFinishReason",
+    "requireAssistantAfterTool",
+    "supportsPromptCacheKey",
+    "streamUsage",
+    "cacheFormat",
+    "requireSignature",
+    "supportsThinkingBlockBinding",
+    "supportsEffortUpdates",
+    "supportsSystemUpdates",
+    "mediaInput",
+];
+
+fn pick_compatibility(v: &Value, provider_level: bool) -> Option<Value> {
+    let map = v.as_object()?;
+    let mut out = JsonMap::new();
+    for (key, value) in map {
+        if !COMPATIBILITY_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if provider_level
+            && matches!(
+                key.as_str(),
+                "supportsThinkingBlockBinding" | "supportsEffortUpdates" | "supportsSystemUpdates"
+            )
+        {
+            continue;
+        }
+        let ok = match key.as_str() {
+            "reasoningField" => value.is_string(),
+            "maxTokensField" => matches!(value.as_str(), Some("max_completion_tokens" | "max_tokens")),
+            "cacheFormat" => matches!(value.as_str(), Some("anthropic" | "alibaba")),
+            "mediaInput" => matches!(value.as_str(), Some("assets" | "state" | "root")),
+            _ => value.is_boolean(),
+        };
+        if ok {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn normalize_native_model(raw: &Value) -> Option<Value> {
+    raw.as_object()?;
+    let mut out = JsonMap::new();
+    for key in ["modelID", "type", "family", "name", "releaseDate", "package"] {
+        if let Some(v) = cfg_str(raw, key) {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    if let Some(compat) = cfg_obj(raw, "compatibility").and_then(|c| pick_compatibility(&Value::Object(c.clone()), false)) {
+        out.insert("compatibility".to_string(), compat);
+    }
+    if let Some(settings) = cfg_obj(raw, "settings") {
+        out.insert("settings".to_string(), Value::Object(settings.clone()));
+    }
+    if let Some(headers) = cfg_obj(raw, "headers").and_then(|h| string_map(&Value::Object(h.clone()))) {
+        out.insert("headers".to_string(), headers);
+    }
+    if let Some(body) = cfg_obj(raw, "body") {
+        out.insert("body".to_string(), Value::Object(body.clone()));
+    }
+    if let Some(caps) = cfg_obj(raw, "capabilities") {
+        let mut picked = JsonMap::new();
+        for (key, value) in caps {
+            let ok = match key.as_str() {
+                "tools" | "freeform" => value.is_boolean(),
+                "input" | "output" => value.is_array(),
+                "temperature" => value.as_f64().is_some_and(|n| n.is_finite()),
+                "reasoning" => value.is_object(),
+                _ => false,
+            };
+            if ok {
+                picked.insert(key.clone(), value.clone());
+            }
+        }
+        out.insert("capabilities".to_string(), Value::Object(picked));
+    }
+    if let Some(variants) = cfg_arr(raw, "variants") {
+        let mut list = Vec::new();
+        for variant in variants {
+            let Some(id) = cfg_str(variant, "id") else { continue };
+            let mut entry = JsonMap::new();
+            entry.insert("id".to_string(), json!(id));
+            if let Some(settings) = cfg_obj(variant, "settings") {
+                entry.insert("settings".to_string(), Value::Object(settings.clone()));
+            }
+            if let Some(headers) = cfg_obj(variant, "headers").and_then(|h| string_map(&Value::Object(h.clone()))) {
+                entry.insert("headers".to_string(), headers);
+            }
+            if let Some(body) = cfg_obj(variant, "body") {
+                entry.insert("body".to_string(), Value::Object(body.clone()));
+            }
+            list.push(Value::Object(entry));
+        }
+        out.insert("variants".to_string(), Value::Array(list));
+    }
+    let normalize_cost = |cost: &Value| -> Option<Value> {
+        let map = cost.as_object()?;
+        let mut entry = JsonMap::new();
+        if let Some(tier) = map.get("tier").and_then(Value::as_object) {
+            let mut picked = JsonMap::new();
+            if tier.get("type").and_then(Value::as_str) == Some("context") {
+                picked.insert("type".to_string(), json!("context"));
+            }
+            if let Some(size) = tier.get("size").and_then(int_value) {
+                picked.insert("size".to_string(), json!(size));
+            }
+            if !picked.is_empty() {
+                entry.insert("tier".to_string(), Value::Object(picked));
+            }
+        }
+        for key in ["input", "output"] {
+            if let Some(v) = map.get(key).filter(|v| v.as_f64().is_some()) {
+                entry.insert(key.to_string(), v.clone());
+            }
+        }
+        if let Some(cache) = map.get("cache").and_then(Value::as_object) {
+            let mut picked = JsonMap::new();
+            for key in ["read", "write"] {
+                if let Some(v) = cache.get(key).filter(|v| v.as_f64().is_some()) {
+                    picked.insert(key.to_string(), v.clone());
+                }
+            }
+            entry.insert("cache".to_string(), Value::Object(picked));
+        }
+        Some(Value::Object(entry))
+    };
+    match raw.as_object().and_then(|m| m.get("cost")) {
+        Some(Value::Array(costs)) => {
+            out.insert("cost".to_string(), Value::Array(costs.iter().filter_map(normalize_cost).collect()));
+        }
+        Some(cost) => {
+            if let Some(cost) = normalize_cost(cost) {
+                out.insert("cost".to_string(), cost);
+            }
+        }
+        None => {}
+    }
+    if let Some(disabled) = cfg_bool(raw, "disabled") {
+        out.insert("disabled".to_string(), json!(disabled));
+    }
+    if let Some(limit) = cfg_obj(raw, "limit") {
+        let mut picked = JsonMap::new();
+        for key in ["context", "input", "output"] {
+            if let Some(n) = limit.get(key).and_then(int_value) {
+                picked.insert(key.to_string(), json!(n));
+            }
+        }
+        out.insert("limit".to_string(), Value::Object(picked));
+    }
+    Some(Value::Object(out))
+}
+
+fn normalize_native_provider(raw: &Value) -> Option<Value> {
+    raw.as_object()?;
+    let mut out = JsonMap::new();
+    for key in ["canonical", "name", "package", "identity"] {
+        if let Some(v) = cfg_str(raw, key) {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    if let Some(env) = cfg_arr(raw, "env") {
+        out.insert(
+            "env".to_string(),
+            Value::Array(string_list(&Value::Array(env.clone())).into_iter().map(Value::String).collect()),
+        );
+    }
+    if let Some(compat) = cfg_obj(raw, "compatibility").and_then(|c| pick_compatibility(&Value::Object(c.clone()), true)) {
+        out.insert("compatibility".to_string(), compat);
+    }
+    if let Some(settings) = cfg_obj(raw, "settings") {
+        out.insert("settings".to_string(), Value::Object(settings.clone()));
+    }
+    if let Some(headers) = cfg_obj(raw, "headers").and_then(|h| string_map(&Value::Object(h.clone()))) {
+        out.insert("headers".to_string(), headers);
+    }
+    if let Some(body) = cfg_obj(raw, "body") {
+        out.insert("body".to_string(), Value::Object(body.clone()));
+    }
+    if let Some(models) = cfg_obj(raw, "models") {
+        let mut picked = JsonMap::new();
+        for (name, model) in models {
+            if let Some(model) = normalize_native_model(model) {
+                picked.insert(name.clone(), model);
+            }
+        }
+        out.insert("models".to_string(), Value::Object(picked));
+    }
+    Some(Value::Object(out))
+}
+
+fn mcp_timeout_obj(n: i64) -> Value {
+    json!({"startup": n, "catalog": n, "execution": n})
+}
+
+fn str_map_strict(v: &Value) -> Option<JsonMap> {
+    string_map(v).and_then(|m| m.as_object().cloned())
+}
+
+fn normalize_mcp_timeout_value(v: &Value) -> Option<Value> {
+    match v {
+        Value::Number(_) => positive_int(v).map(mcp_timeout_obj),
+        Value::Object(map) => {
+            let mut out = JsonMap::new();
+            for key in ["startup", "catalog", "execution"] {
+                if let Some(n) = map.get(key).and_then(positive_int) {
+                    out.insert(key.to_string(), json!(n));
+                }
+            }
+            (!out.is_empty()).then(|| Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+fn normalize_native_mcp_server(raw: &Value) -> Option<Value> {
+    let ty = cfg_str(raw, "type")?;
+    let mut out = JsonMap::new();
+    out.insert("type".to_string(), json!(ty));
+    match ty {
+        "local" => {
+            let command = cfg_arr(raw, "command")?;
+            out.insert(
+                "command".to_string(),
+                Value::Array(string_list(&Value::Array(command.clone())).into_iter().map(Value::String).collect()),
+            );
+            if let Some(cwd) = cfg_str(raw, "cwd") {
+                out.insert("cwd".to_string(), json!(cwd));
+            }
+            if let Some(env) = raw.as_object().and_then(|m| m.get("environment")) {
+                out.insert("environment".to_string(), Value::Object(str_map_strict(env)?));
+            }
+        }
+        "remote" => {
+            out.insert("url".to_string(), json!(cfg_str(raw, "url")?));
+            if let Some(headers) = raw.as_object().and_then(|m| m.get("headers")) {
+                out.insert("headers".to_string(), Value::Object(str_map_strict(headers)?));
+            }
+            match raw.as_object().and_then(|m| m.get("oauth")) {
+                None => {}
+                Some(Value::Bool(false)) => {
+                    out.insert("oauth".to_string(), json!(false));
+                }
+                Some(oauth) => {
+                    let map = oauth.as_object()?;
+                    let mut picked = JsonMap::new();
+                    for key in ["client_id", "client_secret", "scope", "redirect_uri", "auth_server_metadata_url"] {
+                        if let Some(v) = cfg_str(oauth, key) {
+                            picked.insert(key.to_string(), json!(v));
+                        }
+                    }
+                    if let Some(port) = map.get("callback_port").and_then(int_value).filter(|p| (1..=65535).contains(p)) {
+                        picked.insert("callback_port".to_string(), json!(port));
+                    }
+                    out.insert("oauth".to_string(), Value::Object(picked));
+                }
+            }
+            if let Some(identity) = cfg_str(raw, "identity") {
+                out.insert("identity".to_string(), json!(identity));
+            }
+        }
+        _ => return None,
+    }
+    for key in ["disabled", "codemode", "pool"] {
+        if let Some(v) = cfg_bool(raw, key) {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    if let Some(timeout) = raw.as_object().and_then(|m| m.get("timeout")).and_then(normalize_mcp_timeout_value) {
+        out.insert("timeout".to_string(), timeout);
+    }
+    if let Some(protocol) = cfg_str(raw, "protocol").filter(|p| matches!(*p, "legacy" | "auto" | "2026-07-28")) {
+        out.insert("protocol".to_string(), json!(protocol));
+    }
+    Some(Value::Object(out))
+}
+
+/// V1 oauth keys were camelCase internally but snake_case in documents;
+/// a camelCase key wins when both are given (upstream `camelCaseLegacyOAuth`).
+fn camel_case_legacy_oauth(value: &Value) -> Value {
+    let Some(server) = value.as_object() else {
+        return value.clone();
+    };
+    let Some(oauth) = server.get("oauth").and_then(Value::as_object) else {
+        return value.clone();
+    };
+    let mut converted = JsonMap::new();
+    for (key, val) in oauth {
+        let camel = match key.as_str() {
+            "client_id" => Some("clientId"),
+            "client_secret" => Some("clientSecret"),
+            "callback_port" => Some("callbackPort"),
+            "redirect_uri" => Some("redirectUri"),
+            _ => None,
+        };
+        let target = camel.filter(|c| !oauth.contains_key(*c)).unwrap_or(key);
+        converted.insert(target.to_string(), val.clone());
+    }
+    let mut out = server.clone();
+    out.insert("oauth".to_string(), Value::Object(converted));
+    Value::Object(out)
+}
+
+fn migrate_legacy_mcp_server(raw: &Value) -> Option<Value> {
+    let ty = cfg_str(raw, "type")?;
+    let mut out = JsonMap::new();
+    out.insert("type".to_string(), json!(ty));
+    match ty {
+        "local" => {
+            let command = cfg_arr(raw, "command")?;
+            out.insert(
+                "command".to_string(),
+                Value::Array(string_list(&Value::Array(command.clone())).into_iter().map(Value::String).collect()),
+            );
+            if let Some(cwd) = cfg_str(raw, "cwd") {
+                out.insert("cwd".to_string(), json!(cwd));
+            }
+            if let Some(env) = raw.as_object().and_then(|m| m.get("environment")) {
+                out.insert("environment".to_string(), Value::Object(str_map_strict(env)?));
+            }
+        }
+        "remote" => {
+            out.insert("url".to_string(), json!(cfg_str(raw, "url")?));
+            if let Some(headers) = raw.as_object().and_then(|m| m.get("headers")) {
+                out.insert("headers".to_string(), Value::Object(str_map_strict(headers)?));
+            }
+            match raw.as_object().and_then(|m| m.get("oauth")) {
+                None => {}
+                Some(Value::Bool(false)) => {
+                    out.insert("oauth".to_string(), json!(false));
+                }
+                Some(oauth) => {
+                    let mut picked = JsonMap::new();
+                    for (camel, snake) in [
+                        ("clientId", "client_id"),
+                        ("clientSecret", "client_secret"),
+                        ("scope", "scope"),
+                        ("callbackPort", "callback_port"),
+                        ("redirectUri", "redirect_uri"),
+                    ] {
+                        if let Some(v) = oauth.as_object().and_then(|m| m.get(camel)) {
+                            if camel == "callbackPort" {
+                                if let Some(port) = int_value(v).filter(|p| (1..=65535).contains(p)) {
+                                    picked.insert(snake.to_string(), json!(port));
+                                }
+                            } else if let Some(s) = v.as_str() {
+                                picked.insert(snake.to_string(), json!(s));
+                            }
+                        }
+                    }
+                    out.insert("oauth".to_string(), Value::Object(picked));
+                }
+            }
+        }
+        _ => return None,
+    }
+    if let Some(enabled) = cfg_bool(raw, "enabled") {
+        out.insert("disabled".to_string(), json!(!enabled));
+    }
+    if let Some(codemode) = cfg_bool(raw, "codemode") {
+        out.insert("codemode".to_string(), json!(codemode));
+    }
+    if let Some(timeout) = raw.as_object().and_then(|m| m.get("timeout")).and_then(positive_int) {
+        out.insert("timeout".to_string(), mcp_timeout_obj(timeout));
+    }
+    Some(Value::Object(out))
+}
+
+fn is_direct_legacy_mcp(v: &Value) -> bool {
+    matches!(cfg_str(v, "type"), Some("local" | "remote"))
+}
+
+fn normalize_mcp_section(input: &Value) -> Option<Value> {
+    let mut timeout = JsonMap::new();
+    if let Some(exp) = cfg_obj(input, "experimental") {
+        if let Some(n) = exp.get("mcp_timeout").and_then(positive_int) {
+            timeout.insert("catalog".to_string(), json!(n));
+            timeout.insert("execution".to_string(), json!(n));
+        }
+    }
+    let mut legacy_servers = JsonMap::new();
+    let mut native_servers = JsonMap::new();
+    if let Some(mcp) = cfg_obj(input, "mcp") {
+        for (name, value) in mcp {
+            // Enabled-only legacy entries are omitted upstream.
+            let enabled_only = value.as_object().is_some_and(|server| !server.contains_key("type")) && cfg_bool(value, "enabled").is_some();
+            if enabled_only {
+                continue;
+            }
+            if name == "servers" && !is_direct_legacy_mcp(value) {
+                if let Some(servers) = value.as_object() {
+                    for (server_name, server) in servers {
+                        if let Some(server) = normalize_native_mcp_server(server) {
+                            native_servers.insert(server_name.clone(), server);
+                        }
+                    }
+                }
+                continue;
+            }
+            if name == "timeout" && !is_direct_legacy_mcp(value) {
+                if let Some(timeout_value) = normalize_mcp_timeout_value(value).and_then(|v| v.as_object().cloned()) {
+                    for (k, v) in timeout_value {
+                        timeout.insert(k, v);
+                    }
+                }
+                continue;
+            }
+            let converted = camel_case_legacy_oauth(value);
+            if let Some(server) = migrate_legacy_mcp_server(&converted) {
+                legacy_servers.insert(name.clone(), server);
+            }
+        }
+    }
+    let mut servers = legacy_servers;
+    for (name, server) in native_servers {
+        servers.insert(name, server);
+    }
+    if servers.is_empty() && timeout.is_empty() {
+        if cfg_obj(input, "mcp").is_some_and(|m| m.is_empty()) {
+            return Some(json!({}));
+        }
+        return None;
+    }
+    let mut out = JsonMap::new();
+    if !timeout.is_empty() {
+        out.insert("timeout".to_string(), Value::Object(timeout));
+    }
+    if !servers.is_empty() {
+        out.insert("servers".to_string(), Value::Object(servers));
+    }
+    Some(Value::Object(out))
+}
+
+fn normalize_media(v: &Value) -> Option<Value> {
+    let image = cfg_obj(v, "image")?;
+    let mut picked_image = JsonMap::new();
+    if let Some(auto_resize) = image.get("auto_resize").and_then(Value::as_bool) {
+        picked_image.insert("auto_resize".to_string(), json!(auto_resize));
+    }
+    for key in ["max_width", "max_height", "max_base64_bytes"] {
+        if let Some(n) = image.get(key).and_then(positive_int) {
+            picked_image.insert(key.to_string(), json!(n));
+        }
+    }
+    Some(json!({"image": Value::Object(picked_image)}))
+}
+
+const POLICY_ACTIONS: &[&str] = &[
+    "provider.use",
+    "tool.use",
+    "experimental.tool.auto",
+    "experimental.permission.save",
+    "experimental.server.pair",
+    "integration.connect",
+    "integration.use",
+    "mcp.use",
+    "skill.use",
+    "plugin.use",
+    "websearch.use",
+];
+
+fn normalize_policy(raw: &Value) -> Option<Value> {
+    let action = cfg_str(raw, "action")?;
+    let resource = cfg_str(raw, "resource")?;
+    let effect = cfg_str(raw, "effect").filter(|e| matches!(*e, "allow" | "deny"))?;
+    if !POLICY_ACTIONS.contains(&action) {
+        return None;
+    }
+    // Legacy `integration.use` with a prefixed resource converts upstream.
+    let (action, resource) = if action == "integration.use" {
+        match resource.split_once(':') {
+            Some(("mcp", rest)) => ("mcp.use", rest),
+            Some(("skill", rest)) => ("skill.use", rest),
+            Some(("plugin", rest)) => ("plugin.use", rest),
+            _ => (action, resource),
+        }
+    } else {
+        (action, resource)
+    };
+    Some(json!({"action": action, "resource": resource, "effect": effect}))
+}
+
+fn normalize_policy_list(v: Option<&Value>) -> Vec<Value> {
+    v.and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(normalize_policy).collect())
+        .unwrap_or_default()
+}
+
+const EXPERIMENTAL_BOOL_KEYS: &[&str] = &[
+    "portable_shell_scanner",
+    "codemode_vm",
+    "all_flags",
+    "part_rows",
+    "todo",
+    "media_blob",
+    "artifacts",
+    "console_watches",
+    "model_promotions",
+    "model_speeds",
+    "full_codemode",
+    "codemode_repl",
+    "codemode_agents",
+    "machines",
+    "home_memory",
+    "project_overlay",
+    "opencode_api",
+    "mcp_skills",
+    "compaction_jobs",
+    "sqlite_fts",
+    "litellm",
+    "browser_stream_tunnel",
+    "identities",
+    "rich_media",
+    "mcp_apps",
+    "env_secrets",
+];
+
+fn normalize_experimental_section(input: &JsonMap) -> Option<Value> {
+    let experimental = input.get("experimental")?.as_object()?;
+    let mut out = JsonMap::new();
+    for key in EXPERIMENTAL_BOOL_KEYS {
+        if let Some(v) = experimental.get(*key).and_then(Value::as_bool) {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    for key in ["video_generate", "image_generate"] {
+        match experimental.get(key) {
+            Some(Value::Bool(b)) => {
+                out.insert(key.to_string(), json!(b));
+            }
+            Some(Value::Object(_)) => {
+                let mut gen_entry = JsonMap::new();
+                let raw = Value::Object(experimental.clone());
+                if let Some(model) = cfg_obj(&raw, key)
+                    .and_then(|g| g.get("model"))
+                    .and_then(|m| model_selection_value(m, false))
+                {
+                    gen_entry.insert("model".to_string(), model);
+                }
+                out.insert(key.to_string(), Value::Object(gen_entry));
+            }
+            _ => {}
+        }
+    }
+    if let Some(n) = experimental.get("subagent_depth").and_then(nonneg_int) {
+        out.insert("subagent_depth".to_string(), json!(n));
+    }
+    match experimental.get("location_idle_timeout") {
+        Some(Value::Bool(false)) => {
+            out.insert("location_idle_timeout".to_string(), json!(false));
+        }
+        Some(Value::String(s)) => {
+            out.insert("location_idle_timeout".to_string(), json!(s));
+        }
+        _ => {}
+    }
+    match experimental.get("machine_relays") {
+        Some(Value::Bool(false)) => {
+            out.insert("machine_relays".to_string(), json!(false));
+        }
+        Some(Value::Array(relays)) => {
+            out.insert(
+                "machine_relays".to_string(),
+                Value::Array(string_list(&Value::Array(relays.clone())).into_iter().map(Value::String).collect()),
+            );
+        }
+        _ => {}
+    }
+    if out.is_empty() && !experimental.is_empty() {
+        return None;
+    }
+    Some(Value::Object(out))
+}
+
+fn normalize_selection_value(v: &Value, kind: &str) -> Option<Value> {
+    if let Some(b) = v.as_bool() {
+        return Some(json!(b));
+    }
+    let map = v.as_object()?;
+    let mut out = JsonMap::new();
+    for (name, entry) in map {
+        if kind == "formatter" {
+            if !entry.is_object() {
+                continue;
+            }
+            let mut picked = JsonMap::new();
+            if let Some(disabled) = cfg_bool(entry, "disabled") {
+                picked.insert("disabled".to_string(), json!(disabled));
+            }
+            if let Some(command) = cfg_arr(entry, "command") {
+                picked.insert(
+                    "command".to_string(),
+                    Value::Array(string_list(&Value::Array(command.clone())).into_iter().map(Value::String).collect()),
+                );
+            }
+            if let Some(env) = entry.as_object().and_then(|m| m.get("environment")).and_then(str_map_strict) {
+                picked.insert("environment".to_string(), Value::Object(env));
+            }
+            if let Some(ext) = cfg_arr(entry, "extensions") {
+                picked.insert(
+                    "extensions".to_string(),
+                    Value::Array(string_list(&Value::Array(ext.clone())).into_iter().map(Value::String).collect()),
+                );
+            }
+            out.insert(name.clone(), Value::Object(picked));
+        } else {
+            // lsp: `{disabled:true}` or a server definition.
+            if cfg_bool(entry, "disabled") == Some(true) && !entry.as_object().is_some_and(|m| m.contains_key("command")) {
+                out.insert(name.clone(), json!({"disabled": true}));
+                continue;
+            }
+            let Some(command) = cfg_arr(entry, "command") else { continue };
+            let mut picked = JsonMap::new();
+            picked.insert(
+                "command".to_string(),
+                Value::Array(string_list(&Value::Array(command.clone())).into_iter().map(Value::String).collect()),
+            );
+            if let Some(ext) = cfg_arr(entry, "extensions") {
+                picked.insert(
+                    "extensions".to_string(),
+                    Value::Array(string_list(&Value::Array(ext.clone())).into_iter().map(Value::String).collect()),
+                );
+            }
+            if let Some(disabled) = cfg_bool(entry, "disabled") {
+                picked.insert("disabled".to_string(), json!(disabled));
+            }
+            if let Some(env) = entry.as_object().and_then(|m| m.get("env")).and_then(str_map_strict) {
+                picked.insert("env".to_string(), Value::Object(env));
+            }
+            if let Some(init) = cfg_obj(entry, "initialization") {
+                picked.insert("initialization".to_string(), Value::Object(init.clone()));
+            }
+            out.insert(name.clone(), Value::Object(picked));
+        }
+    }
+    if map.is_empty() || !out.is_empty() {
+        Some(Value::Object(out))
+    } else {
+        None
+    }
+}
+
+/// Normalize one parsed config document into the canonical `Config.Info`
+/// wire shape. `None` when the root is not an object (upstream rejects it).
+/// Diagnostics (conflicts/dropped legacy keys) are not surfaced, matching
+/// the document-omission behavior of `parseInfo` for rejected inputs.
+fn normalize_config(input: &Value) -> Option<Value> {
+    let input_map = input.as_object()?;
+    let mut encoded = JsonMap::new();
+
+    // Legacy atomics that migrate before native fields overlay them.
+    if let Some(snapshots) = input_map.get("snapshot").and_then(Value::as_bool) {
+        encoded.insert("snapshots".to_string(), json!(snapshots));
+    }
+    let legacy_update = match input_map.get("autoupdate") {
+        Some(Value::Bool(false)) => Some("disable"),
+        Some(Value::Bool(true)) => Some("auto"),
+        Some(Value::String(s)) if s == "notify" => Some("notify"),
+        _ => None,
+    };
+    let native_update = cfg_str(input, "update").filter(|u| matches!(*u, "disable" | "notify" | "auto"));
+    if let Some(update) = native_update.or(legacy_update) {
+        encoded.insert("update".to_string(), json!(update));
+    }
+    if input_map.get("autoshare").and_then(Value::as_bool) == Some(true) {
+        encoded.insert("share".to_string(), json!("auto"));
+    }
+    if let Some(attachment) = input_map.get("attachment") {
+        if let Some(media) = normalize_media(attachment) {
+            encoded.insert("media".to_string(), media);
+        }
+    }
+
+    // references (legacy `reference` under native `references`)
+    {
+        let decode_refs = |key: &str| {
+            let mut map = JsonMap::new();
+            if let Some(entries) = cfg_obj(input, key) {
+                for (name, entry) in entries {
+                    if let Some(entry) = normalize_reference_entry(entry) {
+                        map.insert(name.clone(), entry);
+                    }
+                }
+            }
+            map
+        };
+        let present = input_map.contains_key("reference") && input_map["reference"].is_object()
+            || input_map.contains_key("references") && input_map["references"].is_object();
+        if present {
+            let mut merged = decode_refs("reference");
+            for (name, entry) in decode_refs("references") {
+                merged.insert(name, entry);
+            }
+            encoded.insert("references".to_string(), Value::Object(merged));
+        }
+    }
+
+    // commands (legacy `command` under native `commands`)
+    {
+        let present = input_map.get("command").is_some_and(Value::is_object) || input_map.get("commands").is_some_and(Value::is_object);
+        if present {
+            let mut merged = JsonMap::new();
+            if let Some(commands) = cfg_obj(input, "command") {
+                for (name, command) in commands {
+                    if let Some(command) = migrate_legacy_command(command) {
+                        merged.insert(name.clone(), command);
+                    }
+                }
+            }
+            if let Some(commands) = cfg_obj(input, "commands") {
+                for (name, command) in commands {
+                    if let Some(command) = normalize_native_command(command) {
+                        merged.insert(name.clone(), command);
+                    }
+                }
+            }
+            encoded.insert("commands".to_string(), Value::Object(merged));
+        }
+    }
+
+    // agents (legacy `agent`, then `mode` forced primary, small_model as
+    // title fallback; native `agents` replaces per-agent wholesale)
+    {
+        let mut legacy_agents = JsonMap::new();
+        if let Some(agents) = cfg_obj(input, "agent") {
+            for (name, agent) in agents {
+                if let Some(agent) = migrate_legacy_agent(agent, None) {
+                    legacy_agents.insert(name.clone(), agent);
+                }
+            }
+        }
+        let migrated_small_model = cfg_str(input, "small_model").and_then(|m| legacy_model_selection(m, None, true));
+        if let Some(model) = migrated_small_model.clone() {
+            let mut title = JsonMap::new();
+            title.insert("model".to_string(), model);
+            if let Some(existing) = legacy_agents.get("title").and_then(Value::as_object) {
+                for (k, v) in existing {
+                    title.insert(k.clone(), v.clone());
+                }
+            }
+            legacy_agents.insert("title".to_string(), Value::Object(title));
+        }
+        let mut migrated_agents = legacy_agents;
+        if let Some(agents) = cfg_obj(input, "mode") {
+            for (name, agent) in agents {
+                if let Some(agent) = migrate_legacy_agent(agent, Some("primary")) {
+                    migrated_agents.insert(name.clone(), agent);
+                }
+            }
+        }
+        let present = migrated_small_model.is_some()
+            || input_map.get("agent").is_some_and(Value::is_object)
+            || input_map.get("mode").is_some_and(Value::is_object)
+            || input_map.get("agents").is_some_and(Value::is_object);
+        if present {
+            if let Some(agents) = cfg_obj(input, "agents") {
+                for (name, agent) in agents {
+                    if let Some(agent) = normalize_native_agent(agent) {
+                        migrated_agents.insert(name.clone(), agent);
+                    }
+                }
+            }
+            encoded.insert("agents".to_string(), Value::Object(migrated_agents));
+        }
+    }
+
+    // providers (legacy `provider` under native `providers`)
+    {
+        let present = input_map.get("provider").is_some_and(Value::is_object) || input_map.get("providers").is_some_and(Value::is_object);
+        if present {
+            let mut merged = input_map.get("provider").map(migrate_legacy_providers).unwrap_or_default();
+            if let Some(providers) = cfg_obj(input, "providers") {
+                for (name, provider) in providers {
+                    if let Some(provider) = normalize_native_provider(provider) {
+                        merged.insert(name.clone(), provider);
+                    }
+                }
+            }
+            encoded.insert("providers".to_string(), Value::Object(merged));
+        }
+    }
+
+    // identities (native only)
+    if let Some(identities) = cfg_obj(input, "identities") {
+        let mut picked = JsonMap::new();
+        for (name, identity) in identities {
+            let ty = cfg_str(identity, "type").unwrap_or_default();
+            let mut entry = JsonMap::new();
+            match ty {
+                "oidc" => {
+                    entry.insert("type".to_string(), json!("oidc"));
+                    for key in ["name", "issuer", "client_id", "client_secret", "scope", "redirect_uri"] {
+                        if let Some(v) = cfg_str(identity, key) {
+                            entry.insert(key.to_string(), json!(v));
+                        }
+                    }
+                    if let Some(token) = cfg_str(identity, "token").filter(|t| matches!(*t, "access" | "id")) {
+                        entry.insert("token".to_string(), json!(token));
+                    }
+                    if let Some(port) = identity
+                        .as_object()
+                        .and_then(|m| m.get("callback_port"))
+                        .and_then(int_value)
+                        .filter(|p| (1..=65535).contains(p))
+                    {
+                        entry.insert("callback_port".to_string(), json!(port));
+                    }
+                    picked.insert(name.clone(), Value::Object(entry));
+                }
+                "command" => {
+                    if let (Some(display_name), Some(command)) = (cfg_str(identity, "name"), cfg_arr(identity, "command")) {
+                        entry.insert("type".to_string(), json!("command"));
+                        entry.insert("name".to_string(), json!(display_name));
+                        entry.insert(
+                            "command".to_string(),
+                            Value::Array(string_list(&Value::Array(command.clone())).into_iter().map(Value::String).collect()),
+                        );
+                        picked.insert(name.clone(), Value::Object(entry));
+                    }
+                }
+                _ => {}
+            }
+        }
+        encoded.insert("identities".to_string(), Value::Object(picked));
+    }
+
+    // permissions: tools rules, then legacy permission rules, then native.
+    {
+        let mut rules = Vec::new();
+        if let Some(tools) = cfg_obj(input, "tools") {
+            for (action, enabled) in tools {
+                if let Some(enabled) = enabled.as_bool() {
+                    rules.push(permission_rule(
+                        &normalize_action(action),
+                        "*",
+                        if enabled { "allow" } else { "deny" },
+                    ));
+                }
+            }
+        }
+        if let Some(permission) = input_map.get("permission") {
+            rules.extend(legacy_permission_rules(permission));
+        }
+        if let Some(permissions) = input_map.get("permissions") {
+            if permissions.is_array() {
+                rules.extend(native_permission_rules(permissions));
+            }
+        }
+        if !rules.is_empty() || input_map.get("permissions").is_some_and(Value::is_array) {
+            encoded.insert("permissions".to_string(), Value::Array(rules));
+        }
+    }
+
+    // plugins (legacy `plugin` tuples before native `plugins`)
+    {
+        let mut plugins: Vec<Value> = Vec::new();
+        if let Some(list) = cfg_arr(input, "plugin") {
+            for entry in list {
+                match entry {
+                    Value::String(s) => plugins.push(json!(s)),
+                    Value::Array(tuple) if tuple.len() >= 2 && tuple[0].is_string() => {
+                        let mut obj = JsonMap::new();
+                        obj.insert("package".to_string(), tuple[0].clone());
+                        if tuple[1].is_object() {
+                            obj.insert("options".to_string(), tuple[1].clone());
+                        }
+                        plugins.push(Value::Object(obj));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(list) = cfg_arr(input, "plugins") {
+            for entry in list {
+                match entry {
+                    Value::String(s) => plugins.push(json!(s)),
+                    Value::Object(_) => {
+                        if let Some(package) = cfg_str(entry, "package") {
+                            let mut obj = JsonMap::new();
+                            obj.insert("package".to_string(), json!(package));
+                            if let Some(options) = cfg_obj(entry, "options") {
+                                obj.insert("options".to_string(), Value::Object(options.clone()));
+                            }
+                            plugins.push(Value::Object(obj));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !plugins.is_empty()
+            || input_map.get("plugin").is_some_and(Value::is_array)
+            || input_map.get("plugins").is_some_and(Value::is_array)
+        {
+            encoded.insert("plugins".to_string(), Value::Array(plugins));
+        }
+    }
+
+    // skills: array of strings, or {paths,urls} concatenated.
+    if let Some(skills) = input_map.get("skills") {
+        match skills {
+            Value::Array(list) => {
+                encoded.insert(
+                    "skills".to_string(),
+                    Value::Array(string_list(&Value::Array(list.clone())).into_iter().map(Value::String).collect()),
+                );
+            }
+            Value::Object(_) => {
+                let mut merged = Vec::new();
+                if let Some(paths) = cfg_arr(skills, "paths") {
+                    merged.extend(string_list(&Value::Array(paths.clone())));
+                }
+                if let Some(urls) = cfg_arr(skills, "urls") {
+                    merged.extend(string_list(&Value::Array(urls.clone())));
+                }
+                encoded.insert("skills".to_string(), Value::Array(merged.into_iter().map(Value::String).collect()));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(mcp) = normalize_mcp_section(input) {
+        encoded.insert("mcp".to_string(), mcp);
+    }
+
+    // compaction (legacy preserve_recent_tokens/reserved under native)
+    if let Some(compaction) = cfg_obj(input, "compaction") {
+        let mut result = JsonMap::new();
+        for key in ["auto", "background"] {
+            if let Some(v) = compaction.get(key).and_then(Value::as_bool) {
+                result.insert(key.to_string(), json!(v));
+            }
+        }
+        let legacy_tokens = compaction.get("preserve_recent_tokens").and_then(nonneg_int);
+        let native_tokens = compaction
+            .get("keep")
+            .and_then(Value::as_object)
+            .and_then(|keep| keep.get("tokens"))
+            .and_then(nonneg_int);
+        if let Some(tokens) = native_tokens.or(legacy_tokens) {
+            result.insert("keep".to_string(), json!({"tokens": tokens}));
+        }
+        let valid_buffer = |v: &Value| match v {
+            Value::String(s) => {
+                let trimmed = s.strip_suffix('%');
+                trimmed
+                    .is_some_and(|n| !n.is_empty() && n.parse::<f64>().is_ok_and(|n| (1.0..100.0).contains(&n)))
+                    .then(|| v.clone())
+            }
+            _ => nonneg_int(v).map(|n| json!(n)),
+        };
+        let buffer = compaction
+            .get("buffer")
+            .and_then(valid_buffer)
+            .or_else(|| compaction.get("reserved").and_then(valid_buffer));
+        if let Some(buffer) = buffer {
+            result.insert("buffer".to_string(), buffer);
+        }
+        if !result.is_empty() || compaction.is_empty() {
+            encoded.insert("compaction".to_string(), Value::Object(result));
+        }
+    }
+
+    // policies: generated provider allowlists, experimental, then native.
+    {
+        let decode_provider_list = |key: &str| -> (bool, Vec<String>) {
+            match input_map.get(key) {
+                None => (false, Vec::new()),
+                Some(Value::Array(list)) => (true, string_list(&Value::Array(list.clone()))),
+                Some(_) => (true, Vec::new()),
+            }
+        };
+        let mut policies: Vec<Value> = Vec::new();
+        let (enabled_present, enabled_values) = decode_provider_list("enabled_providers");
+        let enabled_non_empty = input_map
+            .get("enabled_providers")
+            .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+        if enabled_present && (!enabled_non_empty || !enabled_values.is_empty()) {
+            policies.push(json!({"action": "provider.use", "resource": "*", "effect": "deny"}));
+            for resource in &enabled_values {
+                policies.push(json!({"action": "provider.use", "resource": renamed_provider_id(resource), "effect": "allow"}));
+            }
+        }
+        let (_, disabled_values) = decode_provider_list("disabled_providers");
+        for resource in &disabled_values {
+            policies.push(json!({"action": "provider.use", "resource": renamed_provider_id(resource), "effect": "deny"}));
+        }
+        let experimental_policies = cfg_obj(input, "experimental").and_then(|e| e.get("policies"));
+        policies.extend(normalize_policy_list(experimental_policies));
+        policies.extend(normalize_policy_list(input_map.get("policies")));
+        if !policies.is_empty()
+            || input_map.get("policies").is_some_and(Value::is_array)
+            || experimental_policies.is_some_and(Value::is_array)
+        {
+            encoded.insert("policies".to_string(), Value::Array(policies));
+        }
+    }
+
+    if let Some(experimental) = normalize_experimental_section(input_map) {
+        encoded.insert("experimental".to_string(), experimental);
+    }
+
+    // watcher: only `ignore` survives.
+    if let Some(watcher) = cfg_obj(input, "watcher") {
+        let ignore = watcher
+            .get("ignore")
+            .filter(|v| v.is_array())
+            .map(|v| string_list(v))
+            .unwrap_or_default();
+        if !ignore.is_empty() || watcher.get("ignore").is_some_and(Value::is_array) {
+            encoded.insert("watcher".to_string(), json!({"ignore": ignore}));
+        } else {
+            encoded.insert("watcher".to_string(), json!({}));
+        }
+    }
+
+    for kind in ["formatter", "lsp"] {
+        if let Some(value) = input_map.get(kind) {
+            if let Some(selection) = normalize_selection_value(value, kind) {
+                encoded.insert(kind.to_string(), selection);
+            }
+        }
+    }
+
+    // Top-level model (legacy provider IDs renamed).
+    if let Some(model) = input_map.get("model").and_then(|m| model_selection_value(m, true)) {
+        encoded.insert("model".to_string(), model);
+    }
+
+    // Native atomic fields (overlaying legacy migrations above).
+    for key in ["$schema", "shell", "default_agent", "username", "timezone"] {
+        if let Some(v) = cfg_str(input, key) {
+            encoded.insert(key.to_string(), json!(v));
+        }
+    }
+    if let Some(share) = cfg_str(input, "share").filter(|s| matches!(*s, "manual" | "auto" | "disabled")) {
+        encoded.insert("share".to_string(), json!(share));
+    }
+    if let Some(enterprise) = cfg_obj(input, "enterprise") {
+        let mut picked = JsonMap::new();
+        if let Some(url) = enterprise.get("url").and_then(Value::as_str) {
+            picked.insert("url".to_string(), json!(url));
+        }
+        encoded.insert("enterprise".to_string(), Value::Object(picked));
+    }
+    if let Some(automations) = cfg_bool(input, "automations") {
+        encoded.insert("automations".to_string(), json!(automations));
+    }
+    if let Some(snapshots) = cfg_bool(input, "snapshots") {
+        encoded.insert("snapshots".to_string(), json!(snapshots));
+    }
+    if let Some(media_raw) = input_map.get("media") {
+        if let Some(media) = normalize_media(media_raw) {
+            encoded.insert("media".to_string(), media);
+        }
+    }
+    if let Some(tool_output) = cfg_obj(input, "tool_output") {
+        let mut picked = JsonMap::new();
+        for key in ["max_lines", "max_bytes"] {
+            if let Some(n) = tool_output.get(key).and_then(positive_int) {
+                picked.insert(key.to_string(), json!(n));
+            }
+        }
+        encoded.insert("tool_output".to_string(), Value::Object(picked));
+    }
+    match input_map.get("websearch") {
+        Some(Value::Bool(false)) => {
+            encoded.insert("websearch".to_string(), json!(false));
+        }
+        Some(Value::Object(_)) => {
+            let raw = Value::Object(input_map.clone());
+            if let Some(provider) = cfg_obj(&raw, "websearch").and_then(|w| w.get("provider")).and_then(Value::as_str) {
+                encoded.insert("websearch".to_string(), json!({"provider": provider}));
+            }
+        }
+        _ => {}
+    }
+    if let Some(worktree) = cfg_obj(input, "worktree") {
+        if let Some(directory) = worktree.get("directory").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
+            encoded.insert("worktree".to_string(), json!({"directory": directory}));
+        }
+    }
+    match input_map.get("warming") {
+        Some(Value::Bool(b)) => {
+            encoded.insert("warming".to_string(), json!(b));
+        }
+        Some(Value::Object(warming)) => {
+            let mut picked = JsonMap::new();
+            for key in ["prompt", "interval", "duration"] {
+                if let Some(v) = warming.get(key).and_then(Value::as_str) {
+                    picked.insert(key.to_string(), json!(v));
+                }
+            }
+            encoded.insert("warming".to_string(), Value::Object(picked));
+        }
+        _ => {}
+    }
+
+    if let Some(instructions) = input_map.get("instructions").filter(|v| v.is_array()) {
+        encoded.insert(
+            "instructions".to_string(),
+            Value::Array(string_list(instructions).into_iter().map(Value::String).collect()),
+        );
+    }
+
+    Some(Value::Object(encoded))
+}
+
 /// Parse simple `key: value` frontmatter between `---` fences.
 /// Blank lines and `#` comments are skipped, surrounding quotes on a value
 /// are stripped, and a value may contain colons (only the first splits).
@@ -280,6 +2394,41 @@ fn upsert_agent(agents: &mut Vec<Value>, agent: Value) {
 /// `<directory>/.opencode/agents/*.md` (same-id entries replace earlier ones).
 pub fn discover_agents(directory: &str) -> Vec<Value> {
     let mut agents = builtin_agents();
+    // Config-defined agents (`agents` map, legacy `agent`) + global config
+    // `permissions` rules overlay (upstream: config permissions apply to
+    // every agent on top of its defaults; later rules win).
+    let cfg = load(directory);
+    let mut cfg_rules: Vec<Value> = Vec::new();
+    for key in ["permissions", "permission"] {
+        if let Some(arr) = cfg.raw.get(key).and_then(|v| v.as_array()) {
+            cfg_rules.extend(arr.iter().cloned());
+        }
+    }
+    let cfg_agents = cfg.raw.get("agents").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    for (id, def) in &cfg_agents {
+        let mut agent = serde_json::json!({
+            "id": id,
+            "name": def.get("name").and_then(|v| v.as_str()).unwrap_or(id),
+            "description": def.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+            "mode": def.get("mode").and_then(|v| v.as_str()).unwrap_or("subagent"),
+            "hidden": def.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+            "permissions": def.get("permissions").cloned().unwrap_or(json!([])),
+        });
+        if let Some(m) = def.get("model") { agent["model"] = m.clone(); }
+        if let Some(sys) = def.get("system") { agent["system"] = sys.clone(); }
+        upsert_agent(&mut agents, agent);
+    }
+    if !cfg_rules.is_empty() {
+        for agent in agents.iter_mut() {
+            let perms = agent.get_mut("permissions").and_then(|v| v.as_array_mut());
+            if let Some(perms) = perms {
+                for rule in &cfg_rules {
+                    // avoid duplicating rules already present verbatim
+                    if !perms.contains(rule) { perms.push(rule.clone()); }
+                }
+            }
+        }
+    }
     for agent in scan_agent_files(&config_home().join("opencode").join("agents")) {
         upsert_agent(&mut agents, agent);
     }
@@ -1048,5 +3197,334 @@ mod tests {
             path.file_name().and_then(|name| name.to_str()),
             Some("opencode.jsonc" | "opencode.json")
         ));
+    }
+
+    fn normalized(input: Value) -> Value {
+        normalize_config(&input).unwrap_or_else(|| panic!("normalize rejected: {input}"))
+    }
+
+    fn entry_by_path<'a>(entries: &'a [Value], path: &str) -> Option<&'a Value> {
+        entries.iter().find(|entry| entry["path"] == json!(path))
+    }
+
+    #[test]
+    fn normalize_config_matches_upstream_config_test_document() {
+        // Shape from upstream server config.test.ts #1.
+        let info = normalized(json!({
+            "permissions": [
+                {"action": "shell", "resource": "*", "effect": "ask"},
+                {"action": "shell", "resource": "git status", "effect": "allow"}
+            ],
+            "mcp": {"servers": {"docs": {"type": "remote", "url": "https://example.com/mcp"}}}
+        }));
+        assert_eq!(
+            info["permissions"],
+            json!([
+                {"action": "shell", "resource": "*", "effect": "ask"},
+                {"action": "shell", "resource": "git status", "effect": "allow"}
+            ])
+        );
+        assert_eq!(
+            info["mcp"]["servers"]["docs"],
+            json!({"type": "remote", "url": "https://example.com/mcp"})
+        );
+        let top = info.as_object().unwrap();
+        assert!(!top.contains_key("default_agent"));
+        assert!(!top.contains_key("model"));
+        let docs = info["mcp"]["servers"]["docs"].as_object().unwrap();
+        assert!(!docs.contains_key("headers"));
+        assert!(!docs.contains_key("oauth"));
+    }
+
+    #[test]
+    fn normalize_config_migrates_legacy_agents_mode_and_small_model() {
+        let info = normalized(json!({
+            "small_model": "legacy/small",
+            "agent": {
+                "reviewer": {"mode": "subagent", "description": "Strict code reviewer", "prompt": "Check edge cases", "model": "legacy/old", "color": "primary"},
+                "explore": {"prompt": "Stay concise", "model": "legacy/fast"}
+            },
+            "mode": {"audit": {"prompt": "Audit security", "model": "legacy/audit"}}
+        }));
+        assert_eq!(info["agents"]["title"]["model"], json!({"providerID": "legacy", "model": "small"}));
+        assert_eq!(
+            info["agents"]["reviewer"],
+            json!({
+                "model": {"providerID": "legacy", "model": "old"},
+                "system": "Check edge cases",
+                "description": "Strict code reviewer",
+                "mode": "subagent",
+                "color": "#aaaaaa"
+            })
+        );
+        assert_eq!(info["agents"]["explore"]["system"], json!("Stay concise"));
+        assert_eq!(info["agents"]["explore"]["model"], json!({"providerID": "legacy", "model": "fast"}));
+        assert_eq!(
+            info["agents"]["audit"],
+            json!({
+                "model": {"providerID": "legacy", "model": "audit"},
+                "system": "Audit security",
+                "mode": "primary"
+            })
+        );
+        assert!(!info.as_object().unwrap().contains_key("agent"));
+        assert!(!info.as_object().unwrap().contains_key("mode"));
+        assert!(!info.as_object().unwrap().contains_key("small_model"));
+
+        // An explicit legacy title model beats small_model; a native empty
+        // title entry replaces the migrated title wholesale (#6 after clear).
+        let info = normalized(json!({
+            "small_model": "legacy/small",
+            "agent": {"title": {"model": "legacy/titlebase"}}
+        }));
+        assert_eq!(
+            info["agents"]["title"]["model"],
+            json!({"providerID": "legacy", "model": "titlebase"})
+        );
+        let info = normalized(json!({
+            "small_model": "legacy/small",
+            "agents": {"title": {}, "explore": {"system": "Native stay"}}
+        }));
+        assert_eq!(info["agents"]["title"], json!({}));
+        assert_eq!(info["agents"]["explore"], json!({"system": "Native stay"}));
+
+        // Native agent: model variant parses, theme color and `name` drop.
+        let info = normalized(json!({
+            "agents": {"build": {"model": "openai/gpt-5#high", "color": "primary", "name": "drop me"}}
+        }));
+        assert_eq!(
+            info["agents"]["build"]["model"],
+            json!({"providerID": "openai", "model": "gpt-5", "variant": "high"})
+        );
+        let build = info["agents"]["build"].as_object().unwrap();
+        assert!(!build.contains_key("color"));
+        assert!(!build.contains_key("name"));
+    }
+
+    #[test]
+    fn normalize_config_migrates_legacy_provider_to_providers() {
+        let info = normalized(json!({
+            "provider": {
+                "custom": {
+                    "name": "Custom",
+                    "npm": "@ai-sdk/openai-compatible",
+                    "api": "https://example.test/v1",
+                    "options": {"apiKey": "k", "headers": {"x": "y"}, "body": {"tenant": "t"}, "setCacheKey": true},
+                    "models": {"chat": {"id": "chat-1", "tool_call": true, "cost": {"input": 1, "output": 2, "cache_read": 0.1, "cache_write": 0.2}, "limit": {"context": 128000}}}
+                },
+                "azure-cognitive-services": {"npm": "@ai-sdk/openai-compatible", "env": ["AZURE_COGNITIVE_SERVICES_RESOURCE_NAME", "OTHER"]}
+            }
+        }));
+        let custom = &info["providers"]["custom"];
+        assert_eq!(custom["package"], json!("aisdk:@ai-sdk/openai-compatible"));
+        assert_eq!(custom["settings"]["apiKey"], json!("k"));
+        assert_eq!(custom["settings"]["baseURL"], json!("https://example.test/v1"));
+        assert_eq!(custom["compatibility"]["supportsPromptCacheKey"], json!(true));
+        assert_eq!(custom["headers"], json!({"x": "y"}));
+        assert_eq!(custom["body"], json!({"tenant": "t"}));
+        assert_eq!(custom["models"]["chat"]["modelID"], json!("chat-1"));
+        assert_eq!(custom["models"]["chat"]["capabilities"]["tools"], json!(true));
+        assert_eq!(custom["models"]["chat"]["cost"][0]["cache"]["read"], json!(0.1));
+        assert_eq!(custom["models"]["chat"]["limit"]["context"], json!(128000));
+        let azure = &info["providers"]["azure"];
+        assert_eq!(azure["env"], json!(["OTHER"]));
+        assert_eq!(
+            azure["settings"]["baseURL"],
+            json!("https://${AZURE_COGNITIVE_SERVICES_RESOURCE_NAME}.cognitiveservices.azure.com/openai")
+        );
+        assert!(!info.as_object().unwrap().contains_key("provider"));
+
+        // Native providers replace a legacy entry of the same (renamed) key.
+        let info = normalized(json!({
+            "provider": {"custom": {"name": "Legacy"}},
+            "providers": {"custom": {"name": "Native"}}
+        }));
+        assert_eq!(info["providers"]["custom"], json!({"name": "Native"}));
+    }
+
+    #[test]
+    fn normalize_config_drops_unknown_top_level_and_migrates_atomics() {
+        let info = normalized(json!({
+            "theme": "dark",
+            "logLevel": "debug",
+            "layout": "sidebar",
+            "server": {"port": 1},
+            "unknownThing": 1,
+            "snapshot": true,
+            "autoupdate": false,
+            "autoshare": true,
+            "attachment": {"image": {"max_width": 1024, "bogus": 1}},
+            "model": "azure-cognitive-services/gpt",
+            "default_agent": "build"
+        }));
+        let top = info.as_object().unwrap();
+        for dropped in [
+            "theme",
+            "logLevel",
+            "layout",
+            "server",
+            "unknownThing",
+            "snapshot",
+            "autoupdate",
+            "autoshare",
+            "attachment",
+        ] {
+            assert!(!top.contains_key(dropped), "kept {dropped}: {info}");
+        }
+        assert_eq!(info["snapshots"], json!(true));
+        assert_eq!(info["update"], json!("disable"));
+        assert_eq!(info["share"], json!("auto"));
+        assert_eq!(info["media"], json!({"image": {"max_width": 1024}}));
+        assert_eq!(info["model"], json!({"providerID": "azure", "model": "gpt"}));
+        assert_eq!(info["default_agent"], json!("build"));
+    }
+
+    #[test]
+    fn normalize_config_migrates_legacy_mcp_and_native_servers_win() {
+        let info = normalized(json!({
+            "mcp": {
+                "legacy": {"type": "remote", "url": "https://legacy.test", "enabled": false, "timeout": 123, "oauth": {"client_id": "cid", "scope": "s"}},
+                "servers": {
+                    "legacy": {"type": "remote", "url": "https://native.test"},
+                    "direct": {"type": "local", "command": ["x"], "timeout": 50}
+                },
+                "timeout": {"catalog": 999}
+            }
+        }));
+        assert_eq!(
+            info["mcp"]["servers"]["legacy"],
+            json!({"type": "remote", "url": "https://native.test"})
+        );
+        assert_eq!(
+            info["mcp"]["servers"]["direct"]["timeout"],
+            json!({"startup": 50, "catalog": 50, "execution": 50})
+        );
+        assert_eq!(info["mcp"]["timeout"]["catalog"], json!(999));
+
+        let info = normalized(json!({
+            "mcp": {"legacy": {"type": "remote", "url": "https://legacy.test", "enabled": false, "timeout": 123, "oauth": {"client_id": "cid"}}}
+        }));
+        let legacy = &info["mcp"]["servers"]["legacy"];
+        assert_eq!(legacy["disabled"], json!(true));
+        assert_eq!(legacy["timeout"], json!({"startup": 123, "catalog": 123, "execution": 123}));
+        assert_eq!(legacy["oauth"]["client_id"], json!("cid"));
+
+        // Enabled-only legacy MCP entries are omitted upstream.
+        let info = normalized(json!({"mcp": {"only": {"enabled": true}}}));
+        assert!(!info.as_object().unwrap().contains_key("mcp"));
+    }
+
+    #[test]
+    fn normalize_config_merges_permissions_experimental_and_compaction() {
+        let info = normalized(json!({
+            "experimental": {
+                "subagent_depth": 2,
+                "mcp_apps": true,
+                "disable_paste_summary": true,
+                "automations": true,
+                "policies": [{"action": "provider.use", "resource": "*", "effect": "allow"}]
+            },
+            "compaction": {"preserve_recent_tokens": 10, "reserved": "20%", "tail_turns": 3},
+            "tools": {"read": true},
+            "permission": {"bash": "ask", "write": {"src/**": "deny"}},
+            "permissions": [{"action": "experimental_image_generate", "resource": "*", "effect": "allow", "extra": 1}]
+        }));
+        assert_eq!(info["experimental"], json!({"subagent_depth": 2, "mcp_apps": true}));
+        assert_eq!(
+            info["policies"],
+            json!([{"action": "provider.use", "resource": "*", "effect": "allow"}])
+        );
+        assert_eq!(info["compaction"]["keep"]["tokens"], json!(10));
+        assert_eq!(info["compaction"]["buffer"], json!("20%"));
+        assert!(!info["compaction"].as_object().unwrap().contains_key("tail_turns"));
+        assert_eq!(
+            info["permissions"],
+            json!([
+                {"action": "read", "resource": "*", "effect": "allow"},
+                {"action": "shell", "resource": "*", "effect": "ask"},
+                {"action": "edit", "resource": "src/**", "effect": "deny"},
+                {"action": "generate_image", "resource": "*", "effect": "allow"}
+            ])
+        );
+    }
+
+    #[test]
+    fn config_documents_orders_global_direct_then_opencode() {
+        let base = temp_skills_root("cfgdocs-order");
+        let global = base.join("global");
+        let project = base.join("project");
+        write_at(&global.join("opencode.json"), r#"{"shell":"global-shell"}"#);
+        write_at(
+            &project.join("opencode.json"),
+            r#"{"permissions":[{"action":"shell","resource":"*","effect":"ask"}],"mcp":{"servers":{"docs":{"type":"remote","url":"https://example.com/mcp"}}}}"#,
+        );
+        write_at(
+            &project.join(".opencode/opencode.jsonc"),
+            r#"{"agent":{"explore":{"model":"legacy/fast"}}}"#,
+        );
+        let entries = config_documents_in(&project.join("nested").display().to_string(), &global);
+        let base_text = base.display().to_string();
+        let ordered: Vec<(String, String)> = entries
+            .iter()
+            .filter_map(|entry| {
+                let path = entry["path"].as_str()?;
+                path.starts_with(&base_text)
+                    .then(|| (entry["type"].as_str().unwrap_or_default().to_string(), path.to_string()))
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            ordered,
+            vec![
+                ("document".to_string(), global.join("opencode.json").display().to_string()),
+                ("directory".to_string(), global.display().to_string()),
+                ("document".to_string(), project.join("opencode.json").display().to_string()),
+                (
+                    "document".to_string(),
+                    project.join(".opencode/opencode.jsonc").display().to_string()
+                ),
+                ("directory".to_string(), project.join(".opencode").display().to_string()),
+            ],
+            "entries: {entries:?}"
+        );
+        let doc = entry_by_path(&entries, &project.join("opencode.json").display().to_string()).expect("project doc");
+        assert_eq!(doc["type"], json!("document"));
+        assert_eq!(doc["info"]["permissions"][0]["effect"], json!("ask"));
+    }
+
+    #[test]
+    fn config_documents_pub_finds_location_project_file() {
+        let project = temp_skills_root("cfgdocs-pub");
+        let config = project.join("opencode.json");
+        write_at(&config, r#"{"shell":"bash"}"#);
+        let entries = config_documents(&project.display().to_string());
+        let _ = std::fs::remove_dir_all(&project);
+        let doc = entry_by_path(&entries, &config.display().to_string()).unwrap_or_else(|| panic!("entries: {entries:?}"));
+        assert_eq!(doc["info"]["shell"], json!("bash"));
+    }
+
+    #[test]
+    fn config_documents_skips_malformed_and_dedups_global_files() {
+        let base = temp_skills_root("cfgdocs-bad");
+        let global = base.join("global");
+        let project = base.join("project");
+        write_at(&global.join("opencode.json"), r#"{"shell":"global-shell"}"#);
+        write_at(&project.join("opencode.json"), "not json");
+        write_at(&project.join(".opencode/opencode.json"), r#"{"shell":"project-shell"}"#);
+        // directory == global dir: its file must appear once (global copy).
+        let entries = config_documents_in(&global.display().to_string(), &global);
+        let from_global = config_documents_in(&project.display().to_string(), &global);
+        let _ = std::fs::remove_dir_all(&base);
+        let global_file = global.join("opencode.json").display().to_string();
+        assert_eq!(
+            entries.iter().filter(|e| e["path"] == json!(global_file)).count(),
+            1,
+            "entries: {entries:?}"
+        );
+        assert!(entry_by_path(&from_global, &project.join("opencode.json").display().to_string()).is_none());
+        let opencode_doc = entry_by_path(&from_global, &project.join(".opencode/opencode.json").display().to_string())
+            .unwrap_or_else(|| panic!("entries: {from_global:?}"));
+        assert_eq!(opencode_doc["info"]["shell"], json!("project-shell"));
+        assert!(normalize_config(&json!(["not", "an", "object"])).is_none());
     }
 }

@@ -80,3 +80,75 @@ Headline:
   throughput conclusions.
 - Track idle RSS trend: the in-memory session/message store grows
   with use, so idle-after-load RSS matters more than cold idle RSS.
+
+## Round 4 — 2026-12-12 16:49 UTC
+
+Same harness (`scripts/bench.sh`, sequential curl, n=50/endpoint),
+run twice back-to-back on port 14612 (`BENCH_PORT=14612`; script
+default is 14201) against the existing debug binary — no rebuild
+(task constraint: main session does the release build later).
+
+| Metric | Value |
+|---|---|
+| Date (UTC) | 2026-12-12 16:49 |
+| Binary | `target/debug/opencode-rust`, 16,426,360 bytes, built 16:42 UTC, sha256 `0284d9a2c8db933d0a19421a9060bfc5101550577db769418b113ca1019f3508` |
+| Host | Linux x86_64, 16 logical CPUs (`nproc`); load average 2.56 at bench time — machine not quiet (parallel round-4 agents, other debug instances running) |
+
+Raw TSV, both runs:
+
+```tsv
+idle_rss_kb	model_n	model_avg_ms	model_min_ms	model_max_ms	info_n	info_avg_ms	info_min_ms	info_max_ms	binary	port
+89724	50	22.339	20.154	25.243	50	0.577	0.320	0.906	/home/user/projects/opencode-rust/target/debug/opencode-rust	14612
+90116	50	20.927	18.493	26.734	50	0.486	0.246	0.973	/home/user/projects/opencode-rust/target/debug/opencode-rust	14612
+```
+
+Headline:
+
+- **Rust idle RSS (debug, cold): 89,724 / 90,116 KiB (87.6 / 88.0 MiB)**
+  — up from 13,748 KiB in the round-1 run above, and the binary grew
+  13,857,008 → 16,426,360 bytes. Two runs agree within 0.5%, so this
+  is a level shift in the current build, not noise.
+- **`/api/model`: 22.339 / 20.927 ms avg** (was 0.467 ms round 1).
+  Measured payload (separate probe, same binary): **258,054 bytes,
+  415 models**. The handler clones the whole registry per request
+  (`s.registry.models.clone()`, `src/main.rs:136`) and serializes it
+  to `Value`; that clone+serialize of a now-large catalog in a debug
+  (`opt-level 0`) build is the visible cost. Confirm on release.
+- **`/api/info`: 0.577 / 0.486 ms avg** — essentially unchanged.
+
+### TS server comparison (live service, not cold idle)
+
+Local TypeScript service measured read-only via `/proc/<pid>/status`
+(`ss` is not installed on this host; the listener was confirmed by
+matching socket inode in `/proc/net/tcp` to pid 44369's fds):
+
+- Process: `opencode serve --service` (Bun), pid 44369, listening on
+  `127.0.0.1:49374`, 33 threads, elapsed 07:45:11 at last sample.
+- `VmRSS` samples during the window: **966,572–987,732 KiB
+  (944–965 MiB)**, drifting ±2% as the live service works;
+  `VmHWM` (peak) **1,416,604 KiB (1.35 GiB)**.
+
+That is ~10.8× the Rust cold-idle figure — but it is **not**
+like-for-like: the TS number is a production service 7¾ hours into
+real sessions, not a cold idle process. No cold-idle TS baseline was
+taken (that would mean spawning a second TS server; not done here),
+so do not quote an idle-vs-idle ratio from this. The honest claim is
+narrower: current Rust debug cold idle is ~88 MiB, and the loaded TS
+service it would replace is sitting near 1 GiB RSS / 1.35 GiB peak.
+
+### Caveats (round 4, in addition to the section above)
+
+- **Debug build, as before.** All latencies are `opt-level 0`.
+- **Machine not quiet.** Load average 2.56, parallel subagents and
+  two other `opencode-rust` debug instances were running. The
+  0.4 MiB RSS agreement and 7% model-latency agreement between runs
+  suggest the level is real, but absolute ms values carry load noise.
+- **Source moved after the bench.** Parallel round-4 edits landed
+  in `src/storage.rs`, `src/routes_misc.rs`, and `src/session.rs`
+  minutes after the bench run. Numbers above describe binary sha256
+  `0284d9a2…` (built 16:42 UTC), not a build of the current tree.
+- `/api/model` payload is per-request work now: 258 KiB response
+  generated from a full registry clone each call. Any future
+  "model latency" comparisons must note catalog size.
+- TS RSS is one live sample series on one machine; `VmRSS` of a
+  working Bun service is a moving target (±2% seen in minutes).

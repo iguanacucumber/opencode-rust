@@ -4,10 +4,14 @@
 //! `permission-duplicate-id`, `permission-saved`, `schema-error` (request
 //! decoding), `handler-policy` (not-found shapes), and the active subset of
 //! `defect-response` / `request-site` that this server can already satisfy.
-//! Auth, CORS, request-site middleware, remote-access policy, defect
-//! injection, and the `/api/*` 404 fallback are TS-side middleware/parity
-//! gaps: their upstream cases are kept as `#[ignore]` tests citing the
-//! source case, so un-ignoring one is the parity checklist.
+//! CORS preflight and cross-site request-site cases are now ACTIVE
+//! middleware-expectation tests: they assert upstream behaviour and are
+//! expected to fail until the middleware lands in the main integration.
+//! Basic-auth, remote-access pair-policy, defect injection, and the
+//! `/api/*` 404 fallback remain `#[ignore]` parity gaps citing the source
+//! case (auth/pair-policy also need spawn-time env/config the
+//! `start_server()` helper does not support), so un-ignoring one is the
+//! parity checklist.
 //!
 //! No external crates: spawn `CARGO_BIN_EXE_opencode-rust`, speak HTTP/1.1
 //! over raw `TcpStream`s (mirrors `tests/conformance.rs`).
@@ -549,7 +553,8 @@ fn malformed_json_prompt_400_and_server_survives() {
 // --- request-site / defect-response active analogues ---
 
 /// `request-site.test.ts:32-36`: native clients (no Sec-Fetch) and
-/// same-origin calls pass. Cross-site rejection is middleware parity below.
+/// same-origin calls pass. Cross-site rejection is asserted below
+/// (`request_site_cross_site_post_403`).
 #[test]
 fn native_and_same_origin_clients_pass() {
     let server = start_server();
@@ -582,11 +587,11 @@ fn unknown_non_api_route_serves_spa_fallback() {
     );
 }
 
-// --- ignored: TS-side middleware / parity gaps ---
+// --- middleware expectations (active; red until middleware parity) ---
 
-/// Upstream `cors.test.ts:4-16`: custom origins extend defaults on preflight.
+/// Upstream `cors.test.ts:4-16`: custom origins extend defaults on
+/// preflight — OPTIONS with Origin -> 200 + ACAO echo + allow-methods.
 #[test]
-#[ignore = "pending: middleware parity"]
 fn cors_preflight_allowed_origin() {
     let server = start_server();
     let resp = request(
@@ -594,25 +599,25 @@ fn cors_preflight_allowed_origin() {
         "OPTIONS",
         "/api/info",
         None,
-        &[("Origin", "https://example.com"), ("Access-Control-Request-Method", "GET")],
+        &[("Origin", "http://localhost:3001"), ("Access-Control-Request-Method", "GET")],
     );
     assert_eq!(resp.status, 200, "preflight body: {}", resp.body);
-    let headers = resp.headers.to_ascii_lowercase();
-    assert!(
-        headers.contains("access-control-allow-origin"),
-        "preflight must echo ACAO, headers: {}",
-        resp.headers
-    );
-    assert!(
-        headers.contains("https://example.com"),
+    assert_eq!(
+        header_value(&resp.headers, "access-control-allow-origin").as_deref(),
+        Some("http://localhost:3001"),
         "preflight ACAO must echo allowed origin, headers: {}",
         resp.headers
+    );
+    let allow_methods = header_value(&resp.headers, "access-control-allow-methods")
+        .unwrap_or_else(|| panic!("preflight must send Access-Control-Allow-Methods, headers: {}", resp.headers));
+    assert!(
+        allow_methods.contains("GET"),
+        "preflight allow-methods must include requested GET, got {allow_methods:?}"
     );
 }
 
 /// Upstream `cors.test.ts:12-16`: lookalike/disallowed origins get no ACAO.
 #[test]
-#[ignore = "pending: middleware parity"]
 fn cors_preflight_disallowed_origin() {
     let server = start_server();
     let resp = request(
@@ -625,18 +630,19 @@ fn cors_preflight_disallowed_origin() {
             ("Access-Control-Request-Method", "GET"),
         ],
     );
-    let headers = resp.headers.to_ascii_lowercase();
     assert!(
-        !(resp.status == 200 && headers.contains("https://example.com.evil.test")),
-        "disallowed origin must not be echoed in ACAO: status {} headers {}",
+        header_value(&resp.headers, "access-control-allow-origin").is_none(),
+        "disallowed origin must get no ACAO header: status {} headers {}",
         resp.status,
         resp.headers
     );
 }
 
 /// Upstream `auth.test.ts:5-9`: only the fixed `opencode` username passes.
+/// Requires the server-password env set at spawn (password is `secret`
+/// below); `start_server()` has no env support, so this stays ignored.
 #[test]
-#[ignore = "pending: middleware parity"]
+#[ignore = "pending: Basic-auth middleware + spawn env support (start_server() cannot set OPENCODE_*_PASSWORD on the child)"]
 fn basic_auth_fixed_username_password() {
     let server = start_server();
 
@@ -661,8 +667,10 @@ fn basic_auth_fixed_username_password() {
 
 /// Upstream `auth.test.ts:11-30` + `remote-access.test.ts:61-68`: server
 /// session tokens (as Basic password) are accepted until password rotation.
+/// Needs a token actually issued by the server plus password env at spawn;
+/// `start_server()` supports neither, so this stays ignored.
 #[test]
-#[ignore = "pending: middleware parity"]
+#[ignore = "pending: Basic-auth middleware + spawn env support + issued session token (start_server() cannot set password env or issue tokens)"]
 fn basic_auth_session_token_accepted() {
     let server = start_server();
     let resp = request(
@@ -675,32 +683,47 @@ fn basic_auth_session_token_accepted() {
     assert_eq!(resp.status, 200, "session token body: {}", resp.body);
 }
 
-/// Upstream `request-site.test.ts:38-60`: cross-site API navigations/calls
-/// are 403; allowed origins and media/no-cors dests pass.
+/// Upstream `request-site.test.ts:38-60`: cross-site API calls are 403 —
+/// here a POST whose Origin mismatches the built-in Host header
+/// (`127.0.0.1:<port>`), and a POST carrying only
+/// `Sec-Fetch-Site: cross-site`. Allowed origins and media/no-cors dests
+/// pass (see `native_and_same_origin_clients_pass`).
 #[test]
-#[ignore = "pending: middleware parity"]
-fn request_site_cross_site_navigation_403() {
+fn request_site_cross_site_post_403() {
     let server = start_server();
-    let resp = request(
+
+    let origin_mismatch = request(
         server.port,
-        "GET",
-        "/api/path",
-        None,
-        &[
-            ("Sec-Fetch-Site", "cross-site"),
-            ("Sec-Fetch-Mode", "navigate"),
-            ("Sec-Fetch-Dest", "document"),
-        ],
+        "POST",
+        "/api/session",
+        Some("{}"),
+        &[("Origin", "https://evil.example.com"), ("Sec-Fetch-Site", "cross-site")],
     );
-    assert_eq!(resp.status, 403, "cross-site body: {}", resp.body);
-    assert_contains(&resp.body, "Cross-site requests to the API are not allowed", "cross-site message");
+    assert_eq!(origin_mismatch.status, 403, "cross-site Origin POST body: {}", origin_mismatch.body);
+    assert_contains(
+        &origin_mismatch.body,
+        "Cross-site requests to the API are not allowed",
+        "cross-site message",
+    );
+
+    // navigate mode from cross-site is always rejected (request-site.ts)
+    let navigate = request(
+        server.port,
+        "POST",
+        "/api/session",
+        Some("{}"),
+        &[("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "navigate")],
+    );
+    assert_eq!(navigate.status, 403, "cross-site navigate POST body: {}", navigate.body);
 }
 
 /// Upstream `remote-access.test.ts:54-69`: pair-deny policy refuses pairing
 /// and session/cookie remote access with 403 ForbiddenError, while a local
-/// password Basic auth still wins and passes.
+/// password Basic auth still wins and passes. Needs pair-deny config and
+/// password env at spawn; `start_server()` supports neither, so this
+/// stays ignored.
 #[test]
-#[ignore = "pending: middleware parity"]
+#[ignore = "pending: pair-policy middleware + spawn env/config support (start_server() cannot set password env or remote-access-off config)"]
 fn remote_access_pair_policy_deny_403() {
     let server = start_server();
     let pair = request(

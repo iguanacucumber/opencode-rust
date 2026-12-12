@@ -69,6 +69,77 @@ pub fn parse_event_types(query: &[(String, String)]) -> Option<Vec<String>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// Reject structurally unusable `types` filter values — and nothing else.
+///
+/// A value is rejected only when it is empty after trimming, or when
+/// it contains a control character (`char::is_control`: U+0000–U+001F,
+/// U+007F–U+009F, including interior tab/newline and DEL). Unknown
+/// literals, `rpc.*` plugin types, `server.connected`, mixed case and
+/// interior spaces all pass: this helper deliberately does **not**
+/// check membership of a literal set. There is consequently no
+/// `VALID_EVENT_TYPES: &[&str]` constant here — embedding the 107
+/// `V2Event` variant literals would drift from the upstream schema
+/// and duplicate the OpenAPI enum for no behavioural gain at this
+/// layer.
+///
+/// Upstream rejects out-of-set values at the HTTP schema layer
+/// instead: the query schema
+/// (`protocol/src/groups/event.ts`) is
+/// `ArrayEnsure<Union<Literals(ServerDefinitions types), rpc.*>>`,
+/// so an unknown literal fails schema decode with a `400` before
+/// `EventFeed.subscribe` ever sees it. Per the main wiring spec in
+/// `docs/r4-events-notes.md`, `main.rs` mirrors that at the HTTP
+/// edge: an unknown `types` value yields
+/// `400 InvalidRequestError{field: "types"}` — that check lives in
+/// main, not here. This helper covers the value hygiene main still
+/// needs before that point (empty segments slipped in by direct
+/// callers, control characters smuggled through query decoding);
+/// note [`parse_event_types`] already trims, drops empties and
+/// dedupes, so only interior control characters can survive it.
+///
+/// An empty slice is `Ok` — upstream treats an omitted or empty
+/// filter as unfiltered. The `Err` string is a human-readable
+/// reason suitable for the `message` of the `400` above.
+pub fn validate_event_type_values(types: &[String]) -> Result<(), String> {
+    for ty in types {
+        if ty.trim().is_empty() {
+            return Err("event type must not be empty".to_string());
+        }
+        if let Some(ch) = ty.chars().find(|c| c.is_control()) {
+            return Err(format!("event type {ty:?} contains control character U+{:04X}", ch as u32));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an event of `event_type` passes a `types` filter.
+///
+/// Mirrors upstream `EventFeed.subscribe` + publish
+/// (`event-feed.ts`): subscribing with no types — or an empty list —
+/// stores `undefined`, meaning unfiltered; otherwise the filter is a
+/// set of exact, case-sensitive type strings and only events whose
+/// `type` is in the set are delivered (`event-feed.ts:76,103`;
+/// `event-feed.test.ts:72-95` — a subscriber filtered to
+/// `credential.switched` receives only that event, an unfiltered one
+/// receives everything). Hence `None` and `Some(vec![])` both match
+/// every event type, and unknown values in the filter simply never
+/// match a real bus event. No trimming happens here: exact equality
+/// against the (already trimmed) values produced by
+/// [`parse_event_types`].
+///
+/// This is the per-bus-event check only. The initial
+/// `server.connected` seed frame is prepended by the handler ahead
+/// of any filtering upstream, so callers must send it unfiltered
+/// rather than running it through this helper.
+#[must_use]
+pub fn matches_types(event_type: &str, filter: &Option<Vec<String>>) -> bool {
+    match filter {
+        None => true,
+        Some(types) if types.is_empty() => true,
+        Some(types) => types.iter().any(|ty| ty == event_type),
+    }
+}
+
 /// Fresh per-connection stream ID for the `server.connected` seed
 /// frame (`data.stream`), in upstream's format: `crypto.randomUUID()`
 /// lowercase hyphenated UUIDv4 (`8-4-4-4-12`, version nibble `4`,
@@ -345,6 +416,10 @@ mod tests {
         pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
     }
 
+    fn type_values(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_string()).collect()
+    }
+
     #[test]
     fn parse_event_types_absent_or_empty_means_unfiltered() {
         // Upstream: omitted `types` -> all events; empty filter -> all events.
@@ -406,6 +481,112 @@ mod tests {
             parse_event_types(&query(&[("types", "rpc.custom"), ("types", "bogus.type")])),
             Some(vec!["rpc.custom".to_string(), "bogus.type".to_string()])
         );
+    }
+
+    #[test]
+    fn validate_event_type_values_accepts_empty_and_noncontrol_values() {
+        // Empty filter is unfiltered upstream, not an error.
+        assert_eq!(validate_event_type_values(&[]), Ok(()));
+        // Only empty-after-trim and control characters are rejected:
+        // unknown literals, `rpc.*`, mixed case, interior and
+        // surrounding spaces all pass (no literal-set membership here).
+        assert_eq!(
+            validate_event_type_values(&type_values(&[
+                "session.created",
+                "credential.switched",
+                "rpc.custom",
+                "bogus.type",
+                "server.connected",
+                "Session.Created",
+                "session created",
+                " session.created ",
+            ])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn validate_event_type_values_rejects_empty_after_trim() {
+        for bad in ["", "   ", "\t\n "] {
+            assert_eq!(
+                validate_event_type_values(&type_values(&[bad])),
+                Err("event type must not be empty".to_string()),
+                "rejected value: {bad:?}"
+            );
+        }
+        // One bad value rejects the whole filter, wherever it sits.
+        assert!(validate_event_type_values(&type_values(&["session.created", ""])).is_err());
+        assert!(validate_event_type_values(&type_values(&["", "session.created"])).is_err());
+    }
+
+    #[test]
+    fn validate_event_type_values_rejects_control_characters() {
+        for bad in ["session.\tcreated", "session.created\n", "a\0b", "a\u{1}b", "a\u{7f}b"] {
+            let err = validate_event_type_values(&type_values(&[bad])).expect_err("control character rejected");
+            assert!(err.contains("control character"), "message for {bad:?}: {err}");
+        }
+        // The offending codepoint is reported (`\t` == U+0009).
+        let err = validate_event_type_values(&type_values(&["a\tb"])).expect_err("tab rejected");
+        assert!(err.contains("U+0009"), "message names codepoint: {err}");
+    }
+
+    #[test]
+    fn validate_event_type_values_composes_with_parse_event_types() {
+        let parsed = parse_event_types(&query(&[("types", "session.created,credential.switched")])).expect("filter present");
+        assert_eq!(validate_event_type_values(&parsed), Ok(()));
+        // Parsing drops empty segments, but an interior control
+        // character survives trimming and is caught here.
+        let parsed = parse_event_types(&query(&[("types", "session.created,,session.\tcreated")])).expect("filter present");
+        assert!(validate_event_type_values(&parsed).is_err());
+    }
+
+    #[test]
+    fn matches_types_none_or_empty_filter_matches_everything() {
+        // Upstream: `types?.length ? new Set(types) : undefined` — an
+        // omitted or empty filter is unfiltered.
+        for event_type in ["session.created", "credential.switched", "server.connected", "bogus.type"] {
+            assert!(matches_types(event_type, &None), "None matches {event_type}");
+            assert!(matches_types(event_type, &Some(vec![])), "empty matches {event_type}");
+        }
+    }
+
+    #[test]
+    fn matches_types_is_exact_case_sensitive_set_membership() {
+        // Mirrors event-feed.test.ts:72-95: filtered to
+        // `credential.switched`, only that type is delivered.
+        let filter = Some(type_values(&["credential.switched"]));
+        assert!(matches_types("credential.switched", &filter));
+        assert!(!matches_types("session.created", &filter));
+
+        let filter = Some(type_values(&["session.created", "credential.switched"]));
+        assert!(matches_types("session.created", &filter));
+        assert!(matches_types("credential.switched", &filter));
+        assert!(!matches_types("session.deleted", &filter));
+
+        // Case-sensitive literals; unknown filter values never match
+        // a real bus event type (pure set membership, no validation).
+        let filter = Some(type_values(&["Session.Created"]));
+        assert!(!matches_types("session.created", &filter));
+        let filter = Some(type_values(&["bogus.type"]));
+        assert!(!matches_types("session.created", &filter));
+        assert!(matches_types("bogus.type", &filter));
+    }
+
+    #[test]
+    fn matches_types_composes_with_parse_event_types() {
+        let filter = parse_event_types(&query(&[("types", "credential.switched")]));
+        assert!(matches_types("credential.switched", &filter));
+        assert!(!matches_types("session.created", &filter));
+
+        let filter = parse_event_types(&query(&[("types", "session.created"), ("types", "credential.switched")]));
+        assert!(matches_types("session.created", &filter));
+        assert!(matches_types("credential.switched", &filter));
+        assert!(!matches_types("session.deleted", &filter));
+
+        // Absent/empty params parse to `None` = unfiltered.
+        let filter = parse_event_types(&query(&[("types", "")]));
+        assert!(matches_types("session.created", &filter));
+        assert_eq!(filter, None);
     }
 
     #[test]

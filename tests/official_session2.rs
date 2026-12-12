@@ -313,7 +313,9 @@ fn ids_in_order(body: &str) -> Vec<String> {
         let Some(end) = rest.find('"') else { break };
         let v = &rest[..end];
         // Message ids only: skips nested model ids (e.g. assistant model.id).
-        if v.starts_with("msg_") || v.starts_with("ses_") { out.push(v.to_string()); }
+        if v.starts_with("msg_") || v.starts_with("ses_") {
+            out.push(v.to_string());
+        }
         pos = start + end + 1;
     }
     out
@@ -474,6 +476,90 @@ fn session_permission_lifecycle_active() {
 }
 
 // ---------------------------------------------------------------------------
+// Active (round 4): POST /api/session/{id}/move wiring.
+// Route + Engine::move_session are being built by the round-4 main/session
+// owners per docs/r3-move-notes.md §1 (top-level `{directory}` payload,
+// 204 on success, session gate 404 before destination validation, missing /
+// non-directory destination 400 InvalidRequestError, children in the same
+// workspace moved recursively). This test pins exactly that HTTP contract;
+// the per-location interactions test below stays ignored (see its note).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_move_active() {
+    let server = start_server();
+    let port = server.port;
+    let destination = temp_subdir("move-dest");
+    let dest_dir = destination.display().to_string();
+    // Destination may be canonicalized by the engine; on Linux temp_dir is
+    // already canonical, so both spellings normally coincide.
+    let dest_canon = std::fs::canonicalize(&destination)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| dest_dir.clone());
+    let at_dest =
+        |body: &str| body.contains(&format!("\"directory\":\"{dest_dir}\"")) || body.contains(&format!("\"directory\":\"{dest_canon}\""));
+
+    let (session_id, _) = create_session(port, "{\"title\":\"Move parent\"}");
+    let (child_id, child_body) = create_session(port, &format!("{{\"parentID\":\"{session_id}\",\"title\":\"Move child\"}}"));
+    assert_contains(&child_body, &format!("\"parentID\":\"{session_id}\""), "child parentID before move");
+
+    // Missing destination directory (nonexistent path) -> 400.
+    let missing_dir = std::env::temp_dir().join(format!("opencode-rust-official-session2-move-missing-{}", unique_suffix()));
+    let missing_dir = missing_dir.display().to_string();
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/move"),
+        &format!("{{\"directory\":\"{missing_dir}\"}}"),
+    );
+    assert_eq!(status, 400, "POST move to missing directory body: {body}");
+    assert_contains(&body, "InvalidRequestError", "move missing directory tag");
+
+    // Missing `directory` field entirely -> 400 (status only: a typed
+    // extractor rejection and InvalidRequestError both surface as 400).
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/move"), "{}");
+    assert_eq!(status, 400, "POST move without directory body: {body}");
+
+    // Missing session (with a valid destination) -> 404, checked first.
+    let missing_session = fake_id("ses");
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{missing_session}/move"),
+        &format!("{{\"directory\":\"{dest_dir}\"}}"),
+    );
+    assert_eq!(status, 404, "POST move missing session body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "move missing session tag");
+    assert_contains(&body, &missing_session, "move missing sessionID");
+
+    // Successful move -> 204, then location.directory is the absolute dest.
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/move"),
+        &format!("{{\"directory\":\"{dest_dir}\"}}"),
+    );
+    assert_eq!(status, 204, "POST move body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}"));
+    assert_eq!(status, 200, "GET moved session body: {body}");
+    assert_contains(&body, &session_id, "moved session id");
+    assert!(
+        body.contains(&format!("\"location\":{{\"directory\":\"{dest_dir}\""))
+            || body.contains(&format!("\"location\":{{\"directory\":\"{dest_canon}\"")),
+        "session location.directory must be absolute dest {dest_dir:?} (canon {dest_canon:?}): {body}"
+    );
+
+    // Children in the same workspace move too.
+    let (status, body) = http_get(port, &format!("/api/session/{child_id}"));
+    assert_eq!(status, 200, "GET moved child body: {body}");
+    assert_contains(&body, &format!("\"parentID\":\"{session_id}\""), "child parentID after move");
+    assert!(
+        at_dest(&body),
+        "child location.directory must be absolute dest {dest_dir:?} (canon {dest_canon:?}): {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&destination);
+}
+
+// ---------------------------------------------------------------------------
 // Ignored-pending: upstream message.test.ts.
 // Seeding needs POST /api/experimental/session/import (absent); type filter,
 // order, limit and cursor pagination are ignored by the current handler
@@ -596,12 +682,19 @@ fn message_unknown_type_rejected_pending() {
 }
 
 // ---------------------------------------------------------------------------
-// Ignored-pending: session-move-interactions.test.ts (move route absent;
-// Rust has a single global permission store and no per-location stores).
+// Ignored-pending: session-move-interactions.test.ts, per-location half.
+// The move route itself is covered active by `session_move_active` above
+// (round 4). This upstream test additionally needs per-Location
+// form/permission stores keyed by the `x-opencode-directory` header
+// (source lists drain, destination lists/replies are location-scoped);
+// Rust has single global stores and ignores that header, so the
+// location-scoped assertions below remain pending that larger change
+// (docs/r3-move-notes.md §1 caveat). Do not un-ignore on the move route
+// alone.
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "pending: POST /api/session/{id}/move + per-location form/permission stores"]
+#[ignore = "pending: per-location form/permission stores (x-opencode-directory); move route covered by session_move_active"]
 fn session_move_clears_source_interactions_pending() {
     // Upstream: session-move-interactions.test.ts "leaves no pending form or
     // permission in the source Location after a move". The permission-agent
@@ -1062,15 +1155,14 @@ fn admit_synthetic_compact_deleted_location_pending() {
 }
 
 // ---------------------------------------------------------------------------
-// Active (round 3): session-form.test.ts.
-// Per-session form create/list now exist in src/routes_misc.rs
-// (POST/GET /api/session/{id}/form, in-memory FORM_REQUESTS), so the
-// deleted-location list and live create/list flow pass black-box.
-// Upstream asserts the exact body {data:[]} / {data:[created]} with no
-// `location` wrapper; Rust still wraps session lists in `located(...)`
-// and adds a `time` field + `form_` id prefix — see docs/r3-form-notes.md.
-// The assertions below therefore use contains-checks (Rust-current shape),
-// not upstream's exact-equality shape.
+// Active (round 3, tightened round 4): session-form.test.ts.
+// Per-session form create/list exist in src/routes_misc.rs
+// (POST/GET /api/session/{id}/form, in-memory FORM_REQUESTS) and now match
+// the r3-form spec (docs/r3-form-notes.md): session-scoped lists are plain
+// `{data:[...]}` with NO `location` wrapper (only the global GET /api/form
+// is located), created ids are `frm_...`, and Info carries no `time` field.
+// Assertions below pin that shape (exact `{data:[]}` for the deleted-
+// Location case, plain-data prefix + no-`location` for the live list).
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1086,7 +1178,8 @@ fn session_form_deleted_and_live_location_active() {
 
     let (status, body) = http_get(port, &format!("/api/session/{orphan_id}/form"));
     assert_eq!(status, 200, "GET forms for deleted-location session body: {body}");
-    assert_contains(&body, "\"data\":[]", "no forms for deleted-location session");
+    // Upstream exact equality: plain {data:[]} — no `location` wrapper.
+    assert_eq!(body.trim(), "{\"data\":[]}", "no forms for deleted-location session (plain data)");
 
     let (live_id, _) = create_session(port, "{}");
     let (status, body) = http_post_status_body(
@@ -1096,10 +1189,23 @@ fn session_form_deleted_and_live_location_active() {
     );
     assert_eq!(status, 200, "POST form (live) body: {body}");
     let form_id = extract_id(&body);
+    // r3-form spec: Form.Info id is `frm_...` (schema/form.ts), no `time`.
+    assert!(form_id.starts_with("frm_"), "created form id must be frm_*: {form_id}");
     assert_contains(&body, "\"title\":\"Pick one\"", "created form title");
+    assert_contains(&body, &format!("\"sessionID\":\"{live_id}\""), "created form sessionID");
+    assert!(!body.contains("\"time\":"), "created form Info must have no time field: {body}");
 
     let (status, body) = http_get(port, &format!("/api/session/{live_id}/form"));
     assert_eq!(status, 200, "GET forms (live) body: {body}");
+    // Plain session-scoped {data:[...]} (global /api/form is the located one).
+    assert!(
+        body.trim_start().starts_with("{\"data\":["),
+        "session form list must be plain data (no location wrapper): {body}"
+    );
+    assert!(
+        !body.contains("\"location\""),
+        "session form list must have no location key: {body}"
+    );
     assert_contains(&body, &form_id, "pending form listed for live session");
 }
 
@@ -1112,6 +1218,11 @@ fn session_form_deleted_and_live_location_active() {
 // form+permission visible in the location-wide lists, DELETE session ->
 // 204, both lists empty afterwards — works today: src/main.rs
 // `delete_session` calls `routes_misc::purge_session_interactions`.
+// Round 4: assertions verified against the r3-form spec as landed in
+// routes_misc — created form ids are `frm_...`, the session-scoped list is
+// plain `{data:[...]}` (no `location`), while the global lists checked
+// here ARE located (`{location,data}`), so `"data":[]` is a contains-check
+// on those, matching upstream's toMatchObject({data:[]}).
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1127,6 +1238,9 @@ fn session_delete_purges_pending_interactions_active() {
     );
     assert_eq!(status, 200, "create form body: {body}");
     let form_id = extract_id(&body);
+    // r3-form spec: Form.Info id is `frm_...`.
+    assert!(form_id.starts_with("frm_"), "created form id must be frm_*: {form_id}");
+    assert!(!body.contains("\"time\":"), "created form Info must have no time field: {body}");
 
     let (status, body) = http_post_status_body(
         port,
@@ -1136,6 +1250,19 @@ fn session_delete_purges_pending_interactions_active() {
     assert_eq!(status, 200, "create permission body: {body}");
     assert_contains(&body, "\"effect\":\"ask\"", "permission create effect");
     let permission_id = extract_id(&body);
+
+    // Session-scoped list is plain {data:[...]} per r3-form spec.
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/form"));
+    assert_eq!(status, 200, "session form list before delete body: {body}");
+    assert!(
+        body.trim_start().starts_with("{\"data\":["),
+        "session form list must be plain data (no location wrapper): {body}"
+    );
+    assert!(
+        !body.contains("\"location\""),
+        "session form list must have no location key: {body}"
+    );
+    assert_contains(&body, &form_id, "pending form in session list before delete");
 
     let (status, body) = http_get(port, "/api/form");
     assert_eq!(status, 200, "global form list before delete body: {body}");

@@ -15,17 +15,27 @@ pub struct SessionState {
     pub messages: Vec<Value>,
 }
 
-/// Session-scoped failure mirroring the wire error the HTTP layer maps to
-/// `404 {"_tag": "SessionNotFoundError", "sessionID": ...}`.
+/// Session-scoped failure mirroring the wire errors the HTTP layer maps:
+/// `NotFound` to `404 {"_tag": "SessionNotFoundError", "sessionID": ...}`,
+/// and the `move_session` destination variants to `400
+/// {"_tag": "InvalidRequestError", "message": ...}` with the messages
+/// `Directory does not exist: {abs}` / `Not a directory: {abs}` (upstream
+/// `handlers/session.ts` `session.move`, verbatim).
 #[derive(Debug)]
 pub enum SessionError {
     NotFound(String),
+    /// Move destination (absolute, resolved) does not exist.
+    DirMissing(String),
+    /// Move destination (absolute, resolved) exists but is not a directory.
+    NotDir(String),
 }
 
 impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SessionError::NotFound(id) => write!(f, "session not found: {id}"),
+            SessionError::DirMissing(abs) => write!(f, "Directory does not exist: {abs}"),
+            SessionError::NotDir(abs) => write!(f, "Not a directory: {abs}"),
         }
     }
 }
@@ -265,6 +275,21 @@ impl Engine {
             return Some(info);
         }
         self.db.get_session(id).ok().flatten()
+    }
+
+    /// Populate memory from `info` (already resolved via `find_info`) when
+    /// absent, so `load_or_get`-based writers (`update_info`) also work for
+    /// DB-only sessions `load_or_get` cannot see (archived rows are hidden
+    /// from `Db::list_sessions`). No-op when the session is in memory.
+    fn ensure_loaded(&self, id: &str, info: &Value) {
+        if self.sessions.lock().unwrap().contains_key(id) {
+            return;
+        }
+        let messages = self.db.list_messages(id).unwrap_or_default();
+        self.sessions.lock().unwrap().entry(id.to_string()).or_insert(SessionState {
+            info: info.clone(),
+            messages,
+        });
     }
 
     pub fn get(&self, id: &str) -> Option<Value> {
@@ -664,6 +689,65 @@ impl Engine {
         self.patch_session(id, &serde_json::json!({"archived": archived}))
     }
 
+    /// Move a session to another directory, applying immediately (upstream
+    /// `SessionMove.move`, `core/src/session/move.ts`): the destination is
+    /// resolved against the session's current location directory (trimmed,
+    /// leading `~`/`~/` expanded to `$HOME`, relative paths joined to the
+    /// session directory and lexically normalized — no symlink resolution),
+    /// then stat-ed. Check order is upstream's: session existence first
+    /// ([`SessionError::NotFound`]), then the destination
+    /// ([`SessionError::DirMissing`] when stat fails,
+    /// [`SessionError::NotDir`] when it is not a directory); the HTTP layer
+    /// maps the latter two to `400 InvalidRequestError` with messages
+    /// `Directory does not exist: {abs}` / `Not a directory: {abs}`.
+    /// On success `location` becomes `{"directory": dest}` and the legacy
+    /// top-level `directory` mirrors it, persisted (with a
+    /// `session.updated` event) via `update_info`; `projectID` is preserved
+    /// (Rust has no per-directory project resolver). Children whose
+    /// location directory equals this session's old directory are then
+    /// moved recursively to the same destination; child failures are
+    /// logged and skipped. Returns the moved session info.
+    pub fn move_session(&self, id: &str, directory: String) -> Result<Value, SessionError> {
+        self.move_session_inner(id, directory, &mut HashSet::new())
+    }
+
+    fn move_session_inner(&self, id: &str, directory: String, visited: &mut HashSet<String>) -> Result<Value, SessionError> {
+        if !visited.insert(id.to_string()) {
+            // Parent-cycle in corrupt data: already moved by this call.
+            return self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()));
+        }
+        let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
+        let old_dir = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dest = resolve_move_destination(&old_dir, &directory, &home);
+        let dest_str = dest.to_string_lossy().into_owned();
+        match std::fs::metadata(&dest) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(SessionError::NotDir(dest_str)),
+            Err(_) => return Err(SessionError::DirMissing(dest_str)),
+        }
+        self.ensure_loaded(id, &info);
+        let children: Vec<String> = self
+            .list_filtered(ParentFilter::ChildrenOf(id), None)
+            .into_iter()
+            .filter(|c| session_location_directory(c).as_deref() == Some(old_dir.as_str()))
+            .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
+        let dest_in = dest_str.clone();
+        let moved = self
+            .update_info(id, move |info| {
+                info["location"] = serde_json::json!({"directory": dest_in});
+                info["directory"] = serde_json::json!(dest_in);
+            })
+            .map_err(|_| SessionError::NotFound(id.to_string()))?;
+        for child in children {
+            if let Err(e) = self.move_session_inner(&child, dest_str.clone(), visited) {
+                tracing::warn!("session move did not reach child {child}: {e}");
+            }
+        }
+        Ok(moved)
+    }
+
     /// Append a synthetic (model-injected) message to the session.
     pub fn add_synthetic(&self, id: &str, text: String) -> anyhow::Result<Value> {
         self.load_or_get(id)?;
@@ -1051,6 +1135,66 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A session's location directory: `location.directory`, falling back to
+/// the legacy top-level `directory` field.
+fn session_location_directory(info: &Value) -> Option<String> {
+    info.pointer("/location/directory")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| info.get("directory").and_then(|v| v.as_str()).map(|s| s.to_string()))
+}
+
+/// Resolve a move destination like upstream `FileAccess.resolvePath`
+/// (`core/src/file-access.ts`): trim, expand a leading `~` or `~/` to
+/// `home`, join relative paths onto `base`, then lexically normalize to an
+/// absolute path (Node `path.resolve` semantics; symlinks untouched).
+fn resolve_move_destination(base: &str, raw: &str, home: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let expanded: PathBuf = if trimmed == "~" {
+        PathBuf::from(home)
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        PathBuf::from(home).join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        PathBuf::from(base).join(expanded)
+    };
+    normalize_absolute_path(joined)
+}
+
+/// Lexical absolute normalization: `.` dropped, `..` pops one component
+/// (never above the root), relative paths anchored at the CWD.
+fn normalize_absolute_path(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path,
+        }
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
 fn touch_updated(info: &mut Value) {
     if !info.is_object() {
         return;
@@ -1285,5 +1429,219 @@ mod tests {
             MessageOrder::from_query("ASC"),
             Err(MessageListError::InvalidOrder("ASC".to_string()))
         );
+    }
+
+    /// Upstream locates the cursor anchor in the full sequence (no type
+    /// condition): a synthetic anchor pages `user` rows on either side.
+    #[test]
+    fn cursor_anchor_may_be_filtered_out_by_type() {
+        let engine = engine_with_fixture();
+        let next = encode_message_cursor("msg_synthetic", MessageOrder::Asc, CursorDirection::Next);
+        let (page, _, _) = engine
+            .list_messages_page("ses_test", Some("user".to_string()), 2, Some(next))
+            .unwrap();
+        assert_eq!(ids(&page), vec!["msg_x", "msg_a"]);
+        let next = encode_message_cursor("msg_synthetic", MessageOrder::Desc, CursorDirection::Next);
+        let (page, _, _) = engine
+            .list_messages_page("ses_test", Some("user".to_string()), 2, Some(next))
+            .unwrap();
+        assert_eq!(ids(&page), vec!["msg_b", "msg_z"]);
+    }
+
+    /// A `previous` cursor at the first row in the requested order yields
+    /// an empty page with no cursors, in either order.
+    #[test]
+    fn previous_cursor_at_boundary_is_empty() {
+        let engine = engine_with_fixture();
+        for (anchor, order) in [("msg_z", MessageOrder::Asc), ("msg_a", MessageOrder::Desc)] {
+            let prev = encode_message_cursor(anchor, order, CursorDirection::Previous);
+            let (page, previous, next) = engine
+                .list_messages_page("ses_test", Some("user".to_string()), 2, Some(prev))
+                .unwrap();
+            assert!(page.is_empty(), "anchor={anchor} order={order:?}");
+            assert_eq!((previous, next), (None, None));
+        }
+    }
+
+    fn engine_at(directory: &str) -> Engine {
+        Engine::new(
+            Arc::new(Registry {
+                providers: Vec::new(),
+                infos: Vec::new(),
+                models: Vec::new(),
+            }),
+            EventBus::new(),
+            Arc::new(Db::in_memory().unwrap()),
+            directory.to_string(),
+        )
+    }
+
+    fn move_temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("opencode-rust-session-move-{tag}-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn location_of(engine: &Engine, id: &str) -> String {
+        engine
+            .get(id)
+            .and_then(|info| session_location_directory(&info))
+            .unwrap_or_default()
+    }
+
+    /// Upstream `FileAccess.resolvePath`: trim, `~`/`~/` expansion,
+    /// relative join onto the session directory, lexical normalization.
+    #[test]
+    fn move_destination_resolution_matches_upstream() {
+        let home = "/home/tester";
+        assert_eq!(resolve_move_destination("/tmp/base", "~", home), PathBuf::from("/home/tester"));
+        assert_eq!(
+            resolve_move_destination("/tmp/base", "~/sub/dir", home),
+            PathBuf::from("/home/tester/sub/dir")
+        );
+        assert_eq!(
+            resolve_move_destination("/tmp/base", "  rel/dir  ", home),
+            PathBuf::from("/tmp/base/rel/dir")
+        );
+        assert_eq!(
+            resolve_move_destination("/tmp/base", "./a/../b", home),
+            PathBuf::from("/tmp/base/b")
+        );
+        assert_eq!(resolve_move_destination("/tmp/base", "/abs/../x", home), PathBuf::from("/x"));
+        assert_eq!(resolve_move_destination("/tmp/base", "", home), PathBuf::from("/tmp/base"));
+        assert_eq!(
+            resolve_move_destination("/tmp/base", "~other", home),
+            PathBuf::from("/tmp/base/~other")
+        );
+    }
+
+    #[test]
+    fn move_session_updates_location_and_persists() {
+        let root = move_temp_root("persist");
+        let source = root.join("source");
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let source_str = source.display().to_string();
+        let dest_str = dest.display().to_string();
+        let engine = engine_at(&source_str);
+        let info = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": source_str})),
+                title: Some("Move me".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = info["id"].as_str().unwrap().to_string();
+        let moved = engine.move_session(&id, dest_str.clone()).unwrap();
+        assert_eq!(
+            moved.pointer("/location/directory").and_then(|v| v.as_str()),
+            Some(dest_str.as_str())
+        );
+        assert_eq!(moved["directory"].as_str(), Some(dest_str.as_str()));
+        assert_eq!(location_of(&engine, &id), dest_str);
+        let persisted = engine.db.get_session(&id).unwrap().unwrap();
+        assert_eq!(session_location_directory(&persisted).as_deref(), Some(dest_str.as_str()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn move_session_rejects_missing_and_file_destinations() {
+        let root = move_temp_root("reject");
+        let source = root.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let file = root.join("a-file");
+        std::fs::write(&file, "x").unwrap();
+        let source_str = source.display().to_string();
+        let engine = engine_at(&source_str);
+        let info = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": source_str})),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = info["id"].as_str().unwrap().to_string();
+
+        let missing = root.join("missing").display().to_string();
+        let err = engine.move_session(&id, missing.clone()).unwrap_err();
+        assert!(matches!(&err, SessionError::DirMissing(abs) if abs == &missing), "err={err:?}");
+
+        let file_str = file.display().to_string();
+        let err = engine.move_session(&id, file_str.clone()).unwrap_err();
+        assert!(matches!(&err, SessionError::NotDir(abs) if abs == &file_str), "err={err:?}");
+        assert_eq!(location_of(&engine, &id), source_str);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Session existence is checked before the destination (upstream
+    /// `SessionMove.get` runs before `resolveDestination`).
+    #[test]
+    fn move_session_missing_session_wins_over_bad_destination() {
+        let root = move_temp_root("order");
+        let source = root.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let engine = engine_at(&source.display().to_string());
+        let missing_dest = root.join("missing").display().to_string();
+        let err = engine.move_session("ses_nope", missing_dest).unwrap_err();
+        assert!(matches!(&err, SessionError::NotFound(id) if id == "ses_nope"), "err={err:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Children in the same location directory move recursively
+    /// (grandchildren included); a child in another directory stays put.
+    #[test]
+    fn move_session_recurses_same_dir_children_only() {
+        let root = move_temp_root("recurse");
+        let source = root.join("source");
+        let dest = root.join("dest");
+        let other = root.join("other");
+        for dir in [&source, &dest, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let source_str = source.display().to_string();
+        let dest_str = dest.display().to_string();
+        let other_str = other.display().to_string();
+        let engine = engine_at(&source_str);
+        let parent = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": source_str})),
+                ..Default::default()
+            })
+            .unwrap();
+        let parent_id = parent["id"].as_str().unwrap().to_string();
+        let child = engine
+            .create_session_with(CreateSessionInput {
+                parent_id: Some(parent_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let child_id = child["id"].as_str().unwrap().to_string();
+        let grandchild = engine
+            .create_session_with(CreateSessionInput {
+                parent_id: Some(child_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let grandchild_id = grandchild["id"].as_str().unwrap().to_string();
+        let outsider = engine
+            .create_session_with(CreateSessionInput {
+                parent_id: Some(parent_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let outsider_id = outsider["id"].as_str().unwrap().to_string();
+        {
+            let mut guard = engine.sessions.lock().unwrap();
+            let state = guard.get_mut(&outsider_id).unwrap();
+            state.info["location"] = serde_json::json!({"directory": other_str});
+            state.info["directory"] = serde_json::json!(other_str);
+        }
+
+        engine.move_session(&parent_id, dest_str.clone()).unwrap();
+        assert_eq!(location_of(&engine, &parent_id), dest_str);
+        assert_eq!(location_of(&engine, &child_id), dest_str);
+        assert_eq!(location_of(&engine, &grandchild_id), dest_str);
+        assert_eq!(location_of(&engine, &outsider_id), other_str);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

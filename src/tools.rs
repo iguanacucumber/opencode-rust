@@ -13,6 +13,7 @@ const MAX_GLOB_RESULTS: usize = 200;
 /// Upstream shell tool timeout is milliseconds (default 2 minutes);
 /// `0` means no deadline.
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_WEBFETCH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_READ_LIMIT: usize = 2_000;
 
 pub fn tool_defs() -> Vec<ToolDef> {
@@ -51,6 +52,11 @@ pub fn tool_defs() -> Vec<ToolDef> {
             name: "list".into(),
             description: "List directory contents".into(),
             parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
+        },
+        ToolDef {
+            name: "webfetch".into(),
+            description: "Fetch content from a URL and extract readable text. Use this tool to retrieve web pages; format can be markdown (default), text, or raw html.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"url":{"type":"string"},"format":{"type":"string","enum":["markdown","text","html"],"default":"markdown"},"timeout":{"type":"integer"}},"required":["url"]}),
         },
     ]
 }
@@ -214,7 +220,9 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn format_bash_output(stdout: &[u8], stderr: &[u8], code: i32) -> String {
+/// Combined stdout+stderr: stderr appended after stdout, with a newline
+/// inserted when stdout is non-empty and unterminated.
+fn combine_stdout_stderr(stdout: &[u8], stderr: &[u8]) -> String {
     let mut out = lossy(stdout);
     let err = lossy(stderr);
     if !err.is_empty() {
@@ -223,7 +231,11 @@ fn format_bash_output(stdout: &[u8], stderr: &[u8], code: i32) -> String {
         }
         out.push_str(&err);
     }
-    let out = cap_bytes(&out, MAX_OUTPUT_BYTES);
+    out
+}
+
+fn format_bash_output(stdout: &[u8], stderr: &[u8], code: i32) -> String {
+    let out = cap_bytes(&combine_stdout_stderr(stdout, stderr), MAX_OUTPUT_BYTES);
     format!("{out}\n(exit {code})")
 }
 
@@ -312,6 +324,69 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
     }
 }
 
+/// Run `command` via `bash -c` in `cwd`, capturing combined stdout+stderr
+/// (same stderr-after-stdout merge as the `bash` tool), capped at
+/// [`MAX_OUTPUT_BYTES`] on a char boundary. Returns `(output, exit_code)`;
+/// a signal-killed command reports `-1`, matching [`run_bash`].
+///
+/// There is no timeout (callers decide); the process is waited on directly.
+///
+/// `Err(message)` is spawn/wait failure only (e.g. `bash` missing or `cwd`
+/// nonexistent) — never a non-zero exit, which is a successful `Ok` carrying
+/// its code. Session-shell handlers map `Err` to upstream's declared
+/// `503 ServiceUnavailableError{service:"shell"}` (`session-shell.test.ts`).
+pub fn run_shell_capture(command: &str, cwd: &Path) -> Result<(String, i32), String> {
+    let mut child = Command::new("bash")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let stdout_thread = spawn_reader(child.stdout.take(), Arc::clone(&stdout_buf));
+    let stderr_thread = spawn_reader(child.stderr.take(), Arc::clone(&stderr_buf));
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+    let output = cap_bytes(
+        &combine_stdout_stderr(&snapshot(&stdout_buf), &snapshot(&stderr_buf)),
+        MAX_OUTPUT_BYTES,
+    );
+    Ok((output, status.code().unwrap_or(-1)))
+}
+
+/// Synthetic (model-injected) text for a user session-shell command, in the
+/// upstream `ShellResult.userNotification` shape
+/// (`packages/core/src/shell/result.ts`, stored via `Session.shell` in
+/// `packages/core/src/session/session.ts`):
+/// `The following shell command was executed by the user:` followed by a
+/// `<background-result kind="shell" state="completed" command="...">` block
+/// whose body is the output, or `(no output)` / `(no output, exit code 0)`
+/// when empty, plus a `\n\nExit code: {code}` notice for any non-zero code.
+/// Upstream also carries `id="<shellID>"`, omitted here: this formatter has
+/// no shell id. `command` is interpolated raw, as upstream does.
+pub fn session_shell_virtual_text(command: &str, output: &str, code: i32) -> String {
+    let body_output = if output.is_empty() {
+        if code == 0 { "(no output, exit code 0)" } else { "(no output)" }
+    } else {
+        output
+    };
+    let body = if code == 0 {
+        body_output.to_string()
+    } else {
+        format!("{body_output}\n\nExit code: {code}")
+    };
+    format!(
+        "The following shell command was executed by the user:\n\
+         <background-result kind=\"shell\" state=\"completed\" command=\"{command}\">\n\
+         {body}\n</background-result>"
+    )
+}
+
 /// Wildcard match supporting `*` (any run) and `?` (single char).
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
@@ -388,6 +463,201 @@ fn grep_fallback(root: &Path, pat: &str) -> String {
         out.len() < MAX_GREP_LINES
     });
     out.join("\n")
+}
+
+/// Integer-or-float millisecond timeout argument (truncated toward zero),
+/// mirroring the `bash` tool's tolerance for fractional JSON numbers.
+fn timeout_ms_arg(args: &Value, key: &str) -> Option<u64> {
+    u64_arg(args, key).or_else(|| {
+        args.get(key)
+            .and_then(|v| v.as_f64())
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f as u64)
+    })
+}
+
+/// Remove `<tag>...</tag>` blocks (including their contents) case-insensitively.
+/// Crude by design: an unclosed block swallows the rest of the input.
+fn remove_tag_block(input: &str, tag: &str) -> String {
+    // ASCII lowercasing preserves byte length, so indices align with `input`.
+    let lower = input.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}");
+    let mut out = String::with_capacity(input.len());
+    let mut rest_start = 0usize;
+    let mut search_from = 0usize;
+    loop {
+        let Some(open_at) = lower[search_from..].find(&open).map(|i| search_from + i) else {
+            break;
+        };
+        let after = open_at + open.len();
+        let boundary = lower
+            .as_bytes()
+            .get(after)
+            .map(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'))
+            .unwrap_or(true);
+        if !boundary {
+            search_from = after;
+            continue;
+        }
+        out.push_str(&input[rest_start..open_at]);
+        let Some(gt_rel) = lower[after..].find('>') else {
+            rest_start = input.len();
+            break;
+        };
+        let content_start = after + gt_rel + 1;
+        rest_start = match lower[content_start..].find(&close) {
+            Some(close_rel) => {
+                let close_after = content_start + close_rel + close.len();
+                match lower[close_after..].find('>') {
+                    Some(close_gt_rel) => close_after + close_gt_rel + 1,
+                    None => input.len(),
+                }
+            }
+            None => input.len(),
+        };
+        search_from = rest_start;
+        if rest_start >= input.len() {
+            break;
+        }
+    }
+    out.push_str(&input[rest_start..]);
+    out
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    let inner = tag.trim_start_matches('<').trim_end_matches('>');
+    let inner = inner.trim_start_matches('/');
+    let name: String = inner.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "br"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "td"
+            | "th"
+            | "tr"
+            | "ul"
+    )
+}
+
+fn decode_html_entities(input: &str) -> String {
+    const ENTITIES: [(&str, &str); 7] = [
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&#39;", "'"),
+        ("&quot;", "\""),
+        ("&apos;", "'"),
+        ("&nbsp;", " "),
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let rest = &input[i..];
+        if let Some((entity, replacement)) = ENTITIES.iter().find(|(e, _)| rest.starts_with(e)) {
+            out.push_str(replacement);
+            i += entity.len();
+        } else {
+            let ch = rest.chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Crude HTML-to-text: drop script/style blocks, strip tags (block tags
+/// become line breaks), decode common entities, trim lines.
+fn strip_html(input: &str) -> String {
+    let no_script = remove_tag_block(input, "script");
+    let no_style = remove_tag_block(&no_script, "style");
+    let mut text = String::with_capacity(no_style.len());
+    let mut i = 0usize;
+    while i < no_style.len() {
+        let ch = no_style[i..].chars().next().unwrap_or('\0');
+        if ch == '<' {
+            match no_style[i..].find('>') {
+                Some(rel) => {
+                    if is_block_tag(&no_style[i..=i + rel]) {
+                        text.push('\n');
+                    }
+                    i += rel + 1;
+                }
+                None => break,
+            }
+        } else {
+            text.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    let decoded = decode_html_entities(&text);
+    decoded
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn run_webfetch(url: &str, format: &str, timeout_ms: u64) -> String {
+    // `timeout` is milliseconds upstream; curl's `--max-time` is seconds
+    // (fractional values accepted). A timeout of 0 falls back to the default.
+    let effective_ms = if timeout_ms == 0 { DEFAULT_WEBFETCH_TIMEOUT_MS } else { timeout_ms };
+    let secs = format!("{}", effective_ms as f64 / 1000.0);
+    let output = Command::new("curl")
+        .arg("-fsSL")
+        .arg("--max-time")
+        .arg(&secs)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    match output {
+        Err(e) => format!("Error: {e}"),
+        Ok(o) if o.status.success() => {
+            let raw = lossy(&o.stdout);
+            let converted = if format == "html" { raw } else { strip_html(&raw) };
+            cap_bytes(&converted, MAX_OUTPUT_BYTES)
+        }
+        Ok(o) => {
+            let err = lossy(&o.stderr);
+            let err = err.trim();
+            if err.is_empty() {
+                format!("Error: curl failed with exit code {}", o.status.code().unwrap_or(-1))
+            } else {
+                format!("Error: {err}")
+            }
+        }
+    }
 }
 
 pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
@@ -552,6 +822,28 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
                 Ok(o) => cap_lines(&lossy(&o.stdout), MAX_GREP_LINES),
                 Err(_) => grep_fallback(&root, pat),
             }
+        }
+        "webfetch" => {
+            let Some(url_raw) = non_empty_str_arg(args, "url") else {
+                return "Error: url is required".to_string();
+            };
+            let url = url_raw.trim();
+            if url.is_empty() {
+                return "Error: url is required".to_string();
+            }
+            let lower_url = url.to_ascii_lowercase();
+            if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") {
+                return "Error: url must start with http:// or https://".to_string();
+            }
+            let format_owned = str_arg(args, "format")
+                .filter(|f| !f.is_empty())
+                .unwrap_or("markdown")
+                .to_ascii_lowercase();
+            if !matches!(format_owned.as_str(), "markdown" | "text" | "html") {
+                return format!("Error: invalid format '{format_owned}' (expected markdown, text, or html)");
+            }
+            let timeout_ms = timeout_ms_arg(args, "timeout").unwrap_or(DEFAULT_WEBFETCH_TIMEOUT_MS);
+            run_webfetch(url, &format_owned, timeout_ms)
         }
         other => format!("Error: unknown tool {other}"),
     }
@@ -859,6 +1151,182 @@ mod tests {
             validate_workdir(&dir, &workdir).expect_err("missing workdir must fail"),
             format!("Working directory does not exist: {}", dir.join("missing").display())
         );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn run_shell_capture_echo_exit_code_stderr_and_cwd() {
+        let dir = temp_root("shell-capture");
+        std::fs::create_dir_all(dir.join("sub")).expect("create subdir");
+
+        let (out, code) = run_shell_capture("echo hi", &dir).expect("echo hi spawns");
+        assert_eq!(code, 0);
+        assert_eq!(out, "hi\n");
+
+        // Non-zero exit is Ok carrying its code, with output preserved.
+        let (out, code) = run_shell_capture("echo oops; exit 3", &dir).expect("exit 3 spawns");
+        assert_eq!(code, 3);
+        assert!(out.contains("oops"), "{out}");
+
+        // Stdout and stderr are combined.
+        let (out, code) = run_shell_capture("echo out; echo err >&2", &dir).expect("both streams spawn");
+        assert_eq!(code, 0);
+        assert!(out.contains("out"), "{out}");
+        assert!(out.contains("err"), "{out}");
+
+        // cwd honored.
+        let sub = std::fs::canonicalize(dir.join("sub")).expect("canonical sub");
+        let (out, code) = run_shell_capture("pwd -L", &dir.join("sub")).expect("pwd spawns");
+        assert_eq!(code, 0);
+        assert!(out.contains(&sub.display().to_string()), "{out}");
+
+        // Spawn failure (nonexistent cwd) is Err, distinct from exit codes.
+        assert!(run_shell_capture("echo hi", &dir.join("missing")).is_err());
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn session_shell_virtual_text_matches_upstream_synthetic_shape() {
+        // Exit 0 with output: upstream userNotification body, no exit notice.
+        assert_eq!(
+            session_shell_virtual_text("echo hi", "hi\n", 0),
+            "The following shell command was executed by the user:\n\
+             <background-result kind=\"shell\" state=\"completed\" command=\"echo hi\">\n\
+             hi\n\n</background-result>"
+        );
+        // Non-zero with output: output + "\n\nExit code: N" notice.
+        assert_eq!(
+            session_shell_virtual_text("exit 3", "oops\n", 3),
+            "The following shell command was executed by the user:\n\
+             <background-result kind=\"shell\" state=\"completed\" command=\"exit 3\">\n\
+             oops\n\n\nExit code: 3\n</background-result>"
+        );
+        // Empty output placeholders (upstream `noOutput`).
+        let silent_ok = session_shell_virtual_text("true", "", 0);
+        assert!(silent_ok.contains("(no output, exit code 0)"), "{silent_ok}");
+        assert!(!silent_ok.contains("Exit code:"), "{silent_ok}");
+        let silent_fail = session_shell_virtual_text("exit 3", "", 3);
+        assert!(silent_fail.contains("(no output)\n\nExit code: 3"), "{silent_fail}");
+    }
+
+    const WEBFETCH_FIXTURE_HTML: &str = "<html><head><title>Fixture</title>\
+        <style>.x{color:red}STYLESECRET</style>\
+        <script>var SCRIPTSECRET=1;</script></head>\
+        <body><h1>Hello &amp; welcome</h1>\
+        <p>World &#39;quoted&#39; &lt;tag&gt; &quot;dq&quot;</p></body></html>";
+
+    /// Serve `body` once on an ephemeral port (std only) and return its URL.
+    fn serve_webfetch_once(status: u16, body: &str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind webfetch test server");
+        let addr = listener.local_addr().expect("webfetch test server addr");
+        let body = body.to_owned();
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            // Consume the request headers before responding.
+            let mut request: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        request.extend_from_slice(&chunk[..n]);
+                        if request.windows(4).any(|w| w == b"\r\n\r\n") || request.len() > 16_384 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                _ => "Status",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        format!("http://{addr}/")
+    }
+
+    #[test]
+    fn webfetch_text_and_default_markdown_strip_tags_scripts_and_entities() {
+        let dir = temp_root("webfetch-text");
+
+        let url = serve_webfetch_once(200, WEBFETCH_FIXTURE_HTML);
+        let out = execute("webfetch", &json!({"url": url, "format": "text"}), &dir);
+        assert!(out.contains("Hello & welcome"), "{out}");
+        assert!(out.contains("World 'quoted' <tag> \"dq\""), "{out}");
+        assert!(!out.contains("SCRIPTSECRET"), "{out}");
+        assert!(!out.contains("STYLESECRET"), "{out}");
+        assert!(!out.contains("<h1>"), "{out}");
+        assert!(!out.contains("<p>"), "{out}");
+        assert!(!out.contains("&amp;"), "{out}");
+        assert!(!out.contains("&#39;"), "{out}");
+
+        // Absent format defaults to markdown, stripped the same crude way.
+        let url = serve_webfetch_once(200, WEBFETCH_FIXTURE_HTML);
+        let out = execute("webfetch", &json!({"url": url}), &dir);
+        assert!(out.contains("Hello & welcome"), "{out}");
+        assert!(!out.contains("SCRIPTSECRET"), "{out}");
+        assert!(!out.contains("<h1>"), "{out}");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn webfetch_html_returns_raw_markup() {
+        let dir = temp_root("webfetch-html");
+        let url = serve_webfetch_once(200, WEBFETCH_FIXTURE_HTML);
+        let out = execute("webfetch", &json!({"url": url, "format": "html", "timeout": 5000}), &dir);
+        assert!(out.contains("<h1>Hello &amp; welcome</h1>"), "{out}");
+        assert!(out.contains("<script>"), "{out}");
+        assert!(out.contains("SCRIPTSECRET"), "{out}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn webfetch_404_is_an_error() {
+        let dir = temp_root("webfetch-404");
+        let url = serve_webfetch_once(404, "nope");
+        let out = execute("webfetch", &json!({"url": url, "format": "text"}), &dir);
+        assert!(out.contains("Error"), "{out}");
+        assert!(out.contains("404"), "{out}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn webfetch_validates_url_and_format_and_def() {
+        let dir = temp_root("webfetch-validate");
+
+        assert!(
+            execute("webfetch", &json!({}), &dir).contains("url is required"),
+            "missing url must be reported"
+        );
+        assert!(
+            execute("webfetch", &json!({"url": "ftp://example.com/x"}), &dir).contains("Error"),
+            "non-http(s) url must be reported"
+        );
+        assert!(
+            execute("webfetch", &json!({"url": "http://127.0.0.1/", "format": "pdf"}), &dir).contains("invalid format"),
+            "bad format must be reported"
+        );
+
+        let defs = tool_defs();
+        let def = defs.iter().find(|d| d.name == "webfetch").expect("webfetch tool def");
+        assert_eq!(def.parameters["required"], json!(["url"]));
+        assert_eq!(def.parameters["properties"]["format"]["enum"], json!(["markdown", "text", "html"]));
+        assert!(def.parameters["properties"]["url"].is_object());
+        assert!(def.parameters["properties"]["timeout"].is_object());
         cleanup(&dir);
     }
 }

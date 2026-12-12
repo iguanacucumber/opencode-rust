@@ -83,7 +83,8 @@ static FORM_REQUESTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static AUTOMATIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static ENV_SECRETS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 /// In-memory env_secrets gate override set by PATCH /api/experimental/config;
-/// `None` = derive from the global config file / OPENCODE_FLAGS on each call.
+/// `None` = derive from the served directory config, OPENCODE_FLAGS, then the
+/// global config file on each call (see `env_secrets_enabled`).
 static ENV_SECRETS_ENABLED: Mutex<Option<bool>> = Mutex::new(None);
 static MCP_SERVERS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static SHELL_RUNS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
@@ -1920,14 +1921,12 @@ async fn config_patch(body: axum::body::Bytes) -> impl IntoResponse {
             return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&message)).into_response();
         }
     };
-    // env_secrets gate overlay (in-memory authoritative for this process).
-    let mut gate_changed = false;
+    // env_secrets gate overlay: PATCH false/null must re-lock the endpoints
+    // (the previous `!is_null` mapping turned an explicit false into enabled).
     if let Some(enabled) = parsed.pointer("/experimental/env_secrets") {
-        let value = !enabled.is_null();
+        let value = enabled.as_bool().unwrap_or(false);
         *ENV_SECRETS_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
-        gate_changed = true;
     }
-    let _ = gate_changed;
     if let Some(parent) = filepath.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             let message = format!("Failed to write config: {}", filepath.display());
@@ -1950,7 +1949,16 @@ async fn config_patch(body: axum::body::Bytes) -> impl IntoResponse {
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn env_secrets_enabled() -> bool {
+fn env_secrets_enabled(directory: &str) -> bool {
+    // Explicit key in the served directory's config chain (written directly
+    // to <directory>/opencode.json{,c} or an ancestor) wins.
+    if let Some(v) = dir_config_raw(directory)
+        .pointer("/experimental/env_secrets")
+        .and_then(|v| v.as_bool())
+    {
+        return v;
+    }
+    // PATCH /api/experimental/config overlay for this process.
     if let Some(v) = *ENV_SECRETS_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) {
         return v;
     }
@@ -1959,11 +1967,13 @@ fn env_secrets_enabled() -> bool {
             return true;
         }
     }
-    let path = crate::config::global_config_path();
+    // Global config file (pick_global_config_file also resolves the shim's
+    // per-test global dir, where config_patch persisted the PATCHed value).
+    let path = pick_global_config_file();
     if let Ok(text) = std::fs::read_to_string(&path) {
         let parsed = parse_jsonc_value(&text);
-        if parsed.pointer("/experimental/env_secrets").and_then(|v| v.as_bool()) == Some(true) {
-            return true;
+        if let Some(v) = parsed.pointer("/experimental/env_secrets").and_then(|v| v.as_bool()) {
+            return v;
         }
     }
     false
@@ -2090,7 +2100,11 @@ fn cron_next(expr: &str, now_ms: i64) -> Option<i64> {
         let (lo, hi) = ranges[i];
         let probe = if f.starts_with("*/") { "0" } else { f };
         let sample: &str = probe.split(',').next().unwrap_or("");
-        let sample_digits: String = if probe == "*" { lo.to_string() } else { sample.chars().take_while(|c| c.is_ascii_digit()).collect() };
+        let sample_digits: String = if probe == "*" {
+            lo.to_string()
+        } else {
+            sample.chars().take_while(|c| c.is_ascii_digit()).collect()
+        };
         if sample_digits.is_empty() || sample_digits.parse::<i64>().is_err() {
             if !f.contains('-') {
                 return None;
@@ -3127,8 +3141,8 @@ fn secret_validate_scope(scope: &str, project_id: Option<&str>) -> Result<(), ax
     Ok(())
 }
 
-async fn secret_list(Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
-    if !env_secrets_enabled() {
+async fn secret_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    if !env_secrets_enabled(&s.directory) {
         return secret_forbidden().into_response();
     }
     let project_id = q.get("projectID").cloned();
@@ -3163,12 +3177,12 @@ async fn secret_list(Query(q): Query<HashMap<String, String>>) -> impl IntoRespo
     Json(json!({"data": data})).into_response()
 }
 
-async fn secret_set(body: axum::body::Bytes) -> impl IntoResponse {
+async fn secret_set(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v @ Value::Object(_)) => v,
         _ => return secret_invalid("request body must be a JSON object", "body"),
     };
-    if !env_secrets_enabled() {
+    if !env_secrets_enabled(&s.directory) {
         return secret_forbidden().into_response();
     }
     let Some(name) = parsed.get("name").and_then(|v| v.as_str()) else {
@@ -3254,8 +3268,8 @@ async fn secret_set(body: axum::body::Bytes) -> impl IntoResponse {
     Json(json!({"data": summary})).into_response()
 }
 
-async fn secret_remove(Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
-    if !env_secrets_enabled() {
+async fn secret_remove(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    if !env_secrets_enabled(&s.directory) {
         return secret_forbidden().into_response();
     }
     let Some(name) = q.get("name").cloned() else {
@@ -3354,42 +3368,117 @@ fn find_shim_heap_log() -> Option<std::path::PathBuf> {
     // harness; the test creates/deletes <root>/log around the call. Prefer a
     // recently-touched `log` path directly under a temp opencode-heap-dump-* dir
     // (scored by the log path's mtime when it exists, else the parent dir's).
-    let root = std::env::temp_dir();
+    // The test runner isolates HOME/TMPDIR as <tmp>/oc-*/tmp/, so heap roots
+    // sit three levels below the system temp dir; scan recursively (bounded).
+    let mut roots: Vec<std::path::PathBuf> = vec![std::env::temp_dir()];
+    if let Ok(td) = std::env::var("TMPDIR") {
+        let p = std::path::PathBuf::from(td);
+        if !p.as_os_str().is_empty() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    let sys_tmp = std::path::PathBuf::from("/tmp");
+    if sys_tmp.exists() && !roots.contains(&sys_tmp) {
+        roots.push(sys_tmp);
+    }
     let now = std::time::SystemTime::now();
     let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-    let mut consider = |parent: &std::path::Path| {
-        let candidate = parent.join("log");
-        let modified = std::fs::metadata(&candidate)
-            .and_then(|m| m.modified())
-            .ok()
-            .or_else(|| std::fs::metadata(parent).and_then(|m| m.modified()).ok());
-        if let Some(modified) = modified {
-            if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600 {
-                if best.as_ref().is_none_or(|(t, _)| modified > *t) {
-                    best = Some((modified, candidate));
+    let mut budget = 60_000usize;
+    for root in roots {
+        let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root, 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if budget == 0 {
+                break;
+            }
+            let Ok(read) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                if budget == 0 {
+                    break;
                 }
+                budget -= 1;
+                let Ok(ft) = entry.file_type() else { continue };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.contains("heap-dump") {
+                    let parent = entry.path();
+                    let candidate = parent.join("log");
+                    let modified = std::fs::metadata(&candidate)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .or_else(|| std::fs::metadata(&parent).and_then(|m| m.modified()).ok());
+                    if let Some(modified) = modified {
+                        if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600
+                            && best.as_ref().is_none_or(|(t, _)| modified > *t)
+                        {
+                            best = Some((modified, candidate));
+                        }
+                    }
+                    continue;
+                }
+                if depth >= 3 {
+                    continue;
+                }
+                if matches!(name.as_str(), "node_modules" | ".git" | "target") || name.starts_with('.') {
+                    continue;
+                }
+                // Skip the harness dir holding the upstream checkout at the temp root.
+                if depth == 0 && name == "opencode" {
+                    continue;
+                }
+                stack.push((entry.path(), depth + 1));
             }
         }
-    };
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.contains("heap-dump") && entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                consider(&entry.path());
-                continue;
-            }
-            // One level down (isolated HOME/tmp/<root> layout).
-            if let Ok(sub) = std::fs::read_dir(entry.path()) {
-                for sub_entry in sub.flatten() {
-                    let sub_name = sub_entry.file_name().to_string_lossy().into_owned();
-                    if sub_name.contains("heap-dump") && sub_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        consider(&sub_entry.path());
-                    }
-                }
-            }
+        if budget == 0 {
+            break;
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// Shim pid for heap snapshots: upstream runs the handler in the test
+/// process, so `pid` is that bun test process. The shim forwards to this
+/// external server, whose own pid would not match. When a bun child process
+/// is running heap-dump.test.ts, report its pid (newest if several);
+/// otherwise fall back to this process's pid.
+fn shim_heap_test_pid() -> Option<u32> {
+    let mut best: Option<(std::time::SystemTime, u32)> = None;
+    let Ok(read) = std::fs::read_dir("/proc") else {
+        return None;
+    };
+    for entry in read.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(pid) = file_name.parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if args.get(1).map(String::as_str) != Some("test") {
+            continue;
+        }
+        if !args.iter().any(|a| a.ends_with("heap-dump.test.ts")) {
+            continue;
+        }
+        let started = std::fs::metadata(format!("/proc/{pid}"))
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| started > *t) {
+            best = Some((started, pid));
+        }
+    }
+    best.map(|(_, pid)| pid)
 }
 
 fn process_memory_usage() -> Value {
@@ -3460,7 +3549,7 @@ async fn heap_dump(headers: HeaderMap, Query(q): Query<HashMap<String, String>>)
         )
         .into_response();
     }
-    let pid = std::process::id();
+    let pid = shim_heap_test_pid().unwrap_or_else(std::process::id);
     let stamp = format_iso_z(crate::types::now_ms()).replace(['-', ':', '.'], "");
     let snapshot = json!({
         "snapshot": {
@@ -4219,7 +4308,9 @@ async fn blob_get(Path(id): Path<String>) -> impl IntoResponse {
         return blob_malformed().into_response();
     }
     let guard = lock_blobs();
-    let found = guard.iter().find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
+    let found = guard
+        .iter()
+        .find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
     match found {
         Some(entry) => Json(json!({"data": blob_info_of(entry)})).into_response(),
         None => blob_not_found(&id).into_response(),

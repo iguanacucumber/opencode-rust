@@ -417,6 +417,244 @@ fn validate_assistant_part(part: &Value, index: usize, part_index: usize) -> Res
     }
 }
 
+/// Upstream `redact` (transfer.ts): whitespace-only values pass through,
+/// anything else becomes `[redacted:<kind>:<id>]`.
+fn redact_value(kind: &str, id: &str, value: &str) -> String {
+    if value.trim().is_empty() {
+        value.to_string()
+    } else {
+        format!("[redacted:{kind}:{id}]")
+    }
+}
+
+fn redact_text_field(map: &mut serde_json::Map<String, Value>, field: &str, kind: &str, id: &str) {
+    if let Some(Value::String(current)) = map.get_mut(field) {
+        let redacted = redact_value(kind, id, current.as_str());
+        *current = redacted;
+    }
+}
+
+/// Replace a non-empty object with `{"redacted": "<kind>:<id>"}` (upstream
+/// `metadata` helper); absent / non-object / empty values pass through.
+fn redact_metadata_field(map: &mut serde_json::Map<String, Value>, field: &str, kind: &str, id: &str) {
+    let replace = matches!(map.get(field), Some(Value::Object(obj)) if !obj.is_empty());
+    if replace {
+        map.insert(field.to_string(), serde_json::json!({"redacted": format!("{kind}:{id}")}));
+    }
+}
+
+/// Replace a present non-null `native` value with `{redacted: <redacted>}`
+/// (upstream sets `native` to that object when it was set).
+fn redact_native_field(map: &mut serde_json::Map<String, Value>, redacted: &str) {
+    if map.get("native").is_some_and(|v| !v.is_null()) {
+        map.insert("native".to_string(), serde_json::json!({"redacted": redacted}));
+    }
+}
+
+fn redact_mention_text(map: &mut serde_json::Map<String, Value>, kind: &str, id: &str) {
+    if let Some(mention) = map.get_mut("mention").and_then(|v| v.as_object_mut()) {
+        redact_text_field(mention, "text", kind, id);
+    }
+}
+
+fn sanitize_tool_content(content: &mut Value, message_id: &str) {
+    let Some(obj) = content.as_object_mut() else {
+        return;
+    };
+    let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if ty == "text" {
+        redact_text_field(obj, "text", "tool-output", message_id);
+    } else {
+        redact_text_field(obj, "uri", "tool-file-uri", message_id);
+        redact_text_field(obj, "name", "tool-file-name", message_id);
+    }
+}
+
+fn sanitize_tool_state(state: &mut Value, message_id: &str) {
+    let Some(obj) = state.as_object_mut() else {
+        return;
+    };
+    let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match status.as_str() {
+        "streaming" => redact_text_field(obj, "input", "tool-input", message_id),
+        "running" => {
+            obj.insert(
+                "input".to_string(),
+                serde_json::json!({"redacted": format!("tool-input:{message_id}")}),
+            );
+            obj.insert(
+                "metadata".to_string(),
+                serde_json::json!({"redacted": format!("tool-metadata:{message_id}")}),
+            );
+        }
+        _ => {
+            obj.insert(
+                "input".to_string(),
+                serde_json::json!({"redacted": format!("tool-input:{message_id}")}),
+            );
+            if let Some(content) = obj.get_mut("content").and_then(|v| v.as_array_mut()) {
+                for item in content {
+                    sanitize_tool_content(item, message_id);
+                }
+            }
+            if obj.get("metadata").is_some_and(|v| !v.is_null()) {
+                obj.insert(
+                    "metadata".to_string(),
+                    serde_json::json!({"redacted": format!("tool-metadata:{message_id}")}),
+                );
+            }
+        }
+    }
+}
+
+fn sanitize_assistant_part(part: &mut Value, message_id: &str) {
+    let Some(obj) = part.as_object_mut() else {
+        return;
+    };
+    let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match ty.as_str() {
+        "text" => {
+            redact_text_field(obj, "text", "text", message_id);
+            redact_native_field(obj, &format!("text-native:{message_id}"));
+        }
+        "reasoning" => {
+            redact_text_field(obj, "text", "reasoning", message_id);
+            redact_native_field(obj, &format!("reasoning-native:{message_id}"));
+        }
+        _ => {
+            redact_native_field(obj, &format!("tool-native:{message_id}"));
+            if let Some(state) = obj.get_mut("state") {
+                sanitize_tool_state(state, message_id);
+            }
+        }
+    }
+}
+
+/// Port of upstream `sanitizeMessage`: schemaless-defensive — fields with
+/// unexpected types are left as stored, missing fields stay missing.
+fn sanitize_message(message: &mut Value) {
+    let Some(obj) = message.as_object_mut() else {
+        return;
+    };
+    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    redact_metadata_field(obj, "metadata", "message-metadata", &id);
+    match ty.as_str() {
+        "user" => {
+            redact_text_field(obj, "text", "text", &id);
+            if let Some(files) = obj.get_mut("files").and_then(|v| v.as_array_mut()) {
+                for (index, file) in files.iter_mut().enumerate() {
+                    let Some(file) = file.as_object_mut() else {
+                        continue;
+                    };
+                    let index = index.to_string();
+                    file.insert("data".to_string(), Value::String(String::new()));
+                    file.insert("source".to_string(), serde_json::json!({"type": "inline"}));
+                    redact_text_field(file, "name", "file-name", &index);
+                    redact_text_field(file, "description", "file-description", &index);
+                    redact_mention_text(file, "file-mention", &index);
+                }
+            }
+            if let Some(agents) = obj.get_mut("agents").and_then(|v| v.as_array_mut()) {
+                for (index, agent) in agents.iter_mut().enumerate() {
+                    let Some(agent) = agent.as_object_mut() else {
+                        continue;
+                    };
+                    let index = index.to_string();
+                    redact_text_field(agent, "name", "agent-name", &index);
+                    redact_mention_text(agent, "agent-mention", &index);
+                }
+            }
+            if let Some(skills) = obj.get_mut("skills").and_then(|v| v.as_array_mut()) {
+                for (index, skill) in skills.iter_mut().enumerate() {
+                    let Some(skill) = skill.as_object_mut() else {
+                        continue;
+                    };
+                    let index = index.to_string();
+                    redact_text_field(skill, "name", "skill-name", &index);
+                    redact_text_field(skill, "text", "skill", &index);
+                    redact_mention_text(skill, "skill-mention", &index);
+                }
+            }
+        }
+        "synthetic" => {
+            redact_text_field(obj, "text", "synthetic", &id);
+            redact_text_field(obj, "description", "synthetic-description", &id);
+        }
+        "system" => redact_text_field(obj, "text", "system", &id),
+        "skill" => redact_text_field(obj, "text", "skill", &id),
+        "shell" => {
+            redact_text_field(obj, "command", "shell-command", &id);
+            if let Some(output) = obj.get_mut("output").and_then(|v| v.as_object_mut()) {
+                redact_text_field(output, "output", "shell-output", &id);
+            }
+        }
+        "assistant" => {
+            if let Some(content) = obj.get_mut("content").and_then(|v| v.as_array_mut()) {
+                for part in content {
+                    sanitize_assistant_part(part, &id);
+                }
+            }
+        }
+        "compaction" => {
+            let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if status != "failed" {
+                redact_text_field(obj, "summary", "compaction-summary", &id);
+                if status == "completed" {
+                    redact_metadata_field(obj, "native", "compaction-native", &id);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_info(info: &mut Value) {
+    let Some(obj) = info.as_object_mut() else {
+        return;
+    };
+    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    redact_text_field(obj, "title", "session-title", &id);
+    redact_metadata_field(obj, "metadata", "session-metadata", &id);
+    if let Some(location) = obj.get_mut("location").and_then(|v| v.as_object_mut()) {
+        if let Some(Value::String(directory)) = location.get_mut("directory") {
+            let redacted = redact_value("session-directory", &id, directory.as_str());
+            *directory = format!("/{redacted}");
+        }
+    }
+    if let Some(files) = obj
+        .get_mut("revert")
+        .and_then(|v| v.as_object_mut())
+        .and_then(|revert| revert.get_mut("files"))
+        .and_then(|v| v.as_array_mut())
+    {
+        for (index, file) in files.iter_mut().enumerate() {
+            let Some(file) = file.as_object_mut() else {
+                continue;
+            };
+            let index = index.to_string();
+            redact_text_field(file, "file", "revert-file", &index);
+            redact_text_field(file, "patch", "revert-patch", &index);
+        }
+    }
+}
+
+/// Port of upstream `sanitize` (transfer.ts): redact titles, message text,
+/// file data, paths and metadata in an `{info, messages}` export in place.
+fn sanitize_export(data: &mut Value) {
+    let Some(obj) = data.as_object_mut() else {
+        return;
+    };
+    if let Some(info) = obj.get_mut("info") {
+        sanitize_info(info);
+    }
+    if let Some(messages) = obj.get_mut("messages").and_then(|v| v.as_array_mut()) {
+        for message in messages {
+            sanitize_message(message);
+        }
+    }
+}
+
 fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
     conn.execute(
         "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived)
@@ -489,6 +727,14 @@ impl Db {
         ] {
             let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
         }
+        // Migration guard: stamp `user_version=1` only on fresh/pre-versioning
+        // DBs (version 0; the idempotent schema above is v1-compatible).
+        // Never downgrade a higher version — future migrations must branch
+        // on `user_version` and bump it stepwise, not reset it here.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            conn.execute_batch("PRAGMA user_version=1;")?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -500,6 +746,12 @@ impl Db {
              CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER);
              CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);",
         )?;
+        // Migration guard (see `open`): stamp fresh DBs (version 0) as v1;
+        // never downgrade a higher `user_version`.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            conn.execute_batch("PRAGMA user_version=1;")?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -539,12 +791,23 @@ impl Db {
     /// `info` is the `Session.Info` shape from `session_from_row`, messages are
     /// ASC settled messages only. `Ok(None)` when absent.
     pub fn export_session(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        self.export_session_sanitized(id, false)
+    }
+
+    /// Export like [`Db::export_session`]; with `sanitize = true`, applies
+    /// upstream `sanitize`/`sanitizeMessage` redaction to the returned copy
+    /// only (stored rows are never modified). `Ok(None)` when absent.
+    pub fn export_session_sanitized(&self, id: &str, sanitize: bool) -> anyhow::Result<Option<Value>> {
         let Some(info) = self.get_session(id)? else {
             return Ok(None);
         };
         let mut messages = self.list_messages(id)?;
         messages.retain(is_settled);
-        Ok(Some(serde_json::json!({"info": info, "messages": messages})))
+        let mut data = serde_json::json!({"info": info, "messages": messages});
+        if sanitize {
+            sanitize_export(&mut data);
+        }
+        Ok(Some(data))
     }
 
     /// Import an exported session (`{info, messages}`), returning its id.
@@ -639,7 +902,7 @@ impl Db {
             time.insert("updated".to_string(), Value::from(now_ms()));
         }
 
-        let conn = self.conn.lock().map_err(|_| ImportError::Storage("db lock poisoned".to_string()))?;
+        let mut conn = self.conn.lock().map_err(|_| ImportError::Storage("db lock poisoned".to_string()))?;
         let existing: Option<String> = conn
             .query_row("SELECT id FROM sessions WHERE id = ?1", [&id], |r| r.get(0))
             .optional()
@@ -678,10 +941,13 @@ impl Db {
                 });
             }
         }
-        session_upsert_on(&conn, &info).map_err(storage_error)?;
+        // Writes are one transaction: a mid-loop failure creates nothing.
+        let tx = conn.transaction().map_err(storage_error)?;
+        session_upsert_on(&tx, &info).map_err(storage_error)?;
         for message in &settled {
-            message_insert_on(&conn, &id, message).map_err(storage_error)?;
+            message_insert_on(&tx, &id, message).map_err(storage_error)?;
         }
+        tx.commit().map_err(storage_error)?;
         Ok(id)
     }
 
@@ -714,6 +980,32 @@ impl Db {
         Ok(rows
             .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Messages in durable insertion order (`rowid`), regardless of
+    /// `time_created`. Unlike `list_messages` (time-ordered), this preserves
+    /// the order rows were inserted.
+    pub fn list_messages_durable(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT data_json FROM messages WHERE session_id=?1 ORDER BY rowid")?;
+        let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+        Ok(rows
+            .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Durable insertion sequence (`rowid`) of `message_id` within
+    /// `session_id`, or `None` if no such message is stored under that session.
+    pub fn message_seq(&self, session_id: &str, message_id: &str) -> anyhow::Result<Option<i64>> {
+        let c = self.conn.lock().unwrap();
+        let seq: Option<i64> = c
+            .query_row(
+                "SELECT rowid FROM messages WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params![session_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(seq)
     }
 
     /// Latest `limit` messages strictly before `before` (a message id; `None` =
@@ -913,6 +1205,68 @@ mod tests {
         let all = db.list_messages_page("ses_1", 10, None).unwrap();
         assert_eq!(message_ids(&all), ["msg_1", "msg_2", "msg_3", "msg_4", "msg_5"]);
         assert_eq!(all, db.list_messages("ses_1").unwrap());
+    }
+
+    #[test]
+    fn durable_order_preserved_regardless_of_time_created() {
+        let db = Db::in_memory().unwrap();
+        // Insert deliberately out of time order: late, early, mid.
+        db.insert_message("ses_1", &sample_message("msg_late", 300)).unwrap();
+        db.insert_message("ses_1", &sample_message("msg_early", 100)).unwrap();
+        db.insert_message("ses_1", &sample_message("msg_mid", 200)).unwrap();
+
+        // `list_messages` stays time-ordered (unchanged semantics)...
+        assert_eq!(
+            message_ids(&db.list_messages("ses_1").unwrap()),
+            ["msg_early", "msg_mid", "msg_late"]
+        );
+        // ...while the durable listing preserves insertion order.
+        assert_eq!(
+            message_ids(&db.list_messages_durable("ses_1").unwrap()),
+            ["msg_late", "msg_early", "msg_mid"]
+        );
+        assert!(db.list_messages_durable("missing").unwrap().is_empty());
+
+        // `message_seq` follows insertion order, not `time_created`.
+        let late = db.message_seq("ses_1", "msg_late").unwrap().expect("stored");
+        let early = db.message_seq("ses_1", "msg_early").unwrap().expect("stored");
+        let mid = db.message_seq("ses_1", "msg_mid").unwrap().expect("stored");
+        assert!(late > 0 && late < early && early < mid, "{late} < {early} < {mid}");
+        assert!(db.message_seq("ses_1", "msg_missing").unwrap().is_none());
+        assert!(db.message_seq("ses_other", "msg_late").unwrap().is_none());
+    }
+
+    #[test]
+    fn user_version_stamped_on_fresh_dbs() {
+        fn version_of(db: &Db) -> i64 {
+            let c = db.conn.lock().unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap()
+        }
+
+        // In-memory DBs are always fresh.
+        assert_eq!(version_of(&Db::in_memory().unwrap()), 1);
+
+        let path = std::env::temp_dir().join(format!("opencode-storage-user-version-{}-{}.db", std::process::id(), now_ms()));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(version_of(&db), 1, "fresh file DB stamped v1");
+        // Guard: a higher version is never downgraded back to 1 on reopen.
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute_batch("PRAGMA user_version=2;").unwrap();
+        }
+        assert_eq!(version_of(&db), 2);
+        drop(db);
+
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(version_of(&reopened), 2, "higher version left untouched");
+        drop(reopened);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]
@@ -1183,5 +1537,94 @@ mod tests {
         let error = db.import_session_at(&other, Some(&serde_json::json!({"nope": 1}))).unwrap_err();
         assert!(matches!(error, ImportError::Invalid { .. }), "{error:?}");
         assert!(db.get_session("ses_loc2").unwrap().is_none());
+    }
+
+    #[test]
+    fn export_sanitized_redacts_text_and_metadata() {
+        let db = Db::in_memory().unwrap();
+        let mut info = sample_session("ses_1", 100);
+        info["metadata"] = serde_json::json!({"secret": "meta"});
+        db.upsert_session(&info).unwrap();
+        db.insert_message(
+            "ses_1",
+            &serde_json::json!({
+                "id": "msg_1", "type": "user", "text": "hello secret", "metadata": {"k": "v"},
+                "files": [{"name": "a.txt", "data": "payload", "source": {"type": "url", "url": "https://x"}}],
+                "time": {"created": 1},
+            }),
+        )
+        .unwrap();
+        db.insert_message(
+            "ses_1",
+            &serde_json::json!({
+                "id": "msg_2", "type": "assistant", "agent": "build",
+                "model": {"id": "m1", "providerID": "p1"},
+                "content": [
+                    {"type": "text", "text": "answer", "native": {"signature": "s"}},
+                    {"type": "reasoning", "text": "thinking"},
+                    {"type": "tool", "id": "call", "name": "web_search", "native": {"call": "kept"},
+                     "state": {"status": "completed", "input": {"q": "secret"}, "content": [{"type": "text", "text": "found"}]}},
+                ],
+                "time": {"created": 2, "completed": 3},
+            }),
+        )
+        .unwrap();
+        db.insert_message(
+            "ses_1",
+            &serde_json::json!({
+                "id": "msg_3", "type": "compaction", "status": "completed", "reason": "manual",
+                "summary": "secret summary", "native": {"x": 1}, "metadata": {"k": "v"}, "time": {"created": 4},
+            }),
+        )
+        .unwrap();
+        db.insert_message(
+            "ses_1",
+            &serde_json::json!({"id": "msg_blank", "type": "user", "text": "   ", "time": {"created": 5}}),
+        )
+        .unwrap();
+
+        // sanitize=false is exactly export_session, stored data untouched.
+        let plain = db.export_session_sanitized("ses_1", false).unwrap().expect("session exists");
+        assert_eq!(plain, db.export_session("ses_1").unwrap().expect("session exists"));
+        assert_eq!(plain["messages"][0]["text"], "hello secret");
+
+        let out = db.export_session_sanitized("ses_1", true).unwrap().expect("session exists");
+        assert_eq!(out["info"]["title"], "[redacted:session-title:ses_1]");
+        assert_eq!(
+            out["info"]["location"],
+            serde_json::json!({"directory": "/[redacted:session-directory:ses_1]"})
+        );
+        assert_eq!(out["info"]["metadata"], serde_json::json!({"redacted": "session-metadata:ses_1"}));
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["text"], "[redacted:text:msg_1]");
+        assert_eq!(msgs[0]["metadata"], serde_json::json!({"redacted": "message-metadata:msg_1"}));
+        assert_eq!(msgs[0]["files"][0]["data"], "");
+        assert_eq!(msgs[0]["files"][0]["source"], serde_json::json!({"type": "inline"}));
+        assert_eq!(msgs[0]["files"][0]["name"], "[redacted:file-name:0]");
+        assert_eq!(msgs[1]["content"][0]["text"], "[redacted:text:msg_2]");
+        assert_eq!(
+            msgs[1]["content"][0]["native"],
+            serde_json::json!({"redacted": "text-native:msg_2"})
+        );
+        assert_eq!(msgs[1]["content"][1]["text"], "[redacted:reasoning:msg_2]");
+        assert!(msgs[1]["content"][1].get("native").is_none());
+        assert_eq!(
+            msgs[1]["content"][2]["native"],
+            serde_json::json!({"redacted": "tool-native:msg_2"})
+        );
+        assert_eq!(
+            msgs[1]["content"][2]["state"]["input"],
+            serde_json::json!({"redacted": "tool-input:msg_2"})
+        );
+        assert_eq!(msgs[1]["content"][2]["state"]["content"][0]["text"], "[redacted:tool-output:msg_2]");
+        assert_eq!(msgs[2]["summary"], "[redacted:compaction-summary:msg_3]");
+        assert_eq!(msgs[2]["native"], serde_json::json!({"redacted": "compaction-native:msg_3"}));
+        // Whitespace-only text passes through unchanged (upstream `redact`).
+        assert_eq!(msgs[3]["text"], "   ");
+
+        // Redaction happens on the exported copy only.
+        assert_eq!(db.export_session("ses_1").unwrap().expect("session exists"), plain);
+        assert!(db.export_session_sanitized("missing", true).unwrap().is_none());
     }
 }

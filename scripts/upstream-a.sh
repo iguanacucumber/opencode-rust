@@ -154,37 +154,40 @@ if curl -fsS -o /dev/null --max-time 2 "$BASE/api/info" 2>/dev/null; then
 	fi
 fi
 
-# --- start Rust server (temp DB) -------------------------------------------
+# --- start Rust server (fresh temp DB per file: upstream tests assume isolation) ---
 export OPENCODE_RUST_PORT="$PORT"
 export OPENCODE_RUST_HOST="127.0.0.1"
-export OPENCODE_RUST_DB="$TMP/opencode-rust.db"
 export OPENCODE_RUST_DIRECTORY="$TMP"
 
 printf 'upstream-a: date=%s port=%s bin=%s server_dir=%s tmp=%s\n' \
 	"$RUN_DATE" "$PORT" "$BIN" "$SERVER_DIR" "$TMP"
 
-nice -n 10 "$BIN" >"$TMP/server.log" 2>&1 &
-PID=$!
-
-ready=0
-for _ in $(seq 1 100); do
-	if ! kill -0 "$PID" 2>/dev/null; then
-		err "server exited early; log:"
+start_server() {
+	export OPENCODE_RUST_DB="$TMP/opencode-rust.db"
+	nice -n 10 "$BIN" >"$TMP/server.log" 2>&1 &
+	PID=$!
+	local ready=0 attempt
+	for attempt in $(seq 1 100); do
+		if ! kill -0 "$PID" 2>/dev/null; then
+			err "server exited early; log:"
+			cat "$TMP/server.log" >&2 2>/dev/null || true
+			exit 2
+		fi
+		if curl -fsS -o /dev/null --max-time 2 "$BASE/api/info" 2>/dev/null; then
+			ready=1
+			break
+		fi
+		sleep 0.1
+	done
+	if [ "$ready" != 1 ]; then
+		err "server did not answer $BASE/api/info within 10s; log:"
 		cat "$TMP/server.log" >&2 2>/dev/null || true
 		exit 2
 	fi
-	if curl -fsS -o /dev/null --max-time 2 "$BASE/api/info" 2>/dev/null; then
-		ready=1
-		break
-	fi
-	sleep 0.1
-done
-if [ "$ready" != 1 ]; then
-	err "server did not answer $BASE/api/info within 10s; log:"
-	cat "$TMP/server.log" >&2 2>/dev/null || true
-	exit 2
-fi
-printf 'upstream-a: server ready at %s (pid %s)\n' "$BASE" "$PID"
+	printf 'upstream-a: server ready at %s (pid %s)\n' "$BASE" "$PID"
+}
+
+start_server
 
 cd "$SERVER_DIR" || {
 	err "cannot cd to $SERVER_DIR"; exit 2
@@ -221,6 +224,13 @@ for f in "${FILES[@]}"; do
 		total_err=$((total_err + 1))
 		continue
 	fi
+
+	# fresh DB per file (upstream tests assume per-file isolation; shared DB
+	# causes cross-file id conflicts, e.g. message msg_compaction vs import)
+	kill_server
+	rm -f "$TMP/opencode-rust.db" "$TMP/opencode-rust.db-wal" "$TMP/opencode-rust.db-shm"
+	sleep 0.3
+	start_server
 
 	log="$LOGDIR/$f.log"
 	printf '==> %s ... ' "$f"
