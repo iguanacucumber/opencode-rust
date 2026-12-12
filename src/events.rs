@@ -90,6 +90,21 @@ impl EventBus {
         })
     }
 
+    /// Build the initial `server.connected` payload sent as the first
+    /// frame of every `GET /api/event` stream. Upstream's handler
+    /// (`packages/server/src/handlers/event.ts`) frames exactly
+    /// `{id, type, data: {stream}}` — this variant is the one `V2Event`
+    /// member with no `created` field, so it bypasses [`Self::envelope`].
+    /// The caller still has to seed it as the stream's first item.
+    #[must_use]
+    pub fn connected_envelope(&self, stream: &str) -> Value {
+        serde_json::json!({
+            "id": event_id(),
+            "type": "server.connected",
+            "data": {"stream": stream},
+        })
+    }
+
     pub fn session_event(&self, event_type: &str, session_id: &str, data: Value) {
         self.publish(self.envelope(event_type, Some(session_id), data));
     }
@@ -182,6 +197,18 @@ mod tests {
         );
         assert_eq!(sorted_keys(&ev["data"]), ["delta", "sessionID"]);
         assert_eq!(ev["data"]["sessionID"], "ses_new");
+    }
+
+    #[test]
+    fn connected_envelope_matches_upstream_initial_frame() {
+        let bus = EventBus::new();
+        let ev = bus.connected_envelope("stream-1");
+        // Exact upstream initial frame: id + type + data.stream, no created.
+        assert_eq!(sorted_keys(&ev), ["data", "id", "type"]);
+        assert!(ev["id"].as_str().expect("id is a string").starts_with("evt_"));
+        assert_eq!(ev["type"], "server.connected");
+        assert_eq!(sorted_keys(&ev["data"]), ["stream"]);
+        assert_eq!(ev["data"]["stream"], "stream-1");
     }
 
     #[test]

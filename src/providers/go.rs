@@ -10,8 +10,28 @@ use std::pin::Pin;
 /// `https://opencode.ai/inference/go/openai/v1`. Requests require
 /// `Authorization: Bearer $OPENCODE_API_KEY`, a custom `User-Agent`,
 /// `x-opencode-session`, and optionally `x-opencode-org-id`.
+///
+/// Individual models also have native Go endpoints (Anthropic Messages,
+/// OpenAI Responses, ...). [`native_path`] maps a model's
+/// `nativeApi`/`api`/`package` hint to that intended native path for
+/// future use; the live chat path stays the translated
+/// `chat/completions` endpoint for every model (see [`chat_path_for`]),
+/// because the native request/response shapes are not translated yet.
 const DEFAULT_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 const OPENAI_V1_SUFFIX: &str = "/openai/v1";
+
+/// `anthropic-version` header value a future native Anthropic Messages
+/// request must send. The Go key still travels as
+/// `Authorization: Bearer ...` (see `GoProvider::build_headers`), never
+/// as Anthropic's `x-api-key`.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Live chat path, relative to the configured `base_url`.
+const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
+/// Native paths, relative to [`inference_root`].
+const ANTHROPIC_MESSAGES_PATH: &str = "/anthropic/v1/messages";
+const OPENAI_RESPONSES_PATH: &str = "/openai/v1/responses";
+const OPENAI_CHAT_PATH: &str = "/openai/v1/chat/completions";
 
 /// Body keys owned by [`build_body`]; values for these in
 /// `model.settings` never override the constructed request.
@@ -19,7 +39,9 @@ const RESERVED_BODY_KEYS: [&str; 5] = ["model", "messages", "stream", "stream_op
 /// Provider-configuration keys that may live in `model.settings`
 /// (see `catalog::fallback_models`) but are not `OpenAI` request
 /// parameters, so they are never merged into the request body.
-const PROVIDER_SETTING_KEYS: [&str; 5] = ["baseURL", "base_url", "apiKey", "api_key", "headers"];
+/// `api`/`package`/`nativeApi` are the native-endpoint hints read by
+/// [`native_path`].
+const PROVIDER_SETTING_KEYS: [&str; 8] = ["baseURL", "base_url", "apiKey", "api_key", "headers", "api", "package", "nativeApi"];
 
 /// Derive the inference root from a configured `base_url` by stripping
 /// a trailing `/openai/v1` suffix (after trimming trailing slashes).
@@ -30,6 +52,112 @@ const PROVIDER_SETTING_KEYS: [&str; 5] = ["baseURL", "base_url", "apiKey", "api_
 pub fn inference_root(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     trimmed.strip_suffix(OPENAI_V1_SUFFIX).unwrap_or(trimmed).to_owned()
+}
+
+/// Native Go endpoint shape a model hint points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeApi {
+    Anthropic,
+    Responses,
+    Chat,
+}
+
+/// Classify one hint value (`nativeApi`/`api`/`package`). Matching is
+/// case-insensitive and substring-based so package ids such as
+/// `@opencode/ai/providers/openai/responses` classify correctly.
+/// Returns `None` for empty or unrecognised hints so the next hint
+/// source (or the chat default) applies.
+fn classify_hint(hint: &str) -> Option<NativeApi> {
+    let hint = hint.trim().trim_end_matches('/').to_ascii_lowercase();
+    if hint.is_empty() {
+        return None;
+    }
+    if hint.contains("anthropic") || hint.ends_with("/messages") {
+        Some(NativeApi::Anthropic)
+    } else if hint.contains("responses") {
+        Some(NativeApi::Responses)
+    } else if hint.contains("openai") || hint.contains("chat") {
+        Some(NativeApi::Chat)
+    } else {
+        None
+    }
+}
+
+/// String value of `key` in `model.settings`, matched
+/// case-insensitively. Non-object settings and non-string values
+/// yield `None`.
+fn setting_hint<'a>(model: &'a ModelInfo, key: &str) -> Option<&'a str> {
+    model
+        .settings
+        .as_object()?
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))?
+        .1
+        .as_str()
+}
+
+/// Resolve the native shape for `model`: the first recognised hint
+/// wins, in priority order `settings.nativeApi`, `settings.api`,
+/// `settings.package`, then the `ModelInfo::package` field (where the
+/// catalog puts e.g. `@opencode/ai/providers/openai/responses`).
+/// Anything else defaults to chat.
+fn native_api_for(model: &ModelInfo) -> NativeApi {
+    for key in ["nativeApi", "api", "package"] {
+        if let Some(kind) = setting_hint(model, key).and_then(classify_hint) {
+            return kind;
+        }
+    }
+    model.package.as_deref().and_then(classify_hint).unwrap_or(NativeApi::Chat)
+}
+
+/// Path appended to the configured `base_url` for chat requests:
+/// always [`CHAT_COMPLETIONS_PATH`], whatever native hint `model`
+/// carries.
+///
+/// This is deliberate: the Go console translates the OpenAI chat
+/// shape at `{base}/chat/completions` for every text model, while
+/// the native Anthropic Messages / OpenAI Responses shapes need
+/// request/response translation that is out of scope. Use
+/// [`native_path`] for the intended native endpoint.
+#[must_use]
+pub fn chat_path_for(_model: &ModelInfo) -> String {
+    CHAT_COMPLETIONS_PATH.to_owned()
+}
+
+/// Intended native endpoint path for `model`, relative to
+/// [`inference_root`] of the configured base URL:
+///
+/// | hint | path |
+/// | --- | --- |
+/// | Anthropic (`anthropic`, `.../messages`) | `/anthropic/v1/messages` |
+/// | Responses (`responses`, `openai/responses`, ...) | `/openai/v1/responses` |
+/// | Chat / OpenAI-compatible / none / unknown | `/openai/v1/chat/completions` |
+///
+/// For future native use only — not wired into `stream_chat`, which
+/// sends the translated chat shape everywhere. A future native
+/// caller must not reuse [`build_body`] verbatim (Messages/Responses
+/// bodies differ), must keep the `Authorization: Bearer` Go key
+/// (never `x-api-key`), and for Anthropic must add the
+/// `anthropic-version` header ([`ANTHROPIC_VERSION`]; see
+/// `GoProvider::build_native_headers`).
+#[must_use]
+pub fn native_path(model: &ModelInfo) -> String {
+    match native_api_for(model) {
+        NativeApi::Anthropic => ANTHROPIC_MESSAGES_PATH,
+        NativeApi::Responses => OPENAI_RESPONSES_PATH,
+        NativeApi::Chat => OPENAI_CHAT_PATH,
+    }
+    .to_owned()
+}
+
+/// Full native URL for `model`: [`inference_root`] of `base_url`
+/// plus [`native_path`]. For the default base the Anthropic model
+/// yields `https://opencode.ai/inference/go/anthropic/v1/messages`.
+#[must_use]
+pub fn native_url_for(base_url: &str, model: &ModelInfo) -> String {
+    let root = inference_root(base_url);
+    let path = native_path(model);
+    format!("{root}{path}")
 }
 
 fn user_agent() -> String {
@@ -189,6 +317,20 @@ impl GoProvider {
         headers
     }
 
+    /// Headers for a *future* native-endpoint request (see
+    /// [`native_path`]): [`GoProvider::build_headers`] — keeping the
+    /// `Authorization: Bearer` Go key, never `x-api-key` — plus
+    /// `anthropic-version: 2023-06-01` for Anthropic-shaped models.
+    /// Not used by the live translated chat path today.
+    #[must_use]
+    pub fn build_native_headers(&self, model: &ModelInfo, session_id: &str) -> Vec<(String, String)> {
+        let mut headers = self.build_headers(model, session_id);
+        if native_api_for(model) == NativeApi::Anthropic {
+            push_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
+        }
+        headers
+    }
+
     /// Credential headers shared by the non-chat GET requests.
     fn request_headers(&self) -> Vec<(String, String)> {
         let mut headers = Vec::new();
@@ -268,7 +410,10 @@ impl Provider for GoProvider {
             }
             let body = build_body(model, messages, tools)?;
             let headers = self.build_headers(model, session_id);
-            let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+            // Always the translated chat endpoint today; see `chat_path_for`.
+            let base = self.base_url.trim_end_matches('/');
+            let path = chat_path_for(model);
+            let url = format!("{base}{path}");
             let response = apply_headers(self.client.post(&url), &headers)
                 .json(&body)
                 .send()
@@ -455,5 +600,214 @@ mod tests {
             inference_root("https://opencode.ai/inference/go"),
             "https://opencode.ai/inference/go"
         );
+    }
+
+    #[test]
+    fn chat_path_for_is_always_translated_chat_completions() {
+        // Live behavior must not change with a native hint: the Go
+        // console translates chat/completions for every text model.
+        let mut package_model = model_with(Value::Null, BTreeMap::new());
+        package_model.package = Some("@opencode/ai/providers/openai/responses".into());
+        let models = [
+            model_with(Value::Null, BTreeMap::new()),
+            model_with(json!({ "api": "anthropic" }), BTreeMap::new()),
+            model_with(json!({ "api": "responses" }), BTreeMap::new()),
+            package_model,
+        ];
+
+        for model in &models {
+            assert_eq!(
+                chat_path_for(model),
+                "/chat/completions",
+                "settings={} package={:?}",
+                model.settings,
+                model.package
+            );
+        }
+    }
+
+    #[test]
+    fn native_path_defaults_to_openai_chat() {
+        let mut package_model = model_with(Value::Null, BTreeMap::new());
+        package_model.package = Some("@opencode/ai/providers/openai-compatible".into());
+        let models = [
+            model_with(Value::Null, BTreeMap::new()),
+            model_with(json!({ "api": "chat" }), BTreeMap::new()),
+            model_with(json!({ "api": "openai-compatible" }), BTreeMap::new()),
+            model_with(json!({ "api": "openai/chat/completions" }), BTreeMap::new()),
+            package_model,
+        ];
+
+        for model in &models {
+            assert_eq!(
+                native_path(model),
+                "/openai/v1/chat/completions",
+                "settings={} package={:?}",
+                model.settings,
+                model.package
+            );
+        }
+    }
+
+    #[test]
+    fn native_path_maps_anthropic_hints() {
+        let mut package_model = model_with(Value::Null, BTreeMap::new());
+        package_model.package = Some("@opencode/ai/providers/anthropic".into());
+        let mut models = vec![
+            model_with(json!({ "api": "anthropic" }), BTreeMap::new()),
+            model_with(json!({ "api": "Anthropic" }), BTreeMap::new()),
+            model_with(json!({ "nativeApi": "anthropic/" }), BTreeMap::new()),
+            model_with(
+                json!({ "api": "https://opencode.ai/inference/go/anthropic/v1/messages" }),
+                BTreeMap::new(),
+            ),
+            model_with(json!({ "api": ".../messages" }), BTreeMap::new()),
+            model_with(json!({ "package": "@opencode/ai/providers/anthropic" }), BTreeMap::new()),
+            package_model,
+        ];
+        models.push(model_with(json!({ "API": "anthropic" }), BTreeMap::new()));
+
+        for model in &models {
+            assert_eq!(
+                native_path(model),
+                "/anthropic/v1/messages",
+                "settings={} package={:?}",
+                model.settings,
+                model.package
+            );
+        }
+    }
+
+    #[test]
+    fn native_path_maps_responses_hints() {
+        // Catalog fallback shape: package field, settings only baseURL.
+        let mut package_model = model_with(json!({ "baseURL": "https://opencode.ai/inference/go/openai/v1" }), BTreeMap::new());
+        package_model.package = Some("@opencode/ai/providers/openai/responses".into());
+        let models = [
+            model_with(json!({ "api": "responses" }), BTreeMap::new()),
+            model_with(json!({ "api": "openai/responses" }), BTreeMap::new()),
+            model_with(json!({ "package": "@opencode/ai/providers/openai/responses" }), BTreeMap::new()),
+            package_model,
+        ];
+
+        for model in &models {
+            assert_eq!(
+                native_path(model),
+                "/openai/v1/responses",
+                "settings={} package={:?}",
+                model.settings,
+                model.package
+            );
+        }
+    }
+
+    #[test]
+    fn native_path_precedence_and_unrecognised_fallthrough() {
+        // nativeApi beats api beats settings.package beats package field.
+        let model = model_with(
+            json!({ "nativeApi": "anthropic", "api": "responses", "package": "@opencode/ai/providers/openai/responses" }),
+            BTreeMap::new(),
+        );
+        assert_eq!(native_path(&model), "/anthropic/v1/messages");
+
+        let mut model = model_with(json!({ "api": "responses" }), BTreeMap::new());
+        model.package = Some("@opencode/ai/providers/anthropic".into());
+        assert_eq!(native_path(&model), "/openai/v1/responses");
+
+        // An unrecognised nativeApi does not shadow a recognised api.
+        let model = model_with(json!({ "nativeApi": "something-else", "api": "anthropic" }), BTreeMap::new());
+        assert_eq!(native_path(&model), "/anthropic/v1/messages");
+    }
+
+    #[test]
+    fn native_path_unknown_or_nonstring_hints_default_to_chat() {
+        let models = [
+            model_with(json!({ "api": "gpt-5" }), BTreeMap::new()),
+            model_with(json!({ "api": "" }), BTreeMap::new()),
+            model_with(json!({ "api": 123, "package": true }), BTreeMap::new()),
+            model_with(json!("not-an-object"), BTreeMap::new()),
+        ];
+
+        for model in &models {
+            assert_eq!(
+                native_path(model),
+                "/openai/v1/chat/completions",
+                "settings={} package={:?}",
+                model.settings,
+                model.package
+            );
+        }
+    }
+
+    #[test]
+    fn native_url_for_derives_from_inference_root() {
+        let base = "https://opencode.ai/inference/go/openai/v1";
+        let anthropic = model_with(json!({ "api": "anthropic" }), BTreeMap::new());
+        let responses = model_with(json!({ "api": "responses" }), BTreeMap::new());
+        let chat = model_with(Value::Null, BTreeMap::new());
+
+        assert_eq!(
+            native_url_for(base, &anthropic),
+            "https://opencode.ai/inference/go/anthropic/v1/messages"
+        );
+        assert_eq!(
+            native_url_for(base, &responses),
+            "https://opencode.ai/inference/go/openai/v1/responses"
+        );
+        assert_eq!(
+            native_url_for(base, &chat),
+            "https://opencode.ai/inference/go/openai/v1/chat/completions"
+        );
+        // Trailing slash on the base, and a base without the suffix
+        // (inference_root leaves it unchanged), both compose.
+        assert_eq!(
+            native_url_for("https://opencode.ai/inference/go/openai/v1/", &anthropic),
+            "https://opencode.ai/inference/go/anthropic/v1/messages"
+        );
+        assert_eq!(
+            native_url_for("https://example.com/custom", &anthropic),
+            "https://example.com/custom/anthropic/v1/messages"
+        );
+    }
+
+    #[test]
+    fn build_native_headers_adds_anthropic_version_only_for_anthropic() {
+        let anthropic = model_with(json!({ "api": "anthropic" }), BTreeMap::new());
+        let responses = model_with(json!({ "api": "responses" }), BTreeMap::new());
+        let chat = model_with(Value::Null, BTreeMap::new());
+        let provider = provider(Some("test-key"), None);
+
+        let headers = provider.build_native_headers(&anthropic, "ses_1");
+        // Go key stays Bearer; never Anthropic's x-api-key.
+        assert_eq!(header_value(&headers, "Authorization"), Some("Bearer test-key"));
+        assert_eq!(header_value(&headers, "x-api-key"), None);
+        assert_eq!(header_value(&headers, "anthropic-version"), Some("2023-06-01"));
+
+        for model in [&responses, &chat] {
+            let headers = provider.build_native_headers(model, "ses_1");
+            assert_eq!(header_value(&headers, "Authorization"), Some("Bearer test-key"));
+            assert_eq!(header_value(&headers, "anthropic-version"), None);
+        }
+    }
+
+    #[test]
+    fn build_body_drops_native_api_hints() {
+        let model = model_with(
+            json!({
+                "temperature": 0.7,
+                "api": "anthropic",
+                "package": "@opencode/ai/providers/anthropic",
+                "nativeApi": "anthropic",
+            }),
+            BTreeMap::new(),
+        );
+
+        let body = build_body(&model, &[], &[]).expect("body builds");
+
+        assert_eq!(body["temperature"], json!(0.7));
+        // Hints are provider config, not OpenAI request parameters.
+        assert!(body.get("api").is_none());
+        assert!(body.get("package").is_none());
+        assert!(body.get("nativeApi").is_none());
     }
 }

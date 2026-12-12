@@ -78,8 +78,65 @@ async fn location_reload(State(s): State<AppState>) -> Json<Value> {
     located(&s.directory, cfg.raw)
 }
 
-async fn list_models(State(s): State<AppState>) -> Json<Value> {
-    located(&s.directory, s.registry.models.clone())
+
+/// Minimal percent-decoding for raw query parsing (avoids axum query
+/// deserialization rejecting bracketed keys like `location[directory]`).
+fn qdecode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => { out.push(b' '); i += 1; }
+            b'%' if i + 2 < bytes.len() => {
+                let h = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(h, 16) { Ok(b) => out.push(b), Err(_) => { out.push(b'%'); } }
+                i += 3;
+            }
+            b => { out.push(b); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_raw_query(raw: &str) -> Vec<(String, String)> {
+    raw.split('&').filter(|kv| !kv.is_empty()).map(|kv| {
+        match kv.split_once('=') {
+            Some((k, v)) => (qdecode(k), qdecode(v)),
+            None => (qdecode(kv), String::new()),
+        }
+    }).collect()
+}
+
+fn query_vals<'a>(pairs: &'a [(String, String)], key: &str) -> Vec<String> {
+    pairs.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect()
+}
+
+fn query_one(pairs: &[(String, String)], key: &str) -> Option<String> {
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+async fn list_models(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Json<Value> {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let types = query_vals(&pairs, "types");
+    let loc_dir = query_one(&pairs, "location[directory]");
+    let dir = loc_dir.as_deref().unwrap_or(&s.directory);
+    let mut models = if dir == s.directory {
+        s.registry.models.clone()
+    } else {
+        let base = catalog::fallback_models();
+        let extra = catalog::config_models(&config::load(dir).raw);
+        catalog::merge_models(base, extra)
+    };
+    // filtered_models filters a slice; replicate filter on owned vec via registry helper semantics
+    let normalized = providers::normalize_model_types(&types);
+    if !normalized.is_empty() {
+        models.retain(|m| normalized.iter().any(|t| t == &m.model_type.to_lowercase()));
+    }
+    located(dir, models)
 }
 
 async fn default_model(State(s): State<AppState>) -> Json<Value> {
@@ -99,7 +156,7 @@ async fn get_provider(State(s): State<AppState>, Path(id): Path<String>) -> impl
         Some(p) => located(&s.directory, p.clone()).into_response(),
         None => (
             StatusCode::NOT_FOUND,
-            Json(json!({"_tag":"ProviderNotFoundError","message":format!("provider not found: {id}")})),
+            Json(json!({"_tag":"ProviderNotFoundError","providerID":id,"message":format!("provider not found: {id}")})),
         )
             .into_response(),
     }
@@ -130,7 +187,7 @@ async fn list_commands(State(s): State<AppState>) -> Json<Value> {
 }
 
 async fn list_skills(State(s): State<AppState>) -> Json<Value> {
-    located(&s.directory, Vec::<Value>::new())
+    located(&s.directory, config::discover_skills(&s.directory))
 }
 
 // ---- sessions ----
@@ -143,53 +200,84 @@ struct CreateSession {
     title: Option<String>,
 }
 
-async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) -> Json<Value> {
+async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) -> impl IntoResponse {
     let b = body.map(|j| j.0).unwrap_or(json!({}));
-    let info = s.engine.create_session(
-        b.get("agent").and_then(|v| v.as_str()).map(|x| x.to_string()),
-        b.get("model").cloned(),
-        b.get("title").and_then(|v| v.as_str()).map(|x| x.to_string()),
-    );
-    Json(json!({"data": info}))
+    let input = session::CreateSessionInput {
+        parent_id: b.get("parentID").and_then(|v| v.as_str()).map(|x| x.to_string()),
+        location: b.get("location").cloned(),
+        agent: b.get("agent").and_then(|v| v.as_str()).map(|x| x.to_string()),
+        model: b.get("model").cloned(),
+        title: b.get("title").and_then(|v| v.as_str()).map(|x| x.to_string()),
+        metadata: b.get("metadata").cloned(),
+        permissions: b.get("permissions").cloned(),
+    };
+    match s.engine.create_session_with(input) {
+        Ok(info) => Json(json!({"data": info})).into_response(),
+        Err(session::SessionError::NotFound(id)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"_tag": "SessionNotFoundError", "sessionID": id})),
+        ).into_response(),
+    }
 }
 
-async fn list_sessions(State(s): State<AppState>) -> Json<Value> {
-    Json(json!({"data": s.engine.list(), "cursor": {"previous": null, "next": null}}))
+async fn list_sessions(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Json<Value> {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let parent_raw = query_one(&pairs, "parentID");
+    let parent = match parent_raw.as_deref() {
+        None => session::ParentFilter::Any,
+        Some("null") => session::ParentFilter::Root,
+        Some(id) => session::ParentFilter::ChildrenOf(id),
+    };
+    let archived = match query_one(&pairs, "archived").as_deref() {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    };
+    Json(json!({"data": s.engine.list_filtered(parent, archived), "cursor": {"previous": null, "next": null}}))
 }
 
 async fn get_session(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match s.engine.get(&id) {
         Some(v) => Json(json!({"data": v})).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError"}))).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response(),
     }
 }
 
 async fn delete_session(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     if s.engine.delete(&id) {
+        routes_misc::purge_session_interactions(&id);
         StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND.into_response()
+        (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response()
     }
 }
 
 async fn patch_session(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
-    let mut guard = s.engine.sessions.lock().unwrap();
-    if let Some(sess) = guard.get_mut(&id) {
-        if let Some(t) = body.get("title") {
-            sess.info["title"] = t.clone();
-        }
-        if let Some(a) = body.get("agent") {
-            sess.info["agent"] = a.clone();
-        }
-        if let Some(m) = body.get("model") {
-            sess.info["model"] = m.clone();
-        }
-        let info = sess.info.clone();
-        drop(guard);
-        s.engine.db.upsert_session(&info).ok();
-        return StatusCode::NO_CONTENT.into_response();
+    match s.engine.patch_session(&id, &body) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(session::SessionError::NotFound(id)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"_tag":"SessionNotFoundError", "sessionID": id})),
+        ).into_response(),
     }
-    (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError"}))).into_response()
+}
+
+async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, _body: Json<Value>) -> impl IntoResponse {
+    if s.engine.get(&id).is_none() {
+        return (StatusCode::NOT_FOUND, Json(json!({"_tag": "SessionNotFoundError", "sessionID": id}))).into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_synthetic(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match s.engine.add_synthetic(&id, text) {
+        Ok(msg) => Json(json!({"data": msg})).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({"_tag": "SessionNotFoundError", "sessionID": id}))).into_response(),
+    }
 }
 
 async fn prompt_text(body: &Value) -> String {
@@ -211,7 +299,7 @@ async fn prompt_text(body: &Value) -> String {
 
 async fn session_prompt(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
     if s.engine.get(&id).is_none() {
-        return (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError"}))).into_response();
+        return (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response();
     }
     if let Some(m) = body.get("model") {
         if let Some(sess) = s.engine.sessions.lock().unwrap().get_mut(&id) {
@@ -253,18 +341,18 @@ async fn active_sessions(State(s): State<AppState>) -> Json<Value> {
 }
 
 async fn event_stream(State(s): State<AppState>) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    use futures_util::StreamExt as _;
     let mut rx = s.bus.subscribe();
-    // seed hello like V2: server connected event comes from client libs; keep stream open
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+    let seed = s.bus.connected_envelope("default");
+    let seed_ev = Event::default().json_data(seed).unwrap_or_else(|_| Event::default().data("{}"));
+    let rest = futures_util::stream::unfold(rx, |mut rx| async move {
         match rx.recv().await {
-            Ok(v) => Some((
-                Ok(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))),
-                rx,
-            )),
+            Ok(v) => Some((Ok(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), rx)),
             Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some((Ok(Event::default().data("{}")), rx)),
         }
     });
+    let stream = futures_util::stream::once(async move { Ok(seed_ev) }).chain(rest);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("ping"))
 }
 
@@ -307,6 +395,7 @@ async fn main() -> anyhow::Result<()> {
         Ok(models) if !models.is_empty() => registry.models = models,
         _ => {}
     }
+    registry.merge_config(&config::load(&directory).raw);
     let registry = Arc::new(registry);
     let bus = EventBus::new();
     let engine = Arc::new(session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
@@ -338,6 +427,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/session/{sessionID}/message", get(session_messages))
         .route("/api/session/{sessionID}/prompt", post(session_prompt))
+        .route("/api/session/{sessionID}/shell", post(session_shell))
+        .route("/api/session/{sessionID}/synthetic", post(session_synthetic))
         .route("/api/session/{sessionID}/interrupt", post(session_interrupt))
         .route("/api/event", get(event_stream))
         .merge(routes_misc::router())

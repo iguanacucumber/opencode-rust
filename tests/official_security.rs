@@ -1,0 +1,755 @@
+//! Std-only black-box security/permission tests for the `opencode-rust` binary.
+//!
+//! Ports upstream `packages/server/test/` cases onto port 14215:
+//! `permission-duplicate-id`, `permission-saved`, `schema-error` (request
+//! decoding), `handler-policy` (not-found shapes), and the active subset of
+//! `defect-response` / `request-site` that this server can already satisfy.
+//! Auth, CORS, request-site middleware, remote-access policy, defect
+//! injection, and the `/api/*` 404 fallback are TS-side middleware/parity
+//! gaps: their upstream cases are kept as `#[ignore]` tests citing the
+//! source case, so un-ignoring one is the parity checklist.
+//!
+//! No external crates: spawn `CARGO_BIN_EXE_opencode-rust`, speak HTTP/1.1
+//! over raw `TcpStream`s (mirrors `tests/conformance.rs`).
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PORT: u16 = 14215;
+const HOST: &str = "127.0.0.1";
+
+/// Serializes tests in this binary: every test binds the same fixed `PORT`.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct Server {
+    child: Child,
+    port: u16,
+    directory: PathBuf,
+    db_path: PathBuf,
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for suffix in ["", "-wal", "-shm"] {
+            let path = PathBuf::from(format!("{}{}", self.db_path.display(), suffix));
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{nanos}-{counter}", std::process::id())
+}
+
+fn start_server() -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-security-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for security server");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-security-{suffix}.db"));
+
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+struct Resp {
+    status: u16,
+    headers: String,
+    body: String,
+}
+
+impl Server {
+    fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => panic!("opencode-rust exited early with {status} before becoming ready"),
+                Ok(None) => {}
+                Err(err) => panic!("failed to poll opencode-rust child process: {err}"),
+            }
+            if let Ok(resp) = try_request(self.port, "GET", "/api/info", None, &[]) {
+                if resp.status == 200 {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!("opencode-rust did not answer GET /api/info within 5s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn request(port: u16, method: &str, path: &str, body: Option<&str>, headers: &[(&str, &str)]) -> Resp {
+    try_request(port, method, path, body, headers).unwrap_or_else(|err| panic!("{method} {path} failed: {err}"))
+}
+
+fn try_request(method_port: u16, method: &str, path: &str, body: Option<&str>, headers: &[(&str, &str)]) -> std::io::Result<Resp> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], method_port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let payload = body.unwrap_or("");
+    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{method_port}\r\nAccept: application/json\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        raw.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if body.is_some() {
+        raw.push_str("Content-Type: application/json\r\n");
+        raw.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    raw.push_str("\r\n");
+    raw.push_str(payload);
+
+    stream.write_all(raw.as_bytes())?;
+    let bytes = read_response(&mut stream)?;
+    parse_response(&bytes)
+}
+
+fn read_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if response_complete(&raw) {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && !raw.is_empty() => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(raw)
+}
+
+fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, 4));
+    }
+    raw.windows(2).position(|w| w == b"\n\n").map(|pos| (pos, 2))
+}
+
+fn header_value(headers: &str, name: &str) -> Option<String> {
+    headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(name) {
+            Some(value.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn is_chunked(headers: &str) -> bool {
+    header_value(headers, "transfer-encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+}
+
+fn content_length(headers: &str) -> Option<usize> {
+    header_value(headers, "content-length")?.parse().ok()
+}
+
+fn response_complete(raw: &[u8]) -> bool {
+    let Some((header_end, sep_len)) = find_header_end(raw) else {
+        return false;
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let body = &raw[header_end + sep_len..];
+    if is_chunked(&headers) {
+        return decode_chunked(body).is_some();
+    }
+    match content_length(&headers) {
+        Some(len) => body.len() >= len,
+        None => false,
+    }
+}
+
+fn parse_response(raw: &[u8]) -> std::io::Result<Resp> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed HTTP response (no header terminator or status)",
+        )
+    };
+    let (header_end, sep_len) = find_header_end(raw).ok_or_else(invalid)?;
+    let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let status: u16 = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|token| token.parse().ok())
+        .ok_or_else(invalid)?;
+
+    let body = &raw[header_end + sep_len..];
+    let decoded: Vec<u8> = if is_chunked(&headers) {
+        decode_chunked(body).unwrap_or_else(|| body.to_vec())
+    } else if let Some(len) = content_length(&headers) {
+        body[..body.len().min(len)].to_vec()
+    } else {
+        body.to_vec()
+    };
+    Ok(Resp {
+        status,
+        headers,
+        body: String::from_utf8_lossy(&decoded).into_owned(),
+    })
+}
+
+/// Decodes a chunked body; `None` while the terminating chunk is incomplete.
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let line_end = body[pos..].iter().position(|&b| b == b'\n')? + pos;
+        let line = String::from_utf8_lossy(&body[pos..line_end]);
+        let size_str = line.trim().split(';').next()?.trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        pos = line_end + 1;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = pos.checked_add(size)?;
+        if body.len() < end {
+            return None;
+        }
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn assert_contains(body: &str, needle: &str, context: &str) {
+    assert!(body.contains(needle), "{context}: expected {needle:?} in body: {body}");
+}
+
+fn get(port: u16, path: &str) -> Resp {
+    request(port, "GET", path, None, &[])
+}
+
+fn post(port: u16, path: &str, body: &str) -> Resp {
+    request(port, "POST", path, Some(body), &[])
+}
+
+fn patch(port: u16, path: &str, body: &str) -> Resp {
+    request(port, "PATCH", path, Some(body), &[])
+}
+
+fn delete(port: u16, path: &str) -> Resp {
+    request(port, "DELETE", path, None, &[])
+}
+
+/// First `"id":"..."` value in an object body (session/ask/saved responses).
+fn extract_id(body: &str) -> String {
+    let marker = "\"id\":\"";
+    let start = body
+        .find(marker)
+        .unwrap_or_else(|| panic!("expected an \"id\" field in body: {body}"))
+        + marker.len();
+    let rest = &body[start..];
+    let end = rest
+        .find('"')
+        .unwrap_or_else(|| panic!("unterminated \"id\" field in body: {body}"));
+    let id = &rest[..end];
+    assert!(!id.is_empty(), "id must not be empty: {body}");
+    id.to_string()
+}
+
+/// Saved entry id whose object carries `"resource":"<resource>"`.
+fn saved_id_for_resource(body: &str, resource: &str) -> String {
+    let needle = format!("\"resource\":\"{resource}\"");
+    let pos = body
+        .find(&needle)
+        .unwrap_or_else(|| panic!("expected {needle:?} in saved list: {body}"));
+    let before = &body[..pos];
+    let start = before
+        .rfind("\"id\":\"")
+        .unwrap_or_else(|| panic!("no id before {needle:?} in saved list: {body}"))
+        + "\"id\":\"".len();
+    let rest = &before[start..];
+    let end = rest.find('"').unwrap_or_else(|| panic!("unterminated id in saved list: {body}"));
+    rest[..end].to_string()
+}
+
+/// Mirrors the upstream flows: a session whose rules ask on `deploy`.
+fn create_session(port: u16) -> String {
+    let resp = post(
+        port,
+        "/api/session",
+        "{\"permissions\":[{\"action\":\"deploy\",\"resource\":\"*\",\"effect\":\"ask\"}]}",
+    );
+    assert_eq!(resp.status, 200, "POST /api/session body: {}", resp.body);
+    extract_id(&resp.body)
+}
+
+// --- permission-saved / duplicate-id / handler-policy (active) ---
+
+/// Upstream `permission-duplicate-id.test.ts:40-53` plus the create/get/reply
+/// flow: ask, list, get, reply "once" -> 204, then the request is gone.
+#[test]
+fn permission_create_get_list_reply_once_flow() {
+    let server = start_server();
+    let port = server.port;
+    let session = create_session(port);
+
+    let asked = post(
+        port,
+        &format!("/api/session/{session}/permission"),
+        "{\"action\":\"deploy\",\"resources\":[\"src/*\"]}",
+    );
+    assert_eq!(asked.status, 200, "permission ask body: {}", asked.body);
+    let request_id = extract_id(&asked.body);
+    assert_contains(&asked.body, "\"effect\":\"ask\"", "ask effect");
+
+    let single = get(port, &format!("/api/session/{session}/permission/{request_id}"));
+    assert_eq!(single.status, 200, "GET permission body: {}", single.body);
+    assert_contains(&single.body, "\"action\":\"deploy\"", "permission get action");
+    assert_contains(&single.body, "\"resources\":[\"src/*\"]", "permission get resources");
+
+    let list = get(port, &format!("/api/session/{session}/permission"));
+    assert_eq!(list.status, 200, "GET permission list body: {}", list.body);
+    assert_contains(&list.body, &request_id, "permission list contains request");
+
+    let reply = post(
+        port,
+        &format!("/api/session/{session}/permission/{request_id}/reply"),
+        "{\"decision\":\"once\"}",
+    );
+    assert_eq!(reply.status, 204, "reply once body: {}", reply.body);
+
+    let gone = get(port, &format!("/api/session/{session}/permission/{request_id}"));
+    assert_eq!(gone.status, 404, "replied permission must be gone, body: {}", gone.body);
+    assert_contains(&gone.body, "\"_tag\":\"PermissionNotFoundError\"", "gone _tag");
+}
+
+/// Upstream `permission-duplicate-id.test.ts:44-53`: duplicate pending id is
+/// a 409 ConflictError (not a defect) and leaves the original pending.
+#[test]
+fn permission_duplicate_id_conflict_keeps_original() {
+    let server = start_server();
+    let port = server.port;
+    let session = create_session(port);
+    let payload = "{\"id\":\"per_duplicate\",\"action\":\"deploy\",\"resources\":[\"src/*\"]}";
+
+    let first = post(port, &format!("/api/session/{session}/permission"), payload);
+    assert_eq!(first.status, 200, "first ask body: {}", first.body);
+    assert_contains(&first.body, "\"id\":\"per_duplicate\"", "first ask id");
+    assert_contains(&first.body, "\"effect\":\"ask\"", "first ask effect");
+
+    let second = post(port, &format!("/api/session/{session}/permission"), payload);
+    assert_eq!(second.status, 409, "duplicate ask body: {}", second.body);
+    assert_contains(&second.body, "\"_tag\":\"ConflictError\"", "duplicate _tag");
+    assert_contains(&second.body, "\"resource\":\"per_duplicate\"", "duplicate resource");
+    assert_contains(
+        &second.body,
+        "\"message\":\"Permission request already pending: per_duplicate\"",
+        "duplicate message",
+    );
+
+    let still = get(port, &format!("/api/session/{session}/permission/per_duplicate"));
+    assert_eq!(still.status, 200, "original must stay pending, body: {}", still.body);
+}
+
+/// Handler-policy analogue (`handler-policy.test.ts`): missing requests map
+/// to PermissionNotFoundError with requestID + message, incl. wrong session.
+#[test]
+fn permission_not_found_shape() {
+    let server = start_server();
+    let port = server.port;
+    let session = create_session(port);
+    let other = create_session(port);
+
+    let missing = get(port, &format!("/api/session/{session}/permission/per_missing"));
+    assert_eq!(missing.status, 404, "missing get body: {}", missing.body);
+    assert_contains(&missing.body, "\"_tag\":\"PermissionNotFoundError\"", "missing _tag");
+    assert_contains(&missing.body, "\"requestID\":\"per_missing\"", "missing requestID");
+    assert_contains(
+        &missing.body,
+        "\"message\":\"Permission request not found: per_missing\"",
+        "missing message",
+    );
+
+    let asked = post(
+        port,
+        &format!("/api/session/{session}/permission"),
+        "{\"id\":\"per_owned\",\"action\":\"deploy\",\"resources\":[\"src/*\"]}",
+    );
+    assert_eq!(asked.status, 200, "ask body: {}", asked.body);
+    let wrong_session = get(port, &format!("/api/session/{other}/permission/per_owned"));
+    assert_eq!(wrong_session.status, 404, "wrong-session get body: {}", wrong_session.body);
+
+    let reply_missing = post(
+        port,
+        &format!("/api/session/{session}/permission/per_missing/reply"),
+        "{\"decision\":\"once\"}",
+    );
+    assert_eq!(reply_missing.status, 404, "missing reply body: {}", reply_missing.body);
+    assert_contains(&reply_missing.body, "\"_tag\":\"PermissionNotFoundError\"", "reply missing _tag");
+}
+
+/// Upstream `permission-saved.test.ts:38-71`: "always" replies save entries;
+/// PATCH edits resource (200), conflicts on duplicate (409), 404s on missing.
+#[test]
+fn permission_saved_crud_via_always_reply() {
+    let server = start_server();
+    let port = server.port;
+    let session = create_session(port);
+
+    for resource in ["src/*", "docs/*"] {
+        let asked = post(
+            port,
+            &format!("/api/session/{session}/permission"),
+            &format!("{{\"action\":\"deploy\",\"resources\":[\"{resource}\"],\"save\":[\"{resource}\"]}}"),
+        );
+        assert_eq!(asked.status, 200, "ask {resource} body: {}", asked.body);
+        assert_contains(&asked.body, "\"effect\":\"ask\"", "ask effect");
+        let request_id = extract_id(&asked.body);
+        let reply = post(
+            port,
+            &format!("/api/session/{session}/permission/{request_id}/reply"),
+            "{\"decision\":\"always\"}",
+        );
+        assert_eq!(reply.status, 204, "reply always {resource} body: {}", reply.body);
+    }
+
+    let saved = get(port, "/api/permission/saved");
+    assert_eq!(saved.status, 200, "saved list body: {}", saved.body);
+    assert_contains(&saved.body, "\"action\":\"deploy\"", "saved action");
+    assert_contains(&saved.body, "\"projectID\":\"global\"", "saved projectID");
+    assert_contains(&saved.body, "\"created\":", "saved time.created");
+    let src_id = saved_id_for_resource(&saved.body, "src/*");
+    assert!(src_id.starts_with("psv_"), "saved id must be psv_*, got {src_id}");
+
+    let updated = patch(
+        port,
+        &format!("/api/permission/saved/{src_id}"),
+        "{\"resource\":\"src/allowed.ts\"}",
+    );
+    assert_eq!(updated.status, 200, "PATCH saved body: {}", updated.body);
+    assert_contains(&updated.body, &format!("\"id\":\"{src_id}\""), "PATCH id unchanged");
+    assert_contains(&updated.body, "\"action\":\"deploy\"", "PATCH action unchanged");
+    assert_contains(&updated.body, "\"resource\":\"src/allowed.ts\"", "PATCH resource");
+
+    let after = get(port, "/api/permission/saved");
+    assert_eq!(after.status, 200, "saved list after PATCH body: {}", after.body);
+    assert_contains(&after.body, "\"resource\":\"docs/*\"", "saved list keeps docs/*");
+    assert_contains(&after.body, "\"resource\":\"src/allowed.ts\"", "saved list has edited resource");
+    assert!(
+        !after.body.contains("\"resource\":\"src/*\""),
+        "saved list must not keep old src/*: {}",
+        after.body
+    );
+
+    let conflict = patch(port, &format!("/api/permission/saved/{src_id}"), "{\"resource\":\"docs/*\"}");
+    assert_eq!(conflict.status, 409, "PATCH to duplicate body: {}", conflict.body);
+    assert_contains(&conflict.body, "\"_tag\":\"ConflictError\"", "PATCH conflict _tag");
+
+    let missing = patch(port, "/api/permission/saved/psv_missing", "{\"resource\":\"x\"}");
+    assert_eq!(missing.status, 404, "PATCH missing body: {}", missing.body);
+    assert_contains(&missing.body, "\"_tag\":\"PermissionSavedNotFoundError\"", "PATCH missing _tag");
+    assert_contains(&missing.body, "\"id\":\"psv_missing\"", "PATCH missing id");
+    assert_contains(
+        &missing.body,
+        "\"message\":\"Saved permission not found: psv_missing\"",
+        "PATCH missing message",
+    );
+
+    let removed = delete(port, &format!("/api/permission/saved/{src_id}"));
+    assert_eq!(removed.status, 204, "DELETE saved body: {}", removed.body);
+    let after_delete = get(port, "/api/permission/saved");
+    assert!(
+        !after_delete.body.contains("src/allowed.ts"),
+        "deleted saved entry must be gone: {}",
+        after_delete.body
+    );
+    assert_contains(&after_delete.body, "\"resource\":\"docs/*\"", "docs/* survives delete");
+}
+
+// --- schema-error (active request-decoding half) ---
+
+/// Upstream `schema-error.test.ts:50-52`: request decoding failures are 400
+/// InvalidRequestError kind Payload (here on the permission payload).
+#[test]
+fn permission_malformed_and_typed_payload_400() {
+    let server = start_server();
+    let port = server.port;
+    let session = create_session(port);
+    let path = format!("/api/session/{session}/permission");
+
+    let cases: [(&str, &str); 5] = [
+        ("{not json", "malformed JSON"),
+        ("{\"action\":1,\"resources\":\"x\"}", "wrong field types"),
+        ("{\"resources\":[]}", "missing action"),
+        ("{\"action\":\"deploy\",\"resources\":\"src/*\"}", "resources not an array"),
+        ("{\"action\":\"deploy\",\"resources\":[1]}", "non-string resource"),
+    ];
+    for (body, label) in cases {
+        let resp = post(port, &path, body);
+        assert_eq!(resp.status, 400, "{label}: expected 400, body: {}", resp.body);
+        assert_contains(&resp.body, "\"_tag\":\"InvalidRequestError\"", label);
+        assert_contains(&resp.body, "\"kind\":\"Payload\"", label);
+    }
+
+    // Server must still answer the valid flow afterwards (no defect crash).
+    let ok = post(port, &path, "{\"action\":\"deploy\",\"resources\":[\"src/*\"]}");
+    assert_eq!(ok.status, 200, "valid ask after malformed bodies: {}", ok.body);
+}
+
+/// Axum `Json` extractor routes decode malformed bodies as 400 too
+/// (`schema-error.test.ts:50-52` status half), and the server survives.
+#[test]
+fn malformed_json_prompt_400_and_server_survives() {
+    let server = start_server();
+    let port = server.port;
+    let session = create_session(port);
+
+    let resp = post(port, &format!("/api/session/{session}/prompt"), "{bad");
+    assert_eq!(resp.status, 400, "malformed prompt body: {}", resp.body);
+
+    let info = get(port, "/api/info");
+    assert_eq!(info.status, 200, "server must survive malformed body: {}", info.body);
+}
+
+// --- request-site / defect-response active analogues ---
+
+/// `request-site.test.ts:32-36`: native clients (no Sec-Fetch) and
+/// same-origin calls pass. Cross-site rejection is middleware parity below.
+#[test]
+fn native_and_same_origin_clients_pass() {
+    let server = start_server();
+    let port = server.port;
+
+    let native = get(port, "/api/info");
+    assert_eq!(native.status, 200, "native client body: {}", native.body);
+
+    let same_origin = request(
+        port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Mode", "cors")],
+    );
+    assert_eq!(same_origin.status, 200, "same-origin body: {}", same_origin.body);
+}
+
+/// Current Rust fallback for non-API routes is the SPA shell (see also
+/// `conformance::unknown_route_html`). Upstream `/api/*` 404 is ignored below.
+#[test]
+fn unknown_non_api_route_serves_spa_fallback() {
+    let server = start_server();
+    let resp = get(server.port, "/nope-security");
+    assert_eq!(resp.status, 200, "unknown route body: {}", resp.body);
+    assert!(
+        resp.body.starts_with("<!doctype"),
+        "unknown route must serve SPA fallback, got: {}",
+        &resp.body.chars().take(80).collect::<String>()
+    );
+}
+
+// --- ignored: TS-side middleware / parity gaps ---
+
+/// Upstream `cors.test.ts:4-16`: custom origins extend defaults on preflight.
+#[test]
+#[ignore = "pending: middleware parity"]
+fn cors_preflight_allowed_origin() {
+    let server = start_server();
+    let resp = request(
+        server.port,
+        "OPTIONS",
+        "/api/info",
+        None,
+        &[("Origin", "https://example.com"), ("Access-Control-Request-Method", "GET")],
+    );
+    assert_eq!(resp.status, 200, "preflight body: {}", resp.body);
+    let headers = resp.headers.to_ascii_lowercase();
+    assert!(
+        headers.contains("access-control-allow-origin"),
+        "preflight must echo ACAO, headers: {}",
+        resp.headers
+    );
+    assert!(
+        headers.contains("https://example.com"),
+        "preflight ACAO must echo allowed origin, headers: {}",
+        resp.headers
+    );
+}
+
+/// Upstream `cors.test.ts:12-16`: lookalike/disallowed origins get no ACAO.
+#[test]
+#[ignore = "pending: middleware parity"]
+fn cors_preflight_disallowed_origin() {
+    let server = start_server();
+    let resp = request(
+        server.port,
+        "OPTIONS",
+        "/api/info",
+        None,
+        &[
+            ("Origin", "https://example.com.evil.test"),
+            ("Access-Control-Request-Method", "GET"),
+        ],
+    );
+    let headers = resp.headers.to_ascii_lowercase();
+    assert!(
+        !(resp.status == 200 && headers.contains("https://example.com.evil.test")),
+        "disallowed origin must not be echoed in ACAO: status {} headers {}",
+        resp.status,
+        resp.headers
+    );
+}
+
+/// Upstream `auth.test.ts:5-9`: only the fixed `opencode` username passes.
+#[test]
+#[ignore = "pending: middleware parity"]
+fn basic_auth_fixed_username_password() {
+    let server = start_server();
+
+    let wrong_user = request(
+        server.port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", "Basic d3Jvbmc6c2VjcmV0")],
+    );
+    assert_eq!(wrong_user.status, 401, "wrong username body: {}", wrong_user.body);
+
+    let correct = request(
+        server.port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")],
+    );
+    assert_eq!(correct.status, 200, "opencode user body: {}", correct.body);
+}
+
+/// Upstream `auth.test.ts:11-30` + `remote-access.test.ts:61-68`: server
+/// session tokens (as Basic password) are accepted until password rotation.
+#[test]
+#[ignore = "pending: middleware parity"]
+fn basic_auth_session_token_accepted() {
+    let server = start_server();
+    let resp = request(
+        server.port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", "Basic b3BlbmNvZGU6MTg5MzQ1NjAwMC5hYmM=")],
+    );
+    assert_eq!(resp.status, 200, "session token body: {}", resp.body);
+}
+
+/// Upstream `request-site.test.ts:38-60`: cross-site API navigations/calls
+/// are 403; allowed origins and media/no-cors dests pass.
+#[test]
+#[ignore = "pending: middleware parity"]
+fn request_site_cross_site_navigation_403() {
+    let server = start_server();
+    let resp = request(
+        server.port,
+        "GET",
+        "/api/path",
+        None,
+        &[
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Sec-Fetch-Mode", "navigate"),
+            ("Sec-Fetch-Dest", "document"),
+        ],
+    );
+    assert_eq!(resp.status, 403, "cross-site body: {}", resp.body);
+    assert_contains(&resp.body, "Cross-site requests to the API are not allowed", "cross-site message");
+}
+
+/// Upstream `remote-access.test.ts:54-69`: pair-deny policy refuses pairing
+/// and session/cookie remote access with 403 ForbiddenError, while a local
+/// password Basic auth still wins and passes.
+#[test]
+#[ignore = "pending: middleware parity"]
+fn remote_access_pair_policy_deny_403() {
+    let server = start_server();
+    let pair = request(
+        server.port,
+        "POST",
+        "/api/pair",
+        Some("{}"),
+        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")],
+    );
+    assert_eq!(pair.status, 403, "pair deny body: {}", pair.body);
+    assert_contains(&pair.body, "\"_tag\":\"ForbiddenError\"", "pair deny _tag");
+    assert_contains(
+        &pair.body,
+        "Blocked by configuration policy: remote access is turned off",
+        "pair deny message",
+    );
+
+    let local = request(
+        server.port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")],
+    );
+    assert_eq!(local.status, 200, "local password wins body: {}", local.body);
+}
+
+/// Upstream `defect-response.test.ts:67-80` + `schema-error.test.ts:42-48`:
+/// handler defects / response-encoding failures are 500 UnknownError with an
+/// `err_*` ref instead of an empty body. Needs a defect-injection harness
+/// (full disk / shadow table upstream) that black-box std-only cannot do.
+#[test]
+#[ignore = "pending: defect injection parity"]
+fn defect_500_unknown_error_shape() {
+    let server = start_server();
+    let session = create_session(server.port);
+    let resp = get(server.port, &format!("/api/session/{session}"));
+    assert_eq!(resp.status, 500, "defect body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"UnknownError\"", "defect _tag");
+    assert_contains(&resp.body, "\"ref\":\"err_", "defect ref prefix");
+}
+
+/// Upstream `defect-response.test.ts:82`: unknown `/api/*` routes are 404.
+/// Rust currently serves the SPA fallback for every GET fallback
+/// (`main.rs` `.fallback(get(fallback_html))`, not permission-section scope).
+#[test]
+#[ignore = "pending: fallback parity"]
+fn unknown_api_route_404() {
+    let server = start_server();
+    let resp = get(server.port, "/api/does-not-exist");
+    assert_eq!(resp.status, 404, "unknown api route body: {}", resp.body);
+}

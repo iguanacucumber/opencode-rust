@@ -10,7 +10,9 @@ use std::time::Duration;
 const MAX_OUTPUT_BYTES: usize = 100_000;
 const MAX_GREP_LINES: usize = 200;
 const MAX_GLOB_RESULTS: usize = 200;
-const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
+/// Upstream shell tool timeout is milliseconds (default 2 minutes);
+/// `0` means no deadline.
+const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_READ_LIMIT: usize = 2_000;
 
 pub fn tool_defs() -> Vec<ToolDef> {
@@ -33,7 +35,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "bash".into(),
             description: "Run a shell command".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}),
+            parameters: serde_json::json!({"type":"object","properties":{"command":{"type":"string"},"workdir":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}),
         },
         ToolDef {
             name: "grep".into(),
@@ -183,7 +185,7 @@ fn format_bash_output(stdout: &[u8], stderr: &[u8], code: i32) -> String {
     format!("{out}\n(exit {code})")
 }
 
-fn run_bash(cmd: &str, cwd: &Path, timeout_secs: u64) -> String {
+fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
     if cmd.trim().is_empty() {
         return "Error: command is required".to_string();
     }
@@ -224,7 +226,16 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_secs: u64) -> String {
         let _ = tx.send(result);
     });
 
-    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+    // `timeout_ms == 0` means wait until the command exits (upstream semantics).
+    let outcome = if timeout_ms == 0 {
+        match rx.recv() {
+            Ok(v) => Ok(v),
+            Err(_) => Err(mpsc::RecvTimeoutError::Disconnected),
+        }
+    } else {
+        rx.recv_timeout(Duration::from_millis(timeout_ms))
+    };
+    match outcome {
         Ok(Ok(code)) => {
             let _ = stdout_thread.join();
             let _ = stderr_thread.join();
@@ -248,11 +259,11 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_secs: u64) -> String {
             }
             let out = cap_bytes(&out, MAX_OUTPUT_BYTES);
             if out.is_empty() {
-                format!("(timeout after {timeout_secs}s, killed)\n(exit -1)")
+                format!("(timeout after {timeout_ms}ms, killed)\n(exit -1)")
             } else if out.ends_with('\n') {
-                format!("{out}(timeout after {timeout_secs}s, killed)\n(exit -1)")
+                format!("{out}(timeout after {timeout_ms}ms, killed)\n(exit -1)")
             } else {
-                format!("{out}\n(timeout after {timeout_secs}s, killed)\n(exit -1)")
+                format!("{out}\n(timeout after {timeout_ms}ms, killed)\n(exit -1)")
             }
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => "Error: bash waiter disconnected".to_string(),
@@ -411,12 +422,36 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
                 Err(e) => format!("Error reading file '{}': {e}", path.display()),
             }
         }
-        "bash" => {
+        // Upstream names this tool "shell"; accept it as an alias for "bash".
+        "bash" | "shell" => {
             let Some(cmd) = non_empty_str_arg(args, "command") else {
                 return "Error: command is required".to_string();
             };
-            let timeout_secs = u64_arg(args, "timeout").unwrap_or(DEFAULT_BASH_TIMEOUT_SECS);
-            run_bash(cmd, cwd, timeout_secs)
+            // Upstream canonical arg is `workdir`; models pass `cwd` instead
+            // (upstream tool-input-repair renames it only when `workdir` is
+            // absent), so honor `cwd` as an alias and let `workdir` win.
+            let workdir = non_empty_str_arg(args, "workdir").or_else(|| non_empty_str_arg(args, "cwd"));
+            let effective_cwd = match workdir {
+                Some(w) => resolve(cwd, w),
+                None => cwd.to_path_buf(),
+            };
+            if !effective_cwd.exists() {
+                return format!("Working directory does not exist: {}", effective_cwd.display());
+            }
+            if !effective_cwd.is_dir() {
+                return format!("Working directory is not a directory: {}", effective_cwd.display());
+            }
+            // Timeout is milliseconds upstream (0 = no deadline); tolerate a
+            // fractional JSON number by truncating toward zero.
+            let timeout_ms = u64_arg(args, "timeout")
+                .or_else(|| {
+                    args.get("timeout")
+                        .and_then(|v| v.as_f64())
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f as u64)
+                })
+                .unwrap_or(DEFAULT_BASH_TIMEOUT_MS);
+            run_bash(cmd, &effective_cwd, timeout_ms)
         }
         "list" => {
             let path = resolve(cwd, non_empty_str_arg(args, "path").unwrap_or("."));
@@ -631,11 +666,88 @@ mod tests {
     fn bash_timeout_kills_sleep_and_reports_partial_output() {
         let dir = temp_root("bash-timeout");
         let start = std::time::Instant::now();
-        let out = execute("bash", &json!({"command": "echo early; sleep 5", "timeout": 1}), &dir);
+        let out = execute("bash", &json!({"command": "echo early; sleep 5", "timeout": 1000}), &dir);
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}: {out}");
         assert!(out.contains("early"), "partial output lost: {out}");
         assert!(out.contains("timeout"), "{out}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn bash_honors_workdir_and_cwd_alias() {
+        let dir = temp_root("bash-workdir");
+        std::fs::create_dir_all(dir.join("sub")).expect("create subdir");
+        std::fs::create_dir_all(dir.join("other")).expect("create other dir");
+
+        // `pwd -L` prints the directory the shell started in; compare
+        // against the canonical path so a symlinked temp dir cannot flake.
+        let sub = std::fs::canonicalize(dir.join("sub")).expect("canonical sub");
+        let other = std::fs::canonicalize(dir.join("other")).expect("canonical other");
+        let via_workdir = execute("bash", &json!({"command": "pwd -L", "workdir": "sub"}), &dir);
+        assert!(via_workdir.contains(&sub.display().to_string()), "{via_workdir}");
+        assert!(via_workdir.contains("(exit 0)"), "{via_workdir}");
+
+        // `cwd` is accepted as an alias when `workdir` is absent (upstream
+        // tool-input-repair renames cwd -> workdir only in that case).
+        let via_cwd = execute("bash", &json!({"command": "pwd -L", "cwd": "sub"}), &dir);
+        assert!(via_cwd.contains(&sub.display().to_string()), "{via_cwd}");
+
+        // When both are passed, `workdir` wins and `cwd` is ignored.
+        let both = execute("bash", &json!({"command": "pwd -L", "workdir": "sub", "cwd": "other"}), &dir);
+        assert!(both.contains(&sub.display().to_string()), "{both}");
+        assert!(!both.contains(&other.display().to_string()), "{both}");
+
+        // Absolute workdir is honored as-is.
+        let via_abs = execute(
+            "bash",
+            &json!({"command": "pwd -L", "workdir": dir.join("other").display().to_string()}),
+            &dir,
+        );
+        assert!(via_abs.contains(&other.display().to_string()), "{via_abs}");
+
+        // Upstream tool name "shell" is accepted as an alias for "bash".
+        let aliased = execute("shell", &json!({"command": "echo aliased"}), &dir);
+        assert!(aliased.contains("aliased"), "{aliased}");
+        assert!(aliased.contains("(exit 0)"), "{aliased}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn bash_missing_or_file_workdir_reports_upstream_message() {
+        let dir = temp_root("bash-workdir-errors");
+        write_fixture(&dir, "afile.txt", "x");
+
+        let missing = execute("bash", &json!({"command": "echo hi", "workdir": "missing"}), &dir);
+        assert_eq!(
+            missing,
+            format!("Working directory does not exist: {}", dir.join("missing").display())
+        );
+
+        let via_cwd = execute("bash", &json!({"command": "echo hi", "cwd": "missing"}), &dir);
+        assert_eq!(via_cwd, missing);
+
+        let not_dir = execute("bash", &json!({"command": "echo hi", "workdir": "afile.txt"}), &dir);
+        assert_eq!(
+            not_dir,
+            format!("Working directory is not a directory: {}", dir.join("afile.txt").display())
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn bash_timeout_zero_means_no_deadline_and_ms_units() {
+        let dir = temp_root("bash-timeout-zero");
+        // timeout 0 = no deadline upstream: a quick command just completes.
+        let out = execute("bash", &json!({"command": "echo done", "timeout": 0}), &dir);
+        assert!(out.contains("done"), "{out}");
+        assert!(out.contains("(exit 0)"), "{out}");
+
+        // Milliseconds: 250ms kills a 5s sleep well before it would finish.
+        let start = std::time::Instant::now();
+        let out = execute("bash", &json!({"command": "sleep 5", "timeout": 250}), &dir);
+        assert!(start.elapsed() < Duration::from_secs(4), "took {:?}: {out}", start.elapsed());
+        assert!(out.contains("timeout after 250ms"), "{out}");
         cleanup(&dir);
     }
 }

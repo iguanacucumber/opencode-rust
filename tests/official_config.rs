@@ -1,0 +1,458 @@
+//! Std-only port of upstream `config.test.ts`, `fs.test.ts`, `skill.test.ts`,
+//! `flag.test.ts` (server package) against the `opencode-rust` binary.
+//!
+//! Spawns the compiled binary (`CARGO_BIN_EXE_opencode-rust`) on port 14214
+//! with `OPENCODE_RUST_DIRECTORY` pointing at a temp fixture tree and speaks
+//! HTTP/1.1 over raw `TcpStream`s. No external crates are used.
+//!
+//! Adaptations to current `src/main.rs` / `src/routes_misc.rs` behaviour:
+//! `location[directory]` is ignored (server directory wins), fs paths are
+//! confined to that directory (escape = 400, not upstream 404), fs read is a
+//! plain octet-stream body (no Range/etag), and the flag stub returns an
+//! empty `data` object. The skill test expects `/api/skill` to be wired to
+//! `config::discover_skills`.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PORT: u16 = 14214;
+const HOST: &str = "127.0.0.1";
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct Server {
+    child: Child,
+    port: u16,
+    cleanup: PathBuf,
+    db_path: PathBuf,
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for suffix in ["", "-wal", "-shm"] {
+            let path = PathBuf::from(format!("{}{}", self.db_path.display(), suffix));
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&self.cleanup);
+    }
+}
+
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{nanos}-{counter}", std::process::id())
+}
+
+fn temp_root(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("opencode-rust-official-config-{tag}-{}", unique_suffix()));
+    std::fs::create_dir_all(&root).expect("create temp fixture root");
+    root
+}
+
+fn write_file(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create fixture parent dir");
+    }
+    std::fs::write(path, text).expect("write fixture file");
+}
+
+fn spawn_server(serve: PathBuf, cleanup: PathBuf) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-config-{}.db", unique_suffix()));
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &serve)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+    let mut server = Server {
+        child,
+        port: PORT,
+        cleanup,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+impl Server {
+    fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => panic!("opencode-rust exited early with {status} before becoming ready"),
+                Ok(None) => {}
+                Err(err) => panic!("failed to poll opencode-rust child process: {err}"),
+            }
+            if let Ok((status, _, _)) = try_http_request("GET", self.port, "/api/info", None) {
+                if status == 200 {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!("opencode-rust did not answer GET /api/info within 10s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Returns `(status, headers, body)`.
+fn try_http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> std::io::Result<(u16, String, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let payload = body.unwrap_or("");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: application/json\r\nConnection: close\r\n");
+    if body.is_some() {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+
+    stream.write_all(request.as_bytes())?;
+    let raw = read_response(&mut stream)?;
+    parse_response(&raw)
+}
+
+fn http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> (u16, String, String) {
+    try_http_request(method, port, path, body).unwrap_or_else(|err| panic!("{method} {path} failed: {err}"))
+}
+
+fn http_get(port: u16, path: &str) -> (u16, String) {
+    let (status, _, body) = http_request("GET", port, path, None);
+    (status, body)
+}
+
+fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
+    let (status, _, response) = http_request("POST", port, path, Some(body));
+    (status, response)
+}
+
+fn read_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if response_complete(&raw) {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && !raw.is_empty() => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(raw)
+}
+
+fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, 4));
+    }
+    raw.windows(2).position(|w| w == b"\n\n").map(|pos| (pos, 2))
+}
+
+fn header_value(headers: &str, name: &str) -> Option<String> {
+    headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(name) {
+            Some(value.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn is_chunked(headers: &str) -> bool {
+    header_value(headers, "transfer-encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+}
+
+fn content_length(headers: &str) -> Option<usize> {
+    header_value(headers, "content-length")?.parse().ok()
+}
+
+fn response_complete(raw: &[u8]) -> bool {
+    let Some((header_end, sep_len)) = find_header_end(raw) else {
+        return false;
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let body = &raw[header_end + sep_len..];
+    if is_chunked(&headers) {
+        return decode_chunked(body).is_some();
+    }
+    match content_length(&headers) {
+        Some(len) => body.len() >= len,
+        None => false,
+    }
+}
+
+fn parse_response(raw: &[u8]) -> std::io::Result<(u16, String, String)> {
+    let invalid = || std::io::Error::new(ErrorKind::InvalidData, "malformed HTTP response");
+    let (header_end, sep_len) = find_header_end(raw).ok_or_else(invalid)?;
+    let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let status: u16 = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|token| token.parse().ok())
+        .ok_or_else(invalid)?;
+    let body = &raw[header_end + sep_len..];
+    let decoded: Vec<u8> = if is_chunked(&headers) {
+        decode_chunked(body).unwrap_or_else(|| body.to_vec())
+    } else if let Some(len) = content_length(&headers) {
+        body[..body.len().min(len)].to_vec()
+    } else {
+        body.to_vec()
+    };
+    Ok((status, headers, String::from_utf8_lossy(&decoded).into_owned()))
+}
+
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let line_end = body[pos..].iter().position(|&b| b == b'\n')? + pos;
+        let line = String::from_utf8_lossy(&body[pos..line_end]);
+        let size_str = line.trim().split(';').next()?.trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        pos = line_end + 1;
+        let end = pos.checked_add(size)?;
+        if body.len() < end {
+            return None;
+        }
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn assert_contains(body: &str, needle: &str, context: &str) {
+    assert!(body.contains(needle), "{context}: expected {needle:?} in body: {body}");
+}
+
+fn assert_not_contains(body: &str, needle: &str, context: &str) {
+    assert!(!body.contains(needle), "{context}: unexpected {needle:?} in body: {body}");
+}
+
+// Upstream: "returns ordered config entries for the requested directory".
+// Here the server directory is the project; ancestor and `.opencode/`
+// configs merge under it (`config::load`).
+#[test]
+fn config_document_listing_and_merging() {
+    let root = temp_root("config");
+    let project = root.join("project");
+    write_file(
+        &root.join("opencode.json"),
+        r#"{"model":"provider/parent","experimental":{"subagent_depth":2}}"#,
+    );
+    write_file(
+        &project.join("opencode.json"),
+        r#"{"permissions":[{"action":"shell","resource":"*","effect":"ask"},{"action":"shell","resource":"git status","effect":"allow"}],"mcp":{"servers":{"docs":{"type":"remote","url":"https://example.com/mcp"}}}}"#,
+    );
+    write_file(&project.join(".opencode/opencode.json"), r#"{"model":"provider/project"}"#);
+    let server = spawn_server(project.clone(), root);
+
+    let (status, body) = http_get(server.port, "/api/config");
+    assert_eq!(status, 200, "GET /api/config body: {body}");
+    assert!(body.trim_start().starts_with('['), "config body must be an array: {body}");
+    assert_contains(&body, "\"type\":\"document\"", "config_document_listing_and_merging");
+    assert_contains(&body, "\"resource\":\"git status\"", "config_document_listing_and_merging");
+    assert_contains(&body, "\"effect\":\"allow\"", "config_document_listing_and_merging");
+    assert_contains(&body, "\"url\":\"https://example.com/mcp\"", "config_document_listing_and_merging");
+    assert_contains(&body, "\"model\":\"provider/project\"", "config_document_listing_and_merging");
+    assert_contains(&body, "\"subagent_depth\":2", "config_document_listing_and_merging parent merge");
+    assert_not_contains(&body, "provider/parent", "config_document_listing_and_merging override");
+    assert_not_contains(&body, "\"headers\"", "config_document_listing_and_merging no injected defaults");
+    assert_not_contains(&body, "\"oauth\"", "config_document_listing_and_merging no injected defaults");
+}
+
+// Upstream: shells list is a bare array; here it is `{location,data}`.
+#[test]
+fn config_shells_shape() {
+    let root = temp_root("shells");
+    let server = spawn_server(root.clone(), root);
+
+    let (status, body) = http_get(server.port, "/api/config/shell");
+    assert_eq!(status, 200, "GET /api/config/shell body: {body}");
+    assert_contains(&body, "\"data\":[", "config_shells_shape");
+    assert_contains(&body, "\"id\":\"bash\"", "config_shells_shape");
+    assert_contains(&body, "\"path\":\"/bin/bash\"", "config_shells_shape");
+}
+
+// Upstream fs.test.ts browsing/find, confined to the server directory.
+#[test]
+fn fs_list_and_find() {
+    let root = temp_root("fslist");
+    write_file(&root.join("top.txt"), "top");
+    write_file(&root.join("nested/hello.txt"), "hello");
+    write_file(&root.join("nested/deep.md"), "deep");
+    let server = spawn_server(root.clone(), root.clone());
+
+    let (status, body) = http_get(server.port, "/api/fs/list?path=.");
+    assert_eq!(status, 200, "GET /api/fs/list?path=. body: {body}");
+    assert_contains(&body, &server.cleanup.display().to_string(), "fs_list_and_find location");
+    assert_contains(&body, "\"path\":\"top.txt\"", "fs_list_and_find root list");
+    assert_contains(&body, "\"path\":\"nested\"", "fs_list_and_find root list");
+    assert_contains(&body, "\"type\":\"directory\"", "fs_list_and_find root list");
+    assert_not_contains(&body, "hello.txt", "fs_list_and_find root list is not recursive");
+
+    let (status, body) = http_get(server.port, "/api/fs/list?path=nested");
+    assert_eq!(status, 200, "GET /api/fs/list?path=nested body: {body}");
+    assert_contains(&body, "\"path\":\"nested/hello.txt\"", "fs_list_and_find nested list");
+    assert_contains(&body, "\"path\":\"nested/deep.md\"", "fs_list_and_find nested list");
+    assert_not_contains(&body, "top.txt", "fs_list_and_find nested list");
+
+    let (status, body) = http_get(server.port, "/api/fs/find?pattern=*.txt");
+    assert_eq!(status, 200, "GET /api/fs/find?pattern=*.txt body: {body}");
+    assert_contains(&body, "top.txt", "fs_list_and_find find glob");
+    assert_contains(&body, "hello.txt", "fs_list_and_find find glob");
+    assert_not_contains(&body, "deep.md", "fs_list_and_find find glob");
+
+    let (status, body) = http_get(server.port, "/api/fs/find?pattern=deep");
+    assert_eq!(status, 200, "GET /api/fs/find?pattern=deep body: {body}");
+    assert_contains(&body, "deep.md", "fs_list_and_find find substring");
+
+    let (status, body) = http_get(server.port, "/api/fs/list?path=missing");
+    assert_eq!(status, 404, "GET /api/fs/list?path=missing body: {body}");
+    assert_contains(&body, "\"_tag\":\"FileNotFoundError\"", "fs_list_and_find missing");
+
+    let (status, body) = http_get(server.port, "/api/fs/list?path=../outside");
+    assert_eq!(status, 400, "GET /api/fs/list escape body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "fs_list_and_find escape");
+}
+
+// Upstream fs.test.ts read/write; current routes serve plain bytes only.
+#[test]
+fn fs_write_read_roundtrip_and_confinement() {
+    let root = temp_root("fswrite");
+    write_file(&root.join("nested/inner.txt"), "inner");
+    let server = spawn_server(root.clone(), root);
+
+    let (status, body) = http_post(server.port, "/api/experimental/fs/write?path=notes/new.txt", "written-by-test");
+    assert_eq!(status, 200, "POST fs/write raw body: {body}");
+    assert_contains(&body, "notes/new.txt", "fs_write_read_roundtrip_and_confinement write");
+
+    let (status, headers, body) = http_request("GET", server.port, "/api/fs/read/notes/new.txt", None);
+    assert_eq!(status, 200, "GET fs/read body: {body}");
+    assert_eq!(body, "written-by-test");
+    let content_type = header_value(&headers, "content-type").unwrap_or_default();
+    assert!(content_type.contains("application/octet-stream"), "fs read content-type: {headers}");
+
+    let (status, body) = http_post(
+        server.port,
+        "/api/experimental/fs/write",
+        r#"{"path":"json.txt","content":"json-body"}"#,
+    );
+    assert_eq!(status, 200, "POST fs/write JSON body: {body}");
+    let (status, body) = http_get(server.port, "/api/fs/read/json.txt");
+    assert_eq!(status, 200, "GET fs/read json.txt body: {body}");
+    assert_eq!(body, "json-body");
+
+    let (status, body) = http_get(server.port, "/api/fs/read/missing.txt");
+    assert_eq!(status, 404, "GET fs/read missing body: {body}");
+    assert_contains(
+        &body,
+        "\"_tag\":\"FileNotFoundError\"",
+        "fs_write_read_roundtrip_and_confinement missing",
+    );
+
+    let (status, body) = http_get(server.port, "/api/fs/read/nested");
+    assert_eq!(status, 400, "GET fs/read directory body: {body}");
+    assert_contains(
+        &body,
+        "\"_tag\":\"InvalidRequestError\"",
+        "fs_write_read_roundtrip_and_confinement directory",
+    );
+
+    let (status, body) = http_post(server.port, "/api/experimental/fs/write?path=../escape.txt", "x");
+    assert_eq!(status, 400, "POST fs/write escape body: {body}");
+    assert_contains(
+        &body,
+        "\"_tag\":\"InvalidRequestError\"",
+        "fs_write_read_roundtrip_and_confinement escape",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_read_rejects_symlink_escape() {
+    let root = temp_root("fssymlink");
+    let project = root.join("project");
+    let outside = root.join("outside");
+    write_file(&outside.join("secret.txt"), "secret");
+    write_file(&project.join("keep.txt"), "keep");
+    std::os::unix::fs::symlink(&outside, project.join("escape-link")).expect("create symlink escape");
+    let server = spawn_server(project, root);
+
+    let (status, body) = http_get(server.port, "/api/fs/read/escape-link/secret.txt");
+    assert_ne!(status, 200, "symlink escape must not be served: {body}");
+    assert_eq!(status, 400, "GET fs/read symlink escape body: {body}");
+}
+
+// Upstream: "lists configured skills and reads their files"; here skills are
+// discovered from `<directory>/.opencode/skills/*/SKILL.md`.
+#[test]
+fn skill_listing_from_project_skills() {
+    let root = temp_root("skill");
+    write_file(
+        &root.join(".opencode/skills/demo/SKILL.md"),
+        "---\nname: Demo Skill\ndescription: Demo skill\n---\nbody-marker\n",
+    );
+    write_file(
+        &root.join(".opencode/skills/beta/SKILL.md"),
+        "---\nname: beta\ndescription: Beta skill\n---\nbeta body\n",
+    );
+    let server = spawn_server(root.clone(), root);
+
+    let (status, body) = http_get(server.port, "/api/skill");
+    assert_eq!(status, 200, "GET /api/skill body: {body}");
+    assert_contains(&body, "\"id\":\"demo\"", "skill_listing_from_project_skills");
+    assert_contains(&body, "\"name\":\"Demo Skill\"", "skill_listing_from_project_skills");
+    assert_contains(&body, "\"description\":\"Demo skill\"", "skill_listing_from_project_skills");
+    assert_contains(&body, ".opencode/skills/demo/SKILL.md", "skill_listing_from_project_skills path");
+    assert_contains(&body, "body-marker", "skill_listing_from_project_skills content");
+    assert_not_contains(
+        &body,
+        "name: Demo Skill",
+        "skill_listing_from_project_skills content strips frontmatter",
+    );
+    assert_contains(&body, "\"id\":\"beta\"", "skill_listing_from_project_skills second skill");
+}
+
+// Upstream flag.test.ts: `{location, data}` envelope. Current stub returns
+// an empty data object (no full_codemode/mcp_apps/env_secrets keys yet).
+#[test]
+fn flag_get_shape() {
+    let root = temp_root("flag");
+    let server = spawn_server(root.clone(), root.clone());
+
+    let (status, body) = http_get(server.port, "/api/experimental/flag");
+    assert_eq!(status, 200, "GET /api/experimental/flag body: {body}");
+    assert_contains(&body, "\"location\":{", "flag_get_shape");
+    assert_contains(&body, &root.display().to_string(), "flag_get_shape location directory");
+    assert_contains(&body, "\"data\":{", "flag_get_shape data object");
+}

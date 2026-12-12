@@ -289,6 +289,104 @@ pub fn discover_agents(directory: &str) -> Vec<Value> {
     agents
 }
 
+/// Body of a skill file: text after the closing frontmatter fence when
+/// present, otherwise the whole text.
+fn skill_body(text: &str) -> String {
+    let mut rest = text;
+    let mut saw_opening = false;
+    while !rest.is_empty() {
+        let (line, next) = match rest.find('\n') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, ""),
+        };
+        let trimmed = line.trim_end_matches('\r').trim_start_matches('\u{feff}').trim();
+        if !saw_opening {
+            if trimmed != "---" {
+                return text.to_string();
+            }
+            saw_opening = true;
+        } else if trimmed == "---" {
+            return next.to_string();
+        }
+        if next.is_empty() {
+            break;
+        }
+        rest = next;
+    }
+    text.to_string()
+}
+
+/// Scan one skills directory for `*/SKILL.md` entries, sorted by path.
+/// `id` is the skill directory name; `name`/`description` come from
+/// frontmatter (`name` falls back to `id`), `path` is the `SKILL.md` file,
+/// and `content` is the markdown body after the frontmatter.
+fn scan_skill_files(dir: &Path) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut skill_dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
+    skill_dirs.sort();
+    skill_dirs
+        .iter()
+        .filter_map(|skill_dir| {
+            let id = skill_dir.file_name()?.to_str()?.to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let file = skill_dir.join("SKILL.md");
+            let text = std::fs::read_to_string(&file).ok()?;
+            let fm = parse_frontmatter(&text);
+            let name = frontmatter_value(&fm, "name")
+                .filter(|name| !name.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| id.clone());
+            let description = frontmatter_value(&fm, "description").unwrap_or_default().to_string();
+            Some(json!({
+                "id": id,
+                "name": name,
+                "description": description,
+                "path": file.display().to_string(),
+                "content": skill_body(&text)
+            }))
+        })
+        .collect()
+}
+
+fn upsert_skill(skills: &mut Vec<Value>, skill: Value) {
+    let id = skill.get("id").and_then(Value::as_str).map(ToString::to_string);
+    if let Some(id) = id.as_deref() {
+        if let Some(pos) = skills
+            .iter()
+            .position(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
+        {
+            skills[pos] = skill;
+            return;
+        }
+    }
+    skills.push(skill);
+}
+
+fn discover_skills_in(roots: &[PathBuf]) -> Vec<Value> {
+    let mut skills = Vec::new();
+    for root in roots {
+        for skill in scan_skill_files(root) {
+            upsert_skill(&mut skills, skill);
+        }
+    }
+    skills
+}
+
+/// Discover skills from `$XDG_CONFIG_HOME/opencode/skills/*/SKILL.md`
+/// (usually `~/.config/opencode/skills/*/SKILL.md`) and then
+/// `<directory>/.opencode/skills/*/SKILL.md` (same-id entries replace
+/// earlier ones).
+pub fn discover_skills(directory: &str) -> Vec<Value> {
+    discover_skills_in(&[
+        config_home().join("opencode").join("skills"),
+        Path::new(directory).join(".opencode").join("skills"),
+    ])
+}
+
 /// Ancestors of `directory`, from the root down to `directory` itself.
 fn ancestor_chain(directory: &str) -> Vec<PathBuf> {
     let mut chain: Vec<PathBuf> = Path::new(directory).ancestors().map(Path::to_path_buf).collect();
@@ -495,6 +593,59 @@ mod tests {
         assert!(parse_frontmatter("description: x\n---\n").is_empty());
         assert!(parse_frontmatter("---\ndescription: x\nno closing fence\n").is_empty());
         assert!(parse_frontmatter("").is_empty());
+    }
+
+    fn temp_skills_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("opencode-rust-skills-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn write_skill(root: &Path, dir: &str, text: &str) {
+        let skill_dir = root.join(dir);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), text).unwrap();
+    }
+
+    #[test]
+    fn discover_skills_reads_frontmatter_id_path_and_body() {
+        let root = temp_skills_root("read");
+        write_skill(&root, "demo", "---\nname: Demo Skill\ndescription: Demo skill\n---\nbody\n");
+        write_skill(&root, "plain", "hello\n");
+        let skills = discover_skills_in(&[root.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(skills.len(), 2, "skills: {skills:?}");
+        let demo = &skills[0];
+        assert_eq!(demo["id"], json!("demo"));
+        assert_eq!(demo["name"], json!("Demo Skill"));
+        assert_eq!(demo["description"], json!("Demo skill"));
+        assert!(demo["path"].as_str().is_some_and(|p| p.ends_with("demo/SKILL.md")), "path: {demo}");
+        assert_eq!(demo["content"], json!("body\n"));
+        let plain = &skills[1];
+        assert_eq!(plain["id"], json!("plain"));
+        assert_eq!(plain["name"], json!("plain"));
+        assert_eq!(plain["description"], json!(""));
+        assert_eq!(plain["content"], json!("hello\n"));
+    }
+
+    #[test]
+    fn discover_skills_later_root_overrides_same_id() {
+        let global = temp_skills_root("global");
+        let project = temp_skills_root("project");
+        write_skill(&global, "demo", "---\nname: Global\ndescription: global\n---\nglobal body\n");
+        write_skill(&project, "demo", "---\nname: Project\ndescription: project\n---\nproject body\n");
+        let skills = discover_skills_in(&[global.clone(), project.clone()]);
+        let _ = std::fs::remove_dir_all(&global);
+        let _ = std::fs::remove_dir_all(&project);
+        assert_eq!(skills.len(), 1, "skills: {skills:?}");
+        assert_eq!(skills[0]["name"], json!("Project"));
+        assert_eq!(skills[0]["description"], json!("project"));
+        assert_eq!(skills[0]["content"], json!("project body\n"));
+        assert!(discover_skills_in(&[global.join("missing")]).is_empty());
     }
 
     #[test]
