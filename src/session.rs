@@ -675,9 +675,11 @@ impl Engine {
                     .iter()
                     .filter_map(|x| x.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()))
                     .collect();
-                m.extend(db_msgs.into_iter().filter(|x| {
-                    x.get("id").and_then(|v| v.as_str()).map(|xid| !known.contains(xid)).unwrap_or(true)
-                }));
+                m.extend(
+                    db_msgs
+                        .into_iter()
+                        .filter(|x| x.get("id").and_then(|v| v.as_str()).map(|xid| !known.contains(xid)).unwrap_or(true)),
+                );
                 m
             }
         }
@@ -1630,7 +1632,10 @@ impl Engine {
     /// (Rust has no per-directory project resolver). Children whose
     /// location directory equals this session's old directory are then
     /// moved recursively to the same destination; child failures are
-    /// logged and skipped. Returns the moved session info.
+    /// logged and skipped. Returns the moved session info. Each moved
+    /// session's source-location interactions are cleared: its pending
+    /// inbox items are dropped and the route-layer form/permission
+    /// stores are purged for its id (see `move_session_inner`).
     pub fn move_session(&self, id: &str, directory: String) -> Result<Value, SessionError> {
         self.move_session_inner(id, directory, &mut HashSet::new())
     }
@@ -1664,6 +1669,15 @@ impl Engine {
                 info["directory"] = serde_json::json!(dest_in);
             })
             .map_err(|_| SessionError::NotFound(id.to_string()))?;
+        // Source-location interactions do not follow the session: drop
+        // pending inbox items admitted against the old location and
+        // purge the route-layer form/permission stores for this id.
+        // `purge_session_interactions` is idempotent with the HTTP
+        // layer's own purge, and recursive children reach this same
+        // path, so their stores drain too. A failed move never reaches
+        // here, so its pending items survive.
+        self.inbox.lock().unwrap().remove(id);
+        crate::routes_misc::purge_session_interactions(id);
         for child in children {
             if let Err(e) = self.move_session_inner(&child, dest_str.clone(), visited) {
                 tracing::warn!("session move did not reach child {child}: {e}");
@@ -3627,6 +3641,161 @@ mod tests {
         assert_eq!(location_of(&engine, &parent_id), dest_str);
         assert_eq!(location_of(&engine, &child_id), dest_str);
         assert_eq!(location_of(&engine, &grandchild_id), dest_str);
+        assert_eq!(location_of(&engine, &outsider_id), other_str);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Upstream `session-admit-location.test.ts`: synthetic admission and
+    /// compaction succeed for a session whose location directory was
+    /// deleted after creation — neither path boots or resolves the
+    /// location (no stat of `location.directory`) — while a missing
+    /// session still fails. The HTTP routes are thin wrappers over
+    /// these two methods (`add_synthetic` / `compact`).
+    #[test]
+    fn synthetic_and_compact_admit_on_deleted_location() {
+        let root = move_temp_root("admit-deleted");
+        let deleted = root.join("deleted");
+        std::fs::create_dir_all(&deleted).unwrap();
+        let deleted_str = deleted.display().to_string();
+        let engine = engine_at(&deleted_str);
+        let info = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": deleted_str})),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = info["id"].as_str().unwrap().to_string();
+        std::fs::remove_dir_all(&deleted).unwrap();
+        assert!(!deleted.exists());
+
+        let synthetic = engine.add_synthetic(&id, "note on deleted worktree".to_string()).unwrap();
+        assert_eq!(synthetic["type"], serde_json::json!("synthetic"));
+        assert_eq!(synthetic["sessionID"], serde_json::json!(id));
+        assert!(synthetic["id"].as_str().unwrap().starts_with("msg_"));
+
+        let compacted = engine.compact(&id).unwrap();
+        assert_eq!(compacted["type"], serde_json::json!("compaction"));
+        assert_eq!(compacted["status"], serde_json::json!("completed"));
+
+        let types: Vec<Value> = engine.messages(&id).iter().filter_map(|m| m.get("type").cloned()).collect();
+        assert!(types.contains(&serde_json::json!("synthetic")), "types={types:?}");
+        assert!(types.contains(&serde_json::json!("compaction")), "types={types:?}");
+        for ty in ["synthetic", "compaction"] {
+            let (page, _, _) = engine.list_messages_page(&id, Some(ty.to_string()), 50, None).unwrap();
+            assert_eq!(page.len(), 1, "type={ty}");
+        }
+
+        // Admission still requires the session itself to exist.
+        assert!(engine.add_synthetic("ses_nope", "x".to_string()).is_err());
+        let err = engine.compact("ses_nope").unwrap_err();
+        assert!(matches!(&err, SessionError::NotFound(mid) if mid == "ses_nope"), "err={err:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Same admission for a DB-only session (evicted from memory, as
+    /// after a restart): `compact` resolves via the DB row and
+    /// `add_synthetic` reloads via `list_sessions`, neither touching
+    /// the deleted location directory.
+    #[test]
+    fn synthetic_and_compact_admit_db_only_deleted_location() {
+        let root = move_temp_root("admit-db-only");
+        let deleted = root.join("gone");
+        std::fs::create_dir_all(&deleted).unwrap();
+        let deleted_str = deleted.display().to_string();
+        let engine = engine_at(&deleted_str);
+        let info = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": deleted_str})),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = info["id"].as_str().unwrap().to_string();
+        engine.sessions.lock().unwrap().remove(&id);
+        assert!(engine.get(&id).is_none());
+        std::fs::remove_dir_all(&deleted).unwrap();
+
+        // Compact first: resolved purely from the DB row.
+        let compacted = engine.compact(&id).unwrap();
+        assert_eq!(compacted["type"], serde_json::json!("compaction"));
+        // Evict again so synthetic admission takes the DB reload path too.
+        engine.sessions.lock().unwrap().remove(&id);
+        let synthetic = engine.add_synthetic(&id, "db only note".to_string()).unwrap();
+        assert_eq!(synthetic["type"], serde_json::json!("synthetic"));
+
+        let messages = engine.messages(&id);
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().any(|m| m["type"] == serde_json::json!("compaction")));
+        assert!(messages.iter().any(|m| m["type"] == serde_json::json!("synthetic")));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Moving a session (and its same-directory children) drops pending
+    /// inbox items admitted against the source location; a child in
+    /// another directory keeps its queue, and a failed move clears
+    /// nothing. Form/permission stores live in the route layer and are
+    /// purged by the same code path (`purge_session_interactions`).
+    #[test]
+    fn move_session_clears_source_inbox_only_on_success() {
+        let root = move_temp_root("clear-inbox");
+        let source = root.join("source");
+        let dest = root.join("dest");
+        let other = root.join("other");
+        for dir in [&source, &dest, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let source_str = source.display().to_string();
+        let dest_str = dest.display().to_string();
+        let other_str = other.display().to_string();
+        let engine = engine_at(&source_str);
+        let parent = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": source_str})),
+                ..Default::default()
+            })
+            .unwrap();
+        let parent_id = parent["id"].as_str().unwrap().to_string();
+        let child = engine
+            .create_session_with(CreateSessionInput {
+                parent_id: Some(parent_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let child_id = child["id"].as_str().unwrap().to_string();
+        let outsider = engine
+            .create_session_with(CreateSessionInput {
+                parent_id: Some(parent_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let outsider_id = outsider["id"].as_str().unwrap().to_string();
+        {
+            let mut guard = engine.sessions.lock().unwrap();
+            let state = guard.get_mut(&outsider_id).unwrap();
+            state.info["location"] = serde_json::json!({"directory": other_str});
+            state.info["directory"] = serde_json::json!(other_str);
+        }
+
+        let outsider_item = engine.enqueue(&outsider_id, "user", serde_json::json!({"text": "stay"}), "queue");
+        for kind in ["user", "synthetic", "compaction", "move"] {
+            engine.enqueue(&parent_id, kind, serde_json::json!({"text": "pending"}), "queue");
+        }
+        engine.enqueue(&child_id, "synthetic", serde_json::json!({"text": "child pending"}), "steer");
+        assert_eq!(engine.list_inbox(&parent_id).len(), 4);
+        assert_eq!(engine.list_inbox(&child_id).len(), 1);
+
+        // Failed move (missing destination): error, queues intact.
+        let missing = root.join("missing").display().to_string();
+        let err = engine.move_session(&parent_id, missing).unwrap_err();
+        assert!(matches!(&err, SessionError::DirMissing(_)), "err={err:?}");
+        assert_eq!(engine.list_inbox(&parent_id).len(), 4);
+        assert_eq!(location_of(&engine, &parent_id), source_str);
+
+        engine.move_session(&parent_id, dest_str.clone()).unwrap();
+        assert!(engine.list_inbox(&parent_id).is_empty());
+        assert!(engine.list_inbox(&child_id).is_empty());
+        assert_eq!(engine.get_inbox(&outsider_id, &outsider_item.id), Some(outsider_item));
+        assert_eq!(location_of(&engine, &parent_id), dest_str);
+        assert_eq!(location_of(&engine, &child_id), dest_str);
         assert_eq!(location_of(&engine, &outsider_id), other_str);
         std::fs::remove_dir_all(&root).ok();
     }

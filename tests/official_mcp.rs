@@ -6,11 +6,16 @@
 //! `rpc-handler-errors.test.ts`, `service-status.test.ts`.
 //!
 //! Only assertions the current Rust stubs can already meet are active:
-//! bare `/api/info` shape, and the empty located `/api/mcp` and
-//! `/api/plugin` list shapes. Everything needing real MCP, plugin RPC,
-//! CodeMode, auth, or WebSocket transport is `#[ignore]`d with a pointer
-//! to the upstream test and to the notes doc; ignored bodies panic when
-//! run explicitly (`--ignored`) so they cannot pass vacuously.
+//! bare `/api/info` shape, the empty located `/api/mcp` and
+//! `/api/plugin` list shapes, the located `/api/mcp/resource` empty
+//! catalog, any-length experimental-MCP DELETE routing, and the
+//! MCP-App not-offered-tool 403. Everything needing a real MCP
+//! registry, plugin RPC registry, CodeMode, auth, a service-status
+//! state machine, or WebSocket MCP transport is `#[ignore]`d with a
+//! pointer to the upstream test and to the notes doc; HTTP-probeable
+//! ignored tests carry real bodies that fail at their documented
+//! first assertion, WS/in-process ones panic when run explicitly
+//! (`--ignored`) so they cannot pass vacuously.
 //!
 //! No external crates: spawns `CARGO_BIN_EXE_opencode-rust` and speaks
 //! HTTP/1.1 over raw `TcpStream`s, like `tests/conformance.rs`.
@@ -946,28 +951,50 @@ fn machine_local_subset_lifecycle() {
 
 /// mcp-route.test.ts:7-20 — DELETE /api/experimental/mcp/{name>100 chars}
 /// must route to the MCP handler and 404 with the name in the body
-/// (issue #53401: no length cap before routing). Rust has no
-/// `/api/experimental/mcp/*` route at all (routes_misc.rs registers only
-/// `/api/mcp` and `/api/mcp/resource`), so this hits the HTML fallback.
-/// Needs: experimental MCP routes + McpServerNotFoundError mapping.
+/// (issue #53401: no length cap before routing). Rust now registers
+/// DELETE /api/experimental/mcp/{server} (`mcp_remove`,
+/// routes_misc.rs:4208-4216), mapping a missing server to 404
+/// McpServerNotFoundError via `mcp_not_found` (:4106-4111) with no
+/// name-length cap in the Path extractor.
 #[test]
-#[ignore = "pending: experimental MCP DELETE route + 404 McpServerNotFoundError; upstream mcp-route.test.ts:7-20; see docs/official-mcp-notes.md P1"]
 fn mcp_long_name_delete_routes_to_handler_404() {
-    panic!(
-        "pending: implement DELETE /api/experimental/mcp/:server routing any-length names to handler, 404 body containing name (mcp-route.test.ts:7-20)"
+    let server = start_server();
+    let name = format!("t3-code-{}", "a".repeat(150));
+    let path = format!("/api/experimental/mcp/{name}");
+    let (status, body) = http_request("DELETE", server.port, &path, None);
+    assert_eq!(status, 404, "DELETE {path} body: {body}");
+    assert_contains(
+        &body,
+        "\"_tag\":\"McpServerNotFoundError\"",
+        "long-name DELETE routes to handler, missing server tag",
     );
+    assert_contains(&body, &name, "long-name DELETE 404 body contains the >100-char name");
 }
 
 /// mcp-route.test.ts:22-40 — POST /api/experimental/mcp/charts/app/call
 /// with {sessionID, name} the server does not offer its app must be
-/// 403 `{_tag:"ForbiddenError"}`. Rust has no app/call route and no
-/// MCP App tool allowlist / McpTool service (handlers/mcp.ts:97-117
-/// maps McpTool.AppRefusedError -> ForbiddenError).
+/// 403 `{_tag:"ForbiddenError"}` (upstream handlers/mcp.ts:97-117 maps
+/// McpTool.AppRefusedError -> ForbiddenError). Rust registers the
+/// route (`mcp_app_call`, routes_misc.rs:4259-4281): with
+/// `experimental.mcp_apps` enabled in the fixture config (the
+/// `mcp_apps_enabled` gate at :4120-4125 would otherwise 403 for the
+/// unrelated apps-disabled reason), an unregistered server falls to
+/// the does-not-offer branch at :4270. The refusal message is pinned
+/// so the test cannot pass via the disabled-apps gate.
 #[test]
-#[ignore = "pending: MCP App call route + app tool allowlist + ForbiddenError mapping; upstream mcp-route.test.ts:22-40; see docs/official-mcp-notes.md P1"]
 fn mcp_app_call_not_offered_tool_is_forbidden_403() {
-    panic!(
-        "pending: implement POST /api/experimental/mcp/:server/app/call refusing non-offered tools with 403 ForbiddenError (mcp-route.test.ts:22-40)"
+    let server = spawn_with_dir(r#"{"experimental":{"mcp_apps":true}}"#);
+    let (status, body) = http_post(
+        server.port,
+        "/api/experimental/mcp/charts/app/call",
+        r#"{"sessionID":"ses_app","name":"refresh"}"#,
+    );
+    assert_eq!(status, 403, "POST /api/experimental/mcp/charts/app/call body: {body}");
+    assert_contains(&body, "\"_tag\":\"ForbiddenError\"", "app/call not-offered tag");
+    assert_contains(
+        &body,
+        "does not offer tool refresh",
+        "app/call refused via does-not-offer path (mcp_apps enabled fixture), not apps-disabled gate",
     );
 }
 
@@ -976,27 +1003,37 @@ fn mcp_app_call_not_offered_tool_is_forbidden_403() {
 /// client-mcp.test.ts:122-155 — client MCP over WS: initialize ->
 /// tools/list exposes [tui/open_terminal], registry gains
 /// `tui_open_terminal`, tools/call forwards _meta sessionID and returns
-/// content, socket close detaches tools + registry entry. Rust has no
-/// WS client-MCP endpoint, transport, or MCP registry (handlers/mcp.ts:137-206).
+/// content, socket close detaches tools + registry entry. Rust now
+/// has a ticket-gated WS upgrade at GET /api/experimental/client-mcp
+/// (`client_mcp_attach`, routes_misc.rs:9121-9146) but on a valid
+/// ticket it delegates the socket to the PTY bash handler
+/// (`pty_ws::ws_handler`, :9143) — there is no MCP JSON-RPC
+/// initialize/tools/list/tools/call transport or tool registry
+/// (handlers/mcp.ts:137-206), and this harness has no WS client.
+/// First failing assertion: a tools/list exchange over the socket
+/// (socket speaks PTY, not JSON-RPC).
 #[test]
-#[ignore = "pending: client-MCP WebSocket endpoint + JSON-RPC attach/detach + tool registry; upstream client-mcp.test.ts:122-155; see docs/official-mcp-notes.md P3"]
+#[ignore = "pending: client-MCP WS delegates to PTY bash (routes_misc client_mcp_attach:9143), no MCP JSON-RPC initialize/tools/list/tools/call or tool registry; upstream client-mcp.test.ts:122-155; see docs/official-mcp-notes.md P3"]
 fn client_mcp_attaches_for_socket_lifetime() {
     panic!(
-        "pending: implement WS /api/experimental/client-mcp attach (initialize/tools/list/tools/call) and detach on close (client-mcp.test.ts:122-155)"
+        "pending: implement MCP JSON-RPC over WS /api/experimental/client-mcp (socket currently PTY bash) with attach/detach tool registry (client-mcp.test.ts:122-155)"
     );
 }
 
 /// client-mcp.test.ts:157-212 — POST /api/location/reload (204) closes
 /// the client socket with 1012, the client reconnects, and a fresh
 /// location re-attaches it (location retained while attached,
-/// isClosed/not-retained for the old lifecycle). Rust: single global
-/// directory, reload returns 200 located config (main.rs), no location
-/// lifecycle map, no WS to close/reattach.
+/// isClosed/not-retained for the old lifecycle). The reload-204
+/// slice now passes (`location_reload`, main.rs:183-185, returns bare
+/// 204 — verified by probe), but that handler is a bare NO_CONTENT
+/// with no location lifecycle map and no client socket to close:
+/// first failing assertion is the socket event sequence
+/// ["attached","close 1012","attached"].
 #[test]
-#[ignore = "pending: location lifecycle + reload 204 + WS close 1012 + client reattach; upstream client-mcp.test.ts:157-212; see docs/official-mcp-notes.md P2+P3"]
+#[ignore = "pending: reload 204 slice passes (main.rs:183) but no location lifecycle/WS to close 1012+reattach; first failure: events [attached,close 1012,attached]; upstream client-mcp.test.ts:157-212; see docs/official-mcp-notes.md P2+P3"]
 fn client_mcp_reload_closes_1012_and_reattaches() {
     panic!(
-        "pending: implement location reload/invalidation (204), close client socket 1012, fresh-location reattach (client-mcp.test.ts:157-212)"
+        "pending: implement location lifecycle invalidation on reload (204 slice done), WS close 1012 + fresh-location reattach (client-mcp.test.ts:157-212)"
     );
 }
 
@@ -1006,42 +1043,64 @@ fn client_mcp_reload_closes_1012_and_reattaches() {
 /// unauthenticated WS never opens; ticket for another name never
 /// opens; token for another directory fetched over HTTP is 403;
 /// fresh ticket opens and attaches; reused ticket never opens.
-/// Rust has no auth, no ticket service, no token/WS routes.
+/// Rust now mints/consumes tickets (`client_mcp_token` /
+/// `client_mcp_attach`, routes_misc.rs:9116-9146) but minting ignores
+/// the name query and the preflight header entirely and tickets are
+/// bound only to the "client-mcp" label, not to name/directory.
+/// Real body below fails at its first assertion (verified by probe:
+/// mint without header -> 200 located ticket, expected 403).
 #[test]
-#[ignore = "pending: single-use client-MCP tickets + token-mint header/origin gate + WS auth; upstream client-mcp.test.ts:214-267; see docs/official-mcp-notes.md P3"]
+#[ignore = "pending: token mint ignores x-opencode-ticket/name (200 not 403 without header, routes_misc:9116) + no name/directory-bound ticket consumption; first failure: mint-no-header status 200 != 403; upstream client-mcp.test.ts:214-267; see docs/official-mcp-notes.md P3"]
 fn client_mcp_single_use_ticket_flow() {
-    panic!(
-        "pending: implement client-MCP ticket mint (403 without preflight header), name/directory-bound single-use consumption (client-mcp.test.ts:214-267)"
+    let server = start_server();
+    let (status, body) = http_post(server.port, "/api/experimental/client-mcp/token?name=tui", "{}");
+    assert_eq!(
+        status, 403,
+        "POST /api/experimental/client-mcp/token without x-opencode-ticket header must be 403 body: {body}"
     );
+    panic!("pending: name/directory-bound single-use ticket consumption + WS auth (client-mcp.test.ts:214-267)");
 }
 
 /// client-mcp.test.ts:269-284 — invalid client name: HTTP GET with
 /// name="bad name!" is 400; WS with name="bad.name" closes before
 /// open. Name pattern is ^[a-zA-Z0-9_-]+$ (protocol groups/mcp.ts:17-22).
-/// Rust has no client-MCP route or name validation.
+/// Rust's attach handler (`client_mcp_attach`, routes_misc.rs:9121)
+/// checks the ticket before any name handling and never reads `name`
+/// at all. Real body below asserts the HTTP slice and fails at its
+/// first assertion (verified by probe: bad-name GET -> 403
+/// ForbiddenError "Invalid client MCP ticket", expected 400).
 #[test]
-#[ignore = "pending: client-MCP name validation (400 HTTP / WS reject); upstream client-mcp.test.ts:269-284; see docs/official-mcp-notes.md P3"]
+#[ignore = "pending: no client-MCP name validation (bad-name GET 403 ticket-gate, routes_misc:9121, expected 400); first failure: status 403 != 400; upstream client-mcp.test.ts:269-284; see docs/official-mcp-notes.md P3"]
 fn client_mcp_rejects_invalid_name() {
-    panic!("pending: validate client-MCP name ^[a-zA-Z0-9_-]+$ -> 400 / pre-open WS close (client-mcp.test.ts:269-284)");
+    let server = start_server();
+    let path = format!("/api/experimental/client-mcp?name={}", percent_encode_component("bad name!"));
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 400, "GET {path} invalid client name must be 400 body: {body}");
+    panic!("pending: WS bad.name pre-open close (client-mcp.test.ts:269-284)");
 }
 
 /// client-mcp.test.ts:286-314 — client replies to initialize with
 /// JSON-RPC error {code:-32603,message:"not today"}; server closes
 /// the socket with code 1011 (handlers/mcp.ts:181-189 attach-failed
-/// close, deliberately not a normal close). Needs WS transport +
-/// McpSocketClient attach semantics.
+/// close, deliberately not a normal close). Rust's WS route delegates
+/// to the PTY bash handler (routes_misc.rs:9143), so no initialize
+/// handshake exists to reject. First failing assertion: close code
+/// 1011 after JSON-RPC initialize error.
 #[test]
-#[ignore = "pending: WS attach failure closes 1011 on initialize rejection; upstream client-mcp.test.ts:286-314; see docs/official-mcp-notes.md P3"]
+#[ignore = "pending: WS socket is PTY bash not MCP JSON-RPC, no initialize handshake/1011 attach-failure close; upstream client-mcp.test.ts:286-314; see docs/official-mcp-notes.md P3"]
 fn client_mcp_initialize_rejected_closes_1011() {
-    panic!("pending: implement WS attach so initialize rejection closes socket with 1011 (client-mcp.test.ts:286-314)");
+    panic!("pending: implement MCP WS attach so initialize rejection closes socket with 1011 (client-mcp.test.ts:286-314)");
 }
 
 /// client-mcp.test.ts:316-348 — server/scope shutdown completes (Some
 /// within 5s timeout) while a client is attached, then the client
 /// socket closes. Needs scoped WS attachment that is torn down by
 /// server shutdown (handlers/mcp.ts:174-204 forkScoped/runPtySocket).
+/// Rust's WS route is a PTY upgrade (routes_misc.rs:9143) with no MCP
+/// attach scope. First failing assertion: client-initialized state,
+/// then scope close Some within 5s.
 #[test]
-#[ignore = "pending: scoped WS attachment torn down on server shutdown; upstream client-mcp.test.ts:316-348; see docs/official-mcp-notes.md P3"]
+#[ignore = "pending: no scoped MCP WS attachment (socket is PTY bash, routes_misc:9143) to tear down on shutdown; upstream client-mcp.test.ts:316-348; see docs/official-mcp-notes.md P3"]
 fn client_mcp_server_shutdown_while_attached() {
     panic!("pending: implement server shutdown closing attached client-MCP sockets without hanging (client-mcp.test.ts:316-348)");
 }
@@ -1050,22 +1109,26 @@ fn client_mcp_server_shutdown_while_attached() {
 
 /// codemode-api.test.ts:21-90 — Code Mode `opencode://` fetch is
 /// rewritten to the server's own router with the server's credential:
-/// unauthenticated GET /api/info is 401 (L37; Rust has no auth at
-/// all, so even this sub-assertion fails today); then inside the
-/// tool, fetch("opencode:///api/info").version, GET
+/// unauthenticated GET /api/info is 401 (L37); then inside the tool,
+/// fetch("opencode:///api/info").version, GET
 /// opencode:///api/location .directory, POST opencode:///api/session
 /// {title:"child", parentID from GET opencode:///api/session/current}
 /// must yield ["test-version", directory, "child", parentID] (L67-88).
-/// Rust has no CodeMode runtime, no opencode:// scheme, no
-/// /api/session/current, and create_session ignores the
-/// location/permissions payload. The bare /api/info version field
-/// itself is covered actively by info_shape_upstream_fields above.
+/// Rust has no auth anywhere, no CodeMode runtime, and no
+/// opencode:// scheme (src/ grep: only codemode feature flags);
+/// GET /api/session/current is captured by the session routes as
+/// sessionID "current" -> 404 SessionNotFoundError (probe). Real
+/// body below asserts the unauth slice and fails at its first
+/// assertion (verified by probe: unauthenticated GET /api/info
+/// -> 200, expected 401). The bare /api/info version field itself
+/// is covered actively by info_shape_upstream_fields above.
 #[test]
-#[ignore = "pending: auth 401 + CodeMode opencode:// self-router + session/current + location/permissions create; upstream codemode-api.test.ts:21-90; see docs/official-mcp-notes.md P2"]
+#[ignore = "pending: no auth (unauth GET /api/info 200 not 401) + no CodeMode opencode:// runtime; first failure: info status 200 != 401; upstream codemode-api.test.ts:21-90; see docs/official-mcp-notes.md P2"]
 fn codemode_opencode_scheme_self_router_with_credential() {
-    panic!(
-        "pending: implement CodeMode opencode:// fetch via own router with server credential, incl. 401 unauth (codemode-api.test.ts:21-90)"
-    );
+    let server = start_server();
+    let (status, body) = http_get(server.port, "/api/info");
+    assert_eq!(status, 401, "unauthenticated GET /api/info must be 401 body: {body}");
+    panic!("pending: implement CodeMode opencode:// fetch via own router with server credential (codemode-api.test.ts:21-90)");
 }
 
 // ---- Ignored: upstream rpc-handler-errors.test.ts (+ unknown method) ----
@@ -1074,43 +1137,77 @@ fn codemode_opencode_scheme_self_router_with_credential() {
 /// handler that dies with Error("private handler detail") must return
 /// HTTP 500 exactly {_tag:"RpcInternalError", type:"rpc.internal",
 /// message:"RPC call failed"} and must not leak the defect text.
-/// Rust registers no /api/rpc/:rpcID/:method route and has no plugin
-/// RPC registry (handlers/rpc.ts:23-28 catchDefect mapping).
+/// Rust now registers POST /api/rpc/{rpcID}/{method} but `rpc_call`
+/// (routes_misc.rs:6751-6756) is a stub ignoring id/method/body that
+/// always returns 400 RpcError rpc.unavailable — there is no plugin
+/// RPC registry/dispatch (handlers/rpc.ts:23-28 catchDefect mapping).
+/// Real body below fails at its first assertion (verified by probe:
+/// status 400, expected 500).
 #[test]
-#[ignore = "pending: plugin RPC registry + dispatch + defect->500 RpcInternalError without leak; upstream rpc-handler-errors.test.ts:28-76; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: rpc_call stub 400 rpc.unavailable for all ids, no plugin RPC registry/dispatch; first failure: status 400 != 500; upstream rpc-handler-errors.test.ts:28-76; see docs/official-mcp-notes.md P1"]
 fn rpc_handler_defect_is_500_without_leaking_detail() {
-    panic!(
-        "pending: implement POST /api/rpc/:rpcID/:method; handler defect -> 500 RpcInternalError rpc.internal 'RPC call failed', no leak (rpc-handler-errors.test.ts:28-76)"
-    );
+    let server = start_server();
+    let (status, body) = http_post(server.port, "/api/rpc/broken/handler", r#"{"input":"hello"}"#);
+    assert_eq!(status, 500, "POST /api/rpc/broken/handler defect body: {body}");
+    assert_contains(&body, "\"_tag\":\"RpcInternalError\"", "rpc defect tag");
+    assert_contains(&body, "\"type\":\"rpc.internal\"", "rpc defect type");
+    assert_contains(&body, "\"message\":\"RPC call failed\"", "rpc defect message");
+    assert_not_contains(&body, "private handler detail", "rpc defect must not leak detail");
 }
 
 /// rpc-handler-errors.test.ts:28-76 (method="schema") — same 500 body
 /// when the Schema.String input filter itself throws
 /// Error("private schema detail"); the throw escapes parsing as a
 /// defect, so the generic internal error (not rpc.invalid_input)
-/// is returned and nothing leaks. Same missing Rust machinery as
-/// the handler case.
+/// is returned and nothing leaks. Same rpc_call stub as the handler
+/// case (routes_misc.rs:6751-6756): always 400 rpc.unavailable, no
+/// registry, no input-schema evaluation. Real body below fails at
+/// its first assertion (verified by probe: status 400, expected 500).
 #[test]
-#[ignore = "pending: plugin RPC input-schema defect->500 RpcInternalError without leak; upstream rpc-handler-errors.test.ts:28-76; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: rpc_call stub 400 rpc.unavailable, no plugin RPC registry/input-schema evaluation; first failure: status 400 != 500; upstream rpc-handler-errors.test.ts:28-76; see docs/official-mcp-notes.md P1"]
 fn rpc_schema_defect_is_500_without_leaking_detail() {
-    panic!(
-        "pending: implement POST /api/rpc/:rpcID/:method; input-schema defect -> 500 RpcInternalError rpc.internal 'RPC call failed', no leak (rpc-handler-errors.test.ts:28-76)"
-    );
+    let server = start_server();
+    let (status, body) = http_post(server.port, "/api/rpc/broken/schema", r#"{"input":"hello"}"#);
+    assert_eq!(status, 500, "POST /api/rpc/broken/schema defect body: {body}");
+    assert_contains(&body, "\"_tag\":\"RpcInternalError\"", "rpc schema-defect tag");
+    assert_contains(&body, "\"type\":\"rpc.internal\"", "rpc schema-defect type");
+    assert_contains(&body, "\"message\":\"RPC call failed\"", "rpc schema-defect message");
+    assert_not_contains(&body, "private schema detail", "rpc schema defect must not leak detail");
 }
 
-/// No case in the five assigned files calls an unknown RPC id/method,
-/// so no shape is asserted actively. Derived from upstream dispatch:
-/// unknown rpcID -> failure rpc.unavailable "RPC is unavailable: {rpcID}"
-/// (core/src/rpc.ts:111-112); known rpcID, unknown method ->
-/// rpc.method_not_found "Unknown RPC method: {rpcID}.{name}"
-/// (core/src/rpc.ts:113-114). handlers/rpc.ts:14-21 maps both to
-/// RpcError (HTTP 400, protocol/src/errors.ts:21-29), unlike the
-/// 500 RpcInternalError defect shape above. Rust has no RPC route.
+/// No case in the five assigned files calls an unknown RPC id/method.
+/// Derived from upstream dispatch: unknown rpcID -> failure
+/// rpc.unavailable "RPC is unavailable: {rpcID}" (core/src/rpc.ts:111-112);
+/// known rpcID, unknown method -> rpc.method_not_found
+/// "Unknown RPC method: {rpcID}.{name}" (core/src/rpc.ts:113-114).
+/// handlers/rpc.ts:14-21 maps both to RpcError (HTTP 400,
+/// protocol/src/errors.ts:21-29), unlike the 500 RpcInternalError
+/// defect shape above. Rust's rpc_call stub (routes_misc.rs:6751-6756)
+/// returns 400 RpcError rpc.unavailable for every id/method with the
+/// fixed message "no plugin RPC handlers registered". Real body
+/// below: status/_tag/type pass for the unknown-id half, first
+/// failure is the message assertion (verified by probe).
 #[test]
-#[ignore = "pending: RPC unknown id/method -> 400 RpcError rpc.unavailable/rpc.method_not_found; derived core/rpc.ts:111-114 + handlers/rpc.ts:14-21; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: rpc_call stub message \"no plugin RPC handlers registered\" not \"RPC is unavailable: {rpcID}\", and no rpc.method_not_found differentiation; first failure: unknown-id message; derived core/rpc.ts:111-114 + handlers/rpc.ts:14-21; see docs/official-mcp-notes.md P1"]
 fn rpc_unknown_id_or_method_error_shape() {
-    panic!(
-        "pending: implement RPC dispatch errors: unknown id -> 400 RpcError rpc.unavailable, unknown method -> 400 RpcError rpc.method_not_found (core/rpc.ts:111-114)"
+    let server = start_server();
+    let (status, body) = http_post(server.port, "/api/rpc/nope/method", r#"{"input":"hello"}"#);
+    assert_eq!(status, 400, "POST /api/rpc/nope/method body: {body}");
+    assert_contains(&body, "\"_tag\":\"RpcError\"", "rpc unknown id tag");
+    assert_contains(&body, "\"type\":\"rpc.unavailable\"", "rpc unknown id type");
+    assert_contains(
+        &body,
+        "\"message\":\"RPC is unavailable: nope\"",
+        "rpc unknown id message (first failure vs stub: no plugin RPC handlers registered)",
+    );
+    let (status, body) = http_post(server.port, "/api/rpc/broken/nope", r#"{"input":"hello"}"#);
+    assert_eq!(status, 400, "POST /api/rpc/broken/nope body: {body}");
+    assert_contains(&body, "\"_tag\":\"RpcError\"", "rpc unknown method tag");
+    assert_contains(&body, "\"type\":\"rpc.method_not_found\"", "rpc unknown method type");
+    assert_contains(
+        &body,
+        "\"message\":\"Unknown RPC method: broken.nope\"",
+        "rpc unknown method message",
     );
 }
 
@@ -1123,9 +1220,11 @@ fn rpc_unknown_id_or_method_error_shape() {
 /// is a unit test beside the Rust status type, not this HTTP harness;
 /// kept here as the parity pointer.
 #[test]
-#[ignore = "pending: in-process service status starting->ready (+ readiness gating); upstream service-status.test.ts:6-13; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: no service-status module in src/ (grep: no starting/ready/failed/stopping type) and /api/info always 200, no readiness gating; first failure: no Status type to transition starting->ready; upstream service-status.test.ts:6-13; see docs/official-mcp-notes.md P1"]
 fn service_status_starting_to_ready() {
-    panic!("pending: implement service Status state machine starting->ready (service-status.test.ts:6-13, service-status.ts:26)");
+    panic!(
+        "pending: implement service Status state machine starting->ready (service-status.test.ts:6-13, service-status.ts:26); Rust has no such type and /api/info is ungated 200"
+    );
 }
 
 /// service-status.test.ts:15-23 — fail from starting sticks:
@@ -1133,9 +1232,11 @@ fn service_status_starting_to_ready() {
 /// {type:"failed"} (service-status.ts:26-27 both transitions only
 /// fire from "starting"). Same missing Rust module as above.
 #[test]
-#[ignore = "pending: in-process service status failure is sticky; upstream service-status.test.ts:15-23; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: no service-status module in src/ (grep: no starting/ready/failed/stopping type); first failure: no Status.fail/ready transitions exist to stick at failed; upstream service-status.test.ts:15-23; see docs/official-mcp-notes.md P1"]
 fn service_status_failure_is_sticky() {
-    panic!("pending: implement service Status fail-sticky semantics (ready/fail no-op after failed) (service-status.test.ts:15-23)");
+    panic!(
+        "pending: implement service Status fail-sticky semantics (ready/fail no-op after failed) (service-status.test.ts:15-23); Rust has no such type"
+    );
 }
 
 /// service-status.test.ts:25-34 — beginStopping moves to
@@ -1144,22 +1245,34 @@ fn service_status_failure_is_sticky() {
 /// (process.ts:113-118) and /api/info reports 503 service_stopping
 /// while stopping (process.ts:267-297); Rust has no equivalent.
 #[test]
-#[ignore = "pending: in-process service status stopping sticky/idempotent + shutdown gating; upstream service-status.test.ts:25-34; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: no service-status module in src/ and no 503 service_stopping gating on /api/info (always 200); first failure: no beginStopping/stopping state exists; upstream service-status.test.ts:25-34; see docs/official-mcp-notes.md P1"]
 fn service_status_stopping_is_sticky() {
-    panic!("pending: implement service Status beginStopping idempotent stopping state (service-status.test.ts:25-34)");
+    panic!(
+        "pending: implement service Status beginStopping idempotent stopping state (service-status.test.ts:25-34); Rust has no such type or shutdown gating"
+    );
 }
 
-// ---- Ignored: adjacent stub-shape divergence found in routes_misc.rs ----
+// ---- Active (flipped round11): adjacent stub-shape in routes_misc.rs ----
 
 /// Upstream mcp.resource.catalog: GET /api/mcp/resource returns
 /// Location.response(Mcp.ResourceCatalog) =
 /// {location, data:{resources:[], templates:[]}} when nothing is
 /// connected (protocol/src/groups/mcp.ts:109-112,
-/// schema/src/mcp.ts:148-152). Rust stub returns data:[] (array)
-/// via accept_list — shape mismatch that the routes_misc owner can
-/// fix without any MCP transport. Not asserted in the five files.
+/// schema/src/mcp.ts:148-152). Rust handler `mcp_resource_catalog`
+/// (routes_misc.rs:6747-6749, route :9164) now returns exactly that
+/// located shape instead of the former accept_list data:[].
 #[test]
-#[ignore = "pending: /api/mcp/resource data must be {resources:[],templates:[]} not []; protocol groups/mcp.ts:109-112; see docs/official-mcp-notes.md P0"]
 fn mcp_resource_catalog_shape() {
-    panic!("pending: fix GET /api/mcp/resource stub data [] -> resources/templates object (protocol/src/groups/mcp.ts:109-112)");
+    let server = start_server();
+    let (status, body) = http_get(server.port, "/api/mcp/resource");
+    assert_eq!(status, 200, "GET /api/mcp/resource body: {body}");
+    assert_contains(&body, "\"location\"", "mcp.resource.catalog located wrapper");
+    assert_contains(
+        &body,
+        &server.directory.display().to_string(),
+        "mcp.resource.catalog location.directory value",
+    );
+    assert_contains(&body, "\"resources\":[]", "mcp.resource.catalog data.resources empty");
+    assert_contains(&body, "\"templates\":[]", "mcp.resource.catalog data.templates empty");
+    assert_not_contains(&body, "\"data\":[]", "mcp.resource.catalog data must be catalog object, not []");
 }

@@ -4871,14 +4871,8 @@ mod round10_config_tests {
             &project.join(".opencode/opencode.json"),
             "// inner wins over direct and ancestor\n{\"model\":\"inner/default\",\"shared\":{\"inner\":2}}",
         );
-        r10_write(
-            &other_cwd.join("opencode.json"),
-            r#"{"model":"cwd/default","r10_cwd_marker":true}"#,
-        );
-        r10_write(
-            &other_cwd.join("project/opencode.json"),
-            r#"{"model":"rel-cwd/default"}"#,
-        );
+        r10_write(&other_cwd.join("opencode.json"), r#"{"model":"cwd/default","r10_cwd_marker":true}"#);
+        r10_write(&other_cwd.join("project/opencode.json"), r#"{"model":"rel-cwd/default"}"#);
 
         let original_cwd = std::env::current_dir().unwrap();
         let guard = CwdGuard::enter(&other_cwd);
@@ -4947,29 +4941,20 @@ mod round10_config_tests {
         let global = base.join("global");
         let project = base.join("project");
         std::fs::create_dir_all(&global).unwrap();
-        r10_write(
-            &project.join("opencode.json"),
-            r#"{"experimental":{"media_blob":true}}"#,
-        );
+        r10_write(&project.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
         assert!(experimental_media_blob_in(&project.display().to_string(), &global));
         assert!(!experimental_media_blob_in(&global.display().to_string(), &global));
 
         // Explicit project `false` (in .opencode) overrides an ancestor
         // `true`, and the global fallback cannot re-enable it.
         r10_write(&base.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
-        r10_write(
-            &project.join(".opencode/opencode.json"),
-            r#"{"experimental":{"media_blob":false}}"#,
-        );
+        r10_write(&project.join(".opencode/opencode.json"), r#"{"experimental":{"media_blob":false}}"#);
         assert!(!experimental_media_blob_in(&project.display().to_string(), &global));
 
         // Global fallback: no project/ancestor value, global sets it.
         let lone = base.join("lone");
         std::fs::create_dir_all(&lone).unwrap();
-        r10_write(
-            &global.join("opencode.json"),
-            r#"{"experimental":{"media_blob":true}}"#,
-        );
+        r10_write(&global.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
         // `lone` sits under `base`, whose ancestor config also sets true;
         // either way the result is enabled. Remove the ancestor flag by
         // pointing at a fresh tree to isolate the global fallback.
@@ -4977,18 +4962,12 @@ mod round10_config_tests {
         let global2 = base2.join("global");
         let lone2 = base2.join("lone");
         std::fs::create_dir_all(&lone2).unwrap();
-        r10_write(
-            &global2.join("opencode.json"),
-            r#"{"experimental":{"media_blob":true}}"#,
-        );
+        r10_write(&global2.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
         assert!(experimental_media_blob_in(&lone2.display().to_string(), &global2));
         assert!(experimental_media_blob_in(&lone.display().to_string(), &global));
 
         // A non-boolean project value counts as absent and falls through.
-        r10_write(
-            &lone2.join("opencode.json"),
-            r#"{"experimental":{"media_blob":{}}}"#,
-        );
+        r10_write(&lone2.join("opencode.json"), r#"{"experimental":{"media_blob":{}}}"#);
         assert!(experimental_media_blob_in(&lone2.display().to_string(), &global2));
 
         // Anchored contract: relative/empty directories never enable it,
@@ -5011,14 +4990,13 @@ mod round10_config_tests {
         );
         // This port's credential-store entry wrapper.
         assert_eq!(
-            console_workspace_id_in(&json!({"id": "cred_1", "integrationID": "opencode", "active": true, "value": {"type": "oauth", "access": "tok", "metadata": {"orgID": "wrk_wrap"}}})),
+            console_workspace_id_in(
+                &json!({"id": "cred_1", "integrationID": "opencode", "active": true, "value": {"type": "oauth", "access": "tok", "metadata": {"orgID": "wrk_wrap"}}})
+            ),
             Some("wrk_wrap".to_string())
         );
         // Shim-materialized raw config shape.
-        assert_eq!(
-            console_workspace_id_in(&json!({"orgID": "wrk_raw"})),
-            Some("wrk_raw".to_string())
-        );
+        assert_eq!(console_workspace_id_in(&json!({"orgID": "wrk_raw"})), Some("wrk_raw".to_string()));
         // External credentials are never a Console sign-in upstream.
         assert_eq!(
             console_workspace_id_in(&json!({"type": "external", "metadata": {"orgID": "wrk_ext"}})),
@@ -5045,10 +5023,7 @@ mod round10_config_tests {
         let global = base.join("global");
         let project = base.join("project");
         std::fs::create_dir_all(&global).unwrap();
-        r10_write(
-            &project.join("opencode.json"),
-            r#"{"metadata":{"orgID":"wrk_project"}}"#,
-        );
+        r10_write(&project.join("opencode.json"), r#"{"metadata":{"orgID":"wrk_project"}}"#);
         assert_eq!(
             console_workspace_id_in_dir(&project.display().to_string(), &global),
             Some("wrk_project".to_string())

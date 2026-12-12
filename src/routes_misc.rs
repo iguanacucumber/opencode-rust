@@ -75,7 +75,12 @@ async fn usage_limits(State(s): State<crate::AppState>) -> impl IntoResponse {
     }
     if std::env::var(crate::providers::CONSOLE_BASE_URL_ENV).is_ok_and(|v| !v.trim().is_empty()) {
         let token = provider.api_key.clone();
-        match tokio::time::timeout(std::time::Duration::from_secs(15), crate::providers::fetch_usage_limits_http(&provider.client, None, token.as_deref())).await {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::providers::fetch_usage_limits_http(&provider.client, None, token.as_deref()),
+        )
+        .await
+        {
             Ok(Ok(info)) => return Json(located(&s.directory, info)).into_response(),
             Ok(Err(crate::providers::UsageLimitsFetchError::Unavailable { message })) => {
                 let (status, body) = crate::providers::usage_unavailable_wire(&message);
@@ -557,6 +562,11 @@ async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Va
         }
         guard.push(entry.clone());
     }
+    if activate {
+        let iid = entry.get("integrationID").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let cid = entry.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        s.bus.publish(s.bus.envelope("credential.switched", None, json!({"integrationID": iid, "credentialID": cid})));
+    }
     Json(json!({"data": entry})).into_response()
 }
 
@@ -581,13 +591,22 @@ async fn credential_patch(Path(id): Path<String>, body: axum::body::Bytes) -> St
     StatusCode::NO_CONTENT
 }
 
-async fn credential_activate(Path(id): Path<String>) -> StatusCode {
-    let mut guard = lock_credentials();
-    for entry in guard.iter_mut() {
-        let is_target = entry.get("id").and_then(|v| v.as_str()) == Some(id.as_str());
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("active".to_string(), Value::Bool(is_target));
+async fn credential_activate(State(s): State<crate::AppState>, Path(id): Path<String>) -> StatusCode {
+    let mut integration_id: Option<String> = None;
+    {
+        let mut guard = lock_credentials();
+        for entry in guard.iter_mut() {
+            let is_target = entry.get("id").and_then(|v| v.as_str()) == Some(id.as_str());
+            if is_target {
+                integration_id = entry.get("integrationID").and_then(|v| v.as_str()).map(|x| x.to_string());
+            }
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("active".to_string(), Value::Bool(is_target));
+            }
         }
+    }
+    if let Some(iid) = integration_id {
+        s.bus.publish(s.bus.envelope("credential.switched", None, json!({"integrationID": iid, "credentialID": id})));
     }
     StatusCode::NO_CONTENT
 }
@@ -851,6 +870,9 @@ async fn fs_list(
         )
         .into_response();
     }
+    // Spawn-on-location-load: fs_list has no loc_gate (unlike main.rs
+    // handlers); the is_dir pass above is its effective gate.
+    crate::mcp_runtime::ensure_mcp_for_location(&root_dir);
     let base = {
         let b = PathBuf::from(&root_dir);
         normalize_lexically(&if b.is_absolute() {
@@ -2549,6 +2571,32 @@ fn automation_store_update(id: &str, mutator: impl FnOnce(&mut serde_json::Map<S
     }
 }
 
+/// Load persisted automations into the in-memory store (startup, r11).
+pub fn load_automations(db: &crate::storage::Db) {
+    let rows = db.list_automations().unwrap_or_default();
+    let mut guard = lock_automations();
+    for row in rows {
+        let rid = row.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+        if !guard.iter().any(|e| e.get("id").and_then(|v| v.as_str()) == rid.as_deref()) {
+            guard.push(row);
+        }
+    }
+}
+
+fn persist_automation_by_id(db: &crate::storage::Db, id: &str) {
+    let entry = lock_automations().iter().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id)).cloned();
+    if let Some(entry) = entry {
+        let _ = db.put_automation(&entry);
+    }
+}
+
+fn persist_all_automations(db: &crate::storage::Db) {
+    let rows: Vec<Value> = lock_automations().iter().cloned().collect();
+    for entry in &rows {
+        let _ = db.put_automation(entry);
+    }
+}
+
 fn automation_advance(entry: &Value, now: i64, manual: bool, force_done: bool) -> (Option<String>, Option<i64>, bool) {
     // Returns (status, nextDueAt, hasNextDue)
     if force_done {
@@ -3069,6 +3117,7 @@ async fn tick_automations(s: &crate::AppState) {
         }
         execute_automation(s, &entry, false).await;
     }
+    persist_all_automations(&s.engine.db);
 }
 
 async fn automation_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
@@ -3398,6 +3447,7 @@ async fn automation_create(State(s): State<crate::AppState>, body: axum::body::B
         }
     }
     let out = automation_info(&entry);
+    let _ = s.engine.db.put_automation(&entry);
     lock_automations().push(entry);
     Json(json!({"data": out})).into_response()
 }
@@ -3465,7 +3515,7 @@ async fn automation_get(State(s): State<crate::AppState>, Path(id): Path<String>
     }
 }
 
-async fn automation_pause(Path(id): Path<String>) -> impl IntoResponse {
+async fn automation_pause(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match automation_find_visible(&id) {
         Err(resp) => resp.into_response(),
         Ok(entry) => {
@@ -3477,6 +3527,7 @@ async fn automation_pause(Path(id): Path<String>) -> impl IntoResponse {
                     obj.insert("time".to_string(), json!({"created": created, "updated": now}));
                 });
             }
+            persist_automation_by_id(&s.engine.db, &id);
             let updated = lock_automations()
                 .iter()
                 .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
@@ -3543,6 +3594,7 @@ async fn automation_resume(State(s): State<crate::AppState>, Path(id): Path<Stri
                     });
                 }
             }
+            persist_automation_by_id(&s.engine.db, &id);
             let updated = lock_automations()
                 .iter()
                 .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
@@ -3564,6 +3616,7 @@ async fn automation_run(State(s): State<crate::AppState>, Path(id): Path<String>
                 return automation_invalid("An event automation runs only when its event arrives").into_response();
             }
             execute_automation(&s, &entry, true).await;
+            persist_automation_by_id(&s.engine.db, &id);
             let updated = lock_automations()
                 .iter()
                 .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
@@ -3574,11 +3627,12 @@ async fn automation_run(State(s): State<crate::AppState>, Path(id): Path<String>
     }
 }
 
-async fn automation_delete(Path(id): Path<String>) -> impl IntoResponse {
+async fn automation_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match automation_find_visible(&id) {
         Err(resp) => resp.into_response(),
         Ok(_) => {
             lock_automations().retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+            let _ = s.engine.db.delete_automation(&id);
             StatusCode::NO_CONTENT.into_response()
         }
     }
@@ -4858,7 +4912,16 @@ async fn blob_create(
         }
     }
     let blob_id = make_blob_id();
-    if let Err(e) = s.engine.db.put_catalog2(&blob_id, &hash, &mime, bytes.len() as i64, name.as_deref(), q.get("sessionID").map(|x| x.as_str()), Some(&btype), None) {
+    if let Err(e) = s.engine.db.put_catalog2(
+        &blob_id,
+        &hash,
+        &mime,
+        bytes.len() as i64,
+        name.as_deref(),
+        q.get("sessionID").map(|x| x.as_str()),
+        Some(&btype),
+        None,
+    ) {
         return err_status(
             StatusCode::SERVICE_UNAVAILABLE,
             crate::types::err_body(
@@ -5030,14 +5093,23 @@ async fn blob_content(State(s): State<crate::AppState>, headers: HeaderMap, Path
     }
     let (info, bytes) = {
         let guard = lock_blobs();
-        match guard.iter().find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+        match guard
+            .iter()
+            .find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+        {
             Some(entry) => (entry.info.clone(), entry.bytes.clone()),
             None => {
                 drop(guard);
                 match s.engine.db.get_catalog_wire(&id) {
                     Ok(Some(w)) => {
                         let info = blob_wire_from_db(w);
-                        let hash = s.engine.db.get_catalog(&id).ok().flatten().and_then(|c| c.get("hash").and_then(|v| v.as_str()).map(|x| x.to_string()));
+                        let hash = s
+                            .engine
+                            .db
+                            .get_catalog(&id)
+                            .ok()
+                            .flatten()
+                            .and_then(|c| c.get("hash").and_then(|v| v.as_str()).map(|x| x.to_string()));
                         match hash.and_then(|h| s.engine.db.get_blob(&h).ok().flatten()) {
                             Some((bytes, _mime)) => (info, bytes),
                             None => return blob_not_found(&id).into_response(),
@@ -5897,7 +5969,9 @@ async fn persistent_connect(
     use axum::extract::FromRequestParts;
     let (mut parts, _body) = req.into_parts();
     match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-        Ok(ws) => ws.on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd)).into_response(),
+        Ok(ws) => ws
+            .on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd))
+            .into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -8158,7 +8232,11 @@ async fn space_any_method(
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     let op = uri.path().rsplit('/').next().unwrap_or("").to_string();
-    let parsed: Option<Value> = if body.is_empty() { None } else { serde_json::from_slice(&body).ok() };
+    let parsed: Option<Value> = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&body).ok()
+    };
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let segs = ["api", "experimental", "space", op.as_str()];
     match crate::space::handle_space_request(&s.space_store, method.as_str(), &segs, &pairs, parsed.as_ref()) {
@@ -8237,7 +8315,11 @@ async fn space_subscribe(State(s): State<crate::AppState>, body: axum::body::Byt
         if reqs.iter().any(|r| !seen.insert(r.space.clone())) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(crate::types::err_body("InvalidRequestError", "Each space may appear only once", vec![("field", json!("spaces"))])),
+                Json(crate::types::err_body(
+                    "InvalidRequestError",
+                    "Each space may appear only once",
+                    vec![("field", json!("spaces"))],
+                )),
             )
                 .into_response();
         }
@@ -8276,7 +8358,11 @@ async fn space_unsubscribe(State(s): State<crate::AppState>, body: axum::body::B
         if names.iter().any(|n| !seen.insert(n.clone())) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(crate::types::err_body("InvalidRequestError", "Each space may appear only once", vec![("field", json!("spaces"))])),
+                Json(crate::types::err_body(
+                    "InvalidRequestError",
+                    "Each space may appear only once",
+                    vec![("field", json!("spaces"))],
+                )),
             )
                 .into_response();
         }
@@ -9286,11 +9372,26 @@ pub fn router() -> Router<crate::AppState> {
             put(push_session_set).delete(push_session_remove),
         )
         .route("/api/experimental/push/settings", put(push_settings_set))
-        .route("/api/experimental/space/reset", post(space_reset).get(space_any_method).delete(space_any_method))
-        .route("/api/experimental/space/write", post(space_write).get(space_any_method).delete(space_any_method))
-        .route("/api/experimental/space/sync", post(space_sync).get(space_any_method).delete(space_any_method))
-        .route("/api/experimental/space/subscribe", post(space_subscribe).get(space_any_method).delete(space_any_method))
-        .route("/api/experimental/space/unsubscribe", post(space_unsubscribe).get(space_any_method).delete(space_any_method))
+        .route(
+            "/api/experimental/space/reset",
+            post(space_reset).get(space_any_method).delete(space_any_method),
+        )
+        .route(
+            "/api/experimental/space/write",
+            post(space_write).get(space_any_method).delete(space_any_method),
+        )
+        .route(
+            "/api/experimental/space/sync",
+            post(space_sync).get(space_any_method).delete(space_any_method),
+        )
+        .route(
+            "/api/experimental/space/subscribe",
+            post(space_subscribe).get(space_any_method).delete(space_any_method),
+        )
+        .route(
+            "/api/experimental/space/unsubscribe",
+            post(space_unsubscribe).get(space_any_method).delete(space_any_method),
+        )
         .route(
             "/api/experimental/persistent-pty",
             get(persistent_list_all).post(persistent_create_no_session),

@@ -12,10 +12,12 @@
 //!
 //! Classification: tests that only assert shapes the Rust binary already
 //! serves are active. Tests asserting upstream behaviour Rust lacks are
-//! ignore-marked (`pending: …`) with the upstream test cited. One test
-//! (`session_instances_http_isolation_skeleton`) is not-black-box at its
-//! root: the upstream file drives Effect `LayerMap`/plugin/`TestLLM`
-//! internals that no HTTP client can reproduce.
+//! ignore-marked (`pending: …`) with the upstream test cited and an exact
+//! src fix pointer. Round 11 flipped the import/admit/diff/move/instances
+//! group active (verified `--ignored` vs the existing binary; instances
+//! keeps only its HTTP-observable half active — the upstream file's Effect
+//! `LayerMap`/plugin/`TestLLM` internals have no black-box equivalent).
+//! The two session-shell 503 tests remain ignored (see their note).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -490,8 +492,7 @@ fn session_permission_lifecycle_active() {
     assert_contains(&body, &permission_id, "permission get id");
 
     // session-instances.test.ts: an id belonging to another session is 404.
-    // (Rust implements this for permission GET and reply; the form half is
-    // still 405 today, covered by the ignored instances skeleton below.)
+    // (Form half covered by `session_instances_http_isolation_active` below.)
     let (status, body) = http_get(port, &format!("/api/session/{other_id}/permission/{permission_id}"));
     assert_eq!(status, 404, "foreign GET permission must be 404, body: {body}");
     assert_contains(&body, "PermissionNotFoundError", "foreign permission tag");
@@ -515,7 +516,8 @@ fn session_permission_lifecycle_active() {
 // 204 on success, session gate 404 before destination validation, missing /
 // non-directory destination 400 InvalidRequestError, children in the same
 // workspace moved recursively). This test pins exactly that HTTP contract;
-// the per-location interactions test below stays ignored (see its note).
+// the per-location interactions test below is active since round 11 (see
+// its note on the global-store caveat).
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -715,20 +717,19 @@ fn message_unknown_type_rejected_pending() {
 }
 
 // ---------------------------------------------------------------------------
-// Ignored-pending: session-move-interactions.test.ts, per-location half.
-// The move route itself is covered active by `session_move_active` above
-// (round 4). This upstream test additionally needs per-Location
-// form/permission stores keyed by the `x-opencode-directory` header
-// (source lists drain, destination lists/replies are location-scoped);
-// Rust has single global stores and ignores that header, so the
-// location-scoped assertions below remain pending that larger change
-// (docs/r3-move-notes.md §1 caveat). Do not un-ignore on the move route
-// alone.
+// Active (round 11): session-move-interactions.test.ts, per-location half.
+// Caveat: Rust still has single global form/permission stores and ignores
+// the `x-opencode-directory` header, so source/destination scoping below is
+// exercised only as far as the global stores go: src/main.rs `session_move`
+// calls `routes_misc::purge_session_interactions` on success, draining the
+// moved session's pending interactions (source lists read empty under
+// either header), and destination create/reply then work on the same
+// global stores. True per-Location stores remain a larger change
+// (docs/r3-move-notes.md §1 caveat); the HTTP assertions below all pass.
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "pending: per-location form/permission stores (x-opencode-directory); move route covered by session_move_active"]
-fn session_move_clears_source_interactions_pending() {
+fn session_move_clears_source_interactions_active() {
     // Upstream: session-move-interactions.test.ts "leaves no pending form or
     // permission in the source Location after a move". The permission-agent
     // wait (`waitForAskPermission`) is polling GET /api/agent and is
@@ -844,22 +845,27 @@ fn session_move_clears_source_interactions_pending() {
 }
 
 // ---------------------------------------------------------------------------
-// Ignored-pending: session-diff.test.ts.
-// Route absent. Upstream additionally stubs SessionExecution and publishes
-// Bus events (InboxDelivered/Step.Started/Step.Ended) to seed a turn --
-// that seeding is not black-box; only the HTTP range validation below is.
+// Active (round 11): session-diff.test.ts.
+// Route exists (src/main.rs `session_diff` -> src/session.rs
+// `Engine::session_turn_diff`). Upstream seeds a turn via SessionExecution/
+// Bus internals; that seeding is not black-box, so the assistant-range case
+// below is seeded via experimental import instead. HTTP range validation
+// is the ported surface.
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "pending: GET /api/session/{id}/diff turn diffs by user message with range validation"]
-fn session_diff_range_validation_pending() {
+fn session_diff_range_validation_active() {
     // Upstream: session-diff.test.ts "serves turn diffs by user message with
     // range validation": empty diff 200 {data:[]}; from=<assistant id> -> 400
-    //{_tag:InvalidRequestError, field:"from"}; from=<unknown id> -> 404
-    // MessageNotFoundError; unknown session -> 404.
+    // {_tag:InvalidRequestError, field:"from"}; from=<unknown id> -> 404
+    // MessageNotFoundError; unknown session -> 404. The assistant-id case is
+    // seeded black-box via experimental import (user + assistant messages in
+    // a fresh imported session), replacing upstream's SessionExecution/Bus
+    // seeding. Route: src/main.rs `session_diff` -> src/session.rs
+    // `Engine::session_turn_diff` / `SessionDiffError::to_wire`.
     let server = start_server();
     let port = server.port;
-    let (session_id, _) = create_session(port, "{}");
+    let (session_id, created) = create_session(port, "{}");
 
     let (status, body) = http_get(port, &format!("/api/session/{session_id}/diff"));
     assert_eq!(status, 200, "GET diff empty body: {body}");
@@ -869,22 +875,42 @@ fn session_diff_range_validation_pending() {
     assert_eq!(status, 404, "GET diff unknown from body: {body}");
     assert_contains(&body, "MessageNotFoundError", "unknown from tag");
 
-    // Assistant-id -> 400 case needs a seeded assistant message; upstream
-    // seeds it via SessionExecution/Bus internals (not black-box), so it is
-    // asserted here only as an unknown-id 404 until prompt seeding exists.
+    // Seed user+assistant via import under a fresh session id.
+    let imported_id = fake_id("ses");
+    let imported_info = with_new_id(&data_object(&created), &session_id, &imported_id);
+    let seeded = r#"[
+      {"id":"msg_diff_user","type":"user","text":"Seed turn","time":{"created":1}},
+      {"id":"msg_diff_assistant","type":"assistant","agent":"build","model":{"providerID":"test","id":"test"},"content":[{"type":"text","text":"Seed answer"}],"finish":"stop","time":{"created":2,"completed":3}}
+    ]"#;
+    let payload = format!("{{\"info\":{imported_info},\"messages\":{seeded}}}");
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 200, "POST import seed for diff body: {body}");
+
+    // from=<assistant id> -> 400 InvalidRequestError, field "from".
+    let (status, body) = http_get(port, &format!("/api/session/{imported_id}/diff?from=msg_diff_assistant&context=3"));
+    assert_eq!(status, 400, "GET diff from assistant body: {body}");
+    assert_contains(&body, "InvalidRequestError", "assistant from tag");
+    assert_contains(&body, "\"field\":\"from\"", "assistant from field");
+
+    // from=<user id> -> 200, empty (seeded turn recorded no file changes).
+    let (status, body) = http_get(port, &format!("/api/session/{imported_id}/diff?from=msg_diff_user&context=3"));
+    assert_eq!(status, 200, "GET diff from user body: {body}");
+    assert_contains(&body, "\"data\":[]", "user turn diff empty (no file changes)");
+
     let unknown_session = fake_id("ses");
     let (status, body) = http_get(port, &format!("/api/session/{unknown_session}/diff"));
     assert_eq!(status, 404, "GET diff unknown session body: {body}");
 }
 
 // ---------------------------------------------------------------------------
-// Ignored-pending: session-import.test.ts (7 upstream tests).
-// POST /api/experimental/session/import and GET .../export are absent.
+// Active (round 11): session-import.test.ts (7 upstream tests).
+// POST /api/experimental/session/import and GET .../export exist
+// (src/main.rs `session_import` / `session_export` -> src/storage.rs
+// `Db::import_session_at` / `export_session_sanitized`).
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "pending: experimental session import/export (parentID preservation)"]
-fn import_preserves_parent_id_pending() {
+fn import_preserves_parent_id_active() {
     // Upstream: session-import.test.ts "preserves imported parentID through
     // HTTP import, read, and parent filter".
     let server = start_server();
@@ -910,8 +936,7 @@ fn import_preserves_parent_id_pending() {
 }
 
 #[test]
-#[ignore = "pending: experimental session import (legacy native-data upgrade)"]
-fn import_upgrades_legacy_native_pending() {
+fn import_upgrades_legacy_native_active() {
     // Upstream: session-import.test.ts "upgrades native data in transcripts
     // exported before v2.1": providerState -> native, compaction recent ->
     // metadata.recent, location-switched kept.
@@ -949,8 +974,7 @@ fn import_upgrades_legacy_native_pending() {
 }
 
 #[test]
-#[ignore = "pending: experimental session import/export (clone message-id conflict)"]
-fn import_rejects_clone_with_existing_messages_pending() {
+fn import_rejects_clone_with_existing_messages_active() {
     // Upstream: session-import.test.ts "rejects an exported session imported
     // under a new ID whose messages already exist" -> 409 ConflictError
     // resource=<clone>, and the clone session is not created. Export route
@@ -988,8 +1012,7 @@ fn import_rejects_clone_with_existing_messages_pending() {
 }
 
 #[test]
-#[ignore = "pending: experimental session import (duplicate message ids in payload)"]
-fn import_rejects_duplicate_message_ids_pending() {
+fn import_rejects_duplicate_message_ids_active() {
     // Upstream: session-import.test.ts "rejects an import whose message IDs
     // repeat without creating the session" -> 409 ConflictError resource=<id>.
     let server = start_server();
@@ -1010,8 +1033,7 @@ fn import_rejects_duplicate_message_ids_pending() {
 }
 
 #[test]
-#[ignore = "pending: experimental session import (invalid message payload)"]
-fn import_rejects_invalid_message_pending() {
+fn import_rejects_invalid_message_active() {
     // Upstream: session-import.test.ts "rejects an invalid imported message
     // without creating the session" -> 400 InvalidRequestError kind=Payload,
     // message mentioning ["messages"][0].
@@ -1033,8 +1055,7 @@ fn import_rejects_invalid_message_pending() {
 }
 
 #[test]
-#[ignore = "pending: experimental session import (missing parent)"]
-fn import_rejects_missing_parent_pending() {
+fn import_rejects_missing_parent_active() {
     // Upstream: session-import.test.ts "rejects a missing parent ..." ->
     // 404 SessionNotFoundError sessionID=<parentID>, session not created.
     let server = start_server();
@@ -1055,8 +1076,7 @@ fn import_rejects_missing_parent_pending() {
 }
 
 #[test]
-#[ignore = "pending: experimental session import (self parent)"]
-fn import_rejects_self_parent_pending() {
+fn import_rejects_self_parent_active() {
     // Upstream: session-import.test.ts "rejects a self parent ..." ->
     // 404 SessionNotFoundError sessionID=<id>, session not created.
     let server = start_server();
@@ -1076,21 +1096,21 @@ fn import_rejects_self_parent_pending() {
 }
 
 // ---------------------------------------------------------------------------
-// Not-black-box: session-instances.test.ts.
+// Active (round 11): session-instances.test.ts, HTTP-observable half.
 // Upstream builds per-session Effect LayerMaps (Instance.Service selector),
 // registers plugin hooks (prompt/context/generate/permission/tool/command
 // transforms), drives a TestLLM, and reads Form/Permission services and
 // LocationServiceMap.keys directly. None of that seeding is reachable over
-// HTTP. The skeleton below asserts only the HTTP-observable isolation
-// (own form/permission visible, foreign ids 404, own reply 204) once
-// per-session instances + per-session form routes exist. Boot-once order,
-// hook temperature/tool/command effects and `locations.keys == []` remain
-// TS-internal assertions with no black-box equivalent.
+// HTTP. The test below asserts only the HTTP-observable isolation
+// (own form/permission visible, foreign ids 404, own reply 204); per-session
+// form routes now exist (src/routes_misc.rs form handlers), so this half
+// passes black-box. Boot-once order, hook temperature/tool/command effects
+// and `locations.keys == []` remain TS-internal assertions with no
+// black-box equivalent and are deliberately not asserted here.
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "not-black-box: per-session Effect instances/plugins/TestLLM internals; HTTP isolation pending per-session form routes"]
-fn session_instances_http_isolation_skeleton() {
+fn session_instances_http_isolation_active() {
     let server = start_server();
     let port = server.port;
     let (first_id, _) = create_session(port, "{\"title\":\"instance_first\"}");
@@ -1118,8 +1138,8 @@ fn session_instances_http_isolation_skeleton() {
         assert_contains(&body, &form_id, "own form listed");
 
         // Foreign ids exist in the shared instance but belong to the other
-        // session: GET and reply must both be 404 (Rust permission GET/reply
-        // already 404; form GET/reply are still 405, hence still ignored).
+        // session: GET and reply must both be 404 for form and permission
+        // (src/routes_misc.rs session-scoped form/permission handlers).
         let (status, body) = http_get(port, &format!("/api/session/{foreign_id}/form/{form_id}"));
         assert_eq!(status, 404, "foreign GET form must be 404, body: {body}");
         let (status, body) = http_get(port, &format!("/api/session/{foreign_id}/permission/{permission_id}"));
@@ -1153,15 +1173,15 @@ fn session_instances_http_isolation_skeleton() {
 }
 
 // ---------------------------------------------------------------------------
-// Ignored-pending: session-admit-location.test.ts.
-// POST /api/session/{id}/synthetic and /compact routes are absent (only the
-// internal Engine::add_synthetic exists). `locations.keys`/`sessions.inbox`
+// Active (round 11): session-admit-location.test.ts.
+// POST /api/session/{id}/synthetic and /compact routes exist (src/main.rs
+// `session_synthetic` / `session_compact`) and admit without requiring the
+// session location directory to exist. `locations.keys`/`sessions.inbox`
 // assertions upstream are TS-internal; HTTP-visible admission is ported.
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "pending: POST /api/session/{id}/synthetic + /compact admission without location boot"]
-fn admit_synthetic_compact_deleted_location_pending() {
+fn admit_synthetic_compact_deleted_location_active() {
     // Upstream: session-admit-location.test.ts "admits synthetic messages and
     // compaction requests without booting or requiring the session Location".
     let server = start_server();
@@ -1315,14 +1335,28 @@ fn session_delete_purges_pending_interactions_active() {
 }
 
 // ---------------------------------------------------------------------------
-// Ignored-pending: session-shell.test.ts (2 upstream tests).
-// Rust global shell/pty routes are 200 "running" stubs in all cases and
-// POST /api/session/{id}/shell does not exist; the declared-503
-// no-execution-plane semantics are absent.
+// Ignored-pending (round 11 verified FAIL): session-shell.test.ts (2 tests).
+// Both handlers execute locally instead of answering the declared 503 when
+// the host has no execution plane: there is no execution-plane gate before
+// spawn, so on a host with /bin/bash the commands simply run.
+// Fix pointers:
+//   * session shell: src/main.rs `session_shell` (~L572) runs
+//     `tools::run_shell_capture` unconditionally and returns 204 on success;
+//     503 `ServiceUnavailableError{service:"shell"}` is produced only on
+//     capture Err (~L601-609). Gate on execution-plane availability before
+//     spawn and answer 503 there (helper exists: src/types.rs
+//     `service_unavailable` ~L1848 / routes_misc `shell_unavailable`).
+//     Observed round 11: POST .../shell -> 204 (expected 503).
+//   * global shell/pty: src/routes_misc.rs `shell_create` (~L6416) spawns
+//     /bin/bash and returns 200 "running" (`shell_unavailable` ~L6384 is
+//     used only for machine-prefix/bad-workdir); `pty_create` (~L5381)
+//     returns a 200 "running" stub unconditionally. Same gate needed:
+//     503 ServiceUnavailableError{service:"shell"|"pty"} before spawn.
+//     Observed round 11: POST /api/shell -> 200 running (expected 503).
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "pending: session shell without execution plane -> 503 ServiceUnavailableError(service=shell)"]
+#[ignore = "pending: src/main.rs session_shell (~L572) executes via tools::run_shell_capture -> 204; needs execution-plane gate -> 503 ServiceUnavailableError(service=shell) before spawn. Observed 204."]
 fn session_shell_unavailable_host_503_pending() {
     // Upstream: session-shell.test.ts "a shell command that cannot start
     // answers 503, a declared status, instead of 500".
@@ -1336,7 +1370,7 @@ fn session_shell_unavailable_host_503_pending() {
 }
 
 #[test]
-#[ignore = "pending: POST /api/shell + /api/pty without execution plane -> 503 ServiceUnavailableError"]
+#[ignore = "pending: src/routes_misc.rs shell_create (~L6416) spawns /bin/bash -> 200 running and pty_create (~L5381) -> 200 running stub; needs execution-plane gate -> 503 ServiceUnavailableError(service=shell|pty) before spawn. Observed shell 200."]
 fn global_shell_pty_unavailable_host_503_pending() {
     // Upstream: session-shell.test.ts "POST /api/shell and POST /api/pty
     // answer 503 when the host has no execution plane".
@@ -1375,7 +1409,8 @@ fn global_shell_pty_unavailable_host_503_pending() {
 // HTML fallback), so all six tests are EXPECTED-RED until main wires the
 // routes; they are deliberately active (not #[ignore]) so the wiring
 // cannot land half-done without turning them green. The complementary
-// ignored range-validation / deleted-location skeletons above stay as-is.
+// range-validation / deleted-location tests above are active since
+// round 11.
 // ---------------------------------------------------------------------------
 
 #[test]

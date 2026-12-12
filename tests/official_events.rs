@@ -1151,15 +1151,51 @@ fn event_encode_once_per_publish() {
 
 /// Upstream `event-feed.test.ts` filtered subscribers + `handlers/event.ts`
 /// `ctx.query.types`: only requested types (plus initial frame) are sent.
+/// The `server.connected` seed is that exempt initial frame, so consume it
+/// first. The main bus branch then filters `session.created`, but the space
+/// catchup branch in `main.rs` `event_stream` returns `store_rx` frames
+/// without a `matches_types` check: a space-subscribed filtered stream
+/// receives `experimental.space.resync`/`updated` despite
+/// `?types=credential.switched`. That last assertion keeps this test red
+/// (ignored) until that branch filters like the main branch.
 #[test]
-#[ignore = "pending: /api/event ignores ?types= filter; upstream event-feed.test.ts + handlers/event.ts"]
+#[ignore = "pending: main.rs event_stream space catchup branch (store_rx Some(v) arm) bypasses ?types= matches_types filter, leaking experimental.space.* to filtered subscribers; upstream event-feed.test.ts + handlers/event.ts"]
 fn event_types_filter() {
     let server = start_server();
     let mut conn = connect_sse(server.port, "/api/event?types=credential.switched");
+    let seed = conn.read_frame(Duration::from_secs(3));
+    assert_contains(&seed, "\"type\":\"server.connected\"", "initial frame exempt from types filter");
+    let stream_id = field_str(&seed, "\"stream\":\"");
+    assert!(!stream_id.is_empty(), "seed data.stream non-empty");
+
     let _ = create_session(server.port);
     assert!(
         conn.try_read_frame(Duration::from_millis(600)).is_none(),
         "filtered subscriber must not receive session.created"
+    );
+
+    // Space branch: subscribe this filtered stream to s1, then write.
+    let sub_body = format!(r#"{{"stream":"{stream_id}","spaces":[{{"space":"s1","cursor":""}}]}}"#);
+    let sub = post_json(server.port, "/api/experimental/space/subscribe", &sub_body);
+    assert_eq!(sub.status, 204, "space subscribe body: {}", sub.body);
+    let write = post_json(
+        server.port,
+        "/api/experimental/space/write",
+        r#"{"changes":[{"space":"s1","key":"a","value":"1"}]}"#,
+    );
+    assert_eq!(write.status, 200, "space write body: {}", write.body);
+
+    let mut leaked = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match conn.try_read_frame(Duration::from_millis(200)) {
+            Some(frame) => leaked.push_str(&frame),
+            None => {}
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "filtered subscriber must not receive space frames via catchup branch; leaked: {leaked}"
     );
 }
 
@@ -1170,9 +1206,14 @@ fn event_lag_overflow_fails_only_slow_subscriber() {
 }
 
 /// Upstream `event-feed.test.ts` global credential events reach public
-/// subscribers. Rust credential routes publish nothing on the bus.
+/// subscribers. Rust credential routes publish nothing on the bus:
+/// `credential_create` (`routes_misc.rs`, already has `State`) never
+/// publishes even with `activate:true`, and `credential_activate` has no
+/// `State` and publishes nothing. Spec `credential.switched` data requires
+/// `integrationID` + `credentialID` (openapi.json). Loop past the
+/// `server.connected` seed until the switched frame (or 3s deadline).
 #[test]
-#[ignore = "pending: credential switch publishes no bus event; upstream event-feed.test.ts"]
+#[ignore = "pending: routes_misc credential_create (activate:true) and credential_activate publish no credential.switched on AppState.bus; upstream event-feed.test.ts"]
 fn event_global_credential_event_delivered() {
     let server = start_server();
     let mut conn = connect_sse(server.port, "/api/event");
@@ -1182,8 +1223,39 @@ fn event_global_credential_event_delivered() {
         r#"{"integrationID":"openai","value":"sk-test","activate":true}"#,
     );
     assert_eq!(resp.status, 200, "credential create body: {}", resp.body);
-    let frame = conn.read_frame(Duration::from_secs(3));
-    assert_contains(&frame, "credential.switched", "public subscriber gets credential.switched");
+    let credential_id = field_str(&resp.body, "\"id\":\"");
+    assert!(!credential_id.is_empty(), "credential create id non-empty");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut seen = String::new();
+    let frame = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out (3s) waiting for credential.switched; frames seen: {seen}"
+        );
+        match conn.try_read_frame(remaining) {
+            Some(frame) => {
+                seen.push_str(&frame);
+                seen.push('\n');
+                if frame.contains("credential.switched") {
+                    break frame;
+                }
+            }
+            None => {}
+        }
+    };
+    assert_contains(
+        &frame,
+        "\"type\":\"credential.switched\"",
+        "public subscriber gets credential.switched",
+    );
+    assert_contains(&frame, "\"integrationID\":\"openai\"", "credential.switched integrationID");
+    assert_contains(
+        &frame,
+        &format!("\"credentialID\":\"{credential_id}\""),
+        "credential.switched credentialID",
+    );
 }
 
 #[test]
@@ -1200,15 +1272,18 @@ fn event_encoding_failure_disconnects_then_recovers() {
 
 /// Upstream `event-feed.test.ts` live test: each stream gets its own ID
 /// (`data.stream` on the initial frame). Extension-failure isolation has
-/// no black-box trigger and is covered by the todo tests above.
+/// no black-box trigger and is covered by the todo tests above. ACTIVE:
+/// `main.rs` `event_stream` seeds `server.connected` per connection with a
+/// fresh `events::stream_id()` (verified against the binary).
 #[test]
-#[ignore = "pending: stream IDs only exist on the absent initial server.connected frame; upstream event-feed.test.ts + handlers/event.ts"]
 fn event_stream_ids_are_unique_per_connection() {
     let server = start_server();
     let mut first = connect_sse(server.port, "/api/event");
     let mut second = connect_sse(server.port, "/api/event");
     let frame_a = first.read_frame(Duration::from_secs(3));
     let frame_b = second.read_frame(Duration::from_secs(3));
+    assert_contains(&frame_a, "\"type\":\"server.connected\"", "first stream initial frame type");
+    assert_contains(&frame_b, "\"type\":\"server.connected\"", "second stream initial frame type");
     let stream_a = field_str(&frame_a, "\"stream\":\"");
     let stream_b = field_str(&frame_b, "\"stream\":\"");
     assert!(!stream_a.is_empty() && !stream_b.is_empty(), "stream IDs non-empty");
@@ -1486,9 +1561,10 @@ fn blob_create_unknown_session_404_session_not_found() {
 }
 
 /// Upstream `video-generate.test.ts` blob upload/label/edit (condensed;
-/// body stands in for the 20-byte MP4 ftyp fixture).
+/// body stands in for the 20-byte MP4 ftyp fixture). ACTIVE: `routes_misc.rs`
+/// `blob_create` (name/sessionID labels) and `blob_patch` (metadata edit +
+/// >102400-byte 400) are landed (verified against the binary).
 #[test]
-#[ignore = "pending: blob upload/list/metadata routes absent; upstream video-generate.test.ts"]
 fn blob_upload_label_and_metadata_edit() {
     let server = start_server();
     let session_id = create_session(server.port);
@@ -1556,16 +1632,37 @@ fn media_invalid_hash_400() {
     }
 }
 
-/// Upstream `media.test.ts` stored-media serving (headers + 304). Hash is
-/// sha256 of the test PNG fixture; requires a stored+referenced blob.
+/// Upstream `media.test.ts` stored-media serving (headers + 304). The
+/// upstream hash is sha256 of its PNG fixture, seeded out-of-band there;
+/// black-box here the same contract is pinned on sha256(`"hello"`) seeded
+/// via `blob_create` (`image/png` claim) plus a prompt file attachment with
+/// `mime:"image/png"` — prompt externalization stores the blob and records
+/// the reference `media_get` requires (referenced-only serving: a
+/// blob-only seed reads 404). Prompt mime wins over the blob claim, so both
+/// seed steps use `image/png`.
 #[test]
-#[ignore = "pending: media blob storage/references absent; upstream media.test.ts"]
 fn media_stored_blob_headers_and_304() {
     let server = start_server();
-    let hash = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
+    let session_id = create_session(server.port);
+
+    let created = post_blob_raw(server.port, &session_id, "hello", "image/png");
+    assert_eq!(created.status, 200, "media seed blob create body: {}", created.body);
+    assert_contains(&created.body, "\"data\":{", "media seed blob data wrapper");
+    let blob_id = field_str(&created.body, "\"id\":\"");
+    assert!(blob_id.starts_with("blob_"), "media seed blob id prefix blob_, got {blob_id}");
+
+    let prompt = post_json(
+        server.port,
+        &format!("/api/session/{session_id}/prompt"),
+        r#"{"text":"look","files":[{"mime":"image/png","data":"aGVsbG8="}]}"#,
+    );
+    assert_eq!(prompt.status, 200, "media seed prompt externalize body: {}", prompt.body);
+
+    let hash = HELLO_SHA256;
     let path = format!("/api/experimental/media/{hash}");
     let resp = http_request(server.port, "GET", &path, None);
     assert_eq!(resp.status, 200, "media get body: {}", resp.body);
+    assert_eq!(resp.body, "hello", "media get bytes are the seeded hello");
     assert_eq!(resp.header("content-type").unwrap_or(""), "image/png");
     assert_contains(
         resp.header("cache-control").unwrap_or(""),
