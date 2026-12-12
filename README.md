@@ -35,12 +35,12 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-12. Suites port upstr
 | official_mcp | 20 | 0 | 13 |
 | official_providers | 7 | 0 | 1 |
 | official_pty | 35 | 0 | 17 |
+| official_r10 | 3 | 0 | 0 |
 | official_r10b | 4 | 0 | 0 |
 | official_r10c | 2 | 0 | 0 |
-| official_r10 | 3 | 0 | 0 |
 | official_security | 20 | 0 | 2 |
-| official_session2 | 35 | 0 | 2 |
 | official_session | 10 | 0 | 0 |
+| official_session2 | 35 | 0 | 2 |
 | **Total** | **193** | **0** | **61** |
 <!-- OFFICIAL-TESTS:END -->
 
