@@ -61,6 +61,18 @@ impl LocationTracker {
         dirs.push(dir.to_string());
     }
 
+    /// Drop `dir` from the tracker (upstream `debug.location.evict`).
+    /// Returns `true` iff `dir` was registered. Empty `dir` is a no-op.
+    pub fn evict(&self, dir: &str) -> bool {
+        if dir.is_empty() {
+            return false;
+        }
+        let mut dirs = self.lock_inner();
+        let before = dirs.len();
+        dirs.retain(|d| d != dir);
+        dirs.len() != before
+    }
+
     /// Snapshot for `GET /api/debug/location`: bare array of
     /// `{"directory": ...}` objects, oldest registration first.
     pub fn list(&self) -> Vec<Value> {
@@ -108,6 +120,11 @@ pub fn register(dir: &str) {
 /// Snapshot of the process-wide tracker (see [`LocationTracker::list`]).
 pub fn list() -> Vec<Value> {
     global().list()
+}
+
+/// Drop `dir` from the process-wide tracker (see [`LocationTracker::evict`]).
+pub fn evict(dir: &str) -> bool {
+    global().evict(dir)
 }
 
 /// True iff `path` currently exists on disk and is a directory.
@@ -200,6 +217,18 @@ mod tests {
         let list = tracker.list();
         assert_eq!(list.len(), MAX_TRACKED);
         assert_eq!(list[0], json!({ "directory": "/tmp/dir-0" }));
+    }
+
+    #[test]
+    fn evict_removes_only_the_named_directory() {
+        let tracker = LocationTracker::new();
+        tracker.register("/tmp/a");
+        tracker.register("/tmp/b");
+        assert!(tracker.evict("/tmp/a"));
+        assert_eq!(Value::Array(tracker.list()), json!([{ "directory": "/tmp/b" }]));
+        assert!(!tracker.evict("/tmp/a"));
+        assert!(!tracker.evict(""));
+        assert_eq!(Value::Array(tracker.list()), json!([{ "directory": "/tmp/b" }]));
     }
 
     #[test]

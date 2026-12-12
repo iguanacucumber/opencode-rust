@@ -104,6 +104,33 @@ async fn debug_locations() -> Json<Value> {
     Json(Value::Array(crate::location_tracker::list()))
 }
 
+/// `debug.location.evict`: upstream is `DELETE /api/debug/location` with
+/// the location as query (`location[directory]=…`, `LocationQuery`). Also
+/// accept a JSON body `{location:{directory}}` / `{directory}` (the shape
+/// SDK-style callers and `POST /api/debug/location/evict` use) so both
+/// wire forms evict. No directory supplied evicts the server directory
+/// (upstream resolves the request's default location). Always 204.
+async fn debug_location_evict(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let parsed = body_json(&body);
+    let dir = parsed
+        .pointer("/location/directory")
+        .and_then(|v| v.as_str())
+        .or_else(|| parsed.get("directory").and_then(|v| v.as_str()))
+        .or_else(|| parsed.get("location").and_then(|v| v.as_str()))
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string())
+        .or_else(|| crate::query_one(&pairs, "location[directory]").filter(|v| !v.is_empty()))
+        .or_else(|| crate::query_one(&pairs, "directory").filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| s.directory.clone());
+    crate::location_tracker::evict(&dir);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 // --- in-memory stores (no seeded secrets) ---
 
 static CREDENTIALS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
@@ -465,7 +492,7 @@ fn provider_use_denied(directory: &str, resource: &str) -> bool {
 /// Upstream `ManagedPolicy.match`: the last rule (document order) whose
 /// action matches and whose resource wildcard matches `resource` decides;
 /// `None` when no rule matches (decision defaults to allow upstream).
-fn policy_match_effect(directory: &str, action: &str, resource: &str) -> Option<String> {
+pub(crate) fn policy_match_effect(directory: &str, action: &str, resource: &str) -> Option<String> {
     let cfg = crate::config::load(directory);
     let rules = cfg.raw.get("policies").and_then(|v| v.as_array())?;
     let mut found: Option<String> = None;
@@ -5651,6 +5678,35 @@ fn persistent_size(body: &Value) -> Result<Option<(u16, u16)>, axum::response::R
     }
 }
 
+fn pty_meta_row(m: &PersistentMeta) -> Value {
+    let mut cmd: Vec<Value> = vec![json!(m.command)];
+    cmd.extend(m.args.iter().map(|a| json!(a)));
+    json!({
+        "id": m.id,
+        "session_id": m.session_id,
+        "sessionID": m.session_id,
+        "cols": m.cols,
+        "rows": m.rows,
+        "title": m.user_title.clone().unwrap_or_else(|| m.create_title.clone()),
+        "checkpoint": Value::Null,
+        "cmd": cmd,
+        "cwd": m.cwd,
+    })
+}
+
+fn persist_pty_meta(s: &crate::AppState, m: &PersistentMeta) {
+    let _ = s.engine.db.put_pty_state(&m.id, &pty_meta_row(m));
+}
+
+fn persist_all_pty_metas(s: &crate::AppState) {
+    let rows: Vec<Value> = lock_persistent().iter().map(pty_meta_row).collect();
+    for row in &rows {
+        if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
+            let _ = s.engine.db.put_pty_state(id, row);
+        }
+    }
+}
+
 async fn persistent_create_impl(s: &crate::AppState, session_from_path: Option<String>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed: Value = if body.is_empty() {
         json!({})
@@ -5769,6 +5825,7 @@ async fn persistent_create_impl(s: &crate::AppState, session_from_path: Option<S
         rows,
     };
     let info = persistent_info(s, &meta);
+    persist_pty_meta(s, &meta);
     lock_persistent().push(meta);
     Json(json!({"data": info})).into_response()
 }
@@ -5853,6 +5910,10 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
             m.user_title = new_title;
         }
     }
+    if let Some(m) = lock_persistent().iter().find(|m| m.id == id).map(|m| (m.id.clone(), m.session_id.clone(), m.create_title.clone(), m.user_title.clone(), m.command.clone(), m.args.clone(), m.cwd.clone(), m.cols, m.rows)) {
+        let meta = PersistentMeta { id: m.0, session_id: m.1, create_title: m.2, user_title: m.3, command: m.4, args: m.5, cwd: m.6, cols: m.7, rows: m.8 };
+        persist_pty_meta(&s, &meta);
+    }
     match persistent_find(&s, &id) {
         Some(info) => Json(json!({"data": info})).into_response(),
         None => pty_not_found(&id),
@@ -5870,12 +5931,23 @@ async fn persistent_delete(State(s): State<crate::AppState>, Path(id): Path<Stri
         return pty_not_found(&id);
     }
     s.pty_hub.kill(&id);
+    s.pty_persistent.kill(&id);
+    let _ = s.engine.db.delete_pty_state(&id);
     PERSISTENT_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, v| v != &id);
     StatusCode::NO_CONTENT.into_response()
 }
 
 async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    if let Some(snap) = s.pty_persistent.snapshot(&id) {
+    if let Some(mut snap) = s.pty_persistent.snapshot(&id) {
+        // Merge server-global handoff signal fields (hub info lacks them).
+        let hs = handoff_snapshot();
+        if let Some(info) = snap.get_mut("info").and_then(|v| v.as_object_mut()) {
+            info.insert("handoffInFlight".to_string(), json!(hs.in_flight));
+            info.insert("in_flight".to_string(), json!(hs.in_flight));
+            info.insert("savedScripts".to_string(), json!(hs.saved_scripts.clone()));
+            info.insert("handoffRuns".to_string(), json!(hs.runs));
+            info.insert("handoffDiscards".to_string(), json!(hs.discards));
+        }
         return Json(json!({"data": snap})).into_response();
     }
     match persistent_find(&s, &id) {
@@ -6108,6 +6180,8 @@ fn handoff_begin_or_cached() -> HandoffSnapshot {
 }
 
 async fn persistent_shutdown(State(s): State<crate::AppState>) -> StatusCode {
+    crate::pty_ws::close_all_client_mcp(crate::pty_ws::CLIENT_MCP_CLOSE_SERVICE_RESTART);
+    persist_all_pty_metas(&s);
     // Upstream `endpoint.shutdown` reset runs before `pty.shutdown`:
     // signal cleared first, saved scripts discarded, cache invalidated.
     handoff_reset_locked(&mut lock_handoff());
@@ -6119,7 +6193,48 @@ async fn persistent_shutdown(State(s): State<crate::AppState>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn persistent_handoff() -> Json<Value> {
+async fn persistent_handoff(State(s): State<crate::AppState>) -> Json<Value> {
+    persist_all_pty_metas(&s);
+    // Explicit receiving-side import: persisted rows become visible only
+    // via handoff (second-server isolation until handoff, r14).
+    let rows = s.engine.db.list_pty_states().unwrap_or_default();
+    if !rows.is_empty() {
+        let mut max_suffix: u64 = 0;
+        {
+            let mut guard = lock_persistent();
+            for row in &rows {
+                let Some(id) = row.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
+                    continue;
+                };
+                if let Some(suffix) = id.strip_prefix("pty_persistent_").and_then(|x| x.parse::<u64>().ok()) {
+                    max_suffix = max_suffix.max(suffix);
+                }
+                if guard.iter().any(|m| m.id == id) {
+                    continue;
+                }
+                let cmd: Vec<String> = row.get("cmd").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|x| x.to_string())).collect()).unwrap_or_default();
+                let (command, args) = match cmd.split_first() {
+                    Some((first, rest)) => (first.clone(), rest.to_vec()),
+                    None => (String::new(), Vec::new()),
+                };
+                guard.push(PersistentMeta {
+                    id,
+                    session_id: row.get("session_id").or_else(|| row.get("sessionID")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    create_title: row.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    user_title: None,
+                    command,
+                    args,
+                    cwd: row.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    cols: row.get("cols").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()).unwrap_or(80),
+                    rows: row.get("rows").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()).unwrap_or(24),
+                });
+            }
+        }
+        if max_suffix > 0 {
+            PERSISTENT_COUNTER.fetch_max(max_suffix + 1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = s.pty_persistent.import_state(&rows);
+    }
     let snap = handoff_begin_or_cached();
     // No daemon process in this server: honest null handoff (both the
     // spec's bare {handoff} wrapper and {data:{handoff}} are carried,
@@ -6978,6 +7093,28 @@ fn worktree_error_body(message: &str) -> Value {
     json!({"_tag": "WorktreeError", "name": "WorktreeError", "data": {"message": message}})
 }
 
+fn worktree_error_body_force(message: &str) -> Value {
+    json!({"_tag": "WorktreeError", "name": "WorktreeError", "data": {"message": message, "forceRequired": true}})
+}
+
+/// True iff `git -C <dir> status --porcelain` succeeds and reports any
+/// modified/untracked entries (upstream git-strategy dirty test).
+fn git_status_dirty(dir: &str) -> bool {
+    match std::process::Command::new("git")
+        .args(["-C", dir, "status", "--porcelain"])
+        .output()
+    {
+        Ok(out) => out.status.success() && out.stdout.iter().any(|b| !b.is_ascii_whitespace()),
+        Err(_) => false,
+    }
+}
+
+/// Best-effort `git worktree prune` from `repo` (clears stale registrations
+/// left by a forced recursive delete).
+fn git_worktree_prune(repo: &str) {
+    let _ = std::process::Command::new("git").args(["-C", repo, "worktree", "prune"]).output();
+}
+
 fn worktree_project_known(s: &crate::AppState, pid: &str) -> bool {
     if lock_worktree_inventory().contains_key(pid) {
         return true;
@@ -7080,25 +7217,34 @@ async fn worktree_create_route(State(s): State<crate::AppState>, body: axum::bod
         }
         None => root.clone(),
     };
-    // Parent directory: explicit `directory`, else the project config's
-    // `worktree.directory` (loaded from the checkout, then the server
-    // directory — never the request location), else a server-local
-    // default. The target is `<parent>/<name ?? slug>` (upstream).
+    // Parent directory: explicit `directory`, else the server-instance
+    // config's `worktree.directory` (`load(s.directory)` — the config dir
+    // the server was started with, never the request location, which may
+    // be unrelated/missing), else the checkout root's config as fallback,
+    // else a server-local default. The target is
+    // `<parent>/<name ?? slug>` (upstream).
     let configured_directory = |dir: &str| {
-        crate::config::load(dir)
-            .raw
+        let cfg_raw = crate::config::load(dir).raw;
+        let raw = cfg_raw
             .pointer("/worktree/directory")
             .and_then(|v| v.as_str())
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| v.to_string())
+            .filter(|v| !v.trim().is_empty())?;
+        // Upstream resolves a relative configured directory against the
+        // loaded location; absolutize against the dir it was loaded from.
+        let path = std::path::Path::new(raw);
+        Some(if path.is_absolute() {
+            raw.to_string()
+        } else {
+            std::path::Path::new(dir).join(path).display().to_string()
+        })
     };
     let parent_dir = parsed
         .get("directory")
         .and_then(|v| v.as_str())
         .filter(|v| !v.trim().is_empty())
         .map(|v| v.to_string())
-        .or_else(|| configured_directory(&root))
         .or_else(|| configured_directory(&s.directory))
+        .or_else(|| configured_directory(&root))
         .unwrap_or_else(|| {
             let short: String = pid.chars().take(6).collect();
             std::path::Path::new(&s.directory)
@@ -7162,26 +7308,207 @@ async fn worktree_create_route(State(s): State<crate::AppState>, body: axum::bod
 async fn worktree_delete_route(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Upstream `worktree.remove` payload is a JSON body
+    // `{projectID, directory, force}` on DELETE (`Worktree.RemoveInput`);
+    // query params are accepted as a fallback for direct HTTP callers.
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    let pid = crate::query_one(&pairs, "projectID").unwrap_or_default();
-    let dir = crate::query_one(&pairs, "directory").unwrap_or_default();
-    let root = lock_worktree_inventory()
-        .get(&pid)
-        .and_then(|e| e.first())
-        .and_then(|x| x.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()));
-    if let Some(entries) = lock_worktree_inventory().get_mut(&pid) {
-        entries.retain(|e| e.get("directory").and_then(|v| v.as_str()) != Some(dir.as_str()));
+    let parsed = body_json(&body);
+    let pick = |key: &str| {
+        parsed
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string())
+            .or_else(|| crate::query_one(&pairs, key).filter(|v| !v.is_empty()))
+    };
+    let Some(pid) = pick("projectID") else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", "projectID is required", vec![("field", json!("projectID"))]),
+        )
+        .into_response();
+    };
+    let Some(dir) = pick("directory") else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", "directory is required", vec![("field", json!("directory"))]),
+        )
+        .into_response();
+    };
+    let force = parsed
+        .get("force")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| crate::query_one(&pairs, "force").is_some_and(|v| matches!(v.as_str(), "true" | "1")));
+    if !worktree_project_known(&s, &pid) {
+        return project_not_found(&pid);
     }
-    if let Some(root) = root {
-        if std::path::Path::new(&dir).exists() {
-            let _ = std::process::Command::new("git")
-                .args(["-C", &root, "worktree", "remove", "--force", &dir])
-                .output();
+    // Ownership: `directory` must be a saved row of this project carrying
+    // a strategy (upstream `ops.find` + `!stored?.strategy` →
+    // InvalidDirectoryError → 400 WorktreeError). Touch nothing otherwise.
+    let stored = lock_worktree_inventory().get(&pid).cloned().unwrap_or_default();
+    let strategy = stored
+        .iter()
+        .find(|e| e.get("directory").and_then(|v| v.as_str()) == Some(dir.as_str()))
+        .and_then(|e| e.get("strategy").and_then(|v| v.as_str()).map(|x| x.to_string()));
+    let Some(strategy) = strategy else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            worktree_error_body(&format!("Invalid worktree directory: {dir}")),
+        )
+        .into_response();
+    };
+    // Canonical (main) checkout: first strategy-less row, else the git
+    // main worktree owning the target. Upstream remove loads the project
+    // checkout (`load(row.worktree)`) before the strategy runs, which
+    // boots/registers that location — mirror via the location tracker
+    // (also on the dirty-reject path below).
+    let canonical = stored
+        .iter()
+        .find(|e| e.get("strategy").and_then(|v| v.as_str()).is_none())
+        .and_then(|e| e.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+        .or_else(|| git_main_worktree(&dir));
+    if let Some(main) = &canonical {
+        if std::path::Path::new(main).is_dir() {
+            crate::location_tracker::register(main);
         }
     }
-    let _ = &s;
-    StatusCode::NO_CONTENT.into_response()
+    let drop_row = |pid: &str, dir: &str| {
+        if let Some(entries) = lock_worktree_inventory().get_mut(pid) {
+            entries.retain(|e| e.get("directory").and_then(|v| v.as_str()) != Some(dir));
+        }
+    };
+    let target = std::path::Path::new(&dir);
+    // Non-git strategy rows (plugin strategies upstream; no JS plugin host
+    // here): dirty-check via git status when the target is a repo, then
+    // remove the directory recursively.
+    if strategy != "git" {
+        if !force && target.is_dir() && git_status_dirty(&dir) {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                worktree_error_body_force(&format!(
+                    "fatal: '{dir}' contains modified or untracked files, use --force to delete it"
+                )),
+            )
+            .into_response();
+        }
+        if target.exists() {
+            if let Err(e) = std::fs::remove_dir_all(target) {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    worktree_error_body(&format!("Failed to remove worktree directory: {e}")),
+                )
+                .into_response();
+            }
+        }
+        drop_row(&pid, &dir);
+        if let Some(main) = &canonical {
+            if std::path::Path::new(main).is_dir() {
+                let _ = std::process::Command::new("git").args(["-C", main, "worktree", "prune"]).output();
+                crate::location_tracker::register(main);
+            }
+        }
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    // Builtin git strategy (upstream `Git.worktree.remove`).
+    if !target.is_dir() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            worktree_error_body(&format!("Worktree directory unavailable: {dir}")),
+        )
+        .into_response();
+    }
+    let repo = canonical
+        .as_deref()
+        .filter(|main| std::path::Path::new(main).is_dir())
+        .map(|m| m.to_string())
+        .or_else(|| git_main_worktree(&dir));
+    // Without the project checkout (or a discoverable repository) git can
+    // neither check nor remove the worktree: like upstream `discard()`,
+    // only a forced removal deletes folder + row.
+    if repo.is_none() {
+        if !force {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                worktree_error_body_force(&format!("Cannot check {dir} for changes because its repository is missing")),
+            )
+            .into_response();
+        }
+        if let Err(e) = std::fs::remove_dir_all(target) {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                worktree_error_body(&format!("Failed to remove worktree directory: {e}")),
+            )
+            .into_response();
+        }
+        drop_row(&pid, &dir);
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let repo = repo.unwrap();
+    if !force && git_status_dirty(&dir) {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            worktree_error_body_force(&format!(
+                "fatal: '{dir}' contains modified or untracked files, use --force to delete it"
+            )),
+        )
+        .into_response();
+    }
+    let mut remove_args: Vec<String> = vec!["-C".to_string(), repo.clone(), "worktree".to_string(), "remove".to_string()];
+    if force {
+        remove_args.push("--force".to_string());
+    }
+    remove_args.push(dir.clone());
+    match std::process::Command::new("git").args(&remove_args).output() {
+        Ok(out) if out.status.success() => {
+            drop_row(&pid, &dir);
+            if std::path::Path::new(&repo).is_dir() {
+                crate::location_tracker::register(&repo);
+            }
+            if let Some(main) = &canonical {
+                if std::path::Path::new(main).is_dir() {
+                    crate::location_tracker::register(main);
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if force {
+                // Forced removal must delete the directory even when git
+                // refuses (e.g. stale registration): recursive delete +
+                // prune, then drop the row.
+                match std::fs::remove_dir_all(target) {
+                    Ok(()) => {
+                        git_worktree_prune(&repo);
+                        drop_row(&pid, &dir);
+                        if let Some(main) = &canonical {
+                            if std::path::Path::new(main).is_dir() {
+                                crate::location_tracker::register(main);
+                            }
+                        }
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    Err(e) => err_status(
+                        StatusCode::BAD_REQUEST,
+                        worktree_error_body(&format!("Failed to remove worktree directory: {e}")),
+                    ),
+                }
+            } else if stderr.contains("contains modified or untracked files") || stderr.contains("is dirty") {
+                err_status(StatusCode::BAD_REQUEST, worktree_error_body_force(&stderr))
+            } else {
+                err_status(
+                    StatusCode::BAD_REQUEST,
+                    worktree_error_body(if stderr.is_empty() { "git worktree remove failed" } else { &stderr }),
+                )
+            }
+        }
+        Err(e) => err_status(
+            StatusCode::BAD_REQUEST,
+            worktree_error_body(&format!("git worktree remove unavailable: {e}")),
+        ),
+    }
 }
 
 async fn worktree_refresh(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
@@ -7444,13 +7771,22 @@ async fn vcs_init(
     match std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).output() {
         Ok(out) if out.status.success() => {
             // Register the directory as a git project for /api/project.
-            let canon = std::fs::canonicalize(&dir).map(|p| p.display().to_string()).unwrap_or_else(|_| dir.clone());
+            let canon = std::fs::canonicalize(&dir)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| dir.clone());
             let hash = crate::storage::sha256_hex(canon.as_bytes());
             let pid = format!("proj_{}", &hash[..16.min(hash.len())]);
             let now = crate::types::now_ms();
             let mut projects = lock_projects();
-            let created0 = projects.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid.as_str())).and_then(|p| p.pointer("/time/created").cloned()).unwrap_or_else(|| json!(now));
-            if let Some(existing) = projects.iter_mut().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid.as_str())) {
+            let created0 = projects
+                .iter()
+                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid.as_str()))
+                .and_then(|p| p.pointer("/time/created").cloned())
+                .unwrap_or_else(|| json!(now));
+            if let Some(existing) = projects
+                .iter_mut()
+                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid.as_str()))
+            {
                 if let Some(obj) = existing.as_object_mut() {
                     obj.insert("vcs".to_string(), json!("git"));
                     obj.insert("directory".to_string(), json!(dir));
@@ -8313,10 +8649,16 @@ async fn mcp_resource_catalog(State(s): State<crate::AppState>) -> Json<Value> {
 }
 
 async fn rpc_call(axum::extract::Path((rpc_id, _method)): axum::extract::Path<(String, String)>) -> impl axum::response::IntoResponse {
-    // No plugin RPC registry: every id is unknown -> rpc.unavailable (core rpc.ts).
+    // Empty plugin RPC registry: no registration can have created an entry,
+    // so upstream's missing-entry check (core rpc.ts:112) fires for every id
+    // before the method check (:113-114). `rpc.method_not_found` requires a
+    // known id and `rpc.internal` requires a registered method whose
+    // handler/schema defects (rpc-handler-errors.test.ts:41-50 registers
+    // `broken` in-process); neither exists here, and no generic rule maps
+    // id/method names to a defect. handlers/rpc.ts omits `data` when unset.
     (
         axum::http::StatusCode::BAD_REQUEST,
-        Json(json!({"_tag": "RpcError", "type": "rpc.unavailable", "message": format!("RPC is unavailable: {rpc_id}"), "data": null})),
+        Json(json!({"_tag": "RpcError", "type": "rpc.unavailable", "message": format!("RPC is unavailable: {rpc_id}")})),
     )
 }
 
@@ -9891,6 +10233,52 @@ async fn artifact_view_bare(
         StatusCode::PERMANENT_REDIRECT,
         vec![("location".to_string(), format!("{}{suffix}", artifact_view_url(&id)))],
         Vec::new(),
+    )
+    .into_response()
+}
+
+async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |field: &str, message: &str| {
+        err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", message, vec![("field", json!(field))]),
+        )
+    };
+    let Some(model) = parsed.get("model").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) else {
+        return invalid("model", "model is required").into_response();
+    };
+    let transport = parsed.get("transport");
+    let ttype = transport.and_then(|t| t.get("type")).and_then(|v| v.as_str()).unwrap_or("");
+    if ttype != "webrtc" && ttype != "websocket" {
+        return invalid("transport", "transport type must be webrtc or websocket").into_response();
+    }
+    if model != "gpt-live-1" && model != "grok-voice-3.0" {
+        return invalid("model", "unknown voice model").into_response();
+    }
+    if model == "gpt-live-1" && ttype == "webrtc" {
+        let sdp = transport.and_then(|t| t.get("sdp")).and_then(|v| v.as_str()).unwrap_or("");
+        if sdp.is_empty() {
+            return invalid("transport.sdp", "sdp is required for webrtc transport").into_response();
+        }
+        let provider = crate::providers::go::GoProvider::from_env();
+        return match provider.voice_session_for(model, parsed.get("session"), sdp).await {
+            Ok(v) => {
+                let tr = v.get("transport").cloned().unwrap_or(v);
+                Json(located(&s.directory, json!({"transport": tr}))).into_response()
+            }
+            Err(e) => err_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::types::err_body("ServiceUnavailableError", &format!("voice session unavailable: {e}"), vec![("service", json!("voice"))]),
+            )
+            .into_response(),
+        };
+    }
+    // grok/xAI websocket and hosted websocket transports need provider
+    // credentials this server does not hold: upstream Unavailable (503).
+    err_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::types::err_body("ServiceUnavailableError", "voice transport unavailable", vec![("service", json!("voice"))]),
     )
     .into_response()
 }
@@ -11843,7 +12231,11 @@ async fn session_wait(State(s): State<crate::AppState>, Path(id): Path<String>) 
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn client_mcp_token(State(s): State<crate::AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn client_mcp_token(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     // Mirror persistent_connect_token: custom header (forces CORS preflight)
     // plus same-host/allowed Origin when Origin+Host present; absent Origin
     // (non-browser) passes the origin leg only.
@@ -11860,7 +12252,12 @@ async fn client_mcp_token(State(s): State<crate::AppState>, headers: HeaderMap) 
             crate::types::err_body("ForbiddenError", "Invalid client MCP connect token request", Vec::new()),
         );
     }
-    let ticket = s.pty_tickets.mint("client-mcp");
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let bound_name = crate::query_one(&pairs, "name").unwrap_or_else(|| "client-mcp".to_string());
+    let bound_loc = crate::query_one(&pairs, "location[directory]")
+        .or_else(|| header_str(&headers, "x-opencode-directory").map(|h| crate::percent_decode_or_raw(&h)))
+        .unwrap_or_else(|| s.directory.clone());
+    let ticket = s.pty_tickets.mint(&format!("{bound_name}@{bound_loc}"));
     Json(located(&s.directory, json!({"ticket": ticket, "expires_in": 300}))).into_response()
 }
 
@@ -11877,8 +12274,12 @@ async fn client_mcp_attach(
             return payload_error("invalid client MCP name").into_response();
         }
     }
+    let bound_name = crate::query_one(&pairs, "name").unwrap_or_else(|| "client-mcp".to_string());
+    let bound_loc = crate::query_one(&pairs, "location[directory]")
+        .or_else(|| header_str(req.headers(), "x-opencode-directory").map(|h| crate::percent_decode_or_raw(&h)))
+        .unwrap_or_else(|| s.directory.clone());
     let ticket_ok = crate::query_one(&pairs, "ticket")
-        .map(|t| s.pty_tickets.consume(&t, "client-mcp"))
+        .map(|t| s.pty_tickets.consume(&t, &format!("{bound_name}@{bound_loc}")))
         .unwrap_or(false);
     if !ticket_ok {
         return (
@@ -12136,7 +12537,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/flag", get(list_flags_out))
         .route("/api/experimental/migration/v1", get(migration_status))
         .route("/api/experimental/voice/models", get(voice_models))
-        .route("/api/experimental/voice/session", post(accept_empty))
+        .route("/api/experimental/voice/session", post(voice_session_handler))
         .route("/api/experimental/generate/text", post(generate_text_handler))
         .route("/api/experimental/generate", post(generate_text_handler))
         .route("/api/experimental/generate/image", post(generate_image_handler))
@@ -12256,6 +12657,7 @@ pub fn router() -> Router<crate::AppState> {
             "/api/integration/{integrationID}/connect/command/{attemptID}",
             get(integration_command_status).delete(integration_command_cancel),
         )
-        .route("/api/debug/location", get(debug_locations).delete(accept_empty))
+        .route("/api/debug/location", get(debug_locations).delete(debug_location_evict))
+        .route("/api/debug/location/evict", post(debug_location_evict).delete(debug_location_evict))
         .route("/api/debug/heap-dump", post(heap_dump))
 }

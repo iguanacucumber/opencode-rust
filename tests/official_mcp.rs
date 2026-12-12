@@ -8,15 +8,20 @@
 //! Only assertions the current Rust stubs can already meet are active:
 //! bare `/api/info` shape, the empty located `/api/mcp` and
 //! `/api/plugin` list shapes, the located `/api/mcp/resource` empty
-//! catalog, any-length experimental-MCP DELETE routing, and the
-//! MCP-App not-offered-tool 403. Everything needing a real MCP
+//! catalog, any-length experimental-MCP DELETE routing, the
+//! MCP-App not-offered-tool 403, and empty-registry
+//! `rpc.unavailable` for an unknown RPC id. Everything needing a real MCP
 //! registry, plugin RPC registry, a JS CodeMode runtime, auth beyond
-//! the password gate, a service-status
-//! state machine, or WebSocket MCP transport is `#[ignore]`d with a
-//! pointer to the upstream test and to the notes doc; HTTP-probeable
-//! ignored tests carry real bodies that fail at their documented
-//! first assertion, WS/in-process ones panic when run explicitly
-//! (`--ignored`) so they cannot pass vacuously.
+//! the password gate, or a service-status
+//! state machine is `#[ignore]`d with a
+//! pointer to the upstream test and to the notes doc; ignored
+//! tests carry real bodies that fail at their documented
+//! first assertion, in-process ones panic when run explicitly
+//! (`--ignored`) so they cannot pass vacuously. (Round14: client-MCP
+//! WebSocket transport landed in src r13 — attaches/reload-1012/1011
+//! are active real WS tests; single-use-name-binding and
+//! shutdown-while-attached remain ignored with verified first
+//! failures.)
 //!
 //! No external crates: spawns `CARGO_BIN_EXE_opencode-rust` and speaks
 //! HTTP/1.1 over raw `TcpStream`s, like `tests/conformance.rs`.
@@ -1022,43 +1027,278 @@ fn mcp_app_call_not_offered_tool_is_forbidden_403() {
     );
 }
 
-// ---- Ignored: upstream client-mcp.test.ts (all WebSocket transport) ----
+// ---- Minimal std-only WS client for client-MCP (round14) ----
+//
+// Copied/adapted from the `ws_*` helpers in tests/official_pty.rs:1153-1328
+// (this file previously had none). Byte-by-byte handshake reads never
+// consume past `\r\n\r\n`; frames are masked with a fixed key; `ws_recv_frame_cm`
+// returns raw payload bytes so close codes >255 (1011/1012) survive
+// (a lossy String would mangle the 0xf3/0xf4 second byte).
+
+const CM_WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+const CM_WS_MASK: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+
+/// WS handshake for `path` without asserting 101: returns
+/// `(stream, status, status_line)`. Non-101 responses are HTTP errors
+/// whose headers end at the same terminator (byte-by-byte read).
+fn ws_try_connect_cm(port: u16, path: &str) -> (TcpStream, u16, String) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap_or_else(|err| panic!("ws connect to {addr} failed: {err}"));
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("ws set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("ws set write timeout");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {CM_WS_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .unwrap_or_else(|err| panic!("ws handshake write for {path} failed: {err}"));
+    let mut raw: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(0) => panic!(
+                "ws handshake for {path}: EOF before end of headers, got: {}",
+                String::from_utf8_lossy(&raw)
+            ),
+            Ok(_) => raw.push(byte[0]),
+            Err(err) => panic!(
+                "ws handshake for {path} read failed: {err}; headers so far: {}",
+                String::from_utf8_lossy(&raw)
+            ),
+        }
+        assert!(raw.len() <= 64 * 1024, "ws handshake for {path}: headers exceed 64KiB");
+    }
+    let headers_text = String::from_utf8_lossy(&raw).into_owned();
+    let status_line = headers_text.lines().next().unwrap_or("").to_string();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("ws handshake for {path}: malformed status line {status_line:?}; headers: {headers_text}"));
+    (stream, status, status_line)
+}
+
+/// [`ws_try_connect_cm`] asserting the 101 upgrade.
+fn ws_connect_cm(port: u16, path: &str) -> TcpStream {
+    let (stream, status, status_line) = ws_try_connect_cm(port, path);
+    assert_eq!(status, 101, "ws handshake for {path}: expected 101, got {status_line:?}");
+    stream
+}
+
+fn ws_send_frame_cm(stream: &mut TcpStream, first_byte: u8, payload: &[u8]) {
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(first_byte);
+    let len = payload.len();
+    if len < 126 {
+        frame.push(0x80 | len as u8);
+    } else if len <= u16::MAX as usize {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&CM_WS_MASK);
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ CM_WS_MASK[i % 4]));
+    stream.write_all(&frame).unwrap_or_else(|err| panic!("ws send frame failed: {err}"));
+    stream.flush().expect("ws flush frame");
+}
+
+fn ws_send_text_cm(stream: &mut TcpStream, text: &str) {
+    ws_send_frame_cm(stream, 0x81, text.as_bytes());
+}
+
+fn ws_send_close_cm(stream: &mut TcpStream) {
+    ws_send_frame_cm(stream, 0x88, &[0x03, 0xe8]);
+}
+
+/// One server frame as `(opcode, raw payload)`, or `None` on EOF/timeout.
+fn ws_recv_frame_cm(stream: &mut TcpStream, timeout: Duration) -> Option<(u8, Vec<u8>)> {
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).ok()?;
+    let opcode = head[0] & 0x0f;
+    let masked = head[1] & 0x80 != 0;
+    let len = match head[1] & 0x7f {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as u64
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext)
+        }
+        low => low as u64,
+    };
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).ok()?;
+    }
+    let mut payload = vec![0u8; len as usize];
+    stream.read_exact(&mut payload).ok()?;
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    Some((opcode, payload))
+}
+
+/// Next text frame as String (asserts opcode 1).
+fn ws_recv_text_cm(stream: &mut TcpStream) -> String {
+    match ws_recv_frame_cm(stream, Duration::from_secs(5)) {
+        Some((1, payload)) => String::from_utf8_lossy(&payload).into_owned(),
+        other => panic!("expected ws text frame, got {other:?}"),
+    }
+}
+
+/// Frames until a close frame; returns its u16 code (panics on timeout/EOF).
+fn ws_recv_close_code_cm(stream: &mut TcpStream) -> u16 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "expected ws close frame within 5s");
+        match ws_recv_frame_cm(stream, deadline - Instant::now()) {
+            Some((8, payload)) => {
+                assert!(payload.len() >= 2, "ws close frame payload too short: {payload:?}");
+                return u16::from_be_bytes([payload[0], payload[1]]);
+            }
+            Some(_) => continue,
+            None => panic!("expected ws close frame, socket EOF/timeout first"),
+        }
+    }
+}
+
+/// Mint a client-MCP ticket for `name` (POST token route, preflight header).
+fn mint_client_mcp_ticket(port: u16, name: &str) -> String {
+    let path = format!("/api/experimental/client-mcp/token?name={}", percent_encode_component(name));
+    let (status, body) = http_post_with_header(port, &path, "{}", "x-opencode-ticket: 1");
+    assert_eq!(status, 200, "POST {path} mint ticket body: {body}");
+    let data_start = body.find("\"data\":{").expect("client-mcp token data object present");
+    let ticket = extract_string_field(&body[data_start..], "ticket");
+    assert!(!ticket.is_empty(), "client-mcp ticket must be non-empty: {body}");
+    ticket
+}
+
+/// Client-initiated initialize handshake (Rust `mcp_rpc_reply_state`
+/// direction): send initialize id=1, assert the echoed reply, then send
+/// `notifications/initialized`. Upstream is server-initiated (the client
+/// replies to the server's initialize); see test doc comments below.
+fn client_mcp_initialize_cm(stream: &mut TcpStream) {
+    ws_send_text_cm(
+        stream,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0.0"}}}"#,
+    );
+    let reply = ws_recv_text_cm(stream);
+    assert_contains(&reply, "\"id\":1", "client-mcp initialize reply id");
+    assert_contains(
+        &reply,
+        "\"protocolVersion\":\"2025-03-26\"",
+        "client-mcp initialize reply echoes protocolVersion",
+    );
+    ws_send_text_cm(stream, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+}
+
+/// tools/list round-trip (id=2); returns the reply text.
+fn client_mcp_tools_list_cm(stream: &mut TcpStream) -> String {
+    ws_send_text_cm(stream, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
+    let reply = ws_recv_text_cm(stream);
+    assert_contains(&reply, "\"id\":2", "client-mcp tools/list reply id");
+    reply
+}
+
+// ---- client-mcp.test.ts: round14 real WS bodies (flipped 3, ignored 2) ----
 
 /// client-mcp.test.ts:122-155 — client MCP over WS: initialize ->
 /// tools/list exposes [tui/open_terminal], registry gains
 /// `tui_open_terminal`, tools/call forwards _meta sessionID and returns
-/// content, socket close detaches tools + registry entry. Rust now
-/// has a ticket-gated WS upgrade at GET /api/experimental/client-mcp
-/// (`client_mcp_attach`, routes_misc.rs:9121-9146) but on a valid
-/// ticket it delegates the socket to the PTY bash handler
-/// (`pty_ws::ws_handler`, :9143) — there is no MCP JSON-RPC
-/// initialize/tools/list/tools/call transport or tool registry
-/// (handlers/mcp.ts:137-206), and this harness has no WS client.
-/// First failing assertion: a tools/list exchange over the socket
-/// (socket speaks PTY, not JSON-RPC).
+/// content, socket close detaches tools + registry entry.
+///
+/// Round14 adaptation (r13 src landed: `client_mcp_attach`
+/// routes_misc.rs:11867 -> `pty_ws::client_mcp_ws_handler`;
+/// `mcp_rpc_reply_state` pty_ws.rs:2469): the Rust peer is
+/// client-initiated JSON-RPC (upstream is server-initiated with the
+/// client hosting tools), and there is no client-tool registry behind
+/// tools/list (`mcp_rpc_reply` pty_ws.rs:2364 replies `"tools":[]`;
+/// tools/call falls through to -32601, pty_ws.rs:2465-2467). So this
+/// pins the transport slice that exists: minted ticket -> 101 ->
+/// initialize (id echo + protocolVersion echo) -> initialized ->
+/// tools/list reply -> client close ends the socket. The upstream
+/// registry/tools-call assertions (`tui_open_terminal`,
+/// `_meta["ai.opencode/sessionID"]` forwarding) remain unimplemented
+/// and are NOT pinned here; tighten when the registry lands.
 #[test]
-#[ignore = "pending: client-MCP WS delegates to PTY bash (routes_misc client_mcp_attach:9143), no MCP JSON-RPC initialize/tools/list/tools/call or tool registry; upstream client-mcp.test.ts:122-155; see docs/official-mcp-notes.md P3"]
 fn client_mcp_attaches_for_socket_lifetime() {
-    panic!(
-        "pending: implement MCP JSON-RPC over WS /api/experimental/client-mcp (socket currently PTY bash) with attach/detach tool registry (client-mcp.test.ts:122-155)"
+    let server = start_server();
+    let ticket = mint_client_mcp_ticket(server.port, "tui");
+    let dir = percent_encode_component(&server.directory.display().to_string());
+    let path = format!("/api/experimental/client-mcp?name=tui&ticket={ticket}&location%5Bdirectory%5D={dir}");
+    let mut stream = ws_connect_cm(server.port, &path);
+    client_mcp_initialize_cm(&mut stream);
+    let reply = client_mcp_tools_list_cm(&mut stream);
+    // Deviation pin (see doc): std reply is an empty catalog, not the
+    // upstream client-hosted [tui/open_terminal].
+    assert_contains(
+        &reply,
+        "\"tools\":[]",
+        "client-mcp tools/list empty catalog (no client-tool registry yet)",
     );
+    // Upstream: socket close detaches tools + registry entry. Rust's
+    // socket unregisters on exit (pty_ws.rs:2568); detachment is not
+    // HTTP-observable, so only the close itself is exercised.
+    ws_send_close_cm(&mut stream);
+    drop(stream);
 }
 
 /// client-mcp.test.ts:157-212 — POST /api/location/reload (204) closes
 /// the client socket with 1012, the client reconnects, and a fresh
 /// location re-attaches it (location retained while attached,
-/// isClosed/not-retained for the old lifecycle). The reload-204
-/// slice now passes (`location_reload`, main.rs:183-185, returns bare
-/// 204 — verified by probe), but that handler is a bare NO_CONTENT
-/// with no location lifecycle map and no client socket to close:
-/// first failing assertion is the socket event sequence
+/// isClosed/not-retained for the old lifecycle); events exactly
 /// ["attached","close 1012","attached"].
+///
+/// Round14 adaptation (r13 src: `location_reload` main.rs:223-226 calls
+/// `pty_ws::close_all_client_mcp(1012)`, socket registry pty_ws.rs:2386):
+/// attaches + initializes, POSTs reload (204), asserts the 1012 close
+/// frame, then re-attaches manually with a NEW single-use ticket
+/// (upstream's `connectClientMcp` auto-reconnects; this harness has no
+/// auto-reconnect client). The in-process lifecycle assertions
+/// (`has(ref)`, `isRetained`/`isClosed`, fresh-location identity,
+/// :186-205) are not HTTP-observable and are not pinned here.
 #[test]
-#[ignore = "pending: reload 204 slice passes (main.rs:183) but no location lifecycle/WS to close 1012+reattach; first failure: events [attached,close 1012,attached]; upstream client-mcp.test.ts:157-212; see docs/official-mcp-notes.md P2+P3"]
 fn client_mcp_reload_closes_1012_and_reattaches() {
-    panic!(
-        "pending: implement location lifecycle invalidation on reload (204 slice done), WS close 1012 + fresh-location reattach (client-mcp.test.ts:157-212)"
-    );
+    let server = start_server();
+    let dir = percent_encode_component(&server.directory.display().to_string());
+    let attach = |ticket: &str| -> TcpStream {
+        let path = format!("/api/experimental/client-mcp?name=tui&ticket={ticket}&location%5Bdirectory%5D={dir}");
+        ws_connect_cm(server.port, &path)
+    };
+
+    let ticket = mint_client_mcp_ticket(server.port, "tui");
+    let mut stream = attach(&ticket);
+    client_mcp_initialize_cm(&mut stream);
+    let reply = client_mcp_tools_list_cm(&mut stream);
+    assert_contains(&reply, "\"tools\":[]", "client-mcp attached (tools/list answered) before reload");
+
+    let (status, body) = http_post(server.port, "/api/location/reload", "{}");
+    assert_eq!(status, 204, "POST /api/location/reload body: {body}");
+    let code = ws_recv_close_code_cm(&mut stream);
+    assert_eq!(code, 1012, "reload must close client-MCP socket with 1012 (service restart)");
+    drop(stream);
+
+    // Reattach on a fresh ticket (the first was consumed at upgrade).
+    let ticket = mint_client_mcp_ticket(server.port, "tui");
+    let mut stream = attach(&ticket);
+    client_mcp_initialize_cm(&mut stream);
+    let reply = client_mcp_tools_list_cm(&mut stream);
+    assert_contains(&reply, "\"tools\":[]", "client-mcp re-attached after reload (tools/list answered)");
+    ws_send_close_cm(&mut stream);
 }
 
 /// client-mcp.test.ts:214-267 — single-use ticket flow: minting
@@ -1067,23 +1307,65 @@ fn client_mcp_reload_closes_1012_and_reattaches() {
 /// unauthenticated WS never opens; ticket for another name never
 /// opens; token for another directory fetched over HTTP is 403;
 /// fresh ticket opens and attaches; reused ticket never opens.
-/// Rust now mints/consumes tickets (`client_mcp_token` /
-/// `client_mcp_attach`, routes_misc.rs): mint requires
-/// `x-opencode-ticket: 1` plus same-host/allowed Origin when present,
-/// mirroring `persistent_connect_token` (round12) — the first
-/// assertion below (mint without header -> 403) now passes. Tickets
-/// are still bound only to the "client-mcp" label, not name/directory,
-/// and the WS attach legs need a WS client + JSON-RPC transport.
+/// (Upstream asserts `state.open == false` via WS events; here a
+/// non-101 handshake status is the black-box equivalent.)
+///
+/// Round14 real body, STILL IGNORED. Verified vs current binary by
+/// probe (2026-12-12): mint-without-header leg 403 ✓, unauthenticated
+/// WS 403 (never 101) ✓, then FIRST FAILURE at the mismatched-name
+/// leg: a ticket minted for `web` upgrades 101 for name `other`
+/// (expected: never opens) — Rust tickets are bound only to the
+/// literal `"client-mcp"` label (`client_mcp_token` mint
+/// routes_misc.rs:11863, `consume(&t, "client-mcp")` :11881), not to
+/// name/directory. Later legs also diverge today (probe): the
+/// other-directory GET answers 400 (WS-upgrade error, ticket consumed)
+/// not 403; the fresh-ticket leg opens ✓ and reused ticket is 403
+/// never-open ✓, but upstream's "tools contain server web" assertion
+/// (:251-255) has no Rust equivalent (tools/list is `[]`, no
+/// registry). Fix: bind tickets to name+directory at mint/consume.
 #[test]
-#[ignore = "pending: mint guard slice passes (403 without x-opencode-ticket: 1, client_mcp_token mirrors persistent_connect_token) but tickets bound only to client-mcp label, no name/directory consumption or WS JSON-RPC; first failure: panic after 403 assert (unauth WS never opens); upstream client-mcp.test.ts:214-267; see docs/official-mcp-notes.md P3"]
+#[ignore = "pending: verified first failure at mismatched-name leg (ticket for web upgrades 101 as other; tickets bound only to client-mcp label routes_misc.rs:11863,11881, not name/directory); mint-403 + unauth-never-opens + fresh-opens + reuse-403 legs verified via probe; other-directory leg also diverges (400 not 403); upstream client-mcp.test.ts:214-267"]
 fn client_mcp_single_use_ticket_flow() {
     let server = start_server();
-    let (status, body) = http_post(server.port, "/api/experimental/client-mcp/token?name=tui", "{}");
+    let (status, body) = http_post(server.port, "/api/experimental/client-mcp/token?name=web", "{}");
     assert_eq!(
         status, 403,
         "POST /api/experimental/client-mcp/token without x-opencode-ticket header must be 403 body: {body}"
     );
-    panic!("pending: name/directory-bound single-use ticket consumption + WS auth (client-mcp.test.ts:214-267)");
+
+    // Unauthenticated WS never opens (Rust: 403 handshake, no upgrade).
+    let (_s, status, line) = ws_try_connect_cm(server.port, "/api/experimental/client-mcp?name=web");
+    assert_ne!(status, 101, "unauthenticated client-MCP WS must never open, got {line}");
+
+    // Ticket minted for `web` presented as `other` must never open.
+    // FIRST FAILURE today (see doc): upgrades 101.
+    let ticket = mint_client_mcp_ticket(server.port, "web");
+    let (mismatched, status, line) = ws_try_connect_cm(server.port, &format!("/api/experimental/client-mcp?name=other&ticket={ticket}"));
+    assert_ne!(status, 101, "ticket minted for web must not open as other, got {line}");
+    drop(mismatched);
+
+    // Ticket presented for another directory over HTTP -> 403.
+    let ticket = mint_client_mcp_ticket(server.port, "web");
+    let other_dir = format!("{}/other", server.directory.display());
+    let path = format!(
+        "/api/experimental/client-mcp?name=web&ticket={ticket}&location[directory]={}",
+        percent_encode_component(&other_dir)
+    );
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 403, "GET {path} other-directory ticket body: {body}");
+
+    // Fresh ticket opens and attaches (initialize handshake; the
+    // upstream tools-registry assertion has no Rust equivalent yet).
+    let fresh = mint_client_mcp_ticket(server.port, "web");
+    let mut stream = ws_connect_cm(server.port, &format!("/api/experimental/client-mcp?name=web&ticket={fresh}"));
+    client_mcp_initialize_cm(&mut stream);
+
+    // Reused ticket never opens.
+    let (reused, status, line) = ws_try_connect_cm(server.port, &format!("/api/experimental/client-mcp?name=web&ticket={fresh}"));
+    assert_ne!(status, 101, "reused single-use ticket must never open, got {line}");
+    drop(reused);
+
+    ws_send_close_cm(&mut stream);
 }
 
 /// client-mcp.test.ts:269-284 — invalid client name: HTTP GET with
@@ -1106,27 +1388,75 @@ fn client_mcp_rejects_invalid_name() {
 /// client-mcp.test.ts:286-314 — client replies to initialize with
 /// JSON-RPC error {code:-32603,message:"not today"}; server closes
 /// the socket with code 1011 (handlers/mcp.ts:181-189 attach-failed
-/// close, deliberately not a normal close). Rust's WS route delegates
-/// to the PTY bash handler (routes_misc.rs:9143), so no initialize
-/// handshake exists to reject. First failing assertion: close code
-/// 1011 after JSON-RPC initialize error.
+/// close, deliberately not a normal close).
+///
+/// Round14 adaptation (r13 src: `mcp_rpc_reply_state` pty_ws.rs:2469):
+/// upstream's initialize is server-initiated (server sends initialize,
+/// client replies with the error, server closes 1011); the Rust peer
+/// is client-initiated and has no server->client initialize to reject,
+/// so the same wire shape arrives as the client's first frame: a
+/// JSON-RPC error response before initialize, which Rust maps to the
+/// same 1011 attach-failed close (pty_ws.rs:2475-2476). Verified by
+/// probe: close frame 1011 "client-mcp attach failed". (Invalid
+/// initialize without protocolVersion and tools/list before
+/// initialize close 1011 too, pty_ws.rs:2486-2492 — same code path.)
 #[test]
-#[ignore = "pending: WS socket is PTY bash not MCP JSON-RPC, no initialize handshake/1011 attach-failure close; upstream client-mcp.test.ts:286-314; see docs/official-mcp-notes.md P3"]
 fn client_mcp_initialize_rejected_closes_1011() {
-    panic!("pending: implement MCP WS attach so initialize rejection closes socket with 1011 (client-mcp.test.ts:286-314)");
+    let server = start_server();
+    let ticket = mint_client_mcp_ticket(server.port, "tui");
+    let path = format!("/api/experimental/client-mcp?name=tui&ticket={ticket}");
+    let mut stream = ws_connect_cm(server.port, &path);
+    // Upstream :298-300 rejection payload, sent pre-initialize here.
+    ws_send_text_cm(
+        &mut stream,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"not today"}}"#,
+    );
+    let code = ws_recv_close_code_cm(&mut stream);
+    assert_eq!(
+        code, 1011,
+        "initialize rejection must close client-MCP socket with 1011 (attach failed)"
+    );
 }
 
 /// client-mcp.test.ts:316-348 — server/scope shutdown completes (Some
 /// within 5s timeout) while a client is attached, then the client
 /// socket closes. Needs scoped WS attachment that is torn down by
 /// server shutdown (handlers/mcp.ts:174-204 forkScoped/runPtySocket).
-/// Rust's WS route is a PTY upgrade (routes_misc.rs:9143) with no MCP
-/// attach scope. First failing assertion: client-initialized state,
-/// then scope close Some within 5s.
+///
+/// Round14 real body, STILL IGNORED. There is no graceful
+/// server-shutdown HTTP endpoint in Rust (grep: no shutdown route in
+/// main.rs/routes_misc.rs besides persistent-pty), and the candidate
+/// trigger from the round brief, POST
+/// /api/experimental/persistent-pty/shutdown (`persistent_shutdown`
+/// routes_misc.rs:6110), does NOT close client-MCP sockets — verified
+/// by probe 2026-12-12: 204, attached socket stays open (no frame
+/// within 3s). The only `close_all_client_mcp` caller is location
+/// reload (main.rs:224). A process-kill black-box leg would only pin
+/// "TCP dies with the process", not upstream's scoped graceful
+/// shutdown completing within 5s, so it is not used. FIRST FAILURE
+/// (verified): no close frame within 5s of persistent shutdown.
+/// Fix: wire a shutdown path (endpoint or scope teardown) to
+/// `close_all_client_mcp` and flip this test to that trigger.
 #[test]
-#[ignore = "pending: no scoped MCP WS attachment (socket is PTY bash, routes_misc:9143) to tear down on shutdown; upstream client-mcp.test.ts:316-348; see docs/official-mcp-notes.md P3"]
+#[ignore = "pending: no graceful server-shutdown endpoint; POST /api/experimental/persistent-pty/shutdown verified 204 but leaves attached client-MCP socket open (probe: no frame in 3s), only close_all_client_mcp caller is reload main.rs:224; first failure: no close frame within 5s of shutdown; upstream client-mcp.test.ts:316-348"]
 fn client_mcp_server_shutdown_while_attached() {
-    panic!("pending: implement server shutdown closing attached client-MCP sockets without hanging (client-mcp.test.ts:316-348)");
+    let server = start_server();
+    let ticket = mint_client_mcp_ticket(server.port, "tui");
+    let path = format!("/api/experimental/client-mcp?name=tui&ticket={ticket}");
+    let mut stream = ws_connect_cm(server.port, &path);
+    client_mcp_initialize_cm(&mut stream);
+
+    let (status, body) = http_post(server.port, "/api/experimental/persistent-pty/shutdown", "{}");
+    assert_eq!(status, 204, "POST /api/experimental/persistent-pty/shutdown body: {body}");
+
+    // Upstream: scope close completes within 5s, then socket closes.
+    // FIRST FAILURE today (see doc): shutdown never closes the socket.
+    let frame = ws_recv_frame_cm(&mut stream, Duration::from_secs(5));
+    assert!(
+        matches!(frame, Some((8, _))),
+        "shutdown while attached must close the client socket with a close frame within 5s, got {frame:?}"
+    );
+    ws_send_close_cm(&mut stream);
 }
 
 // ---- Active (HTTP transport): upstream codemode-api.test.ts ----
@@ -1225,20 +1555,55 @@ fn codemode_opencode_scheme_self_router_with_credential() {
     );
 }
 
+// ---- Active (HTTP transport): unknown rpcID, empty registry ----
+
+/// Derived from upstream dispatch (core/src/rpc.ts:110-114): unknown
+/// rpcID -> RpcError 400 rpc.unavailable "RPC is unavailable: {rpcID}"
+/// (handlers/rpc.ts:14-21). Rust has no plugin RPC registry, so every
+/// id is unknown and the missing-entry check fires before the method
+/// check — this leg is honestly assertable today (`rpc_call`,
+/// routes_misc.rs). The known-id/unknown-method leg needs a registered
+/// id and stays ignored below (`rpc_unknown_id_or_method_error_shape`).
+#[test]
+fn rpc_unknown_id_error_shape() {
+    let server = start_server();
+    let (status, body) = http_post(server.port, "/api/rpc/nope/method", r#"{"input":"hello"}"#);
+    assert_eq!(status, 400, "POST /api/rpc/nope/method body: {body}");
+    assert_contains(&body, "\"_tag\":\"RpcError\"", "rpc unknown id tag");
+    assert_contains(&body, "\"type\":\"rpc.unavailable\"", "rpc unknown id type");
+    assert_contains(
+        &body,
+        "\"message\":\"RPC is unavailable: nope\"",
+        "rpc unknown id message (dynamic rpcID)",
+    );
+    // Generic-rule guard: the message follows any unknown id, not just "nope".
+    let (status, body) = http_post(server.port, "/api/rpc/anything/whatever", r#"{"input":"hello"}"#);
+    assert_eq!(status, 400, "POST /api/rpc/anything/whatever body: {body}");
+    assert_contains(&body, "\"type\":\"rpc.unavailable\"", "rpc unknown id type (generic)");
+    assert_contains(
+        &body,
+        "\"message\":\"RPC is unavailable: anything\"",
+        "rpc unknown id message (generic rpcID)",
+    );
+}
+
 // ---- Ignored: upstream rpc-handler-errors.test.ts (+ unknown method) ----
 
 /// rpc-handler-errors.test.ts:28-76 (method="handler") — a plugin RPC
 /// handler that dies with Error("private handler detail") must return
 /// HTTP 500 exactly {_tag:"RpcInternalError", type:"rpc.internal",
 /// message:"RPC call failed"} and must not leak the defect text.
-/// Rust now registers POST /api/rpc/{rpcID}/{method} but `rpc_call`
-/// (routes_misc.rs:6751-6756) is a stub ignoring id/method/body that
-/// always returns 400 RpcError rpc.unavailable — there is no plugin
-/// RPC registry/dispatch (handlers/rpc.ts:23-28 catchDefect mapping).
-/// Real body below fails at its first assertion (verified by probe:
-/// status 400, expected 500).
+/// Upstream registers Broken in-process first
+/// (`sdk.register(define(... ctx.rpc.register(Broken, handler dies)))`,
+/// rpc-handler-errors.test.ts:40-56); Rust has no plugin RPC
+/// registration surface, so `broken` is an unknown id and `rpc_call`
+/// (routes_misc.rs) correctly returns 400 rpc.unavailable for it —
+/// no generic upstream rule maps id `broken` or method `handler` to a
+/// defect (core rpc.ts catchDefect only wraps a registered handler).
+/// Real body below fails at its first assertion (probe vs existing
+/// binary: status 400, expected 500). Structural, not a stub fix.
 #[test]
-#[ignore = "pending: rpc_call stub 400 rpc.unavailable for all ids, no plugin RPC registry/dispatch; first failure: status 400 != 500; upstream rpc-handler-errors.test.ts:28-76; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: no plugin RPC registry to register defect handler broken/handler (upstream rpc-handler-errors.test.ts:41-50 registers it in-process); rpc_call empty-registry 400 rpc.unavailable is correct for unregistered id; first failure: status 400 != 500; see docs/official-mcp-notes.md P1"]
 fn rpc_handler_defect_is_500_without_leaking_detail() {
     let server = start_server();
     let (status, body) = http_post(server.port, "/api/rpc/broken/handler", r#"{"input":"hello"}"#);
@@ -1253,12 +1618,14 @@ fn rpc_handler_defect_is_500_without_leaking_detail() {
 /// when the Schema.String input filter itself throws
 /// Error("private schema detail"); the throw escapes parsing as a
 /// defect, so the generic internal error (not rpc.invalid_input)
-/// is returned and nothing leaks. Same rpc_call stub as the handler
-/// case (routes_misc.rs:6751-6756): always 400 rpc.unavailable, no
-/// registry, no input-schema evaluation. Real body below fails at
-/// its first assertion (verified by probe: status 400, expected 500).
+/// is returned and nothing leaks. Upstream `broken/schema` only
+/// defects because Broken was registered in-process with that
+/// throwing filter (:16-23,41-50); Rust has no registry and no
+/// input-schema evaluation, so `broken` is unknown -> 400
+/// rpc.unavailable (probe vs existing binary), and no generic rule
+/// maps method `schema` to a defect. Structural remainder.
 #[test]
-#[ignore = "pending: rpc_call stub 400 rpc.unavailable, no plugin RPC registry/input-schema evaluation; first failure: status 400 != 500; upstream rpc-handler-errors.test.ts:28-76; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: no plugin RPC registry/input-schema evaluation to register throwing broken/schema filter (upstream rpc-handler-errors.test.ts:16-23,41-50); first failure: status 400 != 500; see docs/official-mcp-notes.md P1"]
 fn rpc_schema_defect_is_500_without_leaking_detail() {
     let server = start_server();
     let (status, body) = http_post(server.port, "/api/rpc/broken/schema", r#"{"input":"hello"}"#);
@@ -1279,13 +1646,16 @@ fn rpc_schema_defect_is_500_without_leaking_detail() {
 /// defect shape above. Rust's rpc_call (routes_misc.rs) has no plugin
 /// RPC registry, so every id is unknown: round12 made the message
 /// dynamic "RPC is unavailable: {rpcID}" (rpcID, not method) — the
-/// unknown-id half below now passes. First failure is the second
+/// unknown-id half below passes and is extracted as the active
+/// `rpc_unknown_id_error_shape` above. First failure is the second
 /// leg: "broken" is a known id only when a plugin registered it
-/// (upstream rpc-handler-errors.test.ts registers Broken handler/
-/// schema methods); with no registry Rust cannot honestly return
-/// rpc.method_not_found for it.
+/// (upstream rpc-handler-errors.test.ts registers Broken with
+/// handler/schema methods, :12-26,41-50 — `nope` is not among them);
+/// with no registry the missing-entry check (core rpc.ts:112)
+/// correctly precedes the method check (:113-114), so Rust cannot
+/// honestly return rpc.method_not_found for broken/nope. Structural.
 #[test]
-#[ignore = "pending: unknown-id leg passes (message RPC is unavailable: {rpcID}) but no plugin RPC registry knows id broken, so no rpc.method_not_found differentiation; first failure: broken/nope type rpc.unavailable != rpc.method_not_found; derived core/rpc.ts:111-114 + handlers/rpc.ts:14-21; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: unknown-id leg extracted active (rpc_unknown_id_error_shape) but no plugin RPC registry knows id broken, so no rpc.method_not_found differentiation; first failure: broken/nope type rpc.unavailable != rpc.method_not_found; derived core/rpc.ts:110-114 + handlers/rpc.ts:14-21; see docs/official-mcp-notes.md P1"]
 fn rpc_unknown_id_or_method_error_shape() {
     let server = start_server();
     let (status, body) = http_post(server.port, "/api/rpc/nope/method", r#"{"input":"hello"}"#);

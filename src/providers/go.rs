@@ -40,6 +40,13 @@ const OPENAI_SPEECH_PATH: &str = "/openai/v1/audio/speech";
 const OPENAI_EMBEDDINGS_PATH: &str = "/openai/v1/embeddings";
 /// SystemOne decisions path, relative to [`inference_root`].
 const SYSTEMONE_DECISIONS_PATH: &str = "/systemone/v1/systemone";
+/// Hosted GPT-Live sessions path, relative to the Zen inference root
+/// (`https://opencode.ai/inference`) — see [`voice_live_sessions_url`].
+const OPENAI_LIVE_SESSIONS_PATH: &str = "/openai/v1/live/sessions";
+/// Hosted GPT-Live model started by [`GoProvider::voice_session`]. This
+/// is the only voice model upstream lists for the `opencode` (hosted)
+/// provider (engine `openai-live`, transport `webrtc`).
+pub const VOICE_LIVE_MODEL: &str = "gpt-live-1";
 
 /// Body keys owned by [`build_body`]; values for these in
 /// `model.settings` never override the constructed request.
@@ -717,6 +724,40 @@ pub fn build_systemone_body(model: &str, state: &str, questions: &Value) -> Valu
     json!({ "model": model, "state": state, "questions": questions })
 }
 
+/// Full hosted GPT-Live sessions URL for a configured `base_url`:
+/// [`inference_root`] with a trailing `/go` stripped, plus
+/// [`OPENAI_LIVE_SESSIONS_PATH`]. Upstream starts hosted GPT-Live on
+/// the Zen inference host (`https://opencode.ai/inference/openai/v1/live/sessions`),
+/// not under the Go inference root, so the default Go base
+/// (`https://opencode.ai/inference/go/openai/v1`) maps there too; a Zen
+/// base and a bare fake-server base (`http://127.0.0.1:{port}/openai/v1`
+/// in tests) pass through the same derivation unchanged.
+#[must_use]
+pub fn voice_live_sessions_url(base_url: &str) -> String {
+    let root = inference_root(base_url);
+    let root = root.strip_suffix("/go").unwrap_or(&root);
+    format!("{root}{OPENAI_LIVE_SESSIONS_PATH}")
+}
+
+/// Pure: build the hosted GPT-Live session request body for one SDP
+/// offer — `{session, transport}`, where `session` is the caller's
+/// session object (a non-object or missing value starts from `{}`)
+/// with `model` forced in, following upstream's
+/// `{...session, model}` construction, and `transport` is
+/// `{type: "webrtc", sdp}`.
+#[must_use]
+pub fn build_voice_session_body(model: &str, session: Option<&Value>, sdp: &str) -> Value {
+    let mut session_obj = match session {
+        Some(Value::Object(map)) => map.clone(),
+        _ => Map::new(),
+    };
+    session_obj.insert("model".to_owned(), Value::String(model.to_owned()));
+    json!({
+        "session": Value::Object(session_obj),
+        "transport": { "type": "webrtc", "sdp": sdp },
+    })
+}
+
 pub struct GoProvider {
     pub client: reqwest::Client,
     pub api_key: Option<String>,
@@ -955,6 +996,53 @@ impl GoProvider {
             .json()
             .await
             .context("opencode-go systemone decisions response was not valid JSON")
+    }
+
+    /// `POST` one WebRTC SDP offer to the hosted GPT-Live sessions
+    /// endpoint ([`voice_live_sessions_url`]) and return the decoded
+    /// reply verbatim (its `transport.sdp` is the SDP answer). This is
+    /// the simple form for [`VOICE_LIVE_MODEL`] with an empty session;
+    /// see [`GoProvider::voice_session_for`] for caller-supplied
+    /// model/session values.
+    ///
+    /// Headers come from [`GoProvider::request_headers`] (`Bearer`,
+    /// `User-Agent`, optional `x-opencode-org-id`), matching upstream's
+    /// hosted-session access (a Console API key or sign-in access
+    /// token, plus the workspace org header when one is configured).
+    ///
+    /// # Errors
+    /// Fails if no API key is configured, `model`/`sdp` is empty, the
+    /// request fails, the status is not successful, or the body is
+    /// not valid JSON. Errors never contain the API key.
+    pub async fn voice_session(&self, sdp: &str) -> anyhow::Result<Value> {
+        self.voice_session_for(VOICE_LIVE_MODEL, None, sdp).await
+    }
+
+    /// [`GoProvider::voice_session`] with an explicit `model` and
+    /// optional `session` object (merged per
+    /// [`build_voice_session_body`]).
+    ///
+    /// # Errors
+    /// Same as [`GoProvider::voice_session`].
+    pub async fn voice_session_for(&self, model: &str, session: Option<&Value>, sdp: &str) -> anyhow::Result<Value> {
+        self.ensure_api_key()?;
+        if model.trim().is_empty() {
+            anyhow::bail!("opencode-go voice session: model is empty");
+        }
+        if sdp.trim().is_empty() {
+            anyhow::bail!("opencode-go voice session: sdp offer is empty");
+        }
+        let url = voice_live_sessions_url(&self.base_url);
+        let body = build_voice_session_body(model, session, sdp);
+        let response = Self::checked_response(
+            apply_headers(self.client.post(&url), &self.request_headers()).json(&body),
+            "voice session",
+        )
+        .await?;
+        response
+            .json()
+            .await
+            .context("opencode-go voice session response was not valid JSON")
     }
 }
 
@@ -2803,6 +2891,112 @@ mod tests {
         assert!(truncated.ends_with('…'), "truncated body: {truncated}");
         // No session header is sent on the error path either.
         assert_eq!(server.captured_header("x-opencode-session"), None);
+    }
+
+    #[test]
+    fn voice_live_sessions_url_rewrites_go_root_onto_zen_hosted_path() {
+        // Upstream hosted GPT-Live lives on the Zen inference host, not
+        // under the Go inference root.
+        assert_eq!(
+            voice_live_sessions_url("https://opencode.ai/inference/go/openai/v1"),
+            "https://opencode.ai/inference/openai/v1/live/sessions"
+        );
+        assert_eq!(
+            voice_live_sessions_url("https://opencode.ai/inference/openai/v1"),
+            "https://opencode.ai/inference/openai/v1/live/sessions"
+        );
+        assert_eq!(
+            voice_live_sessions_url("http://127.0.0.1:9/openai/v1/"),
+            "http://127.0.0.1:9/openai/v1/live/sessions"
+        );
+    }
+
+    #[test]
+    fn build_voice_session_body_forces_model_into_session_object() {
+        let body = build_voice_session_body("gpt-live-1", Some(&json!({ "voice": "marin", "model": "stale" })), "v=0");
+        assert_eq!(
+            body,
+            json!({
+                "session": { "voice": "marin", "model": "gpt-live-1" },
+                "transport": { "type": "webrtc", "sdp": "v=0" },
+            })
+        );
+        // A missing/non-object session starts from just the model.
+        let non_object = json!("nope");
+        for session in [None, Some(&non_object)] {
+            assert_eq!(
+                build_voice_session_body("gpt-live-1", session, "v=0")["session"],
+                json!({ "model": "gpt-live-1" })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_session_posts_sdp_offer_and_returns_answer_passthrough() {
+        let reply = json!({
+            "session": { "id": "sess_1" },
+            "transport": { "type": "webrtc", "sdp": "v=0\r\no=answer\r\n" },
+        });
+        let server = spawn_fake_server(200, "OK", reply.to_string());
+        let mut provider = GoProvider::new(Some("test-key-voice".into()), server.base_url.clone());
+        provider.org_id = Some("org_voice".into());
+
+        let value = tokio::time::timeout(Duration::from_secs(2), provider.voice_session("v=0 offer"))
+            .await
+            .expect("voice_session timed out")
+            .expect("voice_session succeeds");
+
+        assert_eq!(value, reply);
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /openai/v1/live/sessions"), "request: {captured}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer test-key-voice"));
+        assert_eq!(server.captured_header("x-opencode-org-id").as_deref(), Some("org_voice"));
+        assert_eq!(server.captured_header("x-opencode-session"), None);
+        assert_eq!(
+            server.captured_body(),
+            build_voice_session_body(VOICE_LIVE_MODEL, None, "v=0 offer")
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_session_403_surfaces_status_without_leaking_key() {
+        let server = spawn_fake_server(
+            403,
+            "Forbidden",
+            json!({ "error": { "type": "permission_error", "message": "no live access" } }).to_string(),
+        );
+        let secret = "test-key-voice-live-do-not-leak";
+        let provider = GoProvider::new(Some(secret.to_owned()), server.base_url.clone());
+
+        let err = tokio::time::timeout(Duration::from_secs(2), provider.voice_session("v=0 offer"))
+            .await
+            .expect("voice_session timed out")
+            .expect_err("403 must fail");
+        let message = format!("{err:#}");
+
+        assert!(message.contains("403"), "error: {message}");
+        assert!(message.contains("permission_error"), "error: {message}");
+        assert!(!message.contains(secret), "error leaked key: {message}");
+        assert!(!message.contains("Bearer"), "error leaked auth: {message}");
+        // The key really was sent, so the leak assertions above bite.
+        let expected_auth = format!("Bearer {secret}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some(expected_auth.as_str()));
+    }
+
+    #[tokio::test]
+    async fn voice_session_rejects_empty_inputs_and_missing_key_before_request() {
+        let provider = GoProvider::new(Some("test-key-voice-empty".into()), "http://127.0.0.1:9/openai/v1");
+        let err = provider.voice_session("  ").await.expect_err("empty sdp must fail");
+        assert!(format!("{err:#}").contains("sdp offer is empty"), "error: {err:#}");
+        let err = provider
+            .voice_session_for(" ", None, "v=0")
+            .await
+            .expect_err("empty model must fail");
+        assert!(format!("{err:#}").contains("model is empty"), "error: {err:#}");
+
+        let no_key = GoProvider::new(None, "http://127.0.0.1:9/openai/v1");
+        let err = no_key.voice_session("v=0").await.expect_err("missing key must fail");
+        assert_eq!(format!("{err:#}"), "OPENCODE_API_KEY not set");
     }
 }
 

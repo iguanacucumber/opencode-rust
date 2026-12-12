@@ -856,6 +856,8 @@ impl Db {
              CREATE TABLE IF NOT EXISTS blob_refs (
                blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));
              CREATE TABLE IF NOT EXISTS automations (
+               id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);
+             CREATE TABLE IF NOT EXISTS pty_state (
                id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
         )?;
         // DBs created before `archived` existed: add the column (no-op if present).
@@ -898,7 +900,8 @@ impl Db {
              CREATE TABLE blobs (hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
              CREATE TABLE blob_catalog (id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT, name TEXT, session_id TEXT, type TEXT, updated INTEGER);
              CREATE TABLE blob_refs (blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));
-             CREATE TABLE automations (id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
+             CREATE TABLE automations (id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);
+             CREATE TABLE pty_state (id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
         )?;
         // Fresh schema above already carries the r10 columns; the guarded
         // ALTERs are a no-op here but keep one migration path for both.
@@ -1894,6 +1897,77 @@ impl Db {
     pub fn delete_automation(&self, id: &str) -> anyhow::Result<bool> {
         let c = self.conn.lock().unwrap();
         let n = c.execute("DELETE FROM automations WHERE id = ?1", [id])?;
+        Ok(n > 0)
+    }
+
+    /// Insert (or update) the durable state of one persistent PTY under
+    /// `id` (non-empty), replacing any prior row for that id — one
+    /// singleton row per pty id. `data` is stored verbatim as JSON,
+    /// uninterpreted: callers pass a `pty_ws::PersistentPtyHub::export_state`
+    /// row (keys `id`, `session_id`/`sessionID`, `cols`, `rows`, `title`,
+    /// `checkpoint`, `buffer` (base64), `cmd`, `cwd`, `head`, `tail`,
+    /// `pid`, `created_ms`, `controller`), and `import_state` is the only
+    /// interpreter (it
+    /// skips rows with an undecodable `buffer`). The `updated` column is
+    /// storage bookkeeping stamped with `now_ms()`; it is never injected
+    /// into the returned Value. `ON CONFLICT DO UPDATE` (not
+    /// `INSERT OR REPLACE`) keeps the row's `rowid`, so
+    /// `list_pty_states` insertion order is stable across updates.
+    ///
+    /// Isolation (upstream `persistent-pty.test.ts:490`): rows here are a
+    /// dormant store only. A second server opening the same DB must NOT
+    /// list or serve these terminals from the table — registrations stay
+    /// in-process — and a row reaches a live hub only when the explicit
+    /// handoff path reads it and calls `import_state`. Callers must not
+    /// auto-load this table at startup; when the handed-off registration
+    /// is gone (`:571`), a fresh server simply boots empty.
+    pub fn put_pty_state(&self, id: &str, data: &Value) -> anyhow::Result<()> {
+        if id.is_empty() {
+            return Err(anyhow::anyhow!("pty state missing string `id`"));
+        }
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO pty_state(id, data_json, updated) VALUES(?1, ?2, ?3) \
+             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated = excluded.updated",
+            rusqlite::params![id, data.to_string(), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The stored pty state under `id`, exactly as put (see
+    /// [`Db::put_pty_state`]); `None` if absent.
+    pub fn get_pty_state(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        let data: Option<Option<String>> = c
+            .query_row("SELECT data_json FROM pty_state WHERE id = ?1", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?;
+        Ok(data.flatten().map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
+    }
+
+    /// All stored pty states (each exactly as put), in insertion order
+    /// (`rowid ASC`; updates keep their original position — see
+    /// [`Db::put_pty_state`]). This is the explicit-handoff sequence for
+    /// rebuilding the in-memory persistent hub via `import_state`; it is
+    /// NOT a startup auto-load sequence (see [`Db::put_pty_state`]).
+    pub fn list_pty_states(&self) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT data_json FROM pty_state ORDER BY rowid ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(s) = row? {
+                out.push(serde_json::from_str::<Value>(&s).unwrap_or(Value::Null));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete the pty state under `id`; `Ok(true)` iff a row was removed.
+    pub fn delete_pty_state(&self, id: &str) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute("DELETE FROM pty_state WHERE id = ?1", [id])?;
         Ok(n > 0)
     }
 }
@@ -3381,6 +3455,115 @@ mod tests {
         let again = Db::open(&path).unwrap();
         assert!(again.get_automation("aut_persist").unwrap().is_none());
         assert!(again.list_automations().unwrap().is_empty());
+        drop(again);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// One `pty_ws::PersistentPtyHub::export_state` row, verbatim shape:
+    /// `buffer` is standard base64 (`aGVsbG8=` is `hello`).
+    fn sample_pty_state(id: &str, session_id: &str) -> Value {
+        serde_json::json!({
+            "id": id, "session_id": session_id, "sessionID": session_id,
+            "cols": 80, "rows": 24, "title": "term", "checkpoint": null,
+            "buffer": "aGVsbG8=", "cmd": ["/bin/sh"], "cwd": "/tmp",
+            "head": 5, "tail": 0, "pid": 1234, "created_ms": 100,
+            "controller": null,
+        })
+    }
+
+    #[test]
+    fn pty_state_roundtrip() {
+        let db = Db::in_memory().unwrap();
+        assert!(db.get_pty_state("pty_persistent_missing").unwrap().is_none());
+        assert!(db.list_pty_states().unwrap().is_empty());
+        assert!(!db.delete_pty_state("pty_persistent_missing").unwrap());
+
+        let a = sample_pty_state("pty_persistent_1", "ses_1");
+        let mut b = sample_pty_state("pty_persistent_2", "ses_2");
+        b["checkpoint"] = serde_json::json!("cp1");
+        b["buffer"] = serde_json::json!("");
+        b["head"] = serde_json::json!(0);
+        b["pid"] = Value::Null;
+        b["controller"] = serde_json::json!("stream-1");
+        db.put_pty_state("pty_persistent_1", &a).unwrap();
+        db.put_pty_state("pty_persistent_2", &b).unwrap();
+
+        // Export-row shape round-trips verbatim, nulls included; the
+        // `updated` bookkeeping column is stamped but never leaked in.
+        assert_eq!(db.get_pty_state("pty_persistent_1").unwrap().expect("stored"), a);
+        assert_eq!(db.get_pty_state("pty_persistent_2").unwrap().expect("stored"), b);
+        assert_eq!(db.list_pty_states().unwrap(), vec![a.clone(), b.clone()]);
+        {
+            let c = db.conn.lock().unwrap();
+            let updated: i64 = c
+                .query_row("SELECT updated FROM pty_state WHERE id = ?1", ["pty_persistent_2"], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap();
+            assert!(updated > 0, "updated stamped, got {updated}");
+        }
+
+        // Re-put under the same id updates the singleton row in place:
+        // new buffer/head, no duplicate, original list position kept.
+        let mut a2 = a.clone();
+        a2["buffer"] = serde_json::json!("aGVsbG8gd29ybGQ=");
+        a2["head"] = serde_json::json!(11);
+        a2["tail"] = serde_json::json!(0);
+        db.put_pty_state("pty_persistent_1", &a2).unwrap();
+        assert_eq!(db.get_pty_state("pty_persistent_1").unwrap().expect("stored"), a2);
+        assert_eq!(db.list_pty_states().unwrap(), vec![a2, b.clone()]);
+
+        // Empty id is rejected and stores nothing.
+        assert!(db.put_pty_state("", &a).is_err());
+        assert_eq!(db.list_pty_states().unwrap().len(), 2);
+
+        assert!(db.delete_pty_state("pty_persistent_1").unwrap());
+        assert!(!db.delete_pty_state("pty_persistent_1").unwrap());
+        assert!(db.get_pty_state("pty_persistent_1").unwrap().is_none());
+        assert_eq!(db.list_pty_states().unwrap(), vec![b]);
+    }
+
+    #[test]
+    fn pty_state_roundtrip_survives_reopen_and_migrates_old_db() {
+        let path = std::env::temp_dir().join(format!("opencode-storage-pty-state-{}-{}.db", std::process::id(), now_ms()));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+
+        // A pre-pty_state DB file, as created by an older binary: no
+        // `pty_state` table at all. `Db::open`'s CREATE TABLE IF NOT
+        // EXISTS batch must migrate it in place.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT); \
+                 INSERT INTO sessions(id, title) VALUES('ses_old', 'old');",
+            )
+            .unwrap();
+        }
+
+        let state = sample_pty_state("pty_persistent_1", "ses_1");
+        {
+            let db = Db::open(&path).unwrap();
+            assert!(db.list_pty_states().unwrap().is_empty());
+            db.put_pty_state("pty_persistent_1", &state).unwrap();
+            assert_eq!(db.get_pty_state("pty_persistent_1").unwrap().expect("stored"), state);
+        }
+
+        // Reopen (restart): the row is still there, verbatim — available
+        // for an explicit handoff import, never auto-listed by a server.
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(reopened.get_pty_state("pty_persistent_1").unwrap().expect("stored"), state);
+        assert_eq!(reopened.list_pty_states().unwrap(), vec![state.clone()]);
+        assert!(reopened.delete_pty_state("pty_persistent_1").unwrap());
+        drop(reopened);
+
+        // The delete is durable too.
+        let again = Db::open(&path).unwrap();
+        assert!(again.get_pty_state("pty_persistent_1").unwrap().is_none());
+        assert!(again.list_pty_states().unwrap().is_empty());
         drop(again);
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

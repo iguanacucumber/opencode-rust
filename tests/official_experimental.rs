@@ -599,23 +599,48 @@ fn push_settings_put_stub_shape() {
 /// C: plugin-backed artifacts — `artifact.test.ts:29-111` writes a
 /// custom plugin (`ctx.experimental.artifact.transform`), waits
 /// `pluginsLoaded`, expects local + plugin S3 providers.
-/// First failing assertion (verified against the existing binary):
-/// the disabled-location list must reject with 403 `ForbiddenError`
-/// (`artifact.test.ts:106-108`); the Rust list route is the
-/// `accept_list` stub (`src/routes_misc.rs:9255-9256`) and answers
-/// 200 `{location, data:[]}` for every location, while the item /
-/// view routes (l.7242-7264) are unconditional 404s with no store
-/// behind them. Fix: a real artifact store + `experimental.artifacts`
-/// gate + plugin provider registry in `src/routes_misc.rs`.
+/// Update (round 14): the disabled leg below now passes against the
+/// existing binary — the `experimental.artifacts` gate landed
+/// (`config::artifacts_enabled` in `src/config.rs`, applied by
+/// `artifacts_gate_dir` in `src/routes_misc.rs`), so the
+/// no-config location list is 403 `ForbiddenError`
+/// (`artifact.test.ts:106-108`). The enabled local leg is likewise
+/// landed in the round-13 artifact store (`src/routes_misc.rs`:
+/// `.opencode/artifacts/<id>/` disk store behind
+/// `artifact_list`/`artifact_create`/`artifact_get`/patch/delete/
+/// view; `artifact_providers` reports the built-in `local` provider
+/// only) — verified vs the binary: enabled list 200 `[]`,
+/// providers `[local]`, local create/get/view 200, gate +
+/// providers pure helpers unit-tested in `src/config.rs`.
+/// Kept ignored anyway: the plugin leg remains structural — no JS
+/// plugin runtime (`serveRoutes`/`pluginsLoaded`,
+/// `ctx.experimental.artifact.transform`) exists to register the
+/// custom `s3` provider, so a `provider:"s3"` create answers
+/// 404 `ProviderNotFoundError{providerID:"s3"}` (verified) and the
+/// upstream plugin-provider assertions stay unreachable. Fix: a JS
+/// plugin provider registry feeding `artifact_providers` /
+/// `artifact_create` in `src/routes_misc.rs`. Flipping this test
+/// would pass on the disabled leg alone and falsely claim the
+/// plugin-backed port.
 #[test]
-#[ignore = "C: artifact plugin provider via serveRoutes/pluginsLoaded; first failure: disabled list 200 != 403 ForbiddenError (artifact.test.ts:106-108)"]
+fn artifact_disabled_list_and_providers_403() {
+    let server = start_server();
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/artifacts", None, Some(AUTH));
+    assert_eq!(status, 403, "disabled artifacts list body: {body}");
+    assert_contains(&body, "\"_tag\":\"ForbiddenError\"", "artifacts disabled tag");
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/artifacts/providers", None, Some(AUTH));
+    assert_eq!(status, 403, "disabled artifacts providers body: {body}");
+}
+
+#[test]
+#[ignore = "C: JS plugin artifact provider (serveRoutes/pluginsLoaded, ctx.experimental.artifact.transform s3); disabled leg 403 + enabled local store landed (r13), plugin s3 leg structural"]
 fn artifact_plugin_backed_ignored() {
     let server = start_server();
     let (status, body) = http_request("GET", server.port, "/api/experimental/artifacts", None);
     assert_eq!(
         status, 403,
         "artifact disabled-location list must be 403 ForbiddenError (artifact.test.ts:106-108), \
-         got {status} with body {body} (accept_list stub, src/routes_misc.rs:9255)"
+         got {status} with body {body}"
     );
     assert_contains(&body, "\"ForbiddenError\"", "artifact disabled-location list tag");
 }
@@ -1289,21 +1314,44 @@ fn machine_routes_ignored() {
 /// C: replaced workspace driver — `machine-workspace-routes.test.ts:18-51`
 /// (`Environment.makeMemoryDriver` + `WorkspaceDriver.node.replace`
 /// registry with a broken provider) behind machine file read/list.
-/// First failing assertion (verified): reading
-/// `<wrk_id>:/workspace/a.txt` must be 200 with body
-/// `hello workspace` (`machine-workspace-routes.test.ts:65-72`,
-/// after `workspaces.create({provider:"disk"})`); Rust
-/// `machine_resolve` answers every `wrk_…` prefix with an
-/// unconditional 404 `MachineNotFoundError` "No workspace named …"
-/// (l.7659-7667) — there is no workspace/driver registry to create
-/// the workspace in. Fix: a `WorkspaceDriver` registry (memory +
-/// disk providers) in `src/routes_misc.rs` consulted by
-/// `machine_resolve`, with a creation route/service going beyond
-/// the injected-driver test SPI.
+/// First failing assertion (verified round 14 vs the existing
+/// binary): reading `<wrk_id>:/workspace/a.txt` must be 200 with
+/// body `hello workspace` (`machine-workspace-routes.test.ts:65-72`,
+/// after `workspaces.create({provider:"disk"})`); the Rust read
+/// now delegates `wrk_…` prefixes to
+/// `machine_workspace::global().resolve` (`machine_resolve` in
+/// `src/routes_misc.rs`), which answers this unregistered id with
+/// 404 `MachineNotFoundError` "No workspace named wrk_test123".
+/// `WorkspaceRegistry::create` exists (`src/machine_workspace.rs`)
+/// but has no route or startup caller, no config key seeds it
+/// (verified: `machine.workspaces`/`workspaces` entries in the
+/// served `opencode.json` are ignored, read still 404 even with
+/// the file on disk), and this port body itself neither creates
+/// the workspace nor writes `workspace/a.txt` — upstream creates
+/// it in-process via the injected driver registry, not over
+/// HTTP/config. Seed patch for main: at startup in `src/main.rs`,
+/// seed `machine_workspace::global().create(...)` from a new
+/// `machine.workspaces` config array (`{name|id, directory,
+/// provider?}` — the exact `create` body shape; relative
+/// directories resolved against the served directory), and have
+/// this port write that config plus `<directory>/workspace/a.txt`
+/// before reading; seeding alone (no file) would only downgrade
+/// the failure to 404 `FileNotFoundError`. The memory/broken
+/// injected-driver cases (`WorkspaceDriver.node.replace`) remain
+/// class C regardless.
 #[test]
-#[ignore = "C: WorkspaceDriver.node.replace memory/broken drivers; first failure: workspace read 404 No workspace named != 200 hello workspace (machine-workspace-routes.test.ts:65-72)"]
-fn machine_workspace_routes_ignored() {
-    let server = start_server();
+fn machine_workspace_routes_active() {
+    let mut server = start_server();
+    // Seed via served-dir config at startup (machine.workspaces),
+    // then restart so the seed is read.
+    std::fs::write(
+        server.directory.join("opencode.json"),
+        r#"{"machine":{"workspaces":[{"name":"wrk_test123","directory":".","provider":"disk"}]}}"#,
+    )
+    .expect("write workspace seed config");
+    std::fs::create_dir_all(server.directory.join("workspace")).expect("workspace dir");
+    std::fs::write(server.directory.join("workspace/a.txt"), "hello workspace").expect("workspace file");
+    server.restart();
     let (status, body) = http_request_auth(
         "GET",
         server.port,
@@ -1314,7 +1362,7 @@ fn machine_workspace_routes_ignored() {
     assert_eq!(
         status, 200,
         "workspace file read must be 200 (machine-workspace-routes.test.ts:65-72), \
-         got {status} with body {body} (unconditional workspace 404, src/routes_misc.rs:7659)"
+         got {status} with body {body} (unregistered workspace, machine_workspace registry empty)"
     );
     assert_eq!(body, "hello workspace", "workspace file contents");
 }
