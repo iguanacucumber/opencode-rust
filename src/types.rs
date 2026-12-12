@@ -107,11 +107,7 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderInfo {
     pub id: String,
-    #[serde(
-        rename = "integrationID",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "integrationID", default, skip_serializing_if = "Option::is_none")]
     pub integration_id: Option<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,16 +150,12 @@ pub fn gen_id(prefix: &str) -> String {
         use std::io::Read;
         let _ = f.read_exact(&mut buf);
     }
-    let mix = buf.iter().fold(
-        now_ms() as u64 ^ (c.wrapping_mul(0x9e3779b97f4a7c15)),
-        |a, b| a.wrapping_mul(1099511628211) ^ (*b as u64),
-    );
+    let mix = buf.iter().fold(now_ms() as u64 ^ (c.wrapping_mul(0x9e3779b97f4a7c15)), |a, b| {
+        a.wrapping_mul(1099511628211) ^ (*b as u64)
+    });
     const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut s: Vec<u8> = (0..22)
-        .map(|i| {
-            CHARS[((mix >> ((i % 8) * 8)) ^ (buf[i % 16] as u64)).wrapping_mul(2654435761) as usize
-                % 62]
-        })
+        .map(|i| CHARS[((mix >> ((i % 8) * 8)) ^ (buf[i % 16] as u64)).wrapping_mul(2654435761) as usize % 62])
         .collect();
     s[0] = CHARS[(mix as usize) % 62];
     format!("{prefix}_{}", String::from_utf8_lossy(&s))
