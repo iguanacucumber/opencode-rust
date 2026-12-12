@@ -3598,3 +3598,104 @@ mod generate_usage_wire_tests {
         assert_eq!(expected.expect_err("unavailable").message(), USAGE_UNAVAILABLE_MESSAGE);
     }
 }
+
+// --- W3C trace-context propagation (`traceparent`/`tracestate`) ---
+//
+// Upstream `request-tracing.test.ts:21-50`: Effect `HttpMiddleware.tracer`
+// creates one server span per request, ignoring any ambient parent
+// (`withoutParentSpan`, `packages/util/src/observability/tracing.ts:4-9`)
+// and continuing an inbound `traceparent` header (traceId
+// `1111…`, parent spanId `2222…`). The Rust server has no tracer or
+// span surface to assert over HTTP (see
+// `tests/official_experimental.rs::request_tracing_ignored`), so the
+// wire-feasible subset is propagation: echo an inbound trace context
+// on outbound provider requests so the downstream provider sees the
+// same trace. This helper is ready but NOT yet called —
+// `Provider::stream_chat` (`src/types.rs:59-65`) carries no incoming
+// headers, so the `go.rs`/`openrouter.rs` call sites need that
+// threading first (the main agent owns those patches; call sites must
+// deduplicate against `model.headers`, e.g. Go's `push_header`).
+// Semantics: fixed output order `traceparent` then `tracestate`;
+// first value only (W3C forbids multiple `traceparent` headers);
+// values trimmed; absent/blank/non-visible-ASCII values dropped;
+// outbound names are the lowercase wire names.
+
+/// Echo inbound W3C `traceparent`/`tracestate` headers from `incoming`
+/// as `(name, value)` pairs for an outbound provider request, in that
+/// fixed order. Lookup is case-insensitive (via [`axum::http::HeaderMap`]);
+/// see the section notes above for the drop/trim rules.
+#[must_use]
+pub fn traceparent_headers(incoming: &axum::http::HeaderMap) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    for name in ["traceparent", "tracestate"] {
+        if let Some(value) = incoming
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            headers.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    headers
+}
+
+#[cfg(test)]
+mod traceparent_headers_tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    fn incoming(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                axum::http::HeaderName::try_from(*name).unwrap(),
+                HeaderValue::try_from((*value).to_owned()).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn traceparent_headers_empty_and_unrelated_incoming() {
+        assert!(traceparent_headers(&HeaderMap::new()).is_empty());
+        assert!(traceparent_headers(&incoming(&[("authorization", "Bearer x"), ("x-request-id", "r1")])).is_empty());
+    }
+
+    #[test]
+    fn traceparent_headers_echoes_both_fixed_order_case_insensitive() {
+        // Upstream fixture value (`request-tracing.test.ts:38`); inserted
+        // tracestate-first with mixed case, echoed traceparent-first.
+        let headers = traceparent_headers(&incoming(&[
+            ("TRACESTATE", "vendor=value"),
+            ("Traceparent", "00-11111111111111111111111111111111-2222222222222222-01"),
+        ]));
+        assert_eq!(
+            headers,
+            vec![
+                (
+                    "traceparent".to_string(),
+                    "00-11111111111111111111111111111111-2222222222222222-01".to_string()
+                ),
+                ("tracestate".to_string(), "vendor=value".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn traceparent_headers_single_and_blank_values() {
+        assert_eq!(
+            traceparent_headers(&incoming(&[("traceparent", "00-aaa-01")])),
+            vec![("traceparent".to_string(), "00-aaa-01".to_string())]
+        );
+        assert_eq!(
+            traceparent_headers(&incoming(&[("tracestate", "vendor=value")])),
+            vec![("tracestate".to_string(), "vendor=value".to_string())]
+        );
+        // Blank values are dropped, never echoed as empty headers.
+        assert_eq!(
+            traceparent_headers(&incoming(&[("traceparent", ""), ("tracestate", "vendor=value")])),
+            vec![("tracestate".to_string(), "vendor=value".to_string())]
+        );
+    }
+}

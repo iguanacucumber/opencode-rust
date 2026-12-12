@@ -51,6 +51,17 @@
 //! against the `accept_empty` stub (no broker, no 403 decision);
 //! `video_generate_lifecycle_and_blob_range` seeds its blob leg via
 //! `blob_create` while the job-lifecycle leg stays blocked.
+//!
+//! Round 15 active media capability/flag slices (black-box rewrite of the
+//! former todo bodies): `media_capability_gated_refs` varies the
+//! `X-OpenCode-Capabilities: experimental-media-uri` header on a
+//! flag-on server (refs with `bytes`, inline `data` without),
+//! `media_project_flag_serves_only_referenced_blobs` varies the
+//! served-dir project config `experimental.media_blob` on/off
+//! (refs-vs-inline under the capability header, prompt-referenced
+//! media served, blob-only unreferenced media 404 in both variants).
+//! `event_lag_overflow_fails_only_slow_subscriber` flipped active after
+//! three local passes (~27s+ each; host-buffer caveat in its doc).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -103,10 +114,26 @@ fn start_server() -> Server {
 /// (no-key expectations hold even when the parent env carries secrets), so
 /// only explicitly live `#[ignore]`d tests opt a key in.
 fn start_server_with_passthrough(passthrough: &[&str]) -> Server {
+    start_server_inner(None, passthrough)
+}
+
+/// Round 15 served-dir config variant: writes `opencode_json` as
+/// `<directory>/opencode.json` before spawn, so project-config readers
+/// (`config::load` / `experimental_media_blob` in `src/config.rs`, which
+/// follow the session location's anchored config chain) see it. Mirrors
+/// `spawn_with_config` in tests/official_session2.rs.
+fn start_server_with_config(opencode_json: Option<&str>) -> Server {
+    start_server_inner(opencode_json, &[])
+}
+
+fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str]) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-events-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory");
+    if let Some(content) = opencode_json {
+        std::fs::write(directory.join("opencode.json"), content).expect("write fixture opencode.json");
+    }
     let db_path = std::env::temp_dir().join(format!("opencode-rust-official-events-{suffix}.db"));
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
@@ -126,7 +153,12 @@ fn start_server_with_passthrough(passthrough: &[&str]) -> Server {
         // the usage/limits no-key expectation holds regardless of the
         // parent test process env (`Command` inherits by default, but
         // `env_remove` guarantees the child never sees either key).
-        .env_remove("OPENCODE_GO_API_KEY");
+        .env_remove("OPENCODE_GO_API_KEY")
+        // `experimental_media_blob` honors this env override above on-disk
+        // config (`src/config.rs`); strip it so served-dir config fixtures
+        // decide the flag deterministically (a listed passthrough could
+        // still re-add it below).
+        .env_remove("OPENCODE_RUST_MEDIA_BLOB");
     // Opt-in live passthrough (Round 13): re-set only named keys the parent
     // process actually has, after the strips above.
     for key in passthrough {
@@ -1030,6 +1062,12 @@ fn space_sync_unknown_space_returns_empty_snapshot_revision_0() {
 /// sha256(`"hello"`) — media hash for the seeded `"hello"` bytes.
 const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
+/// Blob-only seed that is never prompt-referenced (Round 15): media GET
+/// by its hash must 404 as unreferenced. sha256 of the raw bytes
+/// (probe-verified: becomes servable only once a prompt references it).
+const UNREF_MEDIA: &str = "unref-content-xyz";
+const UNREF_SHA256: &str = "7633f7267143cc1e926f63848ecccbbac10f4c69f06ec5c0ad2c873cbfcf6bed";
+
 /// First run of exactly 64 hex digits (bounded by non-hex or edges).
 fn find_hex64(body: &str) -> Option<String> {
     let bytes = body.as_bytes();
@@ -1076,6 +1114,46 @@ fn post_blob_raw(port: u16, session_id: &str, raw: &str, content_type: &str) -> 
         Some(raw),
         &[("Content-Type", content_type)],
     )
+}
+
+/// `GET /api/session/{id}/message` with caller headers (Round 15 media
+/// capability reads). The list handler applies
+/// `wants_media_refs(headers) && experimental_media_blob(dir)` as
+/// `keep_refs` (`src/main.rs` session message list), so the
+/// `X-OpenCode-Capabilities` header is the only per-request variable.
+fn get_messages_with_headers(port: u16, session_id: &str, headers: &[(&str, &str)]) -> Response {
+    http_request_with_headers(port, "GET", &format!("/api/session/{session_id}/message"), None, headers)
+}
+
+/// Poll the message list (with `headers`) until the body contains
+/// `needle` or `timeout` elapses; returns the last response either way
+/// (assertions on the returned body decide pass/fail). Prompt storage
+/// is async (`run_prompt` spawn), so single-shot reads can race it.
+fn poll_messages_until(port: u16, session_id: &str, headers: &[(&str, &str)], needle: &str, timeout: Duration) -> Response {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let resp = get_messages_with_headers(port, session_id, headers);
+        if resp.body.contains(needle) || Instant::now() >= deadline {
+            return resp;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Media GET for a hash that must read as missing (absent or stored
+/// but unreferenced): 404 `FileNotFoundError` with path/message naming
+/// the hash (same shape as `media_missing_blob_404_file_not_found`).
+fn assert_media_not_found(port: u16, hash: &str) {
+    let path = format!("/api/experimental/media/{hash}");
+    let resp = http_request(port, "GET", &path, None);
+    assert_eq!(resp.status, 404, "media not-found {hash} body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"FileNotFoundError\"", "media not-found tag");
+    assert_contains(&resp.body, &format!("\"path\":\"{path}\""), "media not-found path");
+    assert_contains(
+        &resp.body,
+        &format!("\"message\":\"Media blob not found: {hash}\""),
+        "media not-found message",
+    );
 }
 
 /// Prompt with one inline `text/plain` file whose base64 data is
@@ -1285,17 +1363,18 @@ fn event_types_filter() {
 /// (chunked terminator or EOF) without the post-overflow sentinel,
 /// while the fast subscriber receives every event plus the sentinel.
 ///
-/// Kept `#[ignore]` despite the body passing once locally (measured
-/// 28.6s end-to-end): the trigger is not portable-deterministic —
-/// plain `session.created` publishes are drained into socket buffers
-/// (5,001 delivered intact in probing, no lag), so the stall relies
-/// on OS send-buffer autotuning caps being below the ~20 MB offered
-/// (4 MiB `tcp_wmem` max on the probe host) plus a settle sleep for
-/// the SSE task to block, and the flood alone costs ~25s of
-/// sequential posts. Re-enabling needs a trigger that stalls the
-/// SSE task independently of host buffer configuration.
+/// ACTIVE Round 15 (flipped from `#[ignore]` after three local passes
+/// against the built binary: 28.6s originally, then 44.3s + 43.3s on
+/// 2026-12-12 under `nice` — the flood alone costs ~25s+ of sequential
+/// posts, so allow >60s). Caveat stands: the trigger is not
+/// portable-deterministic — plain `session.created` publishes are
+/// drained into socket buffers (5,001 delivered intact in probing, no
+/// lag), so the stall relies on OS send-buffer autotuning caps being
+/// below the ~20 MB offered (4 MiB `tcp_wmem` max on the probe host)
+/// plus a settle sleep for the SSE task to block. On a host with
+/// larger `tcp_wmem` caps this may need the stall raised; a
+/// buffer-independent trigger would be preferable upstream parity.
 #[test]
-#[ignore = "pending: lag-overflow trigger is host-buffer-dependent and slow (probed: 5001 session.created frames absorbed by TCP buffers with no lag; 20MB space-frame stall + 5200 posts passes locally in 28.6s but relies on tcp_wmem caps <20MB and a settle sleep); upstream event-feed.test.ts"]
 fn event_lag_overflow_fails_only_slow_subscriber() {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -2062,16 +2141,182 @@ fn media_stored_blob_headers_and_304() {
     assert_eq!(cached.status, 304, "media if-none-match status");
 }
 
+/// ACTIVE Round 15 (upstream `media.test.ts` capability-gated refs;
+/// black-box rewrite, no SQL). Seed via `blob_create` (`"hello"` plus a
+/// never-referenced blob), reference `"hello"` only by prompt
+/// externalization (inline `data` in, stored `media:<hash>` ref +
+/// `add_ref` out — `session::externalize_attachments`), then read the
+/// message list on a flag-on server (`experimental.media_blob:true` in
+/// the served-dir project config):
+/// - header `X-OpenCode-Capabilities: experimental-media-uri` ->
+///   `keep_refs` (`routes_misc::wants_media_refs`): the user file stays
+///   a ref — `"uri":"media:<sha256(hello)>"` + `"bytes":5`, no inline
+///   `data:"aGVsbG8="`;
+/// - no header, or a header without that token -> hydrated inline:
+///   `"data":"aGVsbG8="`, no `media:` uri.
+/// Media route in the same server: prompt-referenced hello serves 200,
+/// the blob-only unreferenced hash 404s (referenced-only serving).
 #[test]
-#[ignore = "pending: experimental.media_blob storage + capability-gated media: refs absent; upstream media.test.ts"]
 fn media_capability_gated_refs() {
-    todo!("pending: media_blob import + X-OpenCode-Capabilities refs; upstream media.test.ts")
+    let server = start_server_with_config(Some(r#"{"experimental":{"media_blob":true}}"#));
+    let session_id = create_session(server.port);
+
+    // Blob-only seeds (stored, unreferenced): both hashes 404 pre-prompt.
+    let created = post_blob_raw(server.port, &session_id, "hello", "text/plain");
+    assert_eq!(created.status, 200, "capability blob hello seed body: {}", created.body);
+    let unref = post_blob_raw(server.port, &session_id, UNREF_MEDIA, "text/plain");
+    assert_eq!(unref.status, 200, "capability blob unref seed body: {}", unref.body);
+    assert_media_not_found(server.port, UNREF_SHA256);
+
+    // Prompt externalization is the only reference hello gets.
+    let prompt = post_prompt_hello_file(server.port, &session_id);
+    assert_eq!(prompt.status, 200, "capability prompt externalize body: {}", prompt.body);
+    assert_contains(
+        &prompt.body,
+        &format!("\"uri\":\"media:{HELLO_SHA256}\""),
+        "prompt payload externalizes inline file to media ref",
+    );
+
+    // Capability header on: refs (uri + bytes), no inline hello data.
+    let cap: &[(&str, &str)] = &[("X-OpenCode-Capabilities", "experimental-media-uri")];
+    let refs = poll_messages_until(
+        server.port,
+        &session_id,
+        cap,
+        &format!("\"uri\":\"media:{HELLO_SHA256}\""),
+        Duration::from_secs(3),
+    );
+    assert_eq!(refs.status, 200, "capability refs messages body: {}", refs.body);
+    assert_contains(
+        &refs.body,
+        &format!("\"uri\":\"media:{HELLO_SHA256}\""),
+        "capability header keeps media: ref",
+    );
+    assert_contains(&refs.body, "\"bytes\":5", "capability ref carries byte length");
+    assert!(
+        !refs.body.contains("\"data\":\"aGVsbG8=\""),
+        "capability refs must not inline hello data: {}",
+        refs.body
+    );
+
+    // Capability header off (absent, then wrong token): inline data.
+    for headers in [&[][..], &[("X-OpenCode-Capabilities", "something-else")][..]] {
+        let inline = poll_messages_until(server.port, &session_id, headers, "\"data\":\"aGVsbG8=\"", Duration::from_secs(3));
+        assert_eq!(inline.status, 200, "no-capability messages body: {}", inline.body);
+        assert_contains(&inline.body, "\"data\":\"aGVsbG8=\"", "no capability hydrates inline data");
+        assert!(
+            !inline.body.contains(&format!("\"uri\":\"media:{HELLO_SHA256}\"")),
+            "no capability must not expose media: ref: {}",
+            inline.body
+        );
+    }
+
+    // Referenced-only serving on the same server.
+    let media = http_request(server.port, "GET", &format!("/api/experimental/media/{HELLO_SHA256}"), None);
+    assert_eq!(media.status, 200, "capability referenced media body: {}", media.body);
+    assert_eq!(media.body, "hello", "capability referenced media bytes");
+    assert_media_not_found(server.port, UNREF_SHA256);
 }
 
+/// ACTIVE Round 15 (upstream `media.test.ts` project-flag case;
+/// black-box rewrite, no SQL). The flag lives in the session location's
+/// project config (`experimental.media_blob` in the served dir's
+/// `opencode.json`, read per request by `config::experimental_media_blob`
+/// in `src/config.rs`); the harness strips the env override, so the
+/// project config alone decides. Each variant seeds identically via
+/// `blob_create` + prompt externalization, then reads messages WITH
+/// the capability header:
+/// - flag on: files stay `media:` refs (uri + bytes, no inline data);
+///   a prompt trying to steal the unreferenced blob via
+///   `files:[{uri:"media:<unref>"}]` is rejected 400
+///   `InvalidRequestError` ("media reference is not available",
+///   `session_prompt` guard) and the blob stays 404;
+/// - flag off (explicit `false`): header alone is not enough —
+///   `keep_refs` needs flag && capability, so files hydrate inline.
+/// Both variants: prompt-referenced hello serves 200 from the media
+/// route, blob-only unreferenced media 404s — serving is
+/// referenced-only regardless of the flag (`media_get` in
+/// `routes_misc.rs` never consults it).
 #[test]
-#[ignore = "pending: project-config media_blob flag + referenced-only serving absent; upstream media.test.ts"]
 fn media_project_flag_serves_only_referenced_blobs() {
-    todo!("pending: project experimental.media_blob flag; upstream media.test.ts")
+    let cap: &[(&str, &str)] = &[("X-OpenCode-Capabilities", "experimental-media-uri")];
+    for (config, flag_on) in [
+        (r#"{"experimental":{"media_blob":true}}"#, true),
+        (r#"{"experimental":{"media_blob":false}}"#, false),
+    ] {
+        let server = start_server_with_config(Some(config));
+        let session_id = create_session(server.port);
+
+        let created = post_blob_raw(server.port, &session_id, "hello", "text/plain");
+        assert_eq!(created.status, 200, "project-flag hello seed (on={flag_on}) body: {}", created.body);
+        let unref = post_blob_raw(server.port, &session_id, UNREF_MEDIA, "text/plain");
+        assert_eq!(unref.status, 200, "project-flag unref seed (on={flag_on}) body: {}", unref.body);
+        // Stored but unreferenced: 404 before any prompt reference.
+        assert_media_not_found(server.port, UNREF_SHA256);
+        assert_media_not_found(server.port, HELLO_SHA256);
+
+        let prompt = post_prompt_hello_file(server.port, &session_id);
+        assert_eq!(
+            prompt.status, 200,
+            "project-flag prompt externalize (on={flag_on}) body: {}",
+            prompt.body
+        );
+
+        // Capability header in both variants; the project flag decides.
+        let needle = if flag_on {
+            format!("\"uri\":\"media:{HELLO_SHA256}\"")
+        } else {
+            "\"data\":\"aGVsbG8=\"".to_string()
+        };
+        let messages = poll_messages_until(server.port, &session_id, cap, &needle, Duration::from_secs(3));
+        assert_eq!(messages.status, 200, "project-flag messages (on={flag_on}) body: {}", messages.body);
+        if flag_on {
+            assert_contains(
+                &messages.body,
+                &format!("\"uri\":\"media:{HELLO_SHA256}\""),
+                "flag on + capability keeps media: ref",
+            );
+            assert_contains(&messages.body, "\"bytes\":5", "flag on ref carries byte length");
+            assert!(
+                !messages.body.contains("\"data\":\"aGVsbG8=\""),
+                "flag on refs must not inline hello data: {}",
+                messages.body
+            );
+        } else {
+            assert_contains(
+                &messages.body,
+                "\"data\":\"aGVsbG8=\"",
+                "flag off hydrates inline data despite capability",
+            );
+            assert!(
+                !messages.body.contains(&format!("\"uri\":\"media:{HELLO_SHA256}\"")),
+                "flag off must not expose media: ref: {}",
+                messages.body
+            );
+        }
+
+        // Referenced-only serving in both variants.
+        let media = http_request(server.port, "GET", &format!("/api/experimental/media/{HELLO_SHA256}"), None);
+        assert_eq!(
+            media.status, 200,
+            "project-flag referenced media (on={flag_on}) body: {}",
+            media.body
+        );
+        assert_eq!(media.body, "hello", "project-flag referenced media bytes");
+        assert_media_not_found(server.port, UNREF_SHA256);
+
+        if flag_on {
+            // Steal guard: referencing the still-unreferenced blob by
+            // `media:` uri at prompt time is rejected while the flag is
+            // on, and the blob remains unserved afterwards.
+            let steal_body = format!(r#"{{"text":"steal","files":[{{"uri":"media:{UNREF_SHA256}","mime":"text/plain"}}]}}"#);
+            let steal = post_json(server.port, &format!("/api/session/{session_id}/prompt"), &steal_body);
+            assert_eq!(steal.status, 400, "flag on steal prompt body: {}", steal.body);
+            assert_contains(&steal.body, "\"_tag\":\"InvalidRequestError\"", "steal prompt error tag");
+            assert_contains(&steal.body, "media reference is not available", "steal prompt message");
+            assert_media_not_found(server.port, UNREF_SHA256);
+        }
+    }
 }
 
 /// ACTIVE Round 3 (expected red until routes_misc lands; notes B1).

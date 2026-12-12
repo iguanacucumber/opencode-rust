@@ -62,7 +62,51 @@ async fn list_flags_out(
     let dir = crate::request_dir(&s, &pairs, &headers);
     Json(crate::config::feature_flags_response(&dir))
 }
-stub_get!(voice_models, json!([]));
+async fn voice_models(State(s): State<crate::AppState>) -> Json<Value> {
+    // Static catalog: OpenAPI `VoiceModel` fields for the four supported
+    // entries (engines `openai-live`/`openai-realtime`/`xai-realtime`/
+    // `gemini-live`); `default` is the first available entry.
+    Json(located(
+        &s.directory,
+        json!({
+            "models": [
+                {
+                    "model": "gpt-live-1",
+                    "name": "GPT-Live 1",
+                    "engine": "openai-live",
+                    "provider": "openai",
+                    "transports": ["webrtc"],
+                    "available": true
+                },
+                {
+                    "model": "gpt-realtime-2.1",
+                    "name": "GPT-Realtime-2.1",
+                    "engine": "openai-realtime",
+                    "provider": "openai",
+                    "transports": ["webrtc", "websocket"],
+                    "available": true
+                },
+                {
+                    "model": "grok-voice-3.0",
+                    "name": "Grok Voice 3.0",
+                    "engine": "xai-realtime",
+                    "provider": "xai",
+                    "transports": ["websocket"],
+                    "available": false
+                },
+                {
+                    "model": "gemini-3.8-live",
+                    "name": "Gemini 3.8 Live",
+                    "engine": "gemini-live",
+                    "provider": "google",
+                    "transports": ["websocket"],
+                    "available": false
+                }
+            ],
+            "default": "gpt-live-1"
+        }),
+    ))
+}
 stub_get!(search_providers, json!([]));
 async fn usage_limits(State(s): State<crate::AppState>) -> impl IntoResponse {
     // Wiring per docs/r3-usage-notes.md: no Go key = not signed in -> data:null;
@@ -5910,8 +5954,30 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
             m.user_title = new_title;
         }
     }
-    if let Some(m) = lock_persistent().iter().find(|m| m.id == id).map(|m| (m.id.clone(), m.session_id.clone(), m.create_title.clone(), m.user_title.clone(), m.command.clone(), m.args.clone(), m.cwd.clone(), m.cols, m.rows)) {
-        let meta = PersistentMeta { id: m.0, session_id: m.1, create_title: m.2, user_title: m.3, command: m.4, args: m.5, cwd: m.6, cols: m.7, rows: m.8 };
+    if let Some(m) = lock_persistent().iter().find(|m| m.id == id).map(|m| {
+        (
+            m.id.clone(),
+            m.session_id.clone(),
+            m.create_title.clone(),
+            m.user_title.clone(),
+            m.command.clone(),
+            m.args.clone(),
+            m.cwd.clone(),
+            m.cols,
+            m.rows,
+        )
+    }) {
+        let meta = PersistentMeta {
+            id: m.0,
+            session_id: m.1,
+            create_title: m.2,
+            user_title: m.3,
+            command: m.4,
+            args: m.5,
+            cwd: m.6,
+            cols: m.7,
+            rows: m.8,
+        };
         persist_pty_meta(&s, &meta);
     }
     match persistent_find(&s, &id) {
@@ -6212,21 +6278,38 @@ async fn persistent_handoff(State(s): State<crate::AppState>) -> Json<Value> {
                 if guard.iter().any(|m| m.id == id) {
                     continue;
                 }
-                let cmd: Vec<String> = row.get("cmd").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|x| x.to_string())).collect()).unwrap_or_default();
+                let cmd: Vec<String> = row
+                    .get("cmd")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|x| x.to_string())).collect())
+                    .unwrap_or_default();
                 let (command, args) = match cmd.split_first() {
                     Some((first, rest)) => (first.clone(), rest.to_vec()),
                     None => (String::new(), Vec::new()),
                 };
                 guard.push(PersistentMeta {
                     id,
-                    session_id: row.get("session_id").or_else(|| row.get("sessionID")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    session_id: row
+                        .get("session_id")
+                        .or_else(|| row.get("sessionID"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                     create_title: row.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     user_title: None,
                     command,
                     args,
                     cwd: row.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    cols: row.get("cols").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()).unwrap_or(80),
-                    rows: row.get("rows").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()).unwrap_or(24),
+                    cols: row
+                        .get("cols")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u16::try_from(n).ok())
+                        .unwrap_or(80),
+                    rows: row
+                        .get("rows")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u16::try_from(n).ok())
+                        .unwrap_or(24),
                 });
             }
         }
@@ -10269,7 +10352,11 @@ async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::bod
             }
             Err(e) => err_status(
                 StatusCode::SERVICE_UNAVAILABLE,
-                crate::types::err_body("ServiceUnavailableError", &format!("voice session unavailable: {e}"), vec![("service", json!("voice"))]),
+                crate::types::err_body(
+                    "ServiceUnavailableError",
+                    &format!("voice session unavailable: {e}"),
+                    vec![("service", json!("voice"))],
+                ),
             )
             .into_response(),
         };
@@ -10278,7 +10365,11 @@ async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::bod
     // credentials this server does not hold: upstream Unavailable (503).
     err_status(
         StatusCode::SERVICE_UNAVAILABLE,
-        crate::types::err_body("ServiceUnavailableError", "voice transport unavailable", vec![("service", json!("voice"))]),
+        crate::types::err_body(
+            "ServiceUnavailableError",
+            "voice transport unavailable",
+            vec![("service", json!("voice"))],
+        ),
     )
     .into_response()
 }

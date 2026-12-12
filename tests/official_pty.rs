@@ -1543,38 +1543,247 @@ fn pty_socket_writes_queued_output_through_close_frame_and_detaches() {
 }
 
 /// Upstream: pty-socket.test.ts:70 — socket read failure while the outbox
-/// drain is blocked still detaches (run dies). Structural: needs
-/// fault injection into a blocked outbox drain; `ws_handler` exposes
-/// no blocked-outbox/read-failure hook over the public WS surface.
+/// drain is blocked still detaches (run dies). Round-15 wire body:
+/// flood the outbox past every buffer, then hard-close the client.
+/// Buffering assessment (probed against the local binary): the server
+/// is NOT unbounded — the output channel feeding `ws_handler` holds
+/// 256 chunks x 8KiB = 2MiB (`OUTPUT_CHANNEL_CAPACITY` /
+/// `READ_CHUNK_BYTES` in `pty_ws`), and the remaining sinks (child
+/// stdout pipe, script PTY, kernel socket buffers) are all bounded
+/// far below 64MiB, so a 200KB flood — or even 1-4MiB, which the probe
+/// saw fully absorbed in <0.1s with the client never reading — cannot
+/// block the drain, while 16MiB had still not completed after 8s
+/// unread. `head -c 64MiB | tr` therefore cannot complete while this
+/// client never reads: its trailing `echo done > outbox-done.txt`
+/// side-channel marker is the blocked-drain precondition, asserted
+/// absent below. Dropping the socket (no close frame; unread data
+/// makes the kernel RST) then fails the server's blocked send / next
+/// receive, so `ws_handler` breaks its loop and kills the child.
+/// Asserted externally: HTTP stays responsive during the block, a
+/// fresh connection to the same PTY works with none of the old
+/// shell's state, HTTP GET reports "exited" (stub shape: `pty_get`
+/// synthesizes "exited" for any id — flagged, not by itself proof of
+/// death), and the done marker never appears (the killed pipeline
+/// never completed).
 #[test]
-#[ignore = "blocked-outbox fault injection not exposed by ws_handler (pty-socket.test.ts:70)"]
 fn pty_socket_detaches_when_socket_fails_while_outbox_drain_blocked() {
-    panic!("blocked-outbox fault injection not exposed by ws_handler (pty-socket.test.ts:70)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_interactive_ordinary_pty(server.port, &dir);
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+
+    ws_send_text(&mut stream, "export PTY_OUTBOX_VAR=outbox-var\n");
+    let _ = ws_recv_until(&mut stream, "PTY_OUTBOX_VAR=outbox-var", Duration::from_secs(5));
+
+    let done_marker = server.directory.join("outbox-done.txt");
+    let _ = std::fs::remove_file(&done_marker);
+    ws_send_text(
+        &mut stream,
+        "head -c 67108864 /dev/zero | tr '\\0' A; echo done > outbox-done.txt\n",
+    );
+    // Never read from this socket again: the drain must block once the
+    // bounded buffers fill. If 64MiB were merely buffered, the marker
+    // (written only after the pipeline completes) would appear well
+    // within this window (the probe absorbed 4MiB in <0.1s).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !done_marker.exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !done_marker.exists(),
+        "precondition: outbox drain blocked (64MiB flood cannot complete while client never reads)"
+    );
+    let (status, body) = http_get(server.port, "/api/info");
+    assert_eq!(status, 200, "server HTTP responsive while one outbox drain is blocked: {body}");
+
+    // Socket failure: drop without a close frame. Std exposes no
+    // SO_LINGER, but the unread flood data makes the close an RST.
+    drop(stream);
+
+    let get_path = format!("/api/pty/{id}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = http_get(server.port, &get_path);
+        assert_eq!(status, 200, "GET {get_path} after blocked-outbox failure body: {body}");
+        if body.contains("\"status\":\"exited\"") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pty status never exited after failure: {body}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Detached server-side: a fresh connection spawns a fresh shell
+    // with none of the old connection's exported state.
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    ws_send_text(&mut stream, "echo \"var:${PTY_OUTBOX_VAR:-gone}\"\n");
+    let received = ws_recv_until(&mut stream, "var:gone", Duration::from_secs(5));
+    assert!(
+        received.contains("var:gone") && !received.contains("var:outbox-var"),
+        "fresh connection after blocked-outbox detach has no exported state: {received:?}"
+    );
+    assert!(
+        !done_marker.exists(),
+        "killed flooded pipeline never wrote its done marker after detach"
+    );
 }
 
 /// Upstream: pty-socket.test.ts:80 — interrupting the run detaches.
-/// Structural: interrupt is an internal run/AbortSignal seam; there is
-/// no public interrupt for a live connection (`pty_delete` kills only
-/// the hub child, not the per-connection `ws_handler` child), so the
-/// detach-on-interrupt path cannot be driven externally.
+/// Round-15 wire body: the upstream interrupt is an internal
+/// run/AbortSignal seam with no HTTP equivalent, modelled here as
+/// abrupt transport loss mid-session — drop the `TcpStream` with NO
+/// close frame (std exposes no SO_LINGER; any unread prompt data
+/// makes Linux send RST, otherwise FIN — both surface to
+/// `ws_handler` as `ws.next()` None/Err, breaking its loop and
+/// killing the per-connection child). Asserted by external effects:
+/// HTTP GET reports "exited" (stub shape: `pty_get` synthesizes
+/// "exited" for any id, so this pins the wire contract rather than
+/// proving death by itself) and a fresh connection to the same PTY
+/// works with none of the old shell's state.
 #[test]
-#[ignore = "no public interrupt/abort surface for live pty connection (pty-socket.test.ts:80)"]
 fn pty_socket_detaches_when_interrupted() {
-    panic!("no public interrupt/abort surface for live pty connection (pty-socket.test.ts:80)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_interactive_ordinary_pty(server.port, &dir);
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+
+    ws_send_text(&mut stream, "export PTY_INTERRUPT_VAR=interrupt-var\n");
+    let received = ws_recv_until(&mut stream, "PTY_INTERRUPT_VAR=interrupt-var", Duration::from_secs(5));
+    assert!(
+        received.contains("PTY_INTERRUPT_VAR=interrupt-var"),
+        "interrupt fixture: exported state written before hard close: {received:?}"
+    );
+
+    // Interrupt = hard transport loss: no close frame, just drop.
+    drop(stream);
+
+    let get_path = format!("/api/pty/{id}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = http_get(server.port, &get_path);
+        assert_eq!(status, 200, "GET {get_path} after interrupt body: {body}");
+        if body.contains("\"status\":\"exited\"") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pty status never exited after interrupt: {body}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Detached server-side: a new connection to the same PTY works
+    // and spawns a fresh shell without the old exported state.
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    ws_send_text(&mut stream, "echo \"var:${PTY_INTERRUPT_VAR:-gone}\"\n");
+    // Needle is the produced-output form only: the echoed input line
+    // contains `var:${…:-gone}`, never contiguous `var:gone`.
+    let received = ws_recv_until(&mut stream, "var:gone", Duration::from_secs(5));
+    assert!(
+        received.contains("var:gone") && !received.contains("var:interrupt-var"),
+        "fresh connection after interrupt-detach has no exported state: {received:?}"
+    );
 }
 
 /// Upstream: pty-socket.property.test.ts:234 — 300 fast-check runs:
 /// ordering preserved, detach exactly once, inbound serialized after
 /// onOpen and before detach, clean close succeeds / failures die /
-/// interrupt honored. Structural: the properties quantify over the
-/// internal socket harness (onOpen/detach callbacks, failure and
-/// interrupt injection), none of which exists behind the HTTP WS
-/// route; the externally observable ordering/close slices are covered
-/// by the flipped tests above.
+/// interrupt honored. Round-15 wire body: one deterministic seeded
+/// LCG run stands in for the generated schedules (48 pipelined sends
+/// mixing text and binary frames with record-only resize frames).
+/// All input is sent before detach, so every produced marker must
+/// appear — strictly in send order, and in a form the echoed input
+/// cannot contain (the marker is the already-evaluated `$((v))`
+/// output) — then shell exit must yield exactly one server close
+/// frame followed by EOF: detach exactly once (a clean client close
+/// surfaces as bare EOF on this stack; see the termination note in
+/// the body). The failure and
+/// interrupt slices of the upstream property are the two flipped
+/// tests above; the internal onOpen callback has no wire counterpart.
 #[test]
-#[ignore = "internal fast-check socket harness not exposed over HTTP WS (pty-socket.property.test.ts:234)"]
 fn pty_socket_property_ordering_detach_once_and_termination() {
-    panic!("internal fast-check socket harness not exposed over HTTP WS (pty-socket.property.test.ts:234)");
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_interactive_ordinary_pty(server.port, &dir);
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+
+    // Deterministic pseudo-random schedule (Numerical Recipes LCG:
+    // same seed, same sequence on every run — no RNG needed).
+    let mut lcg: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut advance = move || {
+        lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((lcg >> 33) as u32) % 1_000_000
+    };
+
+    let mut expected: Vec<String> = Vec::new();
+    for i in 0..48u32 {
+        let v = advance();
+        if v % 5 == 4 {
+            // Record-only resize frame: interleaved, produces no output.
+            ws_send_text(&mut stream, &format!("{{\"cols\":{},\"rows\":30}}", 100 + i));
+        }
+        // Marker is the evaluated form: the sent line contains
+        // `pv{i}-$((v))`, never the contiguous needle `pv{i}-{v}`.
+        let line = format!("echo pv{i}-$(({v}))\n");
+        if v % 3 == 0 {
+            ws_send_binary(&mut stream, line.as_bytes());
+        } else {
+            ws_send_text(&mut stream, &line);
+        }
+        expected.push(format!("pv{i}-{v}"));
+    }
+
+    // Inbound serialized before detach: every send above must be
+    // answered, in order, with nothing lost to the pipelining.
+    let last = expected.last().expect("property schedule is non-empty").clone();
+    let received = ws_recv_until(&mut stream, &last, Duration::from_secs(10));
+    let mut prev: Option<usize> = None;
+    for needle in &expected {
+        let pos = received
+            .find(needle)
+            .unwrap_or_else(|| panic!("property: output {needle:?} missing (lost/reordered send): {received:?}"));
+        if let Some(prev) = prev {
+            assert!(
+                prev < pos,
+                "property: output {needle:?} out of order ({prev} !< {pos}): {received:?}"
+            );
+        }
+        prev = Some(pos);
+    }
+
+    // Termination / detach-once: quitting the shell yields exactly
+    // one server close frame, then EOF (nothing after detach). A
+    // clean client close (1000) is NOT used here: on this stack it
+    // surfaces as a bare EOF with no server close frame
+    // (tungstenite consumes the close and the handler's own close
+    // send is suppressed; covered by the client-close test above),
+    // so the upstream detach-exactly-once count is only observable
+    // as a single close frame on the child-exit termination path.
+    ws_send_text(&mut stream, "exit\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut closes = 0usize;
+    let mut saw_eof = false;
+    while Instant::now() < deadline {
+        match ws_recv_frame(&mut stream, deadline - Instant::now()) {
+            Some((8, _)) => closes += 1,
+            Some(_) => {}
+            None => {
+                // EOF/reset returns at once; a read timeout would land
+                // on the deadline instead — only the former is detach.
+                saw_eof = Instant::now() < deadline;
+                break;
+            }
+        }
+    }
+    assert_eq!(closes, 1, "property: exactly one server close frame (detach once)");
+    assert!(saw_eof, "property: connection ends (EOF) after the single close frame");
+    drop(stream);
 }
 
 /// Upstream: pty-transport.test.ts:13 — replay, text and binary input,
