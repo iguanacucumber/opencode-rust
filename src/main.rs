@@ -3,6 +3,7 @@ mod catalog;
 mod config;
 mod events;
 mod location_tracker;
+mod machine;
 mod pairing;
 mod providers;
 mod pty_ws;
@@ -72,6 +73,10 @@ async fn pair_connect(State(s): State<AppState>, Path(code): Path<String>) -> im
         Err(e) if e == pairing::ERR_ALREADY_REDEEMED => (
             StatusCode::FORBIDDEN,
             Json(crate::types::err_body("ForbiddenError", "pairing code already redeemed", vec![])),
+        ).into_response(),
+        Err(e) if e == pairing::ERR_EXPIRED_CODE => (
+            StatusCode::UNAUTHORIZED,
+            Json(crate::types::err_body("UnauthorizedError", "Authentication required", vec![])),
         ).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -355,7 +360,7 @@ async fn list_commands(
     let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = request_dir(&s, &pairs, &headers);
     if let Some(g) = loc_gate(&dir) { return g; }
-    located(&dir, json!([{"name":"init","description":"guided AGENTS.md setup"}])).into_response()
+    located(&dir, config::discover_commands(&dir)).into_response()
 }
 
 async fn list_skills(
@@ -838,11 +843,34 @@ async fn session_context(State(s): State<AppState>, Path(id): Path<String>) -> i
     Json(json!({"data": s.engine.context_messages(&id).iter().map(crate::types::message_wire).collect::<Vec<_>>()})).into_response()
 }
 
-async fn session_diff(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+async fn session_diff(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> impl IntoResponse {
     if !s.engine.exists(&id) {
         return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
     }
-    Json(json!({"data": s.engine.diff_turns(&id)})).into_response()
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    if let Some(from_id) = query_one(&pairs, "from") {
+        let msgs = s.engine.messages(&id);
+        match msgs.iter().find(|m| m.get("id").and_then(|v| v.as_str()) == Some(from_id.as_str())) {
+            Some(m) => {
+                let ty = m.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ty != "user" {
+                    return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("diff `from` must be a user message"))).into_response();
+                }
+            }
+            None => {
+                return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("diff `from` message not found"))).into_response();
+            }
+        }
+    }
+    let data = match query_one(&pairs, "from") {
+        Some(from_id) => s.engine.diff_for_turn(&id, &from_id),
+        None => s.engine.diff_turns(&id),
+    };
+    Json(json!({"data": data})).into_response()
 }
 
 async fn session_context_usage(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
@@ -1043,6 +1071,32 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
+    for chunk in bytes.chunks(4) {
+        let mut n: u32 = 0;
+        for (i, c) in chunk.iter().enumerate() {
+            n |= val(*c)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 { out.push((n >> 8) as u8); }
+        if chunk.len() > 3 { out.push(n as u8); }
+    }
+    Some(out)
+}
+
 async fn cors_and_site_middleware(
     State(s): State<AppState>,
     req: axum::extract::Request,
@@ -1063,7 +1117,13 @@ async fn cors_and_site_middleware(
         if (path_now == "/api" || path_now.starts_with("/api/")) && !path_now.starts_with("/auth/") && !is_preflight_now {
             let expected = format!("Basic {}", b64_encode(format!("opencode:{pw}").as_bytes()));
             let provided = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-            if provided != expected {
+            // Also accept a pairing session token as the Basic password.
+            let token_ok = provided.strip_prefix("Basic ").and_then(|b| b64_decode(b.trim()))
+                .and_then(|raw| String::from_utf8(raw).ok())
+                .and_then(|cred| cred.split_once(':').map(|(user, pass)| (user.to_string(), pass.to_string())))
+                .map(|(user, pass)| user == "opencode" && s.pairing.validate_token(&pass))
+                .unwrap_or(false);
+            if provided != expected && !token_ok {
                 return (StatusCode::UNAUTHORIZED, Json(json!({"_tag": "UnauthorizedError", "message": "Authentication required"}))).into_response();
             }
         }

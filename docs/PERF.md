@@ -259,3 +259,137 @@ every sample):
 - Machine under parallel-agent load; treat ±10% swings as noise.
   Only run1 got the full immediate/poll/post-poll treatment;
   runs 2–3 confirm startup/RSS/first-model only.
+
+## Round 8 — 2026-12-12 17:37 UTC (debug binary, bind-first probe)
+
+Docs-only probe, no cargo build. Existing debug binary
+spawned briefly on own port `15019` (throwaway
+DB/dir under `/tmp/opencode/` per run, killed after every spawn;
+port verified free — `000` — after each run and at the end).
+Startup = spawn → first `/api/info` 200, tight poll with no
+sleep, `date +%s%N` timestamps. Primary protocol (3 warm-cache
+spawns, mirroring round 6): idle RSS 0.2 s after ready, immediate
+`/api/model` burst n=10, wait until spawn+3 s (probe), after-3s
+burst n=10, RSS after model traffic. One supplementary
+cold-cache spawn (empty throwaway `XDG_CACHE_HOME`, tight
+model loop from ready) was added because the warm host showed
+no fallback phase at all — see Interpretation.
+
+| Metric | Value |
+|---|---|
+| Date (UTC) | 2026-12-12 17:37 (warm runs) / 17:38 (cold probe) |
+| Binary | `target/debug/opencode-rust`, 20,532,896 bytes, mtime 2026-12-12 21:34:32 +0400 (17:34:32 UTC), sha256 `655f5738740569abd45f31afb6c5edbf85aee53e846c95e0a69d8193fe10301d` (identical before and after the probe) |
+| Host / load | Linux x86_64, 16 logical CPUs; load average 1.20 / 1.71 / 1.73 at probe start — machine not quiet (parallel round-8 agents) |
+| Port | 15019 (own port, throwaway DB/dir per run) |
+
+**Stale-binary caveat (load-bearing):** HEAD `c53685f5…` was
+committed 21:36:00 +0400, *after* this binary was built
+(21:34:32 +0400), and the worktree was dirty with parallel
+round-8 edits throughout the probe. Every number below
+describes sha `655f5738…` only, not a build of the current
+tree. Main session must rebuild and re-run before quoting
+against HEAD.
+
+Startup and RSS, warm cache (3 spawns):
+
+| Run | Spawn → first `/api/info` 200 | Poll attempts | Idle RSS (0.2 s after ready) | RSS after model traffic |
+|---|---|---|---|---|
+| run1 | 38.683 ms | 14 | 31,460 KiB | 115,876 KiB |
+| run2 | 38.232 ms | 14 | 31,276 KiB | 113,844 KiB |
+| run3 | 41.052 ms | 14 | 31,316 KiB | 116,076 KiB |
+
+`/api/model`, warm cache (every sample in both phases:
+314,208 bytes, 415 models; run1 immediate and after-3s
+payloads byte-identical):
+
+| Run | Immediate n=10 avg/min/max | After 3 s n=10 avg/min/max |
+|---|---|---|
+| run1 | 0.756 / 0.544 / 1.123 ms | 0.756 / 0.497 / 1.050 ms |
+| run2 | 0.837 / 0.525 / 1.887 ms | 0.861 / 0.615 / 1.345 ms |
+| run3 | 0.907 / 0.744 / 1.182 ms | 0.815 / 0.622 / 1.205 ms |
+
+Cold-cache supplementary probe (1 spawn, empty
+`XDG_CACHE_HOME`, tight sequential `/api/model` loop from
+ready until the payload size jumped, then a post-transition
+burst n=10):
+
+- **Startup 6.149 ms** (2 poll attempts) — no disk-cache parse
+  on the pre-bind path (see Interpretation); do not substitute
+  this for the primary warm figure above.
+- **Fallback phase: requests 1–175, 3 models, 2,276 bytes**,
+  from 10.972 ms to 760.893 ms after spawn;
+  **latency avg 0.668 ms, min 0.466, max 1.456 (n=175)**.
+- **Transition:** first live-catalog response was request 176
+  at **764.848 ms after spawn** (0.672 ms, 314,213 bytes,
+  415 models).
+- **Live phase (post-transition burst): avg 0.660 ms, min
+  0.546, max 0.956 (n=10)**, 314,213 bytes each.
+- RSS: 19,140 KiB at ready (fallback only) → 101,356 KiB after
+  the transition loop → 101,972 KiB after the burst.
+
+### Interpretation
+
+- **Bind-first startup is real in this binary: 38–41 ms warm**
+  (6.149 ms cold-cache), versus 552–570 ms for the round-6
+  release probe and 591 ms in round 4 — roughly a 14× drop,
+  far outside load noise. This matches the current tree's
+  structure (`src/main.rs:1195` `tokio::spawn` of
+  `catalog::refresh_loop`, bind at `src/main.rs:1250`), but
+  per the stale-binary caveat it is evidence about sha
+  `655f5738…`, not about HEAD.
+- **Warm "immediate" is the disk-cached catalog, not the
+  fallback.** Before bind, startup replaces the fallback
+  registry with `catalog::load_cached_models()` when the
+  cache file (`~/.cache/opencode-rust/models.json`) is
+  non-empty (`src/main.rs:1148–1152`); that cache existed on
+  this host. So the warm immediate-vs-after-3s rows above are
+  two samples of one already-full population (identical
+  size/count; run1 byte-identical) — do not quote them as a
+  fallback-vs-live comparison.
+- **True fallback-vs-live latency is a wash.** Cold-cache
+  probe: fallback 0.668 ms (2,276 bytes, 3 models) vs live
+  0.660 ms (314,213 bytes, 415 models) — a 138× payload
+  difference with no measurable latency difference, because
+  both phases serve the pre-serialized `models_json` body
+  (`src/main.rs:1171–1173`; updated after refresh at
+  `src/catalog.rs:942–946`) and sub-ms loopback curl time is
+  fork/exec-dominated. The bind-first win measured here is
+  availability (listener answering in ~6–41 ms, full catalog
+  at ~765 ms cold), not `/api/model` latency.
+- **The ready+0.2 s RSS sample now lands mid-refresh and
+  under-reads steady state.** Warm: 31,276–31,460 KiB at
+  ready+0.2 s, but 113,844–116,076 KiB after model traffic;
+  cold: 19,140 KiB at ready (fallback only), 101,356 KiB
+  after the transition. Do not quote ~31 MiB as steady idle
+  RSS for this design — post-refresh RSS is ~101–116 MiB in
+  debug, same level as round-4 figures from different
+  binaries (88 MiB debug cold / 88,652 KiB release). Likely
+  mechanism: background refresh fetches, parses, merges,
+  clone-replaces and re-serializes the catalog
+  (`src/catalog.rs:936–946`) and the allocator retains the
+  transient peak — plausible, not proven by this probe.
+  Corollary: `scripts/bench.sh` samples idle RSS 0.2 s after
+  ready, which under the lazy design no longer means
+  "catalog retained"; the main session should re-benchmark
+  RSS after refresh settles before quoting idle figures.
+
+### Caveats (round 8 probe)
+
+- **Debug build (`opt-level 0`), stale vs HEAD/worktree** —
+  see the caveat table above. No cargo build was run.
+- Warm spawns used the host's real disk cache (their
+  background refresh rewrote `~/.cache/opencode-rust/models.json`
+  during the probe); the cold spawn used a throwaway
+  `XDG_CACHE_HOME` and did not touch the user's cache. The
+  38–41 ms warm startup includes the pre-bind cache load;
+  the 6.149 ms cold figure excludes it.
+- Fallback duration (~765 ms to first live response, cold)
+  is one sample on one machine with a live models.dev fetch;
+  it will vary with network. Warm-cache hosts may never
+  expose a fallback phase at all.
+- Latencies are sequential-curl `time_total` on loopback,
+  new connection per request, including curl process spawn;
+  n=10 per warm phase (differences ≤0.1 ms are noise), n=175
+  for cold fallback. Machine under parallel-agent load.
+- RSS is `ps` resident set at the stated instant only; no
+  peak-RSS or growth-over-session measurement here.

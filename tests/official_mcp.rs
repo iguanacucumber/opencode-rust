@@ -95,6 +95,11 @@ fn start_server_with_config(opencode_json: Option<&str>) -> Server {
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
+        // Hermetic flag channel: unset means the Rust default `dev`
+        // (src/config.rs flag_channel_from), so default-on flags (e.g.
+        // `machines`) are on regardless of the test runner's environment.
+        .env_remove("OPENCODE_RUST_CHANNEL")
+        .env_remove("RUST_SHIM_CHANNEL")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -697,6 +702,154 @@ fn auth_connect_unknown_code_is_400() {
     let (status, body) = http_get(server.port, "/auth/connect/nope-unknown-code-round7");
     // Spec (server.connect) enumerates 200/400/401/403 only — unknown code is a bad request, not 404.
     assert_eq!(status, 400, "GET /auth/connect/nope-unknown-code-round7 body: {body}");
+}
+
+// ---- Active (expected-red until subagent1 lands machine local subset in routes_misc) ----
+//
+// Contract: docs/r6-machine-notes.md §0/§3/§4 (implementer contract).
+// Gate decision (§4 "Flag gate first", §4.2): `experimental.machines` off
+// -> 403 ForbiddenError; on -> list 200. The flag is not opt-in-only and
+// not local-only (src/config.rs:345,367-371), and the spawn above removes
+// the channel vars, so the channel defaults to `dev` and the flag is ON
+// (config.rs flag_channel_from / flag_on_by_default). Hence GET list is
+// pinned to 200 (not the 200-or-403 hedge).
+//
+// Ticket-shape discrepancy vs the round brief: the brief sketches
+// `POST /machine/file/ticket {machine,path} -> {ticket,expires_in}`, but
+// notes §2.1/§4.6 (per spec/upstream) define it as
+// `POST …/file/ticket?path=<machine-path>` -> `{data:{url, expires?}}`,
+// where a `ticket` query param appears inside `url` only when a server
+// password is set (no password -> bare read URL, no `expires` key).
+// This test follows the notes: it sends both the query `path` and a
+// `{machine,path}` body (notes handlers read the query and ignore the
+// body), then reads via the returned `url` when present, falling back
+// to constructing the read URL from a top-level `ticket` field if an
+// implementation returns that shape instead. Everything else (statuses,
+// Invite/list/read/delete bodies) is pinned strictly per §4.2-4.7.
+//
+// Expected-red today: routes_misc.rs still registers accept_list/
+// accept_empty stubs for GET/POST /api/experimental/machine (located
+// `{location,data:[]}` / `{location,data:{}}`, no store, no gate) and
+// no file/ticket/read routes at all, so the bare-shape, Invite, ticket
+// and read-after-delete assertions fail until subagent1 lands.
+
+fn percent_encode_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Machine local-subset lifecycle (notes §7): boot-empty list -> add ->
+/// list contains the machine -> ticketed read serves the server's own
+/// file -> remove -> read 404s MachineNotFoundError.
+#[test]
+fn machine_local_subset_lifecycle() {
+    let server = start_server();
+    let port = server.port;
+
+    // GET /api/experimental/machine: gate on (dev default) -> 200 bare
+    // `{data:[]}` at boot, no `location` envelope (§4.2).
+    let (status, body) = http_get(port, "/api/experimental/machine");
+    assert_eq!(status, 200, "GET /api/experimental/machine (initial) body: {body}");
+    assert_contains(&body, "\"data\":[]", "machine.list initial empty data");
+    assert_not_contains(&body, "\"location\"", "machine.list must be bare {{data}}, no located envelope");
+
+    // POST /api/experimental/machine {name,reach:[{type:"url",url}]} ->
+    // 200 Invite {name, join:"ocjoin_…", expires, reach} (§4.3).
+    let (status, body) = http_post(
+        port,
+        "/api/experimental/machine",
+        r#"{"name":"ws1","reach":[{"type":"url","url":"https://x"}]}"#,
+    );
+    assert_eq!(status, 200, "POST /api/experimental/machine (add ws1) body: {body}");
+    assert_eq!(
+        extract_string_field(&body, "name"),
+        "ws1",
+        "machine.add Invite.name echoes payload name: {body}"
+    );
+    let join = extract_string_field(&body, "join");
+    assert!(
+        join.starts_with("ocjoin_"),
+        "machine.add Invite.join must start with ocjoin_: {body}"
+    );
+    let expires = extract_int_field(&body, "expires");
+    assert!(expires > 0, "machine.add Invite.expires (ms epoch) must be > 0: {body}");
+    assert_contains(&body, "\"type\":\"url\"", "machine.add Invite.reach[0].type");
+    assert_contains(
+        &body,
+        "\"url\":\"https://x\"",
+        "machine.add Invite.reach[0].url echoes payload reach",
+    );
+
+    // GET list now contains ws1 as a Machine.Info id (§4.2).
+    let (status, body) = http_get(port, "/api/experimental/machine");
+    assert_eq!(status, 200, "GET /api/experimental/machine (after add) body: {body}");
+    assert_contains(&body, "\"data\":[", "machine.list after add data array");
+    assert_contains(&body, "\"id\":\"ws1\"", "machine.list after add contains ws1 id");
+
+    // Fixture file inside the server directory; registered name ws1 is
+    // the local alias environment for it (§4.1 resolve + §4.7 read).
+    const FILE_CONTENT: &str = "machine-file-bytes\n";
+    let file_path = server.directory.join("machine-file.txt");
+    std::fs::write(&file_path, FILE_CONTENT).expect("write machine fixture file in server directory");
+    let abs_path = file_path.display().to_string();
+    let machine_path = format!("ws1:{abs_path}");
+
+    // POST …/machine/file/ticket?path=<machine-path> -> mint (§4.6).
+    // Query carries the notes contract; the JSON body carries the brief
+    // sketch — a notes handler ignores the body, so both ride along.
+    let ticket_path = format!(
+        "/api/experimental/machine/file/ticket?path={}",
+        percent_encode_component(&machine_path)
+    );
+    let ticket_body = format!("{{\"machine\":\"ws1\",\"path\":{abs_path:?}}}");
+    let (status, body) = http_post(port, &ticket_path, &ticket_body);
+    assert_eq!(status, 200, "POST {ticket_path} body: {body}");
+    // Resolve the read target: notes shape returns `url` (with `ticket=`
+    // inside it iff a password is set); brief shape returns `ticket`.
+    let read_path = if body.contains("\"url\":\"") {
+        let url = extract_string_field(&body, "url");
+        let start = url
+            .find("/api/experimental/machine/file/read")
+            .unwrap_or_else(|| panic!("machine.file.ticket url must target file/read: {body}"));
+        url[start..].to_string()
+    } else if body.contains("\"ticket\":\"") {
+        let ticket = extract_string_field(&body, "ticket");
+        assert!(!ticket.is_empty(), "machine.file.ticket ticket must be non-empty: {body}");
+        format!(
+            "/api/experimental/machine/file/read?path={}&ticket={}",
+            percent_encode_component(&machine_path),
+            percent_encode_component(&ticket)
+        )
+    } else {
+        panic!("machine.file.ticket response must carry url (notes §4.6) or ticket (brief sketch): {body}");
+    };
+
+    // GET …/machine/file/read via the minted URL -> exact file bytes (§4.7).
+    let (status, body) = http_get(port, &read_path);
+    assert_eq!(status, 200, "GET {read_path} body: {body}");
+    assert_eq!(body, FILE_CONTENT, "machine.file.read must serve exact file bytes");
+
+    // DELETE /api/experimental/machine/ws1 -> 204 (§4.4).
+    let (status, body) = http_request("DELETE", port, "/api/experimental/machine/ws1", None);
+    assert_eq!(status, 204, "DELETE /api/experimental/machine/ws1 body: {body}");
+
+    // Read after delete: the name is unregistered again -> 404
+    // MachineNotFoundError{machine:"ws1"} (§4.7 kind dispatch; minted
+    // tickets are not revoked, existence is re-checked at read time).
+    let (status, body) = http_get(port, &read_path);
+    assert_eq!(status, 404, "GET {read_path} after machine delete body: {body}");
+    assert_contains(&body, "\"_tag\":\"MachineNotFoundError\"", "machine.file.read after delete tag");
+    assert_eq!(
+        extract_string_field(&body, "machine"),
+        "ws1",
+        "machine.file.read after delete machine echoes prefix: {body}"
+    );
 }
 
 // ---- Ignored: upstream mcp-route.test.ts ----

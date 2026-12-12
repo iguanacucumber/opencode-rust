@@ -31,6 +31,61 @@ static STREAM_CTR: AtomicU64 = AtomicU64::new(0);
 /// and its stream fails alone (see `docs/r3-events-notes.md`).
 pub const SUBSCRIBER_CAPACITY: usize = 4096;
 
+/// Whether a broadcast `Lagged` error is terminal for that subscriber.
+///
+/// Always `true`: upstream fails only the slow subscriber with
+/// `SubscriberOverflowError{capacity}` and deletes it, while other
+/// subscribers keep receiving (`event-feed.ts:66-70`; a lagging
+/// receiver in main's SSE loop maps every `Err(_)` — `Lagged` and
+/// `Closed` alike — to ending that one stream, `return None`).
+/// There is therefore deliberately no `overflow_frame()` helper here:
+/// upstream sends no `{"type":"error",…}` V2 frame on overflow — the
+/// slow stream simply ends, so inventing such a frame would fabricate
+/// wire shape. Callers branch on this constant rather than re-deriving
+/// the policy per handler.
+pub const LAGGED_IS_TERMINAL: bool = true;
+
+/// Constant-valued accessor for [`LAGGED_IS_TERMINAL`]; see its docs.
+#[must_use]
+pub fn lagged_is_terminal() -> bool {
+    LAGGED_IS_TERMINAL
+}
+
+/// Serialize one bus event to its SSE JSON text.
+///
+/// `serde_json::to_string` of the `Value`, falling back to `"{}"` —
+/// the same bare-object fallback main's SSE handler already uses when
+/// `json_data` fails, so a (practically unreachable, for a `Value`)
+/// serialization error degrades to an empty frame instead of dropping
+/// or panicking. Main wiring (later) should call this per outgoing
+/// frame instead of open-coding the fallback at each site.
+///
+/// Scope: this centralizes serialization + fallback only. It does
+/// **not** implement upstream's encode-once-per-publish counting
+/// (`event-feed.ts` encodes each published event once for all
+/// subscribers; its test asserts an internal `encodes == 1` counter).
+/// That counter is internal, not black-box observable on the wire
+/// (see the ignored `event_encode_once_per_publish` in
+/// `tests/official_events.rs`), and this bus still broadcasts
+/// `Value` — cloned per receiver — because changing the broadcast
+/// payload to `String` would break existing `Value` publishers
+/// (e.g. `session_event`). Each SSE connection therefore encodes its
+/// own copy; a future encode-once cache would need that payload-type
+/// change first.
+#[must_use]
+pub fn encode_event(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Alias for [`encode_event`]: serialize `v` to JSON text, `"{}"` on
+/// (unreachable for `Value`) failure. Kept as the shorter spelling for
+/// callers that think in terms of a best-effort serialization attempt;
+/// semantics are identical, including the encode-once caveat above.
+#[must_use]
+pub fn try_serialize(v: &Value) -> String {
+    encode_event(v)
+}
+
 /// Parse the `types` filter from `GET /api/event` query pairs.
 ///
 /// Upstream's query schema (`packages/protocol/src/groups/event.ts`)
@@ -708,6 +763,64 @@ mod tests {
     fn subscriber_capacity_matches_upstream() {
         // Upstream `SubscriberCapacity = 4_096` (event-feed.ts).
         assert_eq!(SUBSCRIBER_CAPACITY, 4096);
+    }
+
+    #[test]
+    fn lagged_is_terminal_is_const_true() {
+        // Upstream overflow deletes/fails only the slow subscriber.
+        const TERMINAL: bool = LAGGED_IS_TERMINAL;
+        assert!(TERMINAL);
+        assert!(lagged_is_terminal());
+        assert_eq!(LAGGED_IS_TERMINAL, lagged_is_terminal());
+    }
+
+    #[test]
+    fn lagged_receiver_errors_but_fast_subscriber_still_receives() {
+        // Bus-level premise for `lagged_is_terminal`: overflow hits
+        // only the receiver that fell behind (main maps it to `None`,
+        // ending that stream); a keeping-up receiver is unaffected.
+        let bus = EventBus::new();
+        let mut slow = bus.subscribe();
+        let mut fast = bus.subscribe();
+        for i in 0..SUBSCRIBER_CAPACITY + 8 {
+            bus.publish(json!(i));
+            assert_eq!(fast.try_recv().expect("fast receiver keeps up"), json!(i));
+        }
+        bus.publish(json!("sentinel"));
+        assert!(
+            matches!(slow.try_recv(), Err(broadcast::error::TryRecvError::Lagged(_))),
+            "slow receiver overflowed"
+        );
+        assert_eq!(fast.try_recv().expect("fast receiver unaffected"), json!("sentinel"));
+    }
+
+    #[test]
+    fn encode_event_serializes_values_to_json_text() {
+        assert_eq!(encode_event(&json!({"type": "session.created"})), "{\"type\":\"session.created\"}");
+        assert_eq!(encode_event(&Value::Null), "null");
+        assert_eq!(encode_event(&json!([1, "a"])), "[1,\"a\"]");
+        assert_eq!(encode_event(&json!("a\"b")), "\"a\\\"b\"");
+        // Envelope round-trips through the encoded text unchanged.
+        let bus = EventBus::new();
+        let ev = bus.envelope("session.idle", Some("ses_1"), Value::Null);
+        let text = encode_event(&ev);
+        assert_eq!(text, serde_json::to_string(&ev).expect("event serializes"));
+        assert_eq!(serde_json::from_str::<Value>(&text).expect("encoded text parses"), ev);
+    }
+
+    #[test]
+    fn try_serialize_is_encode_event_alias() {
+        for v in [
+            json!({"type": "session.created", "data": {"sessionID": "ses_1"}}),
+            Value::Null,
+            json!("hi"),
+            json!(42),
+        ] {
+            assert_eq!(try_serialize(&v), encode_event(&v));
+        }
+        let bus = EventBus::new();
+        let ev = bus.connected_envelope("stream-1");
+        assert_eq!(try_serialize(&ev), encode_event(&ev));
     }
 
     #[test]

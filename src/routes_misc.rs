@@ -949,7 +949,14 @@ async fn fs_read(
         Ok(p) => p,
         Err(_) => return file_not_found(&path).into_response(),
     };
-    let meta = match std::fs::metadata(&target) {
+    serve_file(&target, &path, &headers, &method)
+}
+
+/// Post-confinement file serving (ETag/Last-Modified/conditional/single-range),
+/// shared by `fs_read` and the machine file read route. `path` is the display
+/// path used for 404 bodies and download basename/mime derivation.
+fn serve_file(target: &PathBuf, path: &str, headers: &HeaderMap, method: &Method) -> axum::response::Response {
+    let meta = match std::fs::metadata(target) {
         Ok(m) if m.is_file() => m,
         _ => return file_not_found(&path).into_response(),
     };
@@ -990,7 +997,7 @@ async fn fs_read(
 
     // Range: GET only, gated by If-Range.
     let mut range: Option<(u64, u64)> = None;
-    if method == Method::GET {
+    if *method == Method::GET {
         if let Some(range_header) = header_str(&headers, "range") {
             let if_range_ok = match header_str(&headers, "if-range") {
                 None => true,
@@ -1041,7 +1048,7 @@ async fn fs_read(
         StatusCode::OK
     };
     hs.push(("content-length".to_string(), len.to_string()));
-    if method == Method::HEAD {
+    if *method == Method::HEAD {
         // Metadata-only: no file open/read (handlers/fs.ts HEAD semantics).
         return bytes_response(status, hs, Vec::new());
     }
@@ -1051,13 +1058,19 @@ async fn fs_read(
     }
 }
 
-async fn fs_watch_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn fs_watch_create(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let parsed = body_json(&body);
     let Some(p) = parsed.get("path").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) else {
         return payload_error("path is required and must be a string").into_response();
     };
     let p = p.to_owned();
-    let target = match confine(&s.directory, &p) {
+    let target = match confine(&root_dir, &p) {
         Ok(t) => t,
         Err(_) => return file_not_found(&p).into_response(),
     };
@@ -4798,6 +4811,16 @@ async fn pty_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -
     let command = parsed.get("command").and_then(|v| v.as_str()).unwrap_or("");
     let cwd = parsed.get("cwd").and_then(|v| v.as_str()).unwrap_or(&s.directory);
     let args = parsed.get("args").cloned().unwrap_or_else(|| json!([]));
+    // Register in the hub so `.../connect` can find cmd/cwd (spawn failure
+    // keeps the stub shape below, which pinned tests assert with pid: 0).
+    let mut cmd: Vec<String> = Vec::new();
+    if !command.is_empty() {
+        cmd.push(command.to_owned());
+    }
+    if let Some(items) = args.as_array() {
+        cmd.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+    }
+    let _ = s.pty_hub.create_with_id(id.clone(), cmd, PathBuf::from(cwd));
     Json(located(&s.directory, pty_shape(&id, cwd, title, command, args, "running")))
 }
 
@@ -4811,15 +4834,51 @@ async fn pty_update(State(s): State<crate::AppState>, Path(id): Path<String>, bo
     Json(located(&s.directory, pty_shape(&id, &s.directory, title, "", json!([]), "exited")))
 }
 
-async fn pty_delete(Path(_id): Path<String>) -> StatusCode {
+async fn pty_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> StatusCode {
+    s.pty_hub.kill(&id);
     StatusCode::NO_CONTENT
 }
 
-async fn pty_connect_token(State(s): State<crate::AppState>, Path(_id): Path<String>) -> Json<Value> {
+async fn pty_connect_token(State(s): State<crate::AppState>, Path(id): Path<String>) -> Json<Value> {
+    let ticket = s.pty_tickets.mint(&id);
     Json(located(
         &s.directory,
-        json!({"ticket": crate::types::gen_id("ticket"), "expires_in": 300}),
+        json!({"ticket": ticket, "expires_in": crate::pty_ws::TICKET_TTL_SECS}),
     ))
+}
+
+async fn pty_connect(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    req: axum::extract::Request,
+) -> impl IntoResponse {
+    use axum::extract::FromRequestParts;
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    // Ticket required + consumed BEFORE upgrade/existence: bad/absent -> 403.
+    let ticket_ok = crate::query_one(&pairs, "ticket").map(|t| s.pty_tickets.consume(&t, &id)).unwrap_or(false);
+    if !ticket_ok {
+        return err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "Invalid PTY connect ticket", Vec::new()),
+        )
+        .into_response();
+    }
+    if let Some(raw_cursor) = crate::query_one(&pairs, "cursor") {
+        if raw_cursor.parse::<i64>().is_err() {
+            return payload_error("cursor must be an integer").into_response();
+        }
+    }
+    let Some(handle) = s.pty_hub.get(&id) else {
+        return pty_not_found(&id);
+    };
+    let cmd = handle.cmd.clone();
+    let cwd = handle.cwd.clone();
+    let (mut parts, _body) = req.into_parts();
+    match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => ws.on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd)).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 // --- persistent PTY control plane (docs/r5-persistent-pty-notes.md) ---
@@ -5339,17 +5398,32 @@ fn find_attempt<'a>(guard: &'a [Value], integration_id: &str, attempt_id: &str, 
     })
 }
 
-async fn integration_list(State(s): State<crate::AppState>) -> Json<Value> {
+async fn integration_list(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) { return g; }
     let data: Vec<Value> = ["openrouter", "opencode"]
         .iter()
-        .filter_map(|id| integration_info(&s.directory, id))
+        .filter_map(|id| integration_info(&dir, id))
         .collect();
-    Json(located(&s.directory, json!(data)))
+    Json(located(&dir, json!(data))).into_response()
 }
 
-async fn integration_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    match integration_info(&s.directory, &id) {
-        Some(info) => Json(located(&s.directory, info)).into_response(),
+async fn integration_get(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) { return g; }
+    match integration_info(&dir, &id) {
+        Some(info) => Json(located(&dir, info)).into_response(),
         None => integration_not_found(&id),
     }
 }
@@ -5824,10 +5898,97 @@ async fn worktree_refresh(_body: axum::body::Bytes) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn project_list(State(s): State<crate::AppState>) -> Json<Value> {
-    Json(
-        json!([{"id":"global","canonical":s.directory,"time":{"created":crate::types::now_ms(),"updated":crate::types::now_ms()},"sandboxes":[]}]),
+static PROJECTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+fn lock_projects() -> MutexGuard<'static, Vec<Value>> {
+    PROJECTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn seed_projects(s: &crate::AppState, guard: &mut Vec<Value>) {
+    if guard.is_empty() {
+        let now = crate::types::now_ms();
+        guard.push(json!({"id": "global", "canonical": s.directory, "time": {"created": now, "updated": now}, "sandboxes": []}));
+    }
+}
+
+fn project_not_found(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "ProjectNotFoundError",
+            &format!("Project not found: {id}"),
+            vec![("projectID", json!(id))],
+        ),
     )
+}
+
+async fn project_list(State(s): State<crate::AppState>) -> Json<Value> {
+    let mut guard = lock_projects();
+    seed_projects(&s, &mut guard);
+    Json(Value::Array(guard.clone()))
+}
+
+async fn project_update(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => return payload_error("request body must be a JSON object").into_response(),
+        }
+    };
+    let obj = parsed.as_object().unwrap();
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "canonical" | "name" | "icon" | "commands") {
+            return payload_error(&format!("unknown field: {key}")).into_response();
+        }
+    }
+    if let Some(v) = obj.get("canonical") {
+        if !v.as_str().is_some_and(|s| !s.is_empty()) {
+            return payload_error("canonical must be a non-empty string").into_response();
+        }
+    }
+    if let Some(v) = obj.get("name") {
+        if !v.as_str().is_some_and(|s| !s.is_empty()) {
+            return payload_error("name must be a non-empty string").into_response();
+        }
+    }
+    if let Some(v) = obj.get("icon") {
+        let valid = v.as_object().is_some_and(|o| {
+            o.keys().all(|k| matches!(k.as_str(), "url" | "override" | "color")) && o.values().all(|x| x.is_string() || x.is_null())
+        });
+        if !valid {
+            return payload_error("icon must be an object with string url, override and color").into_response();
+        }
+    }
+    if let Some(v) = obj.get("commands") {
+        let valid = v
+            .as_object()
+            .is_some_and(|o| o.keys().all(|k| k == "start") && o.values().all(|x| x.is_string() || x.is_null()));
+        if !valid {
+            return payload_error("commands must be an object with a string start").into_response();
+        }
+    }
+    let updated = {
+        let mut guard = lock_projects();
+        seed_projects(&s, &mut guard);
+        let Some(entry) = guard.iter_mut().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) else {
+            return project_not_found(&id);
+        };
+        if let Some(entry_obj) = entry.as_object_mut() {
+            for field in ["canonical", "name", "icon", "commands"] {
+                if let Some(value) = obj.get(field) {
+                    entry_obj.insert(field.to_string(), value.clone());
+                }
+            }
+            let now = crate::types::now_ms();
+            if let Some(time_obj) = entry_obj.get_mut("time").and_then(|v| v.as_object_mut()) {
+                time_obj.insert("updated".to_string(), json!(now));
+            }
+        }
+        entry.clone()
+    };
+    Json(updated).into_response()
 }
 async fn vcs_info(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!({"branch":{}})))
@@ -6321,10 +6482,11 @@ async fn form_cancel(
 }
 
 // --- experimental leftovers (docs/route-coverage.md, cheap shapes only) ---
-// Artifacts/machines have no store behind the existing list stubs, so item
+// Artifacts have no store behind the existing list stubs, so item
 // routes answer the spec's absent-entity 404s. Push keeps a small in-memory
-// store so register/get/patch/session shapes stay coherent. Space sync/write
-// and machine file routes need real sync/ticket semantics: not registered.
+// store so register/get/patch/session shapes stay coherent. Machines are
+// implemented below as the local subset of docs/r6-machine-notes.md §4.
+// Space sync/write needs real sync semantics: still stubbed.
 
 fn bad_request(message: &str) -> axum::response::Response {
     err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message))
@@ -6369,23 +6531,629 @@ async fn job_cancel(Path(_id): Path<String>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+// --- machines: local subset (docs/r6-machine-notes.md §4) ---
+// No `src/machine.rs` and no AppState machine field exist, so the store is a
+// process-local static here (deviation from a shared `MachineStore`).
+// Registered names alias this server's directory for confined file reads;
+// machine.link stays stubbed (needs-remote-transport).
+
+#[allow(dead_code)]
+struct MachineRecord {
+    name: String,
+    reach: Value,
+    invite_secret: String,
+    invite_expires: i64,
+    invite_replace: bool,
+}
+
+static MACHINES: Mutex<Vec<MachineRecord>> = Mutex::new(Vec::new());
+static MACHINE_FILE_TICKETS: std::sync::LazyLock<Mutex<HashMap<String, (String, i64)>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_machines() -> MutexGuard<'static, Vec<MachineRecord>> {
+    MACHINES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn machine_registered(name: &str) -> bool {
+    lock_machines().iter().any(|m| m.name == name)
+}
+
+/// `experimental.machines` resolution (config.rs `resolve_feature_flags` is
+/// not exposed for this key): OPENCODE_FLAGS explicit/all, then config
+/// `experimental.machines`/`all_flags` (dir chain, then global file), then
+/// channel default (dev/local/unset on).
+fn machines_enabled(directory: &str) -> bool {
+    if let Ok(flags) = std::env::var("OPENCODE_FLAGS") {
+        let (mut explicit, mut all) = (None::<bool>, false);
+        for item in flags.split(',') {
+            match item.trim() {
+                "machines" => explicit = Some(true),
+                "-machines" => explicit = Some(false),
+                "all" => all = true,
+                "-all" => all = false,
+                _ => {}
+            }
+        }
+        if let Some(v) = explicit {
+            return v;
+        }
+        if all {
+            return true;
+        }
+    }
+    let raw = dir_config_raw(directory);
+    if let Some(v) = raw.pointer("/experimental/machines").and_then(|v| v.as_bool()) {
+        return v;
+    }
+    if raw.pointer("/experimental/all_flags").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    if let Ok(text) = std::fs::read_to_string(pick_global_config_file()) {
+        let parsed = parse_jsonc_value(&text);
+        if let Some(v) = parsed.pointer("/experimental/machines").and_then(|v| v.as_bool()) {
+            return v;
+        }
+        if parsed.pointer("/experimental/all_flags").and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+    }
+    let channel = std::env::var("OPENCODE_RUST_CHANNEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("RUST_SHIM_CHANNEL").ok().filter(|v| !v.trim().is_empty()));
+    match channel {
+        None => true,
+        Some(c) => matches!(c.trim(), "local" | "dev"),
+    }
+}
+
+fn machines_gate(s: &crate::AppState) -> Option<axum::response::Response> {
+    if machines_enabled(&s.directory) {
+        None
+    } else {
+        Some(err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "Machines are disabled; enable experimental.machines", Vec::new()),
+        ))
+    }
+}
+
+/// First non-empty server-password env var; empty/unset = no password
+/// (deliberately no heap shim `"secret"` default here).
+fn server_password() -> Option<String> {
+    for var in ["OPENCODE_RUST_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"] {
+        if let Ok(pw) = std::env::var(var) {
+            return if pw.is_empty() { None } else { Some(pw) };
+        }
+    }
+    None
+}
+
+fn valid_machine_name(name: &str) -> bool {
+    if name == "local" || !(2..=63).contains(&name.len()) {
+        return false;
+    }
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn valid_workspace_prefix(prefix: &str) -> bool {
+    prefix
+        .strip_prefix("wrk_")
+        .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+}
+
+fn valid_machine_version(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && (p.len() == 1 || !p.starts_with('0')) && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut buf);
+    }
+    buf
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b[2] & 63) as usize] as char);
+        }
+    }
+    out
+}
+
 fn machine_not_found(name: &str) -> axum::response::Response {
     err_status(
         StatusCode::NOT_FOUND,
         crate::types::err_body(
             "MachineNotFoundError",
-            &format!("Machine not found: {name}"),
+            &format!("No machine named \"{name}\"."),
             vec![("machine", json!(name))],
         ),
     )
 }
 
-async fn machine_remove(Path(name): Path<String>) -> impl IntoResponse {
-    machine_not_found(&name)
+async fn machine_list(State(s): State<crate::AppState>) -> impl IntoResponse {
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let mut names: Vec<String> = lock_machines().iter().map(|m| m.name.clone()).collect();
+    names.sort();
+    let data: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            json!({"id": name, "status": {"type": "online", "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "version": env!("CARGO_PKG_VERSION")}})
+        })
+        .collect();
+    Json(json!({"data": data})).into_response()
 }
 
-async fn machine_update(Path(name): Path<String>, _body: axum::body::Bytes) -> impl IntoResponse {
-    machine_not_found(&name)
+async fn machine_add(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => return bad_request("request body must be a JSON object"),
+    };
+    let obj = parsed.as_object().unwrap();
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "name" | "reach" | "replace") {
+            return bad_request(&format!("unknown field: {key}"));
+        }
+    }
+    let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::to_owned) else {
+        return bad_request("name is required and must be a string");
+    };
+    let Some(reach) = obj.get("reach") else {
+        return bad_request("reach is required");
+    };
+    let Some(reach_arr) = reach.as_array() else {
+        return bad_request("reach must be an array");
+    };
+    for item in reach_arr {
+        let ok = item.as_object().is_some_and(|o| {
+            o.len() == 2 && o.get("type").and_then(|v| v.as_str()) == Some("url") && o.get("url").and_then(|v| v.as_str()).is_some()
+        });
+        if !ok {
+            return bad_request("reach items must be {type: \"url\", url: string}");
+        }
+    }
+    let replace = match obj.get("replace") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return bad_request("replace must be a boolean"),
+    };
+    if !valid_machine_name(&name) {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!(
+                    "\"{name}\" is not a machine name. Use lowercase letters, digits and hyphens, starting with a letter, 2 to 63 characters, and not \"local\"."
+                ),
+                vec![("kind", json!("invalid_name")), ("field", json!("name"))],
+            ),
+        );
+    }
+    let expires = crate::types::now_ms() + 300_000;
+    let secret = base64url(&random_bytes(32));
+    let home = base64url(&random_bytes(32));
+    let join_payload = json!({"v": 1, "home": home, "secret": secret, "expires": expires, "reach": reach_arr});
+    let join = format!("ocjoin_{}", base64url(join_payload.to_string().as_bytes()));
+    if join.len() > 4096 {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                "\"reach\" join string exceeds 4096 characters",
+                vec![("kind", json!("join_too_long")), ("field", json!("reach"))],
+            ),
+        );
+    }
+    {
+        let mut guard = lock_machines();
+        if let Some(rec) = guard.iter_mut().find(|m| m.name == name) {
+            rec.reach = Value::Array(reach_arr.clone());
+            rec.invite_secret = secret;
+            rec.invite_expires = expires;
+            rec.invite_replace = replace;
+        } else {
+            guard.push(MachineRecord {
+                name: name.clone(),
+                reach: Value::Array(reach_arr.clone()),
+                invite_secret: secret,
+                invite_expires: expires,
+                invite_replace: replace,
+            });
+        }
+    }
+    Json(json!({"data": {"name": name, "join": join, "expires": expires, "reach": reach_arr}})).into_response()
+}
+
+async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<String>) -> impl IntoResponse {
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let existed = {
+        let mut guard = lock_machines();
+        let before = guard.len();
+        guard.retain(|m| m.name != name);
+        guard.len() != before
+    };
+    if existed {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        machine_not_found(&name)
+    }
+}
+
+async fn machine_update(State(s): State<crate::AppState>, Path(name): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => return bad_request("request body must be a JSON object"),
+        }
+    };
+    for key in parsed.as_object().unwrap().keys() {
+        if !matches!(key.as_str(), "version" | "mode") {
+            return bad_request(&format!("unknown field: {key}"));
+        }
+    }
+    let mode_ok = match parsed.get("mode") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(m)) => matches!(m.as_str(), "drain" | "force"),
+        Some(_) => false,
+    };
+    if !mode_ok {
+        return bad_request("mode must be one of: drain, force");
+    }
+    if !machine_registered(&name) {
+        return machine_not_found(&name);
+    }
+    if let Some(version) = parsed.get("version").filter(|v| !v.is_null()) {
+        let Some(version) = version.as_str() else {
+            return bad_request("version must be a string");
+        };
+        if !valid_machine_version(version) {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    &format!("\"{version}\" is not a valid version. Use MAJOR.MINOR.PATCH."),
+                    vec![("kind", json!("invalid_version")), ("field", json!("version"))],
+                ),
+            );
+        }
+    }
+    err_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::types::err_body(
+            "ServiceUnavailableError",
+            &format!("{name} is offline; its worker updates once it reconnects and is asked again."),
+            vec![("service", json!(name))],
+        ),
+    )
+}
+
+enum MachinePrefix {
+    Workspace(String),
+    Machine(String),
+}
+
+fn machine_path_invalid(text: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::BAD_REQUEST,
+        crate::types::err_body(
+            "InvalidRequestError",
+            &format!("Not a machine path: {text:?}. Write <machine>:/… or <machine>:~/…"),
+            vec![("field", json!("path"))],
+        ),
+    )
+}
+
+fn parse_machine_path(text: &str) -> Result<(MachinePrefix, String), axum::response::Response> {
+    if text.contains('\0') {
+        return Err(machine_path_invalid(text));
+    }
+    let Some((prefix, rest)) = text.split_once(':') else {
+        return Err(machine_path_invalid(text));
+    };
+    if prefix.len() < 2 || rest.starts_with("//") {
+        return Err(machine_path_invalid(text));
+    }
+    let kind = if valid_workspace_prefix(prefix) {
+        MachinePrefix::Workspace(prefix.to_owned())
+    } else if valid_machine_name(prefix) {
+        MachinePrefix::Machine(prefix.to_owned())
+    } else {
+        return Err(machine_path_invalid(text));
+    };
+    if !(rest.starts_with('/') || rest.starts_with('~')) {
+        return Err(machine_path_invalid(text));
+    }
+    Ok((kind, rest.to_owned()))
+}
+
+/// Spec form is `?path=<machine>:<rest>`; also accept `?machine=&path=<rest>`.
+fn machine_path_text(q: &HashMap<String, String>) -> Option<String> {
+    let path = q.get("path")?;
+    if let Some(machine) = q.get("machine") {
+        if path.starts_with('/') || path.starts_with('~') {
+            return Some(format!("{machine}:{path}"));
+        }
+    }
+    Some(path.clone())
+}
+
+fn machine_resolve(
+    s: &crate::AppState,
+    kind: &MachinePrefix,
+    rest: &str,
+    text: &str,
+) -> Result<(String, PathBuf), axum::response::Response> {
+    let prefix_name = match kind {
+        MachinePrefix::Workspace(workspace) => {
+            return Err(err_status(
+                StatusCode::NOT_FOUND,
+                crate::types::err_body(
+                    "MachineNotFoundError",
+                    &format!("No workspace named \"{workspace}\"."),
+                    vec![("machine", json!(workspace))],
+                ),
+            ));
+        }
+        MachinePrefix::Machine(name) => name.clone(),
+    };
+    if !machine_registered(&prefix_name) {
+        return Err(machine_not_found(&prefix_name));
+    }
+    let home = base_path(&s.directory);
+    let abs = if rest == "~" {
+        home.clone()
+    } else if let Some(joined) = rest.strip_prefix("~/") {
+        home.join(joined)
+    } else if rest.starts_with('/') {
+        PathBuf::from(rest)
+    } else {
+        home.join(rest)
+    };
+    let target = match confine(&s.directory, &abs.display().to_string()) {
+        Ok(p) => p,
+        Err(_) => return Err(file_not_found(text)),
+    };
+    Ok((prefix_name, target))
+}
+
+fn machine_ticket_valid(ticket: &str, path: &str) -> bool {
+    let mut guard = MACHINE_FILE_TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(ticket).cloned() {
+        Some((bound_path, expires)) => {
+            if expires <= crate::types::now_ms() {
+                guard.remove(ticket);
+                false
+            } else {
+                bound_path == path
+            }
+        }
+        None => false,
+    }
+}
+
+fn machine_serve_error(machine: &str, text: &str, e: &std::io::Error) -> axum::response::Response {
+    let message = format!("{machine} could not serve {text}: {e}");
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", &message, Vec::new()),
+        )
+    } else {
+        err_status(
+            StatusCode::CONFLICT,
+            crate::types::err_body("ConflictError", &message, vec![("resource", json!(text))]),
+        )
+    }
+}
+
+async fn machine_file_ticket(
+    State(s): State<crate::AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let mut text = machine_path_text(&q);
+    if text.is_none() && !body.is_empty() {
+        if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+            if let Some(path) = value.get("path").and_then(|v| v.as_str()) {
+                text = Some(match value.get("machine").and_then(|v| v.as_str()) {
+                    Some(machine) if path.starts_with('/') || path.starts_with('~') => format!("{machine}:{path}"),
+                    _ => path.to_owned(),
+                });
+            }
+        }
+    }
+    let Some(text) = text else {
+        return bad_request("path is required and must be a string");
+    };
+    if let Err(resp) = parse_machine_path(&text) {
+        return resp;
+    }
+    let mut url = format!("/api/experimental/machine/file/read?path={}", percent_encode_component(&text));
+    if server_password().is_some() {
+        let expires = crate::types::now_ms() + 3_600_000;
+        let ticket = crate::types::gen_id("ticket");
+        {
+            let mut guard = MACHINE_FILE_TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+            let now = crate::types::now_ms();
+            guard.retain(|_, (_, exp)| *exp > now);
+            guard.insert(ticket.clone(), (text.clone(), expires));
+        }
+        url.push_str(&format!("&ticket={ticket}"));
+        return Json(json!({"data": {"url": url, "expires": expires}})).into_response();
+    }
+    Json(json!({"data": {"url": url}})).into_response()
+}
+
+async fn machine_file_read(
+    State(s): State<crate::AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(text) = machine_path_text(&q) else {
+        return bad_request("path is required and must be a string");
+    };
+    // Ticket/auth first (upstream order), then flag gate and parse.
+    if let Some(password) = server_password() {
+        if let Some(ticket) = q.get("ticket") {
+            if !machine_ticket_valid(ticket, &text) {
+                return err_status(
+                    StatusCode::UNAUTHORIZED,
+                    crate::types::err_body(
+                        "UnauthorizedError",
+                        "File ticket is invalid, expired or for another path",
+                        Vec::new(),
+                    ),
+                );
+            }
+        } else if !basic_auth_matches(&headers, &password) {
+            return err_status(
+                StatusCode::UNAUTHORIZED,
+                crate::types::err_body("UnauthorizedError", "Authentication required", Vec::new()),
+            );
+        }
+    }
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let (kind, rest) = match parse_machine_path(&text) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (machine, target) = match machine_resolve(&s, &kind, &rest, &text) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match std::fs::File::open(&target) {
+        Ok(file) => drop(file),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return machine_serve_error(&machine, &text, &e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return file_not_found(&text),
+        Err(e) => return machine_serve_error(&machine, &text, &e),
+    }
+    serve_file(&target, &text, &headers, &Method::GET)
+}
+
+async fn machine_file_list(
+    State(s): State<crate::AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    if let Some(password) = server_password() {
+        if !basic_auth_matches(&headers, &password) {
+            return err_status(
+                StatusCode::UNAUTHORIZED,
+                crate::types::err_body("UnauthorizedError", "Authentication required", Vec::new()),
+            );
+        }
+    }
+    let Some(text) = machine_path_text(&q) else {
+        return bad_request("path is required and must be a string");
+    };
+    let (kind, rest) = match parse_machine_path(&text) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (machine, target) = match machine_resolve(&s, &kind, &rest, &text) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dir_not_found = || {
+        err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "FileNotFoundError",
+                &format!("Directory not found: {text}"),
+                vec![("path", json!(text))],
+            ),
+        )
+    };
+    match std::fs::metadata(&target) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return dir_not_found(),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return machine_serve_error(&machine, &text, &e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return dir_not_found(),
+        Err(e) => return machine_serve_error(&machine, &text, &e),
+    }
+    let read_dir = match std::fs::read_dir(&target) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return machine_serve_error(&machine, &text, &e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return dir_not_found(),
+        Err(e) => return machine_serve_error(&machine, &text, &e),
+    };
+    let mut entries: Vec<Value> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let symlink_meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        let meta = if symlink_meta.file_type().is_symlink() {
+            match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            }
+        } else {
+            symlink_meta
+        };
+        let entry_type = if meta.is_dir() {
+            "directory"
+        } else if meta.is_file() {
+            "file"
+        } else {
+            continue;
+        };
+        entries.push(json!({
+            "path": format!("{machine}:{}", path.display()),
+            "type": entry_type,
+            "_dir": meta.is_dir(),
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let a_dir = a.get("_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+        let b_dir = b.get("_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+        let a_path = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let b_path = b.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        (!a_dir).cmp(&(!b_dir)).then_with(|| a_path.cmp(b_path))
+    });
+    for entry in &mut entries {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("_dir");
+        }
+    }
+    Json(json!({"data": entries})).into_response()
 }
 
 static PUSH_DEVICES: Mutex<Vec<Value>> = Mutex::new(Vec::new());
@@ -6652,23 +7420,16 @@ async fn space_write(State(s): State<crate::AppState>, body: axum::body::Bytes) 
             return bad_request("each change requires space and key").into_response();
         };
         let value = match c.get("value") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())),
+            None => return bad_request("each change requires a value (null deletes)").into_response(),
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return bad_request("change value must be a string or null").into_response(),
         };
         batch.push(crate::space::WriteChange::new(space, key, value));
     }
+    // SpaceStore publishes correctly-shaped bus frames itself (set_bus in main).
     match s.space_store.write_batch(&batch) {
-        Ok(v) => {
-            for c in &batch {
-                let change = if let Some(val) = &c.value {
-                    json!({"key": c.key, "value": val})
-                } else {
-                    json!({"key": c.key, "deleted": true})
-                };
-                s.bus.publish_space(&c.space, change);
-            }
-            Json(v).into_response()
-        }
+        Ok(v) => Json(v).into_response(),
         Err(e) => bad_request(&e).into_response(),
     }
 }
@@ -6687,6 +7448,14 @@ async fn space_sync(State(s): State<crate::AppState>, body: axum::body::Bytes) -
             space: name.to_string(),
             cursor: sp.get("cursor").and_then(|v| v.as_str()).map(|x| x.to_string()),
         });
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for r in &reqs {
+            if !seen.insert(r.space.clone()) {
+                return (StatusCode::BAD_REQUEST, Json(crate::types::err_body("InvalidRequestError", "duplicate space in sync request", vec![("field", json!("spaces"))]))).into_response();
+            }
+        }
     }
     match s.space_store.sync_spaces(&reqs) {
         Ok(v) => Json(v).into_response(),
@@ -7564,10 +8333,30 @@ async fn session_wait(State(s): State<crate::AppState>, Path(id): Path<String>) 
     StatusCode::NO_CONTENT.into_response()
 }
 
-
 async fn client_mcp_token(State(s): State<crate::AppState>) -> Json<Value> {
     let ticket = s.pty_tickets.mint("client-mcp");
     Json(located(&s.directory, json!({"ticket": ticket, "expires_in": 300})))
+}
+
+
+async fn client_mcp_attach(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    req: axum::extract::Request,
+) -> impl IntoResponse {
+    use axum::extract::FromRequestParts;
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let ticket_ok = crate::query_one(&pairs, "ticket").map(|t| s.pty_tickets.consume(&t, "client-mcp")).unwrap_or(false);
+    if !ticket_ok {
+        return (StatusCode::FORBIDDEN, Json(crate::types::err_body("ForbiddenError", "Invalid client MCP ticket", Vec::new()))).into_response();
+    }
+    let cmd = vec!["/bin/bash".to_string()];
+    let cwd = std::path::PathBuf::from(&s.directory);
+    let (mut parts, _body) = req.into_parts();
+    match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => ws.on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd)).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 pub fn router() -> Router<crate::AppState> {
@@ -7584,11 +8373,13 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/mcp/{server}/app/resource", post(mcp_app_resource))
         .route("/api/rpc/{rpcID}/{method}", post(rpc_call))
         .route("/api/experimental/client-mcp/token", post(client_mcp_token))
+        .route("/api/experimental/client-mcp", get(client_mcp_attach))
         .route("/api/mcp/resource", get(mcp_resource_catalog))
         .route("/api/credential", get(credential_list).post(credential_create))
         .route("/api/credential/{credentialID}", patch(credential_patch).delete(credential_delete))
         .route("/api/credential/{credentialID}/activate", post(credential_activate))
         .route("/api/project", get(project_list))
+        .route("/api/project/{projectID}", patch(project_update))
         .route("/api/form", get(list_forms))
         .route("/api/session/{sessionID}/form", get(session_forms).post(create_form))
         .route("/api/session/{sessionID}/form/{formID}", get(form_get).delete(form_cancel))
@@ -7631,6 +8422,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/pty", get(list_pty).post(pty_create))
         .route("/api/pty/{ptyID}", get(pty_get).put(pty_update).delete(pty_delete))
         .route("/api/pty/{ptyID}/connect-token", post(pty_connect_token))
+        .route("/api/pty/{ptyID}/connect", get(pty_connect))
         .route("/api/shell", get(shell_list).post(shell_create))
         .route("/api/shell/{id}", get(shell_get).delete(shell_delete))
         .route("/api/shell/{id}/output", get(shell_output))
@@ -7683,7 +8475,10 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/browser/tunnel", get(browser_tunnel))
         .route("/api/experimental/job", get(accept_list))
         .route("/api/experimental/job/{id}/cancel", post(job_cancel))
-        .route("/api/experimental/machine", get(accept_list).post(accept_empty))
+        .route("/api/experimental/machine", get(machine_list).post(machine_add))
+        .route("/api/experimental/machine/file/ticket", post(machine_file_ticket))
+        .route("/api/experimental/machine/file/read", get(machine_file_read))
+        .route("/api/experimental/machine/file/list", get(machine_file_list))
         .route("/api/experimental/machine/link", get(accept_empty))
         .route("/api/experimental/machine/{name}", delete(machine_remove))
         .route("/api/experimental/machine/{name}/update", post(machine_update))

@@ -38,6 +38,8 @@ const OPENAI_CHAT_PATH: &str = "/openai/v1/chat/completions";
 const OPENAI_TRANSCRIPTIONS_PATH: &str = "/openai/v1/audio/transcriptions";
 const OPENAI_SPEECH_PATH: &str = "/openai/v1/audio/speech";
 const OPENAI_EMBEDDINGS_PATH: &str = "/openai/v1/embeddings";
+/// SystemOne decisions path, relative to [`inference_root`].
+const SYSTEMONE_DECISIONS_PATH: &str = "/systemone/v1/systemone";
 
 /// Body keys owned by [`build_body`]; values for these in
 /// `model.settings` never override the constructed request.
@@ -708,6 +710,13 @@ fn multipart_boundary() -> String {
     format!("----opencode-go-{}-{nanos}-{sequence}", std::process::id())
 }
 
+/// Pure: build the SystemOne decisions request body — `model`,
+/// `state` and `questions`, verbatim.
+#[must_use]
+pub fn build_systemone_body(model: &str, state: &str, questions: &Value) -> Value {
+    json!({ "model": model, "state": state, "questions": questions })
+}
+
 pub struct GoProvider {
     pub client: reqwest::Client,
     pub api_key: Option<String>,
@@ -917,6 +926,35 @@ impl GoProvider {
         let response = Self::checked_response(apply_headers(self.client.post(&url), &self.request_headers()).json(&body), "speech").await?;
         let bytes = response.bytes().await.context("opencode-go speech response body read failed")?;
         Ok(bytes.to_vec())
+    }
+
+    /// `POST {root}/systemone/v1/systemone`, where `{root}` is
+    /// [`inference_root`] of the configured `base_url`, with a JSON
+    /// body of `model`, `state` and `questions` (see
+    /// [`build_systemone_body`]). The decoded reply is returned
+    /// verbatim.
+    ///
+    /// Headers come from [`GoProvider::request_headers`] (`Bearer`,
+    /// `User-Agent`, optional org) with no `x-opencode-session`:
+    /// per the Go docs, decision models do not need a session header.
+    ///
+    /// # Errors
+    /// Fails if no API key is configured, the request fails, the
+    /// status is not successful, or the body is not valid JSON.
+    /// Errors never contain the API key.
+    pub async fn decisions_systemone(&self, model: &str, state: &str, questions: &Value) -> anyhow::Result<Value> {
+        self.ensure_api_key()?;
+        let url = format!("{}{}", inference_root(&self.base_url), SYSTEMONE_DECISIONS_PATH);
+        let body = build_systemone_body(model, state, questions);
+        let response = Self::checked_response(
+            apply_headers(self.client.post(&url), &self.request_headers()).json(&body),
+            "systemone decisions",
+        )
+        .await?;
+        response
+            .json()
+            .await
+            .context("opencode-go systemone decisions response was not valid JSON")
     }
 }
 
@@ -2683,5 +2721,87 @@ mod tests {
             .await
             .expect_err("missing API key must fail");
         assert_eq!(format!("{err:#}"), "OPENCODE_API_KEY not set");
+    }
+
+    #[test]
+    fn build_systemone_body_shape_is_model_state_questions_verbatim() {
+        let questions = json!([{ "id": "q1", "question": "Ship it?", "options": ["yes", "no"] }]);
+
+        let body = build_systemone_body("systemone-1", "state-abc", &questions);
+
+        assert_eq!(
+            body,
+            json!({ "model": "systemone-1", "state": "state-abc", "questions": questions })
+        );
+        assert_eq!(body.as_object().map(Map::len), Some(3));
+    }
+
+    #[tokio::test]
+    async fn decisions_systemone_posts_without_session_header_and_parses_reply_passthrough() {
+        let reply = json!({
+            "model": "systemone-1",
+            "decisions": [{ "id": "q1", "answer": "yes", "confidence": 0.9 }],
+            "usage": { "total_tokens": 42 },
+        });
+        let server = spawn_fake_server(200, "OK", reply.to_string());
+        let mut provider = GoProvider::new(Some("test-key-systemone".into()), server.base_url.clone());
+        provider.org_id = Some("org_systemone".into());
+        let questions = json!([{ "id": "q1", "question": "Ship it?", "options": ["yes", "no"] }]);
+
+        let value = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.decisions_systemone("systemone-1", "state-abc", &questions),
+        )
+        .await
+        .expect("decisions_systemone timed out")
+        .expect("decisions_systemone succeeds");
+
+        // Reply passthrough: decoded verbatim, nothing added or dropped.
+        assert_eq!(value, reply);
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /systemone/v1/systemone"), "request: {captured}");
+        assert_eq!(
+            server.captured_header("Authorization").as_deref(),
+            Some("Bearer test-key-systemone")
+        );
+        let user_agent = server.captured_header("User-Agent").expect("user agent present");
+        assert!(user_agent.starts_with("opencode-rust/"), "user agent: {user_agent}");
+        assert_eq!(server.captured_header("x-opencode-org-id").as_deref(), Some("org_systemone"));
+        // Decision models need no session header (Go docs).
+        assert_eq!(server.captured_header("x-opencode-session"), None);
+        let body = server.captured_body();
+        assert_eq!(body, build_systemone_body("systemone-1", "state-abc", &questions));
+        assert_eq!(body["model"], json!("systemone-1"));
+        assert_eq!(body["state"], json!("state-abc"));
+        assert_eq!(body["questions"], questions);
+    }
+
+    #[tokio::test]
+    async fn decisions_systemone_error_truncates_body_without_leaking_key() {
+        let long_body = format!("systemone-failed-{}", "x".repeat(2_000));
+        let server = spawn_fake_server(500, "Internal Server Error", long_body.clone());
+        let secret = "test-key-systemone-error-do-not-leak";
+        let provider = GoProvider::new(Some(secret.to_owned()), server.base_url.clone());
+        let questions = json!([{ "id": "q1", "question": "Ship it?" }]);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.decisions_systemone("systemone-1", "state-abc", &questions),
+        )
+        .await
+        .expect("decisions_systemone timed out")
+        .expect_err("500 must fail");
+        let message = format!("{err:#}");
+
+        assert!(message.contains("500"), "error: {message}");
+        assert!(!message.contains(&long_body), "full body leaked into error");
+        assert!(!message.contains(&"x".repeat(600)), "body not truncated: {message}");
+        assert!(!message.contains(secret), "error leaked key: {message}");
+        let truncated = message.rsplit(": ").next().expect("body after status");
+        let truncated_content = truncated.trim_end_matches('…');
+        assert_eq!(truncated_content.chars().count(), 512);
+        assert!(truncated.ends_with('…'), "truncated body: {truncated}");
+        // No session header is sent on the error path either.
+        assert_eq!(server.captured_header("x-opencode-session"), None);
     }
 }

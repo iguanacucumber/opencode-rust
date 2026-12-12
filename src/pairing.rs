@@ -15,6 +15,13 @@
 //! sight by an expired redeem attempt). Validity is `now < expires_at_ms`:
 //! a code is expired at exactly `created_ms + TTL`.
 //!
+//! A successful redeem also retains the issued session token in
+//! [`PairingStore::tokens`] until `redeem_ms + TOKEN_TTL_MS` (10
+//! minutes, same boundary rule): [`PairingStore::validate_token`] /
+//! [`PairingStore::validate_at`] report whether a token was issued by
+//! this store and is unexpired, and [`PairingStore::revoke_token`]
+//! removes it.
+//!
 //! [`PairingStore::redeem`] error kinds (the `String` in `Err`):
 //! - [`ERR_UNKNOWN_CODE`] (`"unknown_code"`): no entry for the code.
 //! - [`ERR_EXPIRED_CODE`] (`"expired_code"`): entry existed but expired;
@@ -35,6 +42,9 @@ pub const PAIRING_TTL_MS: i64 = 600_000;
 
 /// Pairing-code lifetime in seconds, as returned in `expires_in`.
 pub const PAIRING_EXPIRES_IN: i64 = 600;
+
+/// Session-token lifetime in milliseconds (10 minutes from redeem).
+pub const TOKEN_TTL_MS: i64 = PAIRING_TTL_MS;
 
 /// [`PairingStore::redeem`] error kind: no entry exists for the code.
 pub const ERR_UNKNOWN_CODE: &str = "unknown_code";
@@ -111,6 +121,9 @@ pub struct PairingEntry {
 pub struct PairingStore {
     /// Live and redeemed-but-unexpired codes, keyed by code string.
     pub inner: Mutex<HashMap<String, PairingEntry>>,
+    /// Issued session tokens, keyed by token string; value is the
+    /// token expiry instant in Unix ms (`redeem_ms + TOKEN_TTL_MS`).
+    pub tokens: Mutex<HashMap<String, i64>>,
 }
 
 impl Default for PairingStore {
@@ -125,6 +138,7 @@ impl PairingStore {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(HashMap::new()),
         }
     }
 
@@ -144,6 +158,7 @@ impl PairingStore {
     #[must_use]
     pub fn create_at(&self, now_ms: i64) -> Value {
         let expires_at_ms = now_ms.saturating_add(PAIRING_TTL_MS);
+        lock(&self.tokens).retain(|_, token_expires_at_ms| *token_expires_at_ms > now_ms);
         let mut inner = lock(&self.inner);
         Self::prune_expired(&mut inner, now_ms);
         loop {
@@ -165,8 +180,10 @@ impl PairingStore {
     }
 
     /// Redeem `code` at the current time. On success returns the
-    /// `PairingSession` body `{"token": "..."}` and marks the code
-    /// redeemed (single-use). Errors are the documented kinds:
+    /// `PairingSession` body `{"token": "..."}`, marks the code
+    /// redeemed (single-use) and retains the token for
+    /// [`PairingStore::validate_token`] until `now + TOKEN_TTL_MS`.
+    /// Errors are the documented kinds:
     /// [`ERR_UNKNOWN_CODE`], [`ERR_EXPIRED_CODE`] or
     /// [`ERR_ALREADY_REDEEMED`].
     pub fn redeem(&self, code: &str) -> Result<Value, String> {
@@ -189,7 +206,15 @@ impl PairingStore {
                 if let Some(entry) = inner.get_mut(code) {
                     entry.redeemed = true;
                 }
-                Ok(json!({"token": gen_token(now_ms)}))
+                let token = loop {
+                    let candidate = gen_token(now_ms);
+                    let exists = lock(&self.tokens).contains_key(&candidate);
+                    if !exists {
+                        break candidate;
+                    }
+                };
+                lock(&self.tokens).insert(token.clone(), now_ms.saturating_add(TOKEN_TTL_MS));
+                Ok(json!({"token": token}))
             }
         }
     }
@@ -208,6 +233,36 @@ impl PairingStore {
         lock(&self.inner)
             .get(code)
             .is_some_and(|entry| !entry.redeemed && entry.expires_at_ms > now_ms)
+    }
+
+    /// Whether `token` was issued by a successful redeem on this
+    /// store and is unexpired right now. Non-consuming peek: nothing
+    /// is removed (expired tokens are pruned on the next
+    /// [`PairingStore::create_at`]; validity is `now < expires_at_ms`).
+    #[must_use]
+    pub fn validate_token(&self, token: &str) -> bool {
+        self.validate_at(token, crate::types::now_ms())
+    }
+
+    /// Like [`PairingStore::validate_token`], but evaluated at the
+    /// injected `now_ms`.
+    #[must_use]
+    pub fn validate_at(&self, token: &str, now_ms: i64) -> bool {
+        lock(&self.tokens).get(token).is_some_and(|&expires_at_ms| expires_at_ms > now_ms)
+    }
+
+    /// Alias for [`PairingStore::validate_at`].
+    #[must_use]
+    pub fn validate_token_at(&self, token: &str, now_ms: i64) -> bool {
+        self.validate_at(token, now_ms)
+    }
+
+    /// Revoke `token`: remove it from the store so it no longer
+    /// validates. Returns `true` if a stored token was removed,
+    /// `false` if the token was unknown (already revoked / never
+    /// issued).
+    pub fn revoke_token(&self, token: &str) -> bool {
+        lock(&self.tokens).remove(token).is_some()
     }
 
     /// Number of stored entries (including expired ones not yet pruned
@@ -351,5 +406,68 @@ mod tests {
         assert!(!session["token"].as_str().unwrap().is_empty());
         assert!(!store.is_valid(&code));
         assert_eq!(store.redeem(&code), Err(ERR_ALREADY_REDEEMED.to_owned()));
+    }
+
+    fn redeem_token_at(store: &PairingStore, code: &str, now_ms: i64) -> String {
+        store.redeem_at(code, now_ms).unwrap()["token"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn redeemed_token_validates_until_expiry_boundary() {
+        let store = PairingStore::new();
+        let code = store.create_at(T0)["code"].as_str().unwrap().to_owned();
+        let token = redeem_token_at(&store, &code, T0 + 1);
+
+        // Retained with expiry TOKEN_TTL_MS after redeem.
+        assert_eq!(lock(&store.tokens)[&token], T0 + 1 + TOKEN_TTL_MS);
+        assert!(store.validate_at(&token, T0 + 1));
+        assert!(store.validate_token_at(&token, T0 + TOKEN_TTL_MS));
+        assert!(store.validate_at(&token, T0 + 1 + TOKEN_TTL_MS - 1));
+        // Expired at exactly the expiry instant (now < expires_at_ms).
+        assert!(!store.validate_at(&token, T0 + 1 + TOKEN_TTL_MS));
+        assert!(!store.validate_at(&token, T0 + 1 + TOKEN_TTL_MS + 1));
+    }
+
+    #[test]
+    fn validate_token_unknown_is_false() {
+        let store = PairingStore::new();
+        assert!(!store.validate_token("no-such-token"));
+        assert!(!store.validate_at("no-such-token", T0));
+        assert!(!store.validate_token_at("", T0));
+
+        // Failed redeems issue no token.
+        assert_eq!(store.redeem_at("000000", T0), Err(ERR_UNKNOWN_CODE.to_owned()));
+        insert(&store, "654321", T0, T0 + PAIRING_TTL_MS, false);
+        assert_eq!(store.redeem_at("654321", T0 + PAIRING_TTL_MS), Err(ERR_EXPIRED_CODE.to_owned()));
+        assert!(lock(&store.tokens).is_empty());
+    }
+
+    #[test]
+    fn revoke_token_invalidates_and_isolates_other_tokens() {
+        let store = PairingStore::new();
+        let code_a = store.create_at(T0)["code"].as_str().unwrap().to_owned();
+        let code_b = store.create_at(T0)["code"].as_str().unwrap().to_owned();
+        let token_a = redeem_token_at(&store, &code_a, T0 + 1);
+        let token_b = redeem_token_at(&store, &code_b, T0 + 2);
+        assert_ne!(token_a, token_b);
+        assert!(store.validate_at(&token_a, T0 + 2));
+        assert!(store.validate_at(&token_b, T0 + 2));
+
+        assert!(store.revoke_token(&token_a));
+        assert!(!store.validate_at(&token_a, T0 + 2));
+        assert!(store.validate_at(&token_b, T0 + 2));
+        // Second revoke / unknown token: nothing removed.
+        assert!(!store.revoke_token(&token_a));
+        assert!(!store.revoke_token("no-such-token"));
+    }
+
+    #[test]
+    fn wall_clock_validate_and_revoke_token_roundtrip() {
+        let store = PairingStore::new();
+        let code = store.create()["code"].as_str().unwrap().to_owned();
+        let token = store.redeem(&code).unwrap()["token"].as_str().unwrap().to_owned();
+        assert!(store.validate_token(&token));
+        assert!(store.revoke_token(&token));
+        assert!(!store.validate_token(&token));
     }
 }

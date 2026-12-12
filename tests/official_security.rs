@@ -8,7 +8,10 @@
 //! middleware-expectation tests: they assert upstream behaviour and are
 //! expected to fail until the middleware lands in the main integration.
 //! Basic-auth password cases are ACTIVE via `start_server_with_env`
-//! (`OPENCODE_RUST_PASSWORD` on the child); server session-token auth,
+//! (`OPENCODE_RUST_PASSWORD` on the child); pairing-token acceptance
+//! (`pairing_token_as_basic_password_200_wrong_token_401`) is likewise
+//! ACTIVE but expected-red until the auth middleware accepts
+//! `pairing.validate_token`. Server session-token auth,
 //! remote-access pair-policy, defect injection, and the `/api/*` 404
 //! fallback remain `#[ignore]` parity gaps citing the source case, so
 //! un-ignoring one is the parity checklist.
@@ -312,6 +315,46 @@ fn extract_id(body: &str) -> String {
     let id = &rest[..end];
     assert!(!id.is_empty(), "id must not be empty: {body}");
     id.to_string()
+}
+
+/// First `"<field>":"..."` string value in a JSON body (pair/connect).
+fn extract_string_field(body: &str, field: &str) -> String {
+    let marker = format!("\"{field}\":\"");
+    let start = body
+        .find(&marker)
+        .unwrap_or_else(|| panic!("expected a {marker:?} field in body: {body}"))
+        + marker.len();
+    let rest = &body[start..];
+    let end = rest
+        .find('"')
+        .unwrap_or_else(|| panic!("unterminated {field:?} field in body: {body}"));
+    let value = &rest[..end];
+    assert!(!value.is_empty(), "{field} must not be empty: {body}");
+    value.to_string()
+}
+
+/// Std-only base64 encode for building dynamic Basic credentials.
+fn b64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// `Authorization: Basic <base64>` value for a `"user:password"` string.
+fn basic_auth(credentials: &str) -> String {
+    format!("Basic {}", b64_encode(credentials.as_bytes()))
 }
 
 /// Saved entry id whose object carries `"resource":"<resource>"`.
@@ -717,6 +760,58 @@ fn basic_auth_garbage_header_401_when_password_set() {
     );
     assert_eq!(garbage.status, 401, "garbage header body: {}", garbage.body);
     assert_contains(&garbage.body, "\"_tag\":\"UnauthorizedError\"", "garbage header _tag");
+}
+
+/// Pairing flow: with a password set at spawn, the password-authenticated
+/// owner creates a code (POST /api/pair, behind Basic middleware), the
+/// unauthenticated client redeems it (GET /auth/connect/{code} -> bare
+/// PairingSession `{token}` for this harness's `Accept: application/json`),
+/// and the issued token is then accepted as the Basic password
+/// (`opencode:<token>`) on /api/* — while a never-issued token is 401.
+///
+/// ACTIVE expectation, expected-red until the auth middleware accepts
+/// `pairing.validate_token` (integrator wiring, after the pairing store
+/// lands token validation): today pair/connect already issue a token, but
+/// the middleware checks only the configured password, so the token
+/// request below gets 401 instead of 200. The wrong-token 401 already
+/// holds; it pins that acceptance stays selective once wiring lands.
+#[test]
+fn pairing_token_as_basic_password_200_wrong_token_401() {
+    let server = start_server_with_env("secret");
+    let port = server.port;
+
+    let pair = request(
+        port,
+        "POST",
+        "/api/pair",
+        Some("{}"),
+        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")], // opencode:secret
+    );
+    assert_eq!(pair.status, 200, "POST /api/pair body: {}", pair.body);
+    let code = extract_string_field(&pair.body, "code");
+
+    let connect = get(port, &format!("/auth/connect/{code}"));
+    assert_eq!(connect.status, 200, "GET /auth/connect/{{code}} body: {}", connect.body);
+    let token = extract_string_field(&connect.body, "token");
+
+    let issued = request(
+        port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", &basic_auth(&format!("opencode:{token}")))],
+    );
+    assert_eq!(issued.status, 200, "issued pairing token body: {}", issued.body);
+
+    let wrong = request(
+        port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", &basic_auth("opencode:wrong-token-not-issued"))],
+    );
+    assert_eq!(wrong.status, 401, "wrong pairing token body: {}", wrong.body);
+    assert_contains(&wrong.body, "\"_tag\":\"UnauthorizedError\"", "wrong token _tag");
 }
 
 /// Upstream `auth.test.ts:11-30` + `remote-access.test.ts:61-68`: server

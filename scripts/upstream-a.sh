@@ -6,12 +6,19 @@
 # default). Pass --build to run `cargo build` first with CARGO_BUILD_JOBS=2.
 #
 # Usage:
-#   scripts/upstream-a.sh [--build]
+#   scripts/upstream-a.sh [--build] [file ...]
+#   file   optional test basenames without .test.ts (e.g. config session-update);
+#          default runs every file in FILES
 # Env:
 #   RUST_TEST_PORT   port for Rust server + RUST_TEST_URL (default 14301)
 #   OPENCODE_RUST_BIN  binary path (default <repo>/target/debug/opencode-rust)
 #   UPSTREAM_SERVER_DIR  upstream packages/server dir
 #                        (default /tmp/opencode/upstream/packages/server)
+#
+# The shared Rust server on RUST_TEST_PORT is the RUST_TEST_URL fallback for
+# shim paths without a per-config-directory dedicated spawn. The bun runs
+# also get RUST_BIN=$BIN, so shim dedicated spawns (per make/serveRoutes
+# with config.directory) use the same binary as the shared server.
 #
 # Prints a Markdown results table on stdout; per-file logs + server log
 # are kept under the printed temp dir. Exit 1 if any test fails/errors,
@@ -20,6 +27,7 @@ set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${OPENCODE_RUST_BIN:-$ROOT/target/debug/opencode-rust}"
+export RUST_BIN="$BIN"
 PORT="${RUST_TEST_PORT:-14301}"
 BASE="http://127.0.0.1:$PORT"
 SERVER_DIR="${UPSTREAM_SERVER_DIR:-/tmp/opencode/upstream/packages/server}"
@@ -48,20 +56,61 @@ FILES=(
 )
 
 BUILD=0
+REQUESTED=()
 for arg in "$@"; do
 	case "$arg" in
 	--build) BUILD=1 ;;
 	-h | --help)
-		printf 'usage: %s [--build]\n' "$0" >&2
+		printf 'usage: %s [--build] [file ...]\n' "$0" >&2
+		printf 'file: test basename without .test.ts (e.g. config session-update); default: all files\n' >&2
+		printf 'files: %s\n' "${FILES[*]}" >&2
 		printf 'env: RUST_TEST_PORT (default 14301), OPENCODE_RUST_BIN, UPSTREAM_SERVER_DIR\n' >&2
 		exit 2
 		;;
-	*)
+	-*)
 		printf 'upstream-a: unknown argument: %s\n' "$arg" >&2
 		exit 2
 		;;
+	*)
+		req="$arg"
+		req="${req#./test/}"
+		req="${req#test/}"
+		req="${req%.test.ts}"
+		req="${req%.ts}"
+		REQUESTED+=("$req")
+		;;
 	esac
 done
+
+# Optional positional file filter: keep only requested files (in the order
+# given, duplicates dropped); unknown names are a setup error (2).
+if [ "${#REQUESTED[@]}" -gt 0 ]; then
+	FILTERED=()
+	for req in "${REQUESTED[@]}"; do
+		found=0
+		for f in "${FILES[@]}"; do
+			if [ "$f" = "$req" ]; then
+				found=1
+				break
+			fi
+		done
+		if [ "$found" != 1 ]; then
+			printf 'upstream-a: unknown test file: %s (choose from: %s)\n' "$req" "${FILES[*]}" >&2
+			exit 2
+		fi
+		dup=0
+		for ((i = 0; i < ${#FILTERED[@]}; i++)); do
+			if [ "${FILTERED[i]}" = "$req" ]; then
+				dup=1
+				break
+			fi
+		done
+		if [ "$dup" = 0 ]; then
+			FILTERED+=("$req")
+		fi
+	done
+	FILES=("${FILTERED[@]}")
+fi
 
 case "$PORT" in
 '' | *[!0-9]*)
@@ -234,7 +283,7 @@ for f in "${FILES[@]}"; do
 
 	log="$LOGDIR/$f.log"
 	printf '==> %s ... ' "$f"
-	if RUST_TEST_URL="$BASE" nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1; then
+	if RUST_TEST_URL="$BASE" RUST_BIN="$BIN" nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1; then
 		rc=0
 	else
 		rc=$?

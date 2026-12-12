@@ -933,7 +933,9 @@ pub async fn refresh_loop(
         }
         let snapshot = registry.models_snapshot();
         match tokio::time::timeout(REFRESH_TIMEOUT, refresh(&snapshot)).await {
-            Ok(models) if !models.is_empty() => {
+            // refresh() falls back to the 3-model curated set on fetch error;
+            // never let that clobber a larger live/disk catalog.
+            Ok(models) if models.len() > 3 || snapshot.len() <= 3 => {
                 consecutive_failures = 0;
                 let extra = config_models(&crate::config::load(&directory).raw);
                 let merged = merge_models(models, extra);
@@ -1218,5 +1220,180 @@ mod cache_tests {
         assert!(load_cached_from(&target).is_empty());
         assert!(tmp_leftovers(&dir).is_empty());
         cleanup(&dir);
+    }
+}
+
+/// Whether `model` is a chat model: its `model_type` is exactly `"chat"`.
+///
+/// models.dev may also carry non-chat models (`"embedding"`, `"image"`,
+/// `"speech"`, …). `parse_models_dev`/`to_model_info` preserve those
+/// types verbatim (raw `"type"` field; missing/empty/non-string defaults
+/// to `"chat"`), so this is an exact-match predicate, with no case
+/// folding or trimming.
+#[must_use]
+pub fn is_chat_model(model: &ModelInfo) -> bool {
+    model.model_type == "chat"
+}
+
+/// Count `models` by `model_type`, keyed in sorted order (`BTreeMap`).
+///
+/// Every entry is counted under its verbatim `model_type` (including
+/// `""` for a manually constructed model with an empty type): no types
+/// are dropped, merged, or normalized. An empty slice yields an empty
+/// map, and the counts always sum to `models.len()`.
+#[must_use]
+pub fn partition_by_type(models: &[ModelInfo]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for model in models {
+        *counts.entry(model.model_type.clone()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Cloned subset of `models` that are chat models (see [`is_chat_model`]),
+/// in original order.
+///
+/// Intended for registry/provider fallback decisions that need a usable
+/// chat model (e.g. picking a fallback when no chat model is available).
+/// It is NOT used to drop non-chat models from `/api/model`: the catalog
+/// retains every type (see [`parse_models_dev`]), and deciding which
+/// types a `/api/model` response exposes is handled by the endpoint's
+/// `types` filter, not by filtering the catalog here.
+#[must_use]
+pub fn chat_models(models: &[ModelInfo]) -> Vec<ModelInfo> {
+    models.iter().filter(|model| is_chat_model(model)).cloned().collect()
+}
+
+#[cfg(test)]
+mod model_type_tests {
+    use super::*;
+
+    fn model_with_type(id: &str, model_type: &str) -> ModelInfo {
+        let mut model = fallback_models()[0].clone();
+        model.id = id.to_owned();
+        model.model_id = id.to_owned();
+        model.model_type = model_type.to_owned();
+        model
+    }
+
+    fn find_model<'a>(models: &'a [ModelInfo], id: &str) -> &'a ModelInfo {
+        models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("model {id} not found in {models:?}"))
+    }
+
+    #[test]
+    fn is_chat_model_is_exact_chat_match_only() {
+        assert!(is_chat_model(&model_with_type("c", "chat")));
+        for ty in ["embedding", "image", "speech", "language", "Chat", "CHAT", " chat", "chat ", ""] {
+            assert!(!is_chat_model(&model_with_type("x", ty)), "expected non-chat for {ty:?}");
+        }
+    }
+
+    #[test]
+    fn partition_by_type_counts_every_model_sorted() {
+        assert!(partition_by_type(&[]).is_empty());
+
+        let models = vec![
+            model_with_type("c1", "chat"),
+            model_with_type("e1", "embedding"),
+            model_with_type("i1", "image"),
+            model_with_type("c2", "chat"),
+            model_with_type("s1", "speech"),
+            model_with_type("e2", "embedding"),
+            model_with_type("blank", ""),
+        ];
+        let counts = partition_by_type(&models);
+        assert_eq!(
+            counts,
+            BTreeMap::from([
+                ("".to_owned(), 1),
+                ("chat".to_owned(), 2),
+                ("embedding".to_owned(), 2),
+                ("image".to_owned(), 1),
+                ("speech".to_owned(), 1),
+            ])
+        );
+        // BTreeMap iteration is in sorted key order; counts sum to len.
+        assert_eq!(
+            counts.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["", "chat", "embedding", "image", "speech"]
+        );
+        assert_eq!(counts.values().sum::<usize>(), models.len());
+    }
+
+    #[test]
+    fn chat_models_filters_clones_and_preserves_order() {
+        assert!(chat_models(&[]).is_empty());
+        assert!(chat_models(&[model_with_type("e1", "embedding")]).is_empty());
+
+        let models = vec![
+            model_with_type("emb", "embedding"),
+            model_with_type("chat-1", "chat"),
+            model_with_type("img", "image"),
+            model_with_type("chat-2", "chat"),
+        ];
+        let mut filtered = chat_models(&models);
+        assert_eq!(filtered.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["chat-1", "chat-2"]);
+        assert!(filtered.iter().all(is_chat_model));
+
+        // Returned models are clones: mutating them leaves the input intact.
+        filtered[0].name = "Mutated".into();
+        filtered[0].model_type = "image".into();
+        assert_ne!(models[1].name, "Mutated");
+        assert_eq!(models[1].model_type, "chat");
+
+        // Curated fallback catalog is all-chat.
+        let fallback = fallback_models();
+        assert_eq!(chat_models(&fallback).len(), fallback.len());
+        assert_eq!(partition_by_type(&fallback), BTreeMap::from([("chat".to_owned(), fallback.len())]));
+    }
+
+    #[test]
+    fn parse_models_dev_preserves_non_chat_types_and_defaults_missing_to_chat() {
+        let v = json!({
+            "opencode-go": {"models": {
+                "emb": {"id": "emb", "type": "embedding"},
+                "img": {"id": "img", "type": "image"},
+                "sp": {"id": "sp", "type": "speech"},
+                "chat-explicit": {"id": "chat-explicit", "type": "chat"},
+                "chat-default": {"id": "chat-default", "name": "No Type"},
+                "chat-empty-type": {"id": "chat-empty-type", "type": ""},
+                "chat-nonstring-type": {"id": "chat-nonstring-type", "type": 42}
+            }}
+        });
+        let models = parse_models_dev(&v);
+
+        // Non-chat types are preserved, not dropped by parsing.
+        assert_eq!(models.len(), 7);
+        assert_eq!(find_model(&models, "emb").model_type, "embedding");
+        assert_eq!(find_model(&models, "img").model_type, "image");
+        assert_eq!(find_model(&models, "sp").model_type, "speech");
+        assert_eq!(find_model(&models, "chat-explicit").model_type, "chat");
+        // Missing, empty, and non-string raw `type` all default to chat.
+        assert_eq!(find_model(&models, "chat-default").model_type, "chat");
+        assert_eq!(find_model(&models, "chat-empty-type").model_type, "chat");
+        assert_eq!(find_model(&models, "chat-nonstring-type").model_type, "chat");
+
+        assert_eq!(
+            partition_by_type(&models),
+            BTreeMap::from([
+                ("chat".to_owned(), 4),
+                ("embedding".to_owned(), 1),
+                ("image".to_owned(), 1),
+                ("speech".to_owned(), 1),
+            ])
+        );
+        let chat_owned = chat_models(&models);
+        let chats: Vec<&str> = chat_owned.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(chats.len(), 4);
+        for id in ["chat-explicit", "chat-default", "chat-empty-type", "chat-nonstring-type"] {
+            assert!(chats.contains(&id), "expected {id} in chat_models: {chats:?}");
+        }
+        for id in ["emb", "img", "sp"] {
+            assert!(!is_chat_model(find_model(&models, id)));
+            assert!(!chats.contains(&id), "expected {id} excluded from chat_models");
+        }
     }
 }

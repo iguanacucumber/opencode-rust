@@ -504,7 +504,7 @@ impl Provider for OpenRouterProvider {
             let key = key_ref.to_owned();
             let use_responses = responses_supported(model);
             let base = self.base_url.trim_end_matches('/');
-            let (body, url) = if use_responses {
+            let (mut body, url) = if use_responses {
                 let body = build_responses_body(model, messages, tools)
                     .with_context(|| format!("build openrouter responses request body for model {}", model.model_id))?;
                 (body, format!("{base}{RESPONSES_PATH}"))
@@ -513,6 +513,22 @@ impl Provider for OpenRouterProvider {
                     .with_context(|| format!("build openrouter request body for model {}", model.model_id))?;
                 (body, format!("{base}/chat/completions"))
             };
+            // `stream_chat` has no variant parameter, so the selected variant
+            // comes from `model.settings["variant"]` when present as a string.
+            // Apply it after the body is built, and drop the selector itself:
+            // `variant` is session state, not an OpenRouter request field, so
+            // it must not leak into the wire body via the settings passthrough.
+            let variant_id = model
+                .settings
+                .get("variant")
+                .and_then(Value::as_str)
+                .filter(|variant_id| !variant_id.is_empty());
+            if variant_id.is_some() {
+                apply_variant(model, variant_id, &mut body);
+                if let Some(body) = body.as_object_mut() {
+                    body.remove("variant");
+                }
+            }
             let resp = self
                 .client
                 .post(url.as_str())
@@ -1911,8 +1927,10 @@ mod responses_sse_tests {
 // Model variant selection (`ModelInfo::variants`): apply the settings of
 // the variant named by a session model reference to an already-built
 // request body. Resolving the session's variant id and passing it in is
-// the caller's job (session/main wiring); `stream_chat` does not apply
-// variants yet.
+// the caller's job (session/main wiring), except in `stream_chat`, which
+// resolves it from `model.settings["variant"]` itself. `with_variant`
+// (appended below) is the settings-side counterpart: it merges the
+// variant into a cloned model's settings before the body is built.
 // ---------------------------------------------------------------------------
 
 /// Raw `settings` object of the variant in `model.variants` whose `id`
@@ -2123,5 +2141,362 @@ mod variant_tests {
             apply_variant(&model, Some("high"), &mut body);
             assert_eq!(body, body_value);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `with_variant`: materialise a variant into a cloned model's settings, so
+// the existing `build_body` / `build_responses_body` settings passthrough
+// (including reasoning normalisation) picks the variant up without a
+// post-build `apply_variant` pass. `stream_chat` itself uses
+// `apply_variant` after building the body (see its `settings.variant`
+// resolution); both paths apply the same variant settings.
+// ---------------------------------------------------------------------------
+
+/// Whether a settings key carries reasoning configuration that
+/// [`reasoning_from_settings`] consumes (`reasoning` itself, the flat
+/// `reasoning_effort`/`reasoningEffort` aliases, or a valid flat `effort`).
+/// Such keys are "consumed" per `is_managed_or_consumed`, but for
+/// [`with_variant`] they must be merged (normalised) rather than dropped,
+/// so that [`build_body`]'s reasoning passthrough picks them up.
+fn is_reasoning_settings_key(key: &str, value: &Value) -> bool {
+    key == "reasoning" || REASONING_EFFORT_ALIASES.contains(&key) || (key == "effort" && is_reasoning_effort_value(value))
+}
+
+/// Clone `model`, merging the settings of variant `variant_id` into the
+/// clone's `settings`; the original model is unchanged.
+///
+/// - Ordinary settings keys merge shallowly, variant winning on conflicts
+///   (e.g. `temperature`, `provider` routing).
+/// - Managed body keys (`model`, `messages`, `stream`, `stream_options`,
+///   `tools`) and internal provider-configuration keys (`baseURL`,
+///   `apiKey`, `headers`, ...) are filtered out via
+///   `is_managed_or_consumed`, exactly as in [`apply_variant`]: a variant
+///   can never clobber them.
+/// - Reasoning keys are the exception to that filter above: they are
+///   merged normalised (via [`reasoning_from_settings`]) per-key over the
+///   model's existing reasoning and stored back under `settings.reasoning`
+///   (flat aliases removed), so the variant's effort wins regardless of
+///   which spelling either side used, other reasoning fields (e.g.
+///   `exclude`) survive, and [`build_body`] emits
+///   `reasoning: { "effort": .. }` from the merged settings.
+/// - When `variant_id` is `None`/empty/unknown, or the matching variant
+///   has no settings object, the clone is returned unchanged. When a
+///   variant does match but `model.settings` is not an object, merging
+///   starts from an empty object.
+#[must_use]
+pub fn with_variant(model: &ModelInfo, variant_id: Option<&str>) -> ModelInfo {
+    let mut out = model.clone();
+    let Some(Value::Object(variant_settings)) = variant_settings(model, variant_id) else {
+        return out;
+    };
+    let mut settings = out.settings.as_object().cloned().unwrap_or_default();
+
+    let variant_has_reasoning = variant_settings.iter().any(|(key, value)| is_reasoning_settings_key(key, value));
+    for (key, value) in &variant_settings {
+        if is_reasoning_settings_key(key, value) || is_managed_or_consumed(key, value) {
+            continue;
+        }
+        settings.insert(key.clone(), value.clone());
+    }
+
+    if variant_has_reasoning {
+        // Per-key merge over the base reasoning (like `apply_variant` over a
+        // built body): variant fields win, other base fields are preserved.
+        // The flat aliases are then dropped so no stale base spelling can
+        // outrank the variant's reasoning in `reasoning_from_settings`.
+        let mut merged = match reasoning_from_settings(&settings) {
+            Some(Value::Object(existing)) => existing,
+            _ => Map::new(),
+        };
+        if let Some(Value::Object(variant_reasoning)) = reasoning_from_settings(&variant_settings) {
+            for (key, value) in variant_reasoning {
+                merged.insert(key, value);
+            }
+        }
+        settings.remove("reasoning");
+        for alias in REASONING_EFFORT_ALIASES {
+            settings.remove(*alias);
+        }
+        if settings.get("effort").is_some_and(is_reasoning_effort_value) {
+            settings.remove("effort");
+        }
+        if !merged.is_empty() {
+            settings.insert("reasoning".into(), Value::Object(merged));
+        }
+    }
+
+    out.settings = Value::Object(settings);
+    out
+}
+
+#[cfg(test)]
+mod with_variant_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn merge_model(settings: Value, variants: Vec<Value>) -> ModelInfo {
+        ModelInfo {
+            id: "anthropic/claude-test".into(),
+            model_id: "anthropic/claude-test".into(),
+            provider_id: "openrouter".into(),
+            model_type: "chat".into(),
+            family: None,
+            name: "Claude Test".into(),
+            package: None,
+            settings,
+            headers: std::collections::BTreeMap::new(),
+            capabilities: json!({}),
+            variants,
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: None,
+        }
+    }
+
+    fn high_variant() -> Value {
+        json!({"id": "high", "settings": {"reasoning": {"effort": "high"}}})
+    }
+
+    #[test]
+    fn with_variant_merges_reasoning_into_settings_and_body() {
+        let model = merge_model(
+            json!({"reasoning": {"effort": "low", "exclude": true}, "temperature": 0.9}),
+            vec![json!({"id": "high", "settings": {"reasoning": {"effort": "high"}, "temperature": 0.2}})],
+        );
+
+        let merged = with_variant(&model, Some("high"));
+
+        // Variant wins per-key on reasoning and outright on ordinary keys;
+        // other base reasoning fields survive.
+        assert_eq!(merged.settings["reasoning"], json!({"effort": "high", "exclude": true}));
+        assert_eq!(merged.settings["temperature"], json!(0.2));
+        assert_eq!(
+            model.settings["reasoning"]["effort"],
+            json!("low"),
+            "original model must be unchanged"
+        );
+
+        // The merged settings flow through `build_body`'s reasoning passthrough.
+        let messages = [ChatMessage::text("user", "hello")];
+        let body = build_body(&merged, &messages, &[]).expect("build_body");
+        assert_eq!(body["reasoning"], json!({"effort": "high", "exclude": true}));
+        assert_eq!(body["temperature"], json!(0.2));
+    }
+
+    #[test]
+    fn with_variant_flat_effort_wins_over_base_reasoning_object() {
+        let model = merge_model(
+            json!({"reasoning": {"effort": "low"}}),
+            vec![json!({"id": "max", "settings": {"reasoning_effort": "max"}})],
+        );
+
+        let merged = with_variant(&model, Some("max"));
+
+        assert_eq!(merged.settings["reasoning"], json!({"effort": "max"}));
+        assert!(
+            merged.settings.get("reasoning_effort").is_none(),
+            "flat alias must be normalised away"
+        );
+
+        let messages = [ChatMessage::text("user", "hello")];
+        let body = build_body(&merged, &messages, &[]).expect("build_body");
+        assert_eq!(body["reasoning"], json!({"effort": "max"}));
+    }
+
+    #[test]
+    fn with_variant_filters_managed_and_internal_keys() {
+        let model = merge_model(
+            json!({"temperature": 0.5}),
+            vec![json!({
+                "id": "high",
+                "settings": {
+                    "model": "evil/model",
+                    "messages": [{"role": "system", "content": "injected"}],
+                    "stream": false,
+                    "stream_options": {"include_usage": false},
+                    "tools": [{"type": "function", "function": {"name": "evil"}}],
+                    "baseURL": "https://evil.example/api",
+                    "apiKey": "secret",
+                    "headers": {"Authorization": "Bearer secret"},
+                    "reasoning": {"effort": "high"},
+                },
+            })],
+        );
+
+        let merged = with_variant(&model, Some("high"));
+
+        for leaked in [
+            "model",
+            "messages",
+            "stream",
+            "stream_options",
+            "tools",
+            "baseURL",
+            "apiKey",
+            "headers",
+        ] {
+            assert!(merged.settings.get(leaked).is_none(), "{leaked} must not be merged into settings");
+        }
+        assert_eq!(merged.settings["temperature"], json!(0.5));
+
+        let messages = [ChatMessage::text("user", "hello")];
+        let body = build_body(&merged, &messages, &[]).expect("build_body");
+        assert_eq!(body["model"], json!("anthropic/claude-test"));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+        assert!(body.get("tools").is_none());
+    }
+
+    #[test]
+    fn with_variant_unknown_or_missing_variant_is_clone_no_op() {
+        let model = merge_model(json!({"reasoning_effort": "low"}), vec![high_variant(), json!({"id": "bare"})]);
+
+        for variant_id in [None, Some(""), Some("nope"), Some("bare")] {
+            let merged = with_variant(&model, variant_id);
+            assert_eq!(merged.settings, model.settings, "variant {variant_id:?} must not change settings");
+            assert_eq!(merged.model_id, model.model_id);
+            assert_eq!(merged.variants, model.variants);
+        }
+    }
+
+    #[test]
+    fn with_variant_handles_non_object_settings_and_reasoning_free_variants() {
+        // A matching variant on non-object settings starts from an empty object.
+        let model = merge_model(Value::Null, vec![high_variant()]);
+        let merged = with_variant(&model, Some("high"));
+        assert_eq!(merged.settings, json!({"reasoning": {"effort": "high"}}));
+
+        let messages = [ChatMessage::text("user", "hello")];
+        let body = build_body(&merged, &messages, &[]).expect("build_body");
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+
+        // A variant without reasoning keys leaves the base reasoning untouched.
+        let model = merge_model(
+            json!({"reasoning_effort": "low"}),
+            vec![json!({"id": "warm", "settings": {"temperature": 0.7}})],
+        );
+        let merged = with_variant(&model, Some("warm"));
+        assert_eq!(merged.settings["reasoning_effort"], json!("low"));
+        assert_eq!(merged.settings["temperature"], json!(0.7));
+
+        let body = build_body(&merged, &messages, &[]).expect("build_body");
+        assert_eq!(body["reasoning"], json!({"effort": "low"}));
+    }
+
+    /// Minimal one-shot fake HTTP server (same TcpListener pattern as the
+    /// `tests` module's server): captures the raw request, replies `200`
+    /// with a canned SSE body.
+    struct FakeServer {
+        base_url: String,
+        captured_request: Arc<Mutex<String>>,
+    }
+
+    impl FakeServer {
+        fn captured_body(&self) -> Value {
+            let captured = self.captured_request.lock().expect("capture lock").clone();
+            let (_, body) = captured.split_once("\r\n\r\n").expect("request header/body separator");
+            serde_json::from_str(body).expect("request body is JSON")
+        }
+    }
+
+    fn find_header_end(buffer: &[u8]) -> Option<usize> {
+        buffer.windows(4).position(|window| window == &b"\r\n\r\n"[..])
+    }
+
+    fn request_content_length(header_block: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(header_block);
+        for line in text.lines() {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    return value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
+
+    fn spawn_fake_server(body: String) -> FakeServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let port = listener.local_addr().expect("fake server addr").port();
+        let captured_request = Arc::new(Mutex::new(String::new()));
+        let captured_for_thread = Arc::clone(&captured_request);
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Some(header_end) = find_header_end(&request) {
+                    if request.len() >= header_end + 4 + request_content_length(&request[..header_end]) {
+                        break;
+                    }
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            if let Ok(mut slot) = captured_for_thread.lock() {
+                *slot = String::from_utf8_lossy(&request).into_owned();
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        FakeServer {
+            base_url: format!("http://127.0.0.1:{port}"),
+            captured_request,
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_chat_applies_settings_variant_to_body() {
+        use futures_util::StreamExt as _;
+        let server = spawn_fake_server("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_owned());
+        let provider = OpenRouterProvider::new(Some("test-key-variant".into()), server.base_url.clone());
+        // No variant parameter on `stream_chat`: the selection rides in
+        // `model.settings["variant"]` and is applied via `apply_variant`
+        // after `build_body`.
+        let model = merge_model(json!({"variant": "high"}), vec![high_variant()]);
+        let messages = [ChatMessage::text("user", "hello")];
+
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(&model, &messages, &[], "ses_or_variant"),
+        )
+        .await
+        .expect("variant request timed out")
+        .expect("variant stream opens");
+        let results: Vec<anyhow::Result<StreamEvent>> = tokio::time::timeout(Duration::from_secs(2), stream.collect())
+            .await
+            .expect("variant stream timed out");
+        let events: Vec<StreamEvent> = results
+            .into_iter()
+            .collect::<anyhow::Result<Vec<_>>>()
+            .expect("variant events parse");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(&events[0], StreamEvent::TextDelta(text) if text == "hi"));
+
+        let body = server.captured_body();
+        assert_eq!(body["model"], json!("anthropic/claude-test"));
+        assert_eq!(
+            body["reasoning"]["effort"],
+            json!("high"),
+            "variant effort must reach the wire: {body}"
+        );
+        assert!(
+            body.get("variant").is_none(),
+            "variant selector must not leak into the body: {body}"
+        );
     }
 }

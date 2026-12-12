@@ -2800,3 +2800,138 @@ mod tests {
         assert_eq!(diff.last().expect("last"), "-x199");
     }
 }
+
+// --- Snapshot restore wrapper / content lookup ---
+//
+// Honest limits of the store above: it is content-addressed only. There
+// is no filename index and no timestamp/order recorded per entry, so
+// "the newest snapshot for file X" cannot be answered from the store
+// (identical content from any number of files deduplicates to one
+// entry). Session revert therefore uses the recorded tool inputs and
+// the staged message boundary primarily; these helpers only restore
+// bytes for a hash the caller already recorded, or prove that exact
+// bytes were snapshotted at some point.
+
+/// Restore snapshot `hash` from `snapshot_store_dir(cwd)` onto `dest`.
+///
+/// Thin wrapper delegating to [`restore_snapshot_in`] (which exists, so
+/// the bare [`restore_snapshot`] form — store inferred from `dest` —
+/// is not used; the caller-supplied `cwd` is authoritative). Errors are
+/// propagated unchanged: malformed hash, missing snapshot, or a failed
+/// write, with `dest` untouched on failure. Parent directories of
+/// `dest` are created.
+pub fn apply_snapshot_restore(cwd: &Path, hash: &str, dest: &Path) -> Result<(), String> {
+    restore_snapshot_in(cwd, hash, dest)
+}
+
+/// Return the snapshot hash for `content` iff bytes with that hash are
+/// already present in `snapshot_store_dir(cwd)`; `None` otherwise
+/// (including when the store does not exist yet). This is a lookup
+/// only: it never writes to or creates the store.
+///
+/// The hash is the store's FNV-1a name for `content` (see the caveat in
+/// the snapshot section above: FNV is a dedup key, not an integrity
+/// guarantee, so a planted/colliding entry under that name counts).
+/// The store has no filename index, so this cannot answer which file
+/// the content came from or whether it is the latest snapshot for a
+/// given file — only that these exact bytes were snapshotted sometime.
+pub fn snapshot_for_content(cwd: &Path, content: &[u8]) -> Option<String> {
+    let hash = fnv1a64_hex(content);
+    snapshot_store_dir(cwd).join(&hash).is_file().then_some(hash)
+}
+
+#[cfg(test)]
+mod snapshot_restore_wrapper_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("opencode-tools-r8restore-{}-{name}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn write_fixture(dir: &Path, rel: &str, content: &str) -> PathBuf {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).expect("create fixture parent");
+        }
+        std::fs::write(&p, content).expect("write fixture");
+        p
+    }
+
+    #[test]
+    fn apply_snapshot_restore_restores_and_creates_parents() {
+        let dir = temp_root("apply");
+        let file = write_fixture(&dir, "src/a.txt", "original\n");
+        let hash = snapshot_before_write_in(&dir, &file).expect("existing file snapshots");
+
+        std::fs::write(&file, "mutated\n").expect("mutate");
+        apply_snapshot_restore(&dir, &hash, &file).expect("wrapper restore");
+        assert_eq!(std::fs::read_to_string(&file).expect("restored"), "original\n");
+
+        // Fresh destination: parent directories are created.
+        let fresh = dir.join("new/deep/restored.txt");
+        apply_snapshot_restore(&dir, &hash, &fresh).expect("wrapper restore to new path");
+        assert_eq!(std::fs::read_to_string(&fresh).expect("restored fresh"), "original\n");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn apply_snapshot_restore_errors_leave_dest_untouched() {
+        let dir = temp_root("apply-err");
+        let file = write_fixture(&dir, "a.txt", "keep me\n");
+        let before = std::fs::read_to_string(&file).expect("seed");
+
+        // Well-formed but missing hash.
+        assert!(apply_snapshot_restore(&dir, "0000000000000000", &file).is_err());
+        // Traversal / malformed hashes keep `restore_snapshot_in`'s error.
+        assert_eq!(
+            apply_snapshot_restore(&dir, "../escape", &file).expect_err("traversal"),
+            "Invalid snapshot hash: ../escape"
+        );
+        assert!(apply_snapshot_restore(&dir, "zzzzzzzzzzzzzzzz", &file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).expect("untouched"), before);
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn snapshot_for_content_hit_miss_and_no_store_creation() {
+        let dir = temp_root("for-content");
+
+        // Miss before anything was snapshotted, and lookup alone must
+        // not create the store directory.
+        assert_eq!(snapshot_for_content(&dir, b"original\n"), None);
+        assert!(!snapshot_store_dir(&dir).exists(), "lookup must not create the store");
+
+        let file = write_fixture(&dir, "src/a.txt", "original\n");
+        let hash = snapshot_before_write_in(&dir, &file).expect("existing file snapshots");
+        assert_eq!(snapshot_for_content(&dir, b"original\n"), Some(hash.clone()));
+        // Different bytes (and a trailing-newline difference) miss.
+        assert_eq!(snapshot_for_content(&dir, b"changed\n"), None);
+        assert_eq!(snapshot_for_content(&dir, b"original"), None);
+
+        // The hash is content-only: the same bytes from another file
+        // resolve to the same entry.
+        let twin = write_fixture(&dir, "src/b.txt", "original\n");
+        assert_eq!(snapshot_before_write_in(&dir, &twin), Some(hash));
+
+        // Empty content hashes to the FNV offset basis.
+        let empty = write_fixture(&dir, "empty.txt", "");
+        assert_eq!(snapshot_for_content(&dir, b""), None, "empty file not snapshotted yet");
+        let empty_hash = snapshot_before_write_in(&dir, &empty).expect("empty file snapshots");
+        assert_eq!(empty_hash, "cbf29ce484222325");
+        assert_eq!(snapshot_for_content(&dir, b""), Some(empty_hash));
+
+        cleanup(&dir);
+    }
+}
