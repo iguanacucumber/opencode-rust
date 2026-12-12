@@ -152,3 +152,16 @@ service it would replace is sitting near 1 GiB RSS / 1.35 GiB peak.
   "model latency" comparisons must note catalog size.
 - TS RSS is one live sample series on one machine; `VmRSS` of a
   working Bun service is a moving target (±2% seen in minutes).
+
+## Round 4 release (2026-12-12, target/release, sha 6500c7734b52...)
+
+scripts/bench-release.sh --skip-build (after cache fix): idle RSS 88,652 KiB, startup 591 ms,
+/api/model avg 2.72 ms p95 3.35 ms (pre-serialized cached body; was 6.87 ms with per-request deep clone),
+/api/info avg 0.15 ms. Binary 7,679,320 B (LTO fat, stripped).
+
+Cold TS baseline (same machine, `opencode serve --port 14205`, idle after /api/info 401):
+VmRSS 133,508 KiB. Ratio cold-idle: Rust ~1.5x lower RSS, startup sub-second both.
+Loaded TS service (7h45m uptime, real workload): 944-965 MiB — not like-for-like, do not quote as baseline.
+
+MALLOC_ARENA_MAX=1: 84,940 KiB (marginal). Remaining RSS is startup catalog parse retention
+(415 models from models.dev) + runtime; acceptable for now, revisit with lazy catalog loading.
