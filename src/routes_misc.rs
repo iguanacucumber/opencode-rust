@@ -64,20 +64,35 @@ async fn list_flags_out(
 }
 stub_get!(voice_models, json!([]));
 stub_get!(search_providers, json!([]));
-async fn usage_limits(State(s): State<crate::AppState>) -> Json<Value> {
+async fn usage_limits(State(s): State<crate::AppState>) -> impl IntoResponse {
     // Wiring per docs/r3-usage-notes.md: no Go key = not signed in -> data:null;
     // key present -> fetch with 10s cap, map via providers helpers; failure -> empty Info.
+    // Console base URL configured -> Console budgets path; unavailable -> 503 (r10).
     let provider = crate::providers::go::GoProvider::from_env();
     let has_key = provider.api_key.as_deref().is_some_and(|key| !key.is_empty());
     if !has_key {
-        return Json(located(&s.directory, Value::Null));
+        return Json(located(&s.directory, Value::Null)).into_response();
+    }
+    if std::env::var(crate::providers::CONSOLE_BASE_URL_ENV).is_ok_and(|v| !v.trim().is_empty()) {
+        let token = provider.api_key.clone();
+        match tokio::time::timeout(std::time::Duration::from_secs(15), crate::providers::fetch_usage_limits_http(&provider.client, None, token.as_deref())).await {
+            Ok(Ok(info)) => return Json(located(&s.directory, info)).into_response(),
+            Ok(Err(crate::providers::UsageLimitsFetchError::Unavailable { message })) => {
+                let (status, body) = crate::providers::usage_unavailable_wire(&message);
+                return (StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE), Json(body)).into_response();
+            }
+            Err(_) => {
+                let (status, body) = crate::providers::usage_unavailable_wire("OpenCode Console usage limits timed out");
+                return (StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE), Json(body)).into_response();
+            }
+        }
     }
     let fetched = tokio::time::timeout(std::time::Duration::from_secs(10), provider.fetch_usage()).await;
     let data = match fetched {
         Ok(Ok(go_usage)) => crate::providers::usage_limits_from_go(&go_usage),
         _ => crate::providers::empty_usage_limits(),
     };
-    Json(located(&s.directory, data))
+    Json(located(&s.directory, data)).into_response()
 }
 stub_get!(migration_status, json!({"status":"done"}));
 async fn debug_locations() -> Json<Value> {
@@ -210,7 +225,7 @@ fn parse_http_date(s: &str) -> Option<i64> {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let rest = s.split_once(", ").map(|(_, r)| r)?.trim();
     let parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.len() != 4 {
+    if parts.len() != 4 && parts.len() != 5 {
         return None;
     }
     let day: i64 = parts[0].parse().ok()?;
@@ -442,7 +457,42 @@ fn provider_use_denied(directory: &str, resource: &str) -> bool {
     specific_deny || (!specific_allow && wild_deny)
 }
 
+/// Upstream `ManagedPolicy.match`: the last rule (document order) whose
+/// action matches and whose resource wildcard matches `resource` decides;
+/// `None` when no rule matches (decision defaults to allow upstream).
+fn policy_match_effect(directory: &str, action: &str, resource: &str) -> Option<String> {
+    let cfg = crate::config::load(directory);
+    let rules = cfg.raw.get("policies").and_then(|v| v.as_array())?;
+    let mut found: Option<String> = None;
+    for rule in rules {
+        if rule.get("action").and_then(|v| v.as_str()) != Some(action) {
+            continue;
+        }
+        let Some(rule_resource) = rule.get("resource").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if glob_match(rule_resource, resource) {
+            found = rule.get("effect").and_then(|v| v.as_str()).map(str::to_owned);
+        }
+    }
+    found
+}
+
 fn integration_policy_denied(directory: &str, integration_id: &str) -> Option<axum::response::Response> {
+    // MCP-sourced integrations skip integration policy entirely (upstream
+    // `isMcp` in handlers/integration.ts `requireConnectable`).
+    if !is_mcp_integration(directory, integration_id)
+        && policy_match_effect(directory, "integration.connect", integration_id).as_deref() == Some("deny")
+    {
+        return Some(err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!("Blocked by configuration policy: connecting {integration_id} is not allowed"),
+                vec![("kind", json!("integration_policy"))],
+            ),
+        ));
+    }
     if provider_use_denied(directory, integration_id) {
         Some(err_status(
             StatusCode::BAD_REQUEST,
@@ -658,6 +708,49 @@ fn fs_entry(base: &std::path::Path, path: &std::path::Path) -> Value {
     json!({"path": rel, "type": kind})
 }
 
+/// Lexical relative path from `base` to `target` (`..` components when
+/// `target` sits outside `base`), mirroring upstream `envPath.relative`.
+fn relative_to(base: &std::path::Path, target: &std::path::Path) -> String {
+    let base_c: Vec<std::ffi::OsString> = base.components().map(|c| c.as_os_str().to_os_string()).collect();
+    let tgt_c: Vec<std::ffi::OsString> = target.components().map(|c| c.as_os_str().to_os_string()).collect();
+    let mut i = 0;
+    while i < base_c.len() && i < tgt_c.len() && base_c[i] == tgt_c[i] {
+        i += 1;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in i..base_c.len() {
+        parts.push("..".to_string());
+    }
+    for c in &tgt_c[i..] {
+        parts.push(c.to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join(&std::path::MAIN_SEPARATOR.to_string())
+    }
+}
+
+/// Resolve `input` against `directory` without confinement: upstream
+/// `fs.list` navigation may leave the cwd (`..`, absolute paths) while
+/// reusing the current Location (`filesystem.ts` list).
+fn resolve_unconfined(directory: &str, input: &str) -> PathBuf {
+    let base_raw = PathBuf::from(directory);
+    let base_abs = if base_raw.is_absolute() {
+        base_raw
+    } else {
+        std::env::current_dir().unwrap_or_default().join(&base_raw)
+    };
+    let base = normalize_lexically(&base_abs);
+    let input_path = std::path::Path::new(input.trim());
+    let candidate_raw = if input_path.is_absolute() {
+        input_path.to_path_buf()
+    } else {
+        base.join(input_path)
+    };
+    normalize_lexically(&candidate_raw)
+}
+
 fn glob_match(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
@@ -743,24 +836,55 @@ async fn fs_list(
         rel = parsed.get("path").and_then(|v| v.as_str()).map(|v| v.to_owned());
     }
     let rel = rel.unwrap_or_else(|| ".".to_string());
-    let target = match confine(&root_dir, &rel) {
-        Ok(p) => p,
-        Err(e) => {
-            return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", e).into_response();
-        }
+    // Upstream `fs.list` is navigation, not a confined read: `..` and
+    // absolute paths leave the Location cwd while `location.directory`
+    // in the reply stays the current Location (handlers/fs.ts `response`).
+    let target = resolve_unconfined(&root_dir, &rel);
+    if !target.is_dir() {
+        return err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "FileNotFoundError",
+                &format!("Directory not found: {rel}"),
+                vec![("path", json!(rel))],
+            ),
+        )
+        .into_response();
+    }
+    let base = {
+        let b = PathBuf::from(&root_dir);
+        normalize_lexically(&if b.is_absolute() {
+            b
+        } else {
+            std::env::current_dir().unwrap_or_default().join(&b)
+        })
     };
-    if !target.exists() {
-        return err_body(StatusCode::NOT_FOUND, "FileNotFoundError", format!("not found: {rel}")).into_response();
-    }
-    let base = base_path(&root_dir);
-    if target.is_file() {
-        return Json(located(&root_dir, json!([fs_entry(&base, &target)]))).into_response();
-    }
     match std::fs::read_dir(&target) {
         Ok(rd) => {
-            let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            entries.sort();
-            let data: Vec<Value> = entries.iter().map(|p| fs_entry(&base, p)).collect();
+            let mut data: Vec<Value> = Vec::new();
+            for entry in rd.filter_map(|e| e.ok()) {
+                let p = entry.path();
+                let is_dir = p.is_dir();
+                if !is_dir && !p.is_file() {
+                    continue;
+                }
+                let mut rel_entry = relative_to(&base, &normalize_lexically(&p));
+                if is_dir {
+                    rel_entry.push(std::path::MAIN_SEPARATOR);
+                }
+                data.push(json!({"path": rel_entry, "type": if is_dir { "directory" } else { "file" }}));
+            }
+            // Upstream sort: directories first, then path order.
+            data.sort_by(|a, b| {
+                let da = a.get("type").and_then(|v| v.as_str()) == Some("directory");
+                let db = b.get("type").and_then(|v| v.as_str()) == Some("directory");
+                db.cmp(&da).then_with(|| {
+                    a.get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .cmp(b.get("path").and_then(|v| v.as_str()).unwrap_or(""))
+                })
+            });
             Json(located(&root_dir, json!(data))).into_response()
         }
         Err(e) => err_body(StatusCode::INTERNAL_SERVER_ERROR, "UnknownError", e.to_string()).into_response(),
@@ -930,15 +1054,6 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
 }
 
-fn read_slice(path: &std::path::Path, start: u64, len: u64) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = vec![0u8; usize::try_from(len).ok()?];
-    f.read_exact(&mut buf).ok()?;
-    Some(buf)
-}
-
 async fn fs_read(
     State(s): State<crate::AppState>,
     method: Method,
@@ -1055,9 +1170,41 @@ fn serve_file(target: &PathBuf, path: &str, headers: &HeaderMap, method: &Method
         // Metadata-only: no file open/read (handlers/fs.ts HEAD semantics).
         return bytes_response(status, hs, Vec::new());
     }
-    match read_slice(&target, start, len) {
-        Some(bytes) => bytes_response(status, hs, bytes),
-        None => file_not_found(&path),
+    if len == 0 {
+        return bytes_response(status, hs, Vec::new());
+    }
+    // Stream the slice: the file stays open inside the body stream and
+    // is closed when the stream ends or the download is aborted (drop).
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = match std::fs::File::open(target) {
+        Ok(f) => f,
+        Err(_) => return file_not_found(&path),
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return file_not_found(&path);
+    }
+    let stream = futures_util::stream::unfold((file, len), |(mut f, mut remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; (remaining.min(64 * 1024)) as usize];
+        match f.read(&mut buf) {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                remaining -= n as u64;
+                Some((Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(buf)), (f, remaining)))
+            }
+            Err(e) => Some((Err(e), (f, 0))),
+        }
+    });
+    let mut builder = axum::response::Response::builder().status(status);
+    for (name, value) in hs {
+        builder = builder.header(name, value);
+    }
+    match builder.body(axum::body::Body::from_stream(stream)) {
+        Ok(resp) => resp,
+        Err(_) => file_not_found(&path),
     }
 }
 
@@ -1297,10 +1444,20 @@ async fn permission_list_for_session(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    let dir = crate::request_dir(&s, &pairs, &headers);
-    if let Some(g) = crate::loc_gate(&dir) { return g; }
+    // Session routing must ignore (not load) the caller's unrelated
+    // Location: gate on it without registering it in the tracker.
+    let dir = crate::query_one(&pairs, "location[directory]")
+        .or_else(|| header_str(&headers, "x-opencode-directory").map(|h| crate::percent_decode_or_raw(&h)))
+        .unwrap_or_else(|| s.directory.clone());
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
     if !s.engine.exists(&session_id) {
-        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &session_id))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &session_id)),
+        )
+            .into_response();
     }
     let guard = lock_permission_requests();
     let data: Vec<Value> = guard
@@ -4288,7 +4445,11 @@ async fn generate_text_handler(State(s): State<crate::AppState>, body: axum::bod
             Err(resp) => return resp.into_response(),
         },
         _ => {
-            let (dp, dm) = s.engine.default_model();
+            let base_config = crate::config::base_config_for(&s.directory);
+            let (dp, dm) = match crate::providers::generate_request_model(&base_config, &parsed) {
+                Ok(v) => v,
+                Err(_) => s.engine.default_model(),
+            };
             match s.registry.model(&dp, &dm) {
                 Some(found) if found.model_type.eq_ignore_ascii_case("chat") => {
                     if !has_any_credential() {
@@ -4497,6 +4658,14 @@ fn blob_malformed() -> axum::response::Response {
     err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid blob id"))
 }
 
+fn blob_wire_from_db(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("hash");
+        obj.remove("size");
+    }
+    v
+}
+
 fn blob_info_of(entry: &BlobEntry) -> Value {
     entry.info.clone()
 }
@@ -4550,7 +4719,7 @@ fn detect_blob_type(bytes: &[u8], name: Option<&str>) -> (String, String) {
     }
 }
 
-async fn blob_list(Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+async fn blob_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
     let mut offset: usize = 0;
     if let Some(cursor) = q.get("cursor") {
         if let Some(rest) = cursor.strip_prefix("v1_") {
@@ -4594,6 +4763,31 @@ async fn blob_list(Query(q): Query<HashMap<String, String>>) -> impl IntoRespons
         })
         .map(blob_info_of)
         .collect();
+    let filtered = if filtered.is_empty() {
+        match s.engine.db.list_catalog_wire() {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|w| {
+                    if let Some(sid) = &session_filter {
+                        if w.get("sessionID").and_then(|v| v.as_str()) != Some(sid.as_str()) {
+                            return false;
+                        }
+                    }
+                    if let Some(mime) = &mime_filter {
+                        let m = w.get("mime").and_then(|v| v.as_str()).unwrap_or("");
+                        if !m.starts_with(mime.as_str()) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(blob_wire_from_db)
+                .collect(),
+            Err(_) => filtered,
+        }
+    } else {
+        filtered
+    };
     let total = filtered.len();
     let page: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
     let mut cursor_obj = serde_json::Map::new();
@@ -4664,7 +4858,7 @@ async fn blob_create(
         }
     }
     let blob_id = make_blob_id();
-    if let Err(e) = s.engine.db.put_catalog(&blob_id, &hash, &mime, bytes.len() as i64, None) {
+    if let Err(e) = s.engine.db.put_catalog2(&blob_id, &hash, &mime, bytes.len() as i64, name.as_deref(), q.get("sessionID").map(|x| x.as_str()), Some(&btype), None) {
         return err_status(
             StatusCode::SERVICE_UNAVAILABLE,
             crate::types::err_body(
@@ -4696,7 +4890,7 @@ async fn blob_create(
     Json(json!({"data": data})).into_response()
 }
 
-async fn blob_get(Path(id): Path<String>) -> impl IntoResponse {
+async fn blob_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
@@ -4706,7 +4900,10 @@ async fn blob_get(Path(id): Path<String>) -> impl IntoResponse {
         .find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
     match found {
         Some(entry) => Json(json!({"data": blob_info_of(entry)})).into_response(),
-        None => blob_not_found(&id).into_response(),
+        None => match s.engine.db.get_catalog_wire(&id) {
+            Ok(Some(w)) => Json(json!({"data": blob_wire_from_db(w)})).into_response(),
+            _ => blob_not_found(&id).into_response(),
+        },
     }
 }
 
@@ -4827,18 +5024,28 @@ async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn blob_content(headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+async fn blob_content(State(s): State<crate::AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
     let (info, bytes) = {
         let guard = lock_blobs();
-        match guard
-            .iter()
-            .find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-        {
+        match guard.iter().find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
             Some(entry) => (entry.info.clone(), entry.bytes.clone()),
-            None => return blob_not_found(&id).into_response(),
+            None => {
+                drop(guard);
+                match s.engine.db.get_catalog_wire(&id) {
+                    Ok(Some(w)) => {
+                        let info = blob_wire_from_db(w);
+                        let hash = s.engine.db.get_catalog(&id).ok().flatten().and_then(|c| c.get("hash").and_then(|v| v.as_str()).map(|x| x.to_string()));
+                        match hash.and_then(|h| s.engine.db.get_blob(&h).ok().flatten()) {
+                            Some((bytes, _mime)) => (info, bytes),
+                            None => return blob_not_found(&id).into_response(),
+                        }
+                    }
+                    _ => return blob_not_found(&id).into_response(),
+                }
+            }
         }
     };
     let etag = format!("\"{id}\"");
@@ -4904,17 +5111,197 @@ async fn blob_content(headers: HeaderMap, Path(id): Path<String>) -> impl IntoRe
     bytes_response(StatusCode::OK, hs, bytes)
 }
 
+/// Whether a stored blob is referenced (upstream media route serves only
+/// referenced blobs). `blob_refs` rows are keyed by catalog `blob_id`
+/// (`Db::add_ref`), and no writer records them yet — session prompt
+/// externalization records linkage only as `media:<hash>` parts in stored
+/// messages / inbox payloads — so accept either keying plus that linkage:
+/// refs keyed by the bare hash, refs keyed by any catalog id naming this
+/// hash, or a stored message/inbox item naming `media:<hash>`.
+fn media_blob_referenced(s: &crate::AppState, hash: &str) -> bool {
+    let db = &s.engine.db;
+    if matches!(db.refs_for_blob(hash), Ok(refs) if !refs.is_empty()) {
+        return true;
+    }
+    if let Ok(rows) = db.list_catalog() {
+        for row in &rows {
+            if row.get("hash").and_then(|v| v.as_str()) == Some(hash) {
+                if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
+                    if matches!(db.refs_for_blob(id), Ok(refs) if !refs.is_empty()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut n: u32 = 0;
+        for (i, b) in chunk.iter().enumerate() {
+            n |= (*b as u32) << (16 - 8 * i);
+        }
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn media_unavailable_text(mime: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("[media unavailable: {name} ({mime})]"),
+        None => format!("[media unavailable: {mime}]"),
+    }
+}
+
+/// `X-OpenCode-Capabilities` opt-in for `media:` refs (upstream
+/// `wantsMediaRefs`: comma tokens, trimmed, case-insensitive).
+pub(crate) fn wants_media_refs(headers: &HeaderMap) -> bool {
+    header_str(headers, "x-opencode-capabilities")
+        .map(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("experimental-media-uri")))
+        .unwrap_or(false)
+}
+
+fn media_ref_hash_of(value: &str) -> Option<&str> {
+    let hash = value.strip_prefix("media:")?;
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(hash)
+}
+
+/// Rewrite one wire message's media for the reading client (upstream
+/// `keepRefs` when `keep_refs`, else `hydrate`): user `files[]` refs stay
+/// refs (gaining `bytes`) only for opted-in clients while
+/// `experimental.media_blob` is on; otherwise refs inline to `data`.
+/// Gone/unreferenced refs become the `[media unavailable: …]` placeholder
+/// either way. Inline files become refs only when their blob is stored.
+pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, keep_refs: bool) {
+    let unavailable_file = |file: &mut Value| {
+        let mime = file.get("mime").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let name = file.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+        if let Some(obj) = file.as_object_mut() {
+            obj.remove("uri");
+            obj.remove("bytes");
+            obj.insert(
+                "data".to_string(),
+                json!(base64_encode(media_unavailable_text(&mime, name.as_deref()).as_bytes())),
+            );
+            obj.insert("mime".to_string(), json!("text/plain"));
+            obj.entry("source".to_string()).or_insert_with(|| json!({"type": "inline"}));
+        }
+    };
+    if let Some(files) = wire.get_mut("files").and_then(|v| v.as_array_mut()) {
+        for file in files.iter_mut() {
+            let uri = file.get("uri").and_then(|v| v.as_str()).map(str::to_owned);
+            if let Some(uri) = uri {
+                if let Some(hash) = media_ref_hash_of(&uri) {
+                    let hash = hash.to_owned();
+                    let stored = s.engine.db.get_blob(&hash).ok().flatten();
+                    if keep_refs {
+                        if stored.is_some() && media_blob_referenced(s, &hash) {
+                            if let Some(obj) = file.as_object_mut() {
+                                obj.insert("bytes".to_string(), json!(stored.map(|(b, _)| b.len()).unwrap_or(0)));
+                            }
+                        } else {
+                            unavailable_file(file);
+                        }
+                    } else if let Some((bytes, _)) = stored {
+                        if let Some(obj) = file.as_object_mut() {
+                            obj.remove("uri");
+                            obj.remove("bytes");
+                            obj.insert("data".to_string(), json!(base64_encode(&bytes)));
+                        }
+                    } else {
+                        unavailable_file(file);
+                    }
+                    continue;
+                }
+            }
+            if keep_refs {
+                if let Some(data) = file.get("data").and_then(|v| v.as_str()).map(str::to_owned) {
+                    if let Some(bytes) = base64_decode(&data) {
+                        let hash = crate::storage::sha256_hex(&bytes);
+                        if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) {
+                            if let Some(obj) = file.as_object_mut() {
+                                obj.remove("data");
+                                obj.insert("uri".to_string(), json!(format!("media:{hash}")));
+                                obj.insert("bytes".to_string(), json!(bytes.len()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(content) = wire.get_mut("content").and_then(|v| v.as_array_mut()) {
+        for part in content.iter_mut() {
+            if part.get("type").and_then(|v| v.as_str()) != Some("tool") {
+                continue;
+            }
+            let Some(items) = part.pointer_mut("/state/content").and_then(|v| v.as_array_mut()) else {
+                continue;
+            };
+            for item in items {
+                if item.get("type").and_then(|v| v.as_str()) != Some("file") {
+                    continue;
+                }
+                let Some(uri) = item.get("uri").and_then(|v| v.as_str()).map(str::to_owned) else {
+                    continue;
+                };
+                if let Some(hash) = media_ref_hash_of(&uri) {
+                    let hash = hash.to_owned();
+                    let stored = s.engine.db.get_blob(&hash).ok().flatten();
+                    if keep_refs && stored.is_some() && media_blob_referenced(s, &hash) {
+                        continue;
+                    }
+                    if !keep_refs {
+                        if let Some((bytes, _)) = stored {
+                            let mime = item.get("mime").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("uri".to_string(), json!(format!("data:{mime};base64,{}", base64_encode(&bytes))));
+                            }
+                            continue;
+                        }
+                    }
+                    let mime = item.get("mime").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    let name = item.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+                    *item = json!({"type": "text", "text": media_unavailable_text(&mime, name.as_deref())});
+                } else if keep_refs {
+                    if let Some(payload) = uri.strip_prefix("data:").and_then(|u| u.split_once(',')).map(|(_, p)| p.to_owned()) {
+                        if let Some(bytes) = base64_decode(&payload) {
+                            let hash = crate::storage::sha256_hex(&bytes);
+                            if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) {
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert("uri".to_string(), json!(format!("media:{hash}")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn media_get(State(s): State<crate::AppState>, headers: HeaderMap, Path(hash): Path<String>) -> impl IntoResponse {
     let valid = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
     if !valid {
         return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid media hash")).into_response();
     }
-    // Serve from the durable content-addressed byte store (`Db` blobs,
-    // written by `blob_create`). Deviation from docs/r8-media-notes.md §4:
-    // upstream also requires a referenced (`blob_refs`) row, but that
-    // table is keyed by catalog blob_id (`Db::add_ref`, no caller wired
-    // into message paths yet) and this slice's contract is
-    // stored-bytes-serve; missing stays 404 below.
+    // Serve from the durable content-addressed byte store (`Db` blobs),
+    // referenced blobs only (upstream `SessionBlob.read`): a stored but
+    // unreferenced blob reads as missing, with the same JSON 404 below —
+    // never an HTML fallback page, so generated clients see
+    // `application/json` here. The flag is not consulted: the route
+    // serves referenced blobs regardless of `experimental.media_blob`.
     let found = match s.engine.db.get_blob(&hash) {
         Ok(found) => found,
         Err(e) => {
@@ -4936,6 +5323,17 @@ async fn media_get(State(s): State<crate::AppState>, headers: HeaderMap, Path(ha
         )
         .into_response();
     };
+    if !media_blob_referenced(&s, &hash) {
+        return err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "FileNotFoundError",
+                &format!("Media blob not found: {hash}"),
+                vec![("path", json!(format!("/api/experimental/media/{hash}")))],
+            ),
+        )
+        .into_response();
+    }
     // Inline only raster images; every other stored mime is octet-stream
     // (docs/r8-media-notes.md §4 media.get).
     let mime_core = stored_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -5031,10 +5429,21 @@ async fn pty_connect(
 ) -> impl IntoResponse {
     use axum::extract::FromRequestParts;
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    // Ticket required + consumed BEFORE upgrade/existence: bad/absent -> 403.
-    let ticket_ok = crate::query_one(&pairs, "ticket")
-        .map(|t| s.pty_tickets.consume(&t, &id))
-        .unwrap_or(false);
+    // Ticket required + consumed BEFORE upgrade/existence: bad/absent -> 403,
+    // unless the caller is a CORS-allowed (or same-host) Origin, which
+    // passes the ticket guard and reaches the missing-terminal lookup.
+    let origin_ok = {
+        let origin = header_str(req.headers(), "origin");
+        let host = header_str(req.headers(), "host");
+        match (origin, host) {
+            (Some(o), Some(h)) => o.contains(&h) || crate::is_allowed_cors_origin(&o, &crate::config::cors_origins(&s.directory)),
+            _ => false,
+        }
+    };
+    let ticket_ok = match crate::query_one(&pairs, "ticket") {
+        Some(t) => s.pty_tickets.consume(&t, &id),
+        None => origin_ok,
+    };
     if !ticket_ok {
         return err_status(
             StatusCode::FORBIDDEN,
@@ -5363,6 +5772,9 @@ async fn persistent_delete(State(s): State<crate::AppState>, Path(id): Path<Stri
 }
 
 async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(snap) = s.pty_persistent.snapshot(&id) {
+        return Json(json!({"data": snap})).into_response();
+    }
     match persistent_find(&s, &id) {
         Some(info) => Json(json!({"data": {"info": info, "text": "", "checkpoint": "", "cursor": {"x": 0, "y": 0}}})).into_response(),
         None => pty_not_found(&id),
@@ -5393,7 +5805,7 @@ async fn persistent_read(
                 "title": m.user_title.clone().unwrap_or_else(|| m.create_title.clone()),
                 "cwd": m.cwd,
                 "foregroundProcess": Value::Null,
-                "screen": {"text": "", "cols": m.cols, "rows": m.rows, "cursor": {"x": 0, "y": 0}},
+                "screen": {"text": s.pty_persistent.snapshot(&m.id).and_then(|v| v.get("text").and_then(|t| t.as_str()).map(|t| t.to_string())).unwrap_or_default(), "cols": m.cols, "rows": m.rows, "cursor": {"x": 0, "y": 0}},
             })
         })
     });
@@ -5406,7 +5818,9 @@ async fn persistent_connect_token(State(s): State<crate::AppState>, Path(id): Pa
     // (non-browser fetch) is allowed, matching upstream tests.
     let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
     let origin_ok = match (header_str(&headers, "origin"), header_str(&headers, "host")) {
-        (Some(origin), Some(host)) => origin.contains(&host),
+        (Some(origin), Some(host)) => {
+            origin.contains(&host) || crate::is_allowed_cors_origin(&origin, &crate::config::cors_origins(&s.directory))
+        }
         _ => true,
     };
     if !header_ok || !origin_ok {
@@ -5426,11 +5840,26 @@ async fn persistent_connect(
     State(s): State<crate::AppState>,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
-    ws: axum::extract::ws::WebSocketUpgrade,
+    headers: HeaderMap,
+    req: axum::extract::Request,
 ) -> impl IntoResponse {
     // Ticket consumed atomically BEFORE existence check / upgrade.
     if let Some(ticket) = q.get("ticket") {
         if !s.pty_tickets.consume(ticket, &id) {
+            return err_status(
+                StatusCode::FORBIDDEN,
+                crate::types::err_body("ForbiddenError", "Invalid persistent PTY connect ticket", Vec::new()),
+            )
+            .into_response();
+        }
+    } else {
+        // No ticket: a disallowed Origin is rejected before cursor
+        // validation; allowed/same-host origins proceed to it.
+        let origin_ok = match (header_str(&headers, "origin"), header_str(&headers, "host")) {
+            (Some(o), Some(h)) => o.contains(&h) || crate::is_allowed_cors_origin(&o, &crate::config::cors_origins(&s.directory)),
+            _ => true,
+        };
+        if !origin_ok {
             return err_status(
                 StatusCode::FORBIDDEN,
                 crate::types::err_body("ForbiddenError", "Invalid persistent PTY connect ticket", Vec::new()),
@@ -5463,8 +5892,14 @@ async fn persistent_connect(
     }
     let cmd = handle.cmd.clone();
     let cwd = handle.cwd.clone();
-    ws.on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd))
-        .into_response()
+    // Manual upgrade extraction (like ordinary pty_connect) so the
+    // guard/cursor checks above run before upgrade validation.
+    use axum::extract::FromRequestParts;
+    let (mut parts, _body) = req.into_parts();
+    match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => ws.on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd)).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn persistent_shutdown(State(s): State<crate::AppState>) -> StatusCode {
@@ -5509,9 +5944,68 @@ fn known_integration(id: &str) -> Option<(&'static str, Value)> {
     }
 }
 
+/// MCP-sourced integrations (`mcp_<suffix>`, metadata source `mcp`) for
+/// the remote servers configured in `directory` (upstream registers one
+/// per remote MCP server in `mcp/index.ts` `register`; the suffix there
+/// is a truncated SHA-1 of `name + "\\0" + url` — here the first 16 hex
+/// chars of the SHA-256 of the same input, same `mcp_` prefix contract).
+/// Servers denied by `mcp.use`, disabled, or with `oauth: false` (and no
+/// oidc identity) never register.
+fn mcp_integrations_for(directory: &str) -> Vec<(String, String)> {
+    let raw = dir_config_raw(directory);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let consider = |name: &str, cfg: &Value, out: &mut Vec<(String, String)>| {
+        if cfg.get("type").and_then(|v| v.as_str()) != Some("remote") {
+            return;
+        }
+        if cfg.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+            return;
+        }
+        if cfg.get("oauth").and_then(|v| v.as_bool()) == Some(false) {
+            return;
+        }
+        if let Some(identity) = cfg.get("identity") {
+            if identity.is_object() && identity.get("type").and_then(|v| v.as_str()) != Some("oidc") {
+                return;
+            }
+        }
+        let Some(url) = cfg.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) else {
+            return;
+        };
+        if policy_match_effect(directory, "mcp.use", name).as_deref() == Some("deny") {
+            return;
+        }
+        let hash = crate::storage::sha256_hex(format!("{name}\u{0}{url}").as_bytes());
+        let id = format!("mcp_{}", &hash[..16]);
+        if !out.iter().any(|(existing, _)| existing == &id) {
+            out.push((id, name.to_string()));
+        }
+    };
+    if let Some(servers) = raw.pointer("/mcp/servers").and_then(|v| v.as_object()) {
+        for (name, cfg) in servers {
+            consider(name, cfg, &mut out);
+        }
+    }
+    // Runtime-added remote servers (PUT /api/mcp/{name}) register too.
+    let guard = lock_mcp_servers();
+    for entry in guard.iter() {
+        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() || out.iter().any(|(_, n)| n == name) {
+            continue;
+        }
+        if let Some(cfg) = entry.get("config").filter(|c| c.is_object()) {
+            let cfg = cfg.clone();
+            consider(name, &cfg, &mut out);
+        }
+    }
+    out
+}
+
+fn is_mcp_integration(directory: &str, id: &str) -> bool {
+    id.starts_with("mcp_") && mcp_integrations_for(directory).iter().any(|(mid, _)| mid == id)
+}
+
 fn integration_info(directory: &str, id: &str) -> Option<Value> {
-    let _ = directory;
-    let (name, methods) = known_integration(id)?;
     let connections: Vec<Value> = lock_credentials()
         .iter()
         .filter(|e| e.get("integrationID").and_then(|v| v.as_str()) == Some(id))
@@ -5529,7 +6023,17 @@ fn integration_info(directory: &str, id: &str) -> Option<Value> {
             })
         })
         .collect();
-    Some(json!({"id": id, "name": name, "methods": methods, "connections": connections}))
+    if let Some((name, methods)) = known_integration(id) {
+        return Some(json!({"id": id, "name": name, "methods": methods, "connections": connections}));
+    }
+    let (_, name) = mcp_integrations_for(directory).into_iter().find(|(mid, _)| mid == id)?;
+    Some(json!({
+        "id": id,
+        "name": name,
+        "methods": [{"id": id, "type": "oauth", "label": name}],
+        "connections": connections,
+        "metadata": {"source": "mcp"},
+    }))
 }
 
 fn integration_not_found(id: &str) -> axum::response::Response {
@@ -5592,10 +6096,19 @@ async fn integration_list(
     if let Some(g) = crate::loc_gate(&dir) {
         return g;
     }
-    let data: Vec<Value> = ["openrouter", "opencode", "openai"]
+    // `integration.connect` decides listing (last matching rule); MCP
+    // integrations are listed outside that policy (upstream handlers/
+    // integration.ts `integration.list` filter).
+    let mut data: Vec<Value> = ["openrouter", "opencode", "openai"]
         .iter()
+        .filter(|id| policy_match_effect(&dir, "integration.connect", id).as_deref() != Some("deny"))
         .filter_map(|id| integration_info(&dir, id))
         .collect();
+    for (mid, _) in mcp_integrations_for(&dir) {
+        if let Some(info) = integration_info(&dir, &mid) {
+            data.push(info);
+        }
+    }
     Json(located(&dir, json!(data))).into_response()
 }
 
@@ -5623,16 +6136,12 @@ async fn integration_wellknown(State(s): State<crate::AppState>, body: axum::bod
     if !valid {
         return bad_request("url is required and must be an http(s) URL").into_response();
     }
-    if provider_use_denied(&s.directory, "*") {
-        return err_status(
-            StatusCode::BAD_REQUEST,
-            crate::types::err_body(
-                "InvalidRequestError",
-                "Policy denied provider.use for wellknown integration",
-                vec![("kind", json!("integration_policy"))],
-            ),
-        )
-        .into_response();
+    // Well-known origins are integrations keyed by their URL: the same
+    // `integration.connect` gate as connect/key (upstream `requireConnectable`
+    // on the trailing-slash-stripped URL).
+    let resource = url.trim_end_matches('/').to_string();
+    if let Some(resp) = integration_policy_denied(&s.directory, &resource) {
+        return resp;
     }
     WELLKNOWN_URLS.lock().unwrap_or_else(|e| e.into_inner()).push(url);
     StatusCode::NO_CONTENT.into_response()
@@ -5646,7 +6155,7 @@ async fn integration_connect_external(
     if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
         return resp;
     }
-    if known_integration(&integration_id).is_none() {
+    if integration_info(&s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let parsed = body_json(&body);
@@ -5684,7 +6193,7 @@ async fn integration_oauth_begin(
     if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
         return resp;
     }
-    if known_integration(&integration_id).is_none() {
+    if integration_info(&s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let parsed = body_json(&body);
@@ -5707,7 +6216,7 @@ async fn integration_oauth_status(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if known_integration(&integration_id).is_none() {
+    if integration_info(&s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let guard = lock_integration_attempts();
@@ -5730,7 +6239,7 @@ async fn integration_oauth_complete(
     Path((integration_id, attempt_id)): Path<(String, String)>,
     _body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    if known_integration(&integration_id).is_none() {
+    if integration_info(&s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let mut guard = lock_integration_attempts();
@@ -5771,7 +6280,7 @@ async fn integration_oauth_cancel(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if known_integration(&integration_id).is_none() {
+    if integration_info(&s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let mut guard = lock_integration_attempts();
@@ -5795,7 +6304,7 @@ async fn integration_command_begin(
     if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
         return resp;
     }
-    if known_integration(&integration_id).is_none() {
+    if integration_info(&s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let parsed = body_json(&body);
@@ -5815,7 +6324,7 @@ async fn integration_command_status(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if known_integration(&integration_id).is_none() {
+    if integration_info(&s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let guard = lock_integration_attempts();
@@ -5837,7 +6346,7 @@ async fn integration_command_cancel(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if known_integration(&integration_id).is_none() {
+    if integration_info(&s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let mut guard = lock_integration_attempts();
@@ -6507,9 +7016,23 @@ async fn list_forms(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!(data)))
 }
 
-async fn session_forms(State(s): State<crate::AppState>, Path(sid): Path<String>) -> impl IntoResponse {
+async fn session_forms(
+    State(s): State<crate::AppState>,
+    Path(sid): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Some(resp) = form_session_missing(&s, &sid) {
         return resp.into_response();
+    }
+    if sid == "global" {
+        // Global form loads the requested Location (registers it);
+        // loc_gate prunes it again if it no longer exists.
+        let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+        let dir = crate::request_dir(&s, &pairs, &headers);
+        if let Some(g) = crate::loc_gate(&dir) {
+            return g;
+        }
     }
     if sid != "global" {
         if let Some(dir) = session_info(&s, &sid).and_then(|i| session_directory(&i)) {
@@ -6708,6 +7231,10 @@ async fn artifact_patch(Path(id): Path<String>, body: axum::body::Bytes) -> impl
 }
 
 async fn artifact_view(Path((id, _path)): Path<(String, String)>) -> impl IntoResponse {
+    artifact_not_found(&id)
+}
+
+async fn artifact_view_empty(Path(id): Path<String>) -> impl IntoResponse {
     artifact_not_found(&id)
 }
 
@@ -7623,6 +8150,28 @@ async fn space_write(State(s): State<crate::AppState>, body: axum::body::Bytes) 
     }
 }
 
+async fn space_any_method(
+    State(s): State<crate::AppState>,
+    method: Method,
+    uri: axum::http::Uri,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let op = uri.path().rsplit('/').next().unwrap_or("").to_string();
+    let parsed: Option<Value> = if body.is_empty() { None } else { serde_json::from_slice(&body).ok() };
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let segs = ["api", "experimental", "space", op.as_str()];
+    match crate::space::handle_space_request(&s.space_store, method.as_str(), &segs, &pairs, parsed.as_ref()) {
+        Some((204, _)) => StatusCode::NO_CONTENT.into_response(),
+        Some((code, v)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(v)).into_response(),
+        None => err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body("NotFoundError", &format!("Unknown space operation: {op}"), Vec::new()),
+        )
+        .into_response(),
+    }
+}
+
 async fn space_sync(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let Some(spaces) = parsed.get("spaces").and_then(|v| v.as_array()) else {
@@ -7646,7 +8195,7 @@ async fn space_sync(State(s): State<crate::AppState>, body: axum::body::Bytes) -
                     StatusCode::BAD_REQUEST,
                     Json(crate::types::err_body(
                         "InvalidRequestError",
-                        "duplicate space in sync request",
+                        "Each space may appear only once",
                         vec![("field", json!("spaces"))],
                     )),
                 )
@@ -7683,6 +8232,16 @@ async fn space_subscribe(State(s): State<crate::AppState>, body: axum::body::Byt
             cursor: sp.get("cursor").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         });
     }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if reqs.iter().any(|r| !seen.insert(r.space.clone())) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::types::err_body("InvalidRequestError", "Each space may appear only once", vec![("field", json!("spaces"))])),
+            )
+                .into_response();
+        }
+    }
     if let Err(e) = s
         .bus
         .subscribe_spaces_for(stream, reqs.iter().map(|r| r.space.clone()).collect::<Vec<_>>())
@@ -7712,6 +8271,16 @@ async fn space_unsubscribe(State(s): State<crate::AppState>, body: axum::body::B
                 .or_else(|| sp.get("space").and_then(|v| v.as_str()).map(|x| x.to_string()))
         })
         .collect();
+    {
+        let mut seen = std::collections::HashSet::new();
+        if names.iter().any(|n| !seen.insert(n.clone())) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::types::err_body("InvalidRequestError", "Each space may appear only once", vec![("field", json!("spaces"))])),
+            )
+                .into_response();
+        }
+    }
     let _ = s.bus.unsubscribe_spaces_for(&stream, names.clone());
     match s.space_store.unsubscribe(&stream, &names) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -8072,17 +8641,31 @@ async fn session_generate(State(s): State<crate::AppState>, Path(id): Path<Strin
     }
 }
 
-async fn session_message_get(State(s): State<crate::AppState>, Path((id, message_id)): Path<(String, String)>) -> impl IntoResponse {
-    if !session_exists(&s, &id) {
+async fn session_message_get(
+    State(s): State<crate::AppState>,
+    headers: HeaderMap,
+    Path((id, message_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let Some(info) = session_info(&s, &id) else {
         return session_not_found_resp(&id).into_response();
-    }
+    };
     match s
         .engine
         .messages(&id)
         .into_iter()
         .find(|m| m.get("id").and_then(Value::as_str) == Some(message_id.as_str()))
     {
-        Some(msg) => Json(json!({"data": crate::types::message_wire(&msg)})).into_response(),
+        Some(msg) => {
+            let mut wire = crate::types::message_wire(&msg);
+            // Media refs only for opted-in clients while
+            // `experimental.media_blob` is on in the session's project
+            // config (upstream `wantsMediaRefs` + `enabledFor(session)`);
+            // every other read hydrates refs back to inline bytes.
+            let dir = session_directory(&info).unwrap_or_else(|| s.directory.clone());
+            let keep_refs = wants_media_refs(&headers) && crate::config::experimental_media_blob(&dir);
+            media_transform_message(&s, &mut wire, keep_refs);
+            Json(json!({"data": wire})).into_response()
+        }
         None => err_status(
             StatusCode::NOT_FOUND,
             crate::types::err_body(
@@ -8676,6 +9259,8 @@ pub fn router() -> Router<crate::AppState> {
             get(artifact_get).patch(artifact_patch).delete(artifact_delete),
         )
         .route("/api/experimental/artifacts/{artifactID}/view/{*path}", get(artifact_view))
+        .route("/api/experimental/artifacts/{artifactID}/view", get(artifact_view_empty))
+        .route("/api/experimental/artifacts/{artifactID}/view/", get(artifact_view_empty))
         .route("/api/experimental/browser/tunnel", get(browser_tunnel))
         .route("/api/experimental/job", get(accept_list))
         .route("/api/experimental/job/{id}/cancel", post(job_cancel))
@@ -8701,11 +9286,11 @@ pub fn router() -> Router<crate::AppState> {
             put(push_session_set).delete(push_session_remove),
         )
         .route("/api/experimental/push/settings", put(push_settings_set))
-        .route("/api/experimental/space/reset", post(space_reset))
-        .route("/api/experimental/space/write", post(space_write))
-        .route("/api/experimental/space/sync", post(space_sync))
-        .route("/api/experimental/space/subscribe", post(space_subscribe))
-        .route("/api/experimental/space/unsubscribe", post(space_unsubscribe))
+        .route("/api/experimental/space/reset", post(space_reset).get(space_any_method).delete(space_any_method))
+        .route("/api/experimental/space/write", post(space_write).get(space_any_method).delete(space_any_method))
+        .route("/api/experimental/space/sync", post(space_sync).get(space_any_method).delete(space_any_method))
+        .route("/api/experimental/space/subscribe", post(space_subscribe).get(space_any_method).delete(space_any_method))
+        .route("/api/experimental/space/unsubscribe", post(space_unsubscribe).get(space_any_method).delete(space_any_method))
         .route(
             "/api/experimental/persistent-pty",
             get(persistent_list_all).post(persistent_create_no_session),

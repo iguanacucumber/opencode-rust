@@ -2794,3 +2794,185 @@ mod reasoning_budget_tests {
         assert!(body.get("budget_tokens").is_none());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Chat model resolution for bodies not built by `build_body`: a generate
+// route may assemble or trim a request body by hand and omit `model`.
+// Audit evidence: `build_body` itself already guarantees the key — it
+// unconditionally inserts `model.model_id` under `model`, and the settings
+// passthrough skips managed keys (`MANAGED_BODY_KEYS` contains `model`, see
+// `is_managed_or_consumed`), so settings can neither remove nor clobber it;
+// `build_responses_body` does the same. The helpers below close the gap for
+// bodies built elsewhere, reusing that managed-key rule: a usable existing
+// `model` is never overwritten, a missing/unusable one is filled from the
+// caller-resolved fallback. No `resolve_chat_model` helper exists in this
+// module; the concrete body-level resolution is `body_model_for` /
+// `ensure_model`.
+// ---------------------------------------------------------------------------
+
+/// The chat model a request `body` will use: its `model` value when that is
+/// a non-empty (not whitespace-only) string, otherwise `fallback` verbatim
+/// (the caller-resolved model id, e.g. `ModelInfo::model_id`). A missing,
+/// `null`, empty, or non-string `model`, and any non-object `body`, all
+/// count as "no model in the body".
+#[must_use]
+pub fn body_model_for(body: &Value, fallback: &str) -> String {
+    body.get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Ensure an object-shaped request `body` carries a usable `model` key:
+/// insert `fallback` when `model` is missing, `null`, empty/
+/// whitespace-only, or a non-string value; preserve a usable existing
+/// string untouched (the managed-key rule from [`build_body`]). Other keys
+/// are left alone. No-op for a non-object `body`, matching
+/// [`apply_variant`]'s tolerance of malformed bodies.
+pub fn ensure_model(body: &mut Value, fallback: &str) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    let present = object
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| !model.trim().is_empty());
+    if !present {
+        object.insert("model".into(), Value::String(fallback.to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod body_model_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn model_with_settings(settings: Value) -> ModelInfo {
+        ModelInfo {
+            id: "anthropic/claude-test".into(),
+            model_id: "anthropic/claude-test".into(),
+            provider_id: "openrouter".into(),
+            model_type: "chat".into(),
+            family: None,
+            name: "Claude Test".into(),
+            package: None,
+            settings,
+            headers: std::collections::BTreeMap::new(),
+            capabilities: json!({}),
+            variants: vec![],
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn body_model_for_returns_existing_model_verbatim() {
+        let body = json!({"model": "anthropic/claude-test", "messages": []});
+        assert_eq!(body_model_for(&body, "fallback/model"), "anthropic/claude-test");
+    }
+
+    #[test]
+    fn body_model_for_falls_back_when_model_missing_or_unusable() {
+        for body in [
+            json!({}),
+            json!({"messages": []}),
+            json!({"model": null}),
+            json!({"model": ""}),
+            json!({"model": "   "}),
+            json!({"model": 42}),
+            json!({"model": true}),
+            json!({"model": ["anthropic/claude-test"]}),
+            json!({"model": {"id": "anthropic/claude-test"}}),
+            json!([]),
+            json!("oops"),
+            Value::Null,
+        ] {
+            assert_eq!(body_model_for(&body, "fallback/model"), "fallback/model", "body {body}");
+        }
+    }
+
+    #[test]
+    fn ensure_model_inserts_fallback_when_missing_and_preserves_other_keys() {
+        let mut body = json!({"messages": [{"role": "user", "content": "hello"}], "stream": true});
+
+        ensure_model(&mut body, "fallback/model");
+
+        assert_eq!(body["model"], json!("fallback/model"));
+        assert_eq!(body["messages"], json!([{"role": "user", "content": "hello"}]));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body_model_for(&body, "other/model"), "fallback/model");
+    }
+
+    #[test]
+    fn ensure_model_replaces_unusable_model_values() {
+        for unusable in [json!(null), json!(""), json!("  "), json!(42), json!(["x"]), json!({"id": "x"})] {
+            let mut body = json!({"model": unusable, "stream": true});
+
+            ensure_model(&mut body, "fallback/model");
+
+            assert_eq!(body["model"], json!("fallback/model"), "was {unusable}");
+            assert_eq!(body["stream"], json!(true));
+        }
+    }
+
+    #[test]
+    fn ensure_model_never_clobbers_a_usable_existing_model() {
+        let mut body = json!({"model": "anthropic/claude-test", "stream": true});
+        let before = body.clone();
+
+        ensure_model(&mut body, "fallback/model");
+
+        assert_eq!(body, before);
+    }
+
+    #[test]
+    fn ensure_model_tolerates_non_object_body() {
+        for body_value in [json!("oops"), json!([1, 2]), Value::Null, json!(42)] {
+            let mut body = body_value.clone();
+
+            ensure_model(&mut body, "fallback/model");
+
+            assert_eq!(body, body_value);
+            assert_eq!(body_model_for(&body, "fallback/model"), "fallback/model");
+        }
+    }
+
+    #[test]
+    fn build_body_and_responses_body_always_carry_the_model() {
+        // Regression for the audit above: neither builder can omit `model`,
+        // whatever settings say, and `ensure_model` on their output is a
+        // no-op.
+        for settings in [
+            Value::Null,
+            json!({}),
+            json!({"model": "evil/model"}),
+            json!({"model": ""}),
+            json!({"model": null}),
+            json!("oops"),
+        ] {
+            let model = model_with_settings(settings.clone());
+            let messages = [ChatMessage::text("user", "hello")];
+
+            let mut body = build_body(&model, &messages, &[]).expect("build_body");
+            assert_eq!(
+                body_model_for(&body, "fallback/model"),
+                "anthropic/claude-test",
+                "chat settings {settings}"
+            );
+            ensure_model(&mut body, "fallback/model");
+            assert_eq!(body["model"], json!("anthropic/claude-test"), "chat settings {settings}");
+
+            let mut body = build_responses_body(&model, &messages, &[]).expect("build_responses_body");
+            assert_eq!(
+                body_model_for(&body, "fallback/model"),
+                "anthropic/claude-test",
+                "responses settings {settings}"
+            );
+            ensure_model(&mut body, "fallback/model");
+            assert_eq!(body["model"], json!("anthropic/claude-test"), "responses settings {settings}");
+        }
+    }
+}

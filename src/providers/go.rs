@@ -3031,3 +3031,744 @@ mod decisions_normalization_tests {
         );
     }
 }
+
+// --- Console usage limits + OAuth token exchange ---
+//
+// Upstream evidence (`/tmp/opencode/upstream/packages/core/src/usage-limits.ts`,
+// `readBudgets`): budgets come from
+// `GET {server}/api/policies/current-budgets`, where `{server}` is
+// `ConsoleAccess.server(credential)`
+// (`packages/core/src/console-access.ts`: default
+// `https://opencode.ai/console`, credential `metadata.server` override,
+// legacy `https://console.opencode.ai` rewritten onto the default).
+// Auth for that endpoint is `ConsoleAccess.headers`: `authorization:
+// Bearer <key-or-oauth-access>` plus `x-org-id: <orgID>` (note: the
+// budgets endpoint uses `x-org-id`; `x-opencode-org-id` is the separate
+// Go-usage endpoint's header). The wire response is a bare JSON array
+// of `ConsoleBudget` objects (`ruleID`, `limitDollars`, `spentDollars`,
+// `scope`, `per`, `coverage`, `models[]`, `vendors[]`, `picked`,
+// `shared`, `resetsAt`); upstream maps each to its `Info.budgets[]`
+// shape and answers 403 with an empty budget list (a service account's
+// key is refused and has no budgets). Every failure there is an
+// `UnavailableError` with message `OpenCode Console budgets are
+// unavailable: ...`; [`GoProvider::usage_limits`] mirrors that as a
+// typed unavailable error string. For robustness it also accepts the
+// `{"limits": [...]}` / `{"budgets": [...]}` wrapper shapes.
+
+/// Default OpenCode Console server (upstream `ConsoleAccess.defaultServer`).
+pub const CONSOLE_DEFAULT_SERVER: &str = "https://opencode.ai/console";
+/// Console budgets path, relative to [`CONSOLE_DEFAULT_SERVER`].
+pub const CONSOLE_BUDGETS_PATH: &str = "/api/policies/current-budgets";
+/// Prefix of every [`GoProvider::usage_limits`] failure (upstream
+/// `UsageLimits.UnavailableError` message for budgets).
+pub const USAGE_LIMITS_UNAVAILABLE_PREFIX: &str = "OpenCode Console budgets are unavailable";
+
+fn usage_limits_unavailable(detail: impl std::fmt::Display) -> String {
+    format!("{USAGE_LIMITS_UNAVAILABLE_PREFIX}: {detail}")
+}
+
+/// Console server for a configured Go `base_url`: the origin of the
+/// base plus `/console` — for the default base
+/// (`https://opencode.ai/inference/go/openai/v1`) that is exactly
+/// upstream's default server `https://opencode.ai/console`. The legacy
+/// `https://console.opencode.ai` origin rewrites onto the default
+/// server, mirroring upstream `ConsoleAccess.server`.
+fn console_server_for_base(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let origin = match trimmed.find("://") {
+        Some(scheme_end) => {
+            let rest = &trimmed[scheme_end + 3..];
+            let host_end = rest.find('/').unwrap_or(rest.len());
+            &trimmed[..scheme_end + 3 + host_end]
+        }
+        None => trimmed,
+    };
+    if origin == "https://console.opencode.ai" {
+        CONSOLE_DEFAULT_SERVER.to_owned()
+    } else {
+        format!("{origin}/console")
+    }
+}
+
+/// Full Console budgets URL for a configured Go `base_url` (see
+/// [`console_server_for_base`]): `{console-server}/api/policies/current-budgets`.
+#[must_use]
+pub fn console_budgets_url(base_url: &str) -> String {
+    format!("{}{CONSOLE_BUDGETS_PATH}", console_server_for_base(base_url))
+}
+
+/// Insert `alias` into `object` as a clone of `source` when `alias` is
+/// absent and `source` is present (upstream wire name → mapped name).
+fn insert_value_alias(object: &mut Map<String, Value>, alias: &str, source: &str) {
+    if object.contains_key(alias) {
+        return;
+    }
+    let cloned = object.get(source).cloned();
+    if let Some(value) = cloned {
+        object.insert(alias.to_owned(), value);
+    }
+}
+
+/// One Console budget normalized towards upstream's `Info.budgets[]`
+/// shape: the raw wire object is kept verbatim, with mapped aliases
+/// added (`id` ← `ruleID`, `limit` ← `limitDollars`, `spent` ←
+/// `spentDollars`, per-model `spent` ← `spentDollars`) and `vendors`
+/// reduced from `{id, name}` objects (or strings) to plain names, as
+/// upstream maps them. Non-object entries pass through unchanged.
+fn normalize_console_budget(budget: &Value) -> Value {
+    let Some(mut object) = budget.as_object().cloned() else {
+        return budget.clone();
+    };
+    insert_value_alias(&mut object, "id", "ruleID");
+    insert_value_alias(&mut object, "limit", "limitDollars");
+    insert_value_alias(&mut object, "spent", "spentDollars");
+    if let Some(models) = object.get_mut("models").and_then(Value::as_array_mut) {
+        for model in models {
+            if let Some(model_object) = model.as_object_mut() {
+                insert_value_alias(model_object, "spent", "spentDollars");
+            }
+        }
+    }
+    let vendors = object.get("vendors").and_then(Value::as_array).cloned();
+    if let Some(vendors) = vendors {
+        let names = vendors
+            .iter()
+            .map(
+                |vendor| match vendor.as_str().or_else(|| vendor.get("name").and_then(Value::as_str)) {
+                    Some(name) => Value::String(name.to_owned()),
+                    None => vendor.clone(),
+                },
+            )
+            .collect();
+        object.insert("vendors".to_owned(), Value::Array(names));
+    }
+    Value::Object(object)
+}
+
+/// Budget list carried by a Console budgets response: a bare array
+/// (upstream's actual wire shape), or a `{"limits": [...]}` /
+/// `{"budgets": [...]}` wrapper. `None` for any other shape.
+fn console_budget_limits(value: &Value) -> Option<Vec<Value>> {
+    let raw = value
+        .as_array()
+        .or_else(|| value.get("limits").and_then(|v| v.as_array()))
+        .or_else(|| value.get("budgets").and_then(|v| v.as_array()))?;
+    Some(raw.iter().map(normalize_console_budget).collect())
+}
+
+fn usage_limits_value(workspace: &str, limits: Vec<Value>) -> Value {
+    json!({ "workspace": workspace, "limits": limits.clone(), "budgets": limits })
+}
+
+/// Percent-encode one `application/x-www-form-urlencoded` component:
+/// unreserved bytes pass through, space becomes `+`, everything else
+/// becomes `%XX` (uppercase hex of the UTF-8 bytes).
+fn form_urlencode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Pure: `application/x-www-form-urlencoded` body for an OAuth 2.0
+/// authorization-code token exchange (`grant_type=authorization_code`,
+/// `code`, `redirect_uri`, plus `code_verifier` / `client_id` when
+/// present and non-empty). Values are form-encoded; secrets appear
+/// only in the returned body, never in errors.
+#[must_use]
+pub fn build_oauth_token_form(code: &str, redirect_uri: &str, code_verifier: Option<&str>, client_id: Option<&str>) -> String {
+    let mut fields: Vec<(&str, &str)> = vec![("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect_uri)];
+    if let Some(verifier) = code_verifier.filter(|verifier| !verifier.is_empty()) {
+        fields.push(("code_verifier", verifier));
+    }
+    if let Some(client_id) = client_id.filter(|client_id| !client_id.is_empty()) {
+        fields.push(("client_id", client_id));
+    }
+    fields
+        .iter()
+        .map(|(name, value)| format!("{}={}", form_urlencode_component(name), form_urlencode_component(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// OAuth `error` detail (string, or `message`/`code` of an object
+/// error) from a token-response value, truncated. `None` when absent
+/// or empty. Only the error field is ever surfaced — never the raw
+/// body, which a hostile endpoint could make echo request secrets.
+fn oauth_error_field(value: &Value) -> Option<String> {
+    let error = value.get("error")?;
+    let detail = error
+        .as_str()
+        .or_else(|| error.get("message").and_then(Value::as_str))
+        .or_else(|| error.get("code").and_then(Value::as_str))?;
+    let detail = truncate_body(detail, 512);
+    (!detail.is_empty()).then_some(detail)
+}
+
+fn oauth_error_detail(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    oauth_error_field(&value)
+}
+
+/// Pure: normalize a successful OAuth token response to
+/// `{access_token, access, refresh_token?, refresh?, expires_in?,
+/// expires_at?, token_type?, scope?}`. `access_token`/`access` are
+/// required non-empty (either wire name accepted); `refresh_token` /
+/// `refresh` and `token_type` / `scope` pass through when present;
+/// `expires_at` is taken verbatim from `expires_at`/`expires` when
+/// present, else computed as now + `expires_in` seconds. A response
+/// carrying an `error` field is an error even on HTTP 200.
+///
+/// # Errors
+/// Fails when the response carries an `error`, or no usable access
+/// token. Errors never contain token material.
+pub fn normalize_oauth_token_response(value: &Value) -> anyhow::Result<Value> {
+    if let Some(detail) = oauth_error_field(value) {
+        anyhow::bail!("opencode-go oauth token exchange failed: {detail}");
+    }
+    let access = value
+        .get("access_token")
+        .or_else(|| value.get("access"))
+        .and_then(Value::as_str)
+        .filter(|access| !access.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("opencode-go oauth token exchange: response missing access token"))?
+        .to_owned();
+    let mut out = Map::new();
+    out.insert("access_token".to_owned(), Value::String(access.clone()));
+    out.insert("access".to_owned(), Value::String(access));
+    if let Some(refresh) = value
+        .get("refresh_token")
+        .or_else(|| value.get("refresh"))
+        .and_then(Value::as_str)
+        .filter(|refresh| !refresh.is_empty())
+    {
+        out.insert("refresh_token".to_owned(), Value::String(refresh.to_owned()));
+        out.insert("refresh".to_owned(), Value::String(refresh.to_owned()));
+    }
+    if let Some(expires_in) = value.get("expires_in") {
+        out.insert("expires_in".to_owned(), expires_in.clone());
+    }
+    let explicit_expiry = value.get("expires_at").or_else(|| value.get("expires")).cloned();
+    let expires_at = match explicit_expiry {
+        Some(expiry) => Some(expiry),
+        None => {
+            let now_seconds = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_secs()),
+            )
+            .unwrap_or(i64::MAX);
+            match value.get("expires_in").and_then(Value::as_i64) {
+                Some(seconds) => Some(json!(now_seconds.saturating_add(seconds))),
+                None => value
+                    .get("expires_in")
+                    .and_then(Value::as_f64)
+                    .map(|seconds| json!(now_seconds as f64 + seconds)),
+            }
+        }
+    };
+    if let Some(expires_at) = expires_at {
+        out.insert("expires_at".to_owned(), expires_at);
+    }
+    for key in ["token_type", "scope"] {
+        if let Some(field) = value.get(key) {
+            out.insert(key.to_owned(), field.clone());
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+impl GoProvider {
+    /// Console usage limits for `workspace`:
+    /// `GET {console-server}/api/policies/current-budgets` (see
+    /// [`console_budgets_url`]), authenticated with the configured Go
+    /// key as `Authorization: Bearer ...` and `x-org-id: <workspace>`
+    /// (upstream `ConsoleAccess.headers`). On success returns
+    /// `{"workspace": ..., "limits": [...], "budgets": [...]}`
+    /// (`budgets` aliases `limits`, upstream's `Info` field name),
+    /// each entry normalized per [`normalize_console_budget`]. A 403
+    /// (service-account key / no budgets, per upstream) succeeds with
+    /// an empty list.
+    ///
+    /// # Errors
+    /// Every failure is the typed unavailable error string
+    /// `OpenCode Console budgets are unavailable: ...` (missing
+    /// workspace or API key, transport failure, non-success status
+    /// other than 403, invalid JSON, or an unexpected response shape).
+    /// Errors never contain the API key.
+    pub async fn usage_limits(&self, workspace: &str) -> Result<Value, String> {
+        let workspace = workspace.trim();
+        if workspace.is_empty() {
+            return Err(usage_limits_unavailable("missing workspace"));
+        }
+        let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) else {
+            return Err(usage_limits_unavailable("OPENCODE_API_KEY not set"));
+        };
+        let url = console_budgets_url(&self.base_url);
+        let mut headers = Vec::new();
+        push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+        push_header(&mut headers, "x-org-id", workspace);
+        push_header(&mut headers, "Accept", "application/json");
+        let response = apply_headers(self.client.get(&url), &headers)
+            .send()
+            .await
+            .map_err(|err| usage_limits_unavailable(format!("request failed: {err}")))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Ok(usage_limits_value(workspace, Vec::new()));
+        }
+        if !status.is_success() {
+            let text = truncate_body(&response.text().await.unwrap_or_default(), 512);
+            return Err(if text.is_empty() {
+                usage_limits_unavailable(format!("request failed with status {status}"))
+            } else {
+                usage_limits_unavailable(format!("request failed with status {status}: {text}"))
+            });
+        }
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|err| usage_limits_unavailable(format!("response was not valid JSON: {err}")))?;
+        let limits = console_budget_limits(&value)
+            .ok_or_else(|| usage_limits_unavailable("unexpected response shape (expected a budgets array)"))?;
+        Ok(usage_limits_value(workspace, limits))
+    }
+
+    /// Exchange an OAuth 2.0 authorization code at `token_url`:
+    /// form-encoded `POST` (`application/x-www-form-urlencoded`, see
+    /// [`build_oauth_token_form`]) and normalize the token response
+    /// (see [`normalize_oauth_token_response`]).
+    ///
+    /// No `Authorization` header is sent — not even the configured Go
+    /// key: `token_url` is a caller-supplied endpoint (possibly a
+    /// different origin), so the Go API key must never leak to it. The
+    /// caller-supplied `code` / PKCE `code_verifier` travel only in
+    /// the request body. Transport-error sources are dropped (they
+    /// can embed the request URL) and non-success bodies contribute
+    /// only their OAuth `error` field, so errors never contain the
+    /// API key, code, verifier, or token material.
+    ///
+    /// # Errors
+    /// Fails on an empty `token_url`/`code`/`redirect_uri`, a failed
+    /// request, a non-success status (with the OAuth `error` detail
+    /// when available), a non-JSON body, or a response with no usable
+    /// access token.
+    pub async fn exchange_oauth_code(
+        &self,
+        token_url: &str,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: Option<&str>,
+        client_id: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        if token_url.trim().is_empty() {
+            anyhow::bail!("opencode-go oauth token exchange: missing token_url");
+        }
+        if code.is_empty() {
+            anyhow::bail!("opencode-go oauth token exchange: missing code");
+        }
+        if redirect_uri.is_empty() {
+            anyhow::bail!("opencode-go oauth token exchange: missing redirect_uri");
+        }
+        let body = build_oauth_token_form(code, redirect_uri, code_verifier, client_id);
+        let mut headers = Vec::new();
+        push_header(&mut headers, "User-Agent", &user_agent());
+        push_header(&mut headers, "Accept", "application/json");
+        push_header(&mut headers, "Content-Type", "application/x-www-form-urlencoded");
+        let response = apply_headers(self.client.post(token_url), &headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("opencode-go oauth token exchange request failed"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            match oauth_error_detail(&text) {
+                Some(detail) => anyhow::bail!("opencode-go oauth token exchange failed with status {status}: {detail}"),
+                None => anyhow::bail!("opencode-go oauth token exchange failed with status {status}"),
+            }
+        }
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("opencode-go oauth token exchange response was not valid JSON"))?;
+        normalize_oauth_token_response(&value)
+    }
+}
+
+#[cfg(test)]
+mod usage_limits_oauth_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// One-shot fake HTTP server on an ephemeral port: captures the
+    /// raw request and replies with a canned status/body. `base_url`
+    /// carries the `/openai/v1` suffix (origin extraction keeps the
+    /// port, so Console budgets land on `/console/...` here);
+    /// `token_url` is a standalone path for OAuth exchanges.
+    struct FakeServer {
+        base_url: String,
+        token_url: String,
+        captured_request: Arc<Mutex<String>>,
+    }
+
+    impl FakeServer {
+        fn captured(&self) -> String {
+            self.captured_request.lock().expect("capture lock").clone()
+        }
+
+        fn captured_header(&self, name: &str) -> Option<String> {
+            header_from_raw_request(&self.captured(), name)
+        }
+
+        fn captured_body(&self) -> String {
+            self.captured().split("\r\n\r\n").nth(1).unwrap_or("").to_owned()
+        }
+    }
+
+    fn header_from_raw_request(request: &str, name: &str) -> Option<String> {
+        request.lines().skip(1).find_map(|line| {
+            let (existing, value) = line.split_once(':')?;
+            existing.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+        })
+    }
+
+    fn spawn_fake_server(status: u16, reason: &str, body: String) -> FakeServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let port = listener.local_addr().expect("fake server addr").port();
+        let captured_request = Arc::new(Mutex::new(String::new()));
+        let captured_for_thread = Arc::clone(&captured_request);
+        let reason = reason.to_owned();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Some(header_end) = request.windows(4).position(|window| window == &b"\r\n\r\n"[..]) {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then_some(value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            if let Ok(mut slot) = captured_for_thread.lock() {
+                *slot = String::from_utf8_lossy(&request).into_owned();
+            }
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        FakeServer {
+            base_url: format!("http://127.0.0.1:{port}/openai/v1"),
+            token_url: format!("http://127.0.0.1:{port}/oauth/token"),
+            captured_request,
+        }
+    }
+
+    fn console_budget() -> Value {
+        json!({
+            "ruleID": "rule_1",
+            "limitDollars": 10.0,
+            "spentDollars": 2.5,
+            "scope": "each",
+            "per": "set",
+            "coverage": "models",
+            "models": [{ "providerID": "opencode-go", "modelID": "muse-ember-1.1-free", "name": "Muse Ember", "spentDollars": 1.0 }],
+            "vendors": [{ "id": "anthropic", "name": "Anthropic" }],
+            "picked": true,
+            "shared": false,
+            "resetsAt": "2027-01-01T00:00:00Z",
+        })
+    }
+
+    #[test]
+    fn console_budgets_url_matches_upstream_default_and_legacy_rewrite() {
+        assert_eq!(
+            console_budgets_url("https://opencode.ai/inference/go/openai/v1"),
+            "https://opencode.ai/console/api/policies/current-budgets"
+        );
+        assert_eq!(
+            console_budgets_url("http://127.0.0.1:9/openai/v1"),
+            "http://127.0.0.1:9/console/api/policies/current-budgets"
+        );
+        // Retired console host rewrites onto the default server.
+        assert_eq!(
+            console_budgets_url("https://console.opencode.ai/inference/go/openai/v1"),
+            "https://opencode.ai/console/api/policies/current-budgets"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_limits_parses_bare_budgets_array_and_sends_org_header() {
+        let server = spawn_fake_server(200, "OK", json!([console_budget()]).to_string());
+        let secret = "test-key-usage-limits";
+        let provider = GoProvider::new(Some(secret.into()), server.base_url.clone());
+
+        let value = tokio::time::timeout(Duration::from_secs(2), provider.usage_limits("ws_123"))
+            .await
+            .expect("usage_limits timed out")
+            .expect("usage_limits succeeds");
+
+        assert_eq!(value["workspace"], json!("ws_123"));
+        let limits = value["limits"].as_array().expect("limits array");
+        assert_eq!(limits.len(), 1);
+        assert_eq!(value["budgets"], value["limits"]);
+        assert_eq!(limits[0]["id"], json!("rule_1"));
+        assert_eq!(limits[0]["ruleID"], json!("rule_1"));
+        assert_eq!(limits[0]["limit"], json!(10.0));
+        assert_eq!(limits[0]["spent"], json!(2.5));
+        assert_eq!(limits[0]["models"][0]["spent"], json!(1.0));
+        assert_eq!(limits[0]["vendors"], json!(["Anthropic"]));
+        assert_eq!(limits[0]["resetsAt"], json!("2027-01-01T00:00:00Z"));
+        // Upstream budgets auth: Bearer key + x-org-id (not x-opencode-org-id).
+        let captured = server.captured();
+        assert!(
+            captured.starts_with("GET /console/api/policies/current-budgets"),
+            "request: {captured}"
+        );
+        assert_eq!(
+            server.captured_header("Authorization").as_deref(),
+            Some("Bearer test-key-usage-limits")
+        );
+        assert_eq!(server.captured_header("x-org-id").as_deref(), Some("ws_123"));
+        assert_eq!(server.captured_header("x-opencode-org-id"), None);
+    }
+
+    #[tokio::test]
+    async fn usage_limits_parses_limits_wrapper() {
+        let server = spawn_fake_server(200, "OK", json!({ "limits": [console_budget()] }).to_string());
+        let provider = GoProvider::new(Some("test-key-usage-wrapper".into()), server.base_url.clone());
+
+        let value = tokio::time::timeout(Duration::from_secs(2), provider.usage_limits("ws_9"))
+            .await
+            .expect("usage_limits timed out")
+            .expect("usage_limits succeeds");
+
+        assert_eq!(value["limits"][0]["id"], json!("rule_1"));
+        assert_eq!(value["workspace"], json!("ws_9"));
+    }
+
+    #[tokio::test]
+    async fn usage_limits_403_succeeds_with_empty_limits() {
+        // Upstream: Console refuses a service account's key with 403,
+        // and such a member has no budgets.
+        let server = spawn_fake_server(403, "Forbidden", json!({ "error": "service account" }).to_string());
+        let provider = GoProvider::new(Some("test-key-usage-403".into()), server.base_url.clone());
+
+        let value = tokio::time::timeout(Duration::from_secs(2), provider.usage_limits("ws_123"))
+            .await
+            .expect("usage_limits timed out")
+            .expect("403 yields empty limits");
+
+        assert_eq!(value["limits"], json!([]));
+        assert_eq!(value["budgets"], json!([]));
+        assert_eq!(value["workspace"], json!("ws_123"));
+    }
+
+    #[tokio::test]
+    async fn usage_limits_503_is_unavailable_without_leaking_key() {
+        let server = spawn_fake_server(503, "Service Unavailable", json!({ "error": "down" }).to_string());
+        let secret = "test-key-usage-503-do-not-leak";
+        let provider = GoProvider::new(Some(secret.to_owned()), server.base_url.clone());
+
+        let err = tokio::time::timeout(Duration::from_secs(2), provider.usage_limits("ws_123"))
+            .await
+            .expect("usage_limits timed out")
+            .expect_err("503 must fail");
+
+        assert!(err.starts_with(USAGE_LIMITS_UNAVAILABLE_PREFIX), "error: {err}");
+        assert!(err.contains("503"), "error: {err}");
+        assert!(err.contains("down"), "error: {err}");
+        assert!(!err.contains(secret), "error leaked key: {err}");
+        assert!(!err.contains("Bearer"), "error leaked auth: {err}");
+        // The key really was sent, so the leak assertions above bite.
+        let expected_auth = format!("Bearer {secret}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some(expected_auth.as_str()));
+    }
+
+    #[tokio::test]
+    async fn usage_limits_missing_workspace_or_key_is_unavailable_without_a_request() {
+        let no_key = GoProvider::new(None, "http://127.0.0.1:9/openai/v1");
+        let err = no_key.usage_limits("ws_123").await.expect_err("missing key must fail");
+        assert!(err.starts_with(USAGE_LIMITS_UNAVAILABLE_PREFIX), "error: {err}");
+        assert!(err.contains("OPENCODE_API_KEY not set"), "error: {err}");
+
+        let provider = GoProvider::new(Some("test-key".into()), "http://127.0.0.1:9/openai/v1");
+        let err = provider.usage_limits("  ").await.expect_err("empty workspace must fail");
+        assert!(err.starts_with(USAGE_LIMITS_UNAVAILABLE_PREFIX), "error: {err}");
+        assert!(err.contains("missing workspace"), "error: {err}");
+    }
+
+    #[test]
+    fn oauth_token_form_encodes_values_and_omits_absent_optionals() {
+        let form = build_oauth_token_form(
+            "co de+1",
+            "http://127.0.0.1:9/call back?x=1&y=2",
+            Some("verifier-xyz.abc~"),
+            Some("client 1"),
+        );
+        assert_eq!(
+            form,
+            "grant_type=authorization_code&code=co+de%2B1&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcall+back%3Fx%3D1%26y%3D2&code_verifier=verifier-xyz.abc~&client_id=client+1"
+        );
+        let bare = build_oauth_token_form("code", "https://example/cb", None, Some(""));
+        assert_eq!(
+            bare,
+            "grant_type=authorization_code&code=code&redirect_uri=https%3A%2F%2Fexample%2Fcb"
+        );
+        assert!(!bare.contains("code_verifier"));
+        assert!(!bare.contains("client_id"));
+    }
+
+    #[test]
+    fn oauth_token_response_normalization_accepts_access_aliases_and_explicit_expiry() {
+        let value = normalize_oauth_token_response(&json!({
+            "access": "access-1",
+            "refresh": "refresh-1",
+            "expires": 123_456,
+            "scope": "read",
+        }))
+        .expect("token response normalizes");
+        assert_eq!(value["access_token"], json!("access-1"));
+        assert_eq!(value["refresh_token"], json!("refresh-1"));
+        assert_eq!(value["expires_at"], json!(123_456));
+        assert_eq!(value["scope"], json!("read"));
+
+        let err = normalize_oauth_token_response(&json!({ "refresh_token": "r" })).expect_err("missing access token must fail");
+        assert!(format!("{err:#}").contains("missing access token"));
+    }
+
+    #[tokio::test]
+    async fn exchange_oauth_code_posts_form_parses_tokens_and_never_sends_go_key() {
+        let server = spawn_fake_server(
+            200,
+            "OK",
+            json!({
+                "access_token": "access-secret",
+                "refresh_token": "refresh-secret",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            })
+            .to_string(),
+        );
+        // The provider's Go key must not travel to the token endpoint.
+        let provider = GoProvider::new(Some("go-key-must-not-leak".into()), "https://opencode.ai/inference/go/openai/v1");
+        let before = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_secs(),
+        )
+        .expect("epoch seconds fit i64");
+
+        let value = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.exchange_oauth_code(
+                &server.token_url,
+                "code-123_abc",
+                "http://127.0.0.1:9/callback?x=1 y",
+                Some("verifier-xyz.abc~"),
+                Some("client-1"),
+            ),
+        )
+        .await
+        .expect("exchange timed out")
+        .expect("exchange succeeds");
+        let after = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_secs(),
+        )
+        .expect("epoch seconds fit i64");
+
+        assert_eq!(value["access_token"], json!("access-secret"));
+        assert_eq!(value["access"], json!("access-secret"));
+        assert_eq!(value["refresh_token"], json!("refresh-secret"));
+        assert_eq!(value["refresh"], json!("refresh-secret"));
+        assert_eq!(value["expires_in"], json!(3600));
+        assert_eq!(value["token_type"], json!("Bearer"));
+        let expires_at = value["expires_at"].as_i64().expect("expires_at derived from expires_in");
+        assert!(
+            (before + 3600..=after + 3600).contains(&expires_at),
+            "expires_at {expires_at} outside now+3600 window"
+        );
+
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /oauth/token"), "request: {captured}");
+        assert_eq!(
+            server.captured_header("Content-Type").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(server.captured_header("Authorization"), None);
+        assert_eq!(
+            server.captured_body(),
+            "grant_type=authorization_code&code=code-123_abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback%3Fx%3D1+y&code_verifier=verifier-xyz.abc~&client_id=client-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_oauth_code_error_surfaces_oauth_error_without_leaking_secrets() {
+        let server = spawn_fake_server(
+            400,
+            "Bad Request",
+            json!({ "error": "invalid_grant", "error_description": "bad code code-secret-value verifier-secret-value" }).to_string(),
+        );
+        let provider = GoProvider::new(Some("go-key-must-not-leak".into()), "https://opencode.ai/inference/go/openai/v1");
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.exchange_oauth_code(
+                &server.token_url,
+                "code-secret-value",
+                "https://example/cb",
+                Some("verifier-secret-value"),
+                None,
+            ),
+        )
+        .await
+        .expect("exchange timed out")
+        .expect_err("400 must fail");
+        let message = format!("{err:#}");
+
+        assert!(message.contains("400"), "error: {message}");
+        assert!(message.contains("invalid_grant"), "error: {message}");
+        assert!(!message.contains("code-secret-value"), "error leaked code: {message}");
+        assert!(!message.contains("verifier-secret-value"), "error leaked verifier: {message}");
+        assert!(!message.contains("go-key-must-not-leak"), "error leaked key: {message}");
+        assert!(!message.contains("bad code"), "error leaked description: {message}");
+        // The form really was sent (without auth), so the assertions bite.
+        assert_eq!(server.captured_header("Authorization"), None);
+        assert!(
+            server.captured_body().contains("code=code-secret-value"),
+            "request: {}",
+            server.captured()
+        );
+    }
+}

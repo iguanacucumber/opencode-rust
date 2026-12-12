@@ -1606,3 +1606,611 @@ mod subscriber_count_tests {
         assert!(!bus.publish_if_subscribed("alpha", json!({"key": "k2"})));
     }
 }
+
+/// Largest revision accepted in a space cursor — mirrors the
+/// `MAX_REVISION` bound (2^53 - 1) of `space.rs`'s `parse_revision`, so
+/// a cursor this module calls usable is one the store would too.
+const MAX_SPACE_REVISION: u64 = 9_007_199_254_740_991;
+
+/// One client's live subscription to a single space on a [`SpaceBus`],
+/// plus the cursor it should reconnect with.
+///
+/// The bus itself is one all-spaces broadcast channel (see
+/// [`SpaceBus::subscribe_space`]); this wrapper pins one
+/// `broadcast::Receiver` to one space ([`Self::space`], matched
+/// against each frame's top-level `space` routing tag — or its
+/// envelope `data.space` when no tag is present) and tracks the
+/// delta cursor (`"{epoch}.{revision}"`, the `space.rs` wire format)
+/// of the last frame received, so a dropped connection can be
+/// resumed: keep the cursor, unsubscribe, and later call
+/// [`SpaceBus::subscribe_space_from`] with it plus the changes that
+/// were missed meanwhile (see [`missed_since`]).
+///
+/// Unsubscribing is dropping the receiver: broadcast receivers have
+/// no ids to unregister, so [`Self::unsubscribe`] (via
+/// [`SpaceBus::unsubscribe_space`]) simply drops `rx`, after which
+/// [`SpaceBus::space_receiver_count`] decreases. The `space` and
+/// `cursor` fields survive an unsubscribe, which is what makes the
+/// reconnect path possible. (This wraps the bus's
+/// `broadcast::Receiver`; `SpaceStore::attach` streams use an mpsc
+/// receiver instead, where dropping likewise unsubscribes.)
+pub struct SpaceSubscription {
+    /// Live receiver, or `None` once unsubscribed/dropped.
+    pub rx: Option<broadcast::Receiver<Value>>,
+    /// Space this subscription is pinned to.
+    pub space: String,
+    /// Delta cursor `"{epoch}.{revision}"` at the last frame
+    /// received (or the cursor passed at subscribe time). Empty when
+    /// subscribed with `None` and no epoch-bearing frame seen yet.
+    pub cursor: String,
+}
+
+impl std::fmt::Debug for SpaceSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpaceSubscription")
+            .field("rx", &self.rx.as_ref().map(|_| "<receiver>"))
+            .field("space", &self.space)
+            .field("cursor", &self.cursor)
+            .finish()
+    }
+}
+
+impl SpaceSubscription {
+    pub fn new(space: impl Into<String>, cursor: impl Into<String>, rx: broadcast::Receiver<Value>) -> Self {
+        Self {
+            rx: Some(rx),
+            space: space.into(),
+            cursor: cursor.into(),
+        }
+    }
+
+    /// Whether the receiver is still live (not unsubscribed).
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// The live receiver, if any — the escape hatch for async
+    /// `recv().await` callers who do not need per-space filtering
+    /// or cursor tracking.
+    #[must_use]
+    pub fn receiver(&self) -> Option<&broadcast::Receiver<Value>> {
+        self.rx.as_ref()
+    }
+
+    /// Mutable access to the live receiver, if any; see
+    /// [`Self::receiver`].
+    pub fn receiver_mut(&mut self) -> Option<&mut broadcast::Receiver<Value>> {
+        self.rx.as_mut()
+    }
+
+    /// Drop the receiver (the unsubscribe); `space` and the
+    /// reconnect `cursor` are retained. Returns whether there was a
+    /// live receiver to drop.
+    pub fn unsubscribe(&mut self) -> bool {
+        self.rx.take().is_some()
+    }
+
+    /// Move the cursor to `revision`, keeping the cursor's epoch
+    /// (or adopting an epoch-less `".{revision}"` when none is
+    /// known yet).
+    pub fn advance_to_revision(&mut self, revision: u64) {
+        let epoch = parse_space_cursor(&self.cursor).map(|p| p.epoch.to_string()).or_else(|| {
+            let head = self.cursor.split('.').next().unwrap_or("");
+            (!head.is_empty()).then(|| head.to_string())
+        });
+        self.cursor = match epoch {
+            Some(epoch) => format!("{epoch}.{revision}"),
+            None => format!(".{revision}"),
+        };
+    }
+
+    /// Move the cursor to `change`'s revision (see
+    /// [`missed_since`] for the shapes understood), adopting the
+    /// change's epoch when the cursor has none. Returns whether a
+    /// revision was found to advance to.
+    pub fn advance_from(&mut self, change: &Value) -> bool {
+        let Some(revision) = space_change_revision(change) else {
+            return false;
+        };
+        if parse_space_cursor(&self.cursor).is_none() {
+            if let Some(epoch) = space_change_epoch(change) {
+                self.cursor = format!("{epoch}.{revision}");
+                return true;
+            }
+        }
+        self.advance_to_revision(revision);
+        true
+    }
+
+    /// Next live frame for this subscription's space, skipping
+    /// frames for other spaces and advancing the cursor past each
+    /// returned frame. `Err(Empty)` means nothing is buffered;
+    /// `Err(Closed)` means unsubscribed (or the bus is gone) and
+    /// `Err(Lagged(n))` mirrors the broadcast ring dropping frames
+    /// this subscriber fell behind on — callers treat all of these
+    /// as "stream ended / resync via cursor", as upstream does.
+    pub fn try_recv(&mut self) -> Result<Value, broadcast::error::TryRecvError> {
+        loop {
+            let result = match self.rx.as_mut() {
+                Some(rx) => rx.try_recv(),
+                None => return Err(broadcast::error::TryRecvError::Closed),
+            };
+            match result {
+                Ok(value) => {
+                    if space_change_space(&value) == Some(self.space.as_str()) {
+                        self.advance_from(&value);
+                        return Ok(value);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// A parsed space cursor: delta `"{epoch}.{since}"` (`head: None`)
+/// or snapshot continuation `"{epoch}.{since}.{head}"` — exactly the
+/// two forms `space.rs::parse_cursor` accepts, except epoch matching
+/// is left to the caller (this module has no store epoch to check).
+struct ParsedSpaceCursor<'a> {
+    epoch: &'a str,
+    since: u64,
+    head: Option<u64>,
+}
+
+fn parse_space_revision(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: u64 = s.parse().ok()?;
+    (v <= MAX_SPACE_REVISION).then_some(v)
+}
+
+fn parse_space_cursor(cursor: &str) -> Option<ParsedSpaceCursor<'_>> {
+    let (epoch, rest) = cursor.split_once('.')?;
+    if epoch.is_empty() {
+        return None;
+    }
+    let mut parts = rest.split('.');
+    let since = parse_space_revision(parts.next()?)?;
+    let head = match parts.next() {
+        None => None,
+        Some(second) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(parse_space_revision(second)?)
+        }
+    };
+    Some(ParsedSpaceCursor { epoch, since, head })
+}
+
+fn json_space_revision(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|r| *r <= MAX_SPACE_REVISION)
+}
+
+/// Revision of one space change frame, in every shape this crate
+/// produces them: bare `{.., revision}` (bus-tagged frames carry it
+/// top-level), the envelope `{data: {.., revision}}` used by
+/// `SpaceStore` frames, a typed-page style `{.., rev}`, or a
+/// page-shaped `{cursor: "{epoch}.{revision}"}`.
+fn space_change_revision(value: &Value) -> Option<u64> {
+    fn fields(v: &Value) -> Option<u64> {
+        v.get("revision")
+            .and_then(json_space_revision)
+            .or_else(|| v.get("rev").and_then(json_space_revision))
+    }
+    fn cursor_revision(v: &Value) -> Option<u64> {
+        v.get("cursor")
+            .and_then(Value::as_str)
+            .and_then(parse_space_cursor)
+            .map(|p| p.since)
+    }
+    fields(value)
+        .or_else(|| value.get("data").and_then(fields))
+        .or_else(|| cursor_revision(value))
+        .or_else(|| value.get("data").and_then(cursor_revision))
+}
+
+/// Epoch carried by a change frame (`epoch`, or the epoch prefix of
+/// its `cursor`), if any. Most live frames carry none — revisions
+/// are only meaningful within the epoch the cursor names.
+fn space_change_epoch(value: &Value) -> Option<&str> {
+    fn epoch_of(v: &Value) -> Option<&str> {
+        v.get("epoch").and_then(Value::as_str).or_else(|| {
+            v.get("cursor")
+                .and_then(Value::as_str)
+                .and_then(parse_space_cursor)
+                .map(|p| p.epoch)
+        })
+    }
+    epoch_of(value).or_else(|| value.get("data").and_then(epoch_of))
+}
+
+/// Space a change frame belongs to: its top-level routing tag, or
+/// an envelope's `data.space`.
+fn space_change_space(value: &Value) -> Option<&str> {
+    value
+        .get("space")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("data").and_then(|d| d.get("space")).and_then(Value::as_str))
+}
+
+/// The changes in `changes` that a client reconnecting with
+/// `cursor` missed: every change whose revision is after the
+/// cursor's, in input order. This is a pure filter for the replay
+/// step of a reconnect — the caller supplies the history (e.g. a
+/// `SpaceStore` sync delta or the frames published while it was
+/// away); coalescing repeated keys is the store's job
+/// (`coalesced_rows` in `space.rs`), so duplicates in `changes`
+/// stay duplicated here.
+///
+/// Cursor forms mirror `space.rs`: a delta cursor
+/// `"{epoch}.{since}"` keeps revisions `> since` (the subscribe
+/// catch-up rule); a snapshot continuation `"{epoch}.{since}.{head}"`
+/// keeps the bounded range `since < revision <= head`. Changes
+/// carrying a *different* epoch than the cursor are excluded;
+/// changes with no revision at all are skipped (they cannot be
+/// ordered against the cursor). An unparseable cursor (empty,
+/// malformed, over the 2^53-1 revision bound) yields no changes —
+/// like `SpaceStore::subscribe`, which resyncs rather than replays
+/// on an unusable cursor; the caller must resync (snapshot sync)
+/// instead. Note this helper does not filter by space — use
+/// [`SpaceBus::subscribe_space_from`] for a space-filtered replay,
+/// or pre-filter `changes`.
+#[must_use]
+pub fn missed_since<'a>(changes: &'a [Value], cursor: &str) -> Vec<Value> {
+    filter_missed(changes, None, cursor)
+}
+
+fn filter_missed(changes: &[Value], space: Option<&str>, cursor: &str) -> Vec<Value> {
+    let Some(parsed) = parse_space_cursor(cursor) else {
+        return Vec::new();
+    };
+    changes
+        .iter()
+        .filter(|change| {
+            if let Some(want) = space {
+                if space_change_space(change) != Some(want) {
+                    return false;
+                }
+            }
+            if let Some(epoch) = space_change_epoch(change) {
+                if epoch != parsed.epoch {
+                    return false;
+                }
+            }
+            let Some(revision) = space_change_revision(change) else {
+                return false;
+            };
+            revision > parsed.since && parsed.head.map_or(true, |head| revision <= head)
+        })
+        .cloned()
+        .collect()
+}
+
+impl SpaceBus {
+    /// Number of live receivers on the space channel — the
+    /// `space_receiver_count` spelling of [`Self::subscriber_count`]
+    /// (same `tx.receiver_count()`; see
+    /// [`EventBus::space_receiver_count`]).
+    #[must_use]
+    pub fn space_receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    /// Unsubscribe `sub` from this bus: drops its receiver (that is
+    /// all unsubscribe is on a broadcast channel — receivers have
+    /// no ids). The subscription keeps its `cursor`, so the same
+    /// client can reconnect later via
+    /// [`Self::subscribe_space_from`]. Returns whether `sub` was
+    /// still subscribed.
+    pub fn unsubscribe_space(&self, sub: &mut SpaceSubscription) -> bool {
+        sub.unsubscribe()
+    }
+
+    /// Live-only subscription to `space`, positioned at `cursor`
+    /// (`None` = no known position): creates the receiver but
+    /// replays nothing — the broadcast ring never replays to late
+    /// subscribers. Pairs with [`missed_since`] when the caller
+    /// holds its own history; for subscribe-and-replay in one step
+    /// use [`Self::subscribe_space_from`].
+    pub fn subscribe_space_from_cursor(&self, space: &str, cursor: Option<String>) -> SpaceSubscription {
+        SpaceSubscription::new(space, cursor.unwrap_or_default(), self.tx.subscribe())
+    }
+
+    /// Subscribe live to `space` and replay what was missed since
+    /// `cursor`, returning `(subscription, missed)` — the reconnect
+    /// half of upstream's second `space.test.ts` case (two clients
+    /// follow one space on their own streams, through unsubscribe
+    /// and a reconnect): a client that unsubscribed (or dropped) at
+    /// `{epoch}.3` reconnects with that cursor and its missed
+    /// changes — e.g. `[z@4, b@6, deleted a@7]` — then follows live
+    /// frames (`c@8`) on the new subscription, whose cursor has
+    /// advanced to the last replayed revision.
+    ///
+    /// `missed` is computed from the caller-supplied `history`
+    /// (this bus keeps no replay log — that is `SpaceStore`'s sync
+    /// API; pass its delta/coalesced catch-up rows, or frames
+    /// captured while away): frames for `space` with revision
+    /// after the cursor, via [`missed_since`]. `cursor: None`
+    /// replays all of `space`'s history; an unparseable cursor
+    /// replays nothing (resync is then the caller's job, mirroring
+    /// `SpaceStore::subscribe`). The live receiver is created
+    /// *before* the replay is computed, so nothing published in
+    /// between is lost from the live side; deduplicating a frame
+    /// that is both in `history` and delivered live is the
+    /// caller's concern when it captures `history` concurrently
+    /// (sequential writers — the HTTP test — cannot race this).
+    pub fn subscribe_space_from(&self, space: &str, cursor: Option<String>, history: &[Value]) -> (SpaceSubscription, Vec<Value>) {
+        let cursor_str = cursor.clone().unwrap_or_default();
+        // Subscribe live first: no gap between replay and live.
+        let mut sub = SpaceSubscription::new(space, cursor_str.clone(), self.tx.subscribe());
+        let missed = match cursor.as_deref() {
+            Some(c) => filter_missed(history, Some(space), c),
+            None => history.iter().filter(|c| space_change_space(c) == Some(space)).cloned().collect(),
+        };
+        if let Some(last) = missed.last() {
+            sub.advance_from(last);
+        }
+        (sub, missed)
+    }
+}
+
+impl EventBus {
+    /// Number of live receivers on the space channel; see
+    /// [`SpaceBus::space_receiver_count`] (same channel as
+    /// [`Self::space_subscriber_count`], which this aliases).
+    #[must_use]
+    pub fn space_receiver_count(&self) -> usize {
+        self.spaces.receiver_count()
+    }
+
+    /// Unsubscribe `sub` from the space channel (drops its
+    /// receiver; its reconnect cursor is retained); see
+    /// [`SpaceBus::unsubscribe_space`].
+    pub fn unsubscribe_space(&self, sub: &mut SpaceSubscription) -> bool {
+        self.space_bus.unsubscribe_space(sub)
+    }
+
+    /// Live-only subscription to `space` positioned at `cursor`;
+    /// see [`SpaceBus::subscribe_space_from_cursor`].
+    pub fn subscribe_space_from_cursor(&self, space: &str, cursor: Option<String>) -> SpaceSubscription {
+        self.space_bus.subscribe_space_from_cursor(space, cursor)
+    }
+
+    /// Subscribe live to `space` and replay the `history` frames
+    /// missed since `cursor`; see [`SpaceBus::subscribe_space_from`]
+    /// for the reconnect semantics.
+    pub fn subscribe_space_from(&self, space: &str, cursor: Option<String>, history: &[Value]) -> (SpaceSubscription, Vec<Value>) {
+        self.space_bus.subscribe_space_from(space, cursor, history)
+    }
+}
+
+#[cfg(test)]
+mod space_subscription_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn revs(changes: &[Value]) -> Vec<u64> {
+        changes
+            .iter()
+            .map(|c| space_change_revision(c).expect("change has revision"))
+            .collect()
+    }
+
+    fn tagged(space: &str, key: &str, revision: u64) -> Value {
+        json!({"space": space, "key": key, "value": "v", "revision": revision})
+    }
+
+    fn publish(bus: &SpaceBus, timeline: &mut Vec<Value>, space: &str, change: Value) {
+        bus.publish_space(space, change.clone());
+        // Reconstruct the tagged frame subscribers received, for the
+        // reconnect history below.
+        let mut frame = change;
+        if let Value::Object(map) = &mut frame {
+            map.insert("space".to_string(), json!(space));
+        }
+        timeline.push(frame);
+    }
+
+    #[test]
+    fn missed_since_keeps_only_revisions_after_delta_cursor() {
+        let epoch = "epoch-1";
+        let changes = vec![
+            tagged("alpha", "a", 1),
+            tagged("alpha", "b", 2),
+            tagged("alpha", "c", 3),
+            tagged("alpha", "d", 4),
+        ];
+        // Strictly after: the frame at the cursor itself is not replayed.
+        assert_eq!(revs(&missed_since(&changes, &format!("{epoch}.2"))), [3, 4]);
+        assert_eq!(revs(&missed_since(&changes, &format!("{epoch}.0"))), [1, 2, 3, 4]);
+        assert!(missed_since(&changes, &format!("{epoch}.4")).is_empty());
+        assert!(missed_since(&changes, &format!("{epoch}.99")).is_empty());
+    }
+
+    #[test]
+    fn missed_since_reads_envelope_data_revision_and_cursor_field() {
+        let changes = vec![
+            // SpaceStore envelope shape: revision inside `data`.
+            json!({"type": "experimental.space.updated", "data": {"space": "alpha", "key": "a", "value": "1", "revision": 2}}),
+            json!({"type": "experimental.space.deleted", "data": {"space": "alpha", "key": "b", "revision": 4}}),
+            // No revision field, but a page cursor at rev 5.
+            json!({"space": "alpha", "key": "c", "cursor": "epoch-1.5"}),
+        ];
+        assert_eq!(revs(&missed_since(&changes, "epoch-1.1")), [2, 4, 5]);
+        assert_eq!(revs(&missed_since(&changes, "epoch-1.2")), [4, 5]);
+    }
+
+    #[test]
+    fn missed_since_continuation_cursor_bounds_since_and_head() {
+        // Snapshot-continuation form "{epoch}.{since}.{head}".
+        let changes: Vec<Value> = (1..=4).map(|r| tagged("alpha", "k", r)).collect();
+        assert_eq!(revs(&missed_since(&changes, "epoch-1.1.3")), [2, 3]);
+        assert_eq!(revs(&missed_since(&changes, "epoch-1.3.3")), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn missed_since_malformed_cursor_replays_nothing() {
+        // Unusable cursor => no delta replay (caller resyncs), as in
+        // SpaceStore::subscribe. Covers garbage, empty segments,
+        // extra segments, and revisions past the 2^53-1 bound.
+        let changes = vec![tagged("alpha", "a", 1)];
+        for cursor in [
+            "",
+            "not-a-cursor",
+            "epoch-1.",
+            "epoch-1.x",
+            "epoch-1.-1",
+            "epoch-1.1.2.3",
+            "epoch-1.9007199254740992",
+            ".1",
+        ] {
+            assert!(missed_since(&changes, cursor).is_empty(), "cursor {cursor:?}");
+        }
+    }
+
+    #[test]
+    fn missed_since_excludes_foreign_epoch_and_revisionless_changes() {
+        let changes = vec![
+            tagged("alpha", "mine", 2),
+            json!({"space": "alpha", "epoch": "other-epoch", "key": "foreign", "revision": 3}),
+            json!({"space": "alpha", "key": "no-revision"}),
+            tagged("alpha", "later", 4),
+        ];
+        assert_eq!(revs(&missed_since(&changes, "epoch-1.1")), [2, 4]);
+    }
+
+    #[test]
+    fn missed_since_preserves_input_order_without_coalescing() {
+        // Pure filter: unsorted input stays unsorted, repeated keys
+        // stay repeated (coalescing is the store's job upstream).
+        let changes = vec![tagged("alpha", "a", 3), tagged("alpha", "a", 2), tagged("alpha", "b", 4)];
+        assert_eq!(revs(&missed_since(&changes, "epoch-1.1")), [3, 2, 4]);
+    }
+
+    #[test]
+    fn two_clients_unsubscribe_and_reconnect_replays_missed_then_live() {
+        // Upstream space.test.ts case 2, at bus level: two
+        // subscriptions follow their own receiver of one space; B
+        // unsubscribes (A keeps receiving); B reconnects from its
+        // retained cursor {epoch}.3 and replays exactly the missed
+        // alpha changes [z@4, b@6, deleted a@7], then live c@8.
+        let bus = SpaceBus::new();
+        let epoch = "epoch-1";
+        let (mut sub_a, missed_a) = bus.subscribe_space_from("alpha", Some(format!("{epoch}.0")), &[]);
+        let (mut sub_b, missed_b) = bus.subscribe_space_from("alpha", Some(format!("{epoch}.0")), &[]);
+        assert!(missed_a.is_empty() && missed_b.is_empty());
+        assert_eq!(bus.space_receiver_count(), 2);
+
+        let mut timeline: Vec<Value> = Vec::new();
+        for (key, revision) in [("x", 1), ("y", 2), ("a", 3)] {
+            publish(
+                &bus,
+                &mut timeline,
+                "alpha",
+                json!({"key": key, "value": "v", "revision": revision}),
+            );
+        }
+        for sub in [&mut sub_a, &mut sub_b] {
+            for want in 1..=3 {
+                let frame = sub.try_recv().expect("both clients receive live");
+                assert_eq!(space_change_revision(&frame), Some(want));
+            }
+            assert_eq!(sub.cursor, format!("{epoch}.3"));
+        }
+
+        // B unsubscribes: receiver dropped, count falls, cursor kept.
+        assert!(bus.unsubscribe_space(&mut sub_b));
+        assert!(!sub_b.is_active());
+        assert!(!bus.unsubscribe_space(&mut sub_b), "second unsubscribe is a no-op");
+        assert_eq!(bus.space_receiver_count(), 1);
+        assert_eq!(sub_b.cursor, format!("{epoch}.3"));
+        assert_eq!(sub_b.try_recv(), Err(broadcast::error::TryRecvError::Closed));
+
+        // While B is away: alpha z@4, b@6, deleted a@7 (and an
+        // other-space frame @5 that is not B's to replay). A, still
+        // subscribed, receives the alpha ones and skips beta.
+        publish(&bus, &mut timeline, "alpha", json!({"key": "z", "value": "v", "revision": 4}));
+        publish(&bus, &mut timeline, "beta", json!({"key": "other", "value": "v", "revision": 5}));
+        publish(&bus, &mut timeline, "alpha", json!({"key": "b", "value": "v", "revision": 6}));
+        publish(
+            &bus,
+            &mut timeline,
+            "alpha",
+            json!({"key": "a", "type": "experimental.space.deleted", "revision": 7}),
+        );
+        let mut a_revs = Vec::new();
+        while let Ok(frame) = sub_a.try_recv() {
+            a_revs.push(space_change_revision(&frame).expect("revision"));
+        }
+        assert_eq!(a_revs, [4, 6, 7]);
+
+        // B reconnects on a fresh subscription from its old cursor:
+        // replay is exactly the missed alpha changes, cursor jumps
+        // to the last replayed revision.
+        let (mut sub_b2, missed) = bus.subscribe_space_from("alpha", Some(sub_b.cursor.clone()), &timeline);
+        assert_eq!(revs(&missed), [4, 6, 7]);
+        assert_eq!(missed[2]["key"], "a");
+        assert_eq!(sub_b2.cursor, format!("{epoch}.7"));
+        assert_eq!(bus.space_receiver_count(), 2);
+
+        // Then live frames flow on the new subscription (and A too).
+        publish(&bus, &mut timeline, "alpha", json!({"key": "c", "value": "v", "revision": 8}));
+        let frame = sub_b2.try_recv().expect("live after reconnect");
+        assert_eq!(space_change_revision(&frame), Some(8));
+        assert_eq!(sub_b2.cursor, format!("{epoch}.8"));
+        assert_eq!(space_change_revision(&sub_a.try_recv().expect("A still live")), Some(8));
+    }
+
+    #[test]
+    fn unsubscribe_space_and_space_receiver_count_aliases() {
+        let bus = EventBus::new();
+        assert_eq!(bus.space_receiver_count(), 0);
+        assert_eq!(bus.space_bus.space_receiver_count(), bus.space_subscriber_count());
+
+        let (mut sub, _) = bus.subscribe_space_from("alpha", Some("epoch-1.0".into()), &[]);
+        let _raw = bus.subscribe_space();
+        assert_eq!(bus.space_receiver_count(), 2);
+        assert_eq!(bus.space_bus.space_receiver_count(), 2);
+
+        assert!(bus.unsubscribe_space(&mut sub));
+        assert_eq!(bus.space_receiver_count(), 1);
+
+        // Dropping a subscription unsubscribes it too.
+        let (sub2, _) = bus.space_bus.subscribe_space_from("alpha", None, &[]);
+        assert_eq!(bus.space_receiver_count(), 2);
+        drop(sub2);
+        assert_eq!(bus.space_receiver_count(), 1);
+    }
+
+    #[test]
+    fn subscribe_space_from_cursor_is_live_only_and_skips_other_spaces() {
+        let bus = SpaceBus::new();
+        // Published before subscribing: never replayed live.
+        bus.publish_space("alpha", json!({"key": "early", "value": "v", "revision": 1}));
+        let mut sub = bus.subscribe_space_from_cursor("alpha", Some("epoch-1.0".into()));
+        assert_eq!(sub.cursor, "epoch-1.0");
+        assert_eq!(sub.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        bus.publish_space("beta", json!({"key": "other", "value": "v", "revision": 1}));
+        bus.publish_space("alpha", json!({"key": "live", "value": "v", "revision": 1}));
+        let frame = sub.try_recv().expect("other-space frame skipped, alpha delivered");
+        assert_eq!(frame["key"], "live");
+        assert_eq!(sub.cursor, "epoch-1.1");
+    }
+
+    #[test]
+    fn subscribe_space_from_none_cursor_replays_all_space_history() {
+        let bus = SpaceBus::new();
+        let history = vec![tagged("alpha", "a", 1), tagged("beta", "b", 1), tagged("alpha", "c", 2)];
+        let (sub, missed) = bus.subscribe_space_from("alpha", None, &history);
+        assert_eq!(revs(&missed), [1, 2]);
+        assert!(sub.is_active());
+        // Unparseable cursor: subscribed live, nothing replayed.
+        let (_sub, missed) = bus.subscribe_space_from("alpha", Some("garbage".into()), &history);
+        assert!(missed.is_empty());
+    }
+}

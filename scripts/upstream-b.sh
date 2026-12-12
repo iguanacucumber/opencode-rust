@@ -47,6 +47,7 @@ export RUST_BIN="$BIN"
 # and this script assigns neither variable a default.
 export OPENCODE_FLAGS
 export RUST_SHIM_CHANNEL
+export RUST_SHIM_OAUTH="${RUST_SHIM_OAUTH:-1}"
 PORT="${RUST_TEST_PORT:-14311}"
 BASE="http://127.0.0.1:$PORT"
 SERVER_DIR="${UPSTREAM_SERVER_DIR:-/tmp/opencode/upstream/packages/server}"
@@ -78,7 +79,7 @@ for arg in "$@"; do
 		printf 'file: test basename without .test.ts (e.g. flag fs); default: all files\n' >&2
 		printf 'files: %s\n' "${FILES[*]}" >&2
 		printf 'env: RUST_TEST_PORT (default 14311), OPENCODE_RUST_BIN, UPSTREAM_SERVER_DIR\n' >&2
-		printf 'env passthrough (exported unchanged, never defaulted): OPENCODE_FLAGS, RUST_SHIM_CHANNEL\n' >&2
+		printf 'env passthrough (exported unchanged, never defaulted): OPENCODE_FLAGS, RUST_SHIM_CHANNEL, RUST_SHIM_OAUTH\n' >&2
 		exit 2
 		;;
 	-*)

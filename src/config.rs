@@ -2727,6 +2727,19 @@ pub fn discover_agents(directory: &str) -> Vec<Value> {
     for agent in scan_agent_files(&Path::new(directory).join(".opencode").join("agents")) {
         upsert_agent(&mut agents, agent);
     }
+    // Agent.Info.request (Provider.Request) is required by the schema:
+    // default to empty settings/headers/body when an agent omits it.
+    for agent in agents.iter_mut() {
+        if agent.get("request").is_none() {
+            agent["request"] = json!({"settings": {}, "headers": {}, "body": {}});
+        } else if let Some(req) = agent.get_mut("request") {
+            if let Some(obj) = req.as_object_mut() {
+                obj.entry("settings").or_insert_with(|| json!({}));
+                obj.entry("headers").or_insert_with(|| json!({}));
+                obj.entry("body").or_insert_with(|| json!({}));
+            }
+        }
+    }
     agents
 }
 
@@ -4590,5 +4603,477 @@ mod cors_tests {
         let first = origins.iter().position(|o| o == "https://first.example");
         let second = origins.iter().position(|o| o == "https://second.example");
         assert!(matches!((first, second), (Some(a), Some(b)) if a < b), "origins: {origins:?}");
+    }
+}
+
+// --- anchored base config, `experimental.media_blob`, Console workspace ---
+// (round 10-6; supports upstream generate.test.ts / media.test.ts /
+// usage.test.ts wiring in main.rs + routes_misc.rs — see doc comments).
+
+/// Ancestor chain (root -> `directory`) for an *absolute* directory only.
+/// Relative or empty inputs yield an empty chain: unlike [`load`] (whose
+/// relative chain starts at `""`, i.e. the process cwd) and
+/// [`config_documents`] (which [`absolutize_path`]s against the cwd), an
+/// anchored lookup must never consult the cwd.
+fn anchored_ancestor_chain(directory: &str) -> Vec<PathBuf> {
+    if !Path::new(directory).is_absolute() {
+        return Vec::new();
+    }
+    ancestor_chain(directory)
+}
+
+/// Raw merged config over `chain` (root -> leaf), in exactly [`load`]'s
+/// order and with its tolerance: direct `opencode.jsonc`/`opencode.json`
+/// root -> leaf first, then `.opencode/` files root -> leaf; later files
+/// deep-merge over earlier ones ([`merge`]); unreadable, invalid-JSONC, or
+/// missing files are skipped. Values stay unnormalized (e.g. `model` stays
+/// the raw `"provider/model"` string, unknown keys survive).
+fn merged_raw_for_chain(chain: &[PathBuf]) -> Value {
+    let mut merged = json!({});
+    let mut files: Vec<PathBuf> = Vec::new();
+    for d in chain {
+        files.push(d.join("opencode.jsonc"));
+        files.push(d.join("opencode.json"));
+    }
+    for d in chain {
+        files.push(d.join(".opencode/opencode.jsonc"));
+        files.push(d.join(".opencode/opencode.json"));
+    }
+    for f in files {
+        if let Ok(text) = std::fs::read_to_string(&f) {
+            if let Ok(v) = serde_json::from_str::<Value>(&strip_jsonc(&text)) {
+                merge(&mut merged, v);
+            }
+        }
+    }
+    merged
+}
+
+/// Merged raw config for an explicit directory, with no `process.cwd()`
+/// influence (upstream `generate.test.ts`: "uses base configuration without
+/// depending on process.cwd()").
+///
+/// `directory` must be absolute: the result is the [`load`] merge over its
+/// ancestor chain (root -> `directory`, direct files then `.opencode/`
+/// files), so a missing absolute leaf still inherits its ancestors' config
+/// while never touching the cwd. For an absolute input this equals
+/// `load(directory).raw`; [`load`] itself is cwd-sensitive for relative or
+/// empty inputs (its chain includes `""`), which is why this anchored
+/// variant exists. Relative (including `"."`/`"./x"`) and empty inputs
+/// return `{}` unconditionally — callers must pass an absolute directory
+/// (server/session locations already are; see `resolve_location_dir`).
+///
+/// Deliberately NOT included (same gaps as [`load`]): the global config
+/// directory / shim heuristic ([`resolved_global_config_dir`], consulted by
+/// [`config_documents`]), `OPENCODE_CONFIG_CONTENT`, managed/system layers,
+/// and normalization (for document-shaped output use [`config_documents`]).
+/// Pass the *base* (server) directory explicitly — never a request
+/// location — for generate-style default resolution.
+pub fn base_config_for(directory: &str) -> Value {
+    merged_raw_for_chain(&anchored_ancestor_chain(directory))
+}
+
+/// The raw `experimental.media_blob` value of one config `info` value, when
+/// it is a boolean; `None` when absent or of any other type.
+fn media_blob_value(info: &Value) -> Option<bool> {
+    info.pointer("/experimental/media_blob").and_then(Value::as_bool)
+}
+
+/// Pure reader: `true` iff `info.experimental.media_blob` is the boolean
+/// `true`. Upstream `ConfigExperimental.Info` types every registry flag —
+/// `media_blob` included — as `Schema.Boolean` (only `video_generate` /
+/// `image_generate` are `Boolean | {model}`), and
+/// [`normalize_experimental_section`] likewise keeps bool values only, so
+/// an object (or string/number) value counts as unset, not enabled.
+/// `experimental.all_flags`, `OPENCODE_FLAGS`, and channel defaults are
+/// *not* applied here; this is the single-document raw value only (full
+/// upstream `Flag.resolve` parity lives in the private
+/// `resolve_feature_flags` behind [`feature_flags`]). No I/O.
+pub fn media_blob_in(info: &Value) -> bool {
+    media_blob_value(info).unwrap_or(false)
+}
+
+fn experimental_media_blob_in(directory: &str, global_dir: &Path) -> bool {
+    if !Path::new(directory).is_absolute() {
+        return false;
+    }
+    if let Some(v) = media_blob_value(&base_config_for(directory)) {
+        return v;
+    }
+    media_blob_value(&base_config_for(&global_dir.display().to_string())).unwrap_or(false)
+}
+
+/// Whether `experimental.media_blob` is enabled in `directory`'s merged raw
+/// config, following the project config of the given directory (upstream
+/// `media.test.ts` second case: the flag lives only in the session
+/// location's project `opencode.json` while the server's global config
+/// leaves it off, and media is externalized for that session).
+///
+/// Resolution, lowest to highest precedence: the global config directory
+/// ([`resolved_global_config_dir`] — env override, shim heuristic, else
+/// `$XDG_CONFIG_HOME/opencode` / `~/.config/opencode`, the same directory
+/// [`config_documents`] puts at the bottom), then the anchored ancestor
+/// chain of `directory` ([`base_config_for`]). The first explicit boolean
+/// found wins, so an explicit `false` in the project cannot be re-enabled
+/// by the global config; a non-boolean value (invalid per schema, see
+/// [`media_blob_in`]) counts as absent and falls through. Relative/empty
+/// `directory` returns `false` without consulting anything (no cwd reads);
+/// pass the session's absolute location directory.
+///
+/// Scope limits versus upstream `Flag.enabled("media_blob")`: this reads
+/// merged raw config only (deep-merge semantics, as tasked) — it does not
+/// apply `OPENCODE_FLAGS`, `experimental.all_flags`, the build-channel
+/// default (on for local/dev in `Flag.resolve`), or upstream's
+/// highest-document-with-`experimental` selection rule. Callers needing
+/// full flag resolution should reuse `resolve_feature_flags` instead of
+/// expecting those layers here.
+pub fn experimental_media_blob(directory: &str) -> bool {
+    // Instance-level env override (shim forwards config.content's
+    // experimental.media_blob): authoritative over on-disk config, since
+    // a second instance over the same directory must not inherit a
+    // previous instance's materialized content file.
+    if let Ok(v) = std::env::var("OPENCODE_RUST_MEDIA_BLOB") {
+        match v.trim() {
+            "1" | "true" => return true,
+            "0" | "false" => return false,
+            _ => {}
+        }
+    }
+    experimental_media_blob_in(directory, &resolved_global_config_dir())
+}
+
+/// Non-empty string at `ptr` in `info`, if any.
+fn non_empty_str_at(info: &Value, ptr: &str) -> Option<String> {
+    info.pointer(ptr)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Console workspace id from a credential-shaped `info` value, if signed in.
+///
+/// Upstream signed-in marker (`packages/core/src/usage-limits.ts`): the
+/// active `opencode` integration credential resolves, is not
+/// `type: "external"`, and carries a string `metadata.orgID` — it is *not*
+/// a `Config.Info` field, and `usage.test.ts` (which mocks
+/// `UsageLimits.Service`) sets no config marker at all. This pure helper
+/// therefore accepts, in order: a bare credential value
+/// (`{type, metadata: {orgID}}`), this port's credential-store entry shape
+/// (`{value: {type, metadata: {orgID}}}` — see `routes_misc` `CREDENTIALS`),
+/// and a top-level `orgID` (a shim-materialized raw config dedicated
+/// directory). An `external` credential (bare or wrapped) yields `None`
+/// (upstream returns `undefined` for it); a missing, empty, or non-string
+/// `orgID` yields `None` (a deliberate tightening of upstream's
+/// string-only check, matching `GoProvider`'s empty-org filter). `orgName`
+/// and Console `server` metadata are intentionally not extracted here.
+/// No I/O.
+pub fn console_workspace_id_in(info: &Value) -> Option<String> {
+    let is_external = |v: &Value| v.get("type").and_then(Value::as_str) == Some("external");
+    if is_external(info) {
+        return None;
+    }
+    let wrapped = info.get("value");
+    if wrapped.is_some_and(is_external) {
+        return None;
+    }
+    non_empty_str_at(info, "/metadata/orgID")
+        .or_else(|| wrapped.and_then(|v| non_empty_str_at(v, "/metadata/orgID")))
+        .or_else(|| non_empty_str_at(info, "/orgID"))
+}
+
+fn console_workspace_id_in_dir(directory: &str, global_dir: &Path) -> Option<String> {
+    if !Path::new(directory).is_absolute() {
+        return None;
+    }
+    console_workspace_id_in(&base_config_for(directory))
+        .or_else(|| console_workspace_id_in(&base_config_for(&global_dir.display().to_string())))
+}
+
+/// Console workspace id from `directory`'s merged raw config (anchored
+/// [`base_config_for`]), falling back to the global config directory
+/// ([`resolved_global_config_dir`]); `None` for relative/empty `directory`
+/// or when neither sets a credential-shaped marker. See
+/// [`console_workspace_id_in`] for the accepted shapes — ordinary
+/// `opencode.json` files carry no such marker, so this is `None` unless a
+/// shim materialized credential metadata into the config directory. The
+/// `OPENCODE_ORG_ID` env var is *not* consulted (it is `GoProvider`
+/// territory in `src/providers/go.rs`, and alone it is not a sign-in).
+pub fn console_workspace_id(directory: &str) -> Option<String> {
+    console_workspace_id_in_dir(directory, &resolved_global_config_dir())
+}
+
+/// Whether `directory`'s merged raw config carries a Console workspace
+/// sign-in marker; see [`console_workspace_id`]. Upstream sign-in state
+/// lives in the credential store, not in config files, so routes wiring
+/// the usage endpoint should check the active `opencode` credential (via
+/// [`console_workspace_id_in`]) rather than gating on this alone.
+pub fn workspace_signed_in(directory: &str) -> bool {
+    console_workspace_id(directory).is_some()
+}
+
+#[cfg(test)]
+mod round10_config_tests {
+    use super::*;
+
+    fn r10_temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("opencode-rust-r10-{tag}-{}-{nanos}", std::process::id()));
+        let root = if root.is_absolute() {
+            root
+        } else {
+            std::env::current_dir().unwrap_or_default().join(root)
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn r10_write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Restores the original cwd on drop (including panic unwind).
+    struct CwdGuard(PathBuf);
+
+    impl CwdGuard {
+        fn enter(dir: &Path) -> Self {
+            let original = std::env::current_dir().unwrap();
+            std::env::set_current_dir(dir).unwrap();
+            CwdGuard(original)
+        }
+    }
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn base_config_for_absolute_merges_ancestors_without_cwd() {
+        // Mirrors generate.test.ts first case: base dir (`global/`, model
+        // `base/default`) vs a sibling `project/` (model `project/default`),
+        // plus a cwd that carries its own config and must never leak in.
+        let base = r10_temp_root("anchored");
+        let global = base.join("global");
+        let project = base.join("project");
+        let other_cwd = base.join("othercwd");
+        r10_write(
+            &base.join("opencode.json"),
+            r#"{"model":"root/default","shared":{"root":1},"experimental":{"media_blob":false}}"#,
+        );
+        r10_write(&global.join("opencode.json"), r#"{"model":"base/default","base_marker":true}"#);
+        r10_write(&project.join("opencode.json"), r#"{"model":"project/default"}"#);
+        r10_write(
+            &project.join(".opencode/opencode.json"),
+            "// inner wins over direct and ancestor\n{\"model\":\"inner/default\",\"shared\":{\"inner\":2}}",
+        );
+        r10_write(
+            &other_cwd.join("opencode.json"),
+            r#"{"model":"cwd/default","r10_cwd_marker":true}"#,
+        );
+        r10_write(
+            &other_cwd.join("project/opencode.json"),
+            r#"{"model":"rel-cwd/default"}"#,
+        );
+
+        let original_cwd = std::env::current_dir().unwrap();
+        let guard = CwdGuard::enter(&other_cwd);
+        // Absolute inputs resolve from their own chains, cwd notwithstanding.
+        let global_cfg = base_config_for(&global.display().to_string());
+        let project_cfg = base_config_for(&project.display().to_string());
+        let rel_project = base_config_for("project");
+        let dot_project = base_config_for("./project");
+        let empty = base_config_for("");
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(std::env::current_dir().unwrap(), original_cwd);
+        assert_eq!(global_cfg["model"], json!("base/default"), "global cfg: {global_cfg}");
+        assert_eq!(global_cfg["base_marker"], json!(true));
+        assert!(global_cfg.get("r10_cwd_marker").is_none(), "cwd leaked: {global_cfg}");
+        // Ancestor root -> direct project -> .opencode project (inner wins);
+        // `shared` deep-merges across the chain.
+        assert_eq!(project_cfg["model"], json!("inner/default"), "project cfg: {project_cfg}");
+        assert_eq!(project_cfg["shared"]["root"], json!(1), "project cfg: {project_cfg}");
+        assert_eq!(project_cfg["shared"]["inner"], json!(2), "project cfg: {project_cfg}");
+        assert!(project_cfg.get("r10_cwd_marker").is_none(), "cwd leaked: {project_cfg}");
+        // Relative/empty inputs are anchored-out even though a matching
+        // relative path exists under the (changed) cwd.
+        assert_eq!(rel_project, json!({}));
+        assert_eq!(dot_project, json!({}));
+        assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn base_config_for_missing_absolute_leaf_inherits_ancestors_only() {
+        let base = r10_temp_root("missing");
+        let project = base.join("project");
+        r10_write(&project.join("opencode.json"), r#"{"model":"project/default"}"#);
+        // The leaf (and its parent) do not exist; the walk still anchors at
+        // the absolute path and finds the project's config, nothing from cwd.
+        let missing = project.join("sub/deep");
+        let cfg = base_config_for(&missing.display().to_string());
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(cfg["model"], json!("project/default"), "cfg: {cfg}");
+    }
+
+    #[test]
+    fn media_blob_in_is_pure_bool_only() {
+        assert!(media_blob_in(&json!({"experimental": {"media_blob": true}})));
+        assert!(!media_blob_in(&json!({"experimental": {"media_blob": false}})));
+        assert!(!media_blob_in(&json!({})));
+        assert!(!media_blob_in(&json!({"experimental": {}})));
+        // Object form exists upstream only for *_generate flags; for
+        // media_blob it is invalid and counts as unset.
+        assert!(!media_blob_in(&json!({"experimental": {"media_blob": {}}})));
+        assert!(!media_blob_in(&json!({"experimental": {"media_blob": "true"}})));
+        assert!(!media_blob_in(&json!({"experimental": {"media_blob": 1}})));
+        assert!(!media_blob_in(&json!({"experimental": true})));
+        assert!(!media_blob_in(&json!([])));
+        assert!(!media_blob_in(&Value::Null));
+        // Pure raw reader: all_flags alone does not flip it.
+        assert!(!media_blob_in(&json!({"experimental": {"all_flags": true}})));
+    }
+
+    #[test]
+    fn experimental_media_blob_in_follows_project_config_per_location() {
+        // Mirrors media.test.ts second case: flag only in the project's
+        // config; the (empty) global leaves it off for other directories.
+        let base = r10_temp_root("media");
+        let global = base.join("global");
+        let project = base.join("project");
+        std::fs::create_dir_all(&global).unwrap();
+        r10_write(
+            &project.join("opencode.json"),
+            r#"{"experimental":{"media_blob":true}}"#,
+        );
+        assert!(experimental_media_blob_in(&project.display().to_string(), &global));
+        assert!(!experimental_media_blob_in(&global.display().to_string(), &global));
+
+        // Explicit project `false` (in .opencode) overrides an ancestor
+        // `true`, and the global fallback cannot re-enable it.
+        r10_write(&base.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
+        r10_write(
+            &project.join(".opencode/opencode.json"),
+            r#"{"experimental":{"media_blob":false}}"#,
+        );
+        assert!(!experimental_media_blob_in(&project.display().to_string(), &global));
+
+        // Global fallback: no project/ancestor value, global sets it.
+        let lone = base.join("lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        r10_write(
+            &global.join("opencode.json"),
+            r#"{"experimental":{"media_blob":true}}"#,
+        );
+        // `lone` sits under `base`, whose ancestor config also sets true;
+        // either way the result is enabled. Remove the ancestor flag by
+        // pointing at a fresh tree to isolate the global fallback.
+        let base2 = r10_temp_root("media-global");
+        let global2 = base2.join("global");
+        let lone2 = base2.join("lone");
+        std::fs::create_dir_all(&lone2).unwrap();
+        r10_write(
+            &global2.join("opencode.json"),
+            r#"{"experimental":{"media_blob":true}}"#,
+        );
+        assert!(experimental_media_blob_in(&lone2.display().to_string(), &global2));
+        assert!(experimental_media_blob_in(&lone.display().to_string(), &global));
+
+        // A non-boolean project value counts as absent and falls through.
+        r10_write(
+            &lone2.join("opencode.json"),
+            r#"{"experimental":{"media_blob":{}}}"#,
+        );
+        assert!(experimental_media_blob_in(&lone2.display().to_string(), &global2));
+
+        // Anchored contract: relative/empty directories never enable it,
+        // even with a global fallback present. The public entry points
+        // share the guard, so these are deterministic regardless of the
+        // shim global heuristic.
+        assert!(!experimental_media_blob_in("project", &global2));
+        assert!(!experimental_media_blob("project"));
+        assert!(!experimental_media_blob(""));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn console_workspace_id_in_accepts_credential_shapes_only() {
+        // Bare upstream Credential.Key/OAuth value.
+        assert_eq!(
+            console_workspace_id_in(&json!({"type": "key", "key": "sk-x", "metadata": {"orgID": "wrk_anomaly", "orgName": "Team"}})),
+            Some("wrk_anomaly".to_string())
+        );
+        // This port's credential-store entry wrapper.
+        assert_eq!(
+            console_workspace_id_in(&json!({"id": "cred_1", "integrationID": "opencode", "active": true, "value": {"type": "oauth", "access": "tok", "metadata": {"orgID": "wrk_wrap"}}})),
+            Some("wrk_wrap".to_string())
+        );
+        // Shim-materialized raw config shape.
+        assert_eq!(
+            console_workspace_id_in(&json!({"orgID": "wrk_raw"})),
+            Some("wrk_raw".to_string())
+        );
+        // External credentials are never a Console sign-in upstream.
+        assert_eq!(
+            console_workspace_id_in(&json!({"type": "external", "metadata": {"orgID": "wrk_ext"}})),
+            None
+        );
+        assert_eq!(
+            console_workspace_id_in(&json!({"value": {"type": "external", "metadata": {"orgID": "wrk_ext"}}})),
+            None
+        );
+        // Missing/empty/non-string orgID, usage-shaped lookalikes, and
+        // non-objects are not sign-ins.
+        assert_eq!(console_workspace_id_in(&json!({"type": "key", "key": "sk-x"})), None);
+        assert_eq!(console_workspace_id_in(&json!({"metadata": {"orgID": ""}})), None);
+        assert_eq!(console_workspace_id_in(&json!({"metadata": {"orgID": 42}})), None);
+        assert_eq!(console_workspace_id_in(&json!({"workspace": {"id": "wrk_usage"}})), None);
+        assert_eq!(console_workspace_id_in(&json!({})), None);
+        assert_eq!(console_workspace_id_in(&json!([])), None);
+        assert_eq!(console_workspace_id_in(&Value::Null), None);
+    }
+
+    #[test]
+    fn console_workspace_id_in_dir_reads_project_then_global() {
+        let base = r10_temp_root("workspace");
+        let global = base.join("global");
+        let project = base.join("project");
+        std::fs::create_dir_all(&global).unwrap();
+        r10_write(
+            &project.join("opencode.json"),
+            r#"{"metadata":{"orgID":"wrk_project"}}"#,
+        );
+        assert_eq!(
+            console_workspace_id_in_dir(&project.display().to_string(), &global),
+            Some("wrk_project".to_string())
+        );
+
+        // Global fallback when the project chain carries no marker.
+        let lone = base.join("lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        r10_write(&global.join("opencode.json"), r#"{"orgID":"wrk_global"}"#);
+        assert_eq!(
+            console_workspace_id_in_dir(&lone.display().to_string(), &global),
+            Some("wrk_global".to_string())
+        );
+        // Project marker outranks the global one.
+        assert_eq!(
+            console_workspace_id_in_dir(&project.display().to_string(), &global),
+            Some("wrk_project".to_string())
+        );
+
+        // Anchored contract: relative/empty inputs find nothing, publicly
+        // and deterministically (no shim-global consultation).
+        assert_eq!(console_workspace_id_in_dir("project", &global), None);
+        assert_eq!(console_workspace_id(""), None);
+        assert!(!workspace_signed_in("project"));
+        assert!(!workspace_signed_in(""));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

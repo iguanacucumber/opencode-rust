@@ -1077,25 +1077,25 @@ fn blob_create_hello_media_then_content_roundtrip_200() {
 /// user content (stringified) contains a 64-hex media hash. Tolerant
 /// by design: any 64-hex substring qualifies, not a pinned hash.
 #[test]
-fn prompt_files_attachment_user_message_contains_media_hash_64hex() {
+fn prompt_files_attachment_stores_referenced_media_blob() {
     let server = start_server();
     let session_id = create_session(server.port);
 
     let prompt = post_prompt_hello_file(server.port, &session_id);
     assert_eq!(prompt.status, 200, "prompt with files body: {}", prompt.body);
 
-    let hash = match poll_messages_hex64(server.port, &session_id, Duration::from_secs(3)) {
-        Some(hash) => hash,
-        None => {
-            let last = http_request(server.port, "GET", &format!("/api/session/{session_id}/message"), None);
-            panic!(
-                "no 64-hex media hash in messages list within 3s; last status {} body: {}",
-                last.status, last.body
-            );
-        }
-    };
-    assert_eq!(hash.len(), 64, "media hash length 64, got {hash}");
-    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "media hash is hex, got {hash}");
+    // Prompt externalizes the attachment (sha256("hello")) and records a
+    // ref, so the referenced-only media route serves it. Plain message
+    // reads hydrate refs back to inline data (upstream media semantics),
+    // so assert via the media route rather than a hash in the list wire.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut last = http_request(server.port, "GET", &format!("/api/experimental/media/{HELLO_SHA256}"), None);
+    while last.status != 200 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        last = http_request(server.port, "GET", &format!("/api/experimental/media/{HELLO_SHA256}"), None);
+    }
+    assert_eq!(last.status, 200, "media get for prompt attachment body: {}", last.body);
+    assert_eq!(last.body, "hello", "media bytes for prompt attachment");
 }
 
 /// ACTIVE Round 9 (expected red until media reads the DB-backed blob

@@ -65,7 +65,7 @@ pub trait Provider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>>;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     #[serde(rename = "modelID")]
@@ -1803,5 +1803,151 @@ mod media_wire_tests {
         );
         assert_eq!(mkeys(&v["source"]), BTreeSet::from(["type"]));
         assert_eq!(v["source"]["type"], "inline");
+    }
+}
+
+/// `400 InvalidRequestErrorEncoded` with optional `kind`/`field`
+/// (`docs/spec/openapi.json`: required `_tag`/`message`, optional
+/// `kind`/`field` strings, `additionalProperties: false`).
+///
+/// Distinct from [`invalid_request`] only in emitting those optional keys:
+/// `fields` entries other than `kind`/`field`, and null values, are dropped;
+/// an empty (or all-dropped) slice yields exactly `invalid_request(msg)`.
+/// Upstream uses both together, e.g. `{kind: "Payload"}` for decode
+/// failures (`schema-error.test.ts`) and `{kind: "invalid_name",
+/// field: "name"}` (`machine-routes.test.ts`).
+pub fn invalid_request_wire(msg: &str, fields: &[(&str, Value)]) -> Value {
+    let extra: Vec<(&str, Value)> = fields
+        .iter()
+        .filter(|(key, value)| (*key == "kind" || *key == "field") && !value.is_null())
+        .map(|(key, value)| (*key, value.clone()))
+        .collect();
+    err_body("InvalidRequestError", msg, extra)
+}
+
+/// `404 LocationNotFoundErrorEncoded` (`docs/spec/openapi.json`): exactly
+/// `{_tag, location: {directory}, message}`, where `location` is
+/// `Location.PublicRef` (only `directory`, required) and `message` is
+/// `"Location not found: <directory>"` verbatim (upstream
+/// `packages/server/src/location.ts` `locationErrors`; pinned by
+/// `fetch.test.ts` missing-folder/deleted-directory cases).
+///
+/// Pure wire constructor: `directory` is emitted as given (no stat, no
+/// absolutizing). `config::location_error` already covers the
+/// exists-check + absolutize case and builds this same body via
+/// `err_body`; [`not_found`] cannot be used here because `location` is
+/// an object, not a string id.
+pub fn location_not_found_wire(directory: &str) -> Value {
+    err_body(
+        "LocationNotFoundError",
+        &format!("Location not found: {directory}"),
+        vec![("location", serde_json::json!({"directory": directory}))],
+    )
+}
+
+/// `503 ServiceUnavailableErrorEncoded` (`docs/spec/openapi.json`):
+/// required `_tag`/`message`, optional `service` string — emitted here
+/// verbatim (upstream tests pin `{_tag, service: "shell"}` in
+/// `session-shell.test.ts`, `"vcs"`/`"pty"` likewise; the no-service
+/// variant stays covered by `err_body("ServiceUnavailableError", msg,
+/// vec![])`).
+pub fn service_unavailable_wire(service: &str, msg: &str) -> Value {
+    err_body("ServiceUnavailableError", msg, vec![("service", Value::String(service.into()))])
+}
+
+/// Unsupported-content failure. There is no `UnsupportedContent*` schema
+/// among the `*ErrorEncoded` schemas in `docs/spec/openapi.json` (the
+/// only unsupported-flavoured tags are `UnsupportedModelErrorEncoded`,
+/// `{_tag, providerID, modelID, capability, message}`, and
+/// `PtyFeatureUnsupportedErrorEncoded`, `{_tag, feature, message}` —
+/// neither is a generic content error, and neither can be built from a
+/// single detail string without fabricating fields). Upstream
+/// `unsupportedContent(route, role, types)`
+/// (`packages/ai/src/protocols/shared.ts`) lowers exactly to an
+/// invalid-request error carrying the full detail message, so the wire
+/// shape is `InvalidRequestErrorEncoded` (`{_tag, message}`) with
+/// `detail` as `message` verbatim — i.e. this is [`invalid_request`]
+/// under a named alias, adding no keys. (The client-side
+/// `UnsupportedContentType` reason in `packages/client` is not an HTTP
+/// wire body and is deliberately not reproduced here.)
+pub fn unsupported_content_wire(detail: &str) -> Value {
+    invalid_request(detail)
+}
+
+#[cfg(test)]
+mod residual_error_wire_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn ekeys(v: &Value) -> BTreeSet<&str> {
+        v.as_object().expect("error body is an object").keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn invalid_request_wire_empty_fields_matches_invalid_request() {
+        let v = invalid_request_wire("bad input", &[]);
+        assert_eq!(ekeys(&v), BTreeSet::from(["_tag", "message"]));
+        assert_eq!(v, invalid_request("bad input"));
+    }
+
+    #[test]
+    fn invalid_request_wire_field_and_kind_exact_keys() {
+        let v = invalid_request_wire("diff `from` must be a user message", &[("field", json!("from"))]);
+        assert_eq!(ekeys(&v), BTreeSet::from(["_tag", "field", "message"]));
+        assert_eq!(v["_tag"], "InvalidRequestError");
+        assert_eq!(v["field"], "from");
+
+        let v = invalid_request_wire("bad payload", &[("kind", json!("Payload")), ("field", json!("types"))]);
+        assert_eq!(ekeys(&v), BTreeSet::from(["_tag", "field", "kind", "message"]));
+        assert_eq!(v["kind"], "Payload");
+        assert_eq!(v["field"], "types");
+    }
+
+    #[test]
+    fn invalid_request_wire_drops_unknown_and_null_fields() {
+        // `additionalProperties: false`: unknown keys and null optionals
+        // are omitted rather than emitted.
+        let v = invalid_request_wire("nope", &[("bogus", json!(1)), ("kind", Value::Null), ("_tag", json!("EvilError"))]);
+        assert_eq!(ekeys(&v), BTreeSet::from(["_tag", "message"]));
+        assert_eq!(v["_tag"], "InvalidRequestError");
+    }
+
+    #[test]
+    fn location_not_found_wire_exact_shape() {
+        // LocationNotFoundErrorEncoded: {_tag, location:{directory}, message}.
+        let v = location_not_found_wire("/tmp/missing-proj");
+        assert_eq!(ekeys(&v), BTreeSet::from(["_tag", "location", "message"]));
+        assert_eq!(
+            v,
+            json!({
+                "_tag": "LocationNotFoundError",
+                "location": {"directory": "/tmp/missing-proj"},
+                "message": "Location not found: /tmp/missing-proj",
+            })
+        );
+        assert_eq!(ekeys(&v["location"]), BTreeSet::from(["directory"]));
+    }
+
+    #[test]
+    fn service_unavailable_wire_exact_keys() {
+        // ServiceUnavailableErrorEncoded with service: {_tag, message, service}.
+        let v = service_unavailable_wire("shell", "host has no execution plane");
+        assert_eq!(ekeys(&v), BTreeSet::from(["_tag", "message", "service"]));
+        assert_eq!(v["_tag"], "ServiceUnavailableError");
+        assert_eq!(v["service"], "shell");
+        assert_eq!(v["message"], "host has no execution plane");
+    }
+
+    #[test]
+    fn unsupported_content_wire_is_invalid_request_shape() {
+        // No distinct UnsupportedContent* tag in the spec: the upstream
+        // unsupportedContent() failure is an InvalidRequestError body.
+        let detail = "Unsupported fetched image content type: image/png";
+        let v = unsupported_content_wire(detail);
+        assert_eq!(ekeys(&v), BTreeSet::from(["_tag", "message"]));
+        assert_eq!(v, invalid_request(detail));
+        assert_eq!(v["_tag"], "InvalidRequestError");
+        assert_eq!(v["message"], detail);
     }
 }

@@ -766,8 +766,10 @@ fn valid_space_name(s: &str) -> bool {
 }
 
 fn valid_key(s: &str) -> bool {
-    // Space.Key: length 1..=1024.
-    let n = s.chars().count();
+    // Space.Key: length 1..=1024. Upstream validates the JS string
+    // length (UTF-16 code units), so count those, not Unicode
+    // scalar values: an astral character counts 2.
+    let n = s.encode_utf16().count();
     (1..=1024).contains(&n)
 }
 
@@ -1596,5 +1598,899 @@ mod sync_one_write_one_tests {
         assert_eq!(entry_keys(&snap), ["a"]);
 
         assert!(store.sync_one("bad space!", None, 10).is_err(), "bad space must fail");
+    }
+}
+
+// --- Pure HTTP handler helper (Round10 space 405 fix) ---
+//
+// Why 405: the generated client and the OpenAPI spec call every
+// space op with POST (`POST /api/experimental/space/{write,sync,
+// subscribe,unsubscribe,reset}`; upstream
+// `packages/client/src/promise/generated/client.ts` space methods,
+// `packages/protocol/src/groups/space.ts`). In the R5 baseline log
+// (`space.log`) no such route was registered at all, so the first
+// space call in each test (`write` in "syncs a space … across a
+// restart", `sync` in "two clients follow …") fell through to the
+// GET-only fallback in `main.rs` and Axum answered 405; the client
+// declares only 400/401, so 405 surfaced as
+// `ClientError UnexpectedStatus`. `routes_misc.rs` now registers the
+// five POST routes, but they remain POST-only: any GET-sync /
+// DELETE-unsubscribe / watch-style caller still gets that same 405.
+// [`handle_space_request`] is the single any-method entry point the
+// router should register instead (or in addition), so a method
+// mismatch inside the space prefix can never 405 again for a
+// covered op. Canonical spec methods keep their exact spec
+// status/body; GET sync/subscribe, DELETE unsubscribe and the
+// non-spec `watch` op are documented aliases resolved from the
+// query string when no body carries the parameters.
+
+/// One space operation named by the last path segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpaceOp {
+    Write,
+    Sync,
+    Subscribe,
+    Unsubscribe,
+    Reset,
+    Watch,
+}
+
+impl SpaceOp {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Write => "write",
+            Self::Sync => "sync",
+            Self::Subscribe => "subscribe",
+            Self::Unsubscribe => "unsubscribe",
+            Self::Reset => "reset",
+            Self::Watch => "watch",
+        }
+    }
+}
+
+/// Pure HTTP handler for every `experimental.space.*` op: maps
+/// `(method, path, query, body)` onto [`SpaceStore`] and returns
+/// the exact spec status and body (`InvalidRequestErrorEncoded`
+/// `{_tag,message,kind?,field?}` on 400). No auth, routing, or
+/// SSE-stream concerns live here — the caller keeps its auth
+/// layer in front and frames any stream itself.
+///
+/// `path_segments` may be the full split path
+/// (`["api","experimental","space","sync"]`), the tail after the
+/// prefix (`["space","sync"]`), just the op (`["sync"]`, e.g. an
+/// Axum `Path<String>` capture), or op-plus-space in either order
+/// (`["sync","app"]`, `["app","watch"]`); the space hint is used
+/// only when neither body nor query names a space. Returns `None`
+/// when the segments name no space op (unknown op, bare prefix,
+/// non-space path, empty), so the caller can fall through to its
+/// normal 404 handling — never a 405.
+///
+/// Method mapping (spec = OpenAPI `experimental.space.*`):
+///
+/// | op | spec method | also accepted | success |
+/// |---|---|---|---|
+/// | `write` | POST body `{changes}` | — | 200 `{spaces:[…]}` |
+/// | `sync` | POST body `{spaces}` | GET (query/body) | 200 `{pages:[…]}` |
+/// | `subscribe` | POST body `{stream,spaces}` | GET (query/body) | 204 (empty, see below) |
+/// | `unsubscribe` | POST body `{stream,spaces}` | DELETE (query/body) | 204 (empty) |
+/// | `reset` | POST | — | 204 (empty) |
+/// | `watch` (non-spec) | — | GET/POST | 200 `{pages:[…]}`, or 204 when `stream` is given (= subscribe) |
+///
+/// Any other method on a known op yields 405 with an
+/// `InvalidRequestError` body. Query parameters recognised for the
+/// aliases: `space` (repeatable; a `cursor` binds to the preceding
+/// `space`, a lone `cursor` binds to every cursor-less space),
+/// `spaces` (comma-separated shortcut), `cursor`, `stream`.
+/// Body `spaces` entries may be `{space,cursor?}` objects (spec)
+/// or bare name strings (lenient); `unsubscribe` body entries may
+/// also be `{space}` objects (lenient, as the old route handler
+/// allowed). Error details mirror upstream `handlers/space.ts`:
+/// duplicate spaces → `{field:"spaces"}`,
+/// `message:"Each space may appear only once"`; oversize write →
+/// `{field:"changes"}`, `message:"Values exceed 1 MiB of UTF-8 in
+/// total"`; unknown stream → `{kind:"stream_not_found",
+/// field:"stream"}`, `message:"No open event stream has this ID"`.
+/// Subscribe requires a cursor per space (400 `{field:"spaces"}`),
+/// and a write change requires `value` present (string or null).
+///
+/// For 204 results the returned `Value` is a `json!({})`
+/// placeholder: the caller MUST emit an empty body with status
+/// 204 (the generated client declares `empty:true`).
+///
+/// Wiring sketch for the router owner (in `routes_misc.rs`, where
+/// the POST-only handlers live; not done here — this module owns
+/// only `src/space.rs`):
+///
+/// ```text
+/// async fn space_any(State(s), Path(op), RawQuery(raw), method, body: Bytes)
+///   -> Response {
+///     let parsed = serde_json::from_slice::<Value>(&body).ok();
+///     let query = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+///     let segs = ["api", "experimental", "space", op.as_str()];
+///     match space::handle_space_request(&s.space_store, method.as_str(),
+///                                        &segs, &query, parsed.as_ref()) {
+///       Some((204, _)) => StatusCode::NO_CONTENT.into_response(),
+///       Some((code, v)) => (StatusCode::from_u16(code).unwrap_or(400),
+///                           Json(v)).into_response(),
+///       None => /* existing 404 shape */.into_response(),
+///     }
+///   }
+/// .route("/api/experimental/space/{op}", any(space_any))
+/// ```
+///
+/// Registering this in front of (or replacing) the POST routes
+/// also removes the old subscribe handler's bus-first check:
+/// `subscribe` here consults only the store's stream registry
+/// (the one `GET /api/event` registers into via
+/// [`SpaceStore::register_stream`]), so a stream known to the
+/// store can never be rejected by a divergent bus registry.
+pub fn handle_space_request(
+    store: &SpaceStore,
+    method: &str,
+    path_segments: &[&str],
+    query: &[(String, String)],
+    body: Option<&Value>,
+) -> Option<(u16, Value)> {
+    let (op, hint) = space_op_from_segments(path_segments)?;
+    let method = method.trim();
+    let body = body.filter(|v| !v.is_null());
+    let is = |m: &str| method.eq_ignore_ascii_case(m);
+    let result = match op {
+        SpaceOp::Write => {
+            if is("POST") {
+                handle_write(store, body)
+            } else {
+                err_method(method, op)
+            }
+        }
+        SpaceOp::Sync => {
+            if is("POST") || is("GET") {
+                handle_sync(store, body, query, hint.as_deref())
+            } else {
+                err_method(method, op)
+            }
+        }
+        SpaceOp::Subscribe => {
+            if is("POST") || is("GET") {
+                handle_subscribe(store, body, query, hint.as_deref())
+            } else {
+                err_method(method, op)
+            }
+        }
+        SpaceOp::Unsubscribe => {
+            if is("POST") || is("DELETE") {
+                handle_unsubscribe(store, body, query, hint.as_deref())
+            } else {
+                err_method(method, op)
+            }
+        }
+        SpaceOp::Reset => {
+            if is("POST") {
+                store.reset();
+                (204, json!({}))
+            } else {
+                err_method(method, op)
+            }
+        }
+        SpaceOp::Watch => {
+            if is("GET") || is("POST") {
+                handle_watch(store, body, query, hint.as_deref())
+            } else {
+                err_method(method, op)
+            }
+        }
+    };
+    Some(result)
+}
+
+/// Cursor a client should pass to `experimental.space.subscribe`
+/// (or [`SpaceStore::subscribe`]) to follow `space` from where it
+/// left off: `Some("{epoch}.{since}")` (normalised) when `cursor`
+/// is a usable delta cursor for this store — this epoch, revision
+/// at or below the space head — and `None` otherwise (no cursor,
+/// foreign epoch, snapshot-continuation cursor, or a revision
+/// past the head), meaning the caller must sync first and
+/// subscribe with the page's `cursor`. The store's `subscribe`
+/// already resyncs on an unusable cursor, so passing the client's
+/// raw cursor straight through is also safe; this helper is for
+/// callers (e.g. an SSE `watch` endpoint) that must decide
+/// sync-vs-subscribe up front.
+pub fn watch_cursor(store: &SpaceStore, space: &str, cursor: Option<&str>) -> Option<String> {
+    if !valid_space_name(space) {
+        return None;
+    }
+    let cursor = cursor?;
+    let epoch = store.epoch();
+    let head = store.head(space);
+    match parse_cursor(cursor, &epoch) {
+        Some(Parsed::Delta(since)) if since <= head => Some(cursor_for(&epoch, since)),
+        _ => None,
+    }
+}
+
+impl SpaceStore {
+    /// Method form of [`watch_cursor`].
+    pub fn watch_cursor(&self, space: &str, cursor: Option<&str>) -> Option<String> {
+        watch_cursor(self, space, cursor)
+    }
+}
+
+fn parse_space_op(segment: &str) -> Option<SpaceOp> {
+    match segment {
+        "write" => Some(SpaceOp::Write),
+        "sync" => Some(SpaceOp::Sync),
+        "subscribe" => Some(SpaceOp::Subscribe),
+        "unsubscribe" => Some(SpaceOp::Unsubscribe),
+        "reset" => Some(SpaceOp::Reset),
+        "watch" => Some(SpaceOp::Watch),
+        _ => None,
+    }
+}
+
+/// Normalise path segments to `(op, space hint)`: strip leading
+/// `api`/`experimental`/`space` prefix segments while at least one
+/// segment follows them, then accept `[op]`, `[op, space]`, or
+/// `[space, op]`.
+fn space_op_from_segments(segments: &[&str]) -> Option<(SpaceOp, Option<String>)> {
+    let segs: Vec<&str> = segments.iter().copied().filter(|s| !s.is_empty()).collect();
+    let mut start = 0;
+    while segs.len() - start > 1 && matches!(segs[start], "api" | "experimental" | "space") {
+        start += 1;
+    }
+    match &segs[start..] {
+        [one] => parse_space_op(one).map(|op| (op, None)),
+        [a, b] => {
+            if let Some(op) = parse_space_op(a) {
+                Some((op, Some((*b).to_string())))
+            } else {
+                parse_space_op(b).map(|op| (op, Some((*a).to_string())))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn err_invalid(message: &str) -> (u16, Value) {
+    (400, crate::types::invalid_request(message))
+}
+
+fn err_invalid_field(message: &str, field: &str) -> (u16, Value) {
+    (
+        400,
+        crate::types::err_body("InvalidRequestError", message, vec![("field", json!(field))]),
+    )
+}
+
+fn err_stream_not_found() -> (u16, Value) {
+    (
+        400,
+        crate::types::err_body(
+            "InvalidRequestError",
+            "No open event stream has this ID",
+            vec![("kind", json!("stream_not_found")), ("field", json!("stream"))],
+        ),
+    )
+}
+
+fn err_method(method: &str, op: SpaceOp) -> (u16, Value) {
+    (
+        405,
+        crate::types::err_body(
+            "InvalidRequestError",
+            &format!("method {method} not allowed for experimental.space.{}", op.name()),
+            Vec::new(),
+        ),
+    )
+}
+
+/// Map a [`SpaceStore`] plain-string error onto its spec body:
+/// [`STREAM_NOT_FOUND`] and duplicate-space keep the exact
+/// upstream `kind`/`field` details, everything else is a plain
+/// 400 (the store validated atomically, so nothing committed).
+fn store_err(err: &str) -> (u16, Value) {
+    if err == STREAM_NOT_FOUND {
+        err_stream_not_found()
+    } else if err.starts_with("duplicate space") {
+        err_invalid_field("Each space may appear only once", "spaces")
+    } else if err.starts_with("spaces must contain") {
+        err_invalid_field(err, "spaces")
+    } else {
+        err_invalid(err)
+    }
+}
+
+fn query_one<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// `(space, cursor?)` pairs from the query string: each `space`
+/// value starts an entry, a following `cursor` binds to it; a
+/// `cursor` seen before any `space` (or with no entry left to
+/// bind to) is held pending and applied to every entry still
+/// cursor-less. `spaces=a,b` is a comma-separated shortcut.
+fn query_space_cursors(query: &[(String, String)]) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    let mut pending: Option<String> = None;
+    for (key, value) in query {
+        match key.as_str() {
+            "space" => out.push((value.clone(), None)),
+            "spaces" => {
+                for part in value.split(',').filter(|s| !s.is_empty()) {
+                    out.push((part.to_string(), None));
+                }
+            }
+            "cursor" => {
+                if let Some(last) = out.last_mut().filter(|entry| entry.1.is_none()) {
+                    last.1 = Some(value.clone());
+                } else {
+                    pending = Some(value.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(cursor) = pending {
+        for entry in &mut out {
+            if entry.1.is_none() {
+                entry.1 = Some(cursor.clone());
+            }
+        }
+    }
+    out
+}
+
+/// `(space, cursor?)` pairs from a JSON body `spaces` array:
+/// `{space, cursor?}` objects (spec) or bare name strings.
+fn body_spaces(body: &Value) -> Result<Vec<(String, Option<String>)>, (u16, Value)> {
+    let Some(arr) = body.get("spaces").and_then(|v| v.as_array()) else {
+        return Err(err_invalid_field("spaces (array) is required", "spaces"));
+    };
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for entry in arr {
+        if let Some(name) = entry.as_str() {
+            out.push((name.to_string(), None));
+            continue;
+        }
+        let Some(name) = entry.get("space").and_then(|v| v.as_str()) else {
+            return Err(err_invalid_field("each space requires a name", "spaces"));
+        };
+        let cursor = match entry.get("cursor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err(err_invalid_field("space cursor must be a string", "spaces")),
+        };
+        out.push((name.to_string(), cursor));
+    }
+    Ok(out)
+}
+
+/// Body `spaces` win when present; otherwise the query pairs,
+/// otherwise the single path-segment space hint.
+fn resolve_space_cursors(
+    body: Option<&Value>,
+    query: &[(String, String)],
+    hint: Option<&str>,
+) -> Result<Vec<(String, Option<String>)>, (u16, Value)> {
+    if let Some(body) = body.filter(|b| b.get("spaces").is_some()) {
+        return body_spaces(body);
+    }
+    let mut entries = query_space_cursors(query);
+    if entries.is_empty() {
+        if let Some(hint) = hint {
+            entries.push((hint.to_string(), query_one(query, "cursor").map(str::to_string)));
+        }
+    }
+    Ok(entries)
+}
+
+fn resolve_stream(body: Option<&Value>, query: &[(String, String)]) -> Option<String> {
+    body.and_then(|b| b.get("stream"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| query_one(query, "stream").map(str::to_string))
+}
+
+fn handle_write(store: &SpaceStore, body: Option<&Value>) -> (u16, Value) {
+    let Some(body) = body else {
+        return err_invalid_field("changes (array) is required", "changes");
+    };
+    let Some(changes) = body.get("changes").and_then(|v| v.as_array()) else {
+        return err_invalid_field("changes (array) is required", "changes");
+    };
+    let mut batch: Vec<WriteChange> = Vec::new();
+    let mut total_bytes: usize = 0;
+    for change in changes {
+        let (Some(space), Some(key)) = (
+            change.get("space").and_then(|v| v.as_str()),
+            change.get("key").and_then(|v| v.as_str()),
+        ) else {
+            return err_invalid_field("each change requires space and key", "changes");
+        };
+        let value = match change.get("value") {
+            None => return err_invalid_field("each change requires a value (null deletes)", "changes"),
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                // `String::len` is the UTF-8 byte count the spec caps.
+                total_bytes += s.len();
+                Some(s.clone())
+            }
+            Some(_) => return err_invalid_field("change value must be a string or null", "changes"),
+        };
+        batch.push(WriteChange::new(space, key, value));
+    }
+    if total_bytes > MAX_WRITE_BYTES {
+        return err_invalid_field("Values exceed 1 MiB of UTF-8 in total", "changes");
+    }
+    match store.write_batch(&batch) {
+        Ok(v) => (200, v),
+        Err(e) => store_err(&e),
+    }
+}
+
+fn handle_sync(store: &SpaceStore, body: Option<&Value>, query: &[(String, String)], hint: Option<&str>) -> (u16, Value) {
+    let entries = match resolve_space_cursors(body, query, hint) {
+        Ok(entries) => entries,
+        Err(e) => return e,
+    };
+    let reqs: Vec<SyncRequest> = entries.into_iter().map(|(space, cursor)| SyncRequest { space, cursor }).collect();
+    match store.sync_spaces(&reqs) {
+        Ok(v) => (200, v),
+        Err(e) => store_err(&e),
+    }
+}
+
+fn handle_subscribe(store: &SpaceStore, body: Option<&Value>, query: &[(String, String)], hint: Option<&str>) -> (u16, Value) {
+    let Some(stream) = resolve_stream(body, query) else {
+        return err_invalid_field("stream (string) is required", "stream");
+    };
+    let entries = match resolve_space_cursors(body, query, hint) {
+        Ok(entries) => entries,
+        Err(e) => return e,
+    };
+    let mut reqs: Vec<SubscribeRequest> = Vec::new();
+    for (space, cursor) in entries {
+        let Some(cursor) = cursor else {
+            return err_invalid_field("each space requires a cursor", "spaces");
+        };
+        reqs.push(SubscribeRequest { space, cursor });
+    }
+    match store.subscribe(&stream, &reqs) {
+        Ok(()) => (204, json!({})),
+        Err(e) => store_err(&e),
+    }
+}
+
+fn handle_unsubscribe(store: &SpaceStore, body: Option<&Value>, query: &[(String, String)], hint: Option<&str>) -> (u16, Value) {
+    let Some(stream) = resolve_stream(body, query) else {
+        return err_invalid_field("stream (string) is required", "stream");
+    };
+    let names: Result<Vec<String>, (u16, Value)> = match body.and_then(|b| b.get("spaces")) {
+        Some(Value::Array(arr)) => {
+            let mut names: Vec<String> = Vec::new();
+            let mut error: Option<(u16, Value)> = None;
+            for entry in arr {
+                match entry
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| entry.get("space").and_then(|v| v.as_str()).map(str::to_string))
+                {
+                    Some(name) => names.push(name),
+                    None => {
+                        error = Some(err_invalid_field("each space must be a name string", "spaces"));
+                        break;
+                    }
+                }
+            }
+            match error {
+                Some(e) => Err(e),
+                None => Ok(names),
+            }
+        }
+        Some(_) => Err(err_invalid_field("spaces (array) is required", "spaces")),
+        None => {
+            let mut names: Vec<String> = query_space_cursors(query).into_iter().map(|(space, _)| space).collect();
+            if names.is_empty() {
+                if let Some(hint) = hint {
+                    names.push(hint.to_string());
+                }
+            }
+            Ok(names)
+        }
+    };
+    let names = match names {
+        Ok(names) => names,
+        Err(e) => return e,
+    };
+    match store.unsubscribe(&stream, &names) {
+        Ok(()) => (204, json!({})),
+        Err(e) => store_err(&e),
+    }
+}
+
+/// Non-spec `watch` alias: with a `stream` it subscribes that
+/// stream (entries without a cursor start at the space head;
+/// unusable cursors resync inside [`SpaceStore::subscribe`]),
+/// without one it is a one-page sync (`{pages}`), for polling
+/// callers. See [`watch_cursor`] for the sync-vs-subscribe choice.
+fn handle_watch(store: &SpaceStore, body: Option<&Value>, query: &[(String, String)], hint: Option<&str>) -> (u16, Value) {
+    let entries = match resolve_space_cursors(body, query, hint) {
+        Ok(entries) => entries,
+        Err(e) => return e,
+    };
+    if let Some(stream) = resolve_stream(body, query) {
+        let reqs: Vec<SubscribeRequest> = entries
+            .into_iter()
+            .map(|(space, cursor)| SubscribeRequest {
+                cursor: cursor.unwrap_or_else(|| store.cursor(&space)),
+                space,
+            })
+            .collect();
+        return match store.subscribe(&stream, &reqs) {
+            Ok(()) => (204, json!({})),
+            Err(e) => store_err(&e),
+        };
+    }
+    let reqs: Vec<SyncRequest> = entries.into_iter().map(|(space, cursor)| SyncRequest { space, cursor }).collect();
+    match store.sync_spaces(&reqs) {
+        Ok(v) => (200, v),
+        Err(e) => store_err(&e),
+    }
+}
+
+#[cfg(test)]
+mod handle_space_request_tests {
+    use super::*;
+
+    fn call(store: &SpaceStore, method: &str, segs: &[&str], query: &[(String, String)], body: Option<Value>) -> Option<(u16, Value)> {
+        handle_space_request(store, method, segs, query, body.as_ref())
+    }
+
+    fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    fn no_query() -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(v) = rx.try_recv() {
+            out.push(v);
+        }
+        out
+    }
+
+    #[test]
+    fn canonical_post_write_sync_subscribe_reset() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        let (stream, mut rx) = store.attach();
+
+        let (code, v) = call(
+            &store,
+            "POST",
+            &["api", "experimental", "space", "write"],
+            &no_query(),
+            Some(json!({"changes": [
+                {"space": "app", "key": "draft/1", "value": "hi"},
+                {"space": "other", "key": "draft/1", "value": "elsewhere"},
+            ]})),
+        )
+        .expect("space path");
+        assert_eq!(code, 200);
+        assert_eq!(
+            v,
+            json!({"spaces": [
+                {"space": "app", "revision": 1, "cursor": format!("{epoch}.1")},
+                {"space": "other", "revision": 1, "cursor": format!("{epoch}.1")},
+            ]})
+        );
+
+        let (code, v) = call(
+            &store,
+            "POST",
+            &["space", "sync"],
+            &no_query(),
+            Some(json!({"spaces": [{"space": "app"}, {"space": "other"}]})),
+        )
+        .expect("space path");
+        assert_eq!(code, 200);
+        assert_eq!(v["pages"][0]["type"], "snapshot");
+        assert_eq!(v["pages"][0]["entries"], json!([{"key": "draft/1", "value": "hi"}]));
+        assert_eq!(v["pages"][1]["space"], "other");
+
+        // Between sync and subscription (upstream test order).
+        store
+            .write("app", vec![("draft/2".to_string(), Some("2".to_string()))])
+            .expect("write ok");
+        let (code, v) = call(
+            &store,
+            "POST",
+            &["subscribe"],
+            &no_query(),
+            Some(json!({"stream": stream, "spaces": [{"space": "app", "cursor": format!("{epoch}.1")}]})),
+        )
+        .expect("space path");
+        assert_eq!((code, v), (204, json!({})));
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["type"], "experimental.space.updated");
+        assert_eq!(
+            frames[0]["data"],
+            json!({"space": "app", "key": "draft/2", "value": "2", "revision": 2})
+        );
+
+        let (code, _) = call(&store, "POST", &["reset"], &no_query(), None).expect("space path");
+        assert_eq!(code, 204);
+        assert_ne!(store.epoch(), epoch);
+        let (code, v) = call(
+            &store,
+            "POST",
+            &["sync"],
+            &no_query(),
+            Some(json!({"spaces": [{"space": "app", "cursor": format!("{epoch}.2")}]})),
+        )
+        .expect("space path");
+        assert_eq!(code, 200);
+        assert_eq!(v["pages"][0]["type"], "snapshot", "pre-reset cursor must snapshot");
+        assert_eq!(v["pages"][0]["epoch"], store.epoch());
+    }
+
+    #[test]
+    fn get_sync_and_delete_unsubscribe_aliases() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        store
+            .write("app", vec![("a".to_string(), Some("1".to_string()))])
+            .expect("write ok");
+
+        // GET sync with the space in the query (the would-be 405).
+        let (code, v) = call(
+            &store,
+            "GET",
+            &["api", "experimental", "space", "sync"],
+            &q(&[("space", "app")]),
+            None,
+        )
+        .expect("space path");
+        assert_eq!(code, 200);
+        assert_eq!(v["pages"][0]["type"], "snapshot");
+        assert_eq!(v["pages"][0]["entries"], json!([{"key": "a", "value": "1"}]));
+
+        // Op-only segments + paired space/cursor query => delta.
+        let cursor0 = format!("{epoch}.0");
+        let (code, v) = call(
+            &store,
+            "GET",
+            &["sync"],
+            &q(&[("space", "app"), ("cursor", cursor0.as_str())]),
+            None,
+        )
+        .expect("space path");
+        assert_eq!(code, 200);
+        assert_eq!(v["pages"][0]["type"], "delta");
+        assert_eq!(v["pages"][0]["deleted"], json!([]));
+
+        // DELETE unsubscribe with stream/space in the query.
+        let (stream, mut rx) = store.attach();
+        store
+            .subscribe(
+                &stream,
+                &[SubscribeRequest {
+                    space: "app".into(),
+                    cursor: format!("{epoch}.0"),
+                }],
+            )
+            .expect("subscribe ok");
+        assert_eq!(drain(&mut rx).len(), 1, "catch-up frame for a");
+        let (code, _) = call(
+            &store,
+            "DELETE",
+            &["api", "experimental", "space", "unsubscribe"],
+            &q(&[("stream", stream.as_str()), ("space", "app")]),
+            None,
+        )
+        .expect("space path");
+        assert_eq!(code, 204);
+        store
+            .write("app", vec![("b".to_string(), Some("2".to_string()))])
+            .expect("write ok");
+        assert!(drain(&mut rx).is_empty(), "nothing after unsubscribe");
+
+        // Unknown stream: exact upstream stream_not_found body.
+        let (code, v) = call(
+            &store,
+            "DELETE",
+            &["unsubscribe"],
+            &q(&[("stream", "not-a-stream"), ("space", "app")]),
+            None,
+        )
+        .expect("space path");
+        assert_eq!(code, 400);
+        assert_eq!(v["_tag"], "InvalidRequestError");
+        assert_eq!(v["kind"], "stream_not_found");
+        assert_eq!(v["field"], "stream");
+    }
+
+    #[test]
+    fn watch_get_post_and_watch_cursor() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        store
+            .write(
+                "s",
+                vec![("a".to_string(), Some("1".to_string())), ("b".to_string(), Some("2".to_string()))],
+            )
+            .expect("write ok");
+
+        // Usable delta cursors normalise; everything else needs a sync.
+        let c0 = format!("{epoch}.0");
+        let c01 = format!("{epoch}.01");
+        let c1 = format!("{epoch}.1");
+        let c2 = format!("{epoch}.2");
+        let c12 = format!("{epoch}.1.2");
+        let c99 = format!("{epoch}.99");
+        assert_eq!(watch_cursor(&store, "s", Some(c0.as_str())), Some(c0.clone()));
+        assert_eq!(watch_cursor(&store, "s", Some(c01.as_str())), Some(c1.clone()));
+        assert_eq!(store.watch_cursor("s", Some(c2.as_str())), Some(c2.clone()));
+        assert_eq!(watch_cursor(&store, "s", None), None);
+        assert_eq!(watch_cursor(&store, "s", Some("foreign.1")), None);
+        assert_eq!(watch_cursor(&store, "s", Some(c12.as_str())), None, "continuation");
+        assert_eq!(watch_cursor(&store, "s", Some(c99.as_str())), None, "past head");
+        assert_eq!(watch_cursor(&store, "bad space!", Some(c0.as_str())), None);
+
+        // GET watch without a stream: one sync page.
+        let (code, v) = call(
+            &store,
+            "GET",
+            &["api", "experimental", "space", "watch"],
+            &q(&[("space", "s"), ("cursor", c1.as_str())]),
+            None,
+        )
+        .expect("space path");
+        assert_eq!(code, 200);
+        assert_eq!(v["pages"][0]["type"], "delta");
+        assert_eq!(v["pages"][0]["entries"], json!([{"key": "b", "value": "2"}]));
+
+        // Space-hint segments ["s", "watch"] with no space query.
+        let (code, v) = call(&store, "GET", &["s", "watch"], &q(&[("cursor", c2.as_str())]), None).expect("space path");
+        assert_eq!(code, 200);
+        assert_eq!(v["pages"][0]["entries"], json!([]));
+        assert_eq!(v["pages"][0]["revision"], 2);
+
+        // GET watch with a stream subscribes it and replays catch-up.
+        let (stream, mut rx) = store.attach();
+        let (code, _) = call(
+            &store,
+            "GET",
+            &["watch"],
+            &q(&[("stream", stream.as_str()), ("space", "s"), ("cursor", c0.as_str())]),
+            None,
+        )
+        .expect("space path");
+        assert_eq!(code, 204);
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1]["data"]["key"], "b");
+    }
+
+    #[test]
+    fn wrong_method_is_405_and_unknown_op_is_none() {
+        let store = SpaceStore::new();
+        for (method, segs) in [
+            ("PUT", &["sync"][..]),
+            ("DELETE", &["write"][..]),
+            ("GET", &["reset"][..]),
+            ("PATCH", &["watch"][..]),
+        ] {
+            let (code, v) = call(&store, method, segs, &no_query(), None).expect("known op");
+            assert_eq!(code, 405, "{method} {segs:?}");
+            assert_eq!(v["_tag"], "InvalidRequestError");
+        }
+        // Not space ops at all: caller falls through (its own 404).
+        assert!(call(&store, "POST", &["api", "experimental", "space", "bogus"], &no_query(), None).is_none());
+        assert!(call(&store, "GET", &["api", "session"], &no_query(), None).is_none());
+        assert!(call(&store, "GET", &["experimental", "space"], &no_query(), None).is_none());
+        assert!(call(&store, "GET", &[], &no_query(), None).is_none());
+    }
+
+    #[test]
+    fn validation_errors_are_400_with_spec_fields() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        let (stream, _rx) = store.attach();
+
+        // Duplicate / empty / oversize space lists.
+        for body in [
+            json!({"spaces": [{"space": "app"}, {"space": "app"}]}),
+            json!({"spaces": []}),
+            json!({"spaces": (0..101).map(|i| json!({"space": format!("s{i}")})).collect::<Vec<_>>()}),
+        ] {
+            let (code, v) = call(&store, "POST", &["sync"], &no_query(), Some(body)).expect("space path");
+            assert_eq!(code, 400);
+            assert_eq!(v["field"], "spaces");
+        }
+        let (code, v) = call(
+            &store,
+            "POST",
+            &["sync"],
+            &no_query(),
+            Some(json!({"spaces": [{"space": "app"}, {"space": "app"}]})),
+        )
+        .expect("space path");
+        assert_eq!(code, 400);
+        assert_eq!(v["field"], "spaces");
+        assert_eq!(v["message"], "Each space may appear only once");
+
+        // Subscribe: cursor required per space; unknown stream detail.
+        let (code, v) = call(
+            &store,
+            "POST",
+            &["subscribe"],
+            &no_query(),
+            Some(json!({"stream": stream.clone(), "spaces": [{"space": "app"}]})),
+        )
+        .expect("space path");
+        assert_eq!(code, 400);
+        assert_eq!(v["field"], "spaces");
+
+        let (code, v) = call(
+            &store,
+            "POST",
+            &["subscribe"],
+            &no_query(),
+            Some(json!({"stream": "not-a-stream", "spaces": [{"space": "app", "cursor": epoch.clone() + ".0"}]})),
+        )
+        .expect("space path");
+        assert_eq!(code, 400);
+        assert_eq!(v["kind"], "stream_not_found");
+        assert_eq!(v["field"], "stream");
+        assert_eq!(v["message"], "No open event stream has this ID");
+
+        // Unsubscribe of a space the stream does not follow succeeds.
+        let (code, _) = call(
+            &store,
+            "POST",
+            &["unsubscribe"],
+            &no_query(),
+            Some(json!({"stream": stream, "spaces": ["never"]})),
+        )
+        .expect("space path");
+        assert_eq!(code, 204);
+
+        // Write: value required and string-or-null; oversize names its field.
+        for body in [
+            json!({"changes": [{"space": "app", "key": "c"}]}),
+            json!({"changes": [{"space": "app", "key": "c", "value": 1}]}),
+            json!({"changes": [{"key": "c", "value": "1"}]}),
+            json!({"changes": []}),
+        ] {
+            let (code, _) = call(&store, "POST", &["write"], &no_query(), Some(body)).expect("space path");
+            assert_eq!(code, 400);
+        }
+        let big = "x".repeat(MAX_WRITE_BYTES + 1);
+        let (code, v) = call(
+            &store,
+            "POST",
+            &["write"],
+            &no_query(),
+            Some(json!({"changes": [{"space": "app", "key": "c", "value": big}]})),
+        )
+        .expect("space path");
+        assert_eq!(code, 400);
+        assert_eq!(v["field"], "changes");
+        assert_eq!(v["message"], "Values exceed 1 MiB of UTF-8 in total");
+        assert_eq!(store.head("app"), 0, "rejected write commits nothing");
+    }
+
+    #[test]
+    fn key_length_counts_utf16_units_like_js() {
+        let store = SpaceStore::new();
+        // 512 astral chars = 1024 UTF-16 units (allowed);
+        // 513 = 1026 units (rejected), although scalar count is 513.
+        store.write_one("s", &"😀".repeat(512), Some("v".into())).expect("1024 units ok");
+        assert!(store.write_one("s", &"😀".repeat(513), Some("v".into())).is_err());
+        assert_eq!(store.head("s"), 1);
     }
 }

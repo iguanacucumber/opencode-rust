@@ -2953,3 +2953,648 @@ mod smart_decisions_tests {
         }
     }
 }
+
+// --- Generate base-config model resolution + usage-limits wire helpers ---
+//
+// Upstream expectations pinned from the tests/handlers:
+// - `packages/server/test/generate.test.ts` ("uses base configuration
+//   without depending on process.cwd()"): global config
+//   `{"model": "base/default"}` wins over project config
+//   `{"model": "project/default"}`; an explicit
+//   `?location[directory]=<project>` and the legacy
+//   `POST /api/experimental/generate` path still resolve `base/default`
+//   (parsed echoed model `{providerID: "base", model: "default"}`), and
+//   `global != process.cwd()` is asserted. Cause upstream:
+//   `handlers/generate.ts` pins `services` to the
+//   `Location.Ref {directory: global.config}` location for every
+//   generate handler, so request location and cwd never enter.
+// - `packages/server/test/usage.test.ts`: success is
+//   `200 {data: <UsageLimits.Info>}` (`toMatchObject({data: limits})`),
+//   signed-out is `200 {data: null}`, and
+//   `UsageLimits.UnavailableError{message}` is
+//   `503 {message, service: "opencode"}`. Cause upstream:
+//   `handlers/usage.ts` maps the error to protocol
+//   `ServiceUnavailableError` (503, optional `service`) with
+//   `service: "opencode"`, and success `info ?? null` under `data`
+//   (plus the handler's `location` wrapper).
+
+/// Env var naming the OpenCode Console base URL (server origin/path,
+/// e.g. `https://opencode.ai/console`) for [`fetch_usage_limits_http`].
+pub const CONSOLE_BASE_URL_ENV: &str = "OPENCODE_CONSOLE_BASE_URL";
+
+/// Console budgets path appended to a console base URL (upstream
+/// `readBudgets`: `{server}/api/policies/current-budgets`).
+const CONSOLE_BUDGETS_PATH: &str = "/api/policies/current-budgets";
+
+/// Upstream Console-unavailable message (usage test + `readBudgets`
+/// error prefix).
+const USAGE_UNAVAILABLE_MESSAGE: &str = "OpenCode Console budgets are unavailable";
+
+/// Split a short model ref (`provider/model[#variant]`, upstream
+/// `ConfigModel.Short` / `Model.Ref.parse`): split on the first `/`
+/// (model ids may contain `/`), strip a valid `#variant` suffix, and
+/// reject empty sides / extra `#`s.
+fn split_model_short(raw: &str) -> Option<(String, String)> {
+    let raw = raw.trim();
+    let (provider, rest) = raw.split_once('/')?;
+    let provider = provider.trim();
+    let (model, variant) = match rest.split_once('#') {
+        Some((model, variant)) if !variant.trim().is_empty() && !variant.contains('#') => (model, Some(variant)),
+        Some(_) => return None,
+        None => (rest, None),
+    };
+    let _ = variant;
+    let model = model.trim();
+    if provider.is_empty() || provider.contains('#') || model.is_empty() {
+        return None;
+    }
+    Some((provider.to_owned(), model.to_owned()))
+}
+
+/// Non-empty trimmed string under the first present provider-ish key
+/// (`providerID` preferred, then the spellings this codebase accepts).
+fn provider_id_field(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    ["providerID", "providerId", "provider_id", "provider"].iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+/// Non-empty trimmed string under the first present model-id-ish key
+/// (`id` preferred, then `modelID`/`modelId`/`model`).
+fn model_id_field(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    ["id", "modelID", "modelId", "model"].iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+/// `(providerID, modelID)` from one model value: a short string ref,
+/// a `Model.Ref` object (`{providerID, id}`), or an explicit config
+/// selection (`{providerID, model}`). Slashes inside the model id and
+/// a `#variant` suffix are handled by [`split_model_short`].
+fn model_pair_from_value(value: &Value) -> Result<(String, String), String> {
+    match value {
+        Value::String(raw) => split_model_short(raw).ok_or_else(|| "model must be in `provider/model` form".to_owned()),
+        Value::Object(obj) => {
+            let (Some(provider), Some(model_id)) = (provider_id_field(obj), model_id_field(obj)) else {
+                return Err("model.providerID and model.id are required".to_owned());
+            };
+            split_model_short(&format!("{provider}/{model_id}")).ok_or_else(|| "model.providerID and model.id are required".to_owned())
+        }
+        _ => Err("model must be a string `provider/model` ref or a Model.Ref object".to_owned()),
+    }
+}
+
+/// Default model from a *base* config value: the latest `model` in
+/// config entries (array form, upstream `Config.latest`: last
+/// document whose `info.model` is set), or an object's `model` field
+/// (short string, explicit selection, or a bare model id combined
+/// with a sibling provider field). `default_model`/`defaultModel`
+/// are accepted as aliases after `model`. `None` means no default is
+/// configured; a present-but-malformed model is an `Err`.
+fn config_default_model(config: &Value) -> Result<Option<(String, String)>, String> {
+    match config {
+        Value::Array(entries) => {
+            for entry in entries.iter().rev() {
+                let candidate = entry
+                    .get("info")
+                    .and_then(|info| info.get("model"))
+                    .or_else(|| entry.get("model"))
+                    .filter(|value| !value.is_null());
+                if let Some(candidate) = candidate {
+                    return model_pair_from_value(candidate)
+                        .map(Some)
+                        .map_err(|err| format!("config model: {err}"));
+                }
+            }
+            Ok(None)
+        }
+        Value::Object(obj) => {
+            for key in ["model", "default_model", "defaultModel"] {
+                let Some(candidate) = obj.get(key).filter(|value| !value.is_null()) else {
+                    continue;
+                };
+                if let Value::String(raw) = candidate {
+                    if let Some(pair) = split_model_short(raw) {
+                        return Ok(Some(pair));
+                    }
+                    if let Some(provider) = provider_id_field(obj) {
+                        if let Some(pair) = split_model_short(&format!("{provider}/{raw}")) {
+                            return Ok(Some(pair));
+                        }
+                    }
+                    return Err("config model must be in `provider/model` form".to_owned());
+                }
+                return match model_pair_from_value(candidate) {
+                    Ok(pair) => Ok(Some(pair)),
+                    Err(err) => {
+                        if let (Some(provider), Some(model_id)) = (provider_id_field(obj), candidate.as_object().and_then(model_id_field)) {
+                            if let Some(pair) = split_model_short(&format!("{provider}/{model_id}")) {
+                                return Ok(Some(pair));
+                            }
+                        }
+                        Err(format!("config model: {err}"))
+                    }
+                };
+            }
+            // The value itself may be a model selection.
+            if obj.contains_key("providerID") || obj.contains_key("providerId") {
+                return model_pair_from_value(config)
+                    .map(Some)
+                    .map_err(|err| format!("config model: {err}"));
+            }
+            if let Some(info) = obj.get("info") {
+                return config_default_model(info);
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Resolve the `(providerID, modelID)` for a generate request: an
+/// explicit `body.model` (Model.Ref object or `provider/model`
+/// string) wins; otherwise the default model from `config`.
+///
+/// Pure: this reads no files, env, or `process.cwd()` — `config` must
+/// already be the *base* configuration value (e.g.
+/// `config::load(&server_directory).raw`, or normalized config
+/// entries for the base dir via `config::config_documents`). Passing
+/// the request-location/project config instead would reintroduce the
+/// cwd/location dependence the upstream test pins against; see the
+/// section notes. A present-but-malformed explicit model is an
+/// `Err` (no silent config fallback); with `body.model` absent and
+/// no config default, the error is upstream's exact
+/// `"No model specified and no supported model is available"`.
+pub fn generate_request_model(config: &Value, body: &Value) -> Result<(String, String), String> {
+    if let Some(model) = body.get("model").filter(|value| !value.is_null()) {
+        return model_pair_from_value(model);
+    }
+    match config_default_model(config)? {
+        Some(pair) => Ok(pair),
+        None => Err("No model specified and no supported model is available".to_owned()),
+    }
+}
+
+/// Usage-limits success wire half: `{"data": limits}` (upstream
+/// `handlers/usage.ts` maps `get()` as `info ?? null` under `data`).
+/// Pass `Value::Null` for the signed-out case to get
+/// `{"data": null}`. Production handlers that emit the located
+/// envelope add `location` around this `data` (existing
+/// `located(dir, data)`); the helper intentionally carries no
+/// location of its own.
+#[must_use]
+pub fn usage_limits_wire(limits: &Value) -> Value {
+    serde_json::json!({"data": limits.clone()})
+}
+
+/// Usage-limits unavailable wire: `(503, body)` where body is exactly
+/// `{_tag: "ServiceUnavailableError", message, service: "opencode"}`
+/// (upstream `handlers/usage.ts` + protocol `ServiceUnavailableError`,
+/// httpApiStatus 503). This is a bare error body — handlers must not
+/// wrap it in the success `location` envelope. An empty/blank
+/// `message` falls back to `"OpenCode Console budgets are unavailable"`.
+#[must_use]
+pub fn usage_unavailable_wire(message: &str) -> (u16, Value) {
+    let message = message.trim();
+    let message = if message.is_empty() { USAGE_UNAVAILABLE_MESSAGE } else { message };
+    (
+        503,
+        crate::types::err_body("ServiceUnavailableError", message, vec![("service", serde_json::json!("opencode"))]),
+    )
+}
+
+/// Failure mode of [`fetch_usage_limits_http`]: Console usage limits
+/// could not be provided. Handlers map it through
+/// [`usage_unavailable_wire`] (503).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsageLimitsFetchError {
+    /// Console budgets/usage unavailable (no base URL/credential, or
+    /// the console request failed); `message` is wire-ready.
+    Unavailable { message: String },
+}
+
+impl UsageLimitsFetchError {
+    /// Wire-ready unavailable message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unavailable { message } => message,
+        }
+    }
+
+    fn unavailable(message: String) -> Self {
+        Self::Unavailable { message }
+    }
+}
+
+impl std::fmt::Display for UsageLimitsFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for UsageLimitsFetchError {}
+
+/// Console base URL resolution: first non-blank of `explicit`, then
+/// `env_value` (the caller supplies `std::env::var(CONSOLE_BASE_URL_ENV)`),
+/// trailing slashes trimmed. Pure.
+#[must_use]
+pub fn console_base_url(explicit: Option<&str>, env_value: Option<&str>) -> Option<String> {
+    for value in [explicit, env_value].into_iter().flatten() {
+        let trimmed = value.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn console_budgets_url(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.ends_with(CONSOLE_BUDGETS_PATH) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}{CONSOLE_BUDGETS_PATH}")
+    }
+}
+
+/// One Console budget (`GET /api/policies/current-budgets` entry) as a
+/// `UsageLimits.Budget`; `None` for entries missing required fields.
+fn console_budget_wire(raw: &Value) -> Option<Value> {
+    let id = raw.get("ruleID").or_else(|| raw.get("id"))?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let limit = raw
+        .get("limitDollars")
+        .or_else(|| raw.get("limit"))?
+        .as_f64()
+        .filter(|n| n.is_finite())?;
+    let spent = raw
+        .get("spentDollars")
+        .or_else(|| raw.get("spent"))?
+        .as_f64()
+        .filter(|n| n.is_finite())?;
+    let scope = raw.get("scope")?.as_str().filter(|s| matches!(*s, "each" | "combined"))?;
+    let per = raw.get("per")?.as_str().filter(|s| matches!(*s, "set" | "model"))?;
+    let coverage = raw.get("coverage")?.as_str().filter(|s| matches!(*s, "all" | "models"))?;
+    let models: Vec<Value> = raw.get("models").and_then(Value::as_array).map_or_else(Vec::new, |items| {
+        items
+            .iter()
+            .filter_map(|item| {
+                let provider_id = item.get("providerID")?.as_str()?;
+                let model_id = item.get("modelID")?.as_str()?;
+                let name = item.get("name")?.as_str()?;
+                let mut model = serde_json::json!({"providerID": provider_id, "modelID": model_id, "name": name});
+                if let Some(spent) = item
+                    .get("spentDollars")
+                    .or_else(|| item.get("spent"))
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite())
+                {
+                    model["spent"] = json_number(spent);
+                }
+                Some(model)
+            })
+            .collect()
+    });
+    let vendors: Vec<Value> = raw.get("vendors").and_then(Value::as_array).map_or_else(Vec::new, |items| {
+        items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("name").and_then(Value::as_str))
+                    .or_else(|| item.get("id").and_then(Value::as_str))
+                    .filter(|name| !name.trim().is_empty())
+                    .map(|name| Value::String(name.to_owned()))
+            })
+            .collect()
+    });
+    let mut budget = serde_json::json!({
+        "id": id,
+        "limit": json_number(limit),
+        "spent": json_number(spent),
+        "scope": scope,
+        "per": per,
+        "coverage": coverage,
+        "models": models,
+        "vendors": vendors,
+        "picked": raw.get("picked").and_then(Value::as_bool).unwrap_or(false),
+        "shared": raw.get("shared").and_then(Value::as_bool).unwrap_or(false),
+        "resetsAt": raw.get("resetsAt").map_or(0, resets_at_ms),
+    });
+    if let Some(minimum) = raw.get("inputPriceAtLeast").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+        budget["inputPriceAtLeast"] = json_number(minimum);
+    }
+    Some(budget)
+}
+
+/// Fetch Console usage limits over HTTP (design stub): `GET
+/// {base}/api/policies/current-budgets` with a bearer `token`, where
+/// `base` resolves via [`console_base_url`] from `base_url` or the
+/// [`CONSOLE_BASE_URL_ENV`] env var. With no console base URL (param
+/// and env both blank) or no token, returns
+/// [`UsageLimitsFetchError::Unavailable`] *without any network call*
+/// — handlers must map "not signed in" (no credential at all) to
+/// `200 {"data": null}` before calling this, and reserve the 503
+/// unavailable wire for "signed in but Console can't provide limits".
+///
+/// An array response maps each entry through
+/// `UsageLimits.Budget` shaping (malformed entries skipped); an
+/// already-shaped `Info` object and a Go-shaped usage payload are
+/// passed through ([`usage_limits_from_go`]). Limitation: this stub
+/// has no workspace credential metadata, so array responses carry an
+/// empty `workspace {id: "", usageURL: ""}` (as [`empty_usage_limits`]
+/// does) — a caller with credential metadata should overlay the real
+/// workspace. HTTP failures become `Unavailable` with upstream's
+/// `"OpenCode Console budgets are unavailable: …"` prefix (the token
+/// is never in the message); a 403 yields empty budgets, mirroring
+/// upstream `readBudgets`. Callers should bound the call (upstream
+/// uses 15s for the whole get).
+///
+/// # Errors
+/// Returns [`UsageLimitsFetchError::Unavailable`] (never a network
+/// error type) for the no-base/no-token gates and for transport,
+/// HTTP-status, JSON-parse, and unexpected-shape failures.
+pub async fn fetch_usage_limits_http(
+    client: &reqwest::Client,
+    base_url: Option<&str>,
+    token: Option<&str>,
+) -> Result<Value, UsageLimitsFetchError> {
+    let env_base = std::env::var(CONSOLE_BASE_URL_ENV).ok();
+    let Some(base) = console_base_url(base_url, env_base.as_deref()) else {
+        return Err(UsageLimitsFetchError::unavailable(USAGE_UNAVAILABLE_MESSAGE.to_owned()));
+    };
+    let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) else {
+        return Err(UsageLimitsFetchError::unavailable(USAGE_UNAVAILABLE_MESSAGE.to_owned()));
+    };
+    let url = console_budgets_url(&base);
+    let response = client
+        .get(&url)
+        .bearer_auth(token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|err| UsageLimitsFetchError::unavailable(format!("{USAGE_UNAVAILABLE_MESSAGE}: {err}")))?;
+    let status = response.status();
+    if status.as_u16() == 403 {
+        return Ok(empty_usage_limits());
+    }
+    if !status.is_success() {
+        let text: String = response.text().await.unwrap_or_default().chars().take(512).collect();
+        let text = text.trim();
+        return Err(UsageLimitsFetchError::unavailable(if text.is_empty() {
+            format!("{USAGE_UNAVAILABLE_MESSAGE}: {status}")
+        } else {
+            format!("{USAGE_UNAVAILABLE_MESSAGE}: {status}: {text}")
+        }));
+    }
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|err| UsageLimitsFetchError::unavailable(format!("{USAGE_UNAVAILABLE_MESSAGE}: {err}")))?;
+    match &value {
+        Value::Array(items) => Ok(serde_json::json!({
+            "workspace": {"id": "", "usageURL": ""},
+            "budgets": items.iter().filter_map(console_budget_wire).collect::<Vec<_>>(),
+        })),
+        Value::Object(obj) if obj.contains_key("workspace") && obj.contains_key("budgets") => Ok(value.clone()),
+        Value::Object(_)
+            if value.get("usage").is_some() || ["rolling", "weekly", "monthly"].iter().any(|key| value.get(*key).is_some()) =>
+        {
+            Ok(usage_limits_from_go(&value))
+        }
+        _ => Err(UsageLimitsFetchError::unavailable(format!(
+            "{USAGE_UNAVAILABLE_MESSAGE}: unexpected console response shape"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod generate_usage_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn generate_request_model_explicit_body_model_wins_over_base_config() {
+        let config = json!({"model": "base/default"});
+        // Model.Ref object (upstream payload shape).
+        assert_eq!(
+            generate_request_model(
+                &config,
+                &json!({"model": {"providerID": "openai", "id": "gpt-test"}, "prompt": "hi"})
+            ),
+            Ok(("openai".to_string(), "gpt-test".to_string()))
+        );
+        // Short string ref; variant suffix stripped, slashes in the
+        // model id survive (first `/` split).
+        assert_eq!(
+            generate_request_model(&config, &json!({"model": "openai/gpt-test#high"})),
+            Ok(("openai".to_string(), "gpt-test".to_string()))
+        );
+        assert_eq!(
+            generate_request_model(&config, &json!({"model": "openrouter/openai/tts-1"})),
+            Ok(("openrouter".to_string(), "openai/tts-1".to_string()))
+        );
+    }
+
+    #[test]
+    fn generate_request_model_falls_back_to_passed_base_config_only() {
+        // The upstream cwd case: body carries only the prompt, so the
+        // passed-in base config alone decides (`base/default`, never a
+        // project/cwd `project/default` — this helper cannot read
+        // either).
+        let body = json!({"prompt": "hello"});
+        assert_eq!(
+            generate_request_model(&json!({"model": "base/default"}), &body),
+            Ok(("base".to_string(), "default".to_string()))
+        );
+        // Normalized selection object (config_documents `info.model`).
+        assert_eq!(
+            generate_request_model(&json!({"model": {"providerID": "base", "model": "default"}}), &body),
+            Ok(("base".to_string(), "default".to_string()))
+        );
+        // Bare model id + sibling provider field, and the value itself
+        // being a selection.
+        assert_eq!(
+            generate_request_model(&json!({"model": "default", "providerID": "base"}), &body),
+            Ok(("base".to_string(), "default".to_string()))
+        );
+        assert_eq!(
+            generate_request_model(&json!({"providerID": "base", "id": "default"}), &body),
+            Ok(("base".to_string(), "default".to_string()))
+        );
+        // Entries array: latest document wins (upstream Config.latest);
+        // directory entries are skipped.
+        assert_eq!(
+            generate_request_model(
+                &json!([
+                    {"type": "document", "info": {"model": {"providerID": "base", "model": "default"}}},
+                    {"type": "directory", "path": "/elsewhere"},
+                ]),
+                &body
+            ),
+            Ok(("base".to_string(), "default".to_string()))
+        );
+        assert_eq!(
+            generate_request_model(
+                &json!([
+                    {"type": "document", "info": {"model": "base/default"}},
+                    {"type": "document", "info": {"model": "later/model"}},
+                ]),
+                &body
+            ),
+            Ok(("later".to_string(), "model".to_string()))
+        );
+    }
+
+    #[test]
+    fn generate_request_model_rejects_malformed_and_missing_models() {
+        let config = json!({"model": "base/default"});
+        // No model anywhere: exact upstream unavailable message.
+        assert_eq!(
+            generate_request_model(&json!({}), &json!({"prompt": "hello"})),
+            Err("No model specified and no supported model is available".to_string())
+        );
+        assert_eq!(
+            generate_request_model(&Value::Null, &json!({"prompt": "hello"})),
+            Err("No model specified and no supported model is available".to_string())
+        );
+        // Present-but-malformed explicit models error (no config fallback).
+        for (body, message) in [
+            (
+                json!({"model": {"providerID": "openai"}}),
+                "model.providerID and model.id are required",
+            ),
+            (
+                json!({"model": {"providerID": "  ", "id": "x"}}),
+                "model.providerID and model.id are required",
+            ),
+            (json!({"model": "noslash"}), "model must be in `provider/model` form"),
+            (json!({"model": "openai/"}), "model must be in `provider/model` form"),
+            (
+                json!({"model": 42}),
+                "model must be a string `provider/model` ref or a Model.Ref object",
+            ),
+        ] {
+            assert_eq!(generate_request_model(&config, &body), Err(message.to_string()), "input: {body}");
+        }
+        // Malformed config default is reported as a config error.
+        assert_eq!(
+            generate_request_model(&json!({"model": "noslash"}), &json!({"prompt": "hi"})),
+            Err("config model must be in `provider/model` form".to_string())
+        );
+    }
+
+    #[test]
+    fn usage_limits_wire_wraps_data_and_null() {
+        // Exact upstream usage.test.ts fixture (limits :45-62).
+        let limits = json!({
+            "workspace": {"id": "wrk_anomaly", "usageURL": "https://opencode.ai/console/wrk_anomaly/activity/overview"},
+            "budgets": [{
+                "id": "rule_monthly", "limit": 50, "spent": 12.5, "scope": "each", "per": "set",
+                "coverage": "all", "models": [], "vendors": [], "picked": false, "shared": false,
+                "resetsAt": 1793491200000_i64,
+            }],
+        });
+        assert_eq!(usage_limits_wire(&limits), json!({"data": limits}));
+        // Signed-out: `get()` undefined -> `info ?? null`.
+        assert_eq!(usage_limits_wire(&Value::Null), json!({"data": null}));
+    }
+
+    #[test]
+    fn usage_unavailable_wire_is_503_service_unavailable_opencode() {
+        // Exact upstream usage.test.ts expectation (:85-86).
+        assert_eq!(
+            usage_unavailable_wire("OpenCode Console budgets are unavailable"),
+            (
+                503,
+                json!({"_tag": "ServiceUnavailableError", "message": "OpenCode Console budgets are unavailable", "service": "opencode"})
+            )
+        );
+        // Blank messages fall back to the upstream default message.
+        assert_eq!(
+            usage_unavailable_wire("  "),
+            (
+                503,
+                json!({"_tag": "ServiceUnavailableError", "message": "OpenCode Console budgets are unavailable", "service": "opencode"})
+            )
+        );
+    }
+
+    #[test]
+    fn console_base_url_prefers_explicit_then_env_and_trims() {
+        assert_eq!(
+            console_base_url(Some("https://opencode.ai/console/"), Some("https://env.test/console")),
+            Some("https://opencode.ai/console".to_string())
+        );
+        assert_eq!(
+            console_base_url(None, Some(" https://env.test/console/ ")),
+            Some("https://env.test/console".to_string())
+        );
+        assert_eq!(console_base_url(Some("  "), Some("")), None);
+        assert_eq!(console_base_url(None, None), None);
+        assert_eq!(
+            console_budgets_url("https://opencode.ai/console/"),
+            "https://opencode.ai/console/api/policies/current-budgets"
+        );
+        assert_eq!(
+            console_budgets_url("https://opencode.ai/console/api/policies/current-budgets"),
+            "https://opencode.ai/console/api/policies/current-budgets"
+        );
+    }
+
+    #[test]
+    fn console_budget_wire_maps_upstream_budget_shape() {
+        let raw = json!({
+            "ruleID": "rule_monthly", "limitDollars": 50, "spentDollars": 12.5, "scope": "each", "per": "set",
+            "coverage": "all",
+            "models": [
+                {"providerID": "openai", "modelID": "gpt-test", "name": "GPT Test", "spentDollars": 3},
+                {"providerID": "openai"},
+            ],
+            "vendors": [{"id": "v1", "name": "OpenAI"}, "Anthropic"],
+            "picked": false, "shared": false, "resetsAt": "2026-09-02T15:00:00Z",
+        });
+        assert_eq!(
+            console_budget_wire(&raw),
+            Some(json!({
+                "id": "rule_monthly", "limit": 50, "spent": 12.5, "scope": "each", "per": "set", "coverage": "all",
+                "models": [{"providerID": "openai", "modelID": "gpt-test", "name": "GPT Test", "spent": 3}],
+                "vendors": ["OpenAI", "Anthropic"], "picked": false, "shared": false,
+                "resetsAt": 1_788_361_200_000_i64,
+            }))
+        );
+        assert_eq!(console_budget_wire(&json!({"ruleID": "x"})), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_usage_limits_http_unavailable_without_base_or_token() {
+        let client = reqwest::Client::new();
+        let expected = Err(UsageLimitsFetchError::Unavailable {
+            message: USAGE_UNAVAILABLE_MESSAGE.to_owned(),
+        });
+        // No console base URL (param blank; env unset in practice — if
+        // the runner sets it, the missing-token gate still returns
+        // the same Unavailable before any network call) and no token.
+        assert_eq!(fetch_usage_limits_http(&client, None, None).await, expected);
+        // Base present but blank/missing token: same gate, no network.
+        assert_eq!(
+            fetch_usage_limits_http(&client, Some("https://opencode.ai/console"), None).await,
+            expected
+        );
+        assert_eq!(
+            fetch_usage_limits_http(&client, Some("https://opencode.ai/console"), Some("  ")).await,
+            expected
+        );
+        assert_eq!(expected.expect_err("unavailable").message(), USAGE_UNAVAILABLE_MESSAGE);
+    }
+}

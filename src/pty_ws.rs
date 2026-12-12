@@ -1058,10 +1058,12 @@ impl PersistentPtyHub {
     }
 
     /// Spec `PersistentPty.Snapshot` value:
-    /// `{info, text, checkpoint, cursor:{x:0,y:0}}`, where `text` is the
-    /// lossy UTF-8 rendering of the retained ring and `checkpoint` is the
-    /// stored checkpoint string (empty when none was set). `None` for an
-    /// unknown id.
+    /// `{info, text, checkpoint, cursor:{x:0,y:0}}`, where `text` is
+    /// [`snapshot_text`] of the retained ring (lossy UTF-8, ANSI escape
+    /// sequences stripped, carriage-return handling applied; see the
+    /// snapshot-text section at the end of this file) and `checkpoint` is
+    /// the stored checkpoint string (empty when none was set). `None` for
+    /// an unknown id.
     #[must_use]
     pub fn snapshot(&self, id: &str) -> Option<serde_json::Value> {
         let sessions = lock(&self.sessions);
@@ -1069,7 +1071,7 @@ impl PersistentPtyHub {
         let retained: Vec<u8> = session.buffer.iter().copied().collect();
         Some(serde_json::json!({
             "info": session.info_value(),
-            "text": String::from_utf8_lossy(&retained),
+            "text": snapshot_text(&retained),
             "checkpoint": session.checkpoint.clone().unwrap_or_default(),
             "cursor": { "x": 0, "y": 0 },
         }))
@@ -1821,5 +1823,309 @@ mod spawn_terminal_tests {
             assert!(is_executable_file(&script), "found script is executable: {script:?}");
         }
         assert!(find_on_path("opencode-rust-no-such-program-pty-ws").is_none());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot plain-text projection (R10 slice): ANSI stripping + CR handling.
+//
+// Pure helpers over replay bytes — no I/O, no hub state — so output
+// captured from a real PTY ([`spawn_terminal`], whose merged stream carries
+// colour/cursor escapes, echo, and ONLCR `\r\n`) can be rendered as the
+// plain `text` of a snapshot without a terminal emulator.
+// [`PersistentPtyHub::snapshot`] is wired to [`snapshot_text`] over the
+// retained ring.
+//
+// Honesty caveat carried over from the stdio hub: a persistent session
+// whose child output was never captured (the null-output stdio path) has
+// an empty ring and therefore an empty snapshot text. These helpers only
+// project bytes already in the ring; they invent no output, and they do
+// not make `PersistentPtyHub` own a process.
+//
+// Deliberate simplifications vs upstream's ghostty plain-text dump:
+//
+// - Escape sequences are *removed*, not interpreted: cursor addressing,
+//   erase, scrolling, and alternate-screen sequences have no effect on
+//   the projected lines, so full-screen programs will not render as
+//   their screen looked. Line-oriented output (`echo`, `seq`, prompts,
+//   progress lines) projects faithfully.
+// - Backspace pops the previous character (see [`ansi_strip`]); carriage
+//   return rewinds to column 0 of the current line so following text
+//   overwrites it, and `\r\n` collapses to `\n` (see [`snapshot_text`]).
+// - Tab counts as one column and wide (CJK) characters as one character
+//   for overwrite purposes; no width/grid emulation is attempted.
+// - A replay ring evicted mid-sequence can begin with the tail of an
+//   escape sequence or a split UTF-8 scalar; the former passes through
+//   as ordinary characters (no emulator state exists to resume it) and
+//   the latter surfaces as U+FFFD via the lossy conversion.
+
+/// Strip ANSI/ECMA-48 escape sequences from `s`, leaving plain text.
+///
+/// Removed: CSI sequences (`ESC [` + parameter bytes `0x30..=0x3F` +
+/// intermediate bytes `0x20..=0x2F` + one final byte `0x40..=0x7E`, e.g.
+/// `\x1b[31m`, `\x1b[1;2H`, `\x1b[?25l`); OSC and the other string
+/// sequences (`ESC ]`, `ESC P`, `ESC X`, `ESC ^`, `ESC _` … terminated
+/// by BEL or by ST `ESC \`); `nF` sequences (`ESC` + intermediates
+/// `0x20..=0x2F` + final `0x30..=0x7E`, e.g. charset selection
+/// `\x1b(B`); and any other `ESC` plus the single following character
+/// (e.g. `\x1bc` reset, a stray `ESC \`).
+///
+/// Also applied: backspace (`0x08`) pops the last output character (a
+/// no-op when the output is empty); C0 controls other than `\t`, `\n`,
+/// `\r` (kept, for [`snapshot_text`] to handle), DEL, and C1 controls
+/// are dropped.
+///
+/// An unterminated sequence at end of input is dropped. A malformed CSI
+/// (no final byte where one was expected) is aborted before the
+/// offending character, which is then processed as ordinary input.
+#[must_use]
+pub fn ansi_strip(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                b']' | b'P' | b'X' | b'^' | b'_' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b {
+                            // ST (`ESC \`) terminates the string; any
+                            // other ESC aborts it and is reprocessed as
+                            // a fresh escape by the outer loop.
+                            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                0x20..=0x2f => {
+                    // nF sequence: intermediates, then one final char.
+                    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x30..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                _ => {
+                    // Fe/Fs two-character sequence, or ESC followed by a
+                    // non-ASCII character: swallow exactly one character.
+                    if let Some(ch) = s[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            continue;
+        }
+        if byte == 0x08 {
+            out.pop();
+            i += 1;
+            continue;
+        }
+        if byte < 0x20 || byte == 0x7f {
+            if matches!(byte, b'\t' | b'\n' | b'\r') {
+                out.push(byte as char);
+            }
+            i += 1;
+            continue;
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        if !ch.is_control() {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Project raw replay bytes to snapshot plain text: lossy UTF-8, then
+/// [`ansi_strip`], then carriage-return handling.
+///
+/// `\r\n` (the PTY's ONLCR line ending) collapses to `\n`. A lone `\r`
+/// rewinds the cursor to column 0 of the current line, so text after it
+/// overwrites the line from its start — `10%\r100%\r\n` projects to
+/// `100%\n`, and `abcdef\rxy\n` to `xycdef\n` (characters past the
+/// overwritten prefix survive, as on a real screen). A trailing lone
+/// `\r` has no following text to overwrite with and disappears. An
+/// empty replay projects to `""`.
+#[must_use]
+pub fn snapshot_text(replay: &[u8]) -> String {
+    let stripped = ansi_strip(&String::from_utf8_lossy(replay));
+    let mut lines: Vec<String> = Vec::new();
+    let mut current: Vec<char> = Vec::new();
+    let mut col: usize = 0;
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\n' => {
+                lines.push(current.drain(..).collect());
+                col = 0;
+            }
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    col = 0;
+                }
+            }
+            _ => {
+                if col < current.len() {
+                    current[col] = ch;
+                } else {
+                    current.push(ch);
+                }
+                col += 1;
+            }
+        }
+    }
+    lines.push(current.into_iter().collect());
+    lines.join("\n")
+}
+
+impl PersistentPtyHub {
+    /// Terminal snapshot for a session: the [`PersistentPtyHub::snapshot`]
+    /// value, whose `text` is [`snapshot_text`] over the retained replay
+    /// ring buffer (ANSI stripped, CR handled). `None` for an unknown id.
+    /// Named alias for callers that think in terms of the terminal
+    /// projection rather than the spec `Snapshot` shape.
+    #[must_use]
+    pub fn snapshot_terminal(&self, id: &str) -> Option<serde_json::Value> {
+        self.snapshot(id)
+    }
+}
+
+#[cfg(test)]
+mod snapshot_text_tests {
+    use super::*;
+
+    #[test]
+    fn ansi_strip_removes_csi_color_cursor_and_private_sequences() {
+        assert_eq!(
+            ansi_strip("\x1b[31mred\x1b[0m plain \x1b[1;2H\x1b[2K\x1b[?25l\x1b[?25hdone"),
+            "red plain done"
+        );
+        assert_eq!(ansi_strip("\x1b[m\x1b[H\x1b[2Jx"), "x", "bare-final CSI forms");
+    }
+
+    #[test]
+    fn ansi_strip_removes_osc_bel_and_st_terminated_strings() {
+        // Title OSC ended by BEL, hyperlink OSC ended by ST (ESC \).
+        assert_eq!(
+            ansi_strip("\x1b]2;my title\x07hello\x1b]8;;http://example.test\x1b\\world\x1b]0;t\x07!"),
+            "helloworld!"
+        );
+        // DCS string sequence, also ST-terminated.
+        assert_eq!(ansi_strip("a\x1bPz$rgdata\x1b\\b"), "ab");
+    }
+
+    #[test]
+    fn ansi_strip_removes_other_escapes_and_drops_controls_but_keeps_whitespace() {
+        // ESC c (reset), ESC ( B (charset), ESC # 8 (DECALN) all removed;
+        // BEL/NUL/DEL dropped; tab and newline preserved; CR preserved
+        // here (snapshot_text owns CR handling).
+        assert_eq!(
+            ansi_strip("\x1bcreset \x1b(Bascii \x1b#8box\x07\x00\x7fkeep\tme\nnext\r\n"),
+            "reset ascii boxkeep\tme\nnext\r\n"
+        );
+    }
+
+    #[test]
+    fn ansi_strip_backspace_pops_last_character() {
+        assert_eq!(ansi_strip("abc\x08\x08xy\x08\x08z"), "az");
+        assert_eq!(ansi_strip("\x08\x08a"), "a", "leading backspace is a no-op");
+        // Pop removes a whole multi-byte character, not one byte.
+        assert_eq!(ansi_strip("héllo \u{2603}\x08!"), "héllo !");
+    }
+
+    #[test]
+    fn ansi_strip_unterminated_and_malformed_sequences() {
+        assert_eq!(ansi_strip("hello\x1b"), "hello");
+        assert_eq!(ansi_strip("hello\x1b[31"), "hello", "unterminated CSI at EOF");
+        assert_eq!(ansi_strip("hello\x1b]2;title"), "hello", "unterminated OSC at EOF");
+        assert_eq!(
+            ansi_strip("a\x1b[31\nb"),
+            "a\nb",
+            "malformed CSI aborts before the offending char, kept as input"
+        );
+        assert_eq!(ansi_strip(""), "");
+        assert_eq!(ansi_strip("plain"), "plain");
+    }
+
+    #[test]
+    fn snapshot_text_strips_echo_escapes_and_normalizes_crlf() {
+        // Script-PTY echo shape: colour escapes plus ONLCR `\r\n`.
+        let replay = b"\x1b[32mhello\x1b[0m\r\n\x1b[1mbold\x1b[0m world\r\n";
+        assert_eq!(snapshot_text(replay), "hello\nbold world\n");
+        assert_eq!(snapshot_text(b"plain\nlines\n"), "plain\nlines\n");
+        assert_eq!(snapshot_text(b"\r\n"), "\n", "blank CRLF line");
+        assert_eq!(snapshot_text(b""), "", "empty replay (uncaptured stdio hub)");
+    }
+
+    #[test]
+    fn snapshot_text_cr_rewinds_and_overwrites_current_line() {
+        assert_eq!(snapshot_text(b"10%\r20%\r100%\r\ndone\r\n"), "100%\ndone\n");
+        assert_eq!(
+            snapshot_text(b"abcdef\rxy\n"),
+            "xycdef\n",
+            "overwrite covers the prefix only; the tail survives"
+        );
+        assert_eq!(snapshot_text(b"abc\r"), "abc", "trailing lone CR overwrites nothing");
+        assert_eq!(snapshot_text(b"abc\rdef"), "def");
+    }
+
+    #[test]
+    fn snapshot_text_applies_backspace_and_lossy_utf8() {
+        assert_eq!(snapshot_text(b"hi\x08!\r\n"), "h!\n");
+        assert_eq!(snapshot_text(b"hello \xff world\r\n"), "hello \u{fffd} world\n");
+        assert_eq!(snapshot_text(b"\x1b]2;title\x07echo \x1b[31mhi\x1b[0m\r\n"), "echo hi\n");
+    }
+
+    #[test]
+    fn snapshot_terminal_and_snapshot_project_replay_ring_to_plain_text() {
+        let hub = PersistentPtyHub::new();
+        let info = hub.create(
+            vec!["/bin/bash".to_owned(), "-c".to_owned(), "echo hi".to_owned()],
+            std::env::temp_dir(),
+            "snapshot text test".to_owned(),
+        );
+        let id = info["id"].as_str().expect("info id is a string").to_owned();
+
+        assert_eq!(hub.snapshot_terminal(&id).expect("known id")["text"], "");
+        let replay = b"\x1b[32m$ echo hi\x1b[0m\r\nhi\r\n";
+        assert_eq!(hub.append_output(&id, replay), Some(replay.len() as u64));
+
+        let terminal = hub.snapshot_terminal(&id).expect("known id");
+        assert_eq!(terminal["text"], "$ echo hi\nhi\n");
+        assert_eq!(terminal["text"], snapshot_text(replay));
+        assert_eq!(
+            hub.snapshot(&id).expect("known id")["text"],
+            "$ echo hi\nhi\n",
+            "snapshot() uses the same projection"
+        );
+        assert!(hub.snapshot_terminal("pty_persistent_missing").is_none());
     }
 }

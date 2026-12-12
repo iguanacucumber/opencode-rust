@@ -762,3 +762,254 @@ mod tests {
         assert!(store.remove("alpha"));
     }
 }
+
+/// `400 InvalidRequestError{kind, field, message}` body shared by the
+/// `*_response` helpers below. `InvalidRequestErrorEncoded` allows exactly
+/// `_tag`/`message` plus optional `kind`/`field`, so no other keys are added.
+fn invalid_request_body(kind: &str, field: &str, message: &str) -> Value {
+    crate::types::err_body("InvalidRequestError", message, vec![("kind", json!(kind)), ("field", json!(field))])
+}
+
+/// Handler-ready `(status, body)` for redeeming a `join` string via
+/// [`MachineStore::redeem_invite`] (wall clock). See [`redeem_response_at`]
+/// for the status mapping and the spec evidence behind it.
+#[must_use]
+pub fn redeem_response(store: &MachineStore, join: &str) -> (u16, Value) {
+    redeem_response_at(store, join, crate::types::now_ms())
+}
+
+/// Like [`redeem_response`], but expiry is evaluated at the injected
+/// `now_ms` (validity is `now_ms < expires`, as in
+/// [`MachineStore::redeem_invite_at`]).
+///
+/// Mapping:
+/// - success: `200` with the bare spec `Machine.Info` wire returned by
+///   `redeem_invite` (`{id, status}`; a route wiring a spec envelope wraps
+///   it as `{data: …}` itself).
+/// - [`ERR_MALFORMED_JOIN`]: `400 InvalidRequestError{kind: "malformed_join",
+///   field: "join"}`.
+/// - [`ERR_EXPIRED_JOIN`]: `400 InvalidRequestError{kind: "expired_join",
+///   field: "join"}` — deliberately not `410`: verified in
+///   `docs/spec/openapi.json`, there is no machine/join (or redeem/invite)
+///   path, no `410` response on any operation, and no Gone-style error
+///   schema; the nearest machine op, `POST /api/experimental/machine`
+///   (`experimental.machine.add`), declares `400 InvalidRequestError` for
+///   client errors. Expiry stays distinguishable via `kind`, so a future
+///   local-only route can remap this one arm to `410` if that deviation is
+///   wanted.
+///
+/// On error the store is unchanged (as in `redeem_invite`).
+#[must_use]
+pub fn redeem_response_at(store: &MachineStore, join: &str, now_ms: i64) -> (u16, Value) {
+    match store.redeem_invite_at(join, now_ms) {
+        Ok(info) => (200, info),
+        Err(kind) if kind == ERR_EXPIRED_JOIN => (
+            400,
+            invalid_request_body(ERR_EXPIRED_JOIN, "join", "join has expired; request a new invite"),
+        ),
+        Err(kind) if kind == ERR_MALFORMED_JOIN => (
+            400,
+            invalid_request_body(ERR_MALFORMED_JOIN, "join", "join is not a valid machine invite"),
+        ),
+        Err(kind) => (400, invalid_request_body(&kind, "join", "join is not a valid machine invite")),
+    }
+}
+
+/// Handler-ready `(status, body)` for minting an invite via
+/// [`MachineStore::add`] (wall clock). See [`invite_response_at`].
+#[must_use]
+pub fn invite_response(store: &MachineStore, name: &str, reach: &[Value]) -> (u16, Value) {
+    invite_response_at(store, name, reach, crate::types::now_ms())
+}
+
+/// Like [`invite_response`], but stamped at the injected `now_ms`
+/// (as in [`MachineStore::add_at`]).
+///
+/// Mapping, following the spec op `POST /api/experimental/machine`
+/// (`experimental.machine.add`: `200 {data: Machine.Invite}`, `400
+/// InvalidRequestError`):
+/// - success: `200` with the bare spec `Machine.Invite` wire returned by
+///   `add` (`{name, join, expires, reach}`; a route wiring the spec
+///   envelope wraps it as `{data: …}` itself).
+/// - [`ERR_INVALID_NAME`]: `400` with `kind: "invalid_name"`,
+///   `field: "name"` and the upstream message.
+/// - [`ERR_INVALID_REACH`]: `400` with `kind: "invalid_reach"`,
+///   `field: "reach"`.
+/// - [`ERR_JOIN_TOO_LONG`]: `400` with `kind: "join_too_long"`,
+///   `field: "reach"`.
+///
+/// On error the store is unchanged (as in `add`).
+#[must_use]
+pub fn invite_response_at(store: &MachineStore, name: &str, reach: &[Value], now_ms: i64) -> (u16, Value) {
+    match store.add_at(name, reach, now_ms) {
+        Ok(invite) => (200, invite),
+        Err(kind) if kind == ERR_INVALID_NAME => (
+            400,
+            invalid_request_body(
+                ERR_INVALID_NAME,
+                "name",
+                &format!(
+                    "\"{name}\" is not a machine name. Use lowercase letters, digits and hyphens, starting with a letter, 2 to 63 characters, and not \"local\"."
+                ),
+            ),
+        ),
+        Err(kind) if kind == ERR_INVALID_REACH => (
+            400,
+            invalid_request_body(ERR_INVALID_REACH, "reach", "reach items must be {type: \"url\", url: string}"),
+        ),
+        Err(kind) if kind == ERR_JOIN_TOO_LONG => (
+            400,
+            invalid_request_body(ERR_JOIN_TOO_LONG, "reach", "\"reach\" join string exceeds 4096 characters"),
+        ),
+        Err(kind) => (400, invalid_request_body(&kind, "reach", "invalid machine invite request")),
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    const T0: i64 = 1_700_000_000_000;
+
+    fn keys(v: &Value) -> BTreeSet<&str> {
+        v.as_object().expect("body is an object").keys().map(String::as_str).collect()
+    }
+
+    fn url_reach() -> Vec<Value> {
+        vec![json!({"type": "url", "url": "ws://127.0.0.1:4096"})]
+    }
+
+    fn assert_invalid_request(body: &Value, kind: &str, field: &str) {
+        assert_eq!(keys(body), BTreeSet::from(["_tag", "field", "kind", "message"]), "body {body:?}");
+        assert_eq!(body["_tag"], "InvalidRequestError");
+        assert_eq!(body["kind"], json!(kind));
+        assert_eq!(body["field"], json!(field));
+        assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn redeem_response_success_is_200_bare_machine_info_and_persists() {
+        let source = MachineStore::new();
+        let invite = source.add_at("alpha", &url_reach(), T0).unwrap();
+        let join = invite["join"].as_str().unwrap().to_owned();
+
+        let target = MachineStore::new();
+        let (status, body) = redeem_response_at(&target, &join, T0 + 1);
+        assert_eq!(status, 200);
+        assert_eq!(keys(&body), BTreeSet::from(["id", "status"]));
+        assert_eq!(body["id"], "alpha");
+        assert_eq!(body["status"]["type"], "online");
+        assert_eq!(body, target.get("alpha").unwrap());
+        assert_eq!(target.list(), vec![body]);
+
+        // Wall-clock wrapper redeems a just-minted join on another store.
+        let other = MachineStore::new();
+        let (status, body) = invite_response(&other, "beta", &url_reach());
+        assert_eq!(status, 200);
+        let third = MachineStore::new();
+        let (status, body) = redeem_response(&third, body["join"].as_str().unwrap());
+        assert_eq!(status, 200);
+        assert_eq!(body["id"], "beta");
+        assert!(third.get("beta").is_some());
+    }
+
+    #[test]
+    fn redeem_response_malformed_is_400_and_leaves_store_unchanged() {
+        let source = MachineStore::new();
+        let invite = source.add_at("alpha", &url_reach(), T0).unwrap();
+        let join = invite["join"].as_str().unwrap();
+        let payload = join.strip_prefix("ocjoin_").unwrap();
+
+        let cases = [
+            String::new(),
+            "ocjoin_".to_owned(),
+            "ocjoin_!!!".to_owned(),
+            payload.to_owned(),
+            format!("ocjoin_{payload}!"),
+        ];
+        for case in &cases {
+            let target = MachineStore::new();
+            let (status, body) = redeem_response_at(&target, case, T0 + 1);
+            assert_eq!(status, 400, "join {case:?}");
+            assert_invalid_request(&body, ERR_MALFORMED_JOIN, "join");
+            assert_eq!(body["message"], "join is not a valid machine invite");
+            assert!(target.list().is_empty(), "store unchanged for {case:?}");
+        }
+    }
+
+    #[test]
+    fn redeem_response_expired_is_400_kind_expired_join_not_410() {
+        // Spec evidence pinned by this test: openapi.json declares no
+        // machine/join path and no 410 anywhere, so expiry maps to the
+        // spec's machine-op client-error status (400), kind-distinguished.
+        let source = MachineStore::new();
+        let invite = source.add_at("alpha", &url_reach(), T0).unwrap();
+        let join = invite["join"].as_str().unwrap().to_owned();
+        let expires = T0 + INVITE_TTL_MS;
+
+        assert_eq!(redeem_response_at(&MachineStore::new(), &join, expires - 1).0, 200);
+        for now in [expires, expires + 1] {
+            let target = MachineStore::new();
+            let (status, body) = redeem_response_at(&target, &join, now);
+            assert_eq!(status, 400, "now {now}");
+            assert_ne!(status, 410, "now {now}");
+            assert_invalid_request(&body, ERR_EXPIRED_JOIN, "join");
+            assert!(target.list().is_empty(), "store unchanged at {now}");
+            assert_eq!(target.get_entry("alpha"), None);
+        }
+    }
+
+    #[test]
+    fn invite_response_success_is_200_bare_machine_invite_and_persists() {
+        let store = MachineStore::new();
+        let (status, body) = invite_response_at(&store, "alpha", &url_reach(), T0);
+        assert_eq!(status, 200);
+        assert_eq!(keys(&body), BTreeSet::from(["expires", "join", "name", "reach"]));
+        assert_eq!(body["name"], "alpha");
+        assert!(body["join"].as_str().unwrap().starts_with("ocjoin_"));
+        assert_eq!(body["expires"], json!(T0 + INVITE_TTL_MS));
+        assert_eq!(body["reach"], json!(url_reach()));
+        assert!(store.get("alpha").is_some());
+
+        // Same inputs at the same instant mint the identical invite.
+        let fresh = MachineStore::new();
+        assert_eq!(invite_response_at(&fresh, "alpha", &url_reach(), T0), (200, body.clone()));
+        assert_eq!(fresh.add_at("alpha", &url_reach(), T0).unwrap(), body);
+
+        // Wall-clock wrapper.
+        let (status, body) = invite_response(&MachineStore::new(), "beta", &url_reach());
+        assert_eq!(status, 200);
+        assert_eq!(body["name"], "beta");
+    }
+
+    #[test]
+    fn invite_response_errors_are_400_with_kinds_and_leave_store_unchanged() {
+        for name in ["local", "Bad Name", "a"] {
+            let store = MachineStore::new();
+            let (status, body) = invite_response_at(&store, name, &url_reach(), T0);
+            assert_eq!(status, 400, "name {name:?}");
+            assert_invalid_request(&body, ERR_INVALID_NAME, "name");
+            assert_eq!(
+                body["message"],
+                format!(
+                    "\"{name}\" is not a machine name. Use lowercase letters, digits and hyphens, starting with a letter, 2 to 63 characters, and not \"local\"."
+                )
+            );
+            assert!(store.list().is_empty(), "store unchanged for {name:?}");
+        }
+
+        let store = MachineStore::new();
+        let (status, body) = invite_response_at(&store, "alpha", &[json!({"type": "iroh"})], T0);
+        assert_eq!(status, 400);
+        assert_invalid_request(&body, ERR_INVALID_REACH, "reach");
+        assert!(store.list().is_empty());
+
+        let huge_reach = vec![json!({"type": "url", "url": format!("ws://{}", "x".repeat(5000))})];
+        let (status, body) = invite_response_at(&store, "alpha", &huge_reach, T0);
+        assert_eq!(status, 400);
+        assert_invalid_request(&body, ERR_JOIN_TOO_LONG, "reach");
+        assert!(store.list().is_empty());
+    }
+}

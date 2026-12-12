@@ -471,3 +471,152 @@ mod tests {
         assert!(!store.validate_token(&token));
     }
 }
+
+/// Constant-time-ish equality for token strings: compares `a` and `b`
+/// byte by byte over `max(a.len(), b.len())` iterations with no early
+/// exit on a length mismatch or on the first differing byte, folding
+/// every XOR into an accumulator. Out-of-range bytes read as `0`, so
+/// a length difference is captured both by the initial
+/// `a.len() ^ b.len()` seed and by the padded tail bytes.
+///
+/// This is *pure equality*: `tokens_match("", "")` is `true`. Callers
+/// that authenticate a presented credential should reject an empty
+/// presented token first ([`verify`] does). Runtime still scales with
+/// the longer input (padding to a fixed length would be needed to hide
+/// even that), and the compiler/CPU may vary timing — for a hard
+/// guarantee use a vetted constant-time crate (e.g. `subtle`) behind
+/// this same signature.
+#[must_use]
+pub fn tokens_match(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    let mut diff: usize = a_bytes.len() ^ b_bytes.len();
+    for i in 0..a_bytes.len().max(b_bytes.len()) {
+        let x = a_bytes.get(i).copied().unwrap_or(0);
+        let y = b_bytes.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff);
+    diff == 0
+}
+
+/// Whether `pairing_token` matches any of `candidates`, compared with
+/// [`tokens_match`] over *every* candidate (no early exit on a match,
+/// so timing does not reveal which candidate matched).
+///
+/// An empty `pairing_token` never verifies, even if `candidates`
+/// contains an empty string; an empty `candidates` slice never
+/// verifies either.
+#[must_use]
+pub fn verify(pairing_token: &str, candidates: &[String]) -> bool {
+    if pairing_token.is_empty() {
+        return false;
+    }
+    let mut matched = false;
+    for candidate in candidates {
+        matched |= tokens_match(pairing_token, candidate);
+    }
+    matched
+}
+
+/// Safe-to-log prefix of `token`: its first 4 chars followed by `…`
+/// (e.g. `"abcd…"`). Tokens of 4 chars or fewer (including empty)
+/// collapse to a bare `"…"` so a short credential is never logged in
+/// full. Char-based, so multi-byte input cannot panic on a byte
+/// boundary. Never log the returned prefix together with enough
+/// context to reconstruct the token.
+///
+/// [`PairingStore`] tokens are 32 hex chars and codes are 6 digits,
+/// so real values always take the long-token branch.
+#[must_use]
+pub fn mask_token_prefix(token: &str) -> String {
+    let mut prefix = String::with_capacity(16);
+    let mut chars = token.chars();
+    for _ in 0..4 {
+        match chars.next() {
+            Some(c) => prefix.push(c),
+            None => return "…".to_owned(),
+        }
+    }
+    if chars.next().is_none() {
+        return "…".to_owned();
+    }
+    prefix.push('…');
+    prefix
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+
+    // Synthetic fixtures only — never real issued tokens/passwords.
+    const FAKE_A: &str = "fake-token-alpha-0001";
+    const FAKE_B: &str = "fake-token-bravo-0002";
+
+    #[test]
+    fn tokens_match_equal_and_unequal() {
+        assert!(tokens_match(FAKE_A, FAKE_A));
+        assert!(tokens_match("", ""));
+        assert!(!tokens_match(FAKE_A, FAKE_B));
+        // Differs only in the last byte.
+        assert!(!tokens_match("fake-token-0001", "fake-token-0002"));
+        // Differs only in the first byte.
+        assert!(!tokens_match("xake-token-0001", "fake-token-0001"));
+    }
+
+    #[test]
+    fn tokens_match_length_differences() {
+        assert!(!tokens_match(FAKE_A, ""));
+        assert!(!tokens_match("", FAKE_A));
+        // One is a strict prefix of the other.
+        assert!(!tokens_match("fake-token", "fake-token-"));
+        assert!(!tokens_match("fake-token-", "fake-token"));
+        assert!(!tokens_match(FAKE_A, &format!("{FAKE_A}0")));
+    }
+
+    #[test]
+    fn verify_matches_any_candidate() {
+        let candidates = vec![FAKE_A.to_owned(), FAKE_B.to_owned(), "other-fake".to_owned()];
+        assert!(verify(FAKE_A, &candidates));
+        assert!(verify(FAKE_B, &candidates));
+        assert!(verify("other-fake", &candidates));
+        assert!(!verify("fake-token-charlie-0003", &candidates));
+        // Prefix / suffix near-misses do not verify.
+        assert!(!verify("fake-token-alpha-000", &candidates));
+        assert!(!verify("fake-token-alpha-0001x", &candidates));
+    }
+
+    #[test]
+    fn verify_rejects_empty_and_no_candidates() {
+        assert!(!verify(FAKE_A, &[]));
+        assert!(!verify("", &[]));
+        // Empty presented token never matches, even an empty candidate.
+        assert!(!verify("", &[String::new()]));
+        assert!(!verify("", &[FAKE_A.to_owned()]));
+        assert!(!verify(FAKE_A, &[String::new()]));
+    }
+
+    #[test]
+    fn mask_token_prefix_long_token() {
+        assert_eq!(mask_token_prefix("abcdefghij"), "abcd…");
+        assert_eq!(mask_token_prefix(FAKE_A), "fake…");
+        let masked = mask_token_prefix(FAKE_A);
+        assert!(!masked.contains("token-alpha"));
+        assert_eq!(masked.chars().count(), 5);
+    }
+
+    #[test]
+    fn mask_token_prefix_short_and_empty() {
+        assert_eq!(mask_token_prefix(""), "…");
+        assert_eq!(mask_token_prefix("ab"), "…");
+        assert_eq!(mask_token_prefix("abcd"), "…");
+        assert_eq!(mask_token_prefix("abcde"), "abcd…");
+    }
+
+    #[test]
+    fn mask_token_prefix_unicode_no_panic() {
+        // Char-based (not byte slicing): multi-byte chars stay intact.
+        assert_eq!(mask_token_prefix("éééééx"), "éééé…");
+        assert_eq!(mask_token_prefix("éé"), "…");
+    }
+}

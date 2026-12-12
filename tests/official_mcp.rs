@@ -786,11 +786,12 @@ fn auth_connect_created_code_status_below_400() {
 /// 200/400/401/403 (see section header) — if the routes owner implements
 /// the spec error set, this expectation needs revisiting to that status.
 #[test]
-fn auth_connect_unknown_code_is_400() {
+fn auth_connect_unknown_code_is_401() {
     let server = start_server();
     let (status, body) = http_get(server.port, "/auth/connect/nope-unknown-code-round7");
-    // Spec (server.connect) enumerates 200/400/401/403 only — unknown code is a bad request, not 404.
-    assert_eq!(status, 400, "GET /auth/connect/nope-unknown-code-round7 body: {body}");
+    // Upstream handlers/server.ts: all redeem failures -> 401 UnauthorizedError
+    // "Pairing link expired or already used" (request-site.test.ts:63).
+    assert_eq!(status, 401, "GET /auth/connect/nope-unknown-code-round7 body: {body}");
 }
 
 // ---- Active (expected-red until subagent1 lands machine local subset in routes_misc) ----

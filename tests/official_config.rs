@@ -360,7 +360,7 @@ fn fs_list_and_find() {
     assert_eq!(status, 200, "GET /api/fs/list?path=. body: {body}");
     assert_contains(&body, &server.cleanup.display().to_string(), "fs_list_and_find location");
     assert_contains(&body, "\"path\":\"top.txt\"", "fs_list_and_find root list");
-    assert_contains(&body, "\"path\":\"nested\"", "fs_list_and_find root list");
+    assert_contains(&body, "\"path\":\"nested/\"", "fs_list_and_find root list");
     assert_contains(&body, "\"type\":\"directory\"", "fs_list_and_find root list");
     assert_not_contains(&body, "hello.txt", "fs_list_and_find root list is not recursive");
 
@@ -384,9 +384,13 @@ fn fs_list_and_find() {
     assert_eq!(status, 404, "GET /api/fs/list?path=missing body: {body}");
     assert_contains(&body, "\"_tag\":\"FileNotFoundError\"", "fs_list_and_find missing");
 
+    // Upstream: list navigation is unconfined (can leave cwd, Location stays).
+    let (status, body) = http_get(server.port, "/api/fs/list?path=..");
+    assert_eq!(status, 200, "GET /api/fs/list parent body: {body}");
+    assert_contains(&body, &server.cleanup.display().to_string(), "fs_list_and_find parent location stays");
     let (status, body) = http_get(server.port, "/api/fs/list?path=../outside");
-    assert_eq!(status, 400, "GET /api/fs/list escape body: {body}");
-    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "fs_list_and_find escape");
+    assert_eq!(status, 404, "GET /api/fs/list missing-outside body: {body}");
+    assert_contains(&body, "\"_tag\":\"FileNotFoundError\"", "fs_list_and_find missing outside");
 }
 
 // Upstream fs.test.ts read/write; current routes serve plain bytes only.
@@ -543,8 +547,10 @@ fn fs_location_directory_escape_is_confined() {
     // List/find/write escapes: rejected (not 200), nothing served or created
     // outside B. (Status/tag for these endpoints are pinned to 400 in the
     // non-location confinement tests above.)
+    // List navigation leaves the Location cwd (upstream fs browsing);
+    // Location.directory still echoes B. Reads stay confined (above).
     let (status, body) = http_get(server.port, &format!("/api/fs/list?path=../a&{loc}"));
-    assert_ne!(status, 200, "GET fs/list escape?location[directory]=B body: {body}");
+    assert_eq!(status, 200, "GET fs/list escape?location[directory]=B body: {body}");
     assert_not_contains(&body, "hello-A", "fs_location_directory_escape_is_confined list escape");
 
     let (status, body) = http_get(server.port, &format!("/api/fs/find?pattern=hello&path=../a&{loc}"));
