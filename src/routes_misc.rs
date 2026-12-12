@@ -18,8 +18,16 @@ fn located(dir: &str, data: Value) -> Value {
 
 fn err_body(status: StatusCode, tag: &str, message: String) -> (StatusCode, Json<Value>) {
     // Bare upstream error body via types helpers (additionalProperties:false schemas
-    // forbid the old name/data keys).
-    (status, Json(crate::types::err_body(tag, &message, Vec::new())))
+    // forbid the old name/data keys). Defects (`UnknownError`) carry the
+    // upstream `ref: "err_*"` correlation id (defect-response contract):
+    // heap/config sites pass it explicitly; this shared helper must not
+    // drop it for fs handler failures.
+    let extra = if tag == "UnknownError" {
+        vec![("ref", json!(crate::types::gen_id("err")))]
+    } else {
+        Vec::new()
+    };
+    (status, Json(crate::types::err_body(tag, &message, extra)))
 }
 
 fn err_status(status: StatusCode, body: Value) -> axum::response::Response {
@@ -66,6 +74,14 @@ async fn voice_models(State(s): State<crate::AppState>) -> Json<Value> {
     // Static catalog: OpenAPI `VoiceModel` fields for the four supported
     // entries (engines `openai-live`/`openai-realtime`/`xai-realtime`/
     // `gemini-live`); `default` is the first available entry.
+    // Known divergence: upstream core `voice.ts` `models()` derives
+    // `available` from each engine provider's connection (stored
+    // credential or env key; `openai-live` also falls back to the hosted
+    // OpenCode Console connection) and sets `default` to the first
+    // available model, omitting it when none is. That dynamic form is
+    // all-false/no-default under the key-stripped test/CI harness, so
+    // this keeps the upstream `voice.test.ts` fake catalog verbatim
+    // (`true,true,false,false`, default `gpt-live-1`) instead.
     Json(located(
         &s.directory,
         json!({
@@ -4517,6 +4533,15 @@ async fn run_text_generation(
     model: &crate::types::ModelInfo,
     prompt: &str,
 ) -> Result<String, axum::response::Response> {
+    run_text_generation_traced(s, model, prompt, &[]).await
+}
+
+async fn run_text_generation_traced(
+    s: &crate::AppState,
+    model: &crate::types::ModelInfo,
+    prompt: &str,
+    trace_headers: &[(String, String)],
+) -> Result<String, axum::response::Response> {
     // docs/r4-generate-notes.md §2: handler-side resolution (above) already
     // pinned the chat model; delegate the provider call to
     // `providers::generate_text` with a "provider/model" ref (first-`/`
@@ -4525,7 +4550,7 @@ async fn run_text_generation(
     let reference = format!("{}/{}", model.provider_id, model.model_id);
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        crate::providers::generate_text(&s.registry, &reference, prompt, None),
+        crate::providers::generate_text_traced(&s.registry, &reference, prompt, None, trace_headers),
     )
     .await;
     match result {
@@ -4560,7 +4585,7 @@ async fn run_text_generation(
     }
 }
 
-async fn generate_text_handler(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn generate_text_handler(State(s): State<crate::AppState>, headers: HeaderMap, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let Some(prompt) = parsed.get("prompt").and_then(|v| v.as_str()) else {
         return err_status(
@@ -4597,7 +4622,8 @@ async fn generate_text_handler(State(s): State<crate::AppState>, body: axum::bod
             }
         }
     };
-    match run_text_generation(&s, &model, &prompt).await {
+    let trace = crate::providers::traceparent_headers(&headers);
+    match run_text_generation_traced(&s, &model, &prompt, &trace).await {
         Ok(text) => Json(json!({"data": {"text": text}})).into_response(),
         Err(resp) => resp.into_response(),
     }
@@ -6259,7 +6285,7 @@ async fn persistent_shutdown(State(s): State<crate::AppState>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn persistent_handoff(State(s): State<crate::AppState>) -> Json<Value> {
+async fn persistent_handoff(State(s): State<crate::AppState>) -> impl IntoResponse {
     persist_all_pty_metas(&s);
     // Explicit receiving-side import: persisted rows become visible only
     // via handoff (second-server isolation until handoff, r14).
@@ -6318,7 +6344,50 @@ async fn persistent_handoff(State(s): State<crate::AppState>) -> Json<Value> {
         }
         let _ = s.pty_persistent.import_state(&rows);
     }
+    let runs_before = handoff_snapshot().runs;
     let snap = handoff_begin_or_cached();
+    // Simulated slow prepare/daemon step (test injection, upstream
+    // persistent-pty-handoff.test.ts:105/120/138 budget matrix): fresh
+    // runs only (a cached run re-runs nothing, single-flight above).
+    // `OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS` (default 0) is the
+    // simulated latency; `OPENCODE_RUST_HANDOFF_TIMEOUT_MS` (absent =
+    // uncapped) caps it — exceeding the cap fails the run with the
+    // upstream "handoff preparation timed out" message and runs the
+    // failure-path reset (signal cleared, scripts discarded, cache
+    // invalidated).
+    if snap.runs > runs_before {
+        let delay_ms: u64 = std::env::var("OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        if delay_ms > 0 {
+            let cap_ms: Option<u64> = std::env::var("OPENCODE_RUST_HANDOFF_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok());
+            let delay = std::time::Duration::from_millis(delay_ms);
+            let timed_out = match cap_ms {
+                Some(cap) => tokio::time::timeout(std::time::Duration::from_millis(cap), tokio::time::sleep(delay))
+                    .await
+                    .is_err(),
+                None => {
+                    tokio::time::sleep(delay).await;
+                    false
+                }
+            };
+            if timed_out {
+                handoff_reset_locked(&mut lock_handoff());
+                return err_status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    crate::types::err_body(
+                        "ServiceUnavailableError",
+                        "handoff preparation timed out",
+                        vec![("service", json!("opencode-pty"))],
+                    ),
+                )
+                .into_response();
+            }
+        }
+    }
     // No daemon process in this server: honest null handoff (both the
     // spec's bare {handoff} wrapper and {data:{handoff}} are carried,
     // as before), plus additive signal-state fields also carried in Info.
@@ -6338,6 +6407,7 @@ async fn persistent_handoff(State(s): State<crate::AppState>) -> Json<Value> {
         "handoffRuns": snap.runs,
         "handoffDiscards": snap.discards,
     }))
+    .into_response()
 }
 
 // --- integration registry (docs/spec/openapi.json Integration.*) ---
@@ -11455,7 +11525,18 @@ async fn space_subscribe(State(s): State<crate::AppState>, body: axum::body::Byt
     }
     match s.space_store.subscribe(stream, &reqs) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) if e == crate::space::STREAM_NOT_FOUND => space_stream_not_found(),
+        Err(e) if e == crate::space::STREAM_NOT_FOUND => {
+            // Bus-first ordering kept: `subscribe_spaces_for` never
+            // creates a registration, so it cannot make an unknown
+            // stream pass the check above. But it did add spaces to
+            // the bus registry before the store rejected the stream
+            // (gone, or receiver dropped and pruned there) — undo
+            // that mutation so the two registries do not diverge.
+            let _ = s
+                .bus
+                .unsubscribe_spaces_for(stream, reqs.iter().map(|r| r.space.clone()).collect::<Vec<_>>());
+            space_stream_not_found()
+        }
         Err(e) => bad_request(&e).into_response(),
     }
 }

@@ -664,6 +664,21 @@ pub async fn generate_text(
     prompt: &str,
     system: Option<&str>,
 ) -> Result<(String, Value), GenerateError> {
+    generate_text_traced(registry, model_ref, prompt, system, &[]).await
+}
+
+/// [`generate_text`] with inbound trace-context pairs (see
+/// [`traceparent_headers`]) echoed on the outbound provider request
+/// via `Provider::stream_chat`. HTTP handlers that received
+/// `traceparent`/`tracestate` call this; all other semantics are
+/// identical to [`generate_text`].
+pub async fn generate_text_traced(
+    registry: &Registry,
+    model_ref: &str,
+    prompt: &str,
+    system: Option<&str>,
+    trace_headers: &[(String, String)],
+) -> Result<(String, Value), GenerateError> {
     let model_ref = model_ref.trim();
     let Some((provider_id, model_id)) = model_ref.split_once('/') else {
         return Err(GenerateError::NoModel);
@@ -691,7 +706,7 @@ pub async fn generate_text(
     }
     messages.push(ChatMessage::text("user", prompt.to_owned()));
     let mut stream = provider
-        .stream_chat(&model, &messages, &[], "generate")
+        .stream_chat(&model, &messages, &[], "generate", trace_headers)
         .await
         .map_err(|e| provider_error(e.to_string()))?;
     use futures_util::StreamExt;
@@ -877,6 +892,7 @@ mod tests {
         events: Vec<StreamEvent>,
         stream_err: bool,
         seen: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        seen_trace: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     }
 
     impl Provider for FakeProvider {
@@ -890,7 +906,11 @@ mod tests {
             messages: &'a [ChatMessage],
             _tools: &'a [ToolDef],
             _session_id: &'a str,
+            trace_headers: &'a [(String, String)],
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
+            if let Ok(mut seen_trace) = self.seen_trace.lock() {
+                seen_trace.extend(trace_headers.iter().cloned());
+            }
             if let Ok(mut seen) = self.seen.lock() {
                 for message in messages {
                     seen.push((
@@ -931,19 +951,28 @@ mod tests {
         }
     }
 
-    fn fake_registry(events: Vec<StreamEvent>, stream_err: bool) -> (Registry, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    fn fake_registry(
+        events: Vec<StreamEvent>,
+        stream_err: bool,
+    ) -> (
+        Registry,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_trace = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = FakeProvider {
             events,
             stream_err,
             seen: Arc::clone(&seen),
+            seen_trace: Arc::clone(&seen_trace),
         };
         let registry = Registry {
             providers: vec![Arc::new(provider)],
             infos: vec![],
             models: std::sync::RwLock::new(vec![fake_model()]),
         };
-        (registry, seen)
+        (registry, seen, seen_trace)
     }
 
     #[tokio::test]
@@ -951,7 +980,7 @@ mod tests {
         // `Done` precedes `Usage` here on purpose: real
         // OpenAI-compatible streams send the finish chunk before the
         // final usage chunk, and `generate_text` drains to stream end.
-        let (registry, seen) = fake_registry(
+        let (registry, seen, seen_trace) = fake_registry(
             vec![
                 StreamEvent::TextDelta("Hel".into()),
                 StreamEvent::ReasoningDelta("secret reasoning".into()),
@@ -978,11 +1007,13 @@ mod tests {
                 ("user".to_string(), "Say hi".to_string()),
             ]
         );
+        // Plain `generate_text` sends no trace context.
+        assert!(seen_trace.lock().expect("trace lock").is_empty());
     }
 
     #[tokio::test]
     async fn generate_text_unknown_model_is_model_not_found() {
-        let (registry, _) = fake_registry(vec![], false);
+        let (registry, _, _) = fake_registry(vec![], false);
 
         // Remainder after the first `/` is the model id, slashes included.
         assert_eq!(
@@ -1003,7 +1034,7 @@ mod tests {
 
     #[tokio::test]
     async fn generate_text_empty_ref_is_no_model() {
-        let (registry, _) = fake_registry(vec![], false);
+        let (registry, _, _) = fake_registry(vec![], false);
         for model_ref in ["", "   ", "noslash", "fake/", "/anthropic/claude-test"] {
             assert_eq!(
                 generate_text(&registry, model_ref, "hi", None).await,
@@ -1015,7 +1046,7 @@ mod tests {
 
     #[tokio::test]
     async fn generate_text_stream_error_is_provider_error() {
-        let (registry, _) = fake_registry(vec![], true);
+        let (registry, _, _) = fake_registry(vec![], true);
         let err = generate_text(&registry, "fake/anthropic/claude-test", "hi", None)
             .await
             .expect_err("stream error surfaces");
@@ -1026,6 +1057,25 @@ mod tests {
                 message: "boom".into(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn generate_text_traced_forwards_trace_headers() {
+        let (registry, _seen, seen_trace) = fake_registry(vec![StreamEvent::TextDelta("ok".into())], false);
+        let trace = vec![
+            (
+                "traceparent".to_string(),
+                "00-11111111111111111111111111111111-2222222222222222-01".to_string(),
+            ),
+            ("tracestate".to_string(), "vendor=value".to_string()),
+        ];
+
+        let (text, _usage) = generate_text_traced(&registry, "fake/anthropic/claude-test", "hi", None, &trace)
+            .await
+            .expect("generate_text_traced succeeds");
+
+        assert_eq!(text, "ok");
+        assert_eq!(*seen_trace.lock().expect("trace lock"), trace);
     }
 }
 
@@ -2284,6 +2334,7 @@ mod decisions_tests {
             messages: &'a [ChatMessage],
             _tools: &'a [ToolDef],
             _session_id: &'a str,
+            _trace_headers: &'a [(String, String)],
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
             if let Ok(mut seen) = self.seen.lock() {
                 for message in messages {
@@ -3610,11 +3661,11 @@ mod generate_usage_wire_tests {
 // `tests/official_experimental.rs::request_tracing_ignored`), so the
 // wire-feasible subset is propagation: echo an inbound trace context
 // on outbound provider requests so the downstream provider sees the
-// same trace. This helper is ready but NOT yet called —
-// `Provider::stream_chat` (`src/types.rs:59-65`) carries no incoming
-// headers, so the `go.rs`/`openrouter.rs` call sites need that
-// threading first (the main agent owns those patches; call sites must
-// deduplicate against `model.headers`, e.g. Go's `push_header`).
+// same trace. Threading: HTTP handlers compute these pairs and pass
+// them through `Provider::stream_chat`'s `trace_headers` param (via
+// `Engine::run_prompt_with_trace` / `generate_text_traced`); the
+// `go.rs`/`openrouter.rs` impls deduplicate against `model.headers`
+// (Go replaces via `push_header`; OpenRouter skips the trace pair).
 // Semantics: fixed output order `traceparent` then `tracestate`;
 // first value only (W3C forbids multiple `traceparent` headers);
 // values trimmed; absent/blank/non-visible-ASCII values dropped;

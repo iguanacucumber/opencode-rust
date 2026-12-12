@@ -23,25 +23,25 @@ Env: `OPENCODE_RUST_PORT`, `OPENCODE_RUST_HOST` (default 127.0.0.1), `OPENCODE_R
 ## Official test suite pass rate
 
 <!-- OFFICIAL-TESTS:START -->
-### Official test suite pass rate: **100.0%** (233/233 active tests pass, 24 pending)
+### Official test suite pass rate: **100.0%** (239/239 active tests pass, 18 pending)
 
 _Auto-updated by CI (`official-tests` workflow) on 2026-12-12. Suites port upstream `packages/server/test` (v2.5.1) black-box; real upstream `bun test` A-class results are in `docs/upstream-shim.md`._
 
 | Suite | Pass | Fail | Pending |
 |---|---:|---:|---:|
 | official_config | 15 | 0 | 0 |
-| official_events | 39 | 0 | 9 |
+| official_events | 41 | 0 | 7 |
 | official_experimental | 16 | 0 | 6 |
 | official_mcp | 31 | 0 | 3 |
 | official_providers | 8 | 0 | 0 |
-| official_pty | 47 | 0 | 5 |
-| official_r10 | 3 | 0 | 0 |
+| official_pty | 50 | 0 | 2 |
 | official_r10b | 4 | 0 | 0 |
 | official_r10c | 2 | 0 | 0 |
-| official_security | 21 | 0 | 1 |
-| official_session | 10 | 0 | 0 |
+| official_r10 | 3 | 0 | 0 |
+| official_security | 22 | 0 | 0 |
 | official_session2 | 37 | 0 | 0 |
-| **Total** | **233** | **0** | **24** |
+| official_session | 10 | 0 | 0 |
+| **Total** | **239** | **0** | **18** |
 <!-- OFFICIAL-TESTS:END -->
 
 ## License

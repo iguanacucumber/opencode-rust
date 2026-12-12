@@ -129,6 +129,50 @@ fn start_server_with_db(directory: PathBuf, db_path: PathBuf) -> Server {
     server
 }
 
+/// Spawn variant setting both handoff-simulation envs on the child:
+/// `OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS` = simulated prepare latency,
+/// `OPENCODE_RUST_HANDOFF_TIMEOUT_MS` = cap (`None` removes it = uncapped,
+/// the upstream `timeout: null` leg). Explicit remove guards against a
+/// stray inherited value from the test-runner environment.
+fn start_server_with_handoff_env(delay_ms: &str, timeout_ms: Option<&str>) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for official-pty server");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}.db"));
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
+    command
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS", delay_ms)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match timeout_ms {
+        Some(cap) => {
+            command.env("OPENCODE_RUST_HANDOFF_TIMEOUT_MS", cap);
+        }
+        None => {
+            command.env_remove("OPENCODE_RUST_HANDOFF_TIMEOUT_MS");
+        }
+    }
+    let child = command.spawn().expect("spawn opencode-rust binary");
+
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        keep_db: false,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
 fn extract_pty_id(body: &str) -> String {
     extract_field(body, "id")
 }
@@ -2456,40 +2500,118 @@ fn handoff_keeps_scripts_saved_by_successful_handoff() {
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:105 — explicit timeout caps a
-/// hanging daemon handoff and clears the signal. Structural: there is
-/// no daemon call to hang and no timeout parameter applied by the stub.
+/// hanging daemon handoff and clears the signal. Adapted body: the
+/// simulated prepare delay (`OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS`)
+/// stands in for the hanging daemon and the env timeout is the explicit
+/// cap. Upstream pins the rejection message ("handoff preparation
+/// timed out") and the cleared signal in-process; the HTTP status is
+/// not pinned upstream, so the spec's 503 `ServiceUnavailableError`
+/// shape for this op is asserted here.
 #[test]
-#[ignore = "no daemon call to hang: POST handoff answers immediate {handoff:null} (no-daemon success), timeout is handler config not a wire input, no 'handoff preparation timed out' failure (persistent-pty-handoff.test.ts:105)"]
 fn handoff_caps_slow_daemon_and_clears_signal_on_timeout() {
-    panic!(
-        "no daemon call to hang: POST handoff answers immediate {{handoff:null}} (no-daemon success), timeout is handler config not a wire input, no 'handoff preparation timed out' failure (persistent-pty-handoff.test.ts:105)"
+    let server = start_server_with_handoff_env("5000", Some("100"));
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let started = Instant::now();
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    let elapsed = started.elapsed();
+    assert_eq!(status, 503, "POST {handoff_path} (capped) body: {body}");
+    assert_contains(&body, "\"_tag\":\"ServiceUnavailableError\"", "timeout error _tag");
+    assert_contains(
+        &body,
+        "\"message\":\"handoff preparation timed out\"",
+        "timeout error message (upstream :105)",
     );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "explicit cap must cut the 5s simulated hang short, elapsed {elapsed:?}, body: {body}"
+    );
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after timeout body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":false", "signal cleared on timeout");
+    assert_contains(&body, "\"handoffDiscards\":1", "failure-path reset discarded once");
+    assert_contains(&body, "\"handoffRuns\":1", "capped run counted once");
+    assert_contains(&body, "\"savedScripts\":[]", "saved scripts empty after reset");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:120 — `timeout: null` leaves a
 /// slow daemon handoff uncapped when no Code Mode budget applies.
-/// Structural: no daemon call and no CodeMode budget/prepare step exist
-/// behind the stub to leave uncapped.
+/// Adapted body: absent `OPENCODE_RUST_HANDOFF_TIMEOUT_MS` is the
+/// `timeout: null` leg, so the simulated slow prepare runs to
+/// completion — success after the full delay, signal active, nothing
+/// discarded.
 #[test]
-#[ignore = "no slow/capped daemon pair: no-daemon handoff returns immediately, timeout:null is handler config not a wire input (persistent-pty-handoff.test.ts:120)"]
 fn handoff_leaves_slow_daemon_uncapped_without_code_mode_budget() {
-    panic!("no daemon call or CodeMode budget in null handoff stub (persistent-pty-handoff.test.ts:120)");
+    let server = start_server_with_handoff_env("800", None);
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let started = Instant::now();
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "POST {handoff_path} (uncapped) body: {body}");
+    assert_contains(&body, "\"handoff\":null", "uncapped slow handoff completes (no daemon)");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active after uncapped success");
+    assert_contains(&body, "\"handoffDiscards\":0", "nothing discarded on uncapped success");
+    assert!(
+        elapsed >= Duration::from_millis(700),
+        "uncapped handoff must wait out the 800ms simulated hang, elapsed {elapsed:?}, body: {body}"
+    );
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after uncapped handoff body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":true", "info signal still active");
+    assert_contains(&body, "\"handoffDiscards\":0", "info discards still zero");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:138 — no prepared scripts means
-/// no cap, even past the default budget. Structural: no prepared-script
-/// notion and no daemon call exist behind the stub.
+/// no cap, even past the default budget. Adapted body: this server has
+/// no Code Mode store, so `savedScripts` is always empty (the
+/// no-scripts leg), and the absent env timeout means no cap is applied
+/// by default — the slow prepare completes uncapped. Divergence: the
+/// upstream default-budget-vs-no-scripts distinction collapses here,
+/// since no default cap exists without a scripts signal (the default
+/// cap with scripts, :157, stays ignored).
 #[test]
-#[ignore = "no prepare hook reporting scripts=false and no slow daemon to leave uncapped: no-daemon handoff returns immediately (persistent-pty-handoff.test.ts:138)"]
 fn handoff_leaves_slow_daemon_uncapped_when_no_scripts_prepared() {
-    panic!("no prepared scripts or daemon call in null handoff stub (persistent-pty-handoff.test.ts:138)");
+    let server = start_server_with_handoff_env("800", None);
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let started = Instant::now();
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "POST {handoff_path} (no scripts, uncapped) body: {body}");
+    assert_contains(&body, "\"handoff\":null", "no-scripts slow handoff completes uncapped");
+    assert_contains(&body, "\"savedScripts\":[]", "no scripts prepared (no Code Mode store)");
+    assert_contains(&body, "\"handoffInFlight\":true", "signal active after uncapped success");
+    assert_contains(&body, "\"handoffDiscards\":0", "nothing discarded on uncapped success");
+    assert!(
+        elapsed >= Duration::from_millis(700),
+        "no-scripts handoff must not be capped by any default budget, elapsed {elapsed:?}, body: {body}"
+    );
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after no-scripts handoff body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":true", "info signal still active");
+    assert_contains(&body, "\"savedScripts\":[]", "info saved scripts still empty");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:157 — default cap applies once
-/// Code Mode prepared scripts. Structural: no CodeMode prepare step or
-/// default handoff budget exists behind the stub.
+/// Code Mode prepared scripts. Kept ignored: the env delay/cap above
+/// simulate an explicit timeout, but triggering the *default* cap needs
+/// a prepared-scripts signal (`scripts > 0`) from a CodeMode store,
+/// which does not exist here (`savedScripts` is always empty).
 #[test]
-#[ignore = "no CodeMode prepare hook reporting scripts=true and no slow daemon to cap by default: no-daemon handoff returns immediately (persistent-pty-handoff.test.ts:157)"]
+#[ignore = "no CodeMode prepare hook reporting scripts>0 to trigger the default cap (savedScripts always [] here); env explicit cap does not simulate the default-budget leg (persistent-pty-handoff.test.ts:157)"]
 fn handoff_caps_by_default_when_code_mode_prepared_scripts() {
     panic!("no CodeMode prepare step or default budget in null handoff stub (persistent-pty-handoff.test.ts:157)");
 }

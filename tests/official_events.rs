@@ -1262,8 +1262,23 @@ fn event_initial_server_connected_frame() {
     );
 }
 
+/// TS-internal. Upstream `event-feed.test.ts:47-69`: a counting
+/// `encode` injected via `EventFeed.make(source.observe, {encode})`
+/// (`:51-56`) asserts `encodes == 1` (`:68`) for two subscribers.
+/// Mechanism: `event-feed.ts:72-91` publish loop lazily encodes once
+/// (`encoded ??=`, `:77`) and offers the same string to each matching
+/// subscriber. Rust broadcasts `Value` (`src/events.rs` `EventBus`
+/// tx/rx) and each SSE connection encodes its own copy (`src/main.rs`
+/// `event_stream`: `json_data(v)` per recipient), so both subscribers
+/// receive byte-identical frames (`event_sse_delivers_to_multiple_subscribers`)
+/// whether encoding happened once or N times — the count is nowhere on
+/// the wire and no route/query/header injects an encoder or reads a
+/// counter. Missing trigger: the in-process
+/// `EventFeed.make(..., {encode})` injection (`event-feed.ts:47-56`)
+/// has no HTTP counterpart; a frame-equality flip would fake-pass a
+/// property Rust does not implement.
 #[test]
-#[ignore = "pending: EventFeed encode-once counter is internal (encodes==1), not black-box observable; upstream event-feed.test.ts"]
+#[ignore = "pending: TS-internal — upstream injected encode counter encodes==1 (event-feed.test.ts:47-69; event-feed.ts:72-91 lazy once), no wire counter/hook; Rust encodes per connection"]
 fn event_encode_once_per_publish() {
     todo!("pending: internal EventFeed encode-once semantics; upstream event-feed.test.ts")
 }
@@ -1586,27 +1601,118 @@ fn event_global_credential_event_delivered() {
     );
 }
 
-/// TS-internal. Upstream `event-feed.test.ts:162-174`: `capacity: 1`
-/// injected via `EventFeed.make` options, `Bus.ephemeral`
-/// `test.internal` events (`:11`) published through stub source
-/// (`makeSource`, `:27-39`); `event-feed.ts:73` drops
-/// non-`isOpenCodeEvent` before queue offer. Rust `EventBus` carries
-/// only public V2 envelopes — no HTTP route publishes ephemeral/
-/// internal events or sets capacity 1. No wire trigger.
+/// Wire analogue ACTIVE. Upstream `event-feed.test.ts:162-174`:
+/// `capacity: 1` injected via `EventFeed.make` options, ephemeral
+/// `test.internal` events (`Bus.ephemeral`, `:11,20-25`) published
+/// through stub source (`makeSource`, `:27-39`); `event-feed.ts:73`
+/// drops non-`isOpenCodeEvent` before queue offer (`:66-90`), so two
+/// internal publishes never fill the cap-1 queue and the following
+/// public event is delivered intact. No Rust route publishes
+/// ephemeral/internal events (the bus carries only public V2
+/// envelopes), so the wire-available pre-offer exclusion is the
+/// `?types=` subscriber filter — upstream's adjacent drop in the same
+/// publish loop (`event-feed.ts:76` `continue` before offer; filter
+/// set stored at subscribe, `:103`). Rust mirror: `main.rs`
+/// `event_stream` discards non-matching bus `Value`s after broadcast
+/// recv (`event_matches_filter`, no socket write), so the
+/// per-connection task keeps polling the 4096 ring
+/// (`events::SUBSCRIBER_CAPACITY`) while the client does not read.
+/// Scaled trigger (probe-verified vs the existing binary, two passes
+/// of 5200 sequential posts, ~50s each): a
+/// `?types=credential.switched` subscriber that never reads during a
+/// 5200-`session.created` flood (>4096) must still receive the next
+/// `credential.switched` sentinel — twice, proving the stream stayed
+/// open — with no `session.created` leaked. Caveat: sequential HTTP
+/// posts bound the publish rate far below the discard loop (4096-ring
+/// cushion), so determinism is rate-based, as in
+/// `event_lag_overflow_fails_only_slow_subscriber`; this pins the
+/// observable drop-before-capacity outcome for the filter exclusion,
+/// not a pre-ring drop for concurrent bursts.
 #[test]
-#[ignore = "pending: TS-internal — upstream capacity/ephemeral injection (event-feed.test.ts:162-174), no HTTP trigger"]
 fn event_internal_events_do_not_consume_capacity() {
-    todo!("pending: TS-internal capacity filtering; upstream event-feed.test.ts:162-174")
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event?types=credential.switched");
+    let seed = conn.read_frame(Duration::from_secs(3));
+    assert_contains(&seed, "\"type\":\"server.connected\"", "initial frame exempt from types filter");
+
+    // Flood 5200 filtered-out publishes (> 4096 ring capacity) while
+    // this subscriber never reads: dropped-before-delivery events must
+    // not lag/disconnect it. No concurrent reader needed — the server
+    // task discards filtered events without touching the socket.
+    const FLOOD: usize = 5200;
+    for _ in 0..FLOOD {
+        let _ = create_session(server.port);
+    }
+
+    // Two sentinels: the first proves the post-flood matching event is
+    // delivered, the second proves the stream stayed open.
+    let mut seen = String::new();
+    for integration_id in ["sentinel-capacity", "sentinel-capacity-2"] {
+        let resp = post_json(
+            server.port,
+            "/api/credential",
+            &format!(r#"{{"integrationID":"{integration_id}","value":"sk-s","activate":true}}"#),
+        );
+        assert_eq!(resp.status, 200, "capacity sentinel credential body: {}", resp.body);
+        let credential_id = field_str(&resp.body, "\"id\":\"");
+        assert!(!credential_id.is_empty(), "capacity sentinel credential id non-empty");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out (5s) waiting for {integration_id} sentinel; frames seen: {seen}"
+            );
+            match conn.try_read_frame(remaining) {
+                Some(frame) => {
+                    let hit = frame.contains("\"type\":\"credential.switched\"")
+                        && frame.contains(&format!("\"credentialID\":\"{credential_id}\""));
+                    seen.push_str(&frame);
+                    seen.push('\n');
+                    if hit {
+                        break frame;
+                    }
+                }
+                None => {}
+            }
+        };
+        assert_contains(
+            &frame,
+            &format!("\"integrationID\":\"{integration_id}\""),
+            "capacity sentinel integrationID",
+        );
+    }
+    assert!(
+        !seen.contains("\"type\":\"session.created\""),
+        "filtered subscriber must not receive flooded session.created events; frames seen: {seen}"
+    );
 }
 
 /// TS-internal. Upstream `event-feed.test.ts:176-200`: injected
-/// `encode` throws on `evt_bad`; `event-feed.ts:77-86` fails current
-/// subscribers with `EncodingError`, later subscribers recover. Rust
-/// `encode_event` (`src/events.rs`) is `serde_json::to_string(&Value)`
-/// with `"{}"` fallback — a JSON-wire `Value` cannot be unencodable
-/// (no cyclic refs), and no HTTP trigger injects a failing encoder.
+/// `encode` throws only on `evt_bad` (`:180-183`); `event-feed.ts:77-90`
+/// maps the throw to `EncodingError` (`:15-19`) and fails ALL current
+/// subscribers (`fail`, `:59-64`), then publish returns — later
+/// subscribers recover (`:191-198`, `evt_good`). The obvious wire
+/// candidate does not exist in Rust (probe vs existing binary):
+/// `POST /api/session` with raw invalid-UTF-8 bytes in the `title`
+/// string, and with a lone-surrogate `\ud800` escape, both get a 400
+/// parse rejection pre-handler (axum `Json<Value>` extractor;
+/// `title: Option<String>` in `src/main.rs` `create_session`), publish
+/// nothing, and a subsequent valid session still delivers
+/// `session.created` to the pre-connected subscriber — no disconnect,
+/// no recovery leg to observe. Deeper cause: Rust bus `Value`s are
+/// acyclic trees of valid-UTF-8 strings (`serde_json::to_string` of a
+/// `Value` cannot produce the upstream failure), and both encode sites
+/// swallow errors into a `{}` frame instead of failing streams
+/// (`src/events.rs` `encode_event` fallback; `src/main.rs`
+/// `event_stream` `json_data(v).unwrap_or_else(|_| data("{}"))`).
+/// Missing trigger: a wire-injectable throwing encoder or unencodable
+/// payload — upstream's cyclic payload exists only via the in-process
+/// `Extension.send` test (`event-feed.test.ts:217-221`; encode-drop
+/// `event-feed.ts:112-121`), with no HTTP encoder hook in Rust.
 #[test]
-#[ignore = "pending: TS-internal — upstream injected throwing encoder (event-feed.test.ts:176-200), no HTTP trigger"]
+#[ignore = "pending: TS-internal — upstream injected throwing encoder on evt_bad (event-feed.test.ts:176-200; event-feed.ts:77-90), no wire trigger; invalid-UTF8 title probes 400 pre-handler vs binary"]
 fn event_encoding_failure_disconnects_then_recovers() {
     todo!("pending: TS-internal encoding-failure disconnect/recovery; upstream event-feed.test.ts:176-200")
 }
@@ -1675,13 +1781,21 @@ fn session_log_streams_stored_session_created_then_log_synced() {
 /// `HttpApi` app (`:15-38`) whose handler is
 /// `Stream.make(synced).concat(Stream.die(...))` (`:24-25`) — never
 /// the real server handler (`handlers/session.ts:671-678`, which
-/// 404s unknown sessions pre-stream). Rust `session_log`
-/// (`routes_misc.rs`) is stored-only SSE from `Db` events: no
-/// mid-stream failure is injectable over HTTP, and vs the existing
-/// binary `ses_test` yields 404 JSON (first assertion below fails on
-/// content-type). Fake-app injection, no wire trigger.
+/// 404s unknown sessions pre-stream via `missingSession` and only
+/// then streams `Stream.orDie`, `:677`). Rust `session_log`
+/// (`routes_misc.rs`) can emit neither leg of that fake stream:
+/// unknown sessions return 404 `SessionNotFoundError` JSON
+/// pre-stream, and known sessions get a success-only stored-events
+/// body terminated by `log.synced` — probe vs the existing binary
+/// confirms `ses_test` -> 404 `application/json` (first assertion
+/// below fails on content-type) and a known session -> stored frames
+/// + `log.synced` with no failure event. DB read errors are swallowed
+/// (`src/session.rs` log reader breaks on `Err`), so no mid-stream
+/// die is injectable over HTTP either. Missing trigger: an injectable
+/// mid-stream failure in the log reader — fake-app `Stream.die`
+/// injection (`sse-failure.test.ts:24-25`) has no Rust wire counterpart.
 #[test]
-#[ignore = "pending: TS-internal — upstream fake HttpApi Stream.die injection (sse-failure.test.ts:15-49), no wire trigger"]
+#[ignore = "pending: TS-internal — upstream fake HttpApi Stream.die injection (sse-failure.test.ts:15-49), no wire trigger; Rust session_log is 404-pre-stream/stored-only"]
 fn session_log_failure_uses_reserved_failure_event() {
     let server = start_server();
     let mut conn = connect_sse(server.port, "/api/experimental/session/ses_test/log");
@@ -1698,12 +1812,20 @@ fn session_log_failure_uses_reserved_failure_event() {
 }
 
 /// TS-internal. Upstream `sse-failure.test.ts:51-71`: generated
-/// Effect client (`OpenCode.make`, `@opencode/client/effect`) over a
-/// mock `HttpClient` wrapping the same fake handler; asserts
-/// `Cause.hasDies` + defect message. Rust std black-box client has
-/// no Effect `Cause` semantics: client-internal, no wire trigger.
+/// Effect client (`OpenCode.make`, `@opencode/client/effect`, `:60-63`)
+/// over a mock `HttpClient` (`:53-57`) wrapping the same fake
+/// `Stream.die` handler as the reserved-failure test above; asserts
+/// the received `log.synced` item (`:66`) plus `Cause.hasDies`
+/// (`:67`) with squash message `"log reader failed"` (`:69`). Rust
+/// has neither half on the wire path: the harness client is std
+/// `TcpStream` (`SseConn` above) with no Effect `Cause`/`Exit`
+/// semantics, and the Rust server never emits the reserved failure
+/// event for `session.log` (see `session_log_failure_uses_reserved_failure_event`).
+/// Missing trigger: a Rust generated-Effect client plus a server-side
+/// mid-stream defect to propagate — both are in-process Effect
+/// constructions (`sse-failure.test.ts:53-64`), not HTTP behavior.
 #[test]
-#[ignore = "pending: TS-internal — generated Effect client defect propagation (sse-failure.test.ts:51-71), no Rust Effect client"]
+#[ignore = "pending: TS-internal — generated Effect client defect propagation via mock HttpClient (sse-failure.test.ts:51-71), no Rust Effect client and no server failure event"]
 fn session_log_failure_propagates_to_client() {
     todo!("pending: TS-internal generated client defect propagation; upstream sse-failure.test.ts:51-71")
 }
@@ -2349,10 +2471,14 @@ fn blob_malformed_id_400() {
     assert_eq!(resp.status, 400, "malformed blob id body: {}", resp.body);
 }
 
-/// Upstream `voice.test.ts` exact catalog (service stubbed upstream, so
-/// this also pins the real catalog/default once implemented).
+/// ACTIVE Round 16 (flipped; `routes_misc.rs` `voice_models` landed the
+/// static catalog in r15). Upstream `voice.test.ts` exact catalog: the
+/// service is stubbed upstream, so this pins that fake catalog's
+/// entries/default (`available: true,true,false,false` upstream;
+/// per-model availability is not needle-asserted here). Spawned via
+/// key-stripped `start_server` — the handler's static shape is
+/// env-independent by design (see the divergence note there).
 #[test]
-#[ignore = "pending: voice model catalog absent (stub returns []); upstream voice.test.ts"]
 fn voice_models_exact_catalog_shape() {
     let server = start_server();
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);

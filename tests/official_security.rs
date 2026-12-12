@@ -16,9 +16,10 @@
 //! cases below are ACTIVE (connect asserts 200 + `data` envelope
 //! tolerantly; callback-server design still pending). The `/api/*` 404
 //! fallback (`unknown_api_route_404`) is ACTIVE since the src fix.
-//! Remote-access pair-policy and defect injection remain `#[ignore]`
-//! parity gaps citing the source case, so un-ignoring one is the
-//! parity checklist.
+//! Remote-access pair-policy remains an `#[ignore]` parity gap citing
+//! the source case, so un-ignoring it is the parity checklist. The
+//! defect-response shape is ACTIVE via a wire storage-failure analogue
+//! (`defect_500_unknown_error_shape`).
 //!
 //! No external crates: spawn `CARGO_BIN_EXE_opencode-rust`, speak HTTP/1.1
 //! over raw `TcpStream`s (mirrors `tests/conformance.rs`).
@@ -1013,17 +1014,30 @@ fn remote_access_pair_policy_deny_403() {
 
 /// Upstream `defect-response.test.ts:67-80` + `schema-error.test.ts:42-48`:
 /// handler defects / response-encoding failures are 500 UnknownError with an
-/// `err_*` ref instead of an empty body. Needs a defect-injection harness
-/// (full disk / shadow table upstream) that black-box std-only cannot do.
+/// `err_*` ref instead of an empty body. Upstream induces them in-process
+/// (`PRAGMA max_page_count` SQLITE_FULL, per-connection TEMP shadow table,
+/// fake `Generate` returning `42`) — none reproducible black-box here.
+/// Wire analogue probed against the binary: a handler storage failure
+/// (fs write onto an existing directory) must surface the same shape.
+/// Candidates that do NOT produce it: malformed JSON -> 400, oversized
+/// body -> 413, invalid-UTF-8 path -> 400, read-only/locked DB -> still
+/// 200 (sessions are memory-backed; startup RO DB exits pre-HTTP).
 #[test]
-#[ignore = "pending: defect injection parity"]
 fn defect_500_unknown_error_shape() {
     let server = start_server();
-    let session = create_session(server.port);
-    let resp = get(server.port, &format!("/api/session/{session}"));
+    std::fs::create_dir(server.directory.join("defect-target")).expect("create fs-write target dir");
+
+    let resp = post(server.port, "/api/experimental/fs/write?path=defect-target", "hello");
     assert_eq!(resp.status, 500, "defect body: {}", resp.body);
     assert_contains(&resp.body, "\"_tag\":\"UnknownError\"", "defect _tag");
     assert_contains(&resp.body, "\"ref\":\"err_", "defect ref prefix");
+    assert_contains(&resp.body, "\"message\":\"", "defect message");
+
+    // Server survives the defect and keeps serving valid writes.
+    let ok = post(server.port, "/api/experimental/fs/write?path=ok.txt", "hello");
+    assert_eq!(ok.status, 200, "valid write after defect body: {}", ok.body);
+    let info = get(server.port, "/api/info");
+    assert_eq!(info.status, 200, "server must survive defect: {}", info.body);
 }
 
 /// Upstream `defect-response.test.ts:82`: unknown `/api/*` routes are 404.

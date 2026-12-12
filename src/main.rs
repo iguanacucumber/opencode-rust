@@ -876,7 +876,12 @@ async fn prompt_text(body: &Value) -> String {
     String::new()
 }
 
-async fn session_prompt(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+async fn session_prompt(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
     if s.engine.get(&id).is_none() {
         return (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response();
     }
@@ -955,8 +960,9 @@ async fn session_prompt(State(s): State<AppState>, Path(id): Path<String>, Json(
         let engine = s.engine.clone();
         let sid = id.clone();
         let run_text = text.clone();
+        let trace = crate::providers::traceparent_headers(&headers);
         tokio::spawn(async move {
-            if let Err(e) = engine.run_prompt(&sid, run_text).await {
+            if let Err(e) = engine.run_prompt_with_trace(&sid, run_text, Vec::new(), trace).await {
                 engine
                     .bus
                     .session_event("session.execution.failed", &sid, json!({"error": e.to_string()}));
