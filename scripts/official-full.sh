@@ -1,0 +1,339 @@
+#!/usr/bin/env bash
+# Enumerate every upstream server test file and delegate runs by class.
+# Bash only. This script never runs tests itself: --run-a/--run-b/--run-c
+# exec the respective delegate scripts (scripts/upstream-{a,b,c}.sh).
+#
+# Embedded list derived 2026-12-12 from
+#   ls /tmp/opencode/upstream/packages/server/test/*.test.ts   (69 files)
+# Classification per docs/official-classification.md (A=18, B=2, C=49)
+# refreshed by docs/r10-cclass.md (C Yes/Partial/No post-shim runnability)
+# and docs/r11-structural.md (media Partial->Yes*, usage Partial*).
+#
+# Runner assignment (actual delegate FILES lists, not class alone):
+#   A files -> upstream-a        (18 A; upstream-a.sh also runs `model`)
+#   B files -> upstream-b        (pty-transport, space)
+#   C-partial trio -> upstream-c (vcs, worktree, video-generate)
+#   other runnable C in upstream-b.sh FILES -> upstream-b
+#     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
+#      session-diff, usage = r10 Partial; cors, integration-policy =
+#      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
+#   remaining C -> NOT-RUN       (35 files, structural reason per row)
+# `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
+# runner mentions total 70 for 69 files (34 unique runnable + 35 NOT-RUN).
+#
+# Usage:
+#   scripts/official-full.sh                    print table/counts, run nothing
+#   scripts/official-full.sh --run-a [args]     exec upstream-a.sh [args]
+#   scripts/official-full.sh --run-b [args]     exec upstream-b.sh [args]
+#   scripts/official-full.sh --run-c [args]     exec upstream-c.sh [args]
+#   scripts/official-full.sh --check            embedded list vs upstream dir
+#   scripts/official-full.sh -h | --help        this help (exit 0)
+#
+# All args after --run-a/--run-b/--run-c are forwarded verbatim to the
+# delegate (file filters, --build, --help, ...); the delegate validates
+# filters and exits 2 on --help/unknown files before starting anything.
+# Modes are mutually exclusive. Unknown args exit 2.
+#
+# Env:
+#   UPSTREAM_DIR       upstream checkout root for --check
+#                      (default /tmp/opencode/upstream). The test dir is
+#                      $UPSTREAM_DIR/packages/server/test; for robustness
+#                      $UPSTREAM_DIR/test and $UPSTREAM_DIR itself (when
+#                      it directly holds *.test.ts) are also accepted.
+#   (delegate env such as RUST_TEST_PORT, OPENCODE_RUST_BIN,
+#    UPSTREAM_SERVER_DIR is inherited unchanged by the delegate.)
+#
+# Exit codes: 0 = table printed / --check match / delegate success;
+# 1 = --check mismatch; 2 = usage/setup error (incl. --check with no
+# upstream test dir present). Delegate exit codes pass through via exec.
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UPSTREAM_DIR="${UPSTREAM_DIR:-/tmp/opencode/upstream}"
+
+# One row per upstream test file, alphabetical: file|class|runner|reason
+# Reason = short structural/blocker note (docs/official-classification.md
+# harness column, refined by docs/r10-cclass.md / r11-structural.md for C).
+ROWS=(
+	"artifact.test.ts|C|NOT-RUN|JS artifact plugin execution is SUT; plugin-registered s3 provider; Context.get LocationServiceMap (r10 No)"
+	"auth.test.ts|C|NOT-RUN|Direct ServerAuth unit import; no HTTP surface mints or forges tokens (r10 No)"
+	"automation.test.ts|A|upstream-a|Black-box HTTP via ServerFetch/startServer/ServerProcess; no injection (official A)"
+	"browser-tunnel.test.ts|C|NOT-RUN|Browser plugin RPC + WS StreamWire frames; unshimmed ServerProcess.start (r10 No)"
+	"client-mcp.test.ts|C|NOT-RUN|Layer.build createRoutes service graph; recording MCP-over-WS host (r10 No)"
+	"codemode-api.test.ts|C|NOT-RUN|Layer.build createRoutes; core CodeModeApi in-process dispatch (r10 No)"
+	"config.test.ts|A|upstream-a|Real HTTP via startServer; opencode.json on disk; schema decode assertion-side only"
+	"cors.test.ts|C|upstream-b|Direct isAllowedCorsOrigin unit (r10 No); in upstream-b.sh FILES but vacuous TS evidence, Rust not under test"
+	"defect-response.test.ts|C|NOT-RUN|serveRoutes context Database access + PRAGMA sqlite seeding to force SQLITE_FULL (r10 No)"
+	"env-secret.test.ts|A|upstream-a|Client over ServerFetch.make handler only; gate via HTTP config update"
+	"event-feed.test.ts|C|NOT-RUN|Direct EventFeed.make with core Bus/Agent services; no HTTP server (r10 No)"
+	"fetch-option.test.ts|C|NOT-RUN|Layer.build createRoutes; embedder-provided fetch option is SUT (r10 No)"
+	"fetch.test.ts|C|upstream-b|ServerFetch.make only; shim v5 forwards password/cors/version (r10 Yes, fully black-box)"
+	"flag-channel.test.ts|C|NOT-RUN|createEmbeddedRoutes; Global/TestAI/Image layer substitution; Flag.Overrides provideService (r10 No)"
+	"flag.test.ts|C|upstream-b|ServerFetch.make + Flag.Overrides string channel translated by shim v5 to OPENCODE_FLAGS (r10 Yes)"
+	"fs.test.ts|C|upstream-b|startServer HTTP tests black-box; MCP subprocess spawn-count and bun-process fd-count legs remain (r10 Partial)"
+	"generate.test.ts|C|upstream-b|ServerFetch.make; test 2 injection-free HTTP; test 1 fake Generate.node.replace voided (r10 Partial)"
+	"handler-policy.test.ts|C|NOT-RUN|Direct failedMessageDecode/missingSession unit from handlers/session-error (r10 No)"
+	"heap-dump.test.ts|A|upstream-a|POST /api/debug/heap-dump via ServerFetch.make; Global replace is tmp-root plumbing only"
+	"integration-policy.test.ts|C|upstream-b|Layer.build createRoutes (r10 No); in upstream-b.sh FILES but TS server is SUT, vacuous for Rust"
+	"job.test.ts|C|NOT-RUN|Fake Job service injected via makeGlobalNode overrides; fake creates entities under test (r10 No)"
+	"machine-iroh.test.ts|C|NOT-RUN|Native Iroh binding; core Machines/Link services; makeWorker fixture (r10 No)"
+	"machine-link.test.ts|C|NOT-RUN|Direct handlers/machine imports; TestClock; makeWorker dials Link over WS (r10 No)"
+	"machine-routes.test.ts|C|NOT-RUN|ServerProcess.start unshimmed; Iroh.Testing provideService offline binding (r10 No)"
+	"machine-workspace-routes.test.ts|C|NOT-RUN|Fake WorkspaceDriver registry via node.replace; Context.get Workspace.Service (r10 No)"
+	"mcp-route.test.ts|A|upstream-a|Plain fetch DELETE/POST routing assertions; no MCP server spawned"
+	"media.test.ts|C|upstream-b|ServerFetch.make with database.path forwarded; sqlite seeding lands via Rust compat views (r10 Partial, r11 Yes-star)"
+	"message.test.ts|A|upstream-a|OpenCode client over ServerFetch.make handler; type-filter/pagination at HTTP boundary"
+	"model.test.ts|C|upstream-a, upstream-b|serveRoutes dedicated spawn; pluginsLoaded is boot-wait only; aisdk provider config interpreted by Rust (r10 Yes; in both delegate FILES lists)"
+	"options.test.ts|C|NOT-RUN|Direct Schema.decodeUnknownOption(ServerOptions) unit; no HTTP surface (r10 No)"
+	"permission-duplicate-id.test.ts|A|upstream-a|Client/handler HTTP only"
+	"permission-saved.test.ts|A|upstream-a|Client/handler HTTP only; Schema assertion-side"
+	"persistent-pty-handoff.test.ts|C|NOT-RUN|Direct makePersistentPtyHandoff + core PersistentPty + TestClock; no HTTP (r10 No)"
+	"persistent-pty.test.ts|C|NOT-RUN|ServerProcess.start unshimmed; fakeDaemon injection; native PTY binary; WS connect (r10 No)"
+	"process.test.ts|C|NOT-RUN|ServerProcess.start frontend-transform callback SUT; direct ServerAuth; raw node:net smuggling (r10 No)"
+	"provider.test.ts|C|NOT-RUN|createRoutes; provider registered via SdkPlugins Context.get + Plugin.define (r10 No)"
+	"pty-socket.property.test.ts|C|NOT-RUN|Direct runPtySocket with fake Effect Socket; fast-check property test (r10 No)"
+	"pty-socket.test.ts|C|NOT-RUN|Direct runPtySocket handler with in-memory fake Socket + Queue (r10 No)"
+	"pty-transport.test.ts|B|upstream-b|Black-box PTY create/token HTTP + real WebSocket connect replay/resize (official B; r10 notes ServerProcess.start path vacuous)"
+	"push-routes.test.ts|A|upstream-a|Real HTTP fetch to ServerProcess.start; ECDH client-side key minting only"
+	"remote-access.test.ts|C|NOT-RUN|createRoutes; peer spoof via HttpServerRequest updateService; direct ServerAuth.issueSession (r10 No)"
+	"request-site.test.ts|C|upstream-b|Test 1 black-box via startServer; test 2 direct RequestSite.rejected unit vacuous (r10 Partial)"
+	"request-tracing.test.ts|C|NOT-RUN|Custom Tracer.make span parentage assertions; direct withoutParentSpan (r10 No)"
+	"rpc-handler-errors.test.ts|C|NOT-RUN|createEmbeddedRoutes + SdkPlugins Plugin.define RPC registration (r10 No)"
+	"schema-error.test.ts|C|NOT-RUN|Fake Generate returns 42 to force response-encoding failure via node.replace (r10 No)"
+	"service-status.test.ts|C|NOT-RUN|Direct Status.make state-machine unit; no HTTP (r10 No)"
+	"session-admit-location.test.ts|C|NOT-RUN|createEmbeddedRoutes over core layer graph with replacements (r10 No)"
+	"session-create.test.ts|A|upstream-a|HTTP create/read via ServerFetch handler; schema decode assertion-side"
+	"session-delete-interactions.test.ts|A|upstream-a|HTTP via fixture/interactions polling helper; no service injection"
+	"session-diff.test.ts|C|upstream-b|All asserts HTTP via ServerFetch.make but fake SessionExecution wake setup voided (r10 Partial)"
+	"session-form.test.ts|A|upstream-a|HTTP form lifecycle via ServerFetch handler"
+	"session-import.test.ts|A|upstream-a|Raw handler POST/GET import; Session.Info decode assertion-side"
+	"session-instances.test.ts|C|NOT-RUN|createEmbeddedRoutes + 13 core imports; TestAI and aiClient.replace substitution (r10 No)"
+	"session-move-interactions.test.ts|A|upstream-a|HTTP via fixture/interactions polling helper"
+	"session-shell.test.ts|C|NOT-RUN|Unavailable spawner/host overrides manufacture the asserted 503s (r10 No)"
+	"session-unarchive.test.ts|A|upstream-a|HTTP via ServerFetch handler/client"
+	"session-update.test.ts|A|upstream-a|HTTP via ServerFetch handler/client"
+	"shell-machine-cwd.test.ts|A|upstream-a|serveRoutes with no overrides; polls shell HTTP endpoints"
+	"skill.test.ts|A|upstream-a|Skills on disk + skills config; pluginsLoaded boot-wait only; HTTP list/read"
+	"space-store.test.ts|C|NOT-RUN|Direct SpaceStore via LayerNode.compile; recordedSql; Deferred gates (r10 No)"
+	"space.test.ts|B|upstream-b|ServerFetch HTTP plus SSE /api/event framed data chunks across restarts (official B)"
+	"sse-failure.test.ts|C|NOT-RUN|Own HttpApi app + mock HttpClient + schemaErrorLayer; not real server routes (r10 No)"
+	"usage.test.ts|C|upstream-b|ServerFetch.make; fake UsageLimits override voided/intercepted by shim; signed-out test genuine (r10 Partial, r11 Partial-star)"
+	"vcs.test.ts|C|upstream-c|HTTP-shaped git/hg tests via serveRoutes/startServer/ServerFetch; fake VCS provider registration leg remains (r10 Partial)"
+	"video-generate.test.ts|C|upstream-c|Blob CRUD test pure HTTP; fake Generate.video node.replace leg voided (r10 Partial)"
+	"voice.test.ts|C|NOT-RUN|Fake Voice service override supplies catalog + SDP/WS token under assert (r10 No)"
+	"workerd-machine-link.test.ts|C|NOT-RUN|ServerWorkerd + WorkerdMachineLink over WebSocketPair; makeWorker Link.connect (r10 No)"
+	"workerd.test.ts|C|NOT-RUN|ServerWorkerd DurableObject storage; ~24-service replacement graph; TestClock alarms (r10 No)"
+	"worktree.test.ts|C|upstream-c|Non-plugin tests HTTP via startServer with external git fixtures; JS worktree plugin legs are SUT (r10 Partial)"
+)
+
+err() { printf 'official-full: %s\n' "$*" >&2; }
+
+usage() {
+	printf 'usage: %s [--run-a|--run-b|--run-c [args] | --check | -h|--help]\n' "$0"
+	printf '  (no args)      print classification table/counts for all 69 embedded files; runs nothing\n'
+	printf '  --run-a [args] exec scripts/upstream-a.sh [args] (args forwarded verbatim; delegate validates filters)\n'
+	printf '  --run-b [args] exec scripts/upstream-b.sh [args] (args forwarded verbatim; delegate validates filters)\n'
+	printf '  --run-c [args] exec scripts/upstream-c.sh [args] (args forwarded verbatim; delegate validates filters)\n'
+	printf '  --check        verify embedded list matches upstream test dir if present\n'
+	printf '  -h, --help     this help (exit 0; delegate --help via --run-a/--run-b/--run-c exits 2 per delegate convention)\n'
+	printf 'env: UPSTREAM_DIR (default /tmp/opencode/upstream) for --check; delegate env inherited unchanged\n'
+	printf 'mapping: A -> upstream-a, B -> upstream-b, C-partial vcs/worktree/video-generate -> upstream-c,\n'
+	printf '         other runnable C in upstream-b.sh FILES -> upstream-b, remaining C -> NOT-RUN structural\n'
+	printf 'exit: 0 ok, 1 --check mismatch, 2 usage/setup; --run-* exit codes are the delegate'\''s (via exec)\n'
+}
+
+# --- argument parsing ---------------------------------------------------------
+MODE=""
+FORWARD=()
+for arg in "$@"; do
+	case "$arg" in
+	--run-a | --run-b | --run-c | --check)
+		if [ -n "$MODE" ]; then
+			err "modes are mutually exclusive: $MODE and $arg"
+			exit 2
+		fi
+		MODE="$arg"
+		;;
+	-h | --help)
+		if [ -n "$MODE" ] && [ "$MODE" != "--check" ]; then
+			FORWARD+=("$arg")
+		elif [ -z "$MODE" ]; then
+			usage
+			exit 0
+		else
+			err "--check takes no arguments"
+			exit 2
+		fi
+		;;
+	-*)
+		if [ -n "$MODE" ] && [ "$MODE" != "--check" ]; then
+			FORWARD+=("$arg")
+		else
+			err "unknown argument: $arg"
+			exit 2
+		fi
+		;;
+	*)
+		if [ -n "$MODE" ] && [ "$MODE" != "--check" ]; then
+			FORWARD+=("$arg")
+		else
+			err "unexpected positional argument: $arg (positional filters only follow --run-a/--run-b/--run-c)"
+			exit 2
+		fi
+		;;
+	esac
+done
+
+# --- default mode: classification table/counts, no runs -----------------------
+print_table() {
+	local row file class runner reason
+	local n_a=0 n_b=0 n_c=0 n_arun=0 n_brun=0 n_crun=0 n_notrun=0
+	for row in "${ROWS[@]}"; do
+		IFS='|' read -r file class runner reason <<<"$row"
+		case "$class" in
+		A) n_a=$((n_a + 1)) ;;
+		B) n_b=$((n_b + 1)) ;;
+		C) n_c=$((n_c + 1)) ;;
+		esac
+		case "$runner" in
+		*upstream-a*) n_arun=$((n_arun + 1)) ;;
+		esac
+		case "$runner" in
+		*upstream-b*) n_brun=$((n_brun + 1)) ;;
+		esac
+		case "$runner" in
+		*upstream-c*) n_crun=$((n_crun + 1)) ;;
+		esac
+		case "$runner" in
+		NOT-RUN) n_notrun=$((n_notrun + 1)) ;;
+		esac
+	done
+	local total=$((n_a + n_b + n_c))
+	local runnable=$((total - n_notrun))
+
+	printf 'official-full: upstream server tests (embedded list, no tests run)\n'
+	printf 'sources: docs/official-classification.md + docs/r10-cclass.md (+ r11-structural.md)\n'
+	printf 'list: derived from /tmp/opencode/upstream/packages/server/test/*.test.ts at script-author time (%s embedded)\n' "$total"
+	printf '\n'
+	printf '## Counts\n'
+	printf '\n'
+	printf '| Class | Count | Runner |\n'
+	printf '|---|---:|---|\n'
+	printf '| A | %s | upstream-a |\n' "$n_a"
+	printf '| B | %s | upstream-b |\n' "$n_b"
+	printf '| C | %s | upstream-b %s C files, upstream-c %s, NOT-RUN %s; see notes |\n' \
+		"$n_c" "$((n_brun - n_b))" "$n_crun" "$n_notrun"
+	printf '| **Total** | **%s** | runnable unique %s; NOT-RUN structural %s |\n' "$total" "$runnable" "$n_notrun"
+	printf '\n'
+	printf 'Runner mentions: upstream-a %s files, upstream-b %s files, upstream-c %s files, NOT-RUN %s files.\n' \
+		"$n_arun" "$n_brun" "$n_crun" "$n_notrun"
+	printf 'Note: model.test.ts is in both upstream-a.sh and upstream-b.sh FILES (counted in both mentions);\n'
+	printf '      C-partial trio vcs/worktree/video-generate -> upstream-c; remaining C -> NOT-RUN.\n'
+	printf '\n'
+	printf '## Per-file classification (%s)\n' "$total"
+	printf '\n'
+	printf '| File | Class | Runner | Reason |\n'
+	printf '|---|---|---|---|\n'
+	for row in "${ROWS[@]}"; do
+		IFS='|' read -r file class runner reason <<<"$row"
+		printf '| `%s` | %s | %s | %s |\n' "$file" "$class" "$runner" "$reason"
+	done
+	printf '\n'
+	printf 'NOT-RUN structural: %s C files (see Runner=NOT-RUN rows above); no delegate runs them.\n' "$n_notrun"
+	printf 'Run modes: --run-a/--run-b/--run-c delegate to scripts/upstream-{a,b,c}.sh; --check verifies the embedded list.\n'
+}
+
+# --- --check mode ---------------------------------------------------------------
+do_check() {
+	local testdir="" cand
+	for cand in "$UPSTREAM_DIR/packages/server/test" "$UPSTREAM_DIR/test" "$UPSTREAM_DIR"; do
+		if [ -d "$cand" ]; then
+			local probe
+			for probe in "$cand"/*.test.ts; do
+				if [ -f "$probe" ]; then
+					testdir="$cand"
+					break
+				fi
+			done
+			[ -n "$testdir" ] && break
+		fi
+	done
+	if [ -z "$testdir" ]; then
+		err "upstream test dir not found (UPSTREAM_DIR=$UPSTREAM_DIR; tried $UPSTREAM_DIR/packages/server/test, $UPSTREAM_DIR/test, $UPSTREAM_DIR)"
+		err "set UPSTREAM_DIR to the upstream checkout root (or its packages/server dir) and retry"
+		exit 2
+	fi
+
+	local -A embedded_set=()
+	local -A disk_set=()
+	local row file rest
+	local embedded_count=0 disk_count=0
+	for row in "${ROWS[@]}"; do
+		IFS='|' read -r file rest <<<"$row"
+		embedded_set["$file"]=1
+		embedded_count=$((embedded_count + 1))
+	done
+	local p base
+	for p in "$testdir"/*.test.ts; do
+		[ -f "$p" ] || continue
+		base="$(basename "$p")"
+		disk_set["$base"]=1
+		disk_count=$((disk_count + 1))
+	done
+
+	local missing="" extra="" k
+	for k in "${!embedded_set[@]}"; do
+		[ -n "${disk_set[$k]:-}" ] || missing="$missing $k"
+	done
+	for k in "${!disk_set[@]}"; do
+		[ -n "${embedded_set[$k]:-}" ] || extra="$extra $k"
+	done
+
+	if [ -n "$missing" ] || [ -n "$extra" ] || [ "$embedded_count" != "$disk_count" ]; then
+		err "check FAILED: embedded $embedded_count files vs $disk_count on disk in $testdir"
+		if [ -n "$missing" ]; then
+			err "embedded but missing on disk:$missing"
+		fi
+		if [ -n "$extra" ]; then
+			err "on disk but not embedded:$extra"
+		fi
+		exit 1
+	fi
+	printf 'official-full: check OK: embedded %s files match %s (%s on disk)\n' "$embedded_count" "$testdir" "$disk_count"
+	exit 0
+}
+
+# --- dispatch -------------------------------------------------------------------
+case "$MODE" in
+"")
+	print_table
+	exit 0
+	;;
+--check)
+	do_check
+	;;
+--run-a)
+	script="$ROOT/scripts/upstream-a.sh"
+	;;
+--run-b)
+	script="$ROOT/scripts/upstream-b.sh"
+	;;
+--run-c)
+	script="$ROOT/scripts/upstream-c.sh"
+	;;
+*)
+	err "internal error: unhandled mode $MODE"
+	exit 2
+	;;
+esac
+
+if [ ! -f "$script" ]; then
+	err "delegate script not found: $script"
+	exit 2
+fi
+err "delegating to $script ${FORWARD[*]:-}"
+if [ "${#FORWARD[@]}" -gt 0 ]; then
+	exec bash "$script" "${FORWARD[@]}"
+else
+	exec bash "$script"
+fi

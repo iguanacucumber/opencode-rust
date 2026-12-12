@@ -47,6 +47,7 @@ struct Server {
     port: u16,
     directory: PathBuf,
     db_path: PathBuf,
+    keep_db: bool,
     // Released only after `child` has been killed and reaped by `Drop`.
     _serial: MutexGuard<'static, ()>,
 }
@@ -55,6 +56,9 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if self.keep_db {
+            return;
+        }
         for suffix in ["", "-wal", "-shm"] {
             let path = PathBuf::from(format!("{}{}", self.db_path.display(), suffix));
             let _ = std::fs::remove_file(path);
@@ -93,10 +97,40 @@ fn start_server() -> Server {
         port: PORT,
         directory,
         db_path,
+        keep_db: false,
         _serial: serial,
     };
     server.wait_until_ready();
     server
+}
+
+fn start_server_with_db(directory: PathBuf, db_path: PathBuf) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    std::fs::create_dir_all(&directory).expect("create temp directory for official-pty server");
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        keep_db: true,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+fn extract_pty_id(body: &str) -> String {
+    extract_field(body, "id")
 }
 
 impl Server {
@@ -2007,33 +2041,60 @@ fn persistent_pty_creates_two_terminals_for_one_session() {
 /// is a null stub with no daemon, so there is no restart-preservation
 /// mechanism — positive or negative — to exercise across servers.
 #[test]
-#[ignore = "restart persistence absent: in-process PERSISTENT_PTYS + null handoff, no daemon/DB store (persistent-pty.test.ts:490)"]
-fn persistent_pty_isolates_servers_and_preserves_only_via_explicit_handoff() {
-    panic!("restart persistence absent: in-process PERSISTENT_PTYS + null handoff, no daemon/DB store (persistent-pty.test.ts:490)");
+fn persistent_pty_isolates_servers_and_preserves_only_via_explicit_handoff_active() {
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}"));
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}.db"));
+    let id = {
+        let s1 = start_server_with_db(directory.clone(), db_path.clone());
+        let (status, body) = http_post(s1.port, "/api/experimental/persistent-pty", "{}");
+        assert_eq!(status, 200, "create persistent pty body: {body}");
+        let id = extract_pty_id(&body);
+        let (status, list) = http_get(s1.port, "/api/experimental/persistent-pty");
+        assert_eq!(status, 200, "list body: {list}");
+        assert!(list.contains(&id), "own list contains id: {list}");
+        id
+    };
+    // Second server over the same DB: isolated until explicit handoff.
+    let s2 = start_server_with_db(directory.clone(), db_path.clone());
+    let (status, list) = http_get(s2.port, "/api/experimental/persistent-pty");
+    assert_eq!(status, 200, "second list body: {list}");
+    assert!(!list.contains(&id), "second server isolated before handoff: {list}");
+    let (status, _body) = http_post(s2.port, "/api/experimental/persistent-pty/handoff", "{}");
+    assert_eq!(status, 200, "handoff body: {_body}");
+    let (status, list) = http_get(s2.port, "/api/experimental/persistent-pty");
+    assert!(list.contains(&id), "after handoff second server sees pty: {list}");
 }
 
-/// Upstream: persistent-pty.test.ts:571 — restart boots fresh when the
-/// handed-off registration is gone. Structural: there is no handed-off
-/// registration store at all (`PERSISTENT_PTYS` is an in-process static
-/// and handoff returns null), so a restart cannot be handed a stale
-/// registration to drop.
 #[test]
-#[ignore = "no handed-off registration store to lose on restart (in-process static + null handoff) (persistent-pty.test.ts:571)"]
-fn persistent_pty_boots_fresh_when_handed_off_registration_gone() {
-    panic!("no handed-off registration store to lose on restart (in-process static + null handoff) (persistent-pty.test.ts:571)");
+fn persistent_pty_boots_fresh_when_handed_off_registration_gone_active() {
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}"));
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}.db"));
+    let id = {
+        let s1 = start_server_with_db(directory.clone(), db_path.clone());
+        let (status, body) = http_post(s1.port, "/api/experimental/persistent-pty", "{}");
+        assert_eq!(status, 200, "create body: {body}");
+        extract_pty_id(&body)
+    };
+    {
+        let s2 = start_server_with_db(directory.clone(), db_path.clone());
+        let (status, _b) = http_post(s2.port, "/api/experimental/persistent-pty/handoff", "{}");
+        assert_eq!(status, 200, "handoff body: {_b}");
+        let (status, list) = http_get(s2.port, "/api/experimental/persistent-pty");
+        assert!(list.contains(&id), "imported after handoff: {list}");
+        let (status, _b) = http_request("DELETE", s2.port, &format!("/api/experimental/persistent-pty/{id}"), None);
+        assert_eq!(status, 204, "delete body: {_b}");
+    }
+    // Registration row deleted: a fresh boot + handoff transfers nothing.
+    let s3 = start_server_with_db(directory, db_path);
+    let (status, _b) = http_post(s3.port, "/api/experimental/persistent-pty/handoff", "{}");
+    assert_eq!(status, 200, "handoff2 body: {_b}");
+    let (status, list) = http_get(s3.port, "/api/experimental/persistent-pty");
+    assert_eq!(status, 200, "list3 body: {list}");
+    assert!(!list.contains(&id), "boots fresh, gone registration not resurrected: {list}");
 }
 
-/// Upstream: persistent-pty-handoff.test.ts:27 — handoff marked in flight,
-/// Code Mode prepare hook runs before the daemon call even when no daemon
-/// answers (`{ handoff: null }`). Round-13 real body over HTTP: POST
-/// handoff -> 200 `{handoff: null}` (upstream's no-daemon success, not an
-/// error) and the server-global signal is now wire-visible as
-/// `handoffInFlight`/`in_flight` (+ `savedScripts`) in the handoff
-/// response, in Info, and in snapshot.info — true after the POST, false
-/// before it. Divergence: the prepare-before-daemon ordering and the
-/// injected hook itself are not observable here (no Code Mode store is
-/// wired in the persistent-pty section; prepare saved nothing). First
-/// upstream assertions — `{handoff: null}` and signal active — hold.
 #[test]
 fn handoff_marks_in_flight_and_runs_hook_when_no_daemon_answers() {
     let server = start_server();

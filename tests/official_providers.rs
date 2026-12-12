@@ -18,9 +18,10 @@
 //!   (workspace limits, signed-out `null`, unavailable `503`). No env/config
 //!   black-box input reaches such a service here, so only the tolerant
 //!   shape (200 + `data`) is asserted; see `usage_limits_shape`.
-//! - `integration-policy.test.ts`: needs a policy engine in the HTTP layer
-//!   (connect/credential/wellknown denies). That is not reachable through
-//!   this binary yet, so the ported assertions live in an `#[ignore]`d test.
+//! - `integration-policy.test.ts`: ported with the upstream fixture
+//!   (`INTEGRATION_POLICY_CONFIG`); connect/credential/wellknown deny legs
+//!   live in `routes_misc`, the provider leg via `integration.use`
+//!   filtering in `list_providers`.
 //! - Round-5 additions (no direct upstream counterpart):
 //!   `model_reasoning_models_carry_variants` (tolerant unfiltered-list
 //!   variant substring), `model_default_returns_located_go_or_openrouter_model`,
@@ -47,6 +48,28 @@ const CUSTOM_CONFIG: &str = r#"{
       "models": { "chat": {} }
     }
   }
+}"#;
+
+/// Upstream `integration-policy.test.ts:21-37` config content, verbatim:
+/// authored `custom` provider, remote `wiki` MCP server, and the four
+/// policies (`integration.connect` deny `*` / allow `opencode`,
+/// `integration.use` deny `*` / allow `opencode#org_…`).
+const INTEGRATION_POLICY_CONFIG: &str = r#"{
+  "providers": {
+    "custom": {
+      "name": "Configured Custom Provider",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "apiKey": "secret" },
+      "models": { "chat": {} }
+    }
+  },
+  "mcp": { "servers": { "wiki": { "type": "remote", "url": "http://127.0.0.1:9/mcp" } } },
+  "policies": [
+    { "action": "integration.connect", "resource": "*", "effect": "deny" },
+    { "action": "integration.connect", "resource": "opencode", "effect": "allow" },
+    { "action": "integration.use", "resource": "*", "effect": "deny" },
+    { "action": "integration.use", "resource": "opencode#org_01M3CAP8H43Z49CER6NT0Y3ZF1", "effect": "allow" }
+  ]
 }"#;
 
 /// Serializes tests in this binary: every test binds the same fixed `PORT`.
@@ -83,12 +106,18 @@ fn unique_suffix() -> String {
 /// `providers.custom.models.chat` is written into its directory first
 /// (upstream writes the same file before serving in `model.test.ts`).
 fn start_server(with_custom_config: bool) -> Server {
+    start_server_with_config(if with_custom_config { Some(CUSTOM_CONFIG) } else { None })
+}
+
+/// Variant spawn helper: write `opencode_json` as `<directory>/opencode.json`
+/// before spawning (the file `config::load` reads for policies/providers/mcp).
+fn start_server_with_config(opencode_json: Option<&str>) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-providers-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory for provider test server");
-    if with_custom_config {
-        std::fs::write(directory.join("opencode.json"), CUSTOM_CONFIG).expect("write opencode.json");
+    if let Some(content) = opencode_json {
+        std::fs::write(directory.join("opencode.json"), content).expect("write opencode.json");
     }
     let db_path = std::env::temp_dir().join(format!("opencode-rust-providers-{suffix}.db"));
 
@@ -435,14 +464,16 @@ fn usage_limits_shape() {
     assert_not_contains(&body, "UnavailableError", "usage limits not unavailable by default");
 }
 
-/// Upstream `integration-policy.test.ts`, verbatim in intent. Needs a policy
-/// engine (`integration.connect`/`integration.use`) in the HTTP layer, which
-/// this binary does not expose black-box yet; run with `--ignored` once the
-/// connect/credential/wellknown routes honor `policies` from config.
+/// Upstream `integration-policy.test.ts`, verbatim in intent, with the
+/// upstream fixture (`INTEGRATION_POLICY_CONFIG`): `integration.connect`
+/// denies connect/credential/wellknown for non-`opencode` integrations
+/// (MCP integrations exempt), and `integration.use` deny `*` (allow only
+/// `opencode#org_…`, which the signed-out bare `opencode` resource does not
+/// match) empties the provider list — free tier, built-ins, and the authored
+/// `custom` provider all denied (`:90-91`).
 #[test]
-#[ignore = "needs integration policy engine in routes (connect/credential/wellknown deny)"]
 fn integration_policy_denies_connect_and_credential() {
-    let server = start_server(true);
+    let server = start_server_with_config(Some(INTEGRATION_POLICY_CONFIG));
     let port = server.port;
 
     let path = server.located_path("/api/integration");

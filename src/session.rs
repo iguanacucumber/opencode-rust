@@ -7,7 +7,7 @@ use anyhow::Context;
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub struct SessionState {
@@ -445,6 +445,141 @@ fn apply_recorded_op_to_known(known: &mut HashMap<String, String>, file: &str, n
     }
 }
 
+/// Run `git -C <directory> <args>` best-effort: the trimmed first stdout
+/// line when the command succeeds, else `None` (git absent, not a repo,
+/// missing remote, ... — every failure falls through to the next key).
+fn git_stdout_line(directory: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// `path` canonicalized when it exists, unchanged otherwise.
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Normalize a git origin URL to `https://<lowercase-host>/<path>`:
+/// scp-like (`git@host:path`) and scheme/user/port URL forms collapse to
+/// https, trailing slashes and a trailing `.git` are stripped, and path
+/// case is preserved. Host-less values (local paths, `file:` URLs)
+/// yield `None` so callers fall through to the checkout path.
+fn normalize_git_origin(origin: &str) -> Option<String> {
+    let value = origin.trim();
+    if value.is_empty() || value.starts_with("file:") {
+        return None;
+    }
+    let (host, path) = if let Some(rest) = value.split_once("://").map(|(_, rest)| rest) {
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if host_port.starts_with('[') {
+            match host_port.find(']') {
+                Some(end) => &host_port[..=end],
+                None => host_port,
+            }
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        (host, path)
+    } else {
+        // scp-like form: [user@]host:path (the host part carries no '/').
+        let (host_part, path) = value.split_once(':')?;
+        if host_part.contains('/') {
+            return None;
+        }
+        (host_part.rsplit('@').next().unwrap_or(host_part), path)
+    };
+    let mut pathname = path.trim_start_matches('/').trim_end_matches('/').to_string();
+    if let Some(stripped) = pathname.strip_suffix(".git") {
+        pathname = stripped.trim_end_matches('/').to_string();
+    }
+    if host.is_empty() || pathname.is_empty() {
+        return None;
+    }
+    Some(format!("https://{}/{pathname}", host.to_ascii_lowercase()))
+}
+
+/// Normalized `origin` URL of the repository containing `directory`,
+/// when the repo has a remote origin with a host.
+fn git_origin_project_key(directory: &str) -> Option<String> {
+    git_stdout_line(directory, &["remote", "get-url", "origin"]).and_then(|url| normalize_git_origin(&url))
+}
+
+/// Canonical path of the main checkout owning `directory`: the parent of
+/// `git rev-parse --git-common-dir` when that differs from this
+/// checkout's `--show-toplevel` (a linked worktree), else the toplevel.
+/// A bare repository (no toplevel) keys on its common dir itself.
+fn git_main_checkout(directory: &str) -> Option<PathBuf> {
+    let common_dir = git_stdout_line(directory, &["rev-parse", "--git-common-dir"]).map(|s| {
+        let path = PathBuf::from(s);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            PathBuf::from(directory).join(path)
+        };
+        canonical_or_self(&resolved)
+    });
+    let toplevel = git_stdout_line(directory, &["rev-parse", "--show-toplevel"]).map(|s| canonical_or_self(&PathBuf::from(s)));
+    match (common_dir, toplevel) {
+        (Some(common), Some(toplevel)) => match common.parent() {
+            Some(parent) if canonical_or_self(parent) != toplevel => Some(canonical_or_self(parent)),
+            _ => Some(toplevel),
+        },
+        (None, Some(toplevel)) => Some(toplevel),
+        (Some(common), None) => Some(common),
+        (None, None) => None,
+    }
+}
+
+/// Identity key hashed into a `proj_…` project id: the normalized git
+/// origin URL when present, else the main checkout's canonical path,
+/// else the canonical directory itself.
+fn project_key_for_directory(directory: &str) -> String {
+    if let Some(key) = git_origin_project_key(directory) {
+        return key;
+    }
+    if let Some(main) = git_main_checkout(directory) {
+        return main.display().to_string();
+    }
+    canonical_or_self(Path::new(directory)).display().to_string()
+}
+
+fn same_directory(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+/// Project id for a root session at `directory` on a server rooted at
+/// `server_directory`: `"global"` only for the server directory itself,
+/// else `proj_<first 16 hex of sha256(project key)>` so equal origins
+/// (and linked worktrees of one checkout) share an id across clones.
+fn project_id_for_directory(directory: &str, server_directory: &str) -> String {
+    if same_directory(directory, server_directory) {
+        return "global".to_string();
+    }
+    let key = project_key_for_directory(directory);
+    let digest = crate::storage::sha256_hex(key.as_bytes());
+    format!("proj_{}", &digest[..16])
+}
+
 impl Engine {
     pub fn new(registry: Arc<Registry>, bus: EventBus, db: Arc<Db>, directory: String) -> Self {
         Self {
@@ -486,6 +621,9 @@ impl Engine {
     /// location (and `directory`), agent, model, metadata and permissions
     /// for any of those the caller did not supply explicitly. A supplied
     /// `location` is ignored when a parent is given, matching upstream.
+    /// `projectID` is inherited from the parent; without one it is
+    /// `"global"` for the server directory, else `proj_…` derived from
+    /// the directory's project key (see `project_id_for_directory`).
     pub fn create_session_with(&self, input: CreateSessionInput) -> Result<Value, SessionError> {
         let parent = match input.parent_id.as_deref() {
             Some(parent_id) => Some(
@@ -529,7 +667,7 @@ impl Engine {
         let project_id = parent
             .as_ref()
             .and_then(|p| p.get("projectID").and_then(|v| v.as_str()).map(|s| s.to_string()))
-            .unwrap_or_else(|| "global".into());
+            .unwrap_or_else(|| project_id_for_directory(&directory, &self.directory));
         let id = gen_id("ses");
         let (pid, mid) = model
             .as_ref()
@@ -5024,5 +5162,213 @@ mod tests {
         assert!(engine.is_running(&id));
         engine.running.lock().unwrap().remove(&id);
         assert!(!engine.is_running(&id));
+    }
+
+    /// Equivalent origin spellings (scp-like vs https, user/port, host
+    /// case, trailing `.git`/slash) normalize to one https URL; paths
+    /// keep their case, so a different repo path stays distinct.
+    #[test]
+    fn git_origin_normalization_collapses_equivalent_urls() {
+        let expected = Some("https://github.com/Org/Repo".to_string());
+        for origin in [
+            "git@github.com:Org/Repo.git",
+            "git@GitHub.COM:Org/Repo.git/",
+            "https://github.com/Org/Repo",
+            "https://github.com/Org/Repo.git/",
+            "https://user@github.com/Org/Repo.git",
+            "ssh://git@github.com/Org/Repo.git",
+            "ssh://git@github.com:22/Org/Repo/",
+            "  git@github.com:Org/Repo.git  ",
+        ] {
+            assert_eq!(normalize_git_origin(origin), expected, "origin={origin:?}");
+        }
+        assert_eq!(
+            normalize_git_origin("git@github.com:Org/Other.git"),
+            Some("https://github.com/Org/Other".to_string())
+        );
+        for origin in [
+            "",
+            "   ",
+            "/tmp/local/repo",
+            "../repo",
+            "file:///tmp/repo",
+            "https://github.com/",
+            "https://github.com/.git",
+            "git@github.com:",
+        ] {
+            assert_eq!(normalize_git_origin(origin), None, "origin={origin:?}");
+        }
+    }
+
+    /// Only the server directory itself is `"global"`; any other
+    /// directory (even nested under it) gets a deterministic
+    /// `proj_<16 hex>` id, and a child inherits its parent's id.
+    #[test]
+    fn project_id_is_global_only_for_server_directory() {
+        let root = move_temp_root("project-global");
+        let server = root.join("server");
+        let nested = server.join("nested");
+        let other = root.join("other");
+        for dir in [&server, &nested, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let server_str = server.display().to_string();
+        let nested_str = nested.display().to_string();
+        let other_str = other.display().to_string();
+        let engine = engine_at(&server_str);
+
+        let at_server = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": server_str})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(at_server["projectID"], serde_json::json!("global"));
+
+        let elsewhere = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": other_str.clone()})),
+                ..Default::default()
+            })
+            .unwrap();
+        let elsewhere_id = elsewhere["projectID"].as_str().unwrap().to_string();
+        assert!(elsewhere_id.starts_with("proj_"), "projectID={elsewhere_id}");
+        assert_eq!(elsewhere_id.len(), "proj_".len() + 16);
+        assert!(
+            elsewhere_id["proj_".len()..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_eq!(elsewhere_id, project_id_for_directory(&other_str, &server_str));
+
+        // Nested under the server directory is still not the server dir.
+        let nested_info = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": nested_str})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(nested_info["projectID"], serde_json::json!("global"));
+
+        let child = engine
+            .create_session_with(CreateSessionInput {
+                parent_id: Some(elsewhere["id"].as_str().unwrap().to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(child["projectID"], serde_json::json!(elsewhere_id));
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    /// Two clones whose origins differ only in spelling share one
+    /// `proj_…` id (the sha256 prefix of the normalized origin); a
+    /// different origin path gets a different id. Skipped when git
+    /// is unavailable in the test environment.
+    #[test]
+    fn same_origin_clones_share_project_id() {
+        if !git_available() {
+            return;
+        }
+        let root = move_temp_root("project-origin");
+        let server = root.join("server");
+        let clone_a = root.join("clone-a");
+        let clone_b = root.join("clone-b");
+        for dir in [&server, &clone_a, &clone_b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let server_str = server.display().to_string();
+        let a_str = clone_a.display().to_string();
+        let b_str = clone_b.display().to_string();
+        for (dir, origin) in [(&clone_a, "git@GitHub.COM:Org/Repo.git"), (&clone_b, "https://github.com/Org/Repo")] {
+            assert!(git_ok(dir, &["init", "-q"]), "git init {dir:?}");
+            assert!(git_ok(dir, &["remote", "add", "origin", origin]), "git remote add {dir:?}");
+        }
+        let normalized = Some("https://github.com/Org/Repo".to_string());
+        assert_eq!(git_origin_project_key(&a_str), normalized);
+        assert_eq!(git_origin_project_key(&b_str), normalized);
+        assert_eq!(project_key_for_directory(&a_str), project_key_for_directory(&b_str));
+
+        let engine = engine_at(&server_str);
+        let mut ids = Vec::new();
+        for dir_str in [&a_str, &b_str] {
+            let info = engine
+                .create_session_with(CreateSessionInput {
+                    location: Some(serde_json::json!({"directory": dir_str})),
+                    ..Default::default()
+                })
+                .unwrap();
+            ids.push(info["projectID"].as_str().unwrap().to_string());
+        }
+        let expected = format!("proj_{}", &crate::storage::sha256_hex(b"https://github.com/Org/Repo")[..16]);
+        assert_eq!(ids[0], expected);
+        assert_eq!(ids[1], expected);
+
+        assert!(git_ok(&clone_b, &["remote", "set-url", "origin", "https://github.com/Org/Other"]));
+        assert_ne!(
+            project_id_for_directory(&b_str, &server_str),
+            expected,
+            "different origin path must not share the project id"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Without an origin, a linked worktree and any subdirectory of
+    /// the main checkout key on the main checkout's canonical path,
+    /// so they share its project id. Skipped when git is unavailable.
+    #[test]
+    fn linked_worktree_shares_main_checkout_project_key() {
+        if !git_available() {
+            return;
+        }
+        let root = move_temp_root("project-worktree");
+        let main = root.join("main");
+        let subdir = main.join("subdir");
+        let linked = root.join("linked");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let main_str = main.display().to_string();
+        let subdir_str = subdir.display().to_string();
+        let linked_str = linked.display().to_string();
+        let server_str = root.join("server").display().to_string();
+
+        assert!(git_ok(&main, &["init", "-q"]), "git init");
+        assert!(git_ok(&main, &["config", "user.email", "test@example.com"]));
+        assert!(git_ok(&main, &["config", "user.name", "Test"]));
+        std::fs::write(main.join("file.txt"), "x\n").unwrap();
+        assert!(git_ok(&main, &["add", "file.txt"]));
+        assert!(git_ok(&main, &["-c", "commit.gpgsign=false", "commit", "-qm", "init"]));
+        assert!(git_ok(&main, &["worktree", "add", "-q", &linked_str]), "git worktree add");
+
+        let main_canonical = canonical_or_self(&main);
+        assert_eq!(git_main_checkout(&main_str), Some(main_canonical.clone()));
+        assert_eq!(git_main_checkout(&linked_str), Some(main_canonical.clone()));
+        assert_eq!(git_main_checkout(&subdir_str), Some(main_canonical.clone()));
+        let main_key = main_canonical.display().to_string();
+        assert_eq!(project_key_for_directory(&main_str), main_key);
+        assert_eq!(project_key_for_directory(&linked_str), main_key);
+        assert_eq!(project_key_for_directory(&subdir_str), main_key);
+        assert_eq!(
+            project_id_for_directory(&linked_str, &server_str),
+            project_id_for_directory(&main_str, &server_str)
+        );
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

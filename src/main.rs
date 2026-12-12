@@ -337,7 +337,26 @@ async fn list_providers(
     if let Some(g) = loc_gate(&dir) {
         return g;
     }
-    located(&dir, s.registry.infos.clone()).into_response()
+    // Managed-policy gate: providers whose integration is denied by
+    // `integration.use` (or denied by id via `provider.use`) are dropped.
+    let infos: Vec<_> = s
+        .registry
+        .infos
+        .iter()
+        .filter(|p| {
+            let integration = p.integration_id.clone().unwrap_or_else(|| {
+                if p.id == "opencode" || p.id.starts_with("opencode-") {
+                    "opencode".to_string()
+                } else {
+                    p.id.clone()
+                }
+            });
+            routes_misc::policy_match_effect(&dir, "integration.use", &integration).as_deref() != Some("deny")
+                && routes_misc::policy_match_effect(&dir, "provider.use", &p.id).as_deref() != Some("deny")
+        })
+        .cloned()
+        .collect();
+    located(&dir, infos).into_response()
 }
 
 async fn get_provider(
@@ -1865,6 +1884,24 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    {
+        // Seed machine workspaces from served-dir config
+        // (`machine.workspaces: [{name|id, directory, provider?}]`).
+        let raw = config::load(&directory).raw;
+        if let Some(entries) = raw.pointer("/machine/workspaces").and_then(|v| v.as_array()) {
+            for entry in entries {
+                let mut e = entry.clone();
+                if let Some(d) = e.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()) {
+                    if !std::path::Path::new(&d).is_absolute() {
+                        if let Some(obj) = e.as_object_mut() {
+                            obj.insert("directory".to_string(), json!(std::path::Path::new(&directory).join(&d).display().to_string()));
+                        }
+                    }
+                }
+                let _ = machine_workspace::global().create(&e);
+            }
+        }
+    }
     if std::env::var("OPENCODE_RUST_REGISTER_CWD").is_ok_and(|v| v == "1") {
         if let Ok(cwd) = std::env::current_dir() {
             location_tracker::register(&cwd.display().to_string());
