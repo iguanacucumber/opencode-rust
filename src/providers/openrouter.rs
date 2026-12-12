@@ -17,8 +17,9 @@ const INTERNAL_SETTINGS_KEYS: &[&str] = &["baseURL", "baseUrl", "base_url", "api
 const REASONING_EFFORT_ALIASES: &[&str] = &["reasoning_effort", "reasoningEffort"];
 
 /// Responses API path relative to the provider `base_url`
-/// (`POST {base_url}/responses`). Not used by [`OpenRouterProvider::stream_chat`]
-/// yet: the live path stays `chat/completions` (see [`build_responses_body`]).
+/// (`POST {base_url}/responses`). Used by [`OpenRouterProvider::stream_chat`]
+/// when [`responses_supported`] holds for the model; otherwise the live
+/// path stays `chat/completions` (see [`build_responses_body`]).
 pub const RESPONSES_PATH: &str = "/responses";
 /// Body keys owned by [`build_responses_body`]; settings must never override
 /// them. `store` / `previous_response_id` are listed so settings values are
@@ -413,10 +414,10 @@ fn is_responses_managed_or_consumed(key: &str, value: &Value) -> bool {
 }
 
 /// Build an OpenRouter Responses API (`POST /responses`) request body.
-/// Pure: no I/O. This is **not** wired into `stream_chat`, which keeps
-/// sending [`build_body`] to `chat/completions` for every model; callers
-/// gate on [`responses_supported`] before using this body, and this helper
-/// deliberately does not check it.
+/// Pure: no I/O. `stream_chat` uses this body only when
+/// [`responses_supported`] holds for the model, and keeps sending
+/// [`build_body`] to `chat/completions` otherwise; this helper
+/// deliberately does not check [`responses_supported`] itself.
 ///
 /// Mapping:
 ///
@@ -501,9 +502,17 @@ impl Provider for OpenRouterProvider {
                 .filter(|key| !key.is_empty())
                 .context("OPENROUTER_API_KEY not set")?;
             let key = key_ref.to_owned();
-            let body = build_body(model, messages, tools)
-                .with_context(|| format!("build openrouter request body for model {}", model.model_id))?;
-            let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+            let use_responses = responses_supported(model);
+            let base = self.base_url.trim_end_matches('/');
+            let (body, url) = if use_responses {
+                let body = build_responses_body(model, messages, tools)
+                    .with_context(|| format!("build openrouter responses request body for model {}", model.model_id))?;
+                (body, format!("{base}{RESPONSES_PATH}"))
+            } else {
+                let body = build_body(model, messages, tools)
+                    .with_context(|| format!("build openrouter request body for model {}", model.model_id))?;
+                (body, format!("{base}/chat/completions"))
+            };
             let resp = self
                 .client
                 .post(url.as_str())
@@ -523,7 +532,11 @@ impl Provider for OpenRouterProvider {
                 };
                 anyhow::bail!("openrouter {status}: {text}");
             }
-            Ok(crate::providers::sse_openai_stream(resp.bytes_stream()))
+            if use_responses {
+                Ok(responses_sse_stream(resp.bytes_stream()))
+            } else {
+                Ok(crate::providers::sse_openai_stream(resp.bytes_stream()))
+            }
         })
     }
 }
@@ -532,6 +545,9 @@ impl Provider for OpenRouterProvider {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     fn test_model(settings: Value) -> ModelInfo {
         ModelInfo {
@@ -1058,10 +1074,177 @@ mod tests {
         let body = responses_body_for(json!({"max_tokens": 123, "max_output_tokens": 456}), &messages, &[]);
         assert_eq!(body["max_output_tokens"], json!(456));
     }
+
+    /// One-shot fake HTTP server on an ephemeral port (pattern copied from
+    /// the `providers::go` tests): captures the raw request before
+    /// responding, then replies `200` with a canned body.
+    struct FakeServer {
+        base_url: String,
+        captured_request: Arc<Mutex<String>>,
+    }
+
+    impl FakeServer {
+        fn captured(&self) -> String {
+            self.captured_request.lock().expect("capture lock").clone()
+        }
+
+        fn captured_header(&self, name: &str) -> Option<String> {
+            self.captured().lines().skip(1).find_map(|line| {
+                let (existing, value) = line.split_once(':')?;
+                existing.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+            })
+        }
+
+        fn captured_body(&self) -> Value {
+            let captured = self.captured();
+            let (_, body) = captured.split_once("\r\n\r\n").expect("request header/body separator");
+            serde_json::from_str(body).expect("request body is JSON")
+        }
+    }
+
+    fn find_header_end(buffer: &[u8]) -> Option<usize> {
+        buffer.windows(4).position(|window| window == &b"\r\n\r\n"[..])
+    }
+
+    fn request_content_length(header_block: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(header_block);
+        for line in text.lines() {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    return value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
+
+    fn spawn_fake_server(content_type: &str, body: String) -> FakeServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let port = listener.local_addr().expect("fake server addr").port();
+        let captured_request = Arc::new(Mutex::new(String::new()));
+        let captured_for_thread = Arc::clone(&captured_request);
+        let content_type = content_type.to_owned();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Some(header_end) = find_header_end(&request) {
+                    if request.len() >= header_end + 4 + request_content_length(&request[..header_end]) {
+                        break;
+                    }
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            if let Ok(mut slot) = captured_for_thread.lock() {
+                *slot = String::from_utf8_lossy(&request).into_owned();
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        FakeServer {
+            base_url: format!("http://127.0.0.1:{port}"),
+            captured_request,
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_chat_posts_to_responses_when_supported() {
+        use futures_util::StreamExt as _;
+        let sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\",\"item_id\":\"msg_1\",\"output_index\":0}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\",\"item_id\":\"msg_1\",\"output_index\":0}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n",
+        );
+        let server = spawn_fake_server("text/event-stream", sse.to_owned());
+        let provider = OpenRouterProvider::new(Some("test-key-responses".into()), server.base_url.clone());
+        let model = test_model(json!({"supports_responses": true}));
+        let messages = [ChatMessage::text("user", "hello")];
+
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(&model, &messages, &[], "ses_or_responses"),
+        )
+        .await
+        .expect("responses request timed out")
+        .expect("responses stream opens");
+        let results: Vec<anyhow::Result<StreamEvent>> = tokio::time::timeout(Duration::from_secs(2), stream.collect())
+            .await
+            .expect("responses stream timed out");
+        let events: Vec<StreamEvent> = results
+            .into_iter()
+            .collect::<anyhow::Result<Vec<_>>>()
+            .expect("responses events parse");
+
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(matches!(&events[0], StreamEvent::TextDelta(text) if text == "Hel"));
+        assert!(matches!(&events[1], StreamEvent::TextDelta(text) if text == "lo"));
+        assert!(
+            matches!(&events[2], StreamEvent::Usage(usage) if *usage == json!({"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}))
+        );
+        assert!(matches!(&events[3], StreamEvent::Done { finish_reason: Some(reason) } if reason == "completed"));
+
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /responses"), "request: {captured}");
+        assert_eq!(
+            server.captured_header("Authorization").as_deref(),
+            Some("Bearer test-key-responses")
+        );
+        assert_eq!(server.captured_header("x-opencode-session").as_deref(), Some("ses_or_responses"));
+        let body = server.captured_body();
+        assert_eq!(body["model"], json!("anthropic/claude-test"));
+        assert_eq!(
+            body["input"],
+            json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}])
+        );
+        assert!(body.get("messages").is_none(), "responses body must not carry messages: {body}");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_posts_to_chat_completions_by_default() {
+        use futures_util::StreamExt as _;
+        let server = spawn_fake_server(
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_owned(),
+        );
+        let provider = OpenRouterProvider::new(Some("test-key-chat".into()), server.base_url.clone());
+        let model = test_model(Value::Null);
+        let messages = [ChatMessage::text("user", "hello")];
+
+        let stream = tokio::time::timeout(Duration::from_secs(2), provider.stream_chat(&model, &messages, &[], "ses_or_chat"))
+            .await
+            .expect("chat request timed out")
+            .expect("chat stream opens");
+        let results: Vec<anyhow::Result<StreamEvent>> = tokio::time::timeout(Duration::from_secs(2), stream.collect())
+            .await
+            .expect("chat stream timed out");
+        let events: Vec<StreamEvent> = results.into_iter().collect::<anyhow::Result<Vec<_>>>().expect("chat events parse");
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(&events[0], StreamEvent::TextDelta(text) if text == "hi"));
+
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /chat/completions"), "request: {captured}");
+        let body = server.captured_body();
+        assert_eq!(body["messages"], json!([{"role": "user", "content": "hello"}]));
+        assert!(body.get("input").is_none(), "chat body must not carry input: {body}");
+    }
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI Responses SSE parsing (pure; not wired into `stream_chat` yet).
+// OpenAI Responses SSE parsing (pure; wired into `stream_chat` via
+// `responses_sse_stream` when `responses_supported` holds).
 //
 // Same event vocabulary and `StreamEvent` shapes as the sibling native
 // Responses parser intended for `providers::go`: line-level `data:` frames
@@ -1076,7 +1259,8 @@ mod tests {
 // item carries `call_id`/`name` (and usually empty `arguments`), while
 // `response.function_call_arguments.delta` carries only `item_id`,
 // `output_index`, and the argument fragment. This parser therefore keeps
-// per-call state for the duration of one `parse_responses_sse` call,
+// per-call state for the lifetime of one `ResponsesSseParser` instance
+// (one `parse_responses_sse` call, or one live `responses_sse_stream`),
 // mapping both `item_id` and `output_index` to the call so argument
 // deltas are emitted with the tracked `id`/`name`. Full-argument
 // terminals (`response.output_item.done`, `function_call_arguments.done`)
@@ -1311,9 +1495,9 @@ fn responses_error(event: &Value) -> anyhow::Result<StreamEvent> {
     anyhow::bail!("openrouter responses stream error: {}", responses_error_message(event))
 }
 
-/// Parse a complete OpenAI Responses SSE payload into `StreamEvent`s.
-/// Pure and line-level: no I/O, and call-tracking state lives only for
-/// the duration of this call.
+/// Stateful line-level OpenAI Responses SSE parser. Pure: no I/O, and
+/// call-tracking state lives in the instance for as long as it is fed lines
+/// (one `parse_responses_sse` call, or one live `responses_sse_stream`).
 ///
 /// Handles `data:` lines (bare JSON lines and `[DONE]` are also accepted),
 /// using the JSON `type`, or the preceding SSE `event:` line when the
@@ -1332,52 +1516,61 @@ fn responses_error(event: &Value) -> anyhow::Result<StreamEvent> {
 ///   non-null top-level `error` → `Err`
 /// - `[DONE]` → `Done { finish_reason: None }`
 ///
-/// Malformed JSON lines and all other events are skipped. Not wired into
-/// `stream_chat`.
-#[must_use]
-pub fn parse_responses_sse(data: &str) -> Vec<anyhow::Result<StreamEvent>> {
-    let mut events: Vec<anyhow::Result<StreamEvent>> = Vec::new();
-    let mut calls = ResponsesCallTracker::default();
-    let mut pending_event: Option<String> = None;
+/// Malformed JSON lines and all other events are skipped.
+///
+/// The parser holds its function-call tracker and a pending `event:` name
+/// across lines, so a `function_call_arguments.delta` keeps the
+/// `id`/`name` announced by the preceding `response.output_item.added`
+/// and terminals still emit only the unsent argument suffix. (Calling the
+/// one-shot `parse_responses_sse` facade fresh per line would reset that
+/// state on every line, which is why the live stream holds an instance.)
+#[derive(Default)]
+struct ResponsesSseParser {
+    calls: ResponsesCallTracker,
+    pending_event: Option<String>,
+}
 
-    for raw_line in data.lines() {
+impl ResponsesSseParser {
+    /// Feed one complete SSE line; returns the events it completes.
+    fn push_line(&mut self, raw_line: &str) -> Vec<anyhow::Result<StreamEvent>> {
+        let mut events: Vec<anyhow::Result<StreamEvent>> = Vec::new();
         let line = raw_line.trim();
         if line.is_empty() {
-            continue;
+            return events;
         }
         if let Some(event_name) = line.strip_prefix("event:") {
-            pending_event = Some(event_name.trim().to_owned());
-            continue;
+            self.pending_event = Some(event_name.trim().to_owned());
+            return events;
         }
         let payload = if let Some(data) = line.strip_prefix("data:") {
             data.trim()
         } else if line.starts_with('{') || line == "[DONE]" {
             line
         } else {
-            continue;
+            return events;
         };
         if payload == "[DONE]" {
-            pending_event = None;
+            self.pending_event = None;
             events.push(Ok(StreamEvent::Done { finish_reason: None }));
-            continue;
+            return events;
         }
         let Ok(event) = serde_json::from_str::<Value>(payload) else {
-            pending_event = None;
-            continue;
+            self.pending_event = None;
+            return events;
         };
         let event_type = event
             .get("type")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
-            .or_else(|| pending_event.take());
-        pending_event = None;
+            .or_else(|| self.pending_event.take());
+        self.pending_event = None;
 
         // `response.failed` and any non-null top-level `error` are stream
         // errors, whatever (or no) `type` says.
         let has_top_level_error = event.get("error").is_some_and(|error| !error.is_null());
         if event_type.as_deref() == Some("response.failed") || has_top_level_error {
             events.push(responses_error(&event));
-            continue;
+            return events;
         }
 
         match event_type.as_deref() {
@@ -1396,20 +1589,20 @@ pub fn parse_responses_sse(data: &str) -> Vec<anyhow::Result<StreamEvent>> {
                 }
             }
             Some("response.output_item.added") => {
-                if let Some(tool_call) = calls.item_added(&event) {
+                if let Some(tool_call) = self.calls.item_added(&event) {
                     events.push(Ok(tool_call));
                 }
             }
             Some("response.function_call_arguments.delta") => {
-                events.push(Ok(calls.args_delta(&event)));
+                events.push(Ok(self.calls.args_delta(&event)));
             }
             Some("response.function_call_arguments.done") => {
-                if let Some(tool_call) = calls.args_done(&event) {
+                if let Some(tool_call) = self.calls.args_done(&event) {
                     events.push(Ok(tool_call));
                 }
             }
             Some("response.output_item.done") => {
-                if let Some(tool_call) = calls.item_done(&event) {
+                if let Some(tool_call) = self.calls.item_done(&event) {
                     events.push(Ok(tool_call));
                 }
             }
@@ -1433,14 +1626,85 @@ pub fn parse_responses_sse(data: &str) -> Vec<anyhow::Result<StreamEvent>> {
             // anything unrecognised: no `StreamEvent`.
             _ => {}
         }
+        events
+    }
+}
+
+/// Parse a complete OpenAI Responses SSE payload into `StreamEvent`s by
+/// feeding each line to a fresh [`ResponsesSseParser`]. See that type for
+/// why the live stream keeps one parser instance across lines instead of
+/// calling this one-shot facade per line.
+#[must_use]
+pub fn parse_responses_sse(data: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    let mut parser = ResponsesSseParser::default();
+    let mut events = Vec::new();
+    for line in data.lines() {
+        events.extend(parser.push_line(line));
     }
     events
+}
+
+/// Live Responses SSE stream over a `reqwest` byte stream: the buffered
+/// `unfold` pattern of `providers::sse_openai_stream`, local to this
+/// provider. Bytes accumulate in a line buffer; only complete lines are
+/// fed to one long-lived [`ResponsesSseParser`] (so the preceding `event:`
+/// line and function-call tracking survive chunk boundaries), and any
+/// unterminated tail is flushed at end of stream.
+fn responses_sse_stream<S>(stream: S) -> BoxStream
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let init = (
+        stream.boxed(),
+        String::new(),
+        ResponsesSseParser::default(),
+        std::collections::VecDeque::new(),
+    );
+    Box::pin(futures_util::stream::unfold(
+        init,
+        |(mut stream, mut buf, mut parser, mut pending)| async move {
+            loop {
+                if let Some(ev) = pending.pop_front() {
+                    return Some((ev, (stream, buf, parser, pending)));
+                }
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        // Only process complete lines; hold any partial tail.
+                        let cut = buf.rfind('\n').map(|i| i + 1).unwrap_or(0);
+                        if cut == 0 {
+                            continue;
+                        }
+                        let complete: String = buf.drain(..cut).collect();
+                        for line in complete.lines() {
+                            pending.extend(parser.push_line(line));
+                        }
+                    }
+                    Some(Err(e)) => return Some((Err(e.into()), (stream, buf, parser, pending))),
+                    None => {
+                        if buf.is_empty() {
+                            return None;
+                        }
+                        let rest = std::mem::take(&mut buf);
+                        for line in rest.lines() {
+                            pending.extend(parser.push_line(line));
+                        }
+                        if let Some(ev) = pending.pop_front() {
+                            return Some((ev, (stream, buf, parser, pending)));
+                        }
+                        return None;
+                    }
+                }
+            }
+        },
+    ))
 }
 
 /// Byte-slice counterpart of [`parse_responses_sse`] for a complete
 /// payload: invalid UTF-8 is replaced lossily rather than failing.
 /// Pure and one-shot (returns the parsed events, not a live stream);
-/// not wired into `stream_chat`.
+/// the live path uses `responses_sse_stream` instead.
 #[must_use]
 pub fn responses_stream_from_bytes(bytes: &[u8]) -> Vec<anyhow::Result<StreamEvent>> {
     parse_responses_sse(&String::from_utf8_lossy(bytes))

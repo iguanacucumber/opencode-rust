@@ -850,3 +850,149 @@ mod tests {
         assert!(is_reasoning_model(&model));
     }
 }
+
+/// Normal interval between catalog refreshes after a success (and the
+/// re-check interval while policy deny-all is in effect).
+const REFRESH_NORMAL_INTERVAL_SECS: u64 = 15 * 60;
+/// Base of the exponential failure backoff: the first failure waits this long.
+const REFRESH_FAILURE_BASE_SECS: u64 = 15;
+/// Ceiling for the exponential failure backoff.
+const REFRESH_FAILURE_CAP_SECS: u64 = 60 * 60;
+const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Delay before the next catalog refresh attempt.
+///
+/// `attempt` is the consecutive-failure count, with `0` meaning the
+/// last refresh succeeded (or none has failed yet):
+///
+/// - `attempt == 0`: the normal interval, 15 minutes, regardless of
+///   `base_secs` — the success path. Callers reset their failure
+///   count to `0` after a successful refresh and sleep this long.
+/// - `attempt >= 1`: failure number `attempt`, delayed by
+///   `base_secs * 2^(attempt - 1)` seconds, capped at 1 hour. With
+///   the production base of 15s that is 15s, 30s, 60s, 120s, …,
+///   saturating at 1h.
+///
+/// The arithmetic saturates, so arbitrarily large attempts (including
+/// `u32::MAX`) cannot overflow; a `base_secs` of `0` yields a zero
+/// failure delay.
+#[must_use]
+pub fn next_refresh_delay(attempt: u32, base_secs: u64) -> std::time::Duration {
+    if attempt == 0 {
+        return std::time::Duration::from_secs(REFRESH_NORMAL_INTERVAL_SECS);
+    }
+    let factor = 1_u64.checked_shl(attempt - 1).unwrap_or(u64::MAX);
+    let scaled = base_secs.saturating_mul(factor);
+    std::time::Duration::from_secs(scaled.min(REFRESH_FAILURE_CAP_SECS))
+}
+
+/// Refresh the live catalog forever, sleeping between attempts.
+///
+/// Loops the one-shot spawn previously inlined in `main`: snapshot
+/// the registry, fetch models.dev under a 10s timeout, and on a
+/// non-empty result merge config models over the live ones,
+/// `replace_models`, and rebuild the pre-serialized `/api/model`
+/// cache body in `cache`. `directory` is the config directory
+/// (`config::load`); `location_dir` is written as the cache body's
+/// `location.directory` (callers pass the same value for both).
+///
+/// A `provider.use` / `deny` / `*` policy rule skips the fetch for
+/// that iteration and re-checks after the normal interval, so a
+/// later config edit can re-enable refresh. Timeouts and empty
+/// results keep the existing registry/cache untouched and back off
+/// exponentially (see `next_refresh_delay`); success resets the
+/// failure count. Note `refresh` itself is infallible — it returns
+/// the fallback catalog on fetch errors — so today only a timeout
+/// or an empty result counts as a failure here.
+///
+/// Never returns; spawn it (e.g. with `tokio::spawn`, owning the
+/// registry/cache borrows' sources in the spawned task).
+pub async fn refresh_loop(
+    registry: &crate::providers::Registry,
+    cache: &std::sync::RwLock<String>,
+    directory: String,
+    location_dir: String,
+) {
+    let mut consecutive_failures: u32 = 0;
+    loop {
+        let denied_all = crate::config::load(&directory)
+            .raw
+            .get("policies")
+            .and_then(|v| v.as_array())
+            .map(|rules| {
+                rules.iter().any(|r| {
+                    r.get("action").and_then(|v| v.as_str()) == Some("provider.use")
+                        && r.get("effect").and_then(|v| v.as_str()) == Some("deny")
+                        && r.get("resource").and_then(|v| v.as_str()) == Some("*")
+                })
+            })
+            .unwrap_or(false);
+        if denied_all {
+            tokio::time::sleep(next_refresh_delay(0, REFRESH_FAILURE_BASE_SECS)).await;
+            continue;
+        }
+        let snapshot = registry.models_snapshot();
+        match tokio::time::timeout(REFRESH_TIMEOUT, refresh(&snapshot)).await {
+            Ok(models) if !models.is_empty() => {
+                consecutive_failures = 0;
+                let extra = config_models(&crate::config::load(&directory).raw);
+                let merged = merge_models(models, extra);
+                registry.replace_models(merged);
+                let body = serde_json::to_string(&json!({"location": {"directory": &location_dir}, "data": registry.models_snapshot()}))
+                    .unwrap_or_default();
+                if let Ok(mut g) = cache.write() {
+                    *g = body;
+                }
+            }
+            Ok(_) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tracing::warn!("catalog refresh returned no models; keeping existing catalog");
+            }
+            Err(_) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tracing::warn!("catalog refresh timed out; keeping existing catalog");
+            }
+        }
+        tokio::time::sleep(next_refresh_delay(consecutive_failures, REFRESH_FAILURE_BASE_SECS)).await;
+    }
+}
+
+#[cfg(test)]
+mod refresh_delay_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn success_attempt_zero_is_normal_interval() {
+        assert_eq!(next_refresh_delay(0, 15), Duration::from_secs(15 * 60));
+        // `base_secs` is the failure base only; ignored on success.
+        assert_eq!(next_refresh_delay(0, 900), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn failure_attempts_double_from_base() {
+        assert_eq!(next_refresh_delay(1, 15), Duration::from_secs(15));
+        assert_eq!(next_refresh_delay(2, 15), Duration::from_secs(30));
+        assert_eq!(next_refresh_delay(3, 15), Duration::from_secs(60));
+        assert_eq!(next_refresh_delay(4, 15), Duration::from_secs(120));
+        assert_eq!(next_refresh_delay(1, 10), Duration::from_secs(10));
+        assert_eq!(next_refresh_delay(3, 10), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn failure_delay_caps_at_one_hour_without_overflow() {
+        // 15 * 2^7 = 1920 < cap; 15 * 2^8 = 3840 > cap.
+        assert_eq!(next_refresh_delay(8, 15), Duration::from_secs(1920));
+        assert_eq!(next_refresh_delay(9, 15), Duration::from_secs(3600));
+        assert_eq!(next_refresh_delay(100, 15), Duration::from_secs(3600));
+        assert_eq!(next_refresh_delay(u32::MAX, 15), Duration::from_secs(3600));
+        // The cap applies even when the base alone exceeds it.
+        assert_eq!(next_refresh_delay(1, 7200), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn zero_base_stays_zero_on_failure() {
+        assert_eq!(next_refresh_delay(1, 0), Duration::from_secs(0));
+        assert_eq!(next_refresh_delay(5, 0), Duration::from_secs(0));
+    }
+}

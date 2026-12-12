@@ -17,6 +17,13 @@
 //! 404, duplicate-questions 400, media/blob/video-not-found 404s and
 //! blob/session 404s. These need no provider call or fake service, only
 //! pre-provider validation/lookup, unlike the Class C success paths.
+//!
+//! Round 6 active space slices (no `#[ignore]`, expected red until the
+//! SpaceStore/SpaceBus main wiring lands — subagents 5/15; spec shapes in
+//! `docs/spec/openapi.json` + `docs/r5-space-notes.md`): space write
+//! revision/cursor, sync snapshot page with entry+cursor, the `/api/event`
+//! SSE stream space subscribe attaches to (status/content-type only), and
+//! reset -> old-cursor snapshot + empty-space snapshot.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -580,6 +587,144 @@ fn usage_limits_no_key_data_null_200() {
     assert!(ct.contains("application/json"), "usage limits content-type JSON, got {ct:?}");
     assert_contains(&resp.body, "\"location\":{", "usage limits location envelope");
     assert_contains(&resp.body, "\"data\":null", "usage limits no-key data is null");
+}
+
+// ================= Round 6 ACTIVE space (expected red) =================
+//
+// Spec shapes (docs/spec/openapi.json, docs/r5-space-notes.md §2): no
+// location/data wrapper on this surface — write req
+// `{changes:[{space,key,value}]}`, sync req `{spaces:[{space,cursor?}]}`,
+// responses bare `{spaces:[{space,revision,cursor}]}` / `{pages:[Space.Page]}`,
+// subscribe is POST 204 attaching spaces to an open `/api/event` SSE stream,
+// reset is POST 204 replacing only the epoch. Envelope (`{pages}` vs a
+// located `{data:{pages}}` wrapper) is deliberately not pinned; payload
+// fields are. Expected red until main wiring lands the SpaceStore writes/
+// sync (subagent 5) + SpaceBus/SSE attach (subagent 15): today write/sync
+// routes are absent (404) and reset/subscribe are no-op stubs.
+
+/// ACTIVE Round 6 (expected red until SpaceStore wiring). Spec write:
+/// `{changes:[{space,key,value}]}` -> 200 `{spaces:[{space,revision,cursor}]}`
+/// with `revision`/`cursor` = the space head after the write (first set
+/// takes revision 1).
+#[test]
+fn space_write_returns_space_revision_cursor_200() {
+    let server = start_server();
+    let resp = post_json(
+        server.port,
+        "/api/experimental/space/write",
+        r#"{"changes":[{"space":"s1","key":"a","value":"1"}]}"#,
+    );
+    assert_eq!(resp.status, 200, "space write body: {}", resp.body);
+    assert_contains(&resp.body, "\"space\":\"s1\"", "space write space");
+    assert_contains(&resp.body, "\"revision\":1", "space write revision after first set");
+    let cursor = field_str(&resp.body, "\"cursor\":\"");
+    assert!(!cursor.is_empty(), "space write cursor non-empty");
+}
+
+/// ACTIVE Round 6 (expected red until SpaceStore wiring). Spec sync:
+/// `{spaces:[{space}]}` (no cursor) -> `{pages:[...]}` holding a snapshot
+/// page carrying the written entry `a=1` and its cursor.
+#[test]
+fn space_sync_returns_snapshot_page_with_entry_and_cursor() {
+    let server = start_server();
+    let write = post_json(
+        server.port,
+        "/api/experimental/space/write",
+        r#"{"changes":[{"space":"s1","key":"a","value":"1"}]}"#,
+    );
+    assert_eq!(write.status, 200, "space write setup body: {}", write.body);
+
+    let resp = post_json(server.port, "/api/experimental/space/sync", r#"{"spaces":[{"space":"s1"}]}"#);
+    assert_eq!(resp.status, 200, "space sync body: {}", resp.body);
+    assert_contains(&resp.body, "\"pages\":[", "space sync pages array");
+    assert_contains(&resp.body, "\"type\":\"snapshot\"", "space sync snapshot page (no cursor)");
+    assert_contains(&resp.body, "\"space\":\"s1\"", "space sync page space");
+    assert_contains(&resp.body, "\"revision\":1", "space sync page revision");
+    assert_contains(&resp.body, "\"key\":\"a\"", "space sync entry key");
+    assert_contains(&resp.body, "\"value\":\"1\"", "space sync entry value");
+    let cursor = field_str(&resp.body, "\"cursor\":\"");
+    assert!(!cursor.is_empty(), "space sync page cursor non-empty");
+}
+
+/// ACTIVE Round 6 (expected red until SpaceStore wiring; write/sync setup
+/// gate this). Per spec, `experimental.space.subscribe` is itself POST 204
+/// attaching spaces to an open `GET /api/event` stream — the SSE surface
+/// is that stream. Per the Round 6 brief this slice pins only that
+/// stream: status 200 + `text/event-stream` via the raw `connect_sse`
+/// helper, with frame assertions intentionally skipped.
+#[test]
+fn space_subscribe_sse_stream_200_text_event_stream() {
+    let server = start_server();
+    let write = post_json(
+        server.port,
+        "/api/experimental/space/write",
+        r#"{"changes":[{"space":"s1","key":"a","value":"1"}]}"#,
+    );
+    assert_eq!(write.status, 200, "space write setup body: {}", write.body);
+    let sync = post_json(server.port, "/api/experimental/space/sync", r#"{"spaces":[{"space":"s1"}]}"#);
+    assert_eq!(sync.status, 200, "space sync setup body: {}", sync.body);
+    let cursor = field_str(&sync.body, "\"cursor\":\"");
+    assert!(!cursor.is_empty(), "space sync setup cursor non-empty");
+
+    let conn = connect_sse(server.port, "/api/event");
+    assert_eq!(conn.status, 200, "space subscribe SSE stream status");
+    let ct = conn.header("content-type").unwrap_or("");
+    assert!(
+        ct.contains("text/event-stream"),
+        "space subscribe SSE content-type text/event-stream, got {ct:?}"
+    );
+}
+
+/// ACTIVE Round 6 (expected red until SpaceStore wiring; reset stub alone
+/// already returns 204 today). Spec reset: POST no body -> 204, replaces
+/// only the epoch (data/revisions survive). Afterwards sync with the old
+/// (wrong-epoch) cursor returns a snapshot page under a new epoch — sync
+/// never returns a `resync` page; `experimental.space.resync` is the
+/// subscribe catch-up SSE event for the same unusable-cursor case. A
+/// never-written space syncs as an empty snapshot (`entries:[]`, rev 0).
+#[test]
+fn space_reset_then_sync_old_cursor_snapshot_and_empty_space_snapshot() {
+    let server = start_server();
+    let write = post_json(
+        server.port,
+        "/api/experimental/space/write",
+        r#"{"changes":[{"space":"s1","key":"a","value":"1"}]}"#,
+    );
+    assert_eq!(write.status, 200, "space write setup body: {}", write.body);
+
+    let before = post_json(server.port, "/api/experimental/space/sync", r#"{"spaces":[{"space":"s1"}]}"#);
+    assert_eq!(before.status, 200, "space sync before reset body: {}", before.body);
+    let old_epoch = field_str(&before.body, "\"epoch\":\"");
+    let old_cursor = field_str(&before.body, "\"cursor\":\"");
+    assert!(!old_epoch.is_empty(), "pre-reset snapshot epoch non-empty");
+    assert!(!old_cursor.is_empty(), "pre-reset snapshot cursor non-empty");
+
+    let reset = http_request(server.port, "POST", "/api/experimental/space/reset", None);
+    assert_eq!(reset.status, 204, "space reset body: {}", reset.body);
+
+    let after_body = format!(r#"{{"spaces":[{{"space":"s1","cursor":"{old_cursor}"}}]}}"#);
+    let after = post_json(server.port, "/api/experimental/space/sync", &after_body);
+    assert_eq!(after.status, 200, "space sync after reset body: {}", after.body);
+    assert_contains(&after.body, "\"type\":\"snapshot\"", "post-reset old-cursor sync is a snapshot");
+    let new_epoch = field_str(&after.body, "\"epoch\":\"");
+    assert_ne!(new_epoch, old_epoch, "reset replaces the epoch");
+    assert_contains(
+        &after.body,
+        "\"key\":\"a\"",
+        "post-reset snapshot keeps written key (data survives reset)",
+    );
+    assert_contains(&after.body, "\"value\":\"1\"", "post-reset snapshot keeps written value");
+    let new_cursor = field_str(&after.body, "\"cursor\":\"");
+    assert!(!new_cursor.is_empty(), "post-reset snapshot cursor non-empty");
+    assert_ne!(new_cursor, old_cursor, "post-reset cursor differs from pre-reset cursor");
+
+    let empty = post_json(server.port, "/api/experimental/space/sync", r#"{"spaces":[{"space":"s-empty"}]}"#);
+    assert_eq!(empty.status, 200, "space empty sync body: {}", empty.body);
+    assert_contains(&empty.body, "\"type\":\"snapshot\"", "empty space sync is a snapshot");
+    assert_contains(&empty.body, "\"entries\":[]", "empty space snapshot has no entries");
+    assert_contains(&empty.body, "\"revision\":0", "empty space snapshot revision 0");
+    let empty_cursor = field_str(&empty.body, "\"cursor\":\"");
+    assert!(!empty_cursor.is_empty(), "empty space snapshot cursor non-empty");
 }
 
 // ================= Class B: pending (ignored) =================

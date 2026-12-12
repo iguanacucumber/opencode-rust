@@ -15,8 +15,84 @@ pub struct SessionState {
     pub messages: Vec<Value>,
 }
 
+/// One pending (not yet delivered) inbox item for a session, in the
+/// spec `Session.Inbox.*` model (`Session.Inbox.Item` = User |
+/// Synthetic | Compaction | Move). `id` carries the `msg_` prefix
+/// (`Session.Message.ID`, as in upstream): when a `user` item is
+/// delivered its id becomes the user message id (see
+/// [`Engine::run_prompt`]). `kind` is one of `user` / `synthetic` /
+/// `compaction` / `move` ([`INBOX_KINDS`]); `delivery` is `steer` or
+/// `queue` ([`INBOX_DELIVERIES`], default `steer`). Storage is the
+/// in-memory `Engine::inbox` map for now — no trait, no persistence;
+/// a durable store can replace it behind these same methods.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InboxItem {
+    pub id: String,
+    pub session_id: String,
+    pub kind: String,
+    pub payload: Value,
+    pub delivery: String,
+    pub time_created: i64,
+}
+
+impl InboxItem {
+    /// Wire shape `Session.Inbox.Item`:
+    /// `{id, sessionID, time: {created}, type, payload, delivery}`
+    /// (exactly the variant fields; `type` is the spec name for `kind`).
+    pub fn to_wire(&self) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "sessionID": self.session_id,
+            "time": {"created": self.time_created},
+            "type": self.kind,
+            "payload": self.payload,
+            "delivery": self.delivery,
+        })
+    }
+}
+
+/// `Session.Inbox.*` variant kinds accepted by [`Engine::enqueue`].
+pub const INBOX_KINDS: &[&str] = &["user", "synthetic", "compaction", "move"];
+
+/// `Session.Inbox.Delivery` values accepted by [`Engine::enqueue`] /
+/// [`Engine::patch_inbox`].
+pub const INBOX_DELIVERIES: &[&str] = &["steer", "queue"];
+
+/// Normalize an inbox kind: known kinds pass through, anything else
+/// falls back to `user` (the only kind `run_prompt` delivers).
+fn normalize_inbox_kind(kind: &str) -> String {
+    if INBOX_KINDS.contains(&kind) {
+        kind.to_string()
+    } else {
+        "user".to_string()
+    }
+}
+
+/// Normalize a delivery mode: `queue` passes through, anything else
+/// (including empty/absent) is the spec default, `steer`.
+fn normalize_inbox_delivery(delivery: &str) -> String {
+    if delivery == "queue" {
+        "queue".to_string()
+    } else {
+        "steer".to_string()
+    }
+}
+
+/// Text carried by an inbox payload: a bare string payload, or an
+/// object's `text` field (`Session.Inbox.UserPayload` /
+/// `SyntheticPayload`); empty when neither shape applies.
+fn inbox_payload_text(payload: &Value) -> String {
+    match payload {
+        Value::String(s) => s.clone(),
+        _ => payload.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+    }
+}
+
 /// Session-scoped failure mirroring the wire errors the HTTP layer maps:
 /// `NotFound` to `404 {"_tag": "SessionNotFoundError", "sessionID": ...}`,
+/// `MessageNotFound` to `404 {"_tag": "MessageNotFoundError",
+/// "sessionID": <path session>, "messageID": ...}` (the session id is the
+/// caller's path parameter; only the message id travels in the variant),
 /// and the `move_session` destination variants to `400
 /// {"_tag": "InvalidRequestError", "message": ...}` with the messages
 /// `Directory does not exist: {abs}` / `Not a directory: {abs}` (upstream
@@ -28,6 +104,11 @@ pub enum SessionError {
     DirMissing(String),
     /// Move destination (absolute, resolved) exists but is not a directory.
     NotDir(String),
+    /// Revert boundary (or commit target) message id, absent from the
+    /// session's durable messages.
+    MessageNotFound(String),
+    /// `commit_revert` was called with no revert staged on the session.
+    NoRevertStaged,
 }
 
 impl std::fmt::Display for SessionError {
@@ -36,6 +117,8 @@ impl std::fmt::Display for SessionError {
             SessionError::NotFound(id) => write!(f, "session not found: {id}"),
             SessionError::DirMissing(abs) => write!(f, "Directory does not exist: {abs}"),
             SessionError::NotDir(abs) => write!(f, "Not a directory: {abs}"),
+            SessionError::MessageNotFound(id) => write!(f, "message not found: {id}"),
+            SessionError::NoRevertStaged => write!(f, "no staged revert"),
         }
     }
 }
@@ -147,6 +230,9 @@ pub struct Engine {
     pub directory: String,
     pub sessions: Mutex<HashMap<String, SessionState>>,
     pub cancelled: Mutex<HashSet<String>>,
+    /// Pending inbox items per session id, oldest first (insertion
+    /// order). In-memory only; see [`InboxItem`].
+    pub inbox: Mutex<HashMap<String, Vec<InboxItem>>>,
 }
 
 impl Engine {
@@ -158,6 +244,7 @@ impl Engine {
             directory,
             sessions: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
+            inbox: Mutex::new(HashMap::new()),
         }
     }
 
@@ -359,6 +446,7 @@ impl Engine {
         self.db.delete_session(id).ok();
         self.sessions.lock().unwrap().remove(id);
         self.cancelled.lock().unwrap().remove(id);
+        self.inbox.lock().unwrap().remove(id);
         for child in &children {
             self.delete(child);
         }
@@ -1133,6 +1221,134 @@ impl Engine {
         Ok(msg)
     }
 
+    /// Enqueue a pending inbox item for session `id` and return it.
+    /// `kind` is normalized via [`INBOX_KINDS`] (unknown → `user`),
+    /// `delivery` via [`INBOX_DELIVERIES`] (anything but `queue` →
+    /// `steer`, the spec default). The id is minted here with the
+    /// `msg_` prefix, so a delivered `user` item's id is already the
+    /// future user message id ([`Engine::run_prompt`]). No session
+    /// existence check is made — callers that must 404 check
+    /// [`Engine::exists`] first (the HTTP layer does). Emits
+    /// `session.inbox.enqueued` (`{inboxID, item}`).
+    pub fn enqueue(&self, id: &str, kind: &str, payload: Value, delivery: &str) -> InboxItem {
+        let item = InboxItem {
+            id: gen_id("msg"),
+            session_id: id.to_string(),
+            kind: normalize_inbox_kind(kind),
+            payload,
+            delivery: normalize_inbox_delivery(delivery),
+            time_created: now_ms(),
+        };
+        self.inbox.lock().unwrap().entry(id.to_string()).or_default().push(item.clone());
+        let data = serde_json::json!({"inboxID": item.id, "item": item.to_wire()});
+        self.bus.session_event("session.inbox.enqueued", id, data.clone());
+        self.record_event(id, "session.inbox.enqueued", &data);
+        item
+    }
+
+    /// Pending inbox items for session `id`, oldest first, in wire
+    /// shape ([`InboxItem::to_wire`]). Empty for unknown sessions or
+    /// an empty queue. Backs `GET /api/session/{sessionID}/inbox`.
+    pub fn list_inbox(&self, id: &str) -> Vec<Value> {
+        self.inbox
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|items| items.iter().map(InboxItem::to_wire).collect())
+            .unwrap_or_default()
+    }
+
+    /// One pending inbox item by id, if it is still queued for
+    /// session `id` (delivered/cancelled items are gone).
+    pub fn get_inbox(&self, id: &str, inbox_id: &str) -> Option<InboxItem> {
+        self.inbox
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|items| items.iter().find(|i| i.id == inbox_id).cloned())
+    }
+
+    /// Cancel a pending inbox item: removes it from session `id`'s
+    /// queue and returns `true`; `false` when no such pending item
+    /// exists (already delivered/cancelled, or unknown session/item —
+    /// the HTTP layer still answers 204). Emits
+    /// `session.inbox.cancelled` (`{inboxID}`) on success.
+    pub fn cancel_inbox(&self, id: &str, inbox_id: &str) -> bool {
+        let removed = {
+            let mut guard = self.inbox.lock().unwrap();
+            match guard.get_mut(id) {
+                Some(items) => match items.iter().position(|i| i.id == inbox_id) {
+                    Some(pos) => {
+                        items.remove(pos);
+                        true
+                    }
+                    None => false,
+                },
+                None => false,
+            }
+        };
+        if removed {
+            let data = serde_json::json!({"inboxID": inbox_id});
+            self.bus.session_event("session.inbox.cancelled", id, data.clone());
+            self.record_event(id, "session.inbox.cancelled", &data);
+        }
+        removed
+    }
+
+    /// Minimal inbox patch: change a pending item's `delivery`
+    /// (normalized like [`Engine::enqueue`]). Returns `true` when the
+    /// item was found still pending. Emits
+    /// `session.inbox.delivery.changed` (`{inboxID, delivery}`) on
+    /// success. Waking execution on a switch to `steer` is the
+    /// caller's job (the HTTP layer spawns `run_prompt`); this engine
+    /// method only mutates the queued item.
+    pub fn patch_inbox(&self, id: &str, inbox_id: &str, delivery: &str) -> bool {
+        let delivery = normalize_inbox_delivery(delivery);
+        let found = {
+            let mut guard = self.inbox.lock().unwrap();
+            guard
+                .get_mut(id)
+                .and_then(|items| items.iter_mut().find(|i| i.id == inbox_id))
+                .map(|item| {
+                    item.delivery = delivery.clone();
+                })
+                .is_some()
+        };
+        if found {
+            let data = serde_json::json!({"inboxID": inbox_id, "delivery": delivery});
+            self.bus.session_event("session.inbox.delivery.changed", id, data.clone());
+            self.record_event(id, "session.inbox.delivery.changed", &data);
+        }
+        found
+    }
+
+    /// Pop the oldest pending `user` inbox item for session `id`
+    /// (other kinds stay queued, in order). `None` when no user item
+    /// is pending.
+    fn take_next_user_inbox(&self, id: &str) -> Option<InboxItem> {
+        let mut guard = self.inbox.lock().unwrap();
+        let items = guard.get_mut(id)?;
+        let pos = items.iter().position(|i| i.kind == "user")?;
+        Some(items.remove(pos))
+    }
+
+    /// Resolve the `(message id, text)` for the user message
+    /// `run_prompt` is about to store: when a `user` inbox item is
+    /// pending it is popped and its id becomes the message id, and
+    /// its payload text (when non-empty) becomes the message text;
+    /// otherwise a fresh `msg_` id is minted and the caller's `text`
+    /// is used verbatim (the pre-inbox direct-prompt path).
+    fn next_user_message(&self, session_id: &str, text: String) -> (String, String) {
+        match self.take_next_user_inbox(session_id) {
+            Some(item) => {
+                let queued_text = inbox_payload_text(&item.payload);
+                let text = if queued_text.is_empty() { text } else { queued_text };
+                (item.id, text)
+            }
+            None => (gen_id("msg"), text),
+        }
+    }
+
     fn push_provider_error(&self, session_id: &str, agent: &str, pid: &str, mid: &str, err: &anyhow::Error) -> Value {
         let text = format!("{err:#}");
         let msg = serde_json::json!({
@@ -1244,16 +1460,24 @@ impl Engine {
         let provider = self.registry.get(&pid).context("provider not found")?;
         let cwd = PathBuf::from(&self.directory);
 
+        // Delivery: pop the next pending `user` inbox item when one
+        // is queued — its id becomes this user message's id and its
+        // payload text (when present) its text; otherwise mint a
+        // fresh id and use the direct `text` argument. Popped only
+        // after model/provider resolution above succeeded, so a
+        // not-found error never consumes a queued item.
+        let (user_id, text) = self.next_user_message(session_id, text);
         let user_msg = serde_json::json!({
-            "id": gen_id("msg"), "sessionID": session_id, "role": "user",
+            "id": user_id, "sessionID": session_id, "role": "user",
             "type": "user", "text": text,
             "agent": agent, "model": {"id": mid, "providerID": pid},
             "content": [{"type":"text","text": text}],
             "time": {"created": now_ms()}
         });
         self.push_message(session_id, user_msg);
-        self.bus.session_event("session.inbox.delivered", session_id, serde_json::json!({}));
-        self.record_event(session_id, "session.inbox.delivered", &serde_json::json!({}));
+        let delivered = serde_json::json!({"inboxID": user_id});
+        self.bus.session_event("session.inbox.delivered", session_id, delivered.clone());
+        self.record_event(session_id, "session.inbox.delivered", &delivered);
 
         let tool_defs = tools::tool_defs();
         let max_steps = max_steps_from_env();
@@ -1702,6 +1926,163 @@ fn max_steps_from_env() -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(50)
+}
+
+impl Engine {
+    /// Stage (or move) a reversible revert boundary at `message_id`, in
+    /// spec `Session.Revert` shape (`{"messageID": ...}` — the schema's
+    /// only required field; no `partID`/`snapshot`/`files` are invented
+    /// here, and there is no `type` discriminator on the value itself).
+    /// The message must exist in the session's durable messages in
+    /// rowid (insertion) sequence — see `durable_messages` — otherwise
+    /// [`SessionError::MessageNotFound`]; an unknown session is
+    /// [`SessionError::NotFound`] (checked first). Staging only records
+    /// the boundary on `info["revert"]` (memory + DB via `update_info`
+    /// and `Db::set_revert`): no message is removed and no file is
+    /// touched until [`Engine::commit_revert`]. Re-staging replaces any
+    /// previously staged boundary. Emits `session.revert.staged` with
+    /// data `{"sessionID", "revert"}` (plus the usual `session.updated`
+    /// from `update_info`). Returns the stored revert value.
+    pub fn stage_revert(&self, id: &str, message_id: &str) -> Result<Value, SessionError> {
+        let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
+        self.ensure_loaded(id, &info);
+        let durable = self.durable_messages(id);
+        if !durable.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some(message_id)) {
+            return Err(SessionError::MessageNotFound(message_id.to_string()));
+        }
+        let revert = serde_json::json!({"messageID": message_id});
+        self.set_revert_state(id, Some(&revert))?;
+        let data = serde_json::json!({"sessionID": id, "revert": revert.clone()});
+        self.bus.session_event("session.revert.staged", id, data.clone());
+        self.record_event(id, "session.revert.staged", &data);
+        Ok(revert)
+    }
+
+    /// Clear any staged revert boundary, leaving messages untouched.
+    /// Idempotent: clearing a session with nothing staged is `Ok` and
+    /// emits no event. Unknown session is [`SessionError::NotFound`].
+    /// Returns the updated session info (no `revert` key).
+    pub fn clear_revert(&self, id: &str) -> Result<Value, SessionError> {
+        let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
+        self.ensure_loaded(id, &info);
+        let had_revert = info.get("revert").is_some_and(|v| !v.is_null());
+        let cleared = self.set_revert_state(id, None)?;
+        if had_revert {
+            let data = serde_json::json!({"sessionID": id});
+            self.bus.session_event("session.revert.cleared", id, data.clone());
+            self.record_event(id, "session.revert.cleared", &data);
+        }
+        Ok(cleared)
+    }
+
+    /// Commit the staged revert: truncate the session to the staged
+    /// boundary message (inclusive — messages up to and including
+    /// `revert.messageID` in durable sequence are kept, all later
+    /// messages are deleted) in memory and in the DB (see
+    /// `truncate_messages_after`), then clear the staged state. The
+    /// boundary message itself is kept; to end *before* a message,
+    /// stage its predecessor. Unknown session is
+    /// [`SessionError::NotFound`], no staged revert is
+    /// [`SessionError::NoRevertStaged`], and a staged boundary whose
+    /// message no longer exists is [`SessionError::MessageNotFound`]
+    /// (state left untouched, so the caller can clear and re-stage).
+    /// Emits `session.revert.committed` with data
+    /// `{"sessionID", "to": <boundary message id>}`. Returns the
+    /// updated session info (no `revert` key).
+    pub fn commit_revert(&self, id: &str) -> Result<Value, SessionError> {
+        let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
+        self.ensure_loaded(id, &info);
+        let message_id = info
+            .get("revert")
+            .and_then(|r| r.get("messageID"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or(SessionError::NoRevertStaged)?;
+        let durable = self.durable_messages(id);
+        let boundary = durable
+            .iter()
+            .position(|m| m.get("id").and_then(|v| v.as_str()) == Some(message_id.as_str()))
+            .ok_or_else(|| SessionError::MessageNotFound(message_id.clone()))?;
+        let kept: Vec<Value> = durable[..=boundary].to_vec();
+        self.truncate_messages_after(id, &durable, boundary);
+        if let Some(state) = self.sessions.lock().unwrap().get_mut(id) {
+            state.messages = kept;
+        }
+        let committed = self.set_revert_state(id, None)?;
+        let data = serde_json::json!({"sessionID": id, "to": message_id});
+        self.bus.session_event("session.revert.committed", id, data.clone());
+        self.record_event(id, "session.revert.committed", &data);
+        Ok(committed)
+    }
+
+    /// Persist `revert` state (`Some`) or remove it (`None`) on
+    /// `info["revert"]` via `update_info`, then mirror to the DB with
+    /// `Db::set_revert`. The explicit `set_revert` call matters for
+    /// clearing: `upsert_session` coalesces a null `revert_json`, so
+    /// the upsert alone would never clear a stored revert. Assumes the
+    /// session is already loaded in memory (callers `ensure_loaded`).
+    fn set_revert_state(&self, id: &str, revert: Option<&Value>) -> Result<Value, SessionError> {
+        let revert_owned = revert.cloned();
+        let info = self
+            .update_info(id, |info| match &revert_owned {
+                Some(v) => info["revert"] = v.clone(),
+                None => {
+                    if let Some(obj) = info.as_object_mut() {
+                        obj.remove("revert");
+                    }
+                }
+            })
+            .map_err(|_| SessionError::NotFound(id.to_string()))?;
+        self.db.set_revert(id, revert).ok();
+        Ok(info)
+    }
+
+    /// Delete, from the `messages` table, every row after `boundary`
+    /// (an index into `durable`) for this session. Storage has no
+    /// truncate method, so this goes through the pub `Db::conn`:
+    /// prefer the boundary row's `rowid` (`DELETE ... AND rowid > ?`,
+    /// which also drops id-less rows after it); when the boundary
+    /// message exists only in memory, fall back to deleting the
+    /// dropped ids one by one. Failures are swallowed (`.ok()`),
+    /// matching `push_message`'s best-effort DB writes.
+    fn truncate_messages_after(&self, id: &str, durable: &[Value], boundary: usize) {
+        if boundary + 1 >= durable.len() {
+            return;
+        }
+        let boundary_id = durable[boundary].get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let dropped_ids: Vec<String> = durable[boundary + 1..]
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
+        let conn = self.db.conn.lock().unwrap();
+        let seq: Option<i64> = conn
+            .query_row(
+                "SELECT rowid FROM messages WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params![id, boundary_id],
+                |r| r.get(0),
+            )
+            .ok();
+        match seq {
+            Some(seq) => {
+                let _ = conn
+                    .execute(
+                        "DELETE FROM messages WHERE session_id = ?1 AND rowid > ?2",
+                        rusqlite::params![id, seq],
+                    )
+                    .ok();
+            }
+            None => {
+                for dropped in &dropped_ids {
+                    let _ = conn
+                        .execute(
+                            "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
+                            rusqlite::params![id, dropped.as_str()],
+                        )
+                        .ok();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2304,5 +2685,233 @@ mod tests {
         let patch = diffs[0]["patch"].as_str().unwrap();
         assert!(patch.starts_with("--- a.txt\n+++ a.txt\n"));
         assert!(patch.contains("+l1\n+l2\n-l1\n+x\n+y\n"), "patch={patch:?}");
+    }
+
+    /// Inbox enqueue/list/get/patch/cancel: wire shape is exactly
+    /// `Session.Inbox.Item`, ordering is oldest-first, unknown
+    /// kind/delivery normalize to `user`/`steer`, and cancel/patch
+    /// only succeed on still-pending items.
+    #[test]
+    fn inbox_enqueue_list_get_patch_cancel() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        assert!(engine.list_inbox(&id).is_empty());
+        assert!(engine.list_inbox("ses_nope").is_empty());
+        assert_eq!(engine.get_inbox(&id, "msg_nope"), None);
+
+        let first = engine.enqueue(&id, "user", serde_json::json!({"text": "queued hi"}), "queue");
+        assert!(first.id.starts_with("msg_"), "id={}", first.id);
+        assert_eq!(first.session_id, id);
+        assert_eq!(first.kind, "user");
+        assert_eq!(first.delivery, "queue");
+        assert_eq!(first.payload, serde_json::json!({"text": "queued hi"}));
+        assert!(first.time_created > 0);
+
+        // Empty delivery defaults to steer (spec default).
+        let second = engine.enqueue(&id, "synthetic", serde_json::json!({"text": "note"}), "");
+        assert_eq!(second.delivery, "steer");
+        // Unknown kind/delivery normalize instead of being stored verbatim.
+        let third = engine.enqueue(&id, "bogus", serde_json::json!({"text": "x"}), "bogus");
+        assert_eq!(third.kind, "user");
+        assert_eq!(third.delivery, "steer");
+
+        // Wire list: oldest first, exact Session.Inbox.Item field set.
+        let wire = engine.list_inbox(&id);
+        assert_eq!(wire.len(), 3);
+        assert_eq!(
+            wire.iter().map(|w| w["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(),
+            vec![first.id.clone(), second.id.clone(), third.id.clone()]
+        );
+        let mut keys: Vec<&str> = wire[0].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["delivery", "id", "payload", "sessionID", "time", "type"]);
+        assert_eq!(wire[0]["sessionID"], serde_json::json!(id));
+        assert_eq!(wire[0]["type"], serde_json::json!("user"));
+        assert_eq!(wire[0]["delivery"], serde_json::json!("queue"));
+        assert_eq!(wire[0]["payload"], serde_json::json!({"text": "queued hi"}));
+        assert_eq!(wire[0]["time"], serde_json::json!({"created": first.time_created}));
+        assert_eq!(wire[0], first.to_wire());
+
+        assert_eq!(engine.get_inbox(&id, &second.id), Some(second.clone()));
+        assert_eq!(engine.get_inbox(&id, "msg_nope"), None);
+        assert_eq!(engine.get_inbox("ses_nope", &second.id), None);
+
+        // Patch updates delivery on a pending item only.
+        assert!(engine.patch_inbox(&id, &first.id, "steer"));
+        assert_eq!(engine.get_inbox(&id, &first.id).unwrap().delivery, "steer");
+        assert!(!engine.patch_inbox(&id, "msg_nope", "queue"));
+        assert!(!engine.patch_inbox("ses_nope", &first.id, "queue"));
+
+        // Cancel removes a pending item exactly once.
+        assert!(engine.cancel_inbox(&id, &second.id));
+        assert_eq!(engine.get_inbox(&id, &second.id), None);
+        assert!(!engine.cancel_inbox(&id, &second.id));
+        assert!(!engine.cancel_inbox("ses_nope", &first.id));
+        let remaining = engine.list_inbox(&id);
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0]["id"], serde_json::json!(first.id));
+        assert_eq!(remaining[1]["id"], serde_json::json!(third.id));
+
+        // Deleting the session drops its pending inbox items.
+        assert!(engine.delete(&id));
+        assert!(engine.list_inbox(&id).is_empty());
+    }
+
+    /// The `run_prompt` delivery step (`next_user_message`): a
+    /// pending `user` item is popped, its id becomes the user
+    /// message id and its payload text the message text; other
+    /// kinds stay queued. With no user item pending, a fresh `msg_`
+    /// id is minted and the direct text is used.
+    #[test]
+    fn prompt_delivery_uses_queued_item_id_and_text() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+
+        // A synthetic item queued first must not be consumed as the prompt.
+        let synthetic = engine.enqueue(&id, "synthetic", serde_json::json!({"text": "bg note"}), "steer");
+        let queued = engine.enqueue(&id, "user", serde_json::json!({"text": "queued prompt"}), "queue");
+
+        let (message_id, text) = engine.next_user_message(&id, "direct fallback".to_string());
+        assert_eq!(message_id, queued.id);
+        assert_eq!(text, "queued prompt");
+        // Popped: no longer pending; the synthetic item remains.
+        assert_eq!(engine.get_inbox(&id, &queued.id), None);
+        assert_eq!(engine.get_inbox(&id, &synthetic.id), Some(synthetic.clone()));
+
+        // No user item left: fresh id, direct text.
+        let (fresh_id, text) = engine.next_user_message(&id, "direct fallback".to_string());
+        assert!(fresh_id.starts_with("msg_"));
+        assert_ne!(fresh_id, queued.id);
+        assert_eq!(text, "direct fallback");
+
+        // A queued user item without payload text keeps its id but
+        // falls back to the direct text.
+        let bare = engine.enqueue(&id, "user", serde_json::json!({}), "steer");
+        let (message_id, text) = engine.next_user_message(&id, "direct fallback".to_string());
+        assert_eq!(message_id, bare.id);
+        assert_eq!(text, "direct fallback");
+    }
+
+    fn durable_ids(engine: &Engine, id: &str) -> Vec<String> {
+        engine
+            .db
+            .list_messages_durable(id)
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// `stage_revert` records `{messageID}` on the session info (memory
+    /// and DB), rejects unknown sessions/messages without disturbing a
+    /// previously staged boundary, and `clear_revert` removes it
+    /// (idempotently) without touching messages.
+    #[test]
+    fn revert_stage_and_clear_round_trip() {
+        let engine = engine_with_fixture();
+        let staged = engine.stage_revert("ses_test", "msg_b").unwrap();
+        // Exact Session.Revert shape: only the required field.
+        assert_eq!(staged, serde_json::json!({"messageID": "msg_b"}));
+        assert_eq!(engine.get("ses_test").unwrap()["revert"], staged);
+        let persisted = engine.db.get_session("ses_test").unwrap().unwrap();
+        assert_eq!(persisted["revert"], staged);
+        // Staging alone removes nothing.
+        assert_eq!(durable_ids(&engine, "ses_test").len(), 9);
+
+        // Unknown message: MessageNotFound, staged boundary unchanged.
+        let err = engine.stage_revert("ses_test", "msg_nope").unwrap_err();
+        assert!(
+            matches!(&err, SessionError::MessageNotFound(mid) if mid == "msg_nope"),
+            "err={err:?}"
+        );
+        assert_eq!(engine.get("ses_test").unwrap()["revert"], staged);
+
+        // Unknown session wins over the message check.
+        let err = engine.stage_revert("ses_nope", "msg_nope").unwrap_err();
+        assert!(matches!(&err, SessionError::NotFound(mid) if mid == "ses_nope"), "err={err:?}");
+
+        // Re-staging moves the boundary.
+        let restaged = engine.stage_revert("ses_test", "msg_x").unwrap();
+        assert_eq!(restaged, serde_json::json!({"messageID": "msg_x"}));
+        assert_eq!(engine.get("ses_test").unwrap()["revert"], restaged);
+
+        // Clear removes the key in memory and in the DB; messages stay.
+        let cleared = engine.clear_revert("ses_test").unwrap();
+        assert!(cleared.get("revert").is_none());
+        assert!(engine.get("ses_test").unwrap().get("revert").is_none());
+        let persisted = engine.db.get_session("ses_test").unwrap().unwrap();
+        assert!(persisted.get("revert").is_none());
+        assert_eq!(durable_ids(&engine, "ses_test").len(), 9);
+
+        // Clearing again is an idempotent Ok; unknown session is NotFound.
+        assert!(engine.clear_revert("ses_test").unwrap().get("revert").is_none());
+        let err = engine.clear_revert("ses_nope").unwrap_err();
+        assert!(matches!(&err, SessionError::NotFound(mid) if mid == "ses_nope"), "err={err:?}");
+    }
+
+    /// `commit_revert` keeps messages up to and including the boundary
+    /// (fixture order: msg_z, msg_assistant, msg_b, ...) in memory and
+    /// in the DB, deletes the rest, and clears the staged state.
+    #[test]
+    fn revert_commit_truncates_after_boundary() {
+        let engine = engine_with_fixture();
+        engine.stage_revert("ses_test", "msg_b").unwrap();
+        let committed = engine.commit_revert("ses_test").unwrap();
+        assert!(committed.get("revert").is_none());
+
+        let expected = vec!["msg_z".to_string(), "msg_assistant".to_string(), "msg_b".to_string()];
+        assert_eq!(ids(&engine.messages("ses_test")), expected);
+        assert_eq!(durable_ids(&engine, "ses_test"), expected);
+        let (page, _, _) = engine
+            .list_messages_page_ordered("ses_test", None, 50, Some(MessageOrder::Asc), None)
+            .unwrap();
+        assert_eq!(ids(&page), expected);
+        let persisted = engine.db.get_session("ses_test").unwrap().unwrap();
+        assert!(persisted.get("revert").is_none());
+
+        // Committing at the last message keeps the whole transcript.
+        let engine = engine_with_fixture();
+        engine.stage_revert("ses_test", "msg_idle").unwrap();
+        engine.commit_revert("ses_test").unwrap();
+        assert_eq!(durable_ids(&engine, "ses_test").len(), 9);
+        assert_eq!(engine.messages("ses_test").len(), 9);
+    }
+
+    /// Commit errors: nothing staged, unknown session, and a staged
+    /// boundary that no longer exists (state then left untouched).
+    #[test]
+    fn revert_commit_errors_leave_state_untouched() {
+        let engine = engine_with_fixture();
+        let err = engine.commit_revert("ses_test").unwrap_err();
+        assert!(matches!(&err, SessionError::NoRevertStaged), "err={err:?}");
+        let err = engine.commit_revert("ses_nope").unwrap_err();
+        assert!(matches!(&err, SessionError::NotFound(mid) if mid == "ses_nope"), "err={err:?}");
+        assert_eq!(durable_ids(&engine, "ses_test").len(), 9);
+
+        // Boundary message removed from both the DB and memory after
+        // staging: commit reports MessageNotFound and changes nothing.
+        engine.stage_revert("ses_test", "msg_b").unwrap();
+        engine
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params!["ses_test", "msg_b"],
+            )
+            .unwrap();
+        engine
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut("ses_test")
+            .unwrap()
+            .messages
+            .retain(|m| m.get("id").and_then(|v| v.as_str()) != Some("msg_b"));
+        let err = engine.commit_revert("ses_test").unwrap_err();
+        assert!(matches!(&err, SessionError::MessageNotFound(mid) if mid == "msg_b"), "err={err:?}");
+        assert_eq!(durable_ids(&engine, "ses_test").len(), 8);
+        assert_eq!(engine.get("ses_test").unwrap()["revert"], serde_json::json!({"messageID": "msg_b"}));
     }
 }

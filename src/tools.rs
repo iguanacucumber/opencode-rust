@@ -1538,6 +1538,259 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
     }
 }
 
+/// Maximum lines returned by [`file_diff_lines`].
+const MAX_FILE_DIFF_LINES: usize = 200;
+
+// --- File snapshots (content-addressed store under `.opencode/snapshots`) ---
+//
+// `execute` has no session context, so snapshotting is exposed as helpers
+// for the session/main layer to call around a write/edit:
+// `snapshot_before_write_in(cwd, path)` (preferred: the store is exactly
+// `snapshot_store_dir(cwd)`) before mutating, and `restore_snapshot_in`
+// to undo. The bare `snapshot_before_write` / `restore_snapshot` forms
+// (no `cwd`) infer the store root from the target path's ancestors:
+// nearest ancestor containing `.opencode` or `.git`, else the process
+// working directory when the path is under it, else the file's own
+// directory. Snapshot names are the FNV-1a hash (below) of the file's
+// bytes, so identical content deduplicates to one store entry. FNV is
+// NOT cryptographic: it is a dedup key, and a collision would restore
+// the wrong bytes, so treat the store as a scratch undo log, not an
+// integrity guarantee.
+
+static SNAPSHOT_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn snapshot_tmp_name(tag: &str) -> String {
+    let n = SNAPSHOT_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(".{tag}-tmp-{}-{n}", std::process::id())
+}
+
+/// FNV-1a 64-bit over `bytes`, as 16 lowercase hex digits.
+fn fnv1a64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// A snapshot name is exactly 16 hex digits: rejects path separators,
+/// `..`, and any other traversal attempt in restore hashes.
+fn is_snapshot_hash(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_snapshot_file_name(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Directory holding content-addressed snapshots for work rooted at
+/// `cwd`: `cwd/.opencode/snapshots`, one file per snapshot named by hash.
+pub fn snapshot_store_dir(cwd: &Path) -> PathBuf {
+    cwd.join(".opencode").join("snapshots")
+}
+
+/// Lexically absolutize `path` (against the process working directory)
+/// and fold `.`/`..` components without touching the filesystem.
+fn absolute_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Infer the snapshot root for `path` (see module note above).
+fn snapshot_root_for(path: &Path) -> PathBuf {
+    let abs = absolute_path(path);
+    if let Some(parent) = abs.parent() {
+        for ancestor in parent.ancestors() {
+            if ancestor.join(".opencode").exists() || ancestor.join(".git").exists() {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if abs.starts_with(&cwd) {
+            return cwd;
+        }
+    }
+    abs.parent().map(Path::to_path_buf).unwrap_or(abs)
+}
+
+/// Copy `path`'s current bytes into `store` under their hash and return
+/// the hash. Best-effort: `None` when the file is missing, not a regular
+/// file, unreadable, or the store cannot be written (callers proceed
+/// with the write regardless). Identical content already in the store
+/// is reused as-is. The copy is written via a temp file + rename in the
+/// store, with the source's permissions, so a concurrent snapshot of
+/// the same content converges on one entry.
+fn snapshot_before_write_to(store: &Path, path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let bytes = std::fs::read(path).ok()?;
+    let hash = fnv1a64_hex(&bytes);
+    std::fs::create_dir_all(store).ok()?;
+    let dest = store.join(&hash);
+    if dest.is_file() {
+        return Some(hash);
+    }
+    if dest.exists() {
+        return None;
+    }
+    let tmp = store.join(snapshot_tmp_name("snapshot"));
+    if std::fs::write(&tmp, &bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    if let Some(permissions) = permissions {
+        let _ = std::fs::set_permissions(&tmp, permissions);
+    }
+    match std::fs::rename(&tmp, &dest) {
+        Ok(()) => Some(hash),
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            // A racing snapshot of the same content may have landed.
+            if dest.is_file() {
+                Some(hash)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Snapshot `path`'s current content into `snapshot_store_dir(cwd)`
+/// before a write/edit overwrites it; returns the content hash for
+/// [`restore_snapshot_in`]. `None` when there is nothing to snapshot
+/// (missing/non-regular file) or the store is unwritable. Reads the
+/// whole file, so this suits the text files the tools mutate.
+pub fn snapshot_before_write_in(cwd: &Path, path: &Path) -> Option<String> {
+    snapshot_before_write_to(&snapshot_store_dir(cwd), path)
+}
+
+/// Like [`snapshot_before_write_in`] but infers the store root from
+/// `path`'s ancestors (see the note at the top of this section);
+/// prefer the `_in` form when the working directory is known.
+pub fn snapshot_before_write(path: &Path) -> Option<String> {
+    snapshot_before_write_to(&snapshot_store_dir(&snapshot_root_for(path)), path)
+}
+
+/// Copy the snapshot bytes for `src` onto `dest`, creating parent
+/// directories. Written via a temp file in `dest`'s directory + rename,
+/// so a failed restore leaves `dest` untouched (renaming onto an
+/// existing directory fails cleanly).
+fn restore_from_store(src: &Path, hash: &str, dest: &Path) -> Result<(), String> {
+    if !src.is_file() {
+        return Err(format!("Snapshot not found: {hash}"));
+    }
+    let failure = |e: &std::io::Error| format!("Unable to restore snapshot {hash} to {}: {e}", dest.display());
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent).map_err(|e| failure(&e))?;
+    }
+    let tmp = parent.unwrap_or(Path::new(".")).join(snapshot_tmp_name("restore"));
+    if let Err(e) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failure(&e));
+    }
+    match std::fs::rename(&tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(failure(&e))
+        }
+    }
+}
+
+/// Restore snapshot `hash` from `snapshot_store_dir(cwd)` onto `dest`
+/// (creating parent directories). `Err` for a malformed hash, a
+/// missing snapshot, or a failed write; `dest` is untouched on failure.
+pub fn restore_snapshot_in(cwd: &Path, hash: &str, dest: &Path) -> Result<(), String> {
+    if !is_snapshot_hash(hash) {
+        return Err(format!("Invalid snapshot hash: {hash}"));
+    }
+    restore_from_store(&snapshot_store_dir(cwd).join(hash), hash, dest)
+}
+
+/// Like [`restore_snapshot_in`] but infers the store root from `dest`'s
+/// ancestors (see the note at the top of this section); prefer the
+/// `_in` form when the working directory is known.
+pub fn restore_snapshot(hash: &str, dest: &Path) -> Result<(), String> {
+    if !is_snapshot_hash(hash) {
+        return Err(format!("Invalid snapshot hash: {hash}"));
+    }
+    let store = snapshot_store_dir(&snapshot_root_for(dest));
+    restore_from_store(&store.join(hash), hash, dest)
+}
+
+/// All snapshots in `snapshot_store_dir(cwd)` as `(hash, path)` pairs,
+/// sorted by hash. Empty when the store does not exist yet. Only files
+/// named by a 16-hex-digit hash count; temp files and anything else in
+/// the directory are ignored.
+pub fn list_snapshots(cwd: &Path) -> Vec<(String, PathBuf)> {
+    let store = snapshot_store_dir(cwd);
+    let Ok(rd) = std::fs::read_dir(&store) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_snapshot_file_name(&name) {
+            out.push((name, path));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Simple line diff for `session.rs` `diff_turns` reuse: the removed
+/// block (each line prefixed `-`) followed by the added block (`+`),
+/// capped at [`MAX_FILE_DIFF_LINES`] lines (plain truncation, no
+/// marker). LCS-free: unchanged common prefix/suffix lines are trimmed
+/// and only the changed middle is emitted, so a one-line change reads
+/// as one `-`/`+` pair with no context. Identical inputs (including
+/// inputs differing only in a trailing newline) yield no lines.
+pub fn file_diff_lines(before: &str, after: &str) -> Vec<String> {
+    let before_lines: Vec<&str> = before.lines().collect();
+    let after_lines: Vec<&str> = after.lines().collect();
+    let shared = before_lines.len().min(after_lines.len());
+    let mut prefix = 0usize;
+    while prefix < shared && before_lines[prefix] == after_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < shared - prefix && before_lines[before_lines.len() - 1 - suffix] == after_lines[after_lines.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for line in &before_lines[prefix..before_lines.len() - suffix] {
+        out.push(format!("-{line}"));
+    }
+    for line in &after_lines[prefix..after_lines.len() - suffix] {
+        out.push(format!("+{line}"));
+    }
+    out.truncate(MAX_FILE_DIFF_LINES);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2337,5 +2590,158 @@ mod tests {
         assert!(def.parameters["properties"]["url"].is_object());
         assert!(def.parameters["properties"]["timeout"].is_object());
         cleanup(&dir);
+    }
+
+    #[test]
+    fn snapshot_store_dir_is_cwd_dot_opencode_snapshots() {
+        let dir = temp_root("snapshot-dir");
+        assert_eq!(snapshot_store_dir(&dir), dir.join(".opencode").join("snapshots"));
+        // No store yet: listing is empty, not an error.
+        assert_eq!(list_snapshots(&dir), Vec::<(String, PathBuf)>::new());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn snapshot_before_write_in_dedupes_lists_and_restores() {
+        let dir = temp_root("snapshot-in");
+        let file = write_fixture(&dir, "src/a.txt", "original\n");
+
+        let hash = snapshot_before_write_in(&dir, &file).expect("existing file snapshots");
+        assert_eq!(hash.len(), 16);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{hash}");
+        let stored = snapshot_store_dir(&dir).join(&hash);
+        assert_eq!(std::fs::read_to_string(&stored).expect("stored bytes"), "original\n");
+        // Snapshotting does not modify the source.
+        assert_eq!(std::fs::read_to_string(&file).expect("source intact"), "original\n");
+
+        // Identical content (even from another file) dedupes to one entry.
+        let twin = write_fixture(&dir, "src/b.txt", "original\n");
+        assert_eq!(snapshot_before_write_in(&dir, &twin), Some(hash.clone()));
+        assert_eq!(list_snapshots(&dir).len(), 1);
+
+        // Changed content gets its own entry; listing is sorted by hash.
+        write_fixture(&dir, "src/a.txt", "changed\n");
+        let hash2 = snapshot_before_write_in(&dir, &file).expect("second snapshot");
+        assert_ne!(hash2, hash);
+        let listed = list_snapshots(&dir);
+        assert_eq!(listed.len(), 2);
+        let listed_hashes: Vec<&str> = listed.iter().map(|(h, _)| h.as_str()).collect();
+        let mut sorted = listed_hashes.clone();
+        sorted.sort();
+        assert_eq!(listed_hashes, sorted);
+        assert!(listed.iter().all(|(_, p)| p.is_file()));
+
+        // Restore overwrites the mutated file with the snapshot bytes,
+        // and creates parent directories for a fresh destination.
+        restore_snapshot_in(&dir, &hash, &file).expect("restore original");
+        assert_eq!(std::fs::read_to_string(&file).expect("restored"), "original\n");
+        let fresh = dir.join("new/deep/restored.txt");
+        restore_snapshot_in(&dir, &hash2, &fresh).expect("restore to new path");
+        assert_eq!(std::fs::read_to_string(&fresh).expect("restored fresh"), "changed\n");
+
+        // Nothing to snapshot: missing file and directory.
+        assert_eq!(snapshot_before_write_in(&dir, &dir.join("missing.txt")), None);
+        assert_eq!(snapshot_before_write_in(&dir, &dir.join("src")), None);
+
+        // Unknown hash and malformed/traversal hashes are errors, and a
+        // failed restore leaves the destination untouched.
+        write_fixture(&dir, "src/a.txt", "keep me\n");
+        let before = std::fs::read_to_string(&file).expect("seed");
+        assert!(restore_snapshot_in(&dir, "0000000000000000", &file).is_err());
+        assert_eq!(
+            restore_snapshot_in(&dir, "../escape", &file).expect_err("traversal"),
+            "Invalid snapshot hash: ../escape"
+        );
+        assert!(restore_snapshot_in(&dir, "zzzzzzzzzzzzzzzz", &file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).expect("untouched"), before);
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn snapshot_empty_and_binary_files_round_trip_byte_exact() {
+        let dir = temp_root("snapshot-bytes");
+
+        // Empty file: FNV-1a of no bytes is the offset basis itself.
+        let empty = write_fixture(&dir, "empty.txt", "");
+        let hash = snapshot_before_write_in(&dir, &empty).expect("empty file snapshots");
+        assert_eq!(hash, "cbf29ce484222325");
+        let gone = dir.join("gone.txt");
+        restore_snapshot_in(&dir, &hash, &gone).expect("restore empty");
+        assert_eq!(std::fs::read(&gone).expect("empty restored"), Vec::<u8>::new());
+
+        // Binary content (NUL, invalid UTF-8) is copied byte-exact.
+        let bin = dir.join("bin.dat");
+        let bytes: &[u8] = b"\x00\xff\xfe binary \x80\n";
+        std::fs::write(&bin, bytes).expect("seed binary");
+        let bin_hash = snapshot_before_write_in(&dir, &bin).expect("binary snapshots");
+        std::fs::write(&bin, b"overwritten").expect("mutate binary");
+        restore_snapshot_in(&dir, &bin_hash, &bin).expect("restore binary");
+        assert_eq!(std::fs::read(&bin).expect("binary restored"), bytes);
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn snapshot_bare_forms_infer_store_from_markers_and_parent() {
+        let dir = temp_root("snapshot-bare");
+
+        // File directly in the root: no markers above the temp dir, so
+        // the fallback (the file's own directory) is the store root.
+        let top = write_fixture(&dir, "top.txt", "top\n");
+        let hash = snapshot_before_write(&top).expect("bare snapshot");
+        assert_eq!(list_snapshots(&dir), vec![(hash.clone(), snapshot_store_dir(&dir).join(&hash))]);
+        std::fs::write(&top, "mutated\n").expect("mutate");
+        let other = dir.join("other.txt");
+        restore_snapshot(&hash, &other).expect("bare restore");
+        assert_eq!(std::fs::read_to_string(&other).expect("bare restored"), "top\n");
+
+        // A `.git` marker makes the marked root the store even for a
+        // nested file (the usual project layout).
+        let proj = temp_root("snapshot-bare-proj");
+        std::fs::create_dir_all(proj.join(".git")).expect("git marker");
+        let nested = write_fixture(&proj, "src/deep/file.txt", "nested\n");
+        let nested_hash = snapshot_before_write(&nested).expect("marked snapshot");
+        assert_eq!(
+            list_snapshots(&proj),
+            vec![(nested_hash.clone(), snapshot_store_dir(&proj).join(&nested_hash))]
+        );
+        std::fs::write(&nested, "changed\n").expect("mutate nested");
+        restore_snapshot(&nested_hash, &nested).expect("marked restore");
+        assert_eq!(std::fs::read_to_string(&nested).expect("nested restored"), "nested\n");
+
+        cleanup(&proj);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn file_diff_lines_prefix_suffix_trim_and_block_order() {
+        // Identical (and trailing-newline-only differences) diff empty.
+        assert_eq!(file_diff_lines("a\nb\n", "a\nb\n"), Vec::<String>::new());
+        assert_eq!(file_diff_lines("", ""), Vec::<String>::new());
+        assert_eq!(file_diff_lines("a\n", "a"), Vec::<String>::new());
+
+        // One changed line: common context trimmed, `-` block then `+`.
+        assert_eq!(file_diff_lines("a\nb\nc\n", "a\nx\nc\n"), vec!["-b", "+x"]);
+        // Pure insertion / deletion.
+        assert_eq!(file_diff_lines("a\nc\n", "a\nb\nc\n"), vec!["+b"]);
+        assert_eq!(file_diff_lines("a\nb\nc\n", "a\nc\n"), vec!["-b"]);
+        // Everything changed.
+        assert_eq!(file_diff_lines("a\nb", "c\nd"), vec!["-a", "-b", "+c", "+d"]);
+        assert_eq!(file_diff_lines("", "x\ny\n"), vec!["+x", "+y"]);
+        assert_eq!(file_diff_lines("x\ny\n", ""), vec!["-x", "-y"]);
+        // CRLF line endings compare by line content.
+        assert_eq!(file_diff_lines("a\r\nb\r\n", "a\r\nc\r\n"), vec!["-b", "+c"]);
+    }
+
+    #[test]
+    fn file_diff_lines_caps_at_200() {
+        let before: Vec<String> = (0..300).map(|i| format!("x{i}")).collect();
+        let after: Vec<String> = (0..300).map(|i| format!("y{i}")).collect();
+        let diff = file_diff_lines(&before.join("\n"), &after.join("\n"));
+        assert_eq!(diff.len(), 200);
+        assert_eq!(diff.first().expect("first"), "-x0");
+        // Removals come first, so the truncation lands inside that block.
+        assert_eq!(diff.last().expect("last"), "-x199");
     }
 }

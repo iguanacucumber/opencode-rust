@@ -203,6 +203,16 @@ fn created_ms() -> i64 {
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<Value>,
+    /// Raw sender for the space channel: the same broadcast channel
+    /// [`SpaceBus`] wraps in `space_bus` (cloned sender, one ring of
+    /// [`SUBSCRIBER_CAPACITY`]). Sending on it directly bypasses the
+    /// `{space, ...change}` tagging of [`Self::publish_space`], so
+    /// prefer `publish_space` / `space_bus.publish_space`; this field
+    /// exists for wiring that needs a plain `broadcast::Sender<Value>`
+    /// (e.g. handing a clone to the space store).
+    pub spaces: broadcast::Sender<Value>,
+    /// Typed wrapper over the same channel as `spaces`.
+    pub space_bus: SpaceBus,
 }
 
 impl Default for EventBus {
@@ -214,7 +224,9 @@ impl Default for EventBus {
 impl EventBus {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
-        Self { tx }
+        let (spaces, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
+        let space_bus = SpaceBus { tx: spaces.clone() };
+        Self { tx, spaces, space_bus }
     }
     pub fn publish(&self, event: Value) {
         let _ = self.tx.send(event);
@@ -759,5 +771,233 @@ mod tests {
             assert_eq!(sorted_keys(&ev["data"]), ["sessionID"], "{ty}");
             assert_eq!(ev["data"]["sessionID"], "ses_1", "{ty}");
         }
+    }
+}
+
+/// Broadcast channel for experimental space changes, separate from
+/// [`EventBus`]'s main channel (see `docs/r6-space-events-notes.md`).
+///
+/// One ring carries every space's changes, tagged with a top-level
+/// `space` string by [`Self::publish_space`]; per-stream routing is
+/// the SSE handler's job — it subscribes once via
+/// [`Self::subscribe_space`], keeps only frames whose tag matches a
+/// space that stream subscribed to (e.g. with [`matches_space`]), and
+/// forwards those unfiltered by the `types` query filter that applies
+/// to the main channel. Capacity is [`SUBSCRIBER_CAPACITY`] (4096),
+/// the same ring size as the main bus.
+#[derive(Clone)]
+pub struct SpaceBus {
+    tx: broadcast::Sender<Value>,
+}
+
+impl Default for SpaceBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpaceBus {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
+        Self { tx }
+    }
+
+    /// Clone of the raw sender for this channel: receivers from
+    /// [`Self::subscribe_space`] receive what is sent on it, untagged.
+    /// Prefer [`Self::publish_space`], which tags before sending.
+    #[must_use]
+    pub fn sender(&self) -> broadcast::Sender<Value> {
+        self.tx.clone()
+    }
+
+    /// Publish one space `change` to every subscriber, tagged as
+    /// `{space, ...change}`: an object change is sent as an object
+    /// with `space` set to the `space` argument (the explicit
+    /// argument wins over a `space` key already in `change`, so a
+    /// caller cannot misroute a change into another space) and all
+    /// other fields preserved; a non-object change is wrapped as
+    /// `{space, data: change}`. No envelope is built — a caller that
+    /// wants a V2 wire frame builds it first (e.g. via
+    /// [`EventBus::envelope`]) and passes it as `change`. With no
+    /// subscribers the change is dropped, never queued or panicking,
+    /// matching [`EventBus::publish`].
+    pub fn publish_space(&self, space: &str, change: Value) {
+        let _ = self.tx.send(tag_space_change(space, change));
+    }
+
+    /// Subscribe to the (single, all-spaces) space channel. Callers
+    /// filter per stream by the `space` tag; see [`matches_space`].
+    pub fn subscribe_space(&self) -> broadcast::Receiver<Value> {
+        self.tx.subscribe()
+    }
+
+    /// Alias for [`Self::subscribe_space`].
+    pub fn subscribe_spaces(&self) -> broadcast::Receiver<Value> {
+        self.tx.subscribe()
+    }
+}
+
+/// Tag `change` for broadcast on the space channel: `{space, ...change}`
+/// for objects (explicit `space` argument wins), `{space, data: change}`
+/// for everything else.
+fn tag_space_change(space: &str, change: Value) -> Value {
+    match change {
+        Value::Object(mut map) => {
+            map.insert("space".to_string(), Value::String(space.to_string()));
+            Value::Object(map)
+        }
+        other => serde_json::json!({"space": space, "data": other}),
+    }
+}
+
+/// Whether `value` carries top-level `space` tag equal to `space`
+/// (as added by [`SpaceBus::publish_space`]). Non-objects and objects
+/// without a string `space` never match. This is the per-stream
+/// routing check for space-channel frames in the SSE handler, the
+/// analogue of [`matches_types`] for the main channel — but note the
+/// handler must not also run space frames through the `types` filter.
+#[must_use]
+pub fn matches_space(value: &Value, space: &str) -> bool {
+    value.get("space").and_then(Value::as_str) == Some(space)
+}
+
+impl EventBus {
+    /// Publish one space change on the space channel, tagged
+    /// `{space, ...change}`; see [`SpaceBus::publish_space`]. This
+    /// never reaches main-channel subscribers ([`Self::subscribe`]).
+    pub fn publish_space(&self, space: &str, change: Value) {
+        self.space_bus.publish_space(space, change);
+    }
+
+    /// Subscribe to the space channel (all spaces, tagged); see
+    /// [`SpaceBus::subscribe_space`].
+    pub fn subscribe_space(&self) -> broadcast::Receiver<Value> {
+        self.space_bus.subscribe_space()
+    }
+
+    /// Alias for [`Self::subscribe_space`], over the same channel as
+    /// the `spaces` sender field.
+    pub fn subscribe_spaces(&self) -> broadcast::Receiver<Value> {
+        self.space_bus.subscribe_space()
+    }
+}
+
+#[cfg(test)]
+mod space_bus_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn space_bus_publish_space_tags_and_preserves_change_fields() {
+        let bus = SpaceBus::new();
+        let mut rx = bus.subscribe_space();
+        bus.publish_space("alpha", json!({"key": "k", "value": "v", "revision": 3}));
+        let ev = rx.try_recv().expect("publish_space published");
+        assert_eq!(ev, json!({"space": "alpha", "key": "k", "value": "v", "revision": 3}));
+    }
+
+    #[test]
+    fn space_bus_explicit_space_wins_and_envelope_fields_survive() {
+        let bus = SpaceBus::new();
+        let mut rx = bus.subscribe_space();
+        // Envelope-shaped change: type/data preserved verbatim, the
+        // explicit space argument wins over any `space` in the change.
+        bus.publish_space(
+            "alpha",
+            json!({"id": "evt_1", "type": "experimental.space.updated", "space": "bogus", "data": {"key": "k"}}),
+        );
+        let ev = rx.try_recv().expect("publish_space published");
+        assert_eq!(ev["space"], "alpha");
+        assert_eq!(ev["id"], "evt_1");
+        assert_eq!(ev["type"], "experimental.space.updated");
+        assert_eq!(ev["data"], json!({"key": "k"}));
+    }
+
+    #[test]
+    fn space_bus_non_object_change_wrapped_under_data() {
+        let bus = SpaceBus::new();
+        let mut rx = bus.subscribe_space();
+        bus.publish_space("alpha", json!("hi"));
+        assert_eq!(
+            rx.try_recv().expect("string change published"),
+            json!({"space": "alpha", "data": "hi"})
+        );
+        bus.publish_space("alpha", Value::Null);
+        assert_eq!(
+            rx.try_recv().expect("null change published"),
+            json!({"space": "alpha", "data": null})
+        );
+    }
+
+    #[test]
+    fn space_bus_publish_with_no_subscribers_drops_without_panic() {
+        let bus = SpaceBus::new();
+        // No receivers yet: dropped, not queued for later subscribers.
+        bus.publish_space("alpha", json!({"key": "k"}));
+        let mut rx = bus.subscribe_space();
+        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn event_bus_space_and_main_channels_are_separate() {
+        let bus = EventBus::new();
+        let mut main_rx = bus.subscribe();
+        let mut space_rx = bus.subscribe_space();
+
+        bus.publish(json!({"type": "session.created"}));
+        assert_eq!(space_rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+        assert_eq!(
+            main_rx.try_recv().expect("main publish received"),
+            json!({"type": "session.created"})
+        );
+
+        bus.publish_space("alpha", json!({"key": "k"}));
+        assert_eq!(main_rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+        assert_eq!(
+            space_rx.try_recv().expect("space publish received"),
+            json!({"space": "alpha", "key": "k"})
+        );
+    }
+
+    #[test]
+    fn event_bus_spaces_field_and_space_bus_share_one_channel() {
+        let bus = EventBus::new();
+        // Published through the typed wrapper, received via the raw
+        // `spaces` sender's subscribers...
+        let mut raw_rx = bus.spaces.subscribe();
+        bus.space_bus.publish_space("alpha", json!({"key": "k"}));
+        assert_eq!(raw_rx.try_recv().expect("via spaces sender"), json!({"space": "alpha", "key": "k"}));
+        // ...and published via EventBus, received via space_bus.
+        let mut typed_rx = bus.space_bus.subscribe_space();
+        bus.publish_space("beta", json!({"key": "k2"}));
+        assert_eq!(typed_rx.try_recv().expect("via space_bus"), json!({"space": "beta", "key": "k2"}));
+    }
+
+    #[test]
+    fn subscribe_space_aliases_each_receive_every_change() {
+        // `Default` is `new()`; singular and plural subscribe spellings
+        // on both types receive the same tagged change.
+        let bus = EventBus::default();
+        let mut a = bus.subscribe_space();
+        let mut b = bus.subscribe_spaces();
+        let mut c = bus.space_bus.subscribe_spaces();
+        bus.publish_space("alpha", json!({"key": "k", "revision": 1}));
+        let expected = json!({"space": "alpha", "key": "k", "revision": 1});
+        assert_eq!(a.try_recv().expect("subscribe_space"), expected);
+        assert_eq!(b.try_recv().expect("subscribe_spaces"), expected);
+        assert_eq!(c.try_recv().expect("space_bus.subscribe_spaces"), expected);
+    }
+
+    #[test]
+    fn matches_space_reads_top_level_tag_only() {
+        let tagged = json!({"space": "alpha", "key": "k"});
+        assert!(matches_space(&tagged, "alpha"));
+        assert!(!matches_space(&tagged, "beta"));
+        assert!(!matches_space(&tagged, ""));
+        // Missing, non-string, nested-only tags and non-objects never match.
+        assert!(!matches_space(&json!({"key": "k"}), "alpha"));
+        assert!(!matches_space(&json!({"space": 1}), "alpha"));
+        assert!(!matches_space(&json!({"data": {"space": "alpha"}}), "alpha"));
+        assert!(!matches_space(&json!("alpha"), "alpha"));
     }
 }

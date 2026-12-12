@@ -12,15 +12,17 @@ use std::pin::Pin;
 /// `x-opencode-session`, and optionally `x-opencode-org-id`.
 ///
 /// Individual models also have native Go endpoints (Anthropic Messages,
-/// OpenAI Responses, ...). [`native_path`] maps a model's
-/// `nativeApi`/`api`/`package` hint to that intended native path for
-/// future use; the live chat path stays the translated
-/// `chat/completions` endpoint for every model (see [`chat_path_for`]),
-/// because the native request/response shapes are not translated yet.
+/// OpenAI Responses). [`native_path`] maps a model's
+/// `nativeApi`/`api`/`package` hint to its native path, and
+/// `stream_chat` dispatches on that hint: Anthropic-hinted models post
+/// the translated Messages shape to `{root}/anthropic/v1/messages`,
+/// Responses-hinted models post a minimal Responses body to
+/// `{root}/openai/v1/responses`, and every other model keeps the
+/// translated `chat/completions` path (see [`chat_path_for`]) unchanged.
 const DEFAULT_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 const OPENAI_V1_SUFFIX: &str = "/openai/v1";
 
-/// `anthropic-version` header value a future native Anthropic Messages
+/// `anthropic-version` header value a native Anthropic Messages
 /// request must send. The Go key still travels as
 /// `Authorization: Bearer ...` (see `GoProvider::build_headers`), never
 /// as Anthropic's `x-api-key`.
@@ -112,13 +114,9 @@ fn native_api_for(model: &ModelInfo) -> NativeApi {
 
 /// Path appended to the configured `base_url` for chat requests:
 /// always [`CHAT_COMPLETIONS_PATH`], whatever native hint `model`
-/// carries.
-///
-/// This is deliberate: the Go console translates the OpenAI chat
-/// shape at `{base}/chat/completions` for every text model, while
-/// the native Anthropic Messages / OpenAI Responses shapes need
-/// request/response translation that is out of scope. Use
-/// [`native_path`] for the intended native endpoint.
+/// carries. This is the path `stream_chat` uses for chat-default
+/// models; Anthropic/Responses-hinted models bypass it via
+/// [`native_path`] instead (see [`native_url_for`]).
 #[must_use]
 pub fn chat_path_for(_model: &ModelInfo) -> String {
     CHAT_COMPLETIONS_PATH.to_owned()
@@ -133,13 +131,17 @@ pub fn chat_path_for(_model: &ModelInfo) -> String {
 /// | Responses (`responses`, `openai/responses`, ...) | `/openai/v1/responses` |
 /// | Chat / OpenAI-compatible / none / unknown | `/openai/v1/chat/completions` |
 ///
-/// For future native use only — not wired into `stream_chat`, which
-/// sends the translated chat shape everywhere. A future native
-/// caller must not reuse [`build_body`] verbatim (Messages/Responses
-/// bodies differ), must keep the `Authorization: Bearer` Go key
-/// (never `x-api-key`), and for Anthropic must add the
-/// `anthropic-version` header ([`ANTHROPIC_VERSION`]; see
-/// `GoProvider::build_native_headers`).
+/// `stream_chat` dispatches on this path's hint: the Anthropic and
+/// Responses paths are posted with the translated native bodies
+/// ([`build_anthropic_body`], [`build_responses_body`]) and parsed
+/// with the native SSE parsers below, while the Chat path keeps the
+/// existing translated `chat/completions` request via
+/// [`chat_path_for`] (a native caller must not reuse [`build_body`]
+/// verbatim for Messages/Responses, must keep the
+/// `Authorization: Bearer` Go key — never `x-api-key` — and for
+/// Anthropic must add the `anthropic-version` header
+/// ([`ANTHROPIC_VERSION`]; see `GoProvider::build_native_headers`),
+/// which the wired paths do).
 #[must_use]
 pub fn native_path(model: &ModelInfo) -> String {
     match native_api_for(model) {
@@ -216,6 +218,368 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
                     },
                 })
             })
+            .collect();
+        body.insert("tools".to_owned(), Value::Array(tools));
+    }
+    Ok(Value::Object(body))
+}
+
+/// Plain-text rendering of a [`ChatMessage`] `content` value for the
+/// native translations: a string as-is, an array of parts joined with
+/// `\n` keeping only string parts and each part's `text` field
+/// (non-text parts such as images are dropped — this helper is
+/// text-only), `null` / missing as empty, and any other value as
+/// compact JSON.
+fn go_content_text(content: Option<&Value>) -> String {
+    match content {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| match part {
+                Value::String(text) => Some(text.as_str()),
+                other => other.get("text").and_then(Value::as_str),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Value of `key` in `model.settings`, matched case-insensitively.
+fn setting_value<'a>(model: &'a ModelInfo, key: &str) -> Option<&'a Value> {
+    model
+        .settings
+        .as_object()?
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
+}
+
+fn is_provider_setting_key(key: &str) -> bool {
+    PROVIDER_SETTING_KEYS.iter().any(|reserved| reserved.eq_ignore_ascii_case(key))
+}
+
+/// Normalise a `tool_calls` value to the list of individual call
+/// objects: an array as-is, a single object wrapped in a one-element
+/// list, `null` as empty. Any other shape is an error.
+fn go_tool_call_values(tool_calls: &Value) -> anyhow::Result<Vec<Value>> {
+    match tool_calls {
+        Value::Array(calls) => Ok(calls.clone()),
+        Value::Object(_) => Ok(vec![tool_calls.clone()]),
+        Value::Null => Ok(Vec::new()),
+        _ => anyhow::bail!("opencode-go: tool_calls must be a JSON array or object"),
+    }
+}
+
+/// Extract `(id, name, arguments)` from one chat tool-call object for
+/// the native translations. Both shapes seen in this codebase are
+/// accepted: the chat-completions shape `session::to_chat` builds
+/// (`{id, type: "function", function: {name, arguments}}`) and the
+/// flat shape (`{call_id|id, name, arguments}`). `id` falls back from
+/// `call_id` to `id`; `name` falls back from `function.name` to
+/// `name`. Arguments are returned parsed: a string is JSON-parsed, a
+/// missing/`null`/empty value becomes `{}`, and any other value
+/// passes through as-is. A call with no usable id or name, or with
+/// non-JSON string arguments, is an error rather than a silently
+/// mispairing block.
+fn go_tool_call_parts(call: &Value, kind: &str) -> anyhow::Result<(String, String, Value)> {
+    let function = call.get("function");
+    let id = call
+        .get("call_id")
+        .or_else(|| call.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("opencode-go {kind}: tool_call missing call_id/id"))?
+        .to_owned();
+    let name = function
+        .and_then(|function| function.get("name"))
+        .or_else(|| call.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("opencode-go {kind}: tool_call missing function name"))?
+        .to_owned();
+    let raw = function
+        .and_then(|function| function.get("arguments"))
+        .or_else(|| call.get("arguments"));
+    let arguments = match raw {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::String(args)) if args.is_empty() => json!({}),
+        Some(Value::String(args)) => {
+            serde_json::from_str::<Value>(args).with_context(|| format!("opencode-go {kind}: tool_call arguments are not valid JSON"))?
+        }
+        Some(other) => other.clone(),
+    };
+    let arguments = if arguments.is_null() { json!({}) } else { arguments };
+    Ok((id, name, arguments))
+}
+
+fn anthropic_text_block(text: &str) -> Value {
+    json!({ "type": "text", "text": text })
+}
+
+/// Anthropic content blocks for one non-system, non-tool message:
+/// text parts from `content` (a string becomes one block; an array
+/// contributes one block per string/`text` part), followed by one
+/// `tool_use` block per `tool_calls` entry.
+fn anthropic_content_blocks(message: &ChatMessage) -> anyhow::Result<Vec<Value>> {
+    let mut blocks = Vec::new();
+    match message.content.as_ref() {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            if !text.is_empty() {
+                blocks.push(anthropic_text_block(text));
+            }
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                let text = match part {
+                    Value::String(text) => Some(text.as_str()),
+                    other => other.get("text").and_then(Value::as_str),
+                };
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    blocks.push(anthropic_text_block(text));
+                }
+            }
+        }
+        Some(other) => {
+            let text = other.to_string();
+            if !text.is_empty() {
+                blocks.push(anthropic_text_block(&text));
+            }
+        }
+    }
+    if let Some(tool_calls) = &message.tool_calls {
+        for call in go_tool_call_values(tool_calls)? {
+            let (id, name, input) = go_tool_call_parts(&call, "anthropic")?;
+            blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
+        }
+    }
+    Ok(blocks)
+}
+
+/// `max_tokens` for a native Anthropic request: the first non-null
+/// `max_tokens` / `max_output_tokens` / `max_completion_tokens`
+/// setting, else the model's `limit.output`, else 4096 (the Messages
+/// API requires the field).
+fn anthropic_max_tokens(model: &ModelInfo) -> Value {
+    for key in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+        if let Some(value) = setting_value(model, key).filter(|value| !value.is_null()) {
+            return value.clone();
+        }
+    }
+    if let Some(output) = model
+        .limit
+        .as_ref()
+        .and_then(|limit| limit.get("output"))
+        .filter(|value| !value.is_null())
+    {
+        return output.clone();
+    }
+    json!(4096)
+}
+
+/// Pure: build the native Anthropic Messages request body for `model`.
+///
+/// Mapping:
+///
+/// | source | Messages body |
+/// | --- | --- |
+/// | `system`/`developer` messages | top-level `system` string (joined with `\n\n`), excluded from `messages` |
+/// | `tool`/`function` messages | `user` messages holding one `tool_result` block (`tool_use_id` from `tool_call_id`, required) |
+/// | other messages | `user`/`assistant` messages of content blocks (see [`anthropic_content_blocks`]); a message with no derivable blocks gets one empty text block so the turn is preserved |
+/// | `tools` | `{name, description, input_schema}` (omitted when empty) |
+/// | `model` | `model: model.model_id`, `stream: true`, `max_tokens` per [`anthropic_max_tokens`] |
+/// | extra `model.settings` | merged as in [`build_body`], minus managed keys (`model`/`messages`/`stream`/`stream_options`/`tools`/`system`/token-cap aliases) and provider-configuration keys |
+///
+/// # Errors
+/// Returns an error for a `tool`-role message without a `tool_call_id`,
+/// a `tool_calls` value that is neither an array nor an object, a tool
+/// call without a usable id or function name, or tool-call arguments
+/// that are not valid JSON.
+pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut translated: Vec<Value> = Vec::new();
+    for message in messages {
+        if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
+            let text = go_content_text(message.content.as_ref());
+            if !text.is_empty() {
+                system_parts.push(text);
+            }
+            continue;
+        }
+        if message.role.eq_ignore_ascii_case("tool") || message.role.eq_ignore_ascii_case("function") {
+            let tool_use_id = message
+                .tool_call_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("opencode-go anthropic: tool message missing tool_call_id"))?;
+            translated.push(json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": go_content_text(message.content.as_ref()),
+                }],
+            }));
+            continue;
+        }
+        let role = if message.role.eq_ignore_ascii_case("assistant") {
+            "assistant"
+        } else {
+            "user"
+        };
+        let mut blocks = anthropic_content_blocks(message)?;
+        if blocks.is_empty() {
+            blocks.push(anthropic_text_block(&go_content_text(message.content.as_ref())));
+        }
+        translated.push(json!({ "role": role, "content": blocks }));
+    }
+
+    let mut body = Map::new();
+    if let Some(settings) = model.settings.as_object() {
+        for (key, value) in settings {
+            let managed = [
+                "model",
+                "messages",
+                "stream",
+                "stream_options",
+                "tools",
+                "system",
+                "max_tokens",
+                "max_output_tokens",
+                "max_completion_tokens",
+            ]
+            .iter()
+            .any(|managed| managed.eq_ignore_ascii_case(key));
+            if !managed && !is_provider_setting_key(key) {
+                body.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    body.insert("model".to_owned(), Value::String(model.model_id.clone()));
+    if !system_parts.is_empty() {
+        body.insert("system".to_owned(), Value::String(system_parts.join("\n\n")));
+    }
+    body.insert("messages".to_owned(), Value::Array(translated));
+    body.insert("stream".to_owned(), Value::Bool(true));
+    body.insert("max_tokens".to_owned(), anthropic_max_tokens(model));
+    if tools.is_empty() {
+        body.remove("tools");
+    } else {
+        let tools = tools
+            .iter()
+            .map(|tool| json!({ "name": tool.name, "description": tool.description, "input_schema": tool.parameters }))
+            .collect();
+        body.insert("tools".to_owned(), Value::Array(tools));
+    }
+    Ok(Value::Object(body))
+}
+
+/// One Responses message input item: `{type: "message", role, content:
+/// [{type: "input_text", text}]}`.
+fn responses_message_item(role: &str, text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": role,
+        "content": [{ "type": "input_text", "text": text }],
+    })
+}
+
+/// Pure: build a minimal native OpenAI Responses request body for
+/// `model`.
+///
+/// Mapping:
+///
+/// | source | Responses body |
+/// | --- | --- |
+/// | plain messages | `input` message items ([`responses_message_item`]) in order, roles preserved (system stays an input item) |
+/// | `tool`/`function` messages | `{type: "function_call_output", call_id, output}` items (`call_id` from `tool_call_id`, required) |
+/// | `tool_calls` | one `{type: "function_call", call_id, name, arguments}` item per call, after the message item; an empty-text message with calls emits no message item |
+/// | `tools` | flat `{type: "function", name, description, parameters}` (omitted when empty) |
+/// | `model` | `model: model.model_id`, `stream: true`; the first non-null `max_output_tokens`/`max_tokens`/`max_completion_tokens` setting becomes `max_output_tokens` |
+/// | extra `model.settings` | merged as in [`build_body`], minus managed keys (`model`/`input`/`instructions`/`stream`/`tools`/`store`/`previous_response_id`/chat-only keys/token-cap aliases) and provider-configuration keys |
+///
+/// # Errors
+/// Same tool-call/tool-message errors as [`build_anthropic_body`].
+pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let mut input: Vec<Value> = Vec::new();
+    for message in messages {
+        if message.role.eq_ignore_ascii_case("tool") || message.role.eq_ignore_ascii_case("function") {
+            let call_id = message
+                .tool_call_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("opencode-go responses: tool message missing tool_call_id"))?;
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": go_content_text(message.content.as_ref()),
+            }));
+            continue;
+        }
+        let calls = match &message.tool_calls {
+            Some(tool_calls) => go_tool_call_values(tool_calls)?,
+            None => Vec::new(),
+        };
+        let text = go_content_text(message.content.as_ref());
+        if !text.is_empty() {
+            input.push(responses_message_item(&message.role, &text));
+        }
+        let mut emitted_call = false;
+        for call in &calls {
+            let (id, name, arguments) = go_tool_call_parts(call, "responses")?;
+            let arguments = serde_json::to_string(&arguments).context("serialize tool call arguments for opencode-go responses")?;
+            input.push(json!({
+                "type": "function_call",
+                "call_id": id,
+                "name": name,
+                "arguments": arguments,
+            }));
+            emitted_call = true;
+        }
+        if text.is_empty() && !emitted_call {
+            input.push(responses_message_item(&message.role, &text));
+        }
+    }
+
+    let mut body = Map::new();
+    if let Some(settings) = model.settings.as_object() {
+        for (key, value) in settings {
+            let managed = [
+                "model",
+                "input",
+                "instructions",
+                "stream",
+                "tools",
+                "store",
+                "previous_response_id",
+                "messages",
+                "stream_options",
+                "max_output_tokens",
+                "max_tokens",
+                "max_completion_tokens",
+            ]
+            .iter()
+            .any(|managed| managed.eq_ignore_ascii_case(key));
+            if !managed && !is_provider_setting_key(key) {
+                body.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    body.insert("model".to_owned(), Value::String(model.model_id.clone()));
+    body.insert("input".to_owned(), Value::Array(input));
+    body.insert("stream".to_owned(), Value::Bool(true));
+    for key in ["max_output_tokens", "max_tokens", "max_completion_tokens"] {
+        if let Some(value) = setting_value(model, key).filter(|value| !value.is_null()) {
+            body.insert("max_output_tokens".to_owned(), value.clone());
+            break;
+        }
+    }
+    if !tools.is_empty() {
+        let tools = tools
+            .iter()
+            .map(|tool| json!({ "type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters }))
             .collect();
         body.insert("tools".to_owned(), Value::Array(tools));
     }
@@ -317,11 +681,12 @@ impl GoProvider {
         headers
     }
 
-    /// Headers for a *future* native-endpoint request (see
-    /// [`native_path`]): [`GoProvider::build_headers`] — keeping the
+    /// Headers for a native-endpoint request (see [`native_path`]):
+    /// [`GoProvider::build_headers`] — keeping the
     /// `Authorization: Bearer` Go key, never `x-api-key` — plus
     /// `anthropic-version: 2023-06-01` for Anthropic-shaped models.
-    /// Not used by the live translated chat path today.
+    /// Used by the Anthropic branch of `stream_chat`; the chat and
+    /// Responses branches use [`GoProvider::build_headers`] directly.
     #[must_use]
     pub fn build_native_headers(&self, model: &ModelInfo, session_id: &str) -> Vec<(String, String)> {
         let mut headers = self.build_headers(model, session_id);
@@ -408,26 +773,54 @@ impl Provider for GoProvider {
             if self.api_key.as_deref().filter(|key| !key.is_empty()).is_none() {
                 anyhow::bail!("OPENCODE_API_KEY not set");
             }
-            let body = build_body(model, messages, tools)?;
-            let headers = self.build_headers(model, session_id);
-            // Always the translated chat endpoint today; see `chat_path_for`.
-            let base = self.base_url.trim_end_matches('/');
-            let path = chat_path_for(model);
-            let url = format!("{base}{path}");
+            // Dispatch on the model's native hint (the same resolution
+            // `native_path`/`native_url_for` use): Anthropic and
+            // Responses hints post to their native endpoints with the
+            // translated bodies; everything else keeps the existing
+            // translated chat request unchanged.
+            let kind = native_api_for(model);
+            let (body, headers, url, label) = match kind {
+                NativeApi::Anthropic => (
+                    build_anthropic_body(model, messages, tools)?,
+                    self.build_native_headers(model, session_id),
+                    native_url_for(&self.base_url, model),
+                    "anthropic",
+                ),
+                NativeApi::Responses => (
+                    build_responses_body(model, messages, tools)?,
+                    self.build_headers(model, session_id),
+                    native_url_for(&self.base_url, model),
+                    "responses",
+                ),
+                NativeApi::Chat => {
+                    let base = self.base_url.trim_end_matches('/');
+                    let path = chat_path_for(model);
+                    (
+                        build_body(model, messages, tools)?,
+                        self.build_headers(model, session_id),
+                        format!("{base}{path}"),
+                        "chat",
+                    )
+                }
+            };
             let response = apply_headers(self.client.post(&url), &headers)
                 .json(&body)
                 .send()
                 .await
-                .context("opencode-go request failed")?;
+                .with_context(|| format!("opencode-go {label} request failed"))?;
             let status = response.status();
             if !status.is_success() {
                 let text = truncate_body(&response.text().await.unwrap_or_default(), 512);
                 if text.is_empty() {
-                    anyhow::bail!("opencode-go chat request failed with status {status}");
+                    anyhow::bail!("opencode-go {label} request failed with status {status}");
                 }
-                anyhow::bail!("opencode-go chat request failed with status {status}: {text}");
+                anyhow::bail!("opencode-go {label} request failed with status {status}: {text}");
             }
-            Ok(crate::providers::sse_openai_stream(response.bytes_stream()))
+            Ok(match kind {
+                NativeApi::Anthropic => native_sse_stream(response.bytes_stream(), parse_anthropic_sse_line),
+                NativeApi::Responses => native_sse_stream(response.bytes_stream(), parse_responses_sse_line),
+                NativeApi::Chat => crate::providers::sse_openai_stream(response.bytes_stream()),
+            })
         })
     }
 }
@@ -435,8 +828,9 @@ impl Provider for GoProvider {
 // --- Native Anthropic Messages / OpenAI Responses SSE parsers ---
 //
 // Pure, stateless line translators from native SSE payloads to
-// [`StreamEvent`]s for the native Go endpoints (see [`native_path`]).
-// They are not wired into the live chat path, which stays on the
+// [`StreamEvent`]s for the native Go endpoints (see [`native_path`]),
+// wired into `stream_chat` for Anthropic/Responses-hinted models via
+// [`native_sse_stream`]; the chat-default path stays on the
 // translated `chat/completions` shape. Each function takes one SSE
 // line or data payload (`data: {...}`, bare JSON, or an
 // `event:`/`data:` pair) and returns zero or more events; a payload
@@ -838,6 +1232,59 @@ fn parse_responses_payload(payload: &str) -> Vec<anyhow::Result<StreamEvent>> {
     }
 }
 
+/// Buffered SSE stream for a native endpoint: the same unfold/buffer
+/// pattern as `providers::sse_openai_stream`, but each complete chunk
+/// of lines is fed through a native line parser
+/// ([`parse_anthropic_sse_line`] or [`parse_responses_sse_line`])
+/// instead of the OpenAI chat parser. Partial trailing lines are
+/// held across chunk boundaries and flushed at end of stream.
+fn native_sse_stream<S>(stream: S, parser: fn(&str) -> Vec<anyhow::Result<StreamEvent>>) -> BoxStream
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    // Buffered unfold: holds partial line across chunk boundaries.
+    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new(), parser);
+    Box::pin(futures_util::stream::unfold(
+        init,
+        |(mut stream, mut buf, mut pending, parser)| async move {
+            loop {
+                if let Some(ev) = pending.pop_front() {
+                    return Some((ev, (stream, buf, pending, parser)));
+                }
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        // only process complete lines
+                        let cut = buf.rfind('\n').map(|i| i + 1).unwrap_or(0);
+                        if cut == 0 {
+                            continue;
+                        }
+                        let complete: String = buf.drain(..cut).collect();
+                        for ev in parser(&complete) {
+                            pending.push_back(ev);
+                        }
+                    }
+                    Some(Err(e)) => return Some((Err(e.into()), (stream, buf, pending, parser))),
+                    None => {
+                        if buf.is_empty() {
+                            return None;
+                        }
+                        let rest = std::mem::take(&mut buf);
+                        for ev in parser(&rest) {
+                            pending.push_back(ev);
+                        }
+                        if let Some(ev) = pending.pop_front() {
+                            return Some((ev, (stream, buf, pending, parser)));
+                        }
+                        return None;
+                    }
+                }
+            }
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,8 +1460,8 @@ mod tests {
 
     #[test]
     fn chat_path_for_is_always_translated_chat_completions() {
-        // Live behavior must not change with a native hint: the Go
-        // console translates chat/completions for every text model.
+        // The helper itself is hint-independent (stream_chat routing
+        // by hint is covered by the mock-server tests below).
         let mut package_model = model_with(Value::Null, BTreeMap::new());
         package_model.package = Some("@opencode/ai/providers/openai/responses".into());
         let models = [
@@ -1236,6 +1683,12 @@ mod tests {
         fn captured_header(&self, name: &str) -> Option<String> {
             header_from_request(&self.captured(), name)
         }
+
+        fn captured_body(&self) -> Value {
+            let captured = self.captured();
+            let body = captured.split("\r\n\r\n").nth(1).unwrap_or("");
+            serde_json::from_str(body).expect("captured request body is JSON")
+        }
     }
 
     fn header_from_request(request: &str, name: &str) -> Option<String> {
@@ -1427,6 +1880,205 @@ mod tests {
         assert!(captured.starts_with("POST /openai/v1/chat/completions"), "request: {captured}");
         assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer test-key-chat-429"));
         assert_eq!(server.captured_header("x-opencode-session").as_deref(), Some("ses_chat_429"));
+    }
+
+    /// Run `stream_chat` against a fake server and collect the full
+    /// event stream (both awaits bounded so a wedged stream fails the
+    /// test instead of hanging it).
+    async fn collect_go_stream(
+        provider: &GoProvider,
+        model: &ModelInfo,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+        session_id: &str,
+    ) -> Vec<StreamEvent> {
+        use futures_util::StreamExt as _;
+        let mut stream = tokio::time::timeout(Duration::from_secs(2), provider.stream_chat(model, messages, tools, session_id))
+            .await
+            .expect("go stream_chat timed out")
+            .expect("go stream_chat succeeds");
+        let results = tokio::time::timeout(Duration::from_secs(2), async move {
+            let mut out = Vec::new();
+            while let Some(event) = stream.next().await {
+                out.push(event);
+            }
+            out
+        })
+        .await
+        .expect("go stream collect timed out");
+        parser_events(results)
+    }
+
+    fn stream_text(events: &[StreamEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn anthropic_hint_posts_messages_path_headers_and_translated_body() {
+        let sse = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n",
+            "data: {\"type\":\"message_stop\"}\n",
+        );
+        let server = spawn_fake_server(200, "OK", sse.to_owned());
+        let provider = GoProvider::new(Some("test-key-anthropic".into()), server.base_url.clone());
+        let model = model_with(json!({ "api": "anthropic" }), BTreeMap::new());
+        let mut assistant = ChatMessage::text("assistant", "checking");
+        assistant.tool_calls = Some(json!([{
+            "id": "toolu_1",
+            "type": "function",
+            "function": { "name": "get_weather", "arguments": "{\"location\":\"SF\"}" },
+        }]));
+        let mut tool_result = ChatMessage::text("tool", "sunny");
+        tool_result.tool_call_id = Some("toolu_1".into());
+        let messages = [
+            ChatMessage::text("system", "be concise"),
+            ChatMessage::text("user", "weather in SF?"),
+            assistant,
+            tool_result,
+        ];
+        let tools = [ToolDef {
+            name: "get_weather".into(),
+            description: "look something up".into(),
+            parameters: json!({ "type": "object", "properties": { "location": { "type": "string" } }, "required": ["location"] }),
+        }];
+
+        let events = collect_go_stream(&provider, &model, &messages, &tools, "ses_anthropic").await;
+
+        assert_eq!(stream_text(&events), "Hello");
+        assert!(events.iter().any(|event| matches!(event, StreamEvent::Done { .. })));
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /anthropic/v1/messages"), "request: {captured}");
+        assert_eq!(
+            server.captured_header("Authorization").as_deref(),
+            Some("Bearer test-key-anthropic")
+        );
+        assert_eq!(server.captured_header("anthropic-version").as_deref(), Some("2023-06-01"));
+        assert_eq!(server.captured_header("x-api-key"), None);
+        assert_eq!(server.captured_header("x-opencode-session").as_deref(), Some("ses_anthropic"));
+
+        let body = server.captured_body();
+        assert_eq!(body["model"], json!("muse-ember-1.1-free"));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["max_tokens"], json!(4096));
+        // System is separate, never a chat message.
+        assert_eq!(body["system"], json!("be concise"));
+        let messages = body["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], json!("user"));
+        assert_eq!(messages[0]["content"][0], json!({ "type": "text", "text": "weather in SF?" }));
+        assert_eq!(messages[1]["role"], json!("assistant"));
+        assert_eq!(messages[1]["content"][0], json!({ "type": "text", "text": "checking" }));
+        assert_eq!(
+            messages[1]["content"][1],
+            json!({ "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": { "location": "SF" } })
+        );
+        assert_eq!(messages[2]["role"], json!("user"));
+        assert_eq!(
+            messages[2]["content"][0],
+            json!({ "type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny" })
+        );
+        // Tools use the Messages `input_schema` shape, unwrapped.
+        assert_eq!(body["tools"][0]["name"], json!("get_weather"));
+        assert_eq!(body["tools"][0]["description"], json!("look something up"));
+        assert_eq!(body["tools"][0]["input_schema"]["required"], json!(["location"]));
+        assert!(body["tools"][0].get("parameters").is_none());
+        assert!(body["tools"][0].get("function").is_none());
+    }
+
+    #[tokio::test]
+    async fn responses_hint_posts_responses_path_and_parses_input_items() {
+        let sse = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hel\"}\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"lo\"}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n",
+        );
+        let server = spawn_fake_server(200, "OK", sse.to_owned());
+        let provider = GoProvider::new(Some("test-key-responses".into()), server.base_url.clone());
+        let model = model_with(json!({ "api": "responses" }), BTreeMap::new());
+        let mut assistant = ChatMessage::text("assistant", "");
+        assistant.tool_calls = Some(json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "get_weather", "arguments": "{\"location\":\"SF\"}" },
+        }]));
+        let mut tool_result = ChatMessage::text("tool", "sunny");
+        tool_result.tool_call_id = Some("call_1".into());
+        let messages = [ChatMessage::text("user", "weather in SF?"), assistant, tool_result];
+        let tools = [ToolDef {
+            name: "get_weather".into(),
+            description: "look something up".into(),
+            parameters: json!({ "type": "object" }),
+        }];
+
+        let events = collect_go_stream(&provider, &model, &messages, &tools, "ses_responses").await;
+
+        assert_eq!(stream_text(&events), "Hello");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Done { finish_reason: Some(reason) } if reason == "stop"))
+        );
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /openai/v1/responses"), "request: {captured}");
+        assert_eq!(
+            server.captured_header("Authorization").as_deref(),
+            Some("Bearer test-key-responses")
+        );
+        assert_eq!(server.captured_header("anthropic-version"), None);
+
+        let body = server.captured_body();
+        assert_eq!(body["model"], json!("muse-ember-1.1-free"));
+        assert_eq!(body["stream"], json!(true));
+        assert!(body.get("messages").is_none());
+        let input = body["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[0]["type"], json!("message"));
+        assert_eq!(input[0]["role"], json!("user"));
+        assert_eq!(input[0]["content"][0], json!({ "type": "input_text", "text": "weather in SF?" }));
+        assert_eq!(input[1]["type"], json!("function_call"));
+        assert_eq!(input[1]["call_id"], json!("call_1"));
+        assert_eq!(input[1]["name"], json!("get_weather"));
+        assert_eq!(input[1]["arguments"], json!("{\"location\":\"SF\"}"));
+        assert_eq!(input[2]["type"], json!("function_call_output"));
+        assert_eq!(input[2]["call_id"], json!("call_1"));
+        assert_eq!(input[2]["output"], json!("sunny"));
+        // Tools are flat Responses functions, no chat wrapper.
+        assert_eq!(body["tools"][0]["type"], json!("function"));
+        assert_eq!(body["tools"][0]["name"], json!("get_weather"));
+        assert!(body["tools"][0].get("function").is_none());
+    }
+
+    #[tokio::test]
+    async fn default_hint_still_posts_translated_chat_completions() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n",
+            "data: [DONE]\n",
+        );
+        let server = spawn_fake_server(200, "OK", sse.to_owned());
+        let provider = GoProvider::new(Some("test-key-chat".into()), server.base_url.clone());
+        let model = model_with(Value::Null, BTreeMap::new());
+        let messages = [ChatMessage::text("user", "hi")];
+
+        let events = collect_go_stream(&provider, &model, &messages, &[], "ses_chat").await;
+
+        assert_eq!(stream_text(&events), "Hello");
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /openai/v1/chat/completions"), "request: {captured}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer test-key-chat"));
+        assert_eq!(server.captured_header("anthropic-version"), None);
+        let body = server.captured_body();
+        assert_eq!(body["messages"][0]["content"], json!("hi"));
+        assert_eq!(body["stream_options"], json!({ "include_usage": true }));
     }
 
     /// Collect a parser result that must carry no `Err` entries.

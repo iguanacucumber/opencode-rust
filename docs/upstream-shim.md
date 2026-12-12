@@ -281,3 +281,81 @@ Remaining failures are shim-structural, not Rust HTTP parity:
 - `heap-dump.test.ts` test 2: pre-request `fs.rm(log)` throws ENOENT because the TS Global layer that would create the log dir in-process is discarded by the shim.
 
 Everything else passes, including session-move/delete-interactions (per-make dedicated servers + config.content materialization + config permission overlay) and message pagination (fresh DB per make).
+
+## Round 6 shim v3 — `startServer` dedicated spawn + opt-in dev flag channel (subagent 8/24, 2026-12-12)
+
+Upstream-only patches (repo `src/` untouched, no cargo build; existing
+`target/debug/opencode-rust` used as-is). Two files touched this round:
+`packages/server/test/fixture/server.ts` (rewritten as shim v3) and
+`packages/server/src/fetch.ts` (small additions: `pid` on `RustDedicatedServer`, channel gate).
+Runner: `/tmp/opencode/r6-8/run-fs.sh` — shared Rust on 14301 (temp DB) started for every run
+(fallback target), `nice -n 10`, sequential, from `packages/server` via
+`bun run ../core/script/test.ts test/fs.test.ts`. Logs under `/tmp/opencode/r6-8/<label>-*/logs/fs.log`.
+
+### Patches
+
+- **`fixture/server.ts` — `startServer(directory)` now spawns dedicated.** Creates the
+  directory if needed (`mkdirSync(directory, {recursive:true})`, best-effort — upstream
+  `ServerProcess.start` accepts a not-yet-created config dir; fs tests pass `<tmp>/config`,
+  which they never create), then `spawnDedicatedRust(directory)` from `src/fetch.ts` and
+  returns `{base: dedicated.base, headers: {}}`. Spawn failure falls back to the shared server
+  (`{base: rustTestURL(), headers: {}}`) — proven below. This covers all `startServer` files
+  (automation, config, fs, mcp-route, request-site, vcs, worktree), not just fs.
+- **Lifecycle (deviation from brief, measured):** brief assumed `startServer` has no Scope.
+  It does when called from `it.live`/`it.effect`: bodies run under `Effect.scoped`
+  (`packages/core/test/lib/effect.ts:35`), and every current `startServer` caller uses
+  `it.live`. So, mirroring `makeWithContext` (`src/fetch.ts`) / `serveRoutes`
+  (`fixture/routes.ts`): if `Scope` is in context, stop is registered with
+  `Effect.addFinalizer` (runs at test end). As fallback for unscoped callers, servers are also
+  collected in a module-level set stopped from a single `process.on("exit", …)` handler
+  registered once (leak-until-exit acceptable per brief; bun exits after the run). Why both:
+  measured under `bun test`, the exit handler does **not** fire on normal completion — both an
+  async-only variant and an async+`spawnSync("kill","-TERM",pid)` variant left all 5 fs servers
+  alive (PPID 1, still answering on 14601–14605). In a plain bun script with explicit
+  `process.exit(0)` the handler does fire and the synchronous kill works. The Scope finalizer
+  is therefore the load-bearing cleanup; exit handler is belt-and-braces.
+- **`src/fetch.ts` — `pid`:** `RustDedicatedServer` gains optional `pid` (child pid), returned
+  by `spawnDedicatedRust`, so the fixture's exit handler can SIGTERM synchronously.
+- **`src/fetch.ts` — flag channel, opt-in only:** spawn env adds
+  `OPENCODE_RUST_CHANNEL=dev` **only** when harness env `RUST_SHIM_CHANNEL=dev`
+  (`...(process.env.RUST_SHIM_CHANNEL === "dev" ? {OPENCODE_RUST_CHANNEL: "dev"} : {})`).
+  Rationale: upstream fixture boots with app version `test-version` (dev-like flag defaults
+  upstream), but Rust reads `OPENCODE_RUST_CHANNEL` with unset ⇒ `latest` ⇒ flags default off
+  (`src/config.rs` `flag_channel`/`flag_on_by_default`). Setting dev unconditionally would flip
+  flag defaults for every shim run, so it stays opt-in. Note an explicitly inherited
+  `OPENCODE_RUST_CHANNEL` still passes through via `...process.env`. **Not flag-run this round**
+  (subagent 9): plumbing only, verified by spawning dedicated servers from a probe script
+  (`/tmp/opencode/r6-8/channel-probe.ts`) and reading `/proc/<pid>/environ` — unset ⇒ no
+  `OPENCODE_RUST_CHANNEL` line; `RUST_SHIM_CHANNEL=dev` ⇒ `OPENCODE_RUST_CHANNEL=dev`.
+
+### fs.test.ts before / after (same binary, same shared-server setup)
+
+| Run | Pass | Fail | Expects | Note |
+|---|---:|---:|---:|---|
+| Before (v1 shared fixture) | 0 | 5 | 8 | test 1 fails `:45` location = shared dir; tests 2–5 fail 404 / 503-expected-404 |
+| After v3, exit-handler only, no mkdir | 0 | 5 | 7 | test 1 fails earlier, `:43` status 404 (startup `<tmp>/config` did not exist); 5 servers leaked |
+| After v3 final (mkdir + Scope finalizer) | 0 | 5 | 8 | test 1 fails `:45` location = `<tmp>/config` (startup dir) vs expected `…/root/current`; tests 2–5 identical 404s; **no leaked servers** (14601–14606 all down after) |
+| Fallback (`RUST_BIN=/nonexistent`, `RUST_SHIM_DEBUG=1`) | 0 | 5 | 8 | debug `binary not found … falling back to http://127.0.0.1:14301`; identical to Before |
+
+**No fs improvement — by Rust location handling, not shim isolation.** Direct probe of a
+dedicated instance (startup dir `…/config`, sibling `…/project/file.txt` created):
+`GET /api/fs/read/file.txt?location[directory]=…/project` → 404 `FileNotFoundError`;
+`GET /api/fs/list?path=.&location[directory]=…/project` → 200 with
+`location.directory = …/config` and empty data. Rust fs routes ignore `location[directory]`
+and serve the startup directory; upstream loads the requested location per request.
+`startServer(<tmp>/config)` is upstream's *config* directory, so dedicated spawn faithfully
+reproduces the TS boot but cannot make `…/project` the served location. Classification:
+**A — Rust gap** (fs read/list/watch must honor `location[directory]` / dynamic Location
+loading; also blocks test 1's MCP-reuse/`/api/debug/location` expectations). Shim-side there is
+nothing left to fix for fs here; config/mcp-route/vcs/worktree/request-site files, whose
+startup directory *is* the test directory, should benefit from v3 even though fs does not.
+
+### Round 6 usage notes for later subagents
+
+- Flag runs (subagent 9): prefix the harness with `RUST_SHIM_CHANNEL=dev` to get dev-channel
+  flag defaults on **dedicated** spawns (`make`, `serveRoutes`, `startServer` all share
+  `spawnDedicatedRust`). The shared 14301 server is unaffected (spawned outside the shim) —
+  start it with `OPENCODE_RUST_CHANNEL=dev` yourself if a fallback/shared path must match.
+- Without `RUST_SHIM_CHANNEL=dev`, behavior is byte-identical to shim v2 for `make`/`serveRoutes`.
+- Leak check after the final fs run: `ss`/curl on 14601–14606 all down, no `opencode-rust`
+  processes with shim-owned ports (other concurrent subagents' 14809/14810 servers untouched).

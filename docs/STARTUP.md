@@ -447,3 +447,108 @@ in `src/session.rs:874`, `src/routes_misc.rs:3852,3967`,
 4. `cargo test` + clippy clean, incl. updated `Registry` literals;
    a unit test for `replace_models` + `models_snapshot` visibility
    and `merge_config` idempotence under the lock.
+
+## 9. Round 6 verification (2026-12-12, docs only)
+
+Supersedes the proposal status at the top of this document for the
+items marked done below. Verified by grep/read of the current tree;
+no `src/` touched in this round, no bench re-run (§8.1 acceptance
+remains un-remeasured).
+
+### 9.1 Implemented: bind-not-blocked + background refresh
+
+Actual `main()` flow (`src/main.rs:841-944`):
+
+1. `Db::open`, `build_registry()` (fallback catalog,
+   `src/providers/mod.rs:434-444`), synchronous `merge_config`
+   (`src/main.rs:843-846`), plus a policy-deny gate clearing
+   `infos`/`models` when `provider.use` deny `*` is configured
+   (`src/main.rs:847-858`) — not in the §5 sketch.
+2. `Arc<Registry>`, `Engine`, prebuilt `models_json`
+   (`src/main.rs:859-873`); router built after the spawn
+   (`src/main.rs:901-940`).
+3. `tokio::spawn` catalog refresh (`src/main.rs:877-899`):
+   snapshot fallback, re-check policy deny (early return,
+   `883-888` so live data cannot resurrect denied providers),
+   `timeout(10s, catalog::refresh(&fallback))` (`889`; raised from
+   the old blocking 3 s per §4.4), then reload config, merge
+   config-on-top off-lock (`config_models` + `merge_models`,
+   `891-892`), `replace_models` (`893`), rebuild + replace
+   `models_json` (`894-895`).
+4. `TcpListener::bind` (`942`) → log → `axum::serve` (`944`).
+
+Delta vs §5.3 literal order: sketch was bind → spawn → serve;
+actual is spawn → router → bind → serve. Spawn returns
+immediately, so the refresh never blocks bind/serve — the §4 goal
+holds; only the "socket listening before router build" micro-order
+differs (local work, negligible). The comment at `src/main.rs:875`
+("listener binds immediately") describes the refresh-non-blocking
+property, not the literal socket order.
+
+### 9.2 Implemented: `RwLock` registry + `OnceLock` removal
+
+- `Registry.models: RwLock<Vec<ModelInfo>>`
+  (`src/providers/mod.rs:12`), `build_registry` wraps fallback
+  (`442`); `models_snapshot`/`replace_models` (`574-579`);
+  `merge_config`, `filtered_models`, `model` go through the
+  snapshot (`588-619`). All §6 `Registry` literal sites converted.
+- `models_json: OnceLock<String>` → `Arc<std::sync::RwLock<String>>`
+  (`src/main.rs:45`), prebuilt from fallback+config (`862-864`),
+  fast path reads the lock (`142`), replaced on refresh install
+  (`895`). No `OnceLock` remains in `src/`. Stale doc nit:
+  field comment still says "built once" (`43-44`).
+- Lock discipline as sketched (std `RwLock`, clones leave the
+  lock, no guard held across `.await`), with one delta: poison
+  handling is `unwrap_or_default()` / `if let Ok` no-op
+  (`src/providers/mod.rs:575,578`; `src/main.rs:142,895`), not the
+  sketch's `unwrap_or_else(|e| e.into_inner())` recovery — a
+  poisoned registry reads as empty and installs are dropped.
+- `Registry.models` is still `pub`: one direct write bypasses the
+  helpers at startup (policy deny, `src/main.rs:856`).
+
+### 9.3 Not implemented: retry/periodic, `try_refresh`, helpers
+
+- **No retry, no backoff, no periodic loop.** The spawn is
+  single-shot (`src/main.rs:881-898`): no attempt loop, no sleep/
+  interval in the catalog path (grep: only SSE keep-alive matches
+  `interval`/`sleep`). §4.4's retry-until-first-success and any
+  periodic re-refresh are pending the subagent-12 helper; until
+  then a transient boot-time failure still means fallback-for-life
+  (§3), and the 10 s timeout arm fails silently.
+- **`try_refresh` not split out.** `catalog::refresh`
+  (`src/catalog.rs:460-469`) still conflates live success with
+  fallback-on-error. Consequence in the spawn: on network error
+  `refresh` returns the 3-model fallback (non-empty), so the
+  `!models.is_empty()` guard (`src/main.rs:890`) passes and the
+  task re-installs fallback+config and re-serializes `models_json`
+  — idempotent but indistinguishable from a live install, no
+  retry trigger. Direct reuse of the sketch's `try_refresh` by a
+  future periodic helper is blocked on this split.
+- **`model_count()` / `first_model()` helpers absent** (grep: no
+  matches in `src/`). Callers inline the equivalent:
+  `models_snapshot().first()` (`src/main.rs:168`,
+  `src/session.rs:247`), `.len()` (`src/routes_misc.rs:2576`).
+  Functionally done, just not encapsulated; also means extra
+  full-catalog clones where a count/first read would do.
+- **`spawn_catalog_refresh` not extracted**: inline anonymous
+  block in `main()` (`src/main.rs:877-899`), not a named fn — a
+  periodic helper will likely want to lift this body as-is.
+- Fresh `reqwest::Client` per fetch unchanged
+  (`src/catalog.rs:447` via `http_client()`); reuse across
+  periodic attempts remains a minor pending item. No disk cache
+  (phase 2, §7) — still absent.
+
+### 9.4 Delta summary
+
+| §4/§5 item | State |
+|---|---|
+| Bind not blocked by refresh; fallback+config served first | Done (§9.1; spawn precedes bind literally) |
+| `Registry.models` → `RwLock<Vec>`, `replace_models` install | Done (§9.2; poison = empty/no-op, field still `pub`) |
+| `OnceLock` → `Arc<RwLock<String>>` + invalidation on install | Done (§9.2) |
+| 10 s background timeout (was 3 s blocking) | Done (`src/main.rs:889`) |
+| Config-on-top preserved across swap | Done (+ policy-deny re-check, `883-891`) |
+| Retry w/ backoff until first success; periodic refresh | **Pending subagent-12 helper** |
+| `catalog::try_refresh` split | **Not done** (blocks retry discrimination) |
+| `model_count` / `first_model` helpers | **Not done** (inlined at call sites) |
+| Named `spawn_catalog_refresh` fn | **Not done** (inline block) |
+| Client reuse; disk-cached catalog | Not done (minor / phase 2) |

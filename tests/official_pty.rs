@@ -122,6 +122,10 @@ fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
     http_request("POST", port, path, Some(body))
 }
 
+fn http_post_with_header(port: u16, path: &str, body: &str, header: &str) -> (u16, String) {
+    try_http_request_with_header("POST", port, path, Some(body), Some(header)).unwrap_or_else(|err| panic!("POST {path} failed: {err}"))
+}
+
 fn http_put(port: u16, path: &str, body: &str) -> (u16, String) {
     http_request("PUT", port, path, Some(body))
 }
@@ -131,6 +135,16 @@ fn http_delete(port: u16, path: &str) -> (u16, String) {
 }
 
 fn try_http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> std::io::Result<(u16, String)> {
+    try_http_request_with_header(method, port, path, body, None)
+}
+
+fn try_http_request_with_header(
+    method: &str,
+    port: u16,
+    path: &str,
+    body: Option<&str>,
+    extra_header: Option<&str>,
+) -> std::io::Result<(u16, String)> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -141,6 +155,10 @@ fn try_http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> 
     if body.is_some() {
         request.push_str("Content-Type: application/json\r\n");
         request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    if let Some(header) = extra_header {
+        request.push_str(header);
+        request.push_str("\r\n");
     }
     request.push_str("\r\n");
     request.push_str(payload);
@@ -556,6 +574,247 @@ fn pty_delete_then_get_stub_shape() {
     assert_eq!(status, 200, "GET {missing} (stub) body: {body}");
     assert_contains(&body, "\"id\":\"pty_doesnotexist\"", "pty get unknown id echo");
     assert_contains(&body, "\"status\":\"exited\"", "pty get unknown status stub");
+}
+
+// --- /api/experimental/persistent-pty control plane (round 6, active) ---
+//
+// Expected-red until the routes_misc implementation lands. Spec shapes
+// verified via python against docs/spec/openapi.json:
+//
+// * `PersistentPty.Info` required: id, title, command, args, cwd, status,
+//   pid, sessionID, userTitle, foregroundProcess, size, output
+//   (`size.{cols,rows}` and `output.{head,tail}` themselves required;
+//   `exitCode` optional). `id` is `Pty.ID` (`^pty`), `sessionID` is
+//   `Session.ID` (`^ses`), `status` is `running|exited`.
+// * `PersistentPty.CreateInput` required: args, title, env; optional
+//   command, cwd, size.{cols,rows} (`additionalProperties: false`).
+// * `PersistentPty.UpdateInput`: all optional — attachmentID, size,
+//   `title: string | null` (null clears the user title).
+// * `PersistentPty.Snapshot` required: info (Info), text, checkpoint
+//   (base64 string), cursor.{x,y}.
+// * `PtyTicket.ConnectToken` required: ticket, expires_in (> 0).
+// * `PtyNotFoundErrorEncoded` required: _tag (`PtyNotFoundError`),
+//   ptyID, message — the 404 body for get/update/remove/snapshot/
+//   connect-token on an unknown (or deleted) id.
+//
+// Path note: the round-6 brief puts create/list on the collection
+// `POST|GET /api/experimental/persistent-pty`, while openapi.json defines
+// `experimental.persistentPty.{create,list}` under
+// `/api/experimental/session/{sessionID}/terminal`. The create helper
+// below tries the brief path first and falls back to the spec path, so
+// the lifecycle assertions (identical `/{ptyID}` routes in both) track
+// whichever route subagent1 lands; the list assertion uses the matching
+// collection path.
+
+const PERSISTENT_PTY_COLLECTION: &str = "/api/experimental/persistent-pty";
+const PERSISTENT_PTY_SESSION_ID: &str = "ses_round6ptytest";
+
+fn persistent_pty_spec_collection() -> String {
+    format!("/api/experimental/session/{PERSISTENT_PTY_SESSION_ID}/terminal")
+}
+
+fn assert_persistent_pty_info_required_fields(body: &str, context: &str) {
+    for field in [
+        "\"id\":",
+        "\"title\":",
+        "\"command\":",
+        "\"args\":",
+        "\"cwd\":",
+        "\"status\":",
+        "\"pid\":",
+        "\"sessionID\":",
+        "\"userTitle\":",
+        "\"foregroundProcess\":",
+        "\"size\":",
+        "\"output\":",
+        "\"cols\":",
+        "\"rows\":",
+        "\"head\":",
+        "\"tail\":",
+    ] {
+        assert_contains(body, field, &format!("{context}: PersistentPty.Info required field {field}"));
+    }
+}
+
+/// `PersistentPty.CreateInput`: required args/title/env plus
+/// command/cwd/size. Also carries `sessionID` for the no-session
+/// collection route (the spec session route takes it from the path
+/// instead and ignores the body field); without it that route would
+/// report an empty `sessionID`, which `Session.ID` (`^ses`) forbids.
+fn persistent_pty_create_body(dir: &str) -> String {
+    format!(
+        "{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"sleep 30\"],\"cwd\":\"{dir}\",\"sessionID\":\"{PERSISTENT_PTY_SESSION_ID}\",\"title\":\"term\",\"env\":{{}},\"size\":{{\"cols\":80,\"rows\":24}}}}"
+    )
+}
+
+/// Creates one persistent PTY; returns (id, create body, list path).
+/// Tries the brief collection path first, then the openapi.json session
+/// terminal path (see section note above).
+fn create_persistent_pty(port: u16, dir: &str) -> (String, String, String) {
+    let payload = persistent_pty_create_body(dir);
+    let (status, body) = http_post(port, PERSISTENT_PTY_COLLECTION, &payload);
+    if status == 200 {
+        let id = extract_field(&body, "id");
+        assert!(id.starts_with("pty_"), "persistent pty id prefix: {id}");
+        return (id, body, PERSISTENT_PTY_COLLECTION.to_string());
+    }
+
+    let spec_path = persistent_pty_spec_collection();
+    let (spec_status, spec_body) = http_post(port, &spec_path, &payload);
+    assert_eq!(
+        spec_status, 200,
+        "POST {PERSISTENT_PTY_COLLECTION} (status {status}, body: {body}); \
+         fallback POST {spec_path} (status {spec_status}, body: {spec_body})"
+    );
+    let id = extract_field(&spec_body, "id");
+    assert!(id.starts_with("pty_"), "persistent pty id prefix: {id}");
+    (id, spec_body, spec_path)
+}
+
+/// POST create -> 200 `{data: Info}` with a `pty_...` id, the full
+/// `PersistentPty.Info` required-field set, and command/args/cwd/title
+/// echoed from the `CreateInput` body.
+#[test]
+fn persistent_pty_create_returns_info_required_fields() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+
+    let (id, body, _list_path) = create_persistent_pty(server.port, &dir);
+    assert_contains(&body, "\"data\":{", "persistent pty create data wrapper");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "persistent pty create id");
+    assert_persistent_pty_info_required_fields(&body, "persistent pty create");
+    assert_contains(&body, "\"command\":\"/bin/sh\"", "persistent pty create command echo");
+    assert_contains(&body, "\"args\":[\"-c\",\"sleep 30\"]", "persistent pty create args echo");
+    assert_contains(&body, &format!("\"cwd\":\"{dir}\""), "persistent pty create cwd echo");
+    assert_contains(&body, "\"title\":\"term\"", "persistent pty create title echo");
+    assert!(
+        body.contains("\"status\":\"running\"") || body.contains("\"status\":\"exited\""),
+        "persistent pty create status enum (running|exited): {body}"
+    );
+    let session_id = extract_field(&body, "sessionID");
+    assert!(
+        session_id.starts_with("ses"),
+        "persistent pty sessionID prefix (^ses): {session_id}"
+    );
+}
+
+/// GET list contains the created terminal, and GET /{id} returns the
+/// same `PersistentPty.Info` by id.
+#[test]
+fn persistent_pty_list_contains_created_and_get_by_id() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, list_path) = create_persistent_pty(server.port, &dir);
+
+    let (status, body) = http_get(server.port, &list_path);
+    assert_eq!(status, 200, "GET {list_path} body: {body}");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "persistent pty list contains created id");
+    assert_contains(&body, "\"sessionID\":", "persistent pty list entry sessionID (Info)");
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} body: {body}");
+    assert_contains(&body, "\"data\":{", "persistent pty get data wrapper");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "persistent pty get id");
+    assert_persistent_pty_info_required_fields(&body, "persistent pty get");
+    assert_contains(&body, &format!("\"cwd\":\"{dir}\""), "persistent pty get cwd");
+}
+
+/// GET /{id}/snapshot -> 200 `{data: Snapshot}`: `PersistentPty.Snapshot`
+/// required keys info/text/checkpoint/cursor, cursor.{x,y}, and
+/// `info` is the created terminal's Info. Text/checkpoint values are
+/// not pinned (a stub may snapshot an empty screen), only the keys.
+#[test]
+fn persistent_pty_snapshot_has_info_text_checkpoint_cursor() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}/snapshot");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} body: {body}");
+    assert_contains(&body, "\"data\":{", "persistent pty snapshot data wrapper");
+    assert_contains(&body, "\"info\":{", "persistent pty snapshot info key");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "persistent pty snapshot info id");
+    assert_contains(&body, "\"text\":", "persistent pty snapshot text key");
+    assert_contains(&body, "\"checkpoint\":", "persistent pty snapshot checkpoint key");
+    assert_contains(&body, "\"cursor\":{", "persistent pty snapshot cursor key");
+    assert_contains(&body, "\"x\":", "persistent pty snapshot cursor.x");
+    assert_contains(&body, "\"y\":", "persistent pty snapshot cursor.y");
+}
+
+/// PUT /{id} with `PersistentPty.UpdateInput{title}` renames: the
+/// response is the updated Info, and a subsequent GET shows the rename.
+/// Accept the new value under either `title` (effective title) or
+/// `userTitle` (the user-set title a rename writes upstream).
+#[test]
+fn persistent_pty_update_title_renames() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_put(server.port, &path, "{\"title\":\"renamed\"}");
+    assert_eq!(status, 200, "PUT {path} body: {body}");
+    assert_contains(&body, "\"data\":{", "persistent pty update data wrapper");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "persistent pty update id");
+    assert!(
+        body.contains("\"title\":\"renamed\"") || body.contains("\"userTitle\":\"renamed\""),
+        "persistent pty update title/userTitle renamed: {body}"
+    );
+
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after rename body: {body}");
+    assert!(
+        body.contains("\"title\":\"renamed\"") || body.contains("\"userTitle\":\"renamed\""),
+        "persistent pty get after rename shows renamed title: {body}"
+    );
+}
+
+/// POST /{id}/connect-token -> 200 `{data: PtyTicket.ConnectToken}`
+/// ({ticket, expires_in}). Sends the spec's `x-opencode-ticket: 1`
+/// header (required upstream; ignored by a plain stub, enforced by a
+/// faithful guard). Expiry value is not pinned by the spec, only > 0
+/// presence of the key plus a `ticket_...` ticket.
+#[test]
+fn persistent_pty_connect_token_mints_ticket() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}/connect-token");
+    let (status, body) = http_post_with_header(server.port, &path, "{}", "x-opencode-ticket: 1");
+    assert_eq!(status, 200, "POST {path} body: {body}");
+    assert_contains(&body, "\"data\":{", "persistent pty connect-token data wrapper");
+    let ticket = extract_field(&body, "ticket");
+    assert!(ticket.starts_with("ticket_"), "persistent pty ticket prefix: {ticket}");
+    assert_contains(&body, "\"expires_in\":", "persistent pty connect-token expires_in");
+}
+
+/// DELETE /{id} -> 204, then GET /{id} -> 404 with the bare
+/// `PtyNotFoundErrorEncoded` body ({_tag, ptyID, message}). An
+/// unknown, never-created id answers the same 404 shape.
+#[test]
+fn persistent_pty_delete_then_get_404() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_delete(server.port, &path);
+    assert_eq!(status, 204, "DELETE {path} body: {body}");
+
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 404, "GET {path} after delete body: {body}");
+    assert_contains(&body, "\"_tag\":\"PtyNotFoundError\"", "persistent pty get-deleted _tag");
+    assert_contains(&body, &format!("\"ptyID\":\"{id}\""), "persistent pty get-deleted ptyID");
+    assert_contains(&body, "\"message\":", "persistent pty get-deleted message");
+
+    let missing = format!("{PERSISTENT_PTY_COLLECTION}/pty_doesnotexist");
+    let (status, body) = http_get(server.port, &missing);
+    assert_eq!(status, 404, "GET {missing} body: {body}");
+    assert_contains(&body, "\"_tag\":\"PtyNotFoundError\"", "persistent pty get-unknown _tag");
+    assert_contains(&body, "\"ptyID\":\"pty_doesnotexist\"", "persistent pty get-unknown ptyID");
 }
 
 // --- /api/shell routes (shell-machine-cwd.test.ts) ---

@@ -1,3 +1,4 @@
+use serde::ser::{SerializeMap, Serializer};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -374,14 +375,34 @@ const FLAG_LOCAL_ONLY: &[&str] = &["opencode_api"];
 const FLAG_WILDCARD: &str = "all";
 
 /// Build channel for flag defaults, from `OPENCODE_RUST_CHANNEL` (the shim's
-/// H2 plumbing maps upstream `app.channel` here; see docs/r5-flag-notes.md).
-/// Unset/empty means `latest` (a release build: flags default off), matching
-/// this port's existing gates (`env_secrets`/`mcp_apps` default off).
+/// H2 plumbing maps upstream `app.channel` here; see docs/r5-flag-notes.md),
+/// falling back to `RUST_SHIM_CHANNEL` when only the shim-side name is set
+/// (e.g. a shared server started with just that var). Whitespace is trimmed
+/// and empty values do not count as set.
+///
+/// Unset everywhere means `dev` (flags default on, opt-in-only excepted):
+/// nothing in this port ever sets `OPENCODE_RUST_CHANNEL` in production, so
+/// the old unset-means-`latest` rule hardcoded release semantics onto what
+/// is always a source-built binary — and onto the shim's dedicated spawns,
+/// which only set the channel when the harness opts in via
+/// `RUST_SHIM_CHANNEL=dev` (upstream `packages/server/src/fetch.ts`).
+/// Release-style runs still work by setting either var explicitly (e.g.
+/// `OPENCODE_RUST_CHANNEL=latest`); explicit `latest`/`beta`/unknown values
+/// keep flags off, exactly as upstream `resolve.ts` requires.
+fn flag_channel_from(rust_channel: Option<&str>, shim_channel: Option<&str>) -> String {
+    for value in [rust_channel, shim_channel].into_iter().flatten() {
+        let value = value.trim();
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    "dev".to_string()
+}
+
 fn flag_channel() -> String {
-    std::env::var("OPENCODE_RUST_CHANNEL")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "latest".to_string())
+    let rust_channel = std::env::var("OPENCODE_RUST_CHANNEL").ok();
+    let shim_channel = std::env::var("RUST_SHIM_CHANNEL").ok();
+    flag_channel_from(rust_channel.as_deref(), shim_channel.as_deref())
 }
 
 /// Upstream `onByDefault`: only local and dev builds default flags on.
@@ -400,11 +421,12 @@ fn parse_flag_overrides(overrides: Option<&str>) -> BTreeMap<String, bool> {
         if item.is_empty() {
             continue;
         }
+        // Mirror upstream exactly, including a bare `-` (key "", value false).
         match item.strip_prefix('-') {
-            Some(key) if !key.is_empty() => {
+            Some(key) => {
                 env.insert(key.to_string(), false);
             }
-            _ => {
+            None => {
                 env.insert(item.to_string(), true);
             }
         }
@@ -474,12 +496,73 @@ fn resolve_feature_flags(entries: &[Value], channel: &str, overrides: Option<&st
     out
 }
 
-fn feature_flags_in(directory: &str, global_dir: &Path, channel: &str, overrides: Option<&str>) -> Value {
+/// Ordered wire form of the flag `data` object. `serde_json::Value` objects
+/// are `BTreeMap`s here (no `preserve_order`), so a `Value` serializes the UI
+/// keys alphabetically (`env_secrets`, `full_codemode`, `mcp_apps`) and
+/// upstream's `Object.keys(data)` order assertion fails. This struct's manual
+/// `Serialize` emits exactly [`FLAG_UI_KEYS`] order when serialized directly
+/// (e.g. inside an axum `Json<T: Serialize>` handler response, with no
+/// `to_value` round-trip); handlers should prefer it over [`feature_flags`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureFlagData {
+    pub full_codemode: bool,
+    pub mcp_apps: bool,
+    pub env_secrets: bool,
+}
+
+impl FeatureFlagData {
+    fn get(&self, key: &str) -> bool {
+        match key {
+            "full_codemode" => self.full_codemode,
+            "mcp_apps" => self.mcp_apps,
+            "env_secrets" => self.env_secrets,
+            _ => false,
+        }
+    }
+}
+
+impl serde::Serialize for FeatureFlagData {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(FLAG_UI_KEYS.len()))?;
+        for &key in FLAG_UI_KEYS {
+            map.serialize_entry(key, &self.get(key))?;
+        }
+        map.end()
+    }
+}
+
+/// `location` object of the flag endpoint response; see [`FeatureFlagData`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FeatureFlagLocation {
+    pub directory: String,
+}
+
+/// Full `GET /api/experimental/flag` response in upstream field/key order:
+/// `{"location":{"directory":...},"data":{...UI keys...}}`. Serializing this
+/// directly (axum `Json<FeatureFlagsResponse>`) preserves both orders;
+/// converting through `serde_json::Value` re-sorts the data keys.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FeatureFlagsResponse {
+    pub location: FeatureFlagLocation,
+    pub data: FeatureFlagData,
+}
+
+fn feature_flag_data_in(directory: &str, global_dir: &Path, channel: &str, overrides: Option<&str>) -> FeatureFlagData {
     let entries = config_documents_in(directory, global_dir);
     let resolved = resolve_feature_flags(&entries, channel, overrides);
+    let flag = |key: &str| resolved.get(key).and_then(Value::as_bool).unwrap_or(false);
+    FeatureFlagData {
+        full_codemode: flag("full_codemode"),
+        mcp_apps: flag("mcp_apps"),
+        env_secrets: flag("env_secrets"),
+    }
+}
+
+fn feature_flags_in(directory: &str, global_dir: &Path, channel: &str, overrides: Option<&str>) -> Value {
+    let data = feature_flag_data_in(directory, global_dir, channel, overrides);
     let mut out = JsonMap::new();
     for &key in FLAG_UI_KEYS {
-        out.insert(key.to_string(), resolved.get(key).cloned().unwrap_or_else(|| json!(false)));
+        out.insert(key.to_string(), json!(data.get(key)));
     }
     Value::Object(out)
 }
@@ -495,13 +578,40 @@ fn feature_flags_in(directory: &str, global_dir: &Path, channel: &str, overrides
 /// disables, `all` enables all but opt-in-only flags), then the normalized
 /// config documents for `directory` (global, then ancestors, then
 /// `.opencode`, via [`config_documents`]; `experimental.<key>`, plus
-/// `all_flags`), then build defaults from `OPENCODE_RUST_CHANNEL`
-/// (`local`/`dev` on, anything else — including unset — off; `env_secrets`
+/// `all_flags`), then build defaults from the build channel (see
+/// `flag_channel`: `OPENCODE_RUST_CHANNEL`, else `RUST_SHIM_CHANNEL`, else
+/// `dev`; `local`/`dev` on, explicit anything else off; `env_secrets`
 /// is opt-in-only and defaults off everywhere). Re-read on every call, like
 /// upstream `flags.all`.
+///
+/// Note: as a `Value`, the keys serialize alphabetically (see
+/// [`FeatureFlagData`]); use [`feature_flags_response`] at the handler for
+/// exact upstream key order.
 pub fn feature_flags(directory: &str) -> Value {
     let overrides = std::env::var("OPENCODE_FLAGS").ok();
     feature_flags_in(directory, &resolved_global_config_dir(), &flag_channel(), overrides.as_deref())
+}
+
+/// Resolved flags for `directory` as the ordered [`FeatureFlagData`] wire
+/// form (same resolution as [`feature_flags`]).
+pub fn feature_flag_data(directory: &str) -> FeatureFlagData {
+    let overrides = std::env::var("OPENCODE_FLAGS").ok();
+    feature_flag_data_in(directory, &resolved_global_config_dir(), &flag_channel(), overrides.as_deref())
+}
+
+/// Full flag-endpoint response body for `directory`, in wire order; see
+/// [`FeatureFlagsResponse`]. Integrator note: the handler in
+/// `src/routes_misc.rs` should return `Json(feature_flags_response(&dir))`
+/// (typed `Json<FeatureFlagsResponse>`) instead of wrapping
+/// [`feature_flags`] in a `Value`, or upstream's `Object.keys(data)` order
+/// assertion keeps failing on alphabetical `Value` keys.
+pub fn feature_flags_response(directory: &str) -> FeatureFlagsResponse {
+    FeatureFlagsResponse {
+        location: FeatureFlagLocation {
+            directory: directory.to_string(),
+        },
+        data: feature_flag_data(directory),
+    }
 }
 
 // --- config normalization (upstream packages/core/src/config/normalize.ts) ---
@@ -3142,6 +3252,52 @@ pub fn instructions(directory: &str) -> Vec<String> {
     out
 }
 
+/// Absolute form of `directory` for error bodies: absolute inputs are
+/// preserved verbatim, relative (or empty) inputs are made absolute
+/// against the process cwd (lexically, via [`absolutize_path`]).
+fn absolute_location(directory: &str) -> String {
+    if Path::new(directory).is_absolute() {
+        return directory.to_string();
+    }
+    if directory.is_empty() {
+        return std::env::current_dir().unwrap_or_default().display().to_string();
+    }
+    absolutize_path(Path::new(directory)).display().to_string()
+}
+
+/// Resolve the request location from query pairs only: the first
+/// `location[directory]` value when present and non-empty (absolutized),
+/// else `state_dir`. The `x-opencode-directory` header is handled by the
+/// caller in `main` (upstream precedence: non-empty query, then decoded
+/// header, then the server default; see docs/r6-fetch-notes.md).
+pub fn resolve_location_dir(state_dir: &str, pairs: &[(String, String)]) -> String {
+    pairs
+        .iter()
+        .find(|(key, _)| key == "location[directory]")
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(absolute_location)
+        .unwrap_or_else(|| state_dir.to_string())
+}
+
+/// `404 LocationNotFoundErrorEncoded` body (`docs/spec/openapi.json`:
+/// exactly `{_tag, location:{directory}, message}`) when `directory` does
+/// not exist or is not a directory; `None` when it is an existing
+/// directory. Re-stat on every call (no caching), so a directory created
+/// after an earlier failure resolves again. `location.directory` and the
+/// message use the absolute form of `directory`.
+pub fn location_error(directory: &str) -> Option<Value> {
+    if Path::new(directory).is_dir() {
+        return None;
+    }
+    let abs = absolute_location(directory);
+    Some(crate::types::err_body(
+        "LocationNotFoundError",
+        &format!("Location not found: {abs}"),
+        vec![("location", json!({"directory": abs}))],
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3891,5 +4047,108 @@ mod tests {
         assert_eq!(latest, json!({"env_secrets": false, "full_codemode": false, "mcp_apps": false}));
         assert_eq!(dev, json!({"env_secrets": false, "full_codemode": true, "mcp_apps": true}));
         assert_eq!(all, json!({"env_secrets": false, "full_codemode": true, "mcp_apps": true}));
+    }
+
+    #[test]
+    fn flag_channel_defaults_to_dev_and_honors_explicit_values() {
+        // Unset everywhere: dev (source-built binary; see flag_channel).
+        assert_eq!(flag_channel_from(None, None), "dev");
+        assert_eq!(flag_channel_from(Some(""), Some("  ")), "dev");
+        // Explicit values win, in OPENCODE_RUST_CHANNEL > RUST_SHIM_CHANNEL order.
+        assert_eq!(flag_channel_from(Some("latest"), Some("dev")), "latest");
+        assert_eq!(flag_channel_from(None, Some("latest")), "latest");
+        assert_eq!(flag_channel_from(Some(""), Some("beta")), "beta");
+        assert_eq!(flag_channel_from(Some(" dev "), None), "dev");
+    }
+
+    #[test]
+    fn feature_flags_parse_bare_dash_mirrors_upstream() {
+        // Upstream: any `-`-prefixed item maps item[1..] -> false, even "".
+        let parsed = parse_flag_overrides(Some("- , full_codemode,unknown_flag"));
+        assert_eq!(parsed.get(""), Some(&false));
+        assert_eq!(parsed.get("full_codemode"), Some(&true));
+        assert_eq!(parsed.get("unknown_flag"), Some(&true));
+        assert_eq!(parsed.len(), 3);
+    }
+
+    #[test]
+    fn feature_flag_data_serializes_in_ui_key_order() {
+        let data = FeatureFlagData {
+            full_codemode: true,
+            mcp_apps: true,
+            env_secrets: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&data).unwrap(),
+            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false}"#
+        );
+        let response = FeatureFlagsResponse {
+            location: FeatureFlagLocation {
+                directory: "/tmp/project".to_string(),
+            },
+            data,
+        };
+        assert_eq!(
+            serde_json::to_string(&response).unwrap(),
+            r#"{"location":{"directory":"/tmp/project"},"data":{"full_codemode":true,"mcp_apps":true,"env_secrets":false}}"#
+        );
+    }
+
+    #[test]
+    fn location_error_missing_dir_exact_body() {
+        let root = temp_skills_root("locerr-missing");
+        let missing = root.join("project");
+        let missing_text = missing.display().to_string();
+        let err = location_error(&missing_text).expect("missing dir must error");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            err,
+            json!({
+                "_tag": "LocationNotFoundError",
+                "location": {"directory": missing_text},
+                "message": format!("Location not found: {missing_text}"),
+            })
+        );
+    }
+
+    #[test]
+    fn location_error_none_for_existing_dir_and_recovers_after_mkdir() {
+        let root = temp_skills_root("locerr-recover");
+        let dir = root.join("project");
+        assert!(location_error(&dir.display().to_string()).is_some());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(location_error(&dir.display().to_string()).is_none());
+        // An existing file is not a directory.
+        let file = root.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(location_error(&file.display().to_string()).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_location_dir_query_first_nonempty_else_state() {
+        let state = "/state/dir";
+        assert_eq!(resolve_location_dir(state, &[]), state);
+        assert_eq!(resolve_location_dir(state, &[("other".into(), "/x".into())]), state);
+        // Empty query value falls back to the state dir (routes_misc precedent).
+        assert_eq!(resolve_location_dir(state, &[("location[directory]".into(), String::new())]), state);
+        // Absolute query value wins verbatim; first occurrence wins.
+        let pairs = vec![
+            ("location[directory]".into(), "/abs/project".into()),
+            ("location[directory]".into(), "/abs/other".into()),
+        ];
+        assert_eq!(resolve_location_dir(state, &pairs), "/abs/project");
+    }
+
+    #[test]
+    fn resolve_location_dir_absolutizes_relative_query() {
+        let cwd = std::env::current_dir().unwrap();
+        let expected = cwd.join("rel/project").display().to_string();
+        let pairs = vec![("location[directory]".into(), "rel/project".into())];
+        assert_eq!(resolve_location_dir("/state/dir", &pairs), expected);
+        let err = location_error("rel/project").expect("relative missing dir must error");
+        assert_eq!(err["location"]["directory"], json!(expected));
+        assert_eq!(err["message"], json!(format!("Location not found: {expected}")));
+        assert_eq!(err["_tag"], json!("LocationNotFoundError"));
     }
 }
