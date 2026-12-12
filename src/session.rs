@@ -238,6 +238,123 @@ pub struct Engine {
     pub inbox: Mutex<HashMap<String, Vec<InboxItem>>>,
 }
 
+/// Per-file diff reconstructed from recorded `write`/`edit` tool
+/// inputs over one message range (see
+/// `Engine::reconstruct_diffs`). `before`/`after` are the file
+/// contents reconstructed from those inputs at the range
+/// boundaries: a `write` sets the known content outright, an `edit`
+/// replaces its `oldString` in the known content (all occurrences
+/// with `replaceAll`, else the first — the `edit` tool requires a
+/// unique match). When no prior recorded `write`/`edit` establishes
+/// the content, an `edit`'s fragments are all that is known, so
+/// `before` is its `oldString` and `after` its `newString`; an edit
+/// whose `oldString` is absent from the known content leaves that
+/// content unchanged (the `+`/`-` patch and line counts still record
+/// the attempt). There are no stored file snapshots in this engine,
+/// so this is honest reconstruction from tool inputs only.
+struct ReconstructedDiff {
+    file: String,
+    before: String,
+    after: String,
+    patch: String,
+    additions: u64,
+    deletions: u64,
+    modified: bool,
+}
+
+impl ReconstructedDiff {
+    /// `{file, before, after, patch, additions, deletions}` — the
+    /// shape returned by `diff_for_turn` / `diff_since`.
+    fn to_value(&self) -> Value {
+        serde_json::json!({
+            "file": self.file,
+            "before": self.before,
+            "after": self.after,
+            "patch": self.patch,
+            "additions": self.additions,
+            "deletions": self.deletions,
+        })
+    }
+
+    /// Spec `FileDiff.Info` projection (`file`, `patch`,
+    /// `additions`, `deletions`, `status`) returned by `diff_turns`:
+    /// `before`/`after` dropped, `status` derived from whether the
+    /// file was re-written or edited within the range.
+    fn to_spec_value(&self) -> Value {
+        serde_json::json!({
+            "file": self.file,
+            "patch": self.patch,
+            "additions": self.additions,
+            "deletions": self.deletions,
+            "status": if self.modified { "modified" } else { "added" },
+        })
+    }
+}
+
+/// The recorded `write`/`edit` tool calls in one assistant message,
+/// as `(name, file, input)` triples in content order. The file is
+/// the input's `filePath` (falling back to `path`, then `file`);
+/// calls without a non-empty file are skipped.
+fn recorded_file_ops(m: &Value) -> Vec<(&str, String, &Value)> {
+    if message_role(m) != "assistant" {
+        return Vec::new();
+    }
+    let Some(parts) = m.get("content").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ops = Vec::new();
+    for part in parts {
+        if part.get("type").and_then(|v| v.as_str()) != Some("tool") {
+            continue;
+        }
+        let name = part.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(name, "write" | "edit") {
+            continue;
+        }
+        let Some(input) = part.get("input") else { continue };
+        let Some(file) = input
+            .get("filePath")
+            .or_else(|| input.get("path"))
+            .or_else(|| input.get("file"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+        else {
+            continue;
+        };
+        ops.push((name, file, input));
+    }
+    ops
+}
+
+/// Apply one recorded `write`/`edit` call to the reconstructed
+/// known-content map (see [`ReconstructedDiff`] for the rules).
+fn apply_recorded_op_to_known(known: &mut HashMap<String, String>, file: &str, name: &str, input: &Value) {
+    match name {
+        "write" => {
+            let content = input.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            known.insert(file.to_string(), content.to_string());
+        }
+        _ => {
+            let old = input.get("oldString").and_then(|v| v.as_str()).unwrap_or("");
+            let new = input.get("newString").and_then(|v| v.as_str()).unwrap_or("");
+            match known.get_mut(file) {
+                Some(current) if !old.is_empty() && current.contains(old) => {
+                    if input.get("replaceAll").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        *current = current.replace(old, new);
+                    } else {
+                        *current = current.replacen(old, new, 1);
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    known.insert(file.to_string(), new.to_string());
+                }
+            }
+        }
+    }
+}
+
 impl Engine {
     pub fn new(registry: Arc<Registry>, bus: EventBus, db: Arc<Db>, directory: String) -> Self {
         Self {
@@ -571,37 +688,63 @@ impl Engine {
     /// (DB inserts are swallowed with `.ok()` in `push_message`) are
     /// appended in memory order.
     fn durable_messages(&self, session_id: &str) -> Vec<Value> {
-        let mut out = self.db_messages_in_seq_order(session_id);
+        self.durable_messages_with_rowids(session_id).into_iter().map(|(_, m)| m).collect()
+    }
+
+    /// [`Engine::durable_messages`] with each message's durable
+    /// `rowid` (see `db_messages_with_rowids`): the sequence
+    /// `diff_since` cuts on. Memory-only messages (no DB row) are
+    /// appended after the greatest DB `rowid`, in memory order, with
+    /// synthetic rowids continuing from there; when there are no DB
+    /// rows at all, `messages()` is enumerated from 1.
+    fn durable_messages_with_rowids(&self, session_id: &str) -> Vec<(i64, Value)> {
+        let mut out = self.db_messages_with_rowids(session_id);
         if out.is_empty() {
-            return self.messages(session_id);
+            return self
+                .messages(session_id)
+                .into_iter()
+                .enumerate()
+                .map(|(i, m)| (i as i64 + 1, m))
+                .collect();
         }
         let mut seen: HashSet<String> = out
             .iter()
-            .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .filter_map(|(_, m)| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
+        let mut next_rowid = out.last().map(|(r, _)| *r).unwrap_or(0);
         if let Some(state) = self.sessions.lock().unwrap().get(session_id) {
             for m in &state.messages {
                 match m.get("id").and_then(|v| v.as_str()) {
                     Some(id) if !seen.insert(id.to_string()) => {}
-                    _ => out.push(m.clone()),
+                    _ => {
+                        next_rowid += 1;
+                        out.push((next_rowid, m.clone()));
+                    }
                 }
             }
         }
         out
     }
 
-    fn db_messages_in_seq_order(&self, session_id: &str) -> Vec<Value> {
-        let result = (|| -> rusqlite::Result<Vec<Value>> {
+    fn db_messages_with_rowids(&self, session_id: &str) -> Vec<(i64, Value)> {
+        let result = (|| -> rusqlite::Result<Vec<(i64, Value)>> {
             let conn = self.db.conn.lock().unwrap();
-            let mut stmt = conn.prepare("SELECT data_json FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
-            let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+            let mut stmt = conn.prepare("SELECT rowid, data_json FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
+            let rows = stmt.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
             Ok(rows
-                .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
+                .map(|r| r.map(|(rowid, s)| (rowid, serde_json::from_str::<Value>(&s).unwrap_or(Value::Null))))
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })();
         match result {
             Ok(v) => v,
-            Err(_) => self.db.list_messages(session_id).unwrap_or_default(),
+            Err(_) => self
+                .db
+                .list_messages(session_id)
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .map(|(i, m)| (i as i64 + 1, m))
+                .collect(),
         }
     }
 
@@ -881,25 +1024,25 @@ impl Engine {
         }
     }
 
-    /// Per-file diffs reconstructed from the recorded `write`/`edit`
-    /// tool calls in this session's assistant messages, in spec
-    /// `FileDiff.Info` shape (`file`, `patch`, `additions`,
-    /// `deletions`, `status`). There are no stored file snapshots in
-    /// this engine, so `patch` is honest reconstruction from the tool
-    /// inputs only: `+` lines for written/added text, `-` lines for
-    /// an edit's `oldString` (and for a `write` overwriting an earlier
-    /// recorded `write` to the same file, whose line count is
-    /// subtracted). No `@@` hunks are emitted (line numbers of the
-    /// pre-edit file are not recorded). `status` is `added` for a
-    /// file only ever written before, else `modified`; `deleted` is
-    /// never produced (no recorded tool deletes files). One entry per
-    /// file, in first-touched order; `[]` when no file-changing tool
-    /// call was recorded. Backs `GET /api/session/{sessionID}/diff`
-    /// (its `from`/`to`/`context` query params are not honored here —
-    /// no per-turn snapshot range exists to honor them against).
-    pub fn diff_turns(&self, id: &str) -> Vec<Value> {
+    /// Shared core of `diff_turns`, `diff_for_turn` and
+    /// `diff_since`: reconstruct one `ReconstructedDiff` per file
+    /// touched by a recorded `write`/`edit` tool call in `window`,
+    /// in first-touched order. `history` (the messages before the
+    /// window, in durable order) is replayed only to seed the
+    /// known-content map, so a file's `before` is its reconstructed
+    /// content at the window boundary; the `patch` lines and
+    /// `additions`/`deletions` counts accumulate `window` calls
+    /// only, keeping each range's stats isolated. `patch` is honest
+    /// reconstruction from the tool inputs only: `+` lines for
+    /// written/added text, `-` lines for an edit's `oldString` (and
+    /// for a `write` overwriting an earlier recorded `write` in the
+    /// same window, whose line count is subtracted). No `@@` hunks
+    /// are emitted (line numbers of the pre-edit file are not
+    /// recorded).
+    fn reconstruct_diffs(history: &[Value], window: &[Value]) -> Vec<ReconstructedDiff> {
         #[derive(Default)]
         struct Acc {
+            before: String,
             additions: u64,
             deletions: u64,
             modified: bool,
@@ -908,41 +1051,33 @@ impl Engine {
         fn line_count(s: &str) -> u64 {
             if s.is_empty() { 0 } else { s.lines().count() as u64 }
         }
-        let messages = self.durable_messages(id);
+        let mut known: HashMap<String, String> = HashMap::new();
+        for m in history {
+            for (name, file, input) in recorded_file_ops(m) {
+                apply_recorded_op_to_known(&mut known, &file, name, input);
+            }
+        }
         let mut order: Vec<String> = Vec::new();
         let mut accs: HashMap<String, Acc> = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut prior_write_lines: HashMap<String, u64> = HashMap::new();
-        for m in &messages {
-            if message_role(m) != "assistant" {
-                continue;
-            }
-            let Some(parts) = m.get("content").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for part in parts {
-                if part.get("type").and_then(|v| v.as_str()) != Some("tool") {
-                    continue;
-                }
-                let name = part.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if !matches!(name, "write" | "edit") {
-                    continue;
-                }
-                let Some(input) = part.get("input") else { continue };
-                let Some(file) = input
-                    .get("filePath")
-                    .or_else(|| input.get("path"))
-                    .or_else(|| input.get("file"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                else {
-                    continue;
-                };
+        for m in window {
+            for (name, file, input) in recorded_file_ops(m) {
                 let already_seen = seen.contains(&file);
                 if !accs.contains_key(&file) {
                     order.push(file.clone());
-                    accs.insert(file.clone(), Acc::default());
+                    let before = match known.get(&file) {
+                        Some(content) => content.clone(),
+                        None if name == "edit" => input.get("oldString").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        None => String::new(),
+                    };
+                    accs.insert(
+                        file.clone(),
+                        Acc {
+                            before,
+                            ..Default::default()
+                        },
+                    );
                 }
                 seen.insert(file.clone());
                 let acc = accs.get_mut(&file).unwrap();
@@ -959,7 +1094,7 @@ impl Engine {
                         for line in content.lines() {
                             acc.patch_lines.push(format!("+{line}"));
                         }
-                        prior_write_lines.insert(file, line_count(content));
+                        prior_write_lines.insert(file.clone(), line_count(content));
                     }
                     _ => {
                         let old = input.get("oldString").and_then(|v| v.as_str()).unwrap_or("");
@@ -976,6 +1111,7 @@ impl Engine {
                         prior_write_lines.remove(&file);
                     }
                 }
+                apply_recorded_op_to_known(&mut known, &file, name, input);
             }
         }
         order
@@ -987,15 +1123,81 @@ impl Engine {
                     patch.push_str(line);
                     patch.push('\n');
                 }
-                serde_json::json!({
-                    "file": file,
-                    "patch": patch,
-                    "additions": acc.additions,
-                    "deletions": acc.deletions,
-                    "status": if acc.modified { "modified" } else { "added" },
-                })
+                ReconstructedDiff {
+                    file: file.clone(),
+                    before: acc.before.clone(),
+                    after: known.get(file).cloned().unwrap_or_default(),
+                    patch,
+                    additions: acc.additions,
+                    deletions: acc.deletions,
+                    modified: acc.modified,
+                }
             })
             .collect()
+    }
+
+    /// Per-file diffs reconstructed from the recorded `write`/`edit`
+    /// tool calls in this session's assistant messages, in spec
+    /// `FileDiff.Info` shape (`file`, `patch`, `additions`,
+    /// `deletions`, `status`) — see `reconstruct_diffs` for the
+    /// reconstruction rules (`status` is `added` for a file only
+    /// ever written, else `modified`; `deleted` is never produced,
+    /// as no recorded tool deletes files). One entry per file, in
+    /// first-touched order; `[]` when no file-changing tool call was
+    /// recorded. Backs `GET /api/session/{sessionID}/diff` (its
+    /// `from`/`to`/`context` query params are not honored here —
+    /// no per-turn snapshot range exists to honor them against; use
+    /// `diff_for_turn` / `diff_since` for per-range diffs).
+    pub fn diff_turns(&self, id: &str) -> Vec<Value> {
+        let messages = self.durable_messages(id);
+        Self::reconstruct_diffs(&[], &messages).iter().map(|d| d.to_spec_value()).collect()
+    }
+
+    /// Per-file diffs for the single turn opened by the user
+    /// message `user_message_id`: the recorded `write`/`edit` tool
+    /// calls in the messages after that user message, in durable
+    /// (rowid/insertion) order, up to (excluding) the next user
+    /// message. Each entry is `{file, before, after, patch,
+    /// additions, deletions}` reconstructed from those tool inputs
+    /// (see `reconstruct_diffs`): `patch` and the line counts cover
+    /// this turn's calls only, while `before` is seeded from the
+    /// reconstructed file content at the turn boundary. One entry
+    /// per file, in first-touched order. `[]` when
+    /// `user_message_id` is not a user message in this session, or
+    /// the turn recorded no file-changing tool call.
+    pub fn diff_for_turn(&self, id: &str, user_message_id: &str) -> Vec<Value> {
+        let messages = self.durable_messages(id);
+        let Some(start) = messages
+            .iter()
+            .position(|m| m.get("id").and_then(|v| v.as_str()) == Some(user_message_id) && message_role(m) == "user")
+        else {
+            return Vec::new();
+        };
+        let end = messages[start + 1..]
+            .iter()
+            .position(|m| message_role(m) == "user")
+            .map(|p| start + 1 + p)
+            .unwrap_or(messages.len());
+        Self::reconstruct_diffs(&messages[..start], &messages[start + 1..end])
+            .iter()
+            .map(|d| d.to_value())
+            .collect()
+    }
+
+    /// Per-file diffs for the recorded `write`/`edit` tool calls
+    /// after durable row `from_rowid` (exclusive, the storage
+    /// cursor convention: messages with `rowid > from_rowid`, in
+    /// durable order; `from_rowid <= 0` therefore covers the whole
+    /// session and a rowid past the last message yields `[]`).
+    /// Same entry shape and reconstruction rules as
+    /// `diff_for_turn`, with the known-content seed replayed from
+    /// the messages at or before `from_rowid`.
+    pub fn diff_since(&self, id: &str, from_rowid: i64) -> Vec<Value> {
+        let rows = self.durable_messages_with_rowids(id);
+        let split = rows.iter().position(|(r, _)| *r > from_rowid).unwrap_or(rows.len());
+        let history: Vec<Value> = rows[..split].iter().map(|(_, m)| m.clone()).collect();
+        let window: Vec<Value> = rows[split..].iter().map(|(_, m)| m.clone()).collect();
+        Self::reconstruct_diffs(&history, &window).iter().map(|d| d.to_value()).collect()
     }
 
     /// Compact a session: append a completed compaction message whose
@@ -3157,6 +3359,182 @@ mod tests {
         let patch = diffs[0]["patch"].as_str().unwrap();
         assert!(patch.starts_with("--- a.txt\n+++ a.txt\n"));
         assert!(patch.contains("+l1\n+l2\n-l1\n+x\n+y\n"), "patch={patch:?}");
+    }
+
+    /// Two turns touching the same file `a.txt` (turn 2 also writes
+    /// `b.txt`), stored in durable order for the diff tests below.
+    fn engine_with_two_turn_file_edits() -> (Engine, String) {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u1","sessionID":id,"role":"user","type":"user","text":"first"}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_aw","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_1","name":"write","input":{"filePath":"a.txt","content":"one\ntwo\n"}}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_ae1","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_2","name":"edit","input":{"filePath":"a.txt","oldString":"two","newString":"2"}}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u2","sessionID":id,"role":"user","type":"user","text":"second"}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_ae2","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_3","name":"edit","input":{"filePath":"a.txt","oldString":"one","newString":"uno"}},{"type":"tool","id":"call_4","name":"write","input":{"filePath":"b.txt","content":"new\n"}}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_ae3","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_5","name":"edit","input":{"filePath":"a.txt","oldString":"2","newString":"2\nthree"}}]}),
+        );
+        (engine, id)
+    }
+
+    /// `diff_for_turn` groups only the turn's own write/edit calls:
+    /// two turns editing the same file yield isolated per-turn
+    /// entries (stats and patch), with `before` seeded from the
+    /// content reconstructed at the turn boundary.
+    #[test]
+    fn diff_for_turn_isolates_consecutive_turns_editing_same_file() {
+        let (engine, id) = engine_with_two_turn_file_edits();
+
+        let first = engine.diff_for_turn(&id, "msg_u1");
+        assert_eq!(first.len(), 1, "first={first:?}");
+        // Exact {file, before, after, patch, additions, deletions} set.
+        let mut keys: Vec<&str> = first[0].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["additions", "after", "before", "deletions", "file", "patch"]);
+        assert_eq!(first[0]["file"], serde_json::json!("a.txt"));
+        assert_eq!(first[0]["before"], serde_json::json!(""));
+        assert_eq!(first[0]["after"], serde_json::json!("one\n2\n"));
+        assert_eq!(first[0]["additions"], serde_json::json!(3));
+        assert_eq!(first[0]["deletions"], serde_json::json!(1));
+        assert_eq!(first[0]["patch"], serde_json::json!("--- a.txt\n+++ a.txt\n+one\n+two\n-two\n+2\n"));
+
+        let second = engine.diff_for_turn(&id, "msg_u2");
+        assert_eq!(second.len(), 2, "second={second:?}");
+        assert_eq!(second[0]["file"], serde_json::json!("a.txt"));
+        assert_eq!(second[0]["before"], serde_json::json!("one\n2\n"));
+        assert_eq!(second[0]["after"], serde_json::json!("uno\n2\nthree\n"));
+        assert_eq!(second[0]["additions"], serde_json::json!(3));
+        assert_eq!(second[0]["deletions"], serde_json::json!(2));
+        assert_eq!(
+            second[0]["patch"],
+            serde_json::json!("--- a.txt\n+++ a.txt\n-one\n+uno\n-2\n+2\n+three\n")
+        );
+        assert_eq!(second[1]["file"], serde_json::json!("b.txt"));
+        assert_eq!(second[1]["before"], serde_json::json!(""));
+        assert_eq!(second[1]["after"], serde_json::json!("new\n"));
+        assert_eq!(second[1]["additions"], serde_json::json!(1));
+        assert_eq!(second[1]["deletions"], serde_json::json!(0));
+
+        // Isolation is per-turn only: the whole-session aggregation
+        // still sums both turns.
+        let whole = engine.diff_turns(&id);
+        assert_eq!(whole.len(), 2);
+        assert_eq!(whole[0]["additions"], serde_json::json!(6));
+        assert_eq!(whole[0]["deletions"], serde_json::json!(3));
+        assert_eq!(whole[0]["status"], serde_json::json!("modified"));
+
+        // Unknown ids, non-user anchors and unknown sessions are empty.
+        assert_eq!(engine.diff_for_turn(&id, "msg_nope"), Vec::<Value>::new());
+        assert_eq!(engine.diff_for_turn(&id, "msg_aw"), Vec::<Value>::new());
+        assert_eq!(engine.diff_for_turn("ses_nope", "msg_u1"), Vec::<Value>::new());
+    }
+
+    /// `diff_since` cuts on the durable rowid (exclusive): seeding
+    /// replays the rows at or before the cut, the window runs to
+    /// the end of the session.
+    #[test]
+    fn diff_since_cuts_on_durable_rowid() {
+        let (engine, id) = engine_with_two_turn_file_edits();
+        let rowid = |mid: &str| engine.db.message_rowid_by_id(&id, mid).unwrap().unwrap();
+
+        // From the first user message: every recorded call, as in
+        // `diff_turns` but in the {before, after} entry shape.
+        let since_first = engine.diff_since(&id, rowid("msg_u1"));
+        assert_eq!(since_first.len(), 2, "since_first={since_first:?}");
+        assert_eq!(since_first[0]["before"], serde_json::json!(""));
+        assert_eq!(since_first[0]["after"], serde_json::json!("uno\n2\nthree\n"));
+        assert_eq!(since_first[0]["additions"], serde_json::json!(6));
+        assert_eq!(since_first[0]["deletions"], serde_json::json!(3));
+        assert_eq!(engine.diff_since(&id, 0), since_first);
+
+        // From the queued write onward: `before` is seeded by it.
+        let since_write = engine.diff_since(&id, rowid("msg_aw"));
+        assert_eq!(since_write[0]["before"], serde_json::json!("one\ntwo\n"));
+        assert_eq!(since_write[0]["after"], serde_json::json!("uno\n2\nthree\n"));
+        assert_eq!(since_write[0]["additions"], serde_json::json!(4));
+        assert_eq!(since_write[0]["deletions"], serde_json::json!(3));
+
+        // From the second user message the rowid window is exactly
+        // the second turn.
+        assert_eq!(engine.diff_since(&id, rowid("msg_u2")), engine.diff_for_turn(&id, "msg_u2"));
+
+        assert_eq!(engine.diff_since(&id, i64::MAX), Vec::<Value>::new());
+        assert_eq!(engine.diff_since("ses_nope", 0), Vec::<Value>::new());
+    }
+
+    /// With no prior recorded write, an edit's fragments are the
+    /// reconstructed before/after; a `replaceAll` edit against a
+    /// known write replaces every occurrence.
+    #[test]
+    fn diff_for_turn_edit_fragments_and_replace_all() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u1","sessionID":id,"role":"user","type":"user","text":"edit only"}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_a1","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_1","name":"edit","input":{"filePath":"c.txt","oldString":"alpha","newString":"beta\ngamma"}}]}),
+        );
+        let diffs = engine.diff_for_turn(&id, "msg_u1");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0]["before"], serde_json::json!("alpha"));
+        assert_eq!(diffs[0]["after"], serde_json::json!("beta\ngamma"));
+        assert_eq!(diffs[0]["additions"], serde_json::json!(2));
+        assert_eq!(diffs[0]["deletions"], serde_json::json!(1));
+        assert_eq!(
+            diffs[0]["patch"],
+            serde_json::json!("--- c.txt\n+++ c.txt\n-alpha\n+beta\n+gamma\n")
+        );
+
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u1","sessionID":id,"role":"user","type":"user","text":"replace all"}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_aw","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_1","name":"write","input":{"filePath":"d.txt","content":"x x\n"}}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_ae","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_2","name":"edit","input":{"filePath":"d.txt","oldString":"x","newString":"y","replaceAll":true}}]}),
+        );
+        let diffs = engine.diff_for_turn(&id, "msg_u1");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0]["before"], serde_json::json!(""));
+        assert_eq!(diffs[0]["after"], serde_json::json!("y y\n"));
+        assert_eq!(diffs[0]["additions"], serde_json::json!(2));
+        assert_eq!(diffs[0]["deletions"], serde_json::json!(1));
     }
 
     /// Inbox enqueue/list/get/patch/cancel: wire shape is exactly

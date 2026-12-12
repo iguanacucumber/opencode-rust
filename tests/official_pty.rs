@@ -126,6 +126,10 @@ fn http_post_with_header(port: u16, path: &str, body: &str, header: &str) -> (u1
     try_http_request_with_header("POST", port, path, Some(body), Some(header)).unwrap_or_else(|err| panic!("POST {path} failed: {err}"))
 }
 
+fn http_get_with_header(port: u16, path: &str, header: &str) -> (u16, String) {
+    try_http_request_with_header("GET", port, path, None, Some(header)).unwrap_or_else(|err| panic!("GET {path} failed: {err}"))
+}
+
 fn http_put(port: u16, path: &str, body: &str) -> (u16, String) {
     http_request("PUT", port, path, Some(body))
 }
@@ -540,6 +544,138 @@ fn pty_connect_token_shape() {
     assert_eq!(status, 200, "POST {token_path} again body: {body}");
     let second = extract_field(&body, "ticket");
     assert_ne!(ticket, second, "successive connect-tokens must differ");
+}
+
+// --- Ordinary PTY connect ticket gate (round 8, active) ---
+//
+// Expected-red until `pty_connect` lands in `src/routes_misc.rs`
+// (subagent1, mirroring `persistent_connect`): today there is no
+// `/api/pty/{ptyID}/connect` route, so the 403 pins below fail with 404
+// from the router, while the {403,404} and !=403 pins pass vacuously.
+//
+// Spec (`docs/spec/openapi.json` `pty.connect`): GET `.../connect` is a
+// WebSocket (`x-websocket: true`) with query `ticket` (single-use, from
+// `pty.connect.token`) and `cursor`; responses 400/401/403/404. Ordering
+// per docs/r7-remaining-routes.md §3.7 + fetch.test.ts:275: the ticket is
+// consumed atomically *before* existence/upgrade — invalid/absent/replay
+// -> 403, a ticket validly bound to the id but since deleted -> 404
+// pre-upgrade. Round-8 pin: an absent ticket is 403 (not the 401
+// credential fallback the spec also lists); flip deliberately if the
+// implementation chooses the fallback instead.
+//
+// Helper capabilities: `try_http_request_with_header` already sends one
+// extra header line, so headers were always possible; the named
+// `http_get_with_header` wrapper above mirrors `http_post_with_header`.
+// The connect ticket itself is presented as the `?ticket=` query param
+// (the spec transport, and what `persistent_connect` reads) — the
+// `x-opencode-ticket` header carries the mint guard value `1`, not the
+// ticket, so no header-as-ticket acceptance is asserted. The std helper
+// sends no `Sec-WebSocket-*` upgrade headers and `parse_response`
+// expects a framed HTTP reply, so a real 101 upgrade is impossible here:
+// a ticket that passes the gate must surface as != 403 (likely a 400 or
+// 426 upgrade rejection, or 404 when existence is checked pre-upgrade
+// against an id the hub does not hold).
+
+fn create_ordinary_pty(port: u16, dir: &str) -> String {
+    let create = format!("{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"sleep 30\"],\"cwd\":\"{dir}\",\"title\":\"term\"}}");
+    let (status, body) = http_post(port, "/api/pty", &create);
+    assert_eq!(status, 200, "POST /api/pty body: {body}");
+    let id = extract_field(&body, "id");
+    assert!(id.starts_with("pty_"), "pty id prefix: {id}");
+    id
+}
+
+/// Mints via `POST /api/pty/{id}/connect-token`, sending the spec's
+/// `x-opencode-ticket: 1` mint-guard header (required by a faithful
+/// guard, ignored by the current stub) so the mint passes either way.
+fn mint_ordinary_connect_ticket(port: u16, id: &str) -> String {
+    let token_path = format!("/api/pty/{id}/connect-token");
+    let (status, body) = http_post_with_header(port, &token_path, "{}", "x-opencode-ticket: 1");
+    assert_eq!(status, 200, "POST {token_path} body: {body}");
+    let ticket = extract_field(&body, "ticket");
+    assert!(ticket.starts_with("ticket_"), "connect ticket prefix: {ticket}");
+    assert_contains(&body, "\"expires_in\":", "connect-token expires_in");
+    ticket
+}
+
+/// GET connect with no ticket anywhere -> 403, before any upgrade.
+#[test]
+fn pty_connect_without_ticket_is_403() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_ordinary_pty(server.port, &dir);
+
+    let path = format!("/api/pty/{id}/connect");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 403, "GET {path} without ticket body: {body}");
+}
+
+/// GET connect with a bogus ticket -> 403. The header-form variant is
+/// also bogus under every reading (query-only impls see no ticket;
+/// header-ticket impls see an invalid ticket), so it pins 403 too.
+#[test]
+fn pty_connect_with_bogus_ticket_is_403() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_ordinary_pty(server.port, &dir);
+
+    let path = format!("/api/pty/{id}/connect?ticket=bogus");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 403, "GET {path} body: {body}");
+
+    let path = format!("/api/pty/{id}/connect");
+    let (status, body) = http_get_with_header(server.port, &path, "x-opencode-ticket: ticket_bogus");
+    assert_eq!(status, 403, "GET {path} with bogus ticket header body: {body}");
+}
+
+/// Unknown PTY + valid-shaped (`ticket_...`) ticket -> 403 or 404.
+/// Documented choice: ticket-first ordering (r7 §3.7) gives 403 here —
+/// the fabricated ticket was never minted, and a ticket minted for a
+/// different PTY is rejected on binding mismatch — while an
+/// existence-first implementation gives 404. Both are pinned as the
+/// accepted set; 404 is the expected answer only for a ticket validly
+/// bound to that same (since-deleted) id, which neither fixture is.
+#[test]
+fn pty_connect_unknown_pty_with_valid_shaped_ticket_is_403_or_404() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+
+    let path = "/api/pty/pty_doesnotexist/connect?ticket=ticket_bogusshape";
+    let (status, body) = http_get(server.port, path);
+    assert!(
+        status == 403 || status == 404,
+        "GET {path}: expected 403 (ticket-first) or 404 (existence-first), got {status}, body: {body}"
+    );
+
+    let id = create_ordinary_pty(server.port, &dir);
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/pty_doesnotexist/connect?ticket={ticket}");
+    let (status, body) = http_get(server.port, &path);
+    assert!(
+        status == 403 || status == 404,
+        "GET {path} (ticket bound to {id}): expected 403 (ticket-first) or 404 (existence-first), got {status}, body: {body}"
+    );
+}
+
+/// Minted ticket -> the ticket gate passes: status is NOT 403. A 101
+/// upgrade cannot be asserted with this std helper (no WS handshake
+/// headers; see section note), so the post-gate outcome is the
+/// upgrade/existence rejection documentation allows: 400/426 from the
+/// `WebSocketUpgrade` extractor, or 404 if existence is checked
+/// pre-upgrade against a hub that does not hold the stub-created id.
+#[test]
+fn pty_connect_with_minted_ticket_passes_ticket_gate() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_ordinary_pty(server.port, &dir);
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (status, body) = http_get(server.port, &path);
+    assert_ne!(
+        status, 403,
+        "GET {path} with minted ticket must pass the ticket gate (expected != 403; likely 400/404/426 from the non-upgrade helper), got {status}, body: {body}"
+    );
 }
 
 /// Delete-then-get. DELETE is a bare 204. Upstream, a gone terminal's

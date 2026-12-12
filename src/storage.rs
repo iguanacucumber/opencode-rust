@@ -726,7 +726,9 @@ impl Db {
                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
              CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_id, time_created);
              CREATE TABLE IF NOT EXISTS events (
-               seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);",
+               seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
+             CREATE TABLE IF NOT EXISTS blobs (
+               hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);",
         )?;
         // DBs created before `archived` existed: add the column (no-op if present).
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
@@ -760,7 +762,8 @@ impl Db {
              CREATE INDEX idx_messages_session ON messages(session_id, time_created);
              CREATE TABLE inbox_items (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
              CREATE INDEX idx_inbox_session ON inbox_items(session_id, time_created);
-             CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);",
+             CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
+             CREATE TABLE blobs (hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);",
         )?;
         // Migration guard (see `open`): stamp fresh DBs (version 0) as v1;
         // never downgrade a higher `user_version`.
@@ -1363,6 +1366,126 @@ impl Db {
             "lastAt": last_at.map(|v| Value::from(v)).unwrap_or(Value::Null),
         }))
     }
+
+    /// Store `data` under `hash` (typically `sha256_hex` of the bytes),
+    /// replacing any existing row with the same hash.
+    pub fn put_blob(&self, hash: &str, data: &[u8], mime: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO blobs(hash, mime, data, created) VALUES(?1, ?2, ?3, ?4)",
+            rusqlite::params![hash, mime, data, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// `(data, mime)` stored under `hash`, or `None` if absent. A stored
+    /// empty blob returns `Some((vec![], mime))`, distinct from absent.
+    pub fn get_blob(&self, hash: &str) -> anyhow::Result<Option<(Vec<u8>, String)>> {
+        let c = self.conn.lock().unwrap();
+        let row = c
+            .query_row("SELECT data, mime FROM blobs WHERE hash = ?1", [hash], |r| {
+                Ok((
+                    r.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Delete the blob under `hash`; `Ok(true)` iff a row was removed.
+    pub fn delete_blob(&self, hash: &str) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute("DELETE FROM blobs WHERE hash = ?1", [hash])?;
+        Ok(n > 0)
+    }
+
+    /// All stored blob hashes, oldest first (`created ASC, hash ASC`).
+    pub fn list_blob_hashes(&self) -> anyhow::Result<Vec<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT hash FROM blobs ORDER BY created ASC, hash ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+// Pure-Rust SHA-256 (no `sha2` dependency): lowercase hex digest, always
+// 64 chars (`^[0-9a-f]{64}$`), for content-addressing blobs.
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
+    0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
+    0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
+    0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+    0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+    0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
+    debug_assert_eq!(block.len(), 64);
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) =
+        (state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]);
+    for i in 0..64 {
+        let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let temp1 = h.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+        let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = big_s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+/// SHA-256 digest of `bytes` as 64 lowercase hex chars, computed in pure
+/// Rust (no `sha2` dependency). Suitable as a blob's `hash` key.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut chunks = bytes.chunks_exact(64);
+    for chunk in &mut chunks {
+        sha256_compress(&mut state, chunk);
+    }
+    // Padding: 0x80, zeros, then 64-bit big-endian bit length. The tail is
+    // one block when the remainder fits (< 56 bytes), else two.
+    let rem = chunks.remainder();
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_len = if rem.len() < 56 { 64 } else { 128 };
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in tail[..tail_len].chunks_exact(64) {
+        sha256_compress(&mut state, chunk);
+    }
+    let mut out = String::with_capacity(64);
+    for word in state {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2253,5 +2376,61 @@ mod tests {
         assert!(db.list_events_for_session("ses_1", 0).unwrap().is_empty());
         assert!(db.list_events_for_session("missing", 10).unwrap().is_empty());
         assert_eq!(db.list_events_for_session("ses_2", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sha256_hex_vectors() {
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 56 bytes: padding spills into a second block.
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        let digest = sha256_hex(b"hello");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn blob_roundtrip() {
+        let db = Db::in_memory().unwrap();
+        assert!(db.get_blob("missing").unwrap().is_none());
+        assert!(!db.delete_blob("missing").unwrap());
+        assert!(db.list_blob_hashes().unwrap().is_empty());
+
+        let hash_a = sha256_hex(b"hello");
+        let hash_b = sha256_hex(b"");
+        db.put_blob(&hash_a, &[0, 159, 255], "image/png").unwrap();
+        db.put_blob(&hash_b, b"", "application/octet-stream").unwrap();
+        assert_eq!(db.get_blob(&hash_a).unwrap(), Some((vec![0, 159, 255], "image/png".to_string())));
+        // An empty blob is stored, distinct from absent.
+        assert_eq!(
+            db.get_blob(&hash_b).unwrap(),
+            Some((Vec::new(), "application/octet-stream".to_string()))
+        );
+
+        let mut listed = db.list_blob_hashes().unwrap();
+        listed.sort();
+        let mut expected = vec![hash_a.clone(), hash_b.clone()];
+        expected.sort();
+        assert_eq!(listed, expected);
+
+        // Re-put replaces bytes/mime under the same hash, with no duplicate row.
+        db.put_blob(&hash_a, b"bye", "text/plain").unwrap();
+        assert_eq!(db.get_blob(&hash_a).unwrap(), Some((b"bye".to_vec(), "text/plain".to_string())));
+        assert_eq!(db.list_blob_hashes().unwrap().len(), 2);
+
+        assert!(db.delete_blob(&hash_a).unwrap());
+        assert!(!db.delete_blob(&hash_a).unwrap());
+        assert!(db.get_blob(&hash_a).unwrap().is_none());
+        assert_eq!(db.list_blob_hashes().unwrap(), vec![hash_b]);
     }
 }

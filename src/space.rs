@@ -1,5 +1,8 @@
-//! Experimental space sync store (MVS, in-memory), per
-//! `docs/r5-space-notes.md` section 3.
+//! Experimental space sync store (MVS), per
+//! `docs/r5-space-notes.md` section 3. State is in-memory unless
+//! `OPENCODE_RUST_DB` is set (the server's DB path), in which case a
+//! JSON sidecar (`<db>.space.json`) persists epoch/heads/tombstones
+//! across restarts; see [`SpaceStore::with_persist_path`].
 //!
 //! Wire shapes are spec-exact (`docs/spec/openapi.json`, `Space.*`),
 //! which differ from the round-6 brief shorthand:
@@ -28,6 +31,7 @@
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::mpsc;
 
@@ -171,6 +175,9 @@ struct Inner {
     spaces: BTreeMap<String, SpaceState>,
     streams: HashMap<String, Attached>,
     bus: Option<crate::events::SpaceBus>,
+    /// Sidecar path when persistence is enabled (see
+    /// [`SpaceStore::with_persist_path`]); `None` = in-memory only.
+    persist_path: Option<PathBuf>,
 }
 
 /// In-memory MVS space store. One global lock, never held across
@@ -188,14 +195,38 @@ impl Default for SpaceStore {
 
 impl SpaceStore {
     pub fn new() -> Self {
-        Self {
+        Self::with_persist_path(persist_path_from_env())
+    }
+
+    /// Store persisted to a JSON sidecar at `path` (`None` = purely
+    /// in-memory, as before). Any previously persisted state at
+    /// `path` (epoch, spaces, heads, live entries, tombstones) is
+    /// loaded, so a restart keeps issuing revisions under the same
+    /// epoch; a missing or malformed file starts fresh. Writes and
+    /// resets rewrite the sidecar (tmp + rename, best-effort); stream
+    /// subscriptions are never persisted.
+    pub fn with_persist_path(path: Option<PathBuf>) -> Self {
+        let (epoch, spaces) = path
+            .as_deref()
+            .and_then(load_persisted)
+            .unwrap_or_else(|| (new_epoch(), BTreeMap::new()));
+        let store = Self {
             inner: Mutex::new(Inner {
-                epoch: new_epoch(),
-                spaces: BTreeMap::new(),
+                epoch,
+                spaces,
                 streams: HashMap::new(),
                 bus: None,
+                persist_path: path,
             }),
-        }
+        };
+        // Persist the initial epoch even before the first write, so
+        // a restart with no intervening write keeps the same epoch.
+        store.persist();
+        store
+    }
+
+    fn persist(&self) {
+        persist_inner(&self.lock_inner());
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
@@ -240,6 +271,7 @@ impl SpaceStore {
         let mut inner = self.lock_inner();
         inner.epoch = new_epoch();
         let epoch = inner.epoch.clone();
+        persist_inner(&inner);
         // No entries change on reset (data survives), so there are
         // no per-change frames to publish; notify bus subscribers
         // per known space that their cursors are now unusable.
@@ -441,6 +473,7 @@ impl SpaceStore {
             }
         }
 
+        persist_inner(&inner);
         Ok(json!({"spaces": spaces}))
     }
 
@@ -588,6 +621,102 @@ impl SpaceStore {
     }
 }
 
+/// Sidecar path for [`SpaceStore::new`]: `<OPENCODE_RUST_DB>.space.json`
+/// next to the server DB, so the epoch survives a restart against the
+/// same DB file. No env (or unit tests) = in-memory only, so tests
+/// never leak state into each other via a shared sidecar.
+#[cfg(not(test))]
+fn persist_path_from_env() -> Option<PathBuf> {
+    let db = std::env::var_os("OPENCODE_RUST_DB")?;
+    if db.is_empty() {
+        return None;
+    }
+    let mut path = PathBuf::from(db);
+    let file = format!("{}.space.json", path.file_name()?.to_string_lossy());
+    path.set_file_name(file);
+    Some(path)
+}
+
+#[cfg(test)]
+fn persist_path_from_env() -> Option<PathBuf> {
+    None
+}
+
+/// Rewrite the sidecar for `inner` (tmp + rename, best-effort: any
+/// I/O error leaves the in-memory store authoritative). No-op when
+/// persistence is disabled. Caller holds the store lock.
+fn persist_inner(inner: &Inner) {
+    let Some(path) = &inner.persist_path else {
+        return;
+    };
+    let mut spaces = serde_json::Map::new();
+    for (name, st) in &inner.spaces {
+        let live = serde_json::Value::Object(
+            st.live
+                .iter()
+                .map(|(k, (v, r))| (k.clone(), json!({"value": v, "revision": r})))
+                .collect(),
+        );
+        let dead = serde_json::Value::Object(st.dead.iter().map(|(k, r)| (k.clone(), json!(r))).collect());
+        spaces.insert(
+            name.clone(),
+            json!({"head": st.head, "live": live, "dead": dead, "order": st.order}),
+        );
+    }
+    let doc = json!({"version": 1, "epoch": inner.epoch, "spaces": spaces});
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let tmp = path.with_extension("space-tmp");
+    if std::fs::write(&tmp, doc.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Load a sidecar written by [`persist_inner`]; `None` (fresh start)
+/// on any missing/malformed/incompatible content.
+fn load_persisted(path: &Path) -> Option<(String, BTreeMap<String, SpaceState>)> {
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    if doc["version"].as_u64() != Some(1) {
+        return None;
+    }
+    let epoch = doc["epoch"].as_str()?.to_string();
+    if epoch.is_empty() {
+        return None;
+    }
+    let mut spaces = BTreeMap::new();
+    for (name, sv) in doc["spaces"].as_object()? {
+        if !valid_space_name(name) {
+            return None;
+        }
+        let mut st = SpaceState {
+            head: sv["head"].as_u64()?,
+            live: BTreeMap::new(),
+            dead: BTreeMap::new(),
+            order: Vec::new(),
+        };
+        for (key, ev) in sv["live"].as_object()? {
+            st.live
+                .insert(key.clone(), (ev["value"].as_str()?.to_string(), ev["revision"].as_u64()?));
+        }
+        for (key, rev) in sv["dead"].as_object()? {
+            st.dead.insert(key.clone(), rev.as_u64()?);
+        }
+        if let Some(order) = sv["order"].as_array() {
+            st.order = order.iter().filter_map(|o| o.as_str().map(str::to_string)).collect();
+        }
+        for key in st.live.keys().chain(st.dead.keys()) {
+            if !st.order.contains(key) {
+                st.order.push(key.clone());
+            }
+        }
+        spaces.insert(name.clone(), st);
+    }
+    Some((epoch, spaces))
+}
+
 /// UUIDv4 epoch. `events::stream_id` is the crate's uuidv4 generator
 /// (notes section 3); `types::gen_id` produces prefixed non-UUID ids,
 /// which is why it is used here only for envelope `evt_` ids.
@@ -619,21 +748,16 @@ fn change_frame(space: &str, key: &str, value: Option<&str>, revision: u64) -> V
     }
 }
 
-/// Frame published on the space bus for one written change: the
-/// [`change_frame`] envelope, plus the bare change fields
-/// (`key`, `value` — `null` on delete, `revision`, `deleted`)
-/// repeated at top level so bus subscribers can route/filter
-/// without unwrapping `data` (`publish_space` adds the `space`
-/// routing tag on top of this).
+/// Frame published on the space bus for one written change: exactly
+/// the [`change_frame`] envelope. The protocol event schemas are
+/// `additionalProperties:false` with only `id`/`created`/`type`/`data`
+/// at top level (`data` is `{space,key,value,revision}` for updated,
+/// `{space,key,revision}` for deleted), so bus frames must not repeat
+/// bare change fields at top level — a client decoding the forwarded
+/// frame would reject them. `publish_space` adds only the `space`
+/// routing tag on top of this envelope.
 fn bus_change_frame(space: &str, key: &str, value: Option<&str>, revision: u64) -> Value {
-    let mut envelope = change_frame(space, key, value, revision);
-    if let Value::Object(map) = &mut envelope {
-        map.insert("key".to_string(), json!(key));
-        map.insert("value".to_string(), value.map_or(Value::Null, |v| json!(v)));
-        map.insert("revision".to_string(), json!(revision));
-        map.insert("deleted".to_string(), json!(value.is_none()));
-    }
-    envelope
+    change_frame(space, key, value, revision)
 }
 
 fn valid_space_name(s: &str) -> bool {
@@ -828,7 +952,7 @@ fn build_page(epoch: &str, space: &str, state: Option<&SpaceState>, cursor: Opti
     let state = state.unwrap_or(&empty);
     let head_now = state.head;
     match cursor.and_then(|c| parse_cursor(c, epoch)) {
-        Some(Parsed::Continuation { since, head }) if since <= head => {
+        Some(Parsed::Continuation { since, head }) if since <= head && since <= head_now => {
             snapshot_page(epoch, space, state, since, head.min(head_now), head_now, limit, true)
         }
         Some(Parsed::Delta(since)) if since <= head_now => delta_page(epoch, space, state, since, limit),
@@ -1143,21 +1267,19 @@ mod tests {
 
         store.write("s", vec![set("a", "1")]).expect("write ok");
         let ev = rx.try_recv().expect("bus received set frame");
+        // Exact client envelope (protocol schemas: only
+        // id/created/type/data, plus the `space` routing tag added by
+        // publish_space) — no bare change fields at top level.
+        assert_eq!(sorted_keys(&ev), ["created", "data", "id", "space", "type"]);
         assert_eq!(ev["space"], "s");
-        assert_eq!(ev["key"], "a");
-        assert_eq!(ev["value"], "1");
-        assert_eq!(ev["revision"], 1);
-        assert_eq!(ev["deleted"], json!(false));
+        assert!(ev["created"].is_number());
         assert_eq!(ev["type"], "experimental.space.updated");
         assert_eq!(ev["data"], json!({"space": "s", "key": "a", "value": "1", "revision": 1}));
 
         store.write("s", vec![del("a")]).expect("delete ok");
         let ev = rx.try_recv().expect("bus received delete frame");
+        assert_eq!(sorted_keys(&ev), ["created", "data", "id", "space", "type"]);
         assert_eq!(ev["space"], "s");
-        assert_eq!(ev["key"], "a");
-        assert_eq!(ev["value"], Value::Null);
-        assert_eq!(ev["revision"], 2);
-        assert_eq!(ev["deleted"], json!(true));
         assert_eq!(ev["type"], "experimental.space.deleted");
         assert_eq!(ev["data"], json!({"space": "s", "key": "a", "revision": 2}));
 
@@ -1192,13 +1314,133 @@ mod tests {
 
         store.write("s", vec![set("a", "1")]).expect("write ok");
         let ev = rx.recv().await.expect("forwarded bus frame");
+        assert_eq!(sorted_keys(&ev), ["created", "data", "id", "space", "type"]);
         assert_eq!(ev["space"], "s");
-        assert_eq!(ev["key"], "a");
-        assert_eq!(ev["value"], "1");
-        assert_eq!(ev["revision"], 1);
-        assert_eq!(ev["deleted"], json!(false));
+        assert_eq!(ev["type"], "experimental.space.updated");
+        assert_eq!(ev["data"], json!({"space": "s", "key": "a", "value": "1", "revision": 1}));
 
         assert!(store.detach(&stream_id));
         assert!(!store.detach(&stream_id));
+    }
+
+    #[test]
+    fn sync_with_unknown_foreign_epoch_cursor_snapshots() {
+        let store = SpaceStore::new();
+        store.write("s", vec![set("a", "1"), set("b", "2")]).expect("write ok");
+        let epoch = store.epoch();
+        // Foreign epoch (another database's cursor), garbage, and a
+        // current-epoch cursor past the head all snapshot — never an
+        // error and never a delta against the wrong epoch.
+        for cursor in [
+            "00000000-0000-4000-8000-000000000000.1".to_string(),
+            "00000000-0000-4000-8000-000000000000.1.2".to_string(),
+            "not-a-cursor".to_string(),
+            String::new(),
+            format!("{epoch}.999"),
+            format!("{epoch}.999.1000"),
+        ] {
+            let page = store.sync_spaces(&[SyncRequest {
+                space: "s".into(),
+                cursor: Some(cursor.clone()),
+            }]);
+            let page = page.expect("foreign cursor must sync, not error");
+            let page = &page["pages"][0];
+            assert_eq!(page["type"], "snapshot", "cursor {cursor:?}");
+            assert_eq!(page["epoch"], epoch, "cursor {cursor:?}");
+            assert_eq!(entry_keys(page), ["a", "b"], "cursor {cursor:?}");
+            assert_eq!(page["cursor"], format!("{epoch}.2"), "cursor {cursor:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_catchup_is_direct_and_bus_live_arrives_once() {
+        // Direct-attached stream (the /api/event wiring): catch-up
+        // since .0 lands on the stream's own channel synchronously
+        // during subscribe — try_recv right after, with no await in
+        // between, can only see it if it went via the direct tx.
+        let store = SpaceStore::new();
+        let bus = crate::events::SpaceBus::new();
+        store.set_bus(bus);
+        let (stream_id, mut rx) = store.attach();
+        store.write("s", vec![set("a", "1")]).expect("write ok");
+        let epoch = store.epoch();
+        store
+            .subscribe(
+                &stream_id,
+                &[SubscribeRequest {
+                    space: "s".into(),
+                    cursor: format!("{epoch}.0"),
+                }],
+            )
+            .expect("subscribe ok");
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["type"], "experimental.space.updated");
+        assert_eq!(frames[0]["data"], json!({"space": "s", "key": "a", "value": "1", "revision": 1}));
+
+        // Bus-attached stream: subscribing first (no catch-up owed),
+        // each live write must arrive exactly once via the bus, in
+        // order — the frame after `a` must be `b`, not a duplicate.
+        let store = SpaceStore::new();
+        let bus = crate::events::SpaceBus::new();
+        store.set_bus(bus.clone());
+        let (stream_id, mut rx) = store.attach_bus_stream(&bus);
+        let epoch = store.epoch();
+        store
+            .subscribe(
+                &stream_id,
+                &[SubscribeRequest {
+                    space: "s".into(),
+                    cursor: format!("{epoch}.0"),
+                }],
+            )
+            .expect("subscribe ok");
+        store.write("s", vec![set("a", "1")]).expect("write ok");
+        let ev = rx.recv().await.expect("live bus frame");
+        assert_eq!(ev["data"], json!({"space": "s", "key": "a", "value": "1", "revision": 1}));
+        store.write("s", vec![set("b", "2")]).expect("write ok");
+        let ev = rx.recv().await.expect("next live bus frame");
+        assert_eq!(ev["data"], json!({"space": "s", "key": "b", "value": "2", "revision": 2}));
+    }
+
+    #[test]
+    fn persist_path_roundtrip_preserves_epoch_heads_and_tombstones_across_restart() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("opencode-space-persist-{}-{nanos}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let epoch = {
+            let store = SpaceStore::with_persist_path(Some(path.clone()));
+            store.write("s", vec![set("a", "1"), set("b", "2")]).expect("write ok");
+            store.write("s", vec![del("a")]).expect("delete ok");
+            store.epoch()
+        };
+        // "Restart": same sidecar, same epoch/heads, tombstone intact.
+        let store = SpaceStore::with_persist_path(Some(path.clone()));
+        assert_eq!(store.epoch(), epoch);
+        assert_eq!(store.head("s"), 3);
+        let snap = store.sync("s", None, 10).expect("sync ok");
+        assert_eq!(snap["type"], "snapshot");
+        assert_eq!(entry_keys(&snap), ["b"]);
+        let delta = store.sync("s", Some(format!("{epoch}.0")), 10).expect("sync ok");
+        assert_eq!(delta["type"], "delta");
+        assert_eq!(delta["deleted"], json!(["a"]));
+        // Revisions continue where the previous incarnation stopped.
+        let resp = store.write("s", vec![set("c", "3")]).expect("write after restart");
+        assert_eq!(resp["spaces"][0]["revision"], 4);
+        // A reset persists too: the next incarnation snapshots under
+        // the new epoch for cursors from the old one.
+        let new_epoch = store.reset();
+        drop(store);
+        let store = SpaceStore::with_persist_path(Some(path.clone()));
+        assert_eq!(store.epoch(), new_epoch);
+        let snap = store.sync("s", Some(format!("{epoch}.4")), 10).expect("sync ok");
+        assert_eq!(snap["type"], "snapshot");
+        assert_eq!(snap["epoch"], new_epoch);
+        assert_eq!(entry_keys(&snap), ["b", "c"]);
+        let _ = std::fs::remove_file(&path);
     }
 }

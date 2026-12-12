@@ -30,6 +30,12 @@
 //! SSE seed `data.stream` -> subscribe 204 -> write -> live space frame
 //! on the same SSE stream -> unsubscribe 204; unknown stream -> 400
 //! `kind:"stream_not_found"`.
+//!
+//! Round 8 active space sync delta slices (no `#[ignore]`): write
+//! a=1,b=2 -> sync cursor c1 -> write a=9 + delete b -> sync(c1) is a
+//! delta page (`entries` + `deleted` keys, per `SpacePage::to_value`
+//! in `src/space.rs`); garbage cursor `"x.y"` -> 200 snapshot (not an
+//! error); unknown space -> 200 empty snapshot at revision 0.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -828,6 +834,135 @@ fn space_subscribe_unknown_stream_400_stream_not_found() {
     assert_contains(&resp.body, "\"_tag\":\"InvalidRequestError\"", "unknown stream error tag");
     assert_contains(&resp.body, "\"kind\":\"stream_not_found\"", "unknown stream kind");
     assert_contains(&resp.body, "\"field\":\"stream\"", "unknown stream field");
+}
+
+// ================= Round 8 ACTIVE space sync delta =================
+//
+// Wire shape pinned from `SpacePage::to_value` (`src/space.rs`):
+// snapshot `{type:"snapshot",space,epoch,revision,entries:[{key,value}],cursor,next?}`
+// (no `deleted` key), delta `{type:"delta",space,epoch,revision,
+// entries:[{key,value}],cursor,deleted:[key...],next?}`. The HTTP
+// sync route wraps pages as `{pages:[<page>]}` (`sync_spaces`).
+
+/// ACTIVE Round 8. Write a=1,b=2 -> snapshot sync (no cursor) yields
+/// cursor c1 at revision 2; then write a=9 and delete b (wire delete
+/// is `value:null`, see `routes_misc.rs` `space_write`) -> sync with
+/// c1 yields a delta page carrying the updated entry a=9 in
+/// `entries` and the tombstoned key in `deleted` (`"deleted":["b"]`),
+/// at revision 4 (each set/delete of a live key takes a revision).
+#[test]
+fn space_sync_delta_after_update_and_delete_contains_entry_and_deleted_key() {
+    let server = start_server();
+    let write = post_json(
+        server.port,
+        "/api/experimental/space/write",
+        r#"{"changes":[{"space":"s1","key":"a","value":"1"},{"space":"s1","key":"b","value":"2"}]}"#,
+    );
+    assert_eq!(write.status, 200, "space write a=1,b=2 body: {}", write.body);
+
+    let snap = post_json(server.port, "/api/experimental/space/sync", r#"{"spaces":[{"space":"s1"}]}"#);
+    assert_eq!(snap.status, 200, "space snapshot sync body: {}", snap.body);
+    assert_contains(&snap.body, "\"type\":\"snapshot\"", "initial sync is a snapshot");
+    assert_contains(&snap.body, "\"revision\":2", "initial snapshot revision after a=1,b=2");
+    assert_contains(&snap.body, "\"key\":\"a\"", "initial snapshot entry a");
+    assert_contains(&snap.body, "\"value\":\"1\"", "initial snapshot entry a value");
+    assert_contains(&snap.body, "\"key\":\"b\"", "initial snapshot entry b");
+    assert_contains(&snap.body, "\"value\":\"2\"", "initial snapshot entry b value");
+    let c1 = field_str(&snap.body, "\"cursor\":\"");
+    assert!(!c1.is_empty(), "initial snapshot cursor c1 non-empty");
+
+    let write2 = post_json(
+        server.port,
+        "/api/experimental/space/write",
+        r#"{"changes":[{"space":"s1","key":"a","value":"9"},{"space":"s1","key":"b","value":null}]}"#,
+    );
+    assert_eq!(write2.status, 200, "space write a=9,delete b body: {}", write2.body);
+    assert_contains(&write2.body, "\"revision\":4", "write a=9,delete b lands at revision 4");
+
+    let delta_body = format!(r#"{{"spaces":[{{"space":"s1","cursor":"{c1}"}}]}}"#);
+    let delta = post_json(server.port, "/api/experimental/space/sync", &delta_body);
+    assert_eq!(delta.status, 200, "space delta sync body: {}", delta.body);
+    assert_contains(&delta.body, "\"pages\":[", "delta sync pages array");
+    assert_contains(&delta.body, "\"type\":\"delta\"", "sync with c1 after writes is a delta page");
+    assert_contains(&delta.body, "\"space\":\"s1\"", "delta page space");
+    assert_contains(&delta.body, "\"revision\":4", "delta page revision");
+    // Spec delta shape: live sets under `entries`, tombstones under
+    // `deleted` as bare key strings (not entries with null values).
+    assert_contains(
+        &delta.body,
+        "\"entries\":[{\"key\":\"a\",\"value\":\"9\"}]",
+        "delta entries carry a=9 only",
+    );
+    assert_contains(&delta.body, "\"deleted\":[\"b\"]", "delta deleted carries key b");
+    assert!(
+        !delta.body.contains("\"value\":\"2\""),
+        "delta must not replay stale b=2: {}",
+        delta.body
+    );
+    let c2 = field_str(&delta.body, "\"cursor\":\"");
+    assert!(!c2.is_empty(), "delta page cursor non-empty");
+    assert_ne!(c2, c1, "delta cursor advances past c1");
+}
+
+/// ACTIVE Round 8. Sync with a garbage cursor (`"x.y"`: not an emitted
+/// `{epoch}.{rev}` cursor) must not error — per `build_page` in
+/// `src/space.rs` an unparseable cursor falls back to a snapshot.
+/// Tolerant by design: pin status 200 + snapshot type + the written
+/// entry, not epoch/cursor spelling.
+#[test]
+fn space_sync_garbage_cursor_returns_snapshot_200_not_error() {
+    let server = start_server();
+    let write = post_json(
+        server.port,
+        "/api/experimental/space/write",
+        r#"{"changes":[{"space":"s1","key":"a","value":"1"}]}"#,
+    );
+    assert_eq!(write.status, 200, "space write setup body: {}", write.body);
+
+    let resp = post_json(
+        server.port,
+        "/api/experimental/space/sync",
+        r#"{"spaces":[{"space":"s1","cursor":"x.y"}]}"#,
+    );
+    assert_eq!(
+        resp.status, 200,
+        "garbage-cursor sync must be 200, not an error; body: {}",
+        resp.body
+    );
+    assert_contains(
+        &resp.body,
+        "\"type\":\"snapshot\"",
+        "garbage-cursor sync falls back to a snapshot page",
+    );
+    assert_contains(&resp.body, "\"space\":\"s1\"", "garbage-cursor snapshot space");
+    assert_contains(&resp.body, "\"revision\":1", "garbage-cursor snapshot revision");
+    assert_contains(&resp.body, "\"key\":\"a\"", "garbage-cursor snapshot entry key");
+    assert_contains(&resp.body, "\"value\":\"1\"", "garbage-cursor snapshot entry value");
+    let cursor = field_str(&resp.body, "\"cursor\":\"");
+    assert!(!cursor.is_empty(), "garbage-cursor snapshot cursor non-empty");
+    assert_ne!(cursor, "x.y", "garbage-cursor snapshot issues a fresh cursor");
+}
+
+/// ACTIVE Round 8. Syncing a space that was never written is not an
+/// error: 200 with an empty snapshot page (`entries:[]`) at
+/// revision 0 and a non-empty cursor. (`build_page` treats a missing
+/// space state as an empty state with head 0.)
+#[test]
+fn space_sync_unknown_space_returns_empty_snapshot_revision_0() {
+    let server = start_server();
+    let resp = post_json(
+        server.port,
+        "/api/experimental/space/sync",
+        r#"{"spaces":[{"space":"never-written"}]}"#,
+    );
+    assert_eq!(resp.status, 200, "unknown-space sync body: {}", resp.body);
+    assert_contains(&resp.body, "\"pages\":[", "unknown-space sync pages array");
+    assert_contains(&resp.body, "\"type\":\"snapshot\"", "unknown space syncs as a snapshot");
+    assert_contains(&resp.body, "\"space\":\"never-written\"", "unknown-space snapshot space");
+    assert_contains(&resp.body, "\"revision\":0", "unknown-space snapshot revision 0");
+    assert_contains(&resp.body, "\"entries\":[]", "unknown-space snapshot has no entries");
+    let cursor = field_str(&resp.body, "\"cursor\":\"");
+    assert!(!cursor.is_empty(), "unknown-space snapshot cursor non-empty");
 }
 
 // ================= Class B: pending (ignored) =================

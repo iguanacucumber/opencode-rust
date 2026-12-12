@@ -3298,6 +3298,122 @@ pub fn location_error(directory: &str) -> Option<Value> {
     ))
 }
 
+/// One `Command.Info` wire entry: `docs/spec/openapi.json` allows exactly
+/// `name` (required) and `description` (optional) with
+/// `additionalProperties: false`, so no `template` (or `agent`/`model`/
+/// `subagent`) is emitted here even though config/file commands carry a
+/// template internally — template execution resolves separately (see
+/// `routes_misc::command_template`). An absent or empty description omits
+/// the key rather than serializing `""`.
+fn command_info(name: &str, description: Option<&str>) -> Value {
+    let mut out = JsonMap::new();
+    out.insert("name".to_string(), json!(name));
+    if let Some(description) = description.filter(|d| !d.is_empty()) {
+        out.insert("description".to_string(), json!(description));
+    }
+    Value::Object(out)
+}
+
+fn upsert_command(commands: &mut Vec<Value>, command: Value) {
+    let name = command.get("name").and_then(Value::as_str).map(ToString::to_string);
+    if let Some(name) = name.as_deref() {
+        if let Some(pos) = commands
+            .iter()
+            .position(|existing| existing.get("name").and_then(Value::as_str) == Some(name))
+        {
+            commands[pos] = command;
+            return;
+        }
+    }
+    commands.push(command);
+}
+
+/// Scan one `.opencode/{command,commands}` directory for `*.md` files,
+/// sorted by path. The file stem is the command name; the frontmatter
+/// `description:` (when present and non-empty) is the description. The
+/// markdown body is the command template and is not part of the wire
+/// shape (see [`command_info`]), so it is parsed only implicitly as the
+/// text after the frontmatter here and then dropped. Unreadable files
+/// and dotfiles are skipped.
+fn scan_command_files(dir: &Path) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                && !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.'))
+        })
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_str()?;
+            if name.is_empty() {
+                return None;
+            }
+            let text = std::fs::read_to_string(path).ok()?;
+            let fm = parse_frontmatter(&text);
+            Some(command_info(name, frontmatter_value(&fm, "description")))
+        })
+        .collect()
+}
+
+fn discover_commands_in(directory: &str, entries: &[Value]) -> Vec<Value> {
+    // Lowest precedence: the builtin `init` (the sole entry the old
+    // hardcoded `list_commands` in main.rs served).
+    let mut commands = vec![command_info("init", Some("guided AGENTS.md setup"))];
+    // Then `<directory>/.opencode/{command,commands}/*.md`. `commands/` is
+    // scanned before `command/` so the singular directory wins on a
+    // duplicate stem, mirroring the lookup order in
+    // `routes_misc::command_template`.
+    let base = Path::new(directory).join(".opencode");
+    for sub in ["commands", "command"] {
+        for command in scan_command_files(&base.join(sub)) {
+            upsert_command(&mut commands, command);
+        }
+    }
+    // Highest precedence: the normalized `commands` map of every config
+    // document (`entries` are lowest-to-highest precedence, as
+    // [`config_documents`] emits them: global, direct root->cwd, then
+    // `.opencode` root->cwd; legacy `command` is already migrated into
+    // `commands` and template-less entries already dropped by
+    // normalization). Later documents win per name. Only `name` +
+    // `description` survive onto the wire (see [`command_info`]).
+    for entry in entries {
+        let Some(cmds) = entry.get("info").and_then(|info| info.get("commands")).and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, def) in cmds {
+            if name.is_empty() {
+                continue;
+            }
+            upsert_command(&mut commands, command_info(name, def.get("description").and_then(Value::as_str)));
+        }
+    }
+    commands
+}
+
+/// Discover commands for `directory`, in ascending precedence (same-name
+/// entries replace earlier ones, keeping the earlier entry's position):
+/// builtin `init`, then `<directory>/.opencode/{commands,command}/*.md`
+/// files (name = file stem, description = frontmatter `description:`),
+/// then the normalized `commands` map merged from every config document
+/// for `directory` ([`config_documents`]: global, ancestors, then
+/// `.opencode`; later documents win). Each entry is a `Command.Info`
+/// `{name, description?}` (see [`command_info`]).
+pub fn discover_commands(directory: &str) -> Vec<Value> {
+    discover_commands_in(directory, &config_documents(directory))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4150,5 +4266,118 @@ mod tests {
         assert_eq!(err["location"]["directory"], json!(expected));
         assert_eq!(err["message"], json!(format!("Location not found: {expected}")));
         assert_eq!(err["_tag"], json!("LocationNotFoundError"));
+    }
+
+    fn command_by_name<'a>(commands: &'a [Value], name: &str) -> Option<&'a Value> {
+        commands.iter().find(|command| command["name"] == json!(name))
+    }
+
+    #[test]
+    fn discover_commands_builtin_init_only_on_empty_dir() {
+        let base = temp_skills_root("cmds-empty");
+        let global = base.join("global");
+        let project = base.join("project");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let entries = config_documents_in(&project.display().to_string(), &global);
+        let commands = discover_commands_in(&project.display().to_string(), &entries);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(Value::Array(commands), json!([{"name": "init", "description": "guided AGENTS.md setup"}]));
+    }
+
+    #[test]
+    fn discover_commands_reads_command_files_and_singular_dir_wins() {
+        let base = temp_skills_root("cmds-files");
+        let global = base.join("global");
+        let project = base.join("project");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        write_at(
+            &project.join(".opencode/command/review.md"),
+            "---\ndescription: Review code\n---\nReview $ARGUMENTS\n",
+        );
+        write_at(&project.join(".opencode/commands/deploy.md"), "Ship it via commands/\n");
+        // Same stem under command/: singular dir wins over commands/.
+        write_at(
+            &project.join(".opencode/command/deploy.md"),
+            "---\ndescription: Deploy prod\n---\nShip it via command/\n",
+        );
+        write_at(&project.join(".opencode/command/notes.txt"), "ignored\n");
+        write_at(
+            &project.join(".opencode/command/.hidden.md"),
+            "---\ndescription: hidden\n---\nignored\n",
+        );
+        let entries = config_documents_in(&project.display().to_string(), &global);
+        let commands = discover_commands_in(&project.display().to_string(), &entries);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(commands.len(), 3, "commands: {commands:?}");
+        assert_eq!(commands[0], json!({"name": "init", "description": "guided AGENTS.md setup"}));
+        let review = command_by_name(&commands, "review").unwrap_or_else(|| panic!("commands: {commands:?}"));
+        assert_eq!(review, &json!({"name": "review", "description": "Review code"}));
+        let deploy = command_by_name(&commands, "deploy").unwrap_or_else(|| panic!("commands: {commands:?}"));
+        assert_eq!(deploy, &json!({"name": "deploy", "description": "Deploy prod"}));
+        // Command.Info has no template key on the wire (spec shape).
+        assert!(
+            commands.iter().all(|command| command.get("template").is_none()),
+            "commands: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn discover_commands_merges_config_documents_later_wins_and_overrides_files() {
+        let base = temp_skills_root("cmds-config");
+        let global = base.join("global");
+        let project = base.join("project");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        write_at(
+            &project.join(".opencode/commands/shared.md"),
+            "---\ndescription: File shared\n---\nfile body\n",
+        );
+        write_at(&project.join(".opencode/command/plain.md"), "No frontmatter, no description.\n");
+        // Root document: legacy `command` migrates into `commands`;
+        // `bad` has no template and is dropped by normalization.
+        write_at(
+            &project.join("opencode.json"),
+            r#"{"command":{"legacy":{"template":"old $ARGUMENTS","description":"Legacy cmd"}},"commands":{"shared":{"template":"root","description":"Root shared"},"rootonly":{"template":"r"},"bad":{"description":"no template"}}}"#,
+        );
+        // `.opencode` document loads after the root one and wins per name.
+        write_at(
+            &project.join(".opencode/opencode.json"),
+            r#"{"commands":{"shared":{"template":"inner","description":"Inner shared"}}}"#,
+        );
+        let entries = config_documents_in(&project.display().to_string(), &global);
+        let commands = discover_commands_in(&project.display().to_string(), &entries);
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = command_by_name(&commands, "legacy").unwrap_or_else(|| panic!("commands: {commands:?}"));
+        assert_eq!(legacy, &json!({"name": "legacy", "description": "Legacy cmd"}));
+        let shared = command_by_name(&commands, "shared").unwrap_or_else(|| panic!("commands: {commands:?}"));
+        assert_eq!(shared, &json!({"name": "shared", "description": "Inner shared"}));
+        let rootonly = command_by_name(&commands, "rootonly").unwrap_or_else(|| panic!("commands: {commands:?}"));
+        assert_eq!(rootonly, &json!({"name": "rootonly"}));
+        let plain = command_by_name(&commands, "plain").unwrap_or_else(|| panic!("commands: {commands:?}"));
+        assert_eq!(plain, &json!({"name": "plain"}));
+        assert!(command_by_name(&commands, "bad").is_none(), "commands: {commands:?}");
+        assert!(command_by_name(&commands, "init").is_some(), "commands: {commands:?}");
+    }
+
+    #[test]
+    fn discover_commands_pub_reads_project_files_and_config() {
+        let project = temp_skills_root("cmds-pub");
+        write_at(
+            &project.join(".opencode/commands/hello.md"),
+            "---\ndescription: Say hello\n---\nHello $ARGUMENTS\n",
+        );
+        write_at(
+            &project.join("opencode.json"),
+            r#"{"commands":{"hi":{"template":"Hi $ARGUMENTS","description":"Hi there"}}}"#,
+        );
+        let commands = discover_commands(&project.display().to_string());
+        let _ = std::fs::remove_dir_all(&project);
+        assert!(command_by_name(&commands, "init").is_some(), "commands: {commands:?}");
+        let hello = command_by_name(&commands, "hello").unwrap_or_else(|| panic!("commands: {commands:?}"));
+        assert_eq!(hello, &json!({"name": "hello", "description": "Say hello"}));
+        let hi = command_by_name(&commands, "hi").unwrap_or_else(|| panic!("commands: {commands:?}"));
+        assert_eq!(hi, &json!({"name": "hi", "description": "Hi there"}));
     }
 }

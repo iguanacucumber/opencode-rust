@@ -1,6 +1,8 @@
 # Upstream tests — master tracker (69 files)
 
-Round-4 subagent 23/24 (docs only). Sources, read-only:
+Round-4 subagent 23/24 (docs only); Round-8 subagent 23/24 update
+(docs only: totals + B-run rows only, other rows unchanged). Sources,
+read-only:
 
 - Upstream inventory: `ls /tmp/opencode/upstream/packages/server/test/*.test.ts`
   → **69** `*.test.ts` files (the 74 `*.ts` count in older briefs includes
@@ -12,7 +14,14 @@ Round-4 subagent 23/24 (docs only). Sources, read-only:
   Round-3 A-class table (19 files incl. C-class `model`), Round-4 shim-v2
   section (skill/config/move/delete/model/session-create re-runs and the
   `fetch` spot-check). `Not run` = absent from those tables; no other
-  bun run was imported into this column.
+  bun run was imported into this column. Round-8 update adds the r7-end
+  B run (`scripts/upstream-b.sh`, 13 files): headline **19 pass / 23 fail,
+  42 tests**, per-file fails flag 1, fs 4, fetch 9, usage 2, space 1,
+  media 2, request-site 1, session-diff 1, integration-policy 1,
+  generate 1 (= 23); per-file denominators unchanged from
+  `docs/r5-b-baseline.md` / `docs/r7-b-analysis.md` (42 total), so passes
+  below are denominator − fails. A headline is the Round-4 final A-class
+  run in `docs/upstream-shim.md` (42/44, 2 shim-structural fails).
 - Rust ported suite: `tests/official_*.rs` headers/section citations
   (9 suites). `ignored-only` = the file's cases exist only as
   `#[ignore]`d tests; `context only` = suite header cites the file but
@@ -22,9 +31,24 @@ Status = real-result verdict (`PASS` = file fully passes in its latest
 shim run, `FAIL` = any failure, `Not run`) plus port state where it
 adds information.
 
+## Round-8 totals (headline)
+
+| Run / surface | Pass | Fail | Denominator | Fully-pass files | Note |
+|---|---:|---:|---:|---|---|
+| A-class shim run (r4 final, `docs/upstream-shim.md`) | 42 | 2 | 44 tests, 19 files incl. C-class `model` | 17/19 | 2 fails shim-structural, not Rust HTTP parity: `automation` test 3, `heap-dump` test 2 |
+| B run (`scripts/upstream-b.sh`, r7-end) | 19 | 23 | 42 tests, 13 files | 3/13 (`cors`, `model`, `pty-transport`) | `model` also in A run — runs overlap, do not add A+B as disjoint |
+| HttpApi routes (registration, r8) | 206 | — (6 missing) | 212 ops | — | Registration count only, not behavioural completeness |
+
+File-class counts unchanged: **A 18 / B 2 / C 49 = 69** (`docs/official-classification.md`).
+"B run" = the 13-file `upstream-b.sh` set (flag, fs, generate,
+integration-policy, usage, space, pty-transport, fetch, media, cors,
+request-site, session-diff, model), not the 2-file official B class.
+Per brief, only those 13 rows refreshed below; all other per-file rows
+unchanged from Round-4 tracker (A headline updated here only).
+
 ## Master table
 
-| File | Class | Real bun result (latest in `docs/upstream-shim.md`) | Rust ported suite (`tests/official_*.rs`) | Status |
+| File | Class | Real bun result (latest in `docs/upstream-shim.md`; B rows: r7-end B run) | Rust ported suite (`tests/official_*.rs`) | Status |
 |---|---|---|---|---|
 | `artifact.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `auth.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
@@ -33,28 +57,28 @@ adds information.
 | `client-mcp.test.ts` | C (+WS) | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
 | `codemode-api.test.ts` | C | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
 | `config.test.ts` | A | 2 pass / 7 fail — FAIL (r4 latest; r3 was 0/9) | `official_config.rs` (active) | FAIL |
-| `cors.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
+| `cors.test.ts` | C | 2 pass / 0 fail — PASS (B-run r7-end) | `official_security.rs` (ignored-only) | PASS · ignored-only port |
 | `defect-response.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
 | `env-secret.test.ts` | A | 0 pass / 1 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
 | `event-feed.test.ts` | C | Not run | `official_events.rs` (active + ignored) | Not run |
 | `fetch-option.test.ts` | C | Not run | `official_pty.rs` (context only, no case ported) | Not run · no case ported |
-| `fetch.test.ts` | C | 3 pass / 11 fail — FAIL (r4 spot-check, after-only) | `official_pty.rs` (ignored-only; PTY ticket checks) | FAIL (partial) |
+| `fetch.test.ts` | C | 5 pass / 9 fail — FAIL (B-run r7-end; supersedes r4 spot-check 3/11) | `official_pty.rs` (ignored-only; PTY ticket checks) | FAIL (partial) |
 | `flag-channel.test.ts` | C | Not run | — none | Not run · no Rust port |
-| `flag.test.ts` | C | Not run | `official_config.rs` (active, shape only) | Not run |
-| `fs.test.ts` | C | Not run | `official_config.rs` (active + ignored) | Not run |
-| `generate.test.ts` | C | Not run | `official_events.rs` (active error-shapes + ignored) | Not run |
+| `flag.test.ts` | C | 4 pass / 1 fail — FAIL (B-run r7-end) | `official_config.rs` (active, shape only) | FAIL |
+| `fs.test.ts` | C | 1 pass / 4 fail — FAIL (B-run r7-end) | `official_config.rs` (active + ignored) | FAIL |
+| `generate.test.ts` | C | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_events.rs` (active error-shapes + ignored) | FAIL |
 | `handler-policy.test.ts` | C | Not run | `official_security.rs` (active analogue shapes) | Not run |
 | `heap-dump.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
-| `integration-policy.test.ts` | C | Not run | `official_providers.rs` (ignored-only) | Not run · ignored-only port |
+| `integration-policy.test.ts` | C | 0 pass / 1 fail — FAIL (B-run r7-end) | `official_providers.rs` (ignored-only) | FAIL · ignored-only port |
 | `job.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `machine-iroh.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `machine-routes.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `machine-workspace-routes.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `mcp-route.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_mcp.rs` (ignored-only for its cases) | FAIL · ignored-only port |
-| `media.test.ts` | C | Not run | `official_events.rs` (active + ignored) | Not run |
+| `media.test.ts` | C | 0 pass / 2 fail — FAIL (B-run r7-end) | `official_events.rs` (active + ignored) | FAIL |
 | `message.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_session2.rs` (active + pending) | FAIL |
-| `model.test.ts` | C | 1 pass / 0 fail — PASS (r3, confirmed r4) | `official_providers.rs` (active) | PASS · (C-class file, run for regression) |
+| `model.test.ts` | C | 1 pass / 0 fail — PASS (B-run r7-end; r3, confirmed r4) | `official_providers.rs` (active) | PASS · (C-class file, run for regression) |
 | `options.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `permission-duplicate-id.test.ts` | A | 1 pass / 0 fail — PASS (r3) | `official_security.rs` (active) | PASS |
 | `permission-saved.test.ts` | A | 1 pass / 0 fail — PASS (r3) | `official_security.rs` (active) | PASS |
@@ -64,10 +88,10 @@ adds information.
 | `provider.test.ts` | C | Not run | `official_providers.rs` (active shapes; plugin case omitted) | Not run |
 | `pty-socket.property.test.ts` | C | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
 | `pty-socket.test.ts` | C | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
-| `pty-transport.test.ts` | B | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
+| `pty-transport.test.ts` | B | 2 pass / 0 fail — PASS (B-run r7-end) | `official_pty.rs` (ignored-only) | PASS · ignored-only port |
 | `push-routes.test.ts` | A | 2 pass / 0 fail — PASS (r3) | `official_experimental.rs` (active stub + ignored) | PASS |
 | `remote-access.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
-| `request-site.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
+| `request-site.test.ts` | C | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_security.rs` (ignored-only) | FAIL · ignored-only port |
 | `request-tracing.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `rpc-handler-errors.test.ts` | C | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
 | `schema-error.test.ts` | C | Not run | `official_security.rs` (active request-decoding subset) | Not run |
@@ -75,7 +99,7 @@ adds information.
 | `session-admit-location.test.ts` | C | Not run | `official_session2.rs` (ignored-only) | Not run · ignored-only port |
 | `session-create.test.ts` | A | 2 pass / 0 fail — PASS (r3, confirmed r4) | `official_session.rs` (active) | PASS |
 | `session-delete-interactions.test.ts` | A | 0 pass / 1 fail — FAIL (r3, unchanged r4) | `official_session.rs` (active; also `official_session2.rs` purge test) | FAIL |
-| `session-diff.test.ts` | C | Not run | `official_session2.rs` (ignored-only) | Not run · ignored-only port |
+| `session-diff.test.ts` | C | 0 pass / 1 fail — FAIL (B-run r7-end) | `official_session2.rs` (ignored-only) | FAIL · ignored-only port |
 | `session-form.test.ts` | A | 0 pass / 1 fail — FAIL (r3) | `official_session2.rs` (active) | FAIL |
 | `session-import.test.ts` | A | 0 pass / 7 fail — FAIL (r3) | `official_session2.rs` (ignored-only, pending) | FAIL · ignored-only port |
 | `session-instances.test.ts` | C | Not run | `official_session2.rs` (ignored-only skeleton) | Not run · ignored-only port |
@@ -86,18 +110,21 @@ adds information.
 | `shell-machine-cwd.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_pty.rs` (active) | FAIL |
 | `skill.test.ts` | A | 1 pass / 0 fail — PASS (r4 shim v2; r3 was 0/1) | `official_config.rs` (active) | PASS · (+1 pass in r4) |
 | `space-store.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
-| `space.test.ts` | B | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
+| `space.test.ts` | B | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_experimental.rs` (ignored-only) | FAIL · ignored-only port |
 | `sse-failure.test.ts` | C (+SSE) | Not run | `official_events.rs` (ignored-only) | Not run · ignored-only port |
-| `usage.test.ts` | C | Not run | `official_providers.rs` (active, tolerant shape only) | Not run |
+| `usage.test.ts` | C | 1 pass / 2 fail — FAIL (B-run r7-end) | `official_providers.rs` (active, tolerant shape only) | FAIL |
 | `vcs.test.ts` | C | Not run | `official_pty.rs` (active) | Not run |
 | `video-generate.test.ts` | C | Not run | `official_events.rs` (active + ignored) | Not run |
 | `voice.test.ts` | C | Not run | `official_events.rs` (active + ignored) | Not run |
 | `workerd-machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `workerd.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `worktree.test.ts` | C | Not run | `official_pty.rs` (active) | Not run |
-| **Total** | **A 18 / B 2 / C 49 = 69** | **A latest: 14 pass / 29 fail (43 tests, 18 files run); incl. C runs (`model` 1/0, `fetch` 3/11): 18 pass / 40 fail (58 tests, 20 files run, 49 not run)** | **66 files with a ported case; +2 context-only (`fetch-option`, `process`); 1 none (`flag-channel`)** | **A fully-pass files 7/18; all fully-pass 8/20 run files** |
+| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r4 final): 42 pass / 2 fail (44 tests, 19 files incl. `model`; 2 structural); B-run (r7-end): 19 pass / 23 fail (42 tests, 13 files); routes 206/212 registered (6 missing)** | **66 files with a ported case; +2 context-only (`fetch-option`, `process`); 1 none (`flag-channel`)** | **A fully-pass 17/19 files; B-run fully-pass 3/13 files (`cors`, `model`, `pty-transport`)** |
 
 ## Totals reconciliation (evidence vs brief)
+
+> Historical Round-4 calc below — superseded by Round-8 totals at top
+> (A 42/44 final r4 run, B 19/42 r7-end, routes 206/212).
 
 The task brief framed the totals row as "27/44 at round3 end, skill +1
 in round4". That 27 does **not** appear in `docs/upstream-shim.md` and
@@ -123,6 +150,22 @@ tracker uses the summed latest-per-file figures (A **14/43**). If a
 later full A-class re-run lands in `docs/upstream-shim.md`, regenerate
 the Real column and Total row from it — do not carry the 27 forward.
 
+## Round-8 reconciliation (sums checked)
+
+- **A:** 42 pass + 2 fail = **44** tests. The 2 fails are shim-structural
+  (`automation` test 3, `heap-dump` test 2; `docs/upstream-shim.md` r4 final).
+- **B run (r7-end, 13 files):** fails flag 1 + fs 4 + fetch 9 + usage 2 +
+  space 1 + media 2 + request-site 1 + session-diff 1 + integration-policy 1 +
+  generate 1 = **23**; cors / model / pty-transport 0 each.
+  Passes (denominator − fails; denominators per `docs/r5-b-baseline.md`):
+  flag 4/5, fs 1/5, fetch 5/14, usage 1/3, space 1/2, media 0/2,
+  request-site 1/2, session-diff 0/1, integration-policy 0/1, generate 1/2,
+  cors 2/2, model 1/1, pty-transport 2/2 = **19**.
+  19 + 23 = **42** tests; fully-pass files 3/13. ✔
+- **Routes:** 206 registered + 6 missing = **212** ops. ✔
+- **Files:** class counts unchanged, 18 + 2 + 49 = **69**. ✔ A/B runs overlap
+  on `model` (1 test in both) — headline denominators are per-run, not additive.
+
 ## Verification
 
 - Row count checked against `ls …/*.test.ts | wc -l` = 69; class counts
@@ -133,3 +176,6 @@ the Real column and Total row from it — do not carry the 27 forward.
   `process` (header states context-only in `official_pty.rs`).
 - Real-result sums checked by re-adding the Round-3 table and the
   Round-4 overrides listed above. No tests were run for this doc.
+- Round-8: B-run per-file pass/fail in the 13 refreshed rows re-summed by
+  script (19 pass / 23 fail / 42 tests, 3 fully-pass files); A 42+2=44 and
+  routes 206+6=212 checked; non-B rows untouched. No tests were run.

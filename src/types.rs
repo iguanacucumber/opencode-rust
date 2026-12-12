@@ -975,6 +975,59 @@ pub fn log_entry_wire(seq: i64, ty: &str, data: Value, created: i64) -> Value {
     })
 }
 
+/// `Machine.Invite` (`additionalProperties: false`): exactly `name`, `join`,
+/// `expires`, `reach`, all required (verified in `docs/spec/openapi.json`).
+/// `name` is the first parameter because it is a required field — a
+/// `join`/`expires`/`reach`-only constructor could only emit `""` for it.
+/// `expires_ms` is emitted as `expires` (ms epoch) verbatim; `reach` is
+/// emitted verbatim (array of `Machine.Reach` `{type: "url", url}` and/or
+/// server-appended `{type: "iroh", relays?}` items — caller's responsibility).
+pub fn machine_invite_wire(name: &str, join: &str, expires_ms: i64, reach: Value) -> Value {
+    serde_json::json!({"name": name, "join": join, "expires": expires_ms, "reach": reach})
+}
+
+/// Minimal `Machine.Info` (`additionalProperties: false`): required `id` and
+/// `status` only. The minimal valid `status` is the `unpaired` variant —
+/// `{type: "unpaired"}` (known, never paired; its only required key is
+/// `type`). No transport/os/arch claims are fabricated here.
+pub fn machine_info_wire(name: &str) -> Value {
+    serde_json::json!({"id": name, "status": {"type": "unpaired"}})
+}
+
+/// `Project` (`additionalProperties: false`): required `id`, `canonical`,
+/// `time`, `sandboxes`. `directory` is emitted as `canonical`; `time` carries
+/// all required `Project.Time` fields (`created`/`updated`/`active`, one
+/// `now_ms()` stamp; optional `archived` omitted); `sandboxes` is `[]`.
+/// Optional `vcs`/`icon`/`commands` are omitted; `name` is emitted only when
+/// `Some` (absent, never `null`, when `None`).
+pub fn project_wire(id: &str, directory: &str, name: Option<&str>) -> Value {
+    let now = now_ms();
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), Value::String(id.into()));
+    map.insert("canonical".into(), Value::String(directory.into()));
+    if let Some(name) = name {
+        map.insert("name".into(), Value::String(name.into()));
+    }
+    map.insert("time".into(), serde_json::json!({"created": now, "updated": now, "active": now}));
+    map.insert("sandboxes".into(), Value::Array(Vec::new()));
+    Value::Object(map)
+}
+
+/// `MachineNotFoundErrorEncoded` (`additionalProperties: false`): exactly
+/// `{_tag, machine, message}`. `name` is always the `machine` field (a
+/// machine name or a `wrk_...` workspace id). `workspace` selects the wording
+/// only: `None` → `No machine named "<name>".`; `Some(_)` →
+/// `No workspace named "<name>".` (the value is ignored; pass the same id as
+/// `name`, e.g. `machine_not_found(&prefix, Some(&prefix))`).
+pub fn machine_not_found(name: &str, workspace: Option<&str>) -> Value {
+    let message = if workspace.is_some() {
+        format!("No workspace named \"{name}\".")
+    } else {
+        format!("No machine named \"{name}\".")
+    };
+    err_body("MachineNotFoundError", &message, vec![("machine", Value::String(name.into()))])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1603,5 +1656,64 @@ mod tests {
         assert_eq!(v, json!({"type": "log.synced", "aggregateID": "ses_9", "seq": 11}));
         let v = log_entry_wire(12, "log.synced", json!({"aggregateID": "agg_1", "sessionID": "ses_9"}), 0);
         assert_eq!(v["aggregateID"], "agg_1");
+    }
+
+    #[test]
+    fn machine_invite_wire_exact_keys() {
+        // Machine.Invite: name, join, expires, reach — all required, no extras.
+        let reach = json!([{"type": "url", "url": "https://example.com:4096"}]);
+        let v = machine_invite_wire("build-box", "ocjoin_abc", 1730000000000, reach.clone());
+        assert_eq!(keys(&v), BTreeSet::from(["expires", "join", "name", "reach"]));
+        assert_eq!(v["name"], "build-box");
+        assert_eq!(v["join"], "ocjoin_abc");
+        assert_eq!(v["expires"], json!(1730000000000i64));
+        assert_eq!(v["reach"], reach);
+    }
+
+    #[test]
+    fn machine_info_wire_minimal_exact_keys() {
+        // Machine.Info required: id + status; minimal status is unpaired.
+        let v = machine_info_wire("build-box");
+        assert_eq!(keys(&v), BTreeSet::from(["id", "status"]));
+        assert_eq!(v["id"], "build-box");
+        assert_eq!(v["status"], json!({"type": "unpaired"}));
+        assert_eq!(keys(&v["status"]), BTreeSet::from(["type"]));
+    }
+
+    #[test]
+    fn project_wire_required_keys_with_and_without_name() {
+        // Project required: id, canonical, time{created,updated,active}, sandboxes.
+        let v = project_wire("global", "/tmp/proj", Some("proj"));
+        assert_eq!(keys(&v), BTreeSet::from(["canonical", "id", "name", "sandboxes", "time"]));
+        assert_eq!(v["id"], "global");
+        assert_eq!(v["canonical"], "/tmp/proj");
+        assert_eq!(v["name"], "proj");
+        assert_eq!(v["sandboxes"], json!([]));
+        assert_eq!(keys(&v["time"]), BTreeSet::from(["active", "created", "updated"]));
+        assert!(v["time"]["created"].is_number());
+        assert_eq!(v["time"]["created"], v["time"]["updated"]);
+        assert_eq!(v["time"]["created"], v["time"]["active"]);
+
+        // `name: None` omits the key entirely (never null).
+        let v = project_wire("p1", "/srv", None);
+        assert_eq!(keys(&v), BTreeSet::from(["canonical", "id", "sandboxes", "time"]));
+        assert_eq!(v["canonical"], "/srv");
+    }
+
+    #[test]
+    fn machine_not_found_exact_keys_and_messages() {
+        // MachineNotFoundErrorEncoded: exactly {_tag, machine, message}.
+        let v = machine_not_found("build-box", None);
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "machine", "message"]));
+        assert_eq!(v["_tag"], "MachineNotFoundError");
+        assert_eq!(v["machine"], "build-box");
+        assert_eq!(v["message"], "No machine named \"build-box\".");
+
+        // Workspace variant (r6 §4.7): same machine field, workspace wording.
+        let v = machine_not_found("wrk_nope", Some("wrk_nope"));
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "machine", "message"]));
+        assert_eq!(v["_tag"], "MachineNotFoundError");
+        assert_eq!(v["machine"], "wrk_nope");
+        assert_eq!(v["message"], "No workspace named \"wrk_nope\".");
     }
 }

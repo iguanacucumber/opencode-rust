@@ -552,3 +552,193 @@ property, not the literal socket order.
 | `model_count` / `first_model` helpers | **Not done** (inlined at call sites) |
 | Named `spawn_catalog_refresh` fn | **Not done** (inline block) |
 | Client reuse; disk-cached catalog | Not done (minor / phase 2) |
+
+## 10. Round 8 verification (2026-12-12, docs only)
+
+Supersedes §9.3 for the items below. Verified by grep/read of the
+current tree (`src/main.rs`, `src/catalog.rs`); no `src/` touched in
+this round, no bench re-run. Headline: the §9.3 pending retry/periodic
+loop and the §7 phase-2 disk cache have both landed, but the
+`try_refresh` split they were waiting on has not — and with the disk
+cache wired in, that omission now has a write-side consequence
+(§10.4).
+
+### 10.1 Implemented: `catalog::refresh_loop` spawn
+
+The inline single-shot block of §9.1 has been extracted to
+`pub async fn refresh_loop` (`src/catalog.rs:910-959`), which loops
+forever (`Never returns; spawn it`, `908-909`). `main()` spawns it
+with cloned state (`src/main.rs:1191-1198`):
+
+```rust
+let reg = state.registry.clone();
+let cache = state.models_json.clone();
+let dir = state.directory.clone();
+tokio::spawn(async move {
+    catalog::refresh_loop(&reg, &cache, dir.clone(), dir).await;
+});
+```
+
+Signature: `(registry: &Registry, cache: &RwLock<String>, directory,
+location_dir)` — both directory args receive the same `dir` copy, so
+`config::load` and the `models_json` body's `location.directory`
+agree. This closes §9.3's "not extracted" item in substance (named
+fn, different name/owner than the §5.3 sketch).
+
+Loop body per iteration:
+
+1. Reload config, re-check policy deny-all (`src/catalog.rs:918-929`);
+   if denied, sleep the normal interval and `continue` without
+   fetching (`930-933`) — a later config edit re-enables refresh.
+2. Snapshot registry, `timeout(REFRESH_TIMEOUT=10s,
+   refresh(&snapshot))` (`934-935`; constant at `861`).
+3. On `Ok(models)` non-empty: reset failure count, reload config,
+   `merge_models(models, config_models(...))` config-on-top
+   (`938-939`), `replace_models` (`940`), save disk cache (`941`),
+   rebuild + replace `models_json` from a fresh snapshot (`942-946`).
+4. Sleep `next_refresh_delay(failures, 15s)` (`957`):
+   success → 900 s, failures → 15 s × 2^(n−1) capped at 3600 s,
+   saturating arithmetic (`856-887`, tested `961-999`).
+
+Delta vs §9.3: retry-with-backoff and periodic re-refresh are now
+**done** for the paths that can actually reach the failure arms —
+see §10.4 for why ordinary fetch errors still cannot. First
+iteration runs immediately (no initial sleep); the spawn still
+literally precedes router build and bind in `main()`
+(`src/main.rs:1195` vs bind `1250`), unchanged from §9.1, and still
+non-blocking because the loop body is async. The block comment at
+`src/main.rs:1188-1190` ("with the fallback catalog") is now stale:
+the catalog served first may be the disk-cached one (§10.2).
+
+### 10.2 Implemented: disk cache load (startup) / save (refresh loop)
+
+- Path: `cache_path()` = `$XDG_CACHE_HOME/opencode-rust/models.json`,
+  else `~/.cache/opencode-rust/models.json`, else
+  `.cache/opencode-rust/models.json` (`src/catalog.rs:1003-1023`).
+- Load at startup, synchronously in `main()` **before** `merge_config`
+  and before bind/spawn (`src/main.rs:1146-1152`):
+
+  ```rust
+  let mut registry = providers::build_registry(); // fallback models
+  let cached = catalog::load_cached_models();
+  if !cached.is_empty() { registry.replace_models(cached); }
+  ```
+
+  `load_cached_from` (`src/catalog.rs:1043-1054`) reads the file as
+  our own serialized `Vec<ModelInfo>` JSON array; missing/unreadable/
+  malformed → empty vec → the `build_registry` fallback (3 models,
+  `src/providers/mod.rs:442`) is kept. Entries whose `provider_id` is
+  neither `opencode-go` nor `openrouter` are dropped on load.
+- Save in the loop only, on the `Ok` non-empty arm:
+  `save_cached_models(&merged)` (`src/catalog.rs:941`, defined
+  `1056-1059`). `save_cached_to` (`1070-1090`) is best-effort:
+  `create_dir_all`, write `.models.json.tmp-<pid>-<counter>` in the
+  same directory, atomic rename over the target, all errors swallowed
+  — a failed save never truncates an existing cache and never breaks
+  refresh. Note the save is synchronous filesystem IO inside the
+  async loop task (no `spawn_blocking`); same for the startup load.
+- `models_json` is prebuilt from the post-load snapshot
+  (`src/main.rs:1171-1173`), so a cache hit serves the last-good
+  catalog + current config from the first response; a cache miss
+  serves fallback + config until the loop's first success.
+
+Effective source priority today:
+
+| Phase | Priority (low → high) | Mechanism |
+|---|---|---|
+| Startup | fallback < disk cache < config < policy deny-all (clears) | `build_registry` → `replace_models(cached)` wholesale if non-empty (`src/main.rs:1148-1151`) → `merge_config` upsert (`1155`) → retain-false clear (`1163-1166`) |
+| Refresh, live success | live models.dev < config | `merge_models(live, config_models)` upsert, config wins (`src/catalog.rs:432-444,938-939`) |
+| Refresh, fetch error | **fallback < config, and it wins over everything** | `refresh` returns fallback on error (§10.4); result replaces registry and is saved over the disk cache (`940-941`) |
+
+Two wrinkles in "disk cache" as a source: the saved value is the
+**merged live+config** vec, not a pure live snapshot (`941`), so
+config overrides for the two supported providers persist in the
+cache file — a config entry removed from the config file lingers at
+startup (cached copy applied before current `merge_config`, which
+can only upsert, not delete) until the next successful save. Config
+models for unsupported providers are dropped by the load filter but
+re-added by startup `merge_config`, so they round-trip via the
+config file, not the cache. And startup load replaces the fallback
+**wholesale** (no union with `fallback_models`), so a stale/short
+cache file narrows the served catalog below the 3-model fallback
+until first refresh success.
+
+### 10.3 Fallback latency path (current)
+
+Startup critical path is now fully local:
+`Db::open` → `build_registry` (static fallback) → synchronous disk
+load + parse → `merge_config` → prebuild `models_json` → spawn
+loop → router → `bind` → `serve` (`src/main.rs:1144-1252`). No
+network work can delay bind — the §4 goal, now with a local-IO
+component added where §9 had none:
+
+- Cache hit: one `read_to_string` + `Vec<ModelInfo>` parse of our own
+  array (the retained ~415-model catalog, not the 6.9 MB models.dev
+  payload of §2) on the main thread before bind. Local and bounded
+  by file size; there is no size cap or off-thread load.
+- Cache miss/malformed: ENOENT/short-circuit to empty vec — the cost
+  is a failed open/read, fallback serves immediately.
+- Offline with cache: last-good catalog serves at once; offline
+  without cache: 3-model fallback + config serves at once. Either
+  way the loop's first fetch (immediate, 10 s timeout) races in the
+  background — subject to §10.4.
+
+### 10.4 Remaining: `try_refresh` split missing; disk-cache source priority unresolved
+
+**`try_refresh` still not split.** Grep: no `try_refresh` in `src/`.
+`catalog::refresh` (`src/catalog.rs:460-469`) is byte-for-byte the
+§9.3 conflation: live non-empty → live; live empty → fallback;
+error → warn + fallback. `refresh_loop` consumes it at `935` and its
+doc comment (904-906) acknowledges the workaround: only timeout or
+empty counts as failure there.
+
+Consequences, escalated by the new disk save:
+
+- **Fetch errors are indistinguishable from success.** DNS failure,
+  HTTP error status, or malformed JSON all return the 3-model
+  fallback (non-empty), so the `Ok(models) if !models.is_empty()`
+  arm (`936`) fires: failure count resets to 0, registry is replaced
+  with fallback+config, `save_cached_models` **overwrites the
+  last-good disk cache with fallback+config**, `models_json` is
+  rebuilt from it, and the loop sleeps the 900 s *success* interval
+  instead of backing off. Example: process starts offline with a
+  good cache (serves ~415), first fetch fails fast → within the
+  first iteration the catalog collapses to 3 models in memory and
+  on disk, and retry waits ~15 min. §9.3 called the pre-cache version
+  of this "idempotent"; with the save at `941` it is destructive.
+- **The failure arms are nearly dead.** The `Ok(_)` empty arm
+  (`948-951`) is unreachable while `refresh` returns non-empty
+  fallback on every error/empty path; only the 10 s timeout arm
+  (`952-955`) backs off and preserves the existing catalog/cache.
+- **Disk-cache source priority is therefore inverted on error:**
+  intended stale-while-revalidate priority is
+  live-success > last-good (memory/disk) > fallback, with config
+  always on top — but today fallback-on-error outranks last-good
+  both as the installed catalog and as the saved cache content.
+  Resolving it needs the §5.2 split: `try_refresh() ->
+  Result<Vec<ModelInfo>>` for the loop, save + install **only** on
+  live success, keep existing registry/cache untouched (and back
+  off) on error. Until then the cache protects against restart
+  only if no failed refresh has run since.
+
+Unchanged from §9.3/§9.4 (verified by grep): `model_count()` /
+`first_model()` helpers still absent (call-site inlines unchanged);
+fresh `reqwest::Client` per fetch (`src/catalog.rs:447` via
+`http_client()`) — a 15 min loop is the first caller that could
+reuse one; `models_json` body rebuilt from a redundant
+`models_snapshot()` clone after `replace_models(merged)`
+(`940-943`) instead of serializing `merged` directly.
+
+### 10.5 Delta summary vs §9
+
+| §9 item | Round-8 state |
+|---|---|
+| Bind not blocked by refresh; fallback+config served first | Done, extended: cached+config served first on cache hit (`src/main.rs:1148-1152,1171-1173`) |
+| `RwLock` registry + `OnceLock` removal | Done (§9.2, unchanged) |
+| 10 s background timeout | Done, now `REFRESH_TIMEOUT` in the loop (`src/catalog.rs:861,935`) |
+| Retry w/ backoff; periodic refresh | **Done** (§10.1: 900 s success period, 15 s→1 h backoff — timeout arm only, §10.4) |
+| Named refresh fn | **Done** as `catalog::refresh_loop` (`src/catalog.rs:910`), spawned at `src/main.rs:1195-1197` |
+| Disk-cached catalog (phase 2, §7) | **Done wiring** (§10.2: load at startup `1148`, save on refresh `941`, atomic best-effort) — but see priority inversion below |
+| `catalog::try_refresh` split | **Still not done** (`src/catalog.rs:460-469` unchanged); blocks correct save/backoff discrimination |
+| Disk-cache source priority | **Unresolved**: fallback-on-error overwrites last-good memory+disk and resets backoff (§10.4); saved value is live+config merged, startup load replaces fallback wholesale |
+| `model_count` / `first_model` helpers; client reuse | Still not done (minor) |

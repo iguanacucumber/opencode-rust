@@ -1123,6 +1123,63 @@ fn skill_listing_from_config_skills_entries() {
     );
 }
 
+// Upstream command.list: builtin `init` plus commands discovered from
+// `<directory>/.opencode/command/<name>.md` frontmatter and `opencode.json`
+// `commands` entries. EXPECTED-RED until main wires
+// `config::discover_commands` into GET /api/command: `list_commands`
+// (src/main.rs) currently hardcodes only the `init` builtin, so the
+// `review`/`deploy` assertions fail today. Deliberately active (not
+// #[ignore]), same expected-red pattern as the pending fs cases above.
+// Response shape per docs/spec/openapi.json `Command.Info`: required
+// `name`, optional `description` (so the deploy template itself is not
+// asserted — it is not part of the list payload).
+#[test]
+fn command_listing_builtin_file_and_config_commands() {
+    let root = temp_root("command");
+    write_file(
+        &root.join(".opencode/command/review.md"),
+        "---\ndescription: Review the code\n---\nReview this code: $ARGUMENTS\n",
+    );
+    write_file(
+        &root.join("opencode.json"),
+        r#"{"commands":{"deploy":{"template":"ship $ARGUMENTS","description":"Deploy"}}}"#,
+    );
+    // Fixture directory is also the server directory (OPENCODE_RUST_DIRECTORY
+    // via spawn_server, the only spawn helper in this file), and it is also
+    // passed as ?location[directory]=... (URL-encoded, as upstream does);
+    // both agree, mirroring skill_listing_from_config_skills_entries.
+    let server = spawn_server(root.clone(), root.clone());
+
+    let (status, body) = http_get(server.port, &format!("/api/command?location%5Bdirectory%5D={}", root.display()));
+    assert_eq!(status, 200, "GET /api/command body: {body}");
+    assert_contains(&body, "\"data\":[", "command_listing_builtin_file_and_config_commands data list");
+    assert_contains(
+        &body,
+        "\"name\":\"init\"",
+        "command_listing_builtin_file_and_config_commands builtin",
+    );
+    assert_contains(
+        &body,
+        "\"name\":\"review\"",
+        "command_listing_builtin_file_and_config_commands file command",
+    );
+    assert_contains(
+        &body,
+        "\"description\":\"Review the code\"",
+        "command_listing_builtin_file_and_config_commands file frontmatter description",
+    );
+    assert_contains(
+        &body,
+        "\"name\":\"deploy\"",
+        "command_listing_builtin_file_and_config_commands config command",
+    );
+    assert_contains(
+        &body,
+        "\"description\":\"Deploy\"",
+        "command_listing_builtin_file_and_config_commands config description",
+    );
+}
+
 // Upstream flag.test.ts: `{location, data}` envelope. Current stub returns
 // an empty data object (no full_codemode/mcp_apps/env_secrets keys yet).
 #[test]
