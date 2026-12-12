@@ -4,6 +4,7 @@ mod config;
 mod events;
 mod location_tracker;
 mod machine;
+mod machine_workspace;
 mod mcp_runtime;
 mod oauth_callback;
 mod pairing;
@@ -14,6 +15,7 @@ mod session;
 mod space;
 mod storage;
 mod tools;
+mod tunnel_ws;
 mod types;
 
 use axum::{
@@ -64,11 +66,17 @@ fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
     }))
 }
 
-async fn pair_create(State(s): State<AppState>) -> Json<Value> {
-    Json(s.pairing.create())
+async fn pair_create(State(s): State<AppState>) -> impl IntoResponse {
+    if !pairing::pair_allowed_by_policy(&config::load(&s.directory).raw) {
+        return (StatusCode::FORBIDDEN, Json(pairing::pair_policy_denied_body())).into_response();
+    }
+    Json(s.pairing.create()).into_response()
 }
 
 async fn pair_connect(State(s): State<AppState>, Path(code): Path<String>, headers: axum::http::HeaderMap) -> impl IntoResponse {
+    if !pairing::pair_allowed_by_policy(&config::load(&s.directory).raw) {
+        return (StatusCode::FORBIDDEN, Json(pairing::pair_policy_denied_body())).into_response();
+    }
     match s.pairing.redeem(&code) {
         Ok(session) => Json(session).into_response(),
         // Upstream maps every failed redeem (unknown, expired, or already
@@ -480,7 +488,10 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
         permissions: b.get("permissions").cloned(),
     };
     match s.engine.create_session_with(input) {
-        Ok(info) => Json(json!({"data": crate::types::session_info_wire(&info)})).into_response(),
+        Ok(info) => {
+            routes_misc::seed_worktree_inventory(&info);
+            Json(json!({"data": crate::types::session_info_wire(&info)})).into_response()
+        }
         Err(session::SessionError::NotFound(id)) => (
             StatusCode::NOT_FOUND,
             Json(json!({"_tag": "SessionNotFoundError", "sessionID": id})),
@@ -647,6 +658,22 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
         )
             .into_response();
     };
+    // Upstream has no wire/env equivalent for a host without an execution
+    // plane (Effect `EnvironmentHost.unavailableLayer` +
+    // `unavailableSpawnerLayer` replaced at composition root in
+    // session-shell.test.ts); the Rust server always executes locally, so
+    // the no-host case is opt-in via env for black-box parity tests.
+    if std::env::var("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(crate::types::err_body(
+                "ServiceUnavailableError",
+                "This location has no execution plane: no workspace is attached and the host cannot spawn processes",
+                vec![("service", json!("shell"))],
+            )),
+        )
+            .into_response();
+    }
     let cwd_s = info
         .pointer("/location/directory")
         .and_then(|v| v.as_str())

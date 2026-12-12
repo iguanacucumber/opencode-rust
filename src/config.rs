@@ -5052,3 +5052,260 @@ mod round10_config_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+// --- `experimental.artifacts` gate + artifact providers (round 12-9) ---
+// Supports the `artifact_plugin_backed_ignored` port in
+// tests/official_experimental.rs (upstream artifact.test.ts). Route
+// wiring in src/routes_misc.rs is integrator-owned; see the doc
+// comments here for the exact gate/list contract it must apply.
+
+/// The raw `experimental.artifacts` value of one config `info` value, when
+/// it is a boolean; `None` when absent or of any other type.
+fn artifacts_value(info: &Value) -> Option<bool> {
+    info.pointer("/experimental/artifacts").and_then(Value::as_bool)
+}
+
+/// Pure reader: `true` iff `info.experimental.artifacts` is the boolean
+/// `true`. Upstream `ConfigExperimental.Info` types every registry flag —
+/// `artifacts` included — as `Schema.Boolean` (only `video_generate` /
+/// `image_generate` are `Boolean | {model}`), and
+/// [`normalize_experimental_section`] likewise keeps bool values only, so
+/// an object (or string/number) value counts as unset, not enabled.
+/// `experimental.all_flags`, `OPENCODE_FLAGS`, channel defaults, and any
+/// `plugins` entries are *not* consulted here; this is the
+/// single-document raw value only (full upstream `Flag.resolve` parity
+/// lives in the private `resolve_feature_flags` behind [`feature_flags`]).
+/// No I/O.
+pub fn artifacts_in(info: &Value) -> bool {
+    artifacts_value(info).unwrap_or(false)
+}
+
+fn artifacts_enabled_in(directory: &str, global_dir: &Path) -> bool {
+    if !Path::new(directory).is_absolute() {
+        return false;
+    }
+    if let Some(v) = artifacts_value(&base_config_for(directory)) {
+        return v;
+    }
+    artifacts_value(&base_config_for(&global_dir.display().to_string())).unwrap_or(false)
+}
+
+/// Whether artifacts are enabled for `directory`: `true` iff its merged
+/// raw config (anchored [`base_config_for`] ancestor chain, then the
+/// global config directory [`resolved_global_config_dir`] as fallback)
+/// explicitly sets the boolean `experimental.artifacts: true`.
+///
+/// Resolution mirrors [`experimental_media_blob`]: the first explicit
+/// boolean wins (an explicit project `false` cannot be re-enabled by the
+/// global config), a non-boolean value counts as absent and falls
+/// through, and relative/empty `directory` returns `false` without
+/// consulting anything (no cwd reads — pass the request's absolute
+/// location directory, e.g. the location-resolved `s.directory`).
+///
+/// Scope limits versus upstream `flags.enabled("artifacts")`
+/// (`Artifact.enabled` in core/artifact.ts, gating every `artifacts.*`
+/// operation via `requireEnabled`): this reads merged raw config only —
+/// it does not apply `OPENCODE_FLAGS`, `experimental.all_flags`, or the
+/// build-channel default (on for local/dev in `Flag.resolve`). That
+/// omission is deliberate for this port: the ported artifact test's
+/// disabled location carries no config at all and must reject `403`,
+/// while this binary's unset channel defaults to `dev` (see
+/// `flag_channel`), which full resolution would read as enabled.
+///
+/// Plugin presence does **not** enable artifacts, upstream or here:
+/// the built-in `local` provider is always registered and every
+/// operation checks the flag first; plugin providers are added only at
+/// runtime via `ctx.experimental.artifact.transform(...)` and are
+/// equally unreachable while the flag is off. A `plugins` entry in
+/// config therefore changes neither this result nor [`artifact_providers`]
+/// (see there).
+pub fn artifacts_enabled(directory: &str) -> bool {
+    artifacts_enabled_in(directory, &resolved_global_config_dir())
+}
+
+fn artifact_providers_in(directory: &str, global_dir: &Path) -> Vec<Value> {
+    if !artifacts_enabled_in(directory, global_dir) {
+        return Vec::new();
+    }
+    vec![json!({
+        "id": "local",
+        "name": "Local",
+        "capabilities": ["static"],
+        "audiences": ["local"],
+        "defaultAudience": "local",
+        "default": true,
+    })]
+}
+
+/// Config-derivable artifact providers for `directory`, as
+/// `Artifact.Provider` wire entries (`{id, name, capabilities,
+/// audiences, defaultAudience, default}`): the built-in `local`
+/// provider (always the default unless a plugin runtime selection
+/// exists — no config key expresses one), or an empty list while
+/// [`artifacts_enabled`] is `false`.
+///
+/// The empty-when-disabled shape is this helper's only way to signal
+/// the gate (it has no error channel): upstream `Artifact.providers`
+/// fails `DisabledError` before listing, so the route MUST check
+/// [`artifacts_enabled`] first and answer `403 ForbiddenError` while
+/// disabled — never serve this empty list as a `200` body.
+///
+/// Plugin-registered providers are intentionally absent. Upstream
+/// providers (`editor.add({id, name, capabilities, audiences,
+/// defaultAudience, prompt, destination, create, update, read?,
+/// delete})` via `ctx.experimental.artifact.transform`) are runtime
+/// registrations with executable publish behaviour, not data in
+/// `opencode.json`: config carries only the plugin `package` specifier,
+/// from which no honest provider summary can be derived here. When a
+/// Rust plugin runtime lands, merge its registry after the built-in
+/// entry, applying upstream ordering (default first, then name) and
+/// the rule that a plugin may not replace or remove `local`. Until
+/// then an enabled location reports exactly one provider, and an
+/// artifact id naming an unregistered provider must resolve upstream-
+/// style in the route/store (`ProviderNotFoundError`), not here.
+pub fn artifact_providers(directory: &str) -> Vec<Value> {
+    artifact_providers_in(directory, &resolved_global_config_dir())
+}
+
+#[cfg(test)]
+mod round12_artifact_tests {
+    use super::*;
+
+    fn r12_temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("opencode-rust-r12-{tag}-{}-{nanos}", std::process::id()));
+        let root = if root.is_absolute() {
+            root
+        } else {
+            std::env::current_dir().unwrap_or_default().join(root)
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn r12_write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn artifacts_in_is_pure_bool_only() {
+        assert!(artifacts_in(&json!({"experimental": {"artifacts": true}})));
+        assert!(!artifacts_in(&json!({"experimental": {"artifacts": false}})));
+        assert!(!artifacts_in(&json!({})));
+        assert!(!artifacts_in(&json!({"experimental": {}})));
+        // Bool-typed registry flag: object/string/number forms are
+        // invalid per schema and count as unset.
+        assert!(!artifacts_in(&json!({"experimental": {"artifacts": {}}})));
+        assert!(!artifacts_in(&json!({"experimental": {"artifacts": "true"}})));
+        assert!(!artifacts_in(&json!({"experimental": {"artifacts": 1}})));
+        assert!(!artifacts_in(&json!({"experimental": true})));
+        assert!(!artifacts_in(&json!([])));
+        assert!(!artifacts_in(&Value::Null));
+        // Pure raw reader: wildcards and plugin entries do not flip it.
+        assert!(!artifacts_in(&json!({"experimental": {"all_flags": true}})));
+        assert!(!artifacts_in(&json!({"plugins": [{"package": "/tmp/custom-artifact-plugin"}]})));
+    }
+
+    #[test]
+    fn artifacts_enabled_in_follows_project_config_per_location() {
+        // Mirrors artifact.test.ts locations: `enabled/` sets the flag,
+        // `disabled/` carries no config and must stay off.
+        let base = r12_temp_root("artifacts");
+        let global = base.join("global");
+        let enabled = base.join("enabled");
+        let disabled = base.join("disabled");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&disabled).unwrap();
+        r12_write(&enabled.join("opencode.json"), r#"{"experimental":{"artifacts":true}}"#);
+        assert!(artifacts_enabled_in(&enabled.display().to_string(), &global));
+        assert!(!artifacts_enabled_in(&disabled.display().to_string(), &global));
+
+        // Explicit project `false` (in .opencode) overrides an ancestor
+        // `true`, and the global fallback cannot re-enable it.
+        r12_write(&base.join("opencode.json"), r#"{"experimental":{"artifacts":true}}"#);
+        r12_write(&enabled.join(".opencode/opencode.json"), r#"{"experimental":{"artifacts":false}}"#);
+        assert!(!artifacts_enabled_in(&enabled.display().to_string(), &global));
+
+        // Global fallback, isolated from the ancestor chain above.
+        let base2 = r12_temp_root("artifacts-global");
+        let global2 = base2.join("global");
+        let lone = base2.join("lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        r12_write(&global2.join("opencode.json"), r#"{"experimental":{"artifacts":true}}"#);
+        assert!(artifacts_enabled_in(&lone.display().to_string(), &global2));
+
+        // A non-boolean project value counts as absent and falls through.
+        r12_write(&lone.join("opencode.json"), r#"{"experimental":{"artifacts":{}}}"#);
+        assert!(artifacts_enabled_in(&lone.display().to_string(), &global2));
+
+        // Anchored contract: relative/empty directories never enable it,
+        // even with a global fallback present (public entry point shares
+        // the guard, so this is deterministic without a shim global).
+        assert!(!artifacts_enabled_in("enabled", &global2));
+        assert!(!artifacts_enabled("enabled"));
+        assert!(!artifacts_enabled(""));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn artifact_providers_in_reports_local_only_when_enabled() {
+        // Exact built-in entry from artifact.test.ts (`providers` list,
+        // local first/default); disabled locations report none (the
+        // route must 403 on the gate rather than serve this list).
+        let base = r12_temp_root("providers");
+        let global = base.join("global");
+        let enabled = base.join("enabled");
+        let disabled = base.join("disabled");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&disabled).unwrap();
+        r12_write(&enabled.join("opencode.json"), r#"{"experimental":{"artifacts":true}}"#);
+        assert_eq!(
+            artifact_providers_in(&enabled.display().to_string(), &global),
+            vec![json!({
+                "id": "local",
+                "name": "Local",
+                "capabilities": ["static"],
+                "audiences": ["local"],
+                "defaultAudience": "local",
+                "default": true,
+            })]
+        );
+        assert!(artifact_providers_in(&disabled.display().to_string(), &global).is_empty());
+        assert!(artifact_providers("disabled").is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn artifact_plugin_config_entry_alone_neither_enables_nor_registers() {
+        // Upstream: a plugin contributes providers only by executing
+        // `ctx.experimental.artifact.transform(...)` at load
+        // (artifact.test.ts custom plugin adding `s3`); its mere
+        // `plugins` config entry (a) does not turn the flag on, and
+        // (b) carries no provider summary this pure helper could list.
+        let base = r12_temp_root("plugin-entry");
+        let global = base.join("global");
+        let plugin_only = base.join("plugin-only");
+        let enabled_with_plugin = base.join("enabled-with-plugin");
+        std::fs::create_dir_all(&global).unwrap();
+        r12_write(
+            &plugin_only.join("opencode.json"),
+            r#"{"plugins":[{"package":"/tmp/custom-artifact-plugin"}]}"#,
+        );
+        r12_write(
+            &enabled_with_plugin.join("opencode.json"),
+            r#"{"plugins":[{"package":"/tmp/custom-artifact-plugin"}],"experimental":{"artifacts":true}}"#,
+        );
+        assert!(!artifacts_enabled_in(&plugin_only.display().to_string(), &global));
+        assert!(artifact_providers_in(&plugin_only.display().to_string(), &global).is_empty());
+        assert!(artifacts_enabled_in(&enabled_with_plugin.display().to_string(), &global));
+        let providers = artifact_providers_in(&enabled_with_plugin.display().to_string(), &global);
+        assert_eq!(providers.len(), 1, "providers: {providers:?}");
+        assert_eq!(providers[0]["id"], json!("local"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

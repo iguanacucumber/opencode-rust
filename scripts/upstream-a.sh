@@ -37,6 +37,7 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${OPENCODE_RUST_BIN:-$ROOT/target/debug/opencode-rust}"
 export RUST_BIN="$BIN"
+export RUST_SHIM_PROCESS="${RUST_SHIM_PROCESS:-1}"
 PORT="${RUST_TEST_PORT:-14301}"
 BASE="http://127.0.0.1:$PORT"
 SERVER_DIR="${UPSTREAM_SERVER_DIR:-/tmp/opencode/upstream/packages/server}"

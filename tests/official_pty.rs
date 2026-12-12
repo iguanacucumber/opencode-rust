@@ -331,7 +331,7 @@ fn vcs_shape_on_non_git_tempdir() {
 
     let (status, body) = http_get(server.port, "/api/vcs");
     assert_eq!(status, 200, "GET /api/vcs body: {body}");
-    assert_contains(&body, "\"branch\":{}", "vcs_info branch shape");
+    assert_contains(&body, "\"provider\":null", "vcs_info provider null on non-git");
     assert_contains(&body, "\"location\"", "vcs_info location wrapper");
     assert_contains(&body, &format!("\"directory\":\"{dir}\""), "vcs_info directory");
 
@@ -345,16 +345,18 @@ fn vcs_shape_on_non_git_tempdir() {
 }
 
 /// Upstream `vcs.test.ts:13-63` POSTs `/api/vcs/init` expecting 204, a real
-/// `.git`, and a refreshed location. The local route is the `accept_empty`
-/// stub (200, `data: {}`), so only the post-init reads are shape-checked:
-/// status/branch still answer with their stub shapes.
+/// `.git`, and a refreshed location. The route now runs real `git init`:
+/// 204 + `.git` created; status/branch still answer stub shapes.
 #[test]
 fn vcs_init_then_status_and_branch_shapes() {
     let server = start_server();
 
     let (status, body) = http_post(server.port, "/api/vcs/init", "{}");
-    assert_eq!(status, 200, "POST /api/vcs/init (stub) body: {body}");
-    assert_contains(&body, "\"data\":{}", "vcs_init stub shape");
+    assert_eq!(status, 204, "POST /api/vcs/init body: {body}");
+    assert!(server.directory.join(".git").exists(), "git init created .git");
+    let (status, body) = http_get(server.port, "/api/vcs");
+    assert_eq!(status, 200, "GET /api/vcs after init body: {body}");
+    assert_contains(&body, "\"provider\":\"git\"", "vcs_info provider git after init");
 
     let (status, body) = http_get(server.port, "/api/vcs/status");
     assert_eq!(status, 200, "GET /api/vcs/status after init body: {body}");
@@ -368,24 +370,22 @@ fn vcs_init_then_status_and_branch_shapes() {
 // --- /api/worktree (worktree.test.ts) ---
 
 /// Upstream `worktree.test.ts` lists saved inventory keyed by `projectID`
-/// (unknown project -> 404 at line 37-38, legacy location param -> 400).
-/// The local stub ignores query params and always answers an empty located
-/// list; refresh is a 204 stub. Real discovery/removal is not ported here.
+/// as a bare array (unknown project -> 404, legacy location param -> 400).
+/// No-param list answers bare `[]`; refresh without projectID is a 204.
 #[test]
 fn worktree_list_shape() {
     let server = start_server();
 
     let (status, body) = http_get(server.port, "/api/worktree");
     assert_eq!(status, 200, "GET /api/worktree body: {body}");
-    assert_contains(&body, "\"data\":[]", "worktree list shape");
-    assert_contains(&body, "\"location\"", "worktree list wrapper");
+    assert_eq!(body.trim(), "[]", "worktree list bare array shape");
 
     let (status, body) = http_post(server.port, "/api/worktree/refresh", "{}");
     assert_eq!(status, 204, "POST /api/worktree/refresh body: {body}");
 
     let (status, body) = http_get(server.port, "/api/worktree");
     assert_eq!(status, 200, "GET /api/worktree after refresh body: {body}");
-    assert_contains(&body, "\"data\":[]", "worktree list after refresh");
+    assert_eq!(body.trim(), "[]", "worktree list bare array after refresh");
 }
 
 // --- /api/pty CRUD shape stubs (pty-transport.test.ts, fetch.test.ts) ---
