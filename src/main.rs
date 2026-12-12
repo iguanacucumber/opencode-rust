@@ -42,7 +42,7 @@ pub struct AppState {
     pub directory: String,
     /// Serialized full model list (built once; avoids cloning the whole
     /// catalog per request).
-    pub models_json: std::sync::OnceLock<Value>,
+    pub models_json: std::sync::OnceLock<String>,
 }
 
 fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
@@ -130,14 +130,21 @@ fn query_one(pairs: &[(String, String)], key: &str) -> Option<String> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
-async fn list_models(State(s): State<AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> Json<Value> {
+async fn list_models(State(s): State<AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> impl IntoResponse {
     let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
     let types = query_vals(&pairs, "types");
     let loc_dir = query_one(&pairs, "location[directory]");
     let dir = loc_dir.as_deref().unwrap_or(&s.directory);
     if types.is_empty() && dir == s.directory {
-        let v = s.models_json.get_or_init(|| serde_json::to_value(&s.registry.models).unwrap_or(Value::Null));
-        return Json(json!({"location": {"directory": dir}, "data": v.clone()}));
+        // Pre-serialized once: per-request cost is a memcpy of the body.
+        let body = s.models_json.get_or_init(|| {
+            serde_json::to_string(&json!({"location": {"directory": dir}, "data": s.registry.models})).unwrap_or_default()
+        });
+        return axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     let mut models = if dir == s.directory {
         s.registry.models.clone()
@@ -151,7 +158,7 @@ async fn list_models(State(s): State<AppState>, axum::extract::RawQuery(raw): ax
     if !normalized.is_empty() {
         models.retain(|m| normalized.iter().any(|t| t == &m.model_type.to_lowercase()));
     }
-    located(dir, models)
+    located(dir, models).into_response()
 }
 
 async fn default_model(State(s): State<AppState>) -> Json<Value> {
