@@ -2,7 +2,7 @@
 name = "opencode-rust"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Fast low-memory Rust rewrite of OpenCode server (unofficial)"
 license = "MIT"
 
@@ -19,7 +19,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 anyhow = "1"
 bytes = "1"
 

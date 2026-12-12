@@ -180,6 +180,14 @@ struct Inner {
     persist_path: Option<PathBuf>,
 }
 
+/// Drop stream registrations whose receiver is gone (the client
+/// disconnected but the SSE `StreamGuard` detach has not run yet, or
+/// raced this call): such a sender reports closed, so the stream is
+/// [`STREAM_NOT_FOUND`], not live, even though its entry lingers.
+fn prune_closed_streams(streams: &mut HashMap<String, Attached>) {
+    streams.retain(|_, att| !att.tx.is_closed());
+}
+
 /// In-memory MVS space store. One global lock, never held across
 /// `.await`; sends on attached unbounded channels are non-blocking,
 /// so delivery under the lock preserves catch-up/live ordering.
@@ -526,11 +534,17 @@ impl SpaceStore {
     /// `experimental.space.resync` frame when the cursor is unusable
     /// or the row does not fit the shared 500-row budget. Sets each
     /// space's covered revision so later writes stream live.
-    /// Re-subscribing a space replaces its covered revision.
+    /// Re-subscribing a space replaces its covered revision. A
+    /// stream whose receiver was dropped (client gone) fails with
+    /// [`STREAM_NOT_FOUND`] even if its detach has not run yet;
+    /// dead registrations are pruned here.
     pub fn subscribe(&self, stream: &str, spaces: &[SubscribeRequest]) -> Result<(), String> {
         let mut it = spaces.iter().map(|r| r.space.as_str());
         validate_spaces(&mut it)?;
         let mut inner = self.lock_inner();
+        // A registered stream whose receiver was dropped (client
+        // gone, detach lagging/raced) is closed, not subscribable.
+        prune_closed_streams(&mut inner.streams);
         if !inner.streams.contains_key(stream) {
             return Err(STREAM_NOT_FOUND.to_string());
         }
@@ -611,6 +625,7 @@ impl SpaceStore {
         let mut it = spaces.iter().map(String::as_str);
         validate_spaces(&mut it)?;
         let mut inner = self.lock_inner();
+        prune_closed_streams(&mut inner.streams);
         let Some(att) = inner.streams.get_mut(stream) else {
             return Err(STREAM_NOT_FOUND.to_string());
         };
@@ -1221,6 +1236,40 @@ mod tests {
         // Detach removes the registration entirely.
         assert!(store.detach(&stream_id));
         assert!(!store.detach(&stream_id));
+    }
+
+    #[test]
+    fn subscribe_to_stream_with_dropped_receiver_is_stream_not_found() {
+        let store = SpaceStore::new();
+        let cursor = store.cursor("s");
+        let (stream_id, rx) = store.attach();
+        // Receiver gone (client disconnected) but detach never ran:
+        // the lingering registration alone must not make the stream
+        // subscribable — sender liveness decides.
+        drop(rx);
+        let err = store
+            .subscribe(
+                &stream_id,
+                &[SubscribeRequest {
+                    space: "s".into(),
+                    cursor: cursor.clone(),
+                }],
+            )
+            .expect_err("closed stream must fail subscribe");
+        assert_eq!(err, STREAM_NOT_FOUND);
+        // The dead entry was pruned, not merely rejected once.
+        assert!(!store.detach(&stream_id));
+        let err = store
+            .unsubscribe(&stream_id, &["s".to_string()])
+            .expect_err("pruned stream must fail unsubscribe");
+        assert_eq!(err, STREAM_NOT_FOUND);
+
+        // A live stream is unaffected by pruning dead ones.
+        let (live_id, mut live_rx) = store.attach();
+        store
+            .subscribe(&live_id, &[SubscribeRequest { space: "s".into(), cursor }])
+            .expect("live stream still subscribes");
+        assert!(drain(&mut live_rx).is_empty());
     }
 
     #[test]

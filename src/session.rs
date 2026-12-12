@@ -2205,13 +2205,34 @@ impl Engine {
     /// popped `user` inbox item's payload are included first, then
     /// these direct files.
     pub async fn run_prompt_with_files(&self, session_id: &str, text: String, files: Vec<Value>) -> anyhow::Result<Value> {
+        self.run_prompt_with_trace(session_id, text, files, Vec::new()).await
+    }
+
+    /// [`Engine::run_prompt_with_files`] with inbound trace-context
+    /// pairs (from `providers::traceparent_headers` on the HTTP
+    /// handler's `HeaderMap`) echoed on every provider `stream_chat`
+    /// call in the tool loop. Empty (the default for internal
+    /// callers) sends no trace headers.
+    pub async fn run_prompt_with_trace(
+        &self,
+        session_id: &str,
+        text: String,
+        files: Vec<Value>,
+        trace_headers: Vec<(String, String)>,
+    ) -> anyhow::Result<Value> {
         self.running.lock().unwrap().insert(session_id.to_string());
-        let result = self.run_prompt_inner(session_id, text, files).await;
+        let result = self.run_prompt_inner(session_id, text, files, &trace_headers).await;
         self.running.lock().unwrap().remove(session_id);
         result
     }
 
-    async fn run_prompt_inner(&self, session_id: &str, text: String, direct_files: Vec<Value>) -> anyhow::Result<Value> {
+    async fn run_prompt_inner(
+        &self,
+        session_id: &str,
+        text: String,
+        direct_files: Vec<Value>,
+        trace_headers: &[(String, String)],
+    ) -> anyhow::Result<Value> {
         self.cancelled.lock().unwrap().remove(session_id);
         let info = self.get(session_id).context("session not found")?;
         let agent = info.get("agent").and_then(|v| v.as_str()).unwrap_or("build").to_string();
@@ -2294,7 +2315,7 @@ impl Engine {
             if !system.is_empty() {
                 msgs.insert(0, ChatMessage::text("system", system.clone()));
             }
-            let mut stream = match provider.stream_chat(&model, &msgs, &tool_defs, session_id).await {
+            let mut stream = match provider.stream_chat(&model, &msgs, &tool_defs, session_id, trace_headers).await {
                 Ok(s) => s,
                 Err(e) => {
                     let e = e.context(format!("provider stream failed at step {} for session {session_id}", step + 1));

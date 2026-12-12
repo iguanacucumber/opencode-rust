@@ -56,12 +56,18 @@ pub enum StreamEvent {
 
 pub trait Provider: Send + Sync {
     fn id(&self) -> &str;
+    /// Stream a chat completion. `trace_headers` carries inbound W3C
+    /// trace-context pairs (see `providers::traceparent_headers`) to
+    /// echo on the outbound request; empty means no trace context.
+    /// Implementations must deduplicate against any per-model headers
+    /// they also send (case-insensitive) so a name is not sent twice.
     fn stream_chat<'a>(
         &'a self,
         model: &'a ModelInfo,
         messages: &'a [ChatMessage],
         tools: &'a [ToolDef],
         session_id: &'a str,
+        trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>>;
 }
 
@@ -180,6 +186,9 @@ pub fn err_body(tag: &str, message: &str, extra: Vec<(&str, Value)>) -> Value {
             continue;
         }
         map.insert(key.into(), value);
+    }
+    if tag == "UnknownError" && !map.contains_key("ref") {
+        map.insert("ref".into(), Value::String(gen_id("err")));
     }
     Value::Object(map)
 }

@@ -789,17 +789,24 @@ impl GoProvider {
 
     /// Headers for a chat request: `Authorization` (when a key is
     /// configured), the module-level `build_headers` result for
-    /// `model`/`session_id`, and `x-opencode-org-id` (when
-    /// configured, winning over any per-model value). Pure in
-    /// `self`/`model`/`session_id`.
+    /// `model`/`session_id`, `trace_headers` (inbound trace-context
+    /// pairs, winning over any `model.headers` entry of the same
+    /// case-insensitive name via `push_header`), and
+    /// `x-opencode-org-id` (when configured, winning over any
+    /// per-model value). Pure in `self`/`model`/`session_id`/
+    /// `trace_headers`. The free module-level `build_headers` stays
+    /// trace-agnostic.
     #[must_use]
-    pub fn build_headers(&self, model: &ModelInfo, session_id: &str) -> Vec<(String, String)> {
+    pub fn build_headers(&self, model: &ModelInfo, session_id: &str, trace_headers: &[(String, String)]) -> Vec<(String, String)> {
         let mut headers = Vec::new();
         if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
             push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
         }
         for (name, value) in crate::providers::go::build_headers(model, session_id) {
             push_header(&mut headers, &name, &value);
+        }
+        for (name, value) in trace_headers {
+            push_header(&mut headers, name, value);
         }
         if let Some(org_id) = self.org_id.as_deref().filter(|org| !org.is_empty()) {
             push_header(&mut headers, "x-opencode-org-id", org_id);
@@ -814,8 +821,8 @@ impl GoProvider {
     /// Used by the Anthropic branch of `stream_chat`; the chat and
     /// Responses branches use [`GoProvider::build_headers`] directly.
     #[must_use]
-    pub fn build_native_headers(&self, model: &ModelInfo, session_id: &str) -> Vec<(String, String)> {
-        let mut headers = self.build_headers(model, session_id);
+    pub fn build_native_headers(&self, model: &ModelInfo, session_id: &str, trace_headers: &[(String, String)]) -> Vec<(String, String)> {
+        let mut headers = self.build_headers(model, session_id, trace_headers);
         if native_api_for(model) == NativeApi::Anthropic {
             push_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
         }
@@ -1057,6 +1064,7 @@ impl Provider for GoProvider {
         messages: &'a [ChatMessage],
         tools: &'a [ToolDef],
         session_id: &'a str,
+        trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
             // Only the env-var *name* appears in errors, never the key.
@@ -1072,13 +1080,13 @@ impl Provider for GoProvider {
             let (body, headers, url, label) = match kind {
                 NativeApi::Anthropic => (
                     build_anthropic_body(model, messages, tools)?,
-                    self.build_native_headers(model, session_id),
+                    self.build_native_headers(model, session_id, trace_headers),
                     native_url_for(&self.base_url, model),
                     "anthropic",
                 ),
                 NativeApi::Responses => (
                     build_responses_body(model, messages, tools)?,
-                    self.build_headers(model, session_id),
+                    self.build_headers(model, session_id, trace_headers),
                     native_url_for(&self.base_url, model),
                     "responses",
                 ),
@@ -1087,7 +1095,7 @@ impl Provider for GoProvider {
                     let path = chat_path_for(model);
                     (
                         build_body(model, messages, tools)?,
-                        self.build_headers(model, session_id),
+                        self.build_headers(model, session_id, trace_headers),
                         format!("{base}{path}"),
                         "chat",
                     )
@@ -1708,7 +1716,7 @@ mod tests {
     async fn build_headers_method_adds_auth_and_org() {
         let model = model_with(Value::Null, BTreeMap::new());
 
-        let headers = provider(Some("test-key"), Some("org_1")).build_headers(&model, "ses_1");
+        let headers = provider(Some("test-key"), Some("org_1")).build_headers(&model, "ses_1", &[]);
 
         assert_eq!(header_value(&headers, "Authorization"), Some("Bearer test-key"));
         assert_eq!(header_value(&headers, "x-opencode-org-id"), Some("org_1"));
@@ -1719,7 +1727,7 @@ mod tests {
     async fn build_headers_method_omits_auth_and_org_when_absent() {
         let model = model_with(Value::Null, BTreeMap::new());
 
-        let headers = provider(None, None).build_headers(&model, "ses_1");
+        let headers = provider(None, None).build_headers(&model, "ses_1", &[]);
 
         assert_eq!(header_value(&headers, "Authorization"), None);
         assert_eq!(header_value(&headers, "x-opencode-org-id"), None);
@@ -1923,17 +1931,56 @@ mod tests {
         let chat = model_with(Value::Null, BTreeMap::new());
         let provider = provider(Some("test-key"), None);
 
-        let headers = provider.build_native_headers(&anthropic, "ses_1");
+        let headers = provider.build_native_headers(&anthropic, "ses_1", &[]);
         // Go key stays Bearer; never Anthropic's x-api-key.
         assert_eq!(header_value(&headers, "Authorization"), Some("Bearer test-key"));
         assert_eq!(header_value(&headers, "x-api-key"), None);
         assert_eq!(header_value(&headers, "anthropic-version"), Some("2023-06-01"));
 
         for model in [&responses, &chat] {
-            let headers = provider.build_native_headers(model, "ses_1");
+            let headers = provider.build_native_headers(model, "ses_1", &[]);
             assert_eq!(header_value(&headers, "Authorization"), Some("Bearer test-key"));
             assert_eq!(header_value(&headers, "anthropic-version"), None);
         }
+    }
+
+    #[test]
+    fn build_headers_trace_replaces_model_traceparent_and_native_inherits() {
+        // Model config carries a stale traceparent; inbound trace pairs
+        // must win (single entry, not a duplicate) on both the chat
+        // `build_headers` path and the native (Anthropic) path.
+        let model = model_with(
+            json!({ "api": "anthropic" }),
+            BTreeMap::from([("traceparent".to_string(), "00-stale-01".to_string())]),
+        );
+        let trace = vec![
+            (
+                "traceparent".to_string(),
+                "00-11111111111111111111111111111111-2222222222222222-01".to_string(),
+            ),
+            ("tracestate".to_string(), "vendor=value".to_string()),
+        ];
+        let provider = provider(Some("test-key"), None);
+
+        for headers in [
+            provider.build_headers(&model, "ses_1", &trace),
+            provider.build_native_headers(&model, "ses_1", &trace),
+        ] {
+            assert_eq!(
+                header_value(&headers, "traceparent"),
+                Some("00-11111111111111111111111111111111-2222222222222222-01")
+            );
+            assert_eq!(header_value(&headers, "tracestate"), Some("vendor=value"));
+            assert_eq!(
+                headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("traceparent")).count(),
+                1,
+                "traceparent must appear exactly once: {headers:?}"
+            );
+        }
+        // Free helper stays trace-agnostic: no trace pairs, and here it
+        // still carries only the model-configured stale value.
+        let free = build_headers(&model, "ses_1");
+        assert_eq!(header_value(&free, "tracestate"), None);
     }
 
     #[test]
@@ -2141,9 +2188,12 @@ mod tests {
         let model = model_with(Value::Null, BTreeMap::new());
         let messages = [ChatMessage::text("user", "hi")];
 
-        let err = match tokio::time::timeout(Duration::from_secs(2), provider.stream_chat(&model, &messages, &[], "ses_chat_429"))
-            .await
-            .expect("chat request timed out")
+        let err = match tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(&model, &messages, &[], "ses_chat_429", &[]),
+        )
+        .await
+        .expect("chat request timed out")
         {
             Ok(_) => panic!("429 must fail"),
             Err(err) => err,
@@ -2181,12 +2231,16 @@ mod tests {
         messages: &[ChatMessage],
         tools: &[ToolDef],
         session_id: &str,
+        trace_headers: &[(String, String)],
     ) -> Vec<StreamEvent> {
         use futures_util::StreamExt as _;
-        let mut stream = tokio::time::timeout(Duration::from_secs(2), provider.stream_chat(model, messages, tools, session_id))
-            .await
-            .expect("go stream_chat timed out")
-            .expect("go stream_chat succeeds");
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(model, messages, tools, session_id, trace_headers),
+        )
+        .await
+        .expect("go stream_chat timed out")
+        .expect("go stream_chat succeeds");
         let results = tokio::time::timeout(Duration::from_secs(2), async move {
             let mut out = Vec::new();
             while let Some(event) = stream.next().await {
@@ -2241,7 +2295,7 @@ mod tests {
             parameters: json!({ "type": "object", "properties": { "location": { "type": "string" } }, "required": ["location"] }),
         }];
 
-        let events = collect_go_stream(&provider, &model, &messages, &tools, "ses_anthropic").await;
+        let events = collect_go_stream(&provider, &model, &messages, &tools, "ses_anthropic", &[]).await;
 
         assert_eq!(stream_text(&events), "Hello");
         assert!(events.iter().any(|event| matches!(event, StreamEvent::Done { .. })));
@@ -2309,7 +2363,7 @@ mod tests {
             parameters: json!({ "type": "object" }),
         }];
 
-        let events = collect_go_stream(&provider, &model, &messages, &tools, "ses_responses").await;
+        let events = collect_go_stream(&provider, &model, &messages, &tools, "ses_responses", &[]).await;
 
         assert_eq!(stream_text(&events), "Hello");
         assert!(
@@ -2348,6 +2402,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_chat_sends_trace_headers_replacing_model_traceparent() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n";
+        let server = spawn_fake_server(200, "OK", sse.to_owned());
+        let provider = GoProvider::new(Some("test-key-trace".into()), server.base_url.clone());
+        // Stale per-model traceparent must lose to the inbound pair.
+        let model = model_with(
+            Value::Null,
+            BTreeMap::from([("Traceparent".to_string(), "00-stale-01".to_string())]),
+        );
+        let messages = [ChatMessage::text("user", "hi")];
+        let trace = vec![
+            (
+                "traceparent".to_string(),
+                "00-11111111111111111111111111111111-2222222222222222-01".to_string(),
+            ),
+            ("tracestate".to_string(), "vendor=value".to_string()),
+        ];
+
+        let events = collect_go_stream(&provider, &model, &messages, &[], "ses_trace", &trace).await;
+
+        assert_eq!(stream_text(&events), "hi");
+        assert_eq!(
+            server.captured_header("traceparent").as_deref(),
+            Some("00-11111111111111111111111111111111-2222222222222222-01")
+        );
+        assert_eq!(server.captured_header("tracestate").as_deref(), Some("vendor=value"));
+        let captured = server.captured();
+        let traceparent_lines = captured
+            .lines()
+            .filter(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("traceparent"))
+            })
+            .count();
+        assert_eq!(traceparent_lines, 1, "traceparent sent exactly once: {captured}");
+        assert!(!captured.contains("00-stale-01"), "stale model traceparent leaked: {captured}");
+    }
+
+    #[tokio::test]
     async fn default_hint_still_posts_translated_chat_completions() {
         let sse = concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\n",
@@ -2359,7 +2452,7 @@ mod tests {
         let model = model_with(Value::Null, BTreeMap::new());
         let messages = [ChatMessage::text("user", "hi")];
 
-        let events = collect_go_stream(&provider, &model, &messages, &[], "ses_chat").await;
+        let events = collect_go_stream(&provider, &model, &messages, &[], "ses_chat", &[]).await;
 
         assert_eq!(stream_text(&events), "Hello");
         let captured = server.captured();

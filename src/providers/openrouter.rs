@@ -545,6 +545,29 @@ pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
     Ok(Value::Object(body))
 }
 
+/// Trace-context pairs to send on an OpenRouter request: `trace_headers`
+/// minus any name already carried by `model.headers` (case-insensitive;
+/// reqwest's `header()` appends, so sending both would duplicate the
+/// header on the wire) and minus repeats within `trace_headers` itself
+/// (first occurrence wins). Note this provider does not otherwise emit
+/// `model.headers`, so a name present there suppresses the trace pair.
+fn applicable_trace_headers<'a>(model: &ModelInfo, trace_headers: &'a [(String, String)]) -> Vec<&'a (String, String)> {
+    let mut applied: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for pair in trace_headers {
+        let name = &pair.0;
+        if model.headers.keys().any(|existing| existing.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        if applied.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        applied.push(name.clone());
+        out.push(pair);
+    }
+    out
+}
+
 impl Provider for OpenRouterProvider {
     fn id(&self) -> &str {
         "openrouter"
@@ -556,6 +579,7 @@ impl Provider for OpenRouterProvider {
         messages: &'a [ChatMessage],
         tools: &'a [ToolDef],
         session_id: &'a str,
+        trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
             let key_ref = self
@@ -591,13 +615,26 @@ impl Provider for OpenRouterProvider {
                     body.remove("variant");
                 }
             }
-            let resp = self
+            let mut request = self
                 .client
                 .post(url.as_str())
                 .bearer_auth(key)
                 .header("HTTP-Referer", "https://opencode.ai/")
                 .header("X-Title", "opencode")
-                .header("x-opencode-session", session_id)
+                .header("x-opencode-session", session_id);
+            // Echo inbound trace context, guarded against duplicates in
+            // `model.headers` (see `applicable_trace_headers`). Invalid
+            // names/values are dropped rather than panicking in
+            // reqwest's `header()`, mirroring `go::apply_headers`.
+            for (name, value) in applicable_trace_headers(model, trace_headers) {
+                if let (Ok(name), Ok(value)) = (
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(value),
+                ) {
+                    request = request.header(name, value);
+                }
+            }
+            let resp = request
                 .json(&body)
                 .send()
                 .await
@@ -1252,7 +1289,7 @@ mod tests {
 
         let stream = tokio::time::timeout(
             Duration::from_secs(2),
-            provider.stream_chat(&model, &messages, &[], "ses_or_responses"),
+            provider.stream_chat(&model, &messages, &[], "ses_or_responses", &[]),
         )
         .await
         .expect("responses request timed out")
@@ -1300,10 +1337,13 @@ mod tests {
         let model = test_model(Value::Null);
         let messages = [ChatMessage::text("user", "hello")];
 
-        let stream = tokio::time::timeout(Duration::from_secs(2), provider.stream_chat(&model, &messages, &[], "ses_or_chat"))
-            .await
-            .expect("chat request timed out")
-            .expect("chat stream opens");
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(&model, &messages, &[], "ses_or_chat", &[]),
+        )
+        .await
+        .expect("chat request timed out")
+        .expect("chat stream opens");
         let results: Vec<anyhow::Result<StreamEvent>> = tokio::time::timeout(Duration::from_secs(2), stream.collect())
             .await
             .expect("chat stream timed out");
@@ -1317,6 +1357,66 @@ mod tests {
         let body = server.captured_body();
         assert_eq!(body["messages"], json!([{"role": "user", "content": "hello"}]));
         assert!(body.get("input").is_none(), "chat body must not carry input: {body}");
+    }
+
+    #[test]
+    fn applicable_trace_headers_skips_model_headers_dups_and_repeats() {
+        let mut model = test_model(Value::Null);
+        model.headers.insert("Traceparent".to_string(), "00-stale-01".to_string());
+        let trace = vec![
+            ("traceparent".to_string(), "00-inbound-01".to_string()),
+            ("tracestate".to_string(), "vendor=value".to_string()),
+            ("TRACEPARENT".to_string(), "00-repeat-01".to_string()),
+            ("tracestate".to_string(), "vendor=other".to_string()),
+        ];
+
+        let applied = applicable_trace_headers(&model, &trace);
+
+        // Model-carried traceparent suppresses the inbound pair (reqwest
+        // would otherwise append both); tracestate repeats collapse to
+        // the first occurrence.
+        assert_eq!(applied, vec![&trace[1]]);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_sends_trace_headers_on_wire() {
+        use futures_util::StreamExt as _;
+        let server = spawn_fake_server(
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_owned(),
+        );
+        let provider = OpenRouterProvider::new(Some("test-key-trace".into()), server.base_url.clone());
+        let model = test_model(Value::Null);
+        let messages = [ChatMessage::text("user", "hello")];
+        let trace = vec![
+            (
+                "traceparent".to_string(),
+                "00-11111111111111111111111111111111-2222222222222222-01".to_string(),
+            ),
+            ("tracestate".to_string(), "vendor=value".to_string()),
+            // Invalid header name: dropped, must not panic the request.
+            ("bad name".to_string(), "injected-value".to_string()),
+        ];
+
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(&model, &messages, &[], "ses_or_trace", &trace),
+        )
+        .await
+        .expect("trace request timed out")
+        .expect("trace stream opens");
+        let results: Vec<anyhow::Result<StreamEvent>> = tokio::time::timeout(Duration::from_secs(2), stream.collect())
+            .await
+            .expect("trace stream timed out");
+        let _events: Vec<StreamEvent> = results.into_iter().collect::<anyhow::Result<Vec<_>>>().expect("trace events parse");
+
+        assert_eq!(
+            server.captured_header("traceparent").as_deref(),
+            Some("00-11111111111111111111111111111111-2222222222222222-01")
+        );
+        assert_eq!(server.captured_header("tracestate").as_deref(), Some("vendor=value"));
+        let captured = server.captured();
+        assert!(!captured.contains("injected-value"), "invalid trace header leaked: {captured}");
     }
 }
 
@@ -2557,7 +2657,7 @@ mod with_variant_tests {
 
         let stream = tokio::time::timeout(
             Duration::from_secs(2),
-            provider.stream_chat(&model, &messages, &[], "ses_or_variant"),
+            provider.stream_chat(&model, &messages, &[], "ses_or_variant", &[]),
         )
         .await
         .expect("variant request timed out")
