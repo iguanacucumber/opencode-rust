@@ -19,9 +19,9 @@
 //! first assertion, in-process ones panic when run explicitly
 //! (`--ignored`) so they cannot pass vacuously. (Round14: client-MCP
 //! WebSocket transport landed in src r13 — attaches/reload-1012/1011
-//! are active real WS tests; single-use-name-binding and
-//! shutdown-while-attached remain ignored with verified first
-//! failures.)
+//! are active real WS tests. Round15: ticket name@location binding +
+//! persistent-shutdown close landed in src r14 — single-use,
+//! invalid-name, and shutdown-while-attached flipped active.)
 //!
 //! No external crates: spawns `CARGO_BIN_EXE_opencode-rust` and speaks
 //! HTTP/1.1 over raw `TcpStream`s, like `tests/conformance.rs`.
@@ -1214,7 +1214,7 @@ fn client_mcp_tools_list_cm(stream: &mut TcpStream) -> String {
     reply
 }
 
-// ---- client-mcp.test.ts: round14 real WS bodies (flipped 3, ignored 2) ----
+// ---- client-mcp.test.ts: round14/15 real WS bodies (flipped 6) ----
 
 /// client-mcp.test.ts:122-155 — client MCP over WS: initialize ->
 /// tools/list exposes [tui/open_terminal], registry gains
@@ -1310,21 +1310,17 @@ fn client_mcp_reload_closes_1012_and_reattaches() {
 /// (Upstream asserts `state.open == false` via WS events; here a
 /// non-101 handshake status is the black-box equivalent.)
 ///
-/// Round14 real body, STILL IGNORED. Verified vs current binary by
-/// probe (2026-12-12): mint-without-header leg 403 ✓, unauthenticated
-/// WS 403 (never 101) ✓, then FIRST FAILURE at the mismatched-name
-/// leg: a ticket minted for `web` upgrades 101 for name `other`
-/// (expected: never opens) — Rust tickets are bound only to the
-/// literal `"client-mcp"` label (`client_mcp_token` mint
-/// routes_misc.rs:11863, `consume(&t, "client-mcp")` :11881), not to
-/// name/directory. Later legs also diverge today (probe): the
-/// other-directory GET answers 400 (WS-upgrade error, ticket consumed)
-/// not 403; the fresh-ticket leg opens ✓ and reused ticket is 403
-/// never-open ✓, but upstream's "tools contain server web" assertion
-/// (:251-255) has no Rust equivalent (tools/list is `[]`, no
-/// registry). Fix: bind tickets to name+directory at mint/consume.
+/// Round15 flipped active (src r14): tickets bind to
+/// `{name}@{location}` at mint (`client_mcp_token` routes_misc.rs:
+/// 12256-12260) and consume verifies the same binding
+/// (`client_mcp_attach` :12277-12282). Verified vs current binary
+/// 2026-12-12 (`--ignored` run passed pre-flip): mint-without-header
+/// 403, unauthenticated WS never 101, mismatched-name ticket never
+/// 101, other-directory GET 403, fresh ticket attaches, reused
+/// ticket never 101. Upstream's "tools contain server web"
+/// assertion (:251-255) has no Rust equivalent (tools/list is `[]`,
+/// no registry) and is not pinned here.
 #[test]
-#[ignore = "pending: verified first failure at mismatched-name leg (ticket for web upgrades 101 as other; tickets bound only to client-mcp label routes_misc.rs:11863,11881, not name/directory); mint-403 + unauth-never-opens + fresh-opens + reuse-403 legs verified via probe; other-directory leg also diverges (400 not 403); upstream client-mcp.test.ts:214-267"]
 fn client_mcp_single_use_ticket_flow() {
     let server = start_server();
     let (status, body) = http_post(server.port, "/api/experimental/client-mcp/token?name=web", "{}");
@@ -1337,8 +1333,8 @@ fn client_mcp_single_use_ticket_flow() {
     let (_s, status, line) = ws_try_connect_cm(server.port, "/api/experimental/client-mcp?name=web");
     assert_ne!(status, 101, "unauthenticated client-MCP WS must never open, got {line}");
 
-    // Ticket minted for `web` presented as `other` must never open.
-    // FIRST FAILURE today (see doc): upgrades 101.
+    // Ticket minted for `web` presented as `other` must never open
+    // (name@location binding, routes_misc.rs:12256-12282).
     let ticket = mint_client_mcp_ticket(server.port, "web");
     let (mismatched, status, line) = ws_try_connect_cm(server.port, &format!("/api/experimental/client-mcp?name=other&ticket={ticket}"));
     assert_ne!(status, 101, "ticket minted for web must not open as other, got {line}");
@@ -1371,18 +1367,28 @@ fn client_mcp_single_use_ticket_flow() {
 /// client-mcp.test.ts:269-284 — invalid client name: HTTP GET with
 /// name="bad name!" is 400; WS with name="bad.name" closes before
 /// open. Name pattern is ^[a-zA-Z0-9_-]+$ (protocol groups/mcp.ts:17-22).
-/// Rust's attach handler (`client_mcp_attach`, routes_misc.rs) now
-/// validates `name` against the pattern before the ticket check
-/// (round12) — the HTTP assertion below (bad-name GET -> 400) now
-/// passes; the WS bad.name pre-open close leg remains pending.
+/// Rust's attach handler (`client_mcp_attach`, routes_misc.rs:
+/// 12271-12276) validates `name` against the pattern before the
+/// ticket check + WS upgrade, returning 400 `payload_error`
+/// (:1386-1388) for both plain HTTP and WS handshakes. Round15
+/// flipped active: HTTP bad-name GET -> 400, and WS bad.name with a
+/// minted ticket -> 400 handshake (never 101, the black-box
+/// equivalent of upstream's close-before-open). Verified vs current
+/// binary 2026-12-12 (`--ignored` run passed pre-flip).
 #[test]
-#[ignore = "pending: HTTP bad-name 400 slice passes (client_mcp_attach validates name before ticket) but WS bad.name pre-open close needs WS client + JSON-RPC transport; first failure: panic after 400 assert; upstream client-mcp.test.ts:269-284; see docs/official-mcp-notes.md P3"]
 fn client_mcp_rejects_invalid_name() {
     let server = start_server();
     let path = format!("/api/experimental/client-mcp?name={}", percent_encode_component("bad name!"));
     let (status, body) = http_get(server.port, &path);
     assert_eq!(status, 400, "GET {path} invalid client name must be 400 body: {body}");
-    panic!("pending: WS bad.name pre-open close (client-mcp.test.ts:269-284)");
+    // WS leg: ticket minted for bad.name, attach must still refuse
+    // pre-upgrade (400, never 101) — name validation precedes ticket
+    // consume + upgrade in client_mcp_attach (routes_misc.rs:12271-12276).
+    let ticket = mint_client_mcp_ticket(server.port, "bad.name");
+    let bad_ws = "/api/experimental/client-mcp?name=bad.name".to_string();
+    let (ws, status, line) = ws_try_connect_cm(server.port, &format!("{bad_ws}&ticket={ticket}"));
+    assert_eq!(status, 400, "WS bad.name must be 400 pre-open, got {line}");
+    drop(ws);
 }
 
 /// client-mcp.test.ts:286-314 — client replies to initialize with
@@ -1423,22 +1429,19 @@ fn client_mcp_initialize_rejected_closes_1011() {
 /// socket closes. Needs scoped WS attachment that is torn down by
 /// server shutdown (handlers/mcp.ts:174-204 forkScoped/runPtySocket).
 ///
-/// Round14 real body, STILL IGNORED. There is no graceful
-/// server-shutdown HTTP endpoint in Rust (grep: no shutdown route in
-/// main.rs/routes_misc.rs besides persistent-pty), and the candidate
-/// trigger from the round brief, POST
-/// /api/experimental/persistent-pty/shutdown (`persistent_shutdown`
-/// routes_misc.rs:6110), does NOT close client-MCP sockets — verified
-/// by probe 2026-12-12: 204, attached socket stays open (no frame
-/// within 3s). The only `close_all_client_mcp` caller is location
-/// reload (main.rs:224). A process-kill black-box leg would only pin
-/// "TCP dies with the process", not upstream's scoped graceful
-/// shutdown completing within 5s, so it is not used. FIRST FAILURE
-/// (verified): no close frame within 5s of persistent shutdown.
-/// Fix: wire a shutdown path (endpoint or scope teardown) to
-/// `close_all_client_mcp` and flip this test to that trigger.
+/// Round15 flipped active (src r14): `persistent_shutdown`
+/// (routes_misc.rs:6182-6183) now calls
+/// `close_all_client_mcp(CLIENT_MCP_CLOSE_SERVICE_RESTART=1012)`
+/// (pty_ws.rs:2462) before persisting PTY metas, so POST
+/// /api/experimental/persistent-pty/shutdown answers 204 and the
+/// attached socket receives a close frame. Verified vs current
+/// binary 2026-12-12 (`--ignored` run passed pre-flip). Adaptation:
+/// the trigger is Rust's persistent-pty shutdown endpoint (its
+/// closest graceful-shutdown path), not upstream's in-process scope
+/// teardown; upstream's `Scope.close` within-5s `Some` assertion
+/// (:343-344) has no HTTP equivalent, so the 5s bound here applies
+/// to receipt of the close frame.
 #[test]
-#[ignore = "pending: no graceful server-shutdown endpoint; POST /api/experimental/persistent-pty/shutdown verified 204 but leaves attached client-MCP socket open (probe: no frame in 3s), only close_all_client_mcp caller is reload main.rs:224; first failure: no close frame within 5s of shutdown; upstream client-mcp.test.ts:316-348"]
 fn client_mcp_server_shutdown_while_attached() {
     let server = start_server();
     let ticket = mint_client_mcp_ticket(server.port, "tui");
@@ -1450,7 +1453,8 @@ fn client_mcp_server_shutdown_while_attached() {
     assert_eq!(status, 204, "POST /api/experimental/persistent-pty/shutdown body: {body}");
 
     // Upstream: scope close completes within 5s, then socket closes.
-    // FIRST FAILURE today (see doc): shutdown never closes the socket.
+    // Rust: persistent_shutdown closes all client-MCP sockets (1012)
+    // before answering 204 (routes_misc.rs:6182-6183).
     let frame = ws_recv_frame_cm(&mut stream, Duration::from_secs(5));
     assert!(
         matches!(frame, Some((8, _))),
@@ -1678,44 +1682,111 @@ fn rpc_unknown_id_or_method_error_shape() {
     );
 }
 
-// ---- Ignored: upstream service-status.test.ts ----
+// ---- Active: service-status wired surface (upstream service-status.test.ts) ----
+//
+// Wired semantics (src/main.rs): the state starts as
+// `SharedServiceStatus::new()` (Starting, main.rs:1966); the listener
+// binds, then `service_status.ready()` flips starting->ready *before*
+// `axum::serve` (main.rs:2035-2038), and the `/api/info` handler maps
+// the snapshot through `info_status_for` (main.rs:115-133: 200 only in
+// Ready, body carries `version`/`pid`). So a fresh server observed
+// over a socket is already ready-at-bind: the only state HTTP can
+// observe here is Ready/200. HTTP cannot drive Starting, Failed, or
+// Stopping — no endpoint flips `fail`/`begin_stopping`, and the
+// 503/500 info branches are unreachable through this harness.
+//
+// The transition semantics themselves (starting only-from-start
+// ready/fail, sticky fail, beginStopping idempotent) are covered by
+// the 16 unit tests in `src/service_status.rs` (`mod tests`):
+//   starting->ready only from starting:
+//     moves_from_starting_to_ready, ready_fires_only_from_starting,
+//     begin_is_ready_alias
+//   sticky fail (fail only from starting; first error sticks):
+//     keeps_a_startup_failure_until_shutdown,
+//     fail_fires_only_from_starting_and_ready_stays_ready,
+//     first_failure_error_sticks, shared_handle_records_first_error
+//   beginStopping idempotent / stopping sticky:
+//     keeps_stopping_after_shutdown_begins,
+//     begin_stopping_from_every_state_except_stopped,
+//     begin_stopping_clears_recorded_error
+//   remaining lifecycle/wiring:
+//     complete_fires_only_from_stopping, stopped_is_terminal,
+//     defaults_and_initial_state, state_wire_tags_match_upstream,
+//     info_gate_and_status_for_every_state,
+//     shared_handle_clones_share_one_status
+// The three tests below replace the former ignored panic placeholders
+// `service_status_starting_to_ready`, `service_status_failure_is_sticky`,
+// and `service_status_stopping_is_sticky`; each asserts only the
+// observable ready-at-bind surface, not a transition driven over HTTP.
 
-/// service-status.test.ts:6-13 — Status.make() starts {type:"starting"};
-/// ready moves starting->ready. Pure in-process Effect Ref state
-/// machine (src/service-status.ts:18-29); Rust has no status module
-/// and no /api/info readiness gating. Proper home when implemented
-/// is a unit test beside the Rust status type, not this HTTP harness;
-/// kept here as the parity pointer.
+/// Formerly ignored `service_status_starting_to_ready`
+/// (service-status.test.ts:6-13): the starting->ready transition
+/// itself is unit-covered (see block above); over HTTP the observable
+/// end state on a fresh server is ready — `/api/info` 200 with
+/// non-empty `version` and a positive `pid`.
 #[test]
-#[ignore = "pending: no service-status module in src/ (grep: no starting/ready/failed/stopping type) and /api/info always 200, no readiness gating; first failure: no Status type to transition starting->ready; upstream service-status.test.ts:6-13; see docs/official-mcp-notes.md P1"]
-fn service_status_starting_to_ready() {
-    panic!(
-        "pending: implement service Status state machine starting->ready (service-status.test.ts:6-13, service-status.ts:26); Rust has no such type and /api/info is ungated 200"
+fn service_status_fresh_server_info_is_ready() {
+    let server = start_server();
+    let (status, body) = http_get(server.port, "/api/info");
+    assert_eq!(status, 200, "fresh server GET /api/info must be ready-at-bind body: {body}");
+    let version = extract_string_field(&body, "version");
+    assert!(!version.is_empty(), "ready /api/info version must be non-empty: {body}");
+    let pid = extract_int_field(&body, "pid");
+    assert!(pid > 0, "ready /api/info pid must be positive: {body}");
+}
+
+/// Formerly ignored `service_status_failure_is_sticky`
+/// (service-status.test.ts:15-23): sticky fail is unit-covered (see
+/// block above) and cannot be driven over HTTP, so this asserts only
+/// the black-box complement — a fresh server is not failed (no 500)
+/// and repeat `/api/info` reads stay stable 200 with the same
+/// `version`/`pid`.
+#[test]
+fn service_status_fresh_server_info_is_not_failed() {
+    let server = start_server();
+    let (first_status, first_body) = http_get(server.port, "/api/info");
+    assert_eq!(
+        first_status, 200,
+        "fresh server GET /api/info must not be failed (500) body: {first_body}"
+    );
+    let version = extract_string_field(&first_body, "version");
+    assert!(!version.is_empty(), "ready /api/info version must be non-empty: {first_body}");
+    let pid = extract_int_field(&first_body, "pid");
+    assert!(pid > 0, "ready /api/info pid must be positive: {first_body}");
+
+    let (second_status, second_body) = http_get(server.port, "/api/info");
+    assert_eq!(second_status, 200, "repeat GET /api/info must stay ready body: {second_body}");
+    assert_eq!(
+        extract_string_field(&second_body, "version"),
+        version,
+        "repeat /api/info version must be stable: {second_body}"
+    );
+    assert_eq!(
+        extract_int_field(&second_body, "pid"),
+        pid,
+        "repeat /api/info pid must be stable: {second_body}"
     );
 }
 
-/// service-status.test.ts:15-23 — fail from starting sticks:
-/// ready after fail is a no-op and a second fail is a no-op, final
-/// {type:"failed"} (service-status.ts:26-27 both transitions only
-/// fire from "starting"). Same missing Rust module as above.
+/// Formerly ignored `service_status_stopping_is_sticky`
+/// (service-status.test.ts:25-34): idempotent beginStopping is
+/// unit-covered (see block above) and cannot be driven over HTTP, so
+/// this asserts only the black-box complement — a fresh server is
+/// not stopping (no 503) and repeat `/api/info` reads stay 200.
 #[test]
-#[ignore = "pending: no service-status module in src/ (grep: no starting/ready/failed/stopping type); first failure: no Status.fail/ready transitions exist to stick at failed; upstream service-status.test.ts:15-23; see docs/official-mcp-notes.md P1"]
-fn service_status_failure_is_sticky() {
-    panic!(
-        "pending: implement service Status fail-sticky semantics (ready/fail no-op after failed) (service-status.test.ts:15-23); Rust has no such type"
-    );
-}
+fn service_status_fresh_server_info_is_not_stopping() {
+    let server = start_server();
+    let (status, body) = http_get(server.port, "/api/info");
+    assert_eq!(status, 200, "fresh server GET /api/info must not be stopping (503) body: {body}");
+    let version = extract_string_field(&body, "version");
+    assert!(!version.is_empty(), "ready /api/info version must be non-empty: {body}");
+    let pid = extract_int_field(&body, "pid");
+    assert!(pid > 0, "ready /api/info pid must be positive: {body}");
 
-/// service-status.test.ts:25-34 — beginStopping moves to
-/// {type:"stopping"} and is idempotent (service-status.ts:20-22).
-/// On shutdown upstream also clears the app and closes connections
-/// (process.ts:113-118) and /api/info reports 503 service_stopping
-/// while stopping (process.ts:267-297); Rust has no equivalent.
-#[test]
-#[ignore = "pending: no service-status module in src/ and no 503 service_stopping gating on /api/info (always 200); first failure: no beginStopping/stopping state exists; upstream service-status.test.ts:25-34; see docs/official-mcp-notes.md P1"]
-fn service_status_stopping_is_sticky() {
-    panic!(
-        "pending: implement service Status beginStopping idempotent stopping state (service-status.test.ts:25-34); Rust has no such type or shutdown gating"
+    let (second_status, second_body) = http_get(server.port, "/api/info");
+    assert_eq!(
+        second_status, 200,
+        "repeat GET /api/info must stay ready (not stopping) body: {second_body}"
     );
 }
 

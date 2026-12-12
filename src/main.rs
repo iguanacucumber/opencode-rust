@@ -7,6 +7,7 @@ mod machine;
 mod machine_workspace;
 mod mcp_runtime;
 mod oauth_callback;
+mod options;
 mod pairing;
 mod providers;
 mod pty_ws;
@@ -222,6 +223,7 @@ async fn location(
 
 async fn location_reload(State(_s): State<AppState>) -> impl IntoResponse {
     crate::pty_ws::close_all_client_mcp(crate::pty_ws::CLIENT_MCP_CLOSE_SERVICE_RESTART);
+    crate::pty_ws::close_all_pty_sockets(1012);
     StatusCode::NO_CONTENT
 }
 
@@ -1854,17 +1856,31 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    let port: u16 = std::env::var("OPENCODE_RUST_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .or_else(|| {
-            args.iter()
-                .position(|a| a == "--port")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|v| v.parse().ok())
-        })
-        .unwrap_or(4096);
-    let host = std::env::var("OPENCODE_RUST_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    // Precedence preserved: OPENCODE_RUST_PORT > --port > default. A
+    // supplied-but-invalid value in the selected source is fatal
+    // (exit 2 before bind) instead of the old silent fallback to 4096;
+    // see options::decode_options (upstream options.test.ts port range).
+    let env_port = std::env::var("OPENCODE_RUST_PORT").ok();
+    let arg_port = args.iter().position(|a| a == "--port").map(|i| args.get(i + 1).map(String::as_str));
+    let port_str = match (env_port.as_deref(), arg_port) {
+        (Some(v), _) => Some(v),
+        (None, Some(Some(v))) => Some(v),
+        (None, Some(None)) => {
+            eprintln!("opencode-rust: invalid port: --port requires a value in 1..=65535");
+            std::process::exit(2);
+        }
+        (None, None) => None,
+    };
+    let env_host = std::env::var("OPENCODE_RUST_HOST").ok();
+    let server_options = match options::decode_options(port_str, env_host.as_deref()) {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("opencode-rust: {e}");
+            std::process::exit(2);
+        }
+    };
+    let port = server_options.port;
+    let host = server_options.host;
     let directory = std::env::var("OPENCODE_RUST_DIRECTORY").unwrap_or_else(|_| {
         std::env::current_dir()
             .map(|p| p.display().to_string())
@@ -1894,7 +1910,10 @@ async fn main() -> anyhow::Result<()> {
                 if let Some(d) = e.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()) {
                     if !std::path::Path::new(&d).is_absolute() {
                         if let Some(obj) = e.as_object_mut() {
-                            obj.insert("directory".to_string(), json!(std::path::Path::new(&directory).join(&d).display().to_string()));
+                            obj.insert(
+                                "directory".to_string(),
+                                json!(std::path::Path::new(&directory).join(&d).display().to_string()),
+                            );
                         }
                     }
                 }

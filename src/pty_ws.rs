@@ -413,6 +413,65 @@ fn output_frame(bytes: &[u8]) -> Message {
     }
 }
 
+/// Close code sent to live ordinary PTY sockets on location reload
+/// (mirrors `CLIENT_MCP_CLOSE_SERVICE_RESTART` for client-MCP sockets:
+/// the client reconnects and re-attaches to the fresh location).
+pub const PTY_CLOSE_LOCATION_RELOAD: u16 = 1012;
+
+static PTY_SOCKETS: std::sync::LazyLock<Mutex<HashMap<u64, mpsc::UnboundedSender<u16>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static PTY_SOCKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn register_pty_socket(sender: mpsc::UnboundedSender<u16>) -> u64 {
+    let id = PTY_SOCKET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    lock(&*PTY_SOCKETS).insert(id, sender);
+    id
+}
+
+fn unregister_pty_socket(id: u64) {
+    lock(&*PTY_SOCKETS).remove(&id);
+}
+
+/// Number of live ordinary PTY sockets currently registered (one per
+/// running [`ws_handler`]).
+#[must_use]
+pub fn pty_socket_count() -> usize {
+    lock(&*PTY_SOCKETS).len()
+}
+
+/// Signal every live ordinary PTY socket to close with `code` and return
+/// how many sockets were signalled. Synchronous and non-blocking: the
+/// per-socket channel is unbounded, so queueing a close never waits on
+/// the receiving handler (which owns the WebSocket and sends the actual
+/// `Close` frame with `code`). Sockets whose handler has already gone
+/// away are skipped (not counted) and are removed from the registry by
+/// the handler itself on exit, so this never clears the registry.
+///
+/// The reload route is expected to call
+/// `close_all_pty_sockets(PTY_CLOSE_LOCATION_RELOAD)` (1012) so a
+/// client reconnects and re-attaches to the fresh location.
+pub fn close_all_pty_sockets(code: u16) -> usize {
+    let senders: Vec<mpsc::UnboundedSender<u16>> = lock(&*PTY_SOCKETS).values().cloned().collect();
+    let mut signalled = 0usize;
+    for sender in &senders {
+        if sender.send(code).is_ok() {
+            signalled += 1;
+        }
+    }
+    signalled
+}
+
+fn pty_close_frame(code: u16) -> Message {
+    let reason = match code {
+        PTY_CLOSE_LOCATION_RELOAD => "location reload",
+        _ => "closing",
+    };
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
 /// Run one stdio shell over an established WebSocket until either side
 /// ends.
 ///
@@ -425,8 +484,14 @@ fn output_frame(bytes: &[u8]) -> Message {
 /// loop ends, a close frame is attempted, and the child is killed and
 /// reaped. If the spawn itself fails, a diagnostic text frame and a
 /// close frame are sent instead (the socket is already upgraded, so no
-/// HTTP status is possible at this point).
+/// HTTP status is possible at this point). The socket is registered in
+/// the live-socket registry for its whole lifetime
+/// ([`close_all_pty_sockets`] / [`pty_socket_count`]) and unregistered
+/// on exit; a registry close request (e.g. location reload, 1012)
+/// closes it with that code.
 pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
+    let socket_id = register_pty_socket(close_tx);
     let mut child = match spawn_terminal(&cmd, &cwd, 80, 24) {
         Ok(tc) => tc.child,
         Err(err) => {
@@ -435,12 +500,14 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
                 .send(Message::Text(format!("pty_ws: failed to spawn shell: {err}\n").into()))
                 .await;
             let _ = ws.send(Message::Close(None)).await;
+            unregister_pty_socket(socket_id);
             return;
         }
     };
 
     let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
         let _ = ws.send(Message::Close(None)).await;
+        unregister_pty_socket(socket_id);
         kill_and_wait(&mut child);
         return;
     };
@@ -454,9 +521,17 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
     spawn_stdin_writer(stdin, input_rx);
 
     let mut last_size = TerminalSize::default();
+    let mut sent_close_frame = false;
     loop {
         tokio::select! {
             biased;
+            close_code = close_rx.recv() => {
+                if let Some(code) = close_code {
+                    let _ = ws.send(pty_close_frame(code)).await;
+                    sent_close_frame = true;
+                }
+                break;
+            }
             message = ws.next() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
@@ -500,8 +575,11 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
         }
     }
 
+    unregister_pty_socket(socket_id);
     tracing::debug!("pty_ws: closing stdio shell cols={} rows={}", last_size.cols, last_size.rows);
-    let _ = ws.send(Message::Close(None)).await;
+    if !sent_close_frame {
+        let _ = ws.send(Message::Close(None)).await;
+    }
     drop(input_tx);
     // Kill + reap off the async runtime: wait() blocks until the child
     // is reaped (prompt after SIGKILL, barring an uninterruptible sleep).
@@ -2827,5 +2905,49 @@ mod client_mcp_lifecycle_tests {
         assert_eq!(close_all_client_mcp(1012), before, "dead receiver is skipped");
         unregister_client_mcp_socket(id3);
         assert_eq!(client_mcp_socket_count(), before);
+    }
+}
+
+#[cfg(test)]
+mod pty_socket_registry_tests {
+    use super::*;
+
+    #[test]
+    fn registry_close_all_signals_registered_sockets_and_count_tracks() {
+        // Single registry-touching test in this module, so exact
+        // counts hold against the global registry baseline.
+        let before = pty_socket_count();
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<u16>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<u16>();
+        let id1 = register_pty_socket(tx1);
+        let id2 = register_pty_socket(tx2);
+        assert_eq!(pty_socket_count(), before + 2);
+
+        assert_eq!(PTY_CLOSE_LOCATION_RELOAD, 1012);
+        let signalled = close_all_pty_sockets(PTY_CLOSE_LOCATION_RELOAD);
+        assert!(signalled >= 2, "every live socket is signalled, got {signalled}");
+        assert_eq!(rx1.try_recv(), Ok(1012), "first socket got the reload close code");
+        assert_eq!(rx2.try_recv(), Ok(1012), "second socket got the reload close code");
+
+        // The handler sends this frame on a registry close request.
+        match pty_close_frame(PTY_CLOSE_LOCATION_RELOAD) {
+            Message::Close(Some(frame)) => assert_eq!(frame.code, 1012),
+            _ => panic!("expected Close frame with code 1012"),
+        }
+
+        unregister_pty_socket(id1);
+        assert_eq!(pty_socket_count(), before + 1, "unregister removes exactly one");
+        unregister_pty_socket(id2);
+        assert_eq!(pty_socket_count(), before);
+        assert_eq!(close_all_pty_sockets(1012), before, "nothing left of ours to signal");
+
+        // A sender whose receiver is gone is not counted as signalled.
+        let (tx3, rx3) = mpsc::unbounded_channel::<u16>();
+        let id3 = register_pty_socket(tx3);
+        drop(rx3);
+        assert_eq!(close_all_pty_sockets(1012), before, "dead receiver is skipped");
+        unregister_pty_socket(id3);
+        assert_eq!(pty_socket_count(), before);
     }
 }
