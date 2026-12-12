@@ -36,8 +36,8 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-12. Suites port upstr
 | official_providers | 7 | 0 | 1 |
 | official_pty | 10 | 0 | 26 |
 | official_security | 11 | 0 | 5 |
-| official_session2 | 15 | 0 | 13 |
 | official_session | 10 | 0 | 0 |
+| official_session2 | 15 | 0 | 13 |
 | **Total** | **88** | **0** | **98** |
 <!-- OFFICIAL-TESTS:END -->
 
