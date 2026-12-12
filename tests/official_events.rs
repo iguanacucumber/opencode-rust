@@ -1,0 +1,940 @@
+//! Std-only black-box port of the upstream event / generate / media /
+//! voice server tests (`packages/server/test/`), against the spawned
+//! `opencode-rust` binary on port 14216. No external crates.
+//!
+//! Class A (runnable): behavior the binary already implements — SSE
+//! content-type/headers, `data: ...\n\n` framing with the V2 envelope,
+//! fan-out to multiple subscribers, voice-models envelope.
+//!
+//! Class B (`#[ignore]`): upstream behavior with no Rust counterpart yet
+//! (real generation, media/blob stores, voice transports, internal
+//! EventFeed semantics). Bodies state the upstream expectation; reasons
+//! cite the upstream file. They must not be weakened into fake passes.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PORT: u16 = 14216;
+const HOST: &str = "127.0.0.1";
+
+/// Serializes tests in this binary (fixed `PORT` for every server).
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct Server {
+    child: Child,
+    port: u16,
+    directory: PathBuf,
+    db_path: PathBuf,
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for suffix in ["", "-wal", "-shm"] {
+            let path = PathBuf::from(format!("{}{}", self.db_path.display(), suffix));
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{nanos}-{counter}", std::process::id())
+}
+
+fn start_server() -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-events-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-events-{suffix}.db"));
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
+    cmd.env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        // No provider keys: generate/text-no-key expectations need this.
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("OPENCODE_API_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = cmd.spawn().expect("spawn opencode-rust binary");
+
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+impl Server {
+    fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => panic!("opencode-rust exited early with {status}"),
+                Ok(None) => {}
+                Err(err) => panic!("failed to poll opencode-rust child: {err}"),
+            }
+            if let Ok(resp) = try_request(self.port, "GET", "/api/info", None, &[]) {
+                if resp.status == 200 {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!("opencode-rust did not answer GET /api/info within 5s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+// --- plain HTTP ---
+
+#[derive(Debug)]
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v.as_str()))
+    }
+}
+
+fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Response {
+    http_request_with_headers(port, method, path, body, &[])
+}
+
+fn http_request_with_headers(port: u16, method: &str, path: &str, body: Option<&str>, headers: &[(&str, &str)]) -> Response {
+    try_request(port, method, path, body, headers).unwrap_or_else(|err| panic!("{method} {path} failed: {err}"))
+}
+
+fn post_json(port: u16, path: &str, body: &str) -> Response {
+    http_request(port, "POST", path, Some(body))
+}
+
+fn try_request(port: u16, method: &str, path: &str, body: Option<&str>, headers: &[(&str, &str)]) -> std::io::Result<Response> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let payload = body.unwrap_or("");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: application/json\r\nConnection: close\r\n");
+    let caller_has_ct = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    if body.is_some() && !caller_has_ct {
+        request.push_str("Content-Type: application/json\r\n");
+    }
+    for (k, v) in headers {
+        request.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if body.is_some() {
+        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+
+    stream.write_all(request.as_bytes())?;
+    let raw = read_response(&mut stream)?;
+    parse_response(&raw)
+}
+
+fn read_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if response_complete(&raw) {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && !raw.is_empty() => {
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(raw)
+}
+
+fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, 4));
+    }
+    raw.windows(2).position(|w| w == b"\n\n").map(|pos| (pos, 2))
+}
+
+fn header_value(headers: &str, name: &str) -> Option<String> {
+    headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(name) {
+            Some(value.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn is_chunked(headers: &str) -> bool {
+    header_value(headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+}
+
+fn content_length(headers: &str) -> Option<usize> {
+    header_value(headers, "content-length")?.parse().ok()
+}
+
+fn response_complete(raw: &[u8]) -> bool {
+    let Some((header_end, sep_len)) = find_header_end(raw) else {
+        return false;
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let body = &raw[header_end + sep_len..];
+    if is_chunked(&headers) {
+        return decode_chunked(body).is_some();
+    }
+    match content_length(&headers) {
+        Some(len) => body.len() >= len,
+        None => false,
+    }
+}
+
+fn parse_response(raw: &[u8]) -> std::io::Result<Response> {
+    let invalid = || std::io::Error::new(ErrorKind::InvalidData, "malformed HTTP response (no header terminator or status)");
+    let (header_end, sep_len) = find_header_end(raw).ok_or_else(invalid)?;
+    let headers_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut lines = headers_text.lines();
+    let status_line = lines.next().ok_or_else(invalid)?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(invalid)?;
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .collect();
+
+    let body = &raw[header_end + sep_len..];
+    let decoded: Vec<u8> = if is_chunked(&headers_text) {
+        decode_chunked(body).unwrap_or_else(|| body.to_vec())
+    } else if let Some(len) = content_length(&headers_text) {
+        body[..body.len().min(len)].to_vec()
+    } else {
+        body.to_vec()
+    };
+    Ok(Response {
+        status,
+        headers,
+        body: String::from_utf8_lossy(&decoded).into_owned(),
+    })
+}
+
+/// Decodes a complete chunked body; `None` while the terminating chunk is incomplete.
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let line_end = body[pos..].iter().position(|&b| b == b'\n')? + pos;
+        let line = String::from_utf8_lossy(&body[pos..line_end]);
+        let size_str = line.trim().split(';').next()?.trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        pos = line_end + 1;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = pos.checked_add(size)?;
+        if body.len() < end {
+            return None;
+        }
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+// --- SSE client (chunked, frame = up to `\n\n`) ---
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Decodes every complete chunk available so far (prefix-stable: a chunk
+/// once complete never changes when more bytes arrive).
+fn decode_chunked_prefix(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel) = body[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let line = String::from_utf8_lossy(&body[pos..pos + rel]).into_owned();
+        let size_str = line.trim().split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_str, 16) else {
+            break;
+        };
+        pos += rel + 1;
+        if size == 0 {
+            break;
+        }
+        if body.len() < pos + size {
+            break;
+        }
+        out.extend_from_slice(&body[pos..pos + size]);
+        pos += size;
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+struct SseConn {
+    stream: TcpStream,
+    chunk_raw: Vec<u8>,
+    decoded: Vec<u8>,
+    frame_pos: usize,
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+impl SseConn {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find_map(|(k, v)| k.eq_ignore_ascii_case(name).then_some(v.as_str()))
+    }
+
+    fn try_extract_frame(&mut self) -> Option<String> {
+        self.decoded = decode_chunked_prefix(&self.chunk_raw);
+        let hay = &self.decoded[self.frame_pos..];
+        let rel = find_subslice(hay, b"\n\n")?;
+        let start = self.frame_pos;
+        let end = start + rel;
+        let frame = String::from_utf8_lossy(&self.decoded[start..end]).into_owned();
+        self.frame_pos = end + 2;
+        Some(frame)
+    }
+
+    fn try_read_frame(&mut self, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 8192];
+        loop {
+            if let Some(frame) = self.try_extract_frame() {
+                return Some(frame);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match self.stream.read(&mut buf) {
+                Ok(0) => return self.try_extract_frame(),
+                Ok(n) => self.chunk_raw.extend_from_slice(&buf[..n]),
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(err) => panic!("SSE read failed: {err}"),
+            }
+        }
+    }
+
+    fn read_frame(&mut self, timeout: Duration) -> String {
+        self.try_read_frame(timeout).unwrap_or_else(|| {
+            panic!(
+                "timed out waiting for SSE frame; decoded so far: {}",
+                String::from_utf8_lossy(&self.decoded)
+            )
+        })
+    }
+}
+
+fn connect_sse(port: u16, path: &str) -> SseConn {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("connect SSE");
+    stream.set_read_timeout(Some(Duration::from_millis(100))).expect("set read timeout");
+    stream.set_write_timeout(Some(Duration::from_secs(5))).expect("set write timeout");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: text/event-stream\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("send SSE request");
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (header_end, sep_len) = loop {
+        if let Some(found) = find_header_end(&raw) {
+            break found;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for SSE response headers for {path}");
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => panic!("SSE connection closed before response headers for {path}"),
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(err) => panic!("SSE header read failed: {err}"),
+        }
+    };
+    let headers_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut lines = headers_text.lines();
+    let status_line = lines.next().unwrap_or_default();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("malformed SSE status line: {status_line:?}"));
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .collect();
+    let chunk_raw = raw[header_end + sep_len..].to_vec();
+    SseConn {
+        stream,
+        chunk_raw,
+        decoded: Vec::new(),
+        frame_pos: 0,
+        status,
+        headers,
+    }
+}
+
+// --- body field helpers (no JSON parser in std) ---
+
+fn assert_contains(body: &str, needle: &str, context: &str) {
+    assert!(body.contains(needle), "{context}: expected {needle:?} in body: {body}");
+}
+
+/// Value of the string field introduced by `marker` (e.g. `"\"id\":\""`).
+fn field_str(body: &str, marker: &str) -> String {
+    let start = body
+        .find(marker)
+        .unwrap_or_else(|| panic!("marker {marker:?} not found in body: {body}"))
+        + marker.len();
+    let rest = &body[start..];
+    let end = rest
+        .find('"')
+        .unwrap_or_else(|| panic!("unterminated field after {marker:?} in body: {body}"));
+    rest[..end].to_string()
+}
+
+fn create_session(port: u16) -> String {
+    let resp = post_json(port, "/api/session", "{}");
+    assert_eq!(resp.status, 200, "POST /api/session body: {}", resp.body);
+    field_str(&resp.body, "\"id\":\"")
+}
+
+// ================= Class A: runnable =================
+
+/// Upstream `handlers/event.ts` serves `contentType: "text/event-stream"`
+/// with `Cache-Control: no-cache`; first frame is `event-feed` framing.
+#[test]
+fn event_sse_content_type() {
+    let server = start_server();
+    let conn = connect_sse(server.port, "/api/event");
+    assert_eq!(conn.status, 200, "GET /api/event status");
+    let ct = conn.header("content-type").unwrap_or("");
+    assert!(
+        ct.contains("text/event-stream"),
+        "content-type must be text/event-stream, got {ct:?}"
+    );
+    let cc = conn.header("cache-control").unwrap_or("");
+    assert!(cc.contains("no-cache"), "cache-control must contain no-cache, got {cc:?}");
+}
+
+/// Upstream `event-feed.test.ts`: `frame(payload) == "data: {json}\n\n"`.
+/// Black-box: trigger a real `session.created` publish and check the
+/// exact framing plus the V2 envelope core (events.rs design contract).
+#[test]
+fn event_sse_triggered_frame_framing_and_envelope() {
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event");
+    let session_id = create_session(server.port);
+
+    // skip initial server.connected seed frame(s)
+    let mut frame = conn.read_frame(Duration::from_secs(5));
+    while !frame.contains("session.created") {
+        frame = conn.read_frame(Duration::from_secs(5));
+    }
+    assert!(frame.starts_with("data: "), "frame must start with `data: `, got: {frame}");
+    let json = &frame["data: ".len()..];
+    assert_contains(json, "\"id\":\"evt_", "envelope id prefix");
+    assert_contains(json, "\"created\":", "envelope created");
+    assert_contains(json, "\"type\":\"session.created\"", "envelope type");
+    assert_contains(
+        json,
+        &format!("\"sessionID\":\"{session_id}\""),
+        "envelope data.sessionID matches created session",
+    );
+}
+
+/// Upstream `event-feed.test.ts`: one publish reaches every subscriber.
+/// (Encode-once counting is internal; see ignored counterpart.)
+#[test]
+fn event_sse_delivers_to_multiple_subscribers() {
+    let server = start_server();
+    let mut first = connect_sse(server.port, "/api/event");
+    let mut second = connect_sse(server.port, "/api/event");
+    let session_id = create_session(server.port);
+
+    let mut frame_a = first.read_frame(Duration::from_secs(5));
+    while !frame_a.contains("session.created") { frame_a = first.read_frame(Duration::from_secs(5)); }
+    let mut frame_b = second.read_frame(Duration::from_secs(5));
+    while !frame_b.contains("session.created") { frame_b = second.read_frame(Duration::from_secs(5)); }
+    for frame in [&frame_a, &frame_b] {
+        assert_contains(frame, "\"type\":\"session.created\"", "both subscribers get session.created");
+        assert_eq!(field_str(frame, "\"sessionID\":\""), session_id);
+    }
+}
+
+/// Upstream `voice.test.ts` envelope: `GET .../voice/models` -> 200 with
+/// a `data` wrapper. Exact catalog shape is Class B (stubbed upstream).
+#[test]
+fn voice_models_envelope_200() {
+    let server = start_server();
+    let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(resp.status, 200, "voice models body: {}", resp.body);
+    let ct = resp.header("content-type").unwrap_or("");
+    assert!(ct.contains("application/json"), "voice models content-type JSON, got {ct:?}");
+    assert_contains(&resp.body, "\"data\"", "voice models data wrapper");
+}
+
+// ================= Class B: pending (ignored) =================
+
+/// Upstream `handlers/event.ts:18-24`: first frame is `server.connected`
+/// with `data.stream`. Rust stream seeds nothing yet (main.rs wiring;
+/// events.rs `connected_envelope` helper exists and is unit-tested).
+#[test]
+fn event_initial_server_connected_frame() {
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event");
+    let frame = conn.read_frame(Duration::from_secs(3));
+    assert_contains(&frame, "\"type\":\"server.connected\"", "initial frame type");
+    assert!(
+        !field_str(&frame, "\"stream\":\"").is_empty(),
+        "initial frame data.stream non-empty"
+    );
+}
+
+#[test]
+#[ignore = "pending: EventFeed encode-once counter is internal (encodes==1), not black-box observable; upstream event-feed.test.ts"]
+fn event_encode_once_per_publish() {
+    todo!("pending: internal EventFeed encode-once semantics; upstream event-feed.test.ts")
+}
+
+/// Upstream `event-feed.test.ts` filtered subscribers + `handlers/event.ts`
+/// `ctx.query.types`: only requested types (plus initial frame) are sent.
+#[test]
+#[ignore = "pending: /api/event ignores ?types= filter; upstream event-feed.test.ts + handlers/event.ts"]
+fn event_types_filter() {
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event?types=credential.switched");
+    let _ = create_session(server.port);
+    assert!(
+        conn.try_read_frame(Duration::from_millis(600)).is_none(),
+        "filtered subscriber must not receive session.created"
+    );
+}
+
+#[test]
+#[ignore = "pending: subscriber lag-overflow isolation absent (broadcast Lagged maps to bare {} in main.rs); upstream event-feed.test.ts"]
+fn event_lag_overflow_fails_only_slow_subscriber() {
+    todo!("pending: per-subscriber overflow failure; upstream event-feed.test.ts")
+}
+
+/// Upstream `event-feed.test.ts` global credential events reach public
+/// subscribers. Rust credential routes publish nothing on the bus.
+#[test]
+#[ignore = "pending: credential switch publishes no bus event; upstream event-feed.test.ts"]
+fn event_global_credential_event_delivered() {
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event");
+    let resp = post_json(
+        server.port,
+        "/api/credential",
+        r#"{"integrationID":"openai","value":"sk-test","activate":true}"#,
+    );
+    assert_eq!(resp.status, 200, "credential create body: {}", resp.body);
+    let frame = conn.read_frame(Duration::from_secs(3));
+    assert_contains(&frame, "credential.switched", "public subscriber gets credential.switched");
+}
+
+#[test]
+#[ignore = "pending: internal-event capacity filtering is EventFeed-internal with no HTTP trigger; upstream event-feed.test.ts"]
+fn event_internal_events_do_not_consume_capacity() {
+    todo!("pending: internal events filtered before subscriber capacity; upstream event-feed.test.ts")
+}
+
+#[test]
+#[ignore = "pending: no HTTP trigger injects an unencodable event, and disconnect-on-encode-failure is absent; upstream event-feed.test.ts"]
+fn event_encoding_failure_disconnects_then_recovers() {
+    todo!("pending: encoding-failure disconnect/recovery; upstream event-feed.test.ts")
+}
+
+/// Upstream `event-feed.test.ts` live test: each stream gets its own ID
+/// (`data.stream` on the initial frame). Extension-failure isolation has
+/// no black-box trigger and is covered by the todo tests above.
+#[test]
+#[ignore = "pending: stream IDs only exist on the absent initial server.connected frame; upstream event-feed.test.ts + handlers/event.ts"]
+fn event_stream_ids_are_unique_per_connection() {
+    let server = start_server();
+    let mut first = connect_sse(server.port, "/api/event");
+    let mut second = connect_sse(server.port, "/api/event");
+    let frame_a = first.read_frame(Duration::from_secs(3));
+    let frame_b = second.read_frame(Duration::from_secs(3));
+    let stream_a = field_str(&frame_a, "\"stream\":\"");
+    let stream_b = field_str(&frame_b, "\"stream\":\"");
+    assert!(!stream_a.is_empty() && !stream_b.is_empty(), "stream IDs non-empty");
+    assert_ne!(stream_a, stream_b, "each stream gets its own ID");
+}
+
+/// Upstream `sse-failure.test.ts`: mid-stream failure is encoded as the
+/// reserved `event: effect/http-api/stream/failure`; no session-log
+/// stream route exists in Rust yet (fallback HTML).
+#[test]
+#[ignore = "pending: no session log SSE route / failure event encoding; upstream sse-failure.test.ts"]
+fn session_log_failure_uses_reserved_failure_event() {
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/experimental/session/ses_test/log");
+    let ct = conn.header("content-type").unwrap_or("");
+    assert!(ct.contains("text/event-stream"), "log content-type text/event-stream, got {ct:?}");
+    let mut joined = String::new();
+    for _ in 0..10 {
+        match conn.try_read_frame(Duration::from_millis(300)) {
+            Some(frame) => joined.push_str(&frame),
+            None => break,
+        }
+    }
+    assert_contains(&joined, "event: effect/http-api/stream/failure", "reserved SSE failure event");
+}
+
+#[test]
+#[ignore = "pending: generated Effect client does not exist in Rust (stream defect propagation is client-internal); upstream sse-failure.test.ts"]
+fn session_log_failure_propagates_to_client() {
+    todo!("pending: generated client fails stream with server defect; upstream sse-failure.test.ts")
+}
+
+/// Upstream `generate.test.ts` text shape: 200 `{data:{text}}`. Rust
+/// `generate_stub` returns a bare fake payload — real generation absent.
+#[test]
+#[ignore = "pending: real text generation absent (routes_misc generate_stub); upstream generate.test.ts"]
+fn generate_text_returns_data_text_envelope() {
+    let server = start_server();
+    let resp = post_json(server.port, "/api/experimental/generate/text", r#"{"prompt":"hello"}"#);
+    assert_eq!(resp.status, 200, "generate/text body: {}", resp.body);
+    assert_contains(&resp.body, "\"data\"", "generate/text data wrapper");
+    assert_contains(&resp.body, "\"text\"", "generate/text data.text");
+}
+
+/// Upstream real path (`packages/core/src/generate.ts` runText +
+/// `handlers/generate.ts` mapping): no model and no provider key ->
+/// `Generate.UnavailableError` -> 503 `ServiceUnavailableError` `_tag`.
+#[test]
+#[ignore = "pending: real text generation absent (routes_misc generate_stub); upstream generate.test.ts/generate.ts"]
+fn generate_text_no_model_no_key_503_service_unavailable() {
+    let server = start_server();
+    let resp = post_json(server.port, "/api/experimental/generate/text", r#"{"prompt":"hello"}"#);
+    assert_eq!(resp.status, 503, "generate/text no-key body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"ServiceUnavailableError\"", "no-key error tag");
+}
+
+/// Upstream `generate.test.ts`: unknown image/decision models -> 404
+/// `{_tag: "ModelNotFoundError"}` (protocol errors.ts httpApiStatus 404).
+#[test]
+#[ignore = "pending: model resolution absent (routes_misc generate_stub returns 200); upstream generate.test.ts"]
+fn generate_unknown_image_and_decisions_models_404() {
+    let server = start_server();
+    let cases: [(&str, &str); 2] = [
+        (
+            "/api/experimental/generate/image",
+            r#"{"model":{"providerID":"nowhere","id":"nothing"},"prompt":"a red square"}"#,
+        ),
+        (
+            "/api/experimental/generate/decisions",
+            r#"{"model":{"providerID":"nowhere","id":"nothing"},"input":[{"type":"text","text":"I was charged twice."}],"questions":[{"type":"predicate","name":"refund","instructions":"Is this a refund request?"}]}"#,
+        ),
+    ];
+    for (path, body) in cases {
+        let resp = post_json(server.port, path, body);
+        assert_eq!(resp.status, 404, "{path} body: {}", resp.body);
+        assert_contains(&resp.body, "\"_tag\":\"ModelNotFoundError\"", "unknown model tag");
+    }
+}
+
+/// Upstream `generate.test.ts` + `handlers/generate.ts`: duplicate
+/// decision question names -> 400 before any model resolution.
+#[test]
+#[ignore = "pending: duplicate-question validation absent (routes_misc generate_stub); upstream generate.test.ts"]
+fn generate_decisions_duplicate_question_names_400() {
+    let server = start_server();
+    let resp = post_json(
+        server.port,
+        "/api/experimental/generate/decisions",
+        r#"{"model":{"providerID":"nowhere","id":"nothing"},"input":[],"questions":[{"type":"predicate","name":"refund","instructions":"Is this a refund request?"},{"type":"predicate","name":"refund","instructions":"Is this a refund request?"}]}"#,
+    );
+    assert_eq!(resp.status, 400, "duplicate questions body: {}", resp.body);
+}
+
+/// Upstream `video-generate.test.ts` (condensed): background job
+/// lifecycle, blob Range/ETag serving, unknown video 404.
+#[test]
+#[ignore = "pending: video generation jobs and blob store absent; upstream video-generate.test.ts"]
+fn video_generate_lifecycle_and_blob_range() {
+    let server = start_server();
+    let started = post_json(
+        server.port,
+        "/api/experimental/generate/video",
+        r#"{"model":{"providerID":"test","id":"video"},"prompt":"a cat"}"#,
+    );
+    assert_eq!(started.status, 200, "video start body: {}", started.body);
+    let job_id = field_str(&started.body, "\"id\":\"");
+    assert!(job_id.starts_with("video_"), "job id prefix video_, got {job_id}");
+    assert_contains(&started.body, "\"status\":\"running\"", "job starts running");
+
+    let job_path = format!("/api/experimental/generate/video/{job_id}");
+    let mut completed_body = String::new();
+    for _ in 0..50 {
+        let resp = http_request(server.port, "GET", &job_path, None);
+        completed_body = resp.body;
+        if completed_body.contains("\"completed\"") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_contains(&completed_body, "\"status\":\"completed\"", "job completes");
+
+    let blob_start = completed_body
+        .find("\"blob_")
+        .unwrap_or_else(|| panic!("blob id not in completed body: {completed_body}"));
+    let blob_rest = &completed_body[blob_start + 1..];
+    let blob_id = &blob_rest[..blob_rest.find('"').expect("blob id terminated")];
+
+    let content_path = format!("/api/experimental/blob/{blob_id}/content");
+    let full = http_request(server.port, "GET", &content_path, None);
+    assert_eq!(full.status, 200, "blob content body: {}", full.body);
+    let ct = full.header("content-type").unwrap_or("");
+    assert!(ct.contains("video/mp4"), "blob content-type video/mp4, got {ct:?}");
+    assert_eq!(full.header("etag").unwrap_or(""), format!("\"{blob_id}\""), "blob etag");
+
+    let slice = http_request_with_headers(server.port, "GET", &content_path, None, &[("Range", "bytes=2-5")]);
+    assert_eq!(slice.status, 206, "range slice status");
+    assert_contains(slice.header("content-range").unwrap_or(""), "bytes 2-5/20", "range content-range");
+
+    let unknown = format!("/api/experimental/generate/video/video_{}{}", "0".repeat(12), "A".repeat(14));
+    let missing = http_request(server.port, "GET", &unknown, None);
+    assert_eq!(missing.status, 404, "unknown video job body: {}", missing.body);
+}
+
+/// Upstream `video-generate.test.ts` blob upload/label/edit (condensed;
+/// body stands in for the 20-byte MP4 ftyp fixture).
+#[test]
+#[ignore = "pending: blob upload/list/metadata routes absent; upstream video-generate.test.ts"]
+fn blob_upload_label_and_metadata_edit() {
+    let server = start_server();
+    let session_id = create_session(server.port);
+
+    let unknown_session = http_request_with_headers(
+        server.port,
+        "POST",
+        &format!("/api/experimental/blob?sessionID=ses_{}", "0".repeat(26)),
+        Some("0123456789abcdefghij"),
+        &[("Content-Type", "application/octet-stream")],
+    );
+    assert_eq!(unknown_session.status, 404, "blob for unknown session: {}", unknown_session.body);
+
+    let created = http_request_with_headers(
+        server.port,
+        "POST",
+        &format!("/api/experimental/blob?name=clip.mp4&sessionID={session_id}"),
+        Some("0123456789abcdefghij"),
+        &[("Content-Type", "application/octet-stream")],
+    );
+    assert_eq!(created.status, 200, "blob create body: {}", created.body);
+    assert_contains(&created.body, "\"name\":\"clip.mp4\"", "blob name label");
+    assert_contains(&created.body, &format!("\"sessionID\":\"{session_id}\""), "blob session label");
+    let blob_id = field_str(&created.body, "\"id\":\"");
+
+    let patch_path = format!("/api/experimental/blob/{blob_id}");
+    let updated = http_request_with_headers(server.port, "PATCH", &patch_path, Some(r#"{"metadata":{"starred":true}}"#), &[]);
+    assert_eq!(updated.status, 200, "blob patch body: {}", updated.body);
+    assert_contains(&updated.body, "\"starred\":true", "blob metadata edit");
+
+    let big = format!("{{\"metadata\":{{\"note\":\"{}\"}}}}", "x".repeat(100 * 1024));
+    let too_big = http_request_with_headers(server.port, "PATCH", &patch_path, Some(&big), &[]);
+    assert_eq!(too_big.status, 400, "oversize metadata body: {}", too_big.body);
+}
+
+/// Upstream `media.test.ts`: valid-but-absent hash -> 404
+/// `{_tag: "FileNotFoundError"}` (`handlers/media.ts`).
+#[test]
+#[ignore = "pending: no /api/experimental/media route (fallback HTML); upstream media.test.ts"]
+fn media_missing_blob_404_file_not_found() {
+    let server = start_server();
+    let path = format!("/api/experimental/media/{}", "0".repeat(64));
+    let resp = http_request(server.port, "GET", &path, None);
+    assert_eq!(resp.status, 404, "media missing body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"FileNotFoundError\"", "media missing tag");
+}
+
+/// Upstream `media.test.ts`: malformed hashes -> 400.
+#[test]
+#[ignore = "pending: no /api/experimental/media route (fallback HTML); upstream media.test.ts"]
+fn media_invalid_hash_400() {
+    let server = start_server();
+    for invalid in ["deadbeef".to_string(), "A".repeat(64), "g".repeat(64)] {
+        let resp = http_request(server.port, "GET", &format!("/api/experimental/media/{invalid}"), None);
+        assert_eq!(resp.status, 400, "invalid hash {invalid} body: {}", resp.body);
+    }
+}
+
+/// Upstream `media.test.ts` stored-media serving (headers + 304). Hash is
+/// sha256 of the test PNG fixture; requires a stored+referenced blob.
+#[test]
+#[ignore = "pending: media blob storage/references absent; upstream media.test.ts"]
+fn media_stored_blob_headers_and_304() {
+    let server = start_server();
+    let hash = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
+    let path = format!("/api/experimental/media/{hash}");
+    let resp = http_request(server.port, "GET", &path, None);
+    assert_eq!(resp.status, 200, "media get body: {}", resp.body);
+    assert_eq!(resp.header("content-type").unwrap_or(""), "image/png");
+    assert_contains(
+        resp.header("cache-control").unwrap_or(""),
+        "private, max-age=31536000, immutable",
+        "media cache-control",
+    );
+    assert_eq!(resp.header("etag").unwrap_or(""), format!("\"{hash}\""));
+    assert_eq!(resp.header("x-content-type-options").unwrap_or(""), "nosniff");
+    assert_eq!(resp.header("content-disposition").unwrap_or(""), "attachment");
+
+    let cached = http_request_with_headers(server.port, "GET", &path, None, &[("If-None-Match", &format!("W/\"{hash}\""))]);
+    assert_eq!(cached.status, 304, "media if-none-match status");
+}
+
+#[test]
+#[ignore = "pending: experimental.media_blob storage + capability-gated media: refs absent; upstream media.test.ts"]
+fn media_capability_gated_refs() {
+    todo!("pending: media_blob import + X-OpenCode-Capabilities refs; upstream media.test.ts")
+}
+
+#[test]
+#[ignore = "pending: project-config media_blob flag + referenced-only serving absent; upstream media.test.ts"]
+fn media_project_flag_serves_only_referenced_blobs() {
+    todo!("pending: project experimental.media_blob flag; upstream media.test.ts")
+}
+
+/// Upstream `video-generate.test.ts`/`handlers/blob.ts`: missing blob
+/// (metadata and content) -> 404 `{_tag: "BlobNotFoundError"}`.
+#[test]
+#[ignore = "pending: no blob get/content routes (fallback HTML); upstream video-generate.test.ts"]
+fn blob_missing_get_and_content_404_blob_not_found() {
+    let server = start_server();
+    let id = format!("blob_{}", "0".repeat(26));
+    for path in [
+        format!("/api/experimental/blob/{id}"),
+        format!("/api/experimental/blob/{id}/content"),
+    ] {
+        let resp = http_request(server.port, "GET", &path, None);
+        assert_eq!(resp.status, 404, "{path} body: {}", resp.body);
+        assert_contains(&resp.body, "\"_tag\":\"BlobNotFoundError\"", "blob missing tag");
+    }
+}
+
+/// Upstream `video-generate.test.ts`: traversal-shaped blob ID -> 400,
+/// never reaching disk.
+#[test]
+#[ignore = "pending: no blob id validation route (fallback HTML); upstream video-generate.test.ts"]
+fn blob_malformed_id_400() {
+    let server = start_server();
+    let resp = http_request(server.port, "GET", "/api/experimental/blob/blob_..%2F..%2Fsecret", None);
+    assert_eq!(resp.status, 400, "malformed blob id body: {}", resp.body);
+}
+
+/// Upstream `voice.test.ts` exact catalog (service stubbed upstream, so
+/// this also pins the real catalog/default once implemented).
+#[test]
+#[ignore = "pending: voice model catalog absent (stub returns []); upstream voice.test.ts"]
+fn voice_models_exact_catalog_shape() {
+    let server = start_server();
+    let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(resp.status, 200, "voice models body: {}", resp.body);
+    for needle in [
+        "\"model\":\"gpt-live-1\"",
+        "\"name\":\"GPT-Live 1\"",
+        "\"model\":\"gpt-realtime-2.1\"",
+        "\"model\":\"grok-voice-3.0\"",
+        "\"model\":\"gemini-3.8-live\"",
+        "\"default\":\"gpt-live-1\"",
+    ] {
+        assert_contains(&resp.body, needle, "voice catalog entry");
+    }
+}
+
+/// Upstream `voice.test.ts` session transports + error mapping
+/// (`handlers/voice.ts`: InvalidRequest 400, Unavailable 503).
+#[test]
+#[ignore = "pending: voice transport sessions absent (accept_empty stub); upstream voice.test.ts"]
+fn voice_session_transports_and_errors() {
+    let server = start_server();
+    let rtc = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"gpt-live-1","session":{"voice":"marin"},"transport":{"type":"webrtc","sdp":"v=0","dcid":4}}"#,
+    );
+    assert_eq!(rtc.status, 200, "voice webrtc body: {}", rtc.body);
+    assert_contains(&rtc.body, "\"sdp\":\"answer:gpt-live-1:v=0\"", "webrtc answer");
+
+    let ws = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"grok-voice-3.0","transport":{"type":"websocket"}}"#,
+    );
+    assert_eq!(ws.status, 200, "voice websocket body: {}", ws.body);
+    assert_contains(
+        &ws.body,
+        "\"url\":\"wss://api.x.ai/v1/realtime?model=grok-voice-3.0\"",
+        "websocket url",
+    );
+
+    let invalid = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"invalid","transport":{"type":"websocket"}}"#,
+    );
+    assert_eq!(invalid.status, 400, "voice invalid model body: {}", invalid.body);
+
+    let unavailable = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"unavailable","transport":{"type":"websocket"}}"#,
+    );
+    assert_eq!(unavailable.status, 503, "voice unavailable body: {}", unavailable.body);
+}

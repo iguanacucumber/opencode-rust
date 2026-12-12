@@ -200,6 +200,142 @@ pub fn parse_models_dev(v: &Value) -> Vec<ModelInfo> {
     models
 }
 
+fn config_settings(provider: &Value, model: &Value) -> Value {
+    for source in [model, provider] {
+        if let Some(settings) = source.get("settings").filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) {
+            return settings.clone();
+        }
+    }
+    for source in [model, provider] {
+        if let Some(base_url) = source.get("baseURL").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return json!({"baseURL": base_url});
+        }
+    }
+    json!({})
+}
+
+fn config_headers(provider: &Value, model: &Value) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    for source in [provider, model] {
+        if let Some(map) = source.get("headers").and_then(Value::as_object) {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    headers.insert(key.clone(), value.to_owned());
+                }
+            }
+        }
+    }
+    headers
+}
+
+/// Build models from a merged `opencode.json` config value (the shape
+/// returned by `config::load(...).raw`): `providers.<id>.models` is a map
+/// whose keys are model ids (values may be `{}`), or an array of model
+/// objects with an `id`. The legacy singular `provider` section is also
+/// accepted. Explicit model fields (`name`, `type`, `family`, `package`,
+/// `settings`, `cost`, `limit`, `capabilities`, `variants`, `enabled`,
+/// `status`) win; `package`/`settings`/`headers` fall back to the provider
+/// entry. Malformed providers/models are skipped, never panicked on.
+#[must_use]
+pub fn config_models(cfg: &Value) -> Vec<ModelInfo> {
+    let mut models: Vec<ModelInfo> = Vec::new();
+    for section in ["providers", "provider"] {
+        let Some(providers) = cfg.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        for (provider_id, provider) in providers {
+            if provider_id.is_empty() || !provider.is_object() {
+                continue;
+            }
+            let Some(raw_models) = provider.get("models") else {
+                continue;
+            };
+            let entries: Vec<(Option<&str>, &Value)> = match raw_models {
+                Value::Object(map) => map.iter().map(|(key, model)| (Some(key.as_str()), model)).collect(),
+                Value::Array(items) => items.iter().map(|model| (None, model)).collect(),
+                _ => continue,
+            };
+            for (key, raw) in entries {
+                if !raw.is_object() {
+                    continue;
+                }
+                let Some(id) = raw
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| raw.get("modelID").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                    .or_else(|| key.filter(|s| !s.is_empty()))
+                    .map(|s| s.to_owned())
+                else {
+                    continue;
+                };
+                let model = ModelInfo {
+                    name: raw
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| id.clone(), |s| s.to_owned()),
+                    id: id.clone(),
+                    model_id: id,
+                    provider_id: provider_id.clone(),
+                    model_type: raw
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("chat")
+                        .to_owned(),
+                    family: raw
+                        .get("family")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_owned()),
+                    package: raw
+                        .get("package")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| provider.get("package").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                        .map(|s| s.to_owned()),
+                    settings: config_settings(provider, raw),
+                    headers: config_headers(provider, raw),
+                    capabilities: capabilities_for(raw),
+                    variants: raw.get("variants").and_then(Value::as_array).cloned().unwrap_or_default(),
+                    cost: raw.get("cost").filter(|v| !v.is_null()).cloned(),
+                    limit: raw.get("limit").filter(|v| !v.is_null()).cloned(),
+                    enabled: raw.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    status: Some(
+                        raw.get("status")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("active")
+                            .to_owned(),
+                    ),
+                };
+                let merged = merge_models(std::mem::take(&mut models), vec![model]);
+                models = merged;
+            }
+        }
+    }
+    models
+}
+
+/// Upsert `extra` into `models` by `(provider_id, id/model_id)`: an existing
+/// entry is replaced in place (config values win), new entries are appended
+/// in order.
+#[must_use]
+pub fn merge_models(mut models: Vec<ModelInfo>, extra: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    for model in extra {
+        if let Some(existing) = models
+            .iter_mut()
+            .find(|m| m.provider_id == model.provider_id && (m.id == model.id || m.model_id == model.model_id))
+        {
+            *existing = model;
+        } else {
+            models.push(model);
+        }
+    }
+    models
+}
+
 async fn fetch_live_models() -> anyhow::Result<Vec<ModelInfo>> {
     let value = crate::http_client()
         .get(MODELS_DEV_URL)
@@ -368,5 +504,76 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "arr-1");
         assert_eq!(models[0].provider_id, "opencode-go");
+    }
+
+    #[test]
+    fn config_models_parses_provider_model_keys() {
+        // Shape from upstream model.test.ts / provider.test.ts opencode.json.
+        let cfg = json!({
+            "providers": {
+                "custom": {
+                    "name": "Configured Custom Provider",
+                    "package": "aisdk:@ai-sdk/openai-compatible",
+                    "settings": {"apiKey": "secret"},
+                    "models": {
+                        "chat": {},
+                        "pic": {"type": "image", "name": "Picture", "family": "pic-family"}
+                    }
+                }
+            }
+        });
+        let models = config_models(&cfg);
+        assert_eq!(models.len(), 2);
+
+        let chat = find(&models, "chat");
+        assert_eq!(chat.provider_id, "custom");
+        assert_eq!(chat.model_id, "chat");
+        assert_eq!(chat.model_type, "chat");
+        assert_eq!(chat.name, "chat");
+        assert_eq!(chat.package.as_deref(), Some("aisdk:@ai-sdk/openai-compatible"));
+        assert_eq!(chat.settings, json!({"apiKey": "secret"}));
+        assert!(chat.enabled);
+        assert_eq!(chat.status.as_deref(), Some("active"));
+
+        let pic = find(&models, "pic");
+        assert_eq!(pic.model_type, "image");
+        assert_eq!(pic.name, "Picture");
+        assert_eq!(pic.family.as_deref(), Some("pic-family"));
+    }
+
+    #[test]
+    fn config_models_tolerates_missing_and_malformed() {
+        assert!(config_models(&Value::Null).is_empty());
+        assert!(config_models(&json!({})).is_empty());
+        assert!(config_models(&json!({"providers": []})).is_empty());
+        assert!(config_models(&json!({"providers": {"custom": {"models": "nope"}}})).is_empty());
+        let cfg = json!({
+            "providers": {
+                "": {"models": {"chat": {}}},
+                "bad": "nope",
+                "ok": {"models": {"skip": null, "real": {"id": "renamed"}}}
+            }
+        });
+        let models = config_models(&cfg);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].provider_id, "ok");
+        assert_eq!(models[0].id, "renamed");
+    }
+
+    #[test]
+    fn merge_models_upserts_in_place_and_appends_new() {
+        let base = fallback_models();
+        let base_len = base.len();
+        let mut replacement = base[0].clone();
+        replacement.name = "Renamed".into();
+        let mut extra_model = replacement.clone();
+        extra_model.id = "chat".into();
+        extra_model.model_id = "chat".into();
+        extra_model.provider_id = "custom".into();
+        let merged = merge_models(base, vec![replacement, extra_model]);
+        assert_eq!(merged.len(), base_len + 1);
+        assert_eq!(merged[0].name, "Renamed");
+        assert_eq!(merged[base_len].provider_id, "custom");
+        assert_eq!(merged[base_len].id, "chat");
     }
 }

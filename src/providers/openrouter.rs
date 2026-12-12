@@ -8,8 +8,10 @@ use std::pin::Pin;
 /// Request fields owned by [`build_body`]; settings must never override them.
 const MANAGED_BODY_KEYS: &[&str] = &["model", "messages", "stream", "stream_options", "tools"];
 /// Provider-configuration keys that live in `model.settings` but are not
-/// OpenRouter chat-completions parameters.
-const INTERNAL_SETTINGS_KEYS: &[&str] = &["baseURL", "baseUrl", "base_url", "apiKey", "api_key"];
+/// OpenRouter chat-completions parameters. `headers` carries credentials
+/// (e.g. an Authorization bearer the provider layer applies itself), so it
+/// must never leak into the request body.
+const INTERNAL_SETTINGS_KEYS: &[&str] = &["baseURL", "baseUrl", "base_url", "apiKey", "api_key", "headers"];
 /// Flat spellings of the reasoning effort accepted in settings. They are
 /// consumed and re-emitted in OpenRouter's `reasoning: { "effort": .. }` shape.
 const REASONING_EFFORT_ALIASES: &[&str] = &["reasoning_effort", "reasoningEffort"];
@@ -47,7 +49,7 @@ impl OpenRouterProvider {
 /// 1. Managed fields (`model`, `messages`, `stream`, `stream_options`).
 /// 2. Extra fields from `model.settings` (e.g. `provider` routing,
 ///    `transforms`, `temperature`), excluding managed fields, internal
-///    provider-configuration keys (`baseURL`, `apiKey`, ...), and the
+///    provider-configuration keys (`baseURL`, `apiKey`, `headers`, ...), and the
 ///    reasoning-effort aliases below.
 /// 3. Normalized `reasoning` derived from settings: an existing
 ///    `reasoning` object is preserved, a `reasoning` string becomes
@@ -375,6 +377,20 @@ mod tests {
 
         assert!(body.get("baseURL").is_none());
         assert!(body.get("apiKey").is_none());
+        assert_eq!(body["provider"], json!({"order": ["Anthropic"]}));
+    }
+
+    #[test]
+    fn build_body_drops_headers_settings_key() {
+        let body = body_for(
+            json!({
+                "headers": {"Authorization": "Bearer secret"},
+                "provider": {"order": ["Anthropic"]},
+            }),
+            &[],
+        );
+
+        assert!(body.get("headers").is_none());
         assert_eq!(body["provider"], json!({"order": ["Anthropic"]}));
     }
 

@@ -2,7 +2,8 @@ pub mod go;
 pub mod openrouter;
 
 use crate::types::{ModelInfo, Provider, ProviderInfo};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 pub struct Registry {
@@ -37,6 +38,97 @@ pub fn provider_infos() -> Vec<ProviderInfo> {
     ]
 }
 
+/// Provider infos defined in a merged `opencode.json` config value
+/// (`providers.<id>`, legacy singular `provider` also accepted). `name`
+/// falls back to the provider id; `settings` falls back to a synthesized
+/// `{"baseURL": ...}` when only `baseURL` is configured. Malformed entries
+/// are skipped.
+#[must_use]
+pub fn config_provider_infos(cfg: &Value) -> Vec<ProviderInfo> {
+    let mut infos = Vec::new();
+    for section in ["providers", "provider"] {
+        let Some(providers) = cfg.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        for (id, provider) in providers {
+            if id.is_empty() || !provider.is_object() {
+                continue;
+            }
+            let mut headers = BTreeMap::new();
+            if let Some(map) = provider.get("headers").and_then(Value::as_object) {
+                for (key, value) in map {
+                    if let Some(value) = value.as_str() {
+                        headers.insert(key.clone(), value.to_owned());
+                    }
+                }
+            }
+            let settings = provider
+                .get("settings")
+                .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+                .cloned()
+                .or_else(|| {
+                    provider
+                        .get("baseURL")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|base_url| serde_json::json!({"baseURL": base_url}))
+                })
+                .unwrap_or_else(|| serde_json::json!({}));
+            let info = ProviderInfo {
+                id: id.clone(),
+                integration_id: provider
+                    .get("integrationID")
+                    .or_else(|| provider.get("integrationId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_owned()),
+                name: provider
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| id.clone(), |s| s.to_owned()),
+                activation: provider
+                    .get("activation")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_owned()),
+                package: provider
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_owned()),
+                settings,
+                headers,
+            };
+            if let Some(existing) = infos.iter_mut().find(|existing: &&mut ProviderInfo| existing.id == info.id) {
+                *existing = info;
+            } else {
+                infos.push(info);
+            }
+        }
+    }
+    infos
+}
+
+/// Normalize raw `?types=` query values: split on commas, trim, lowercase,
+/// drop empties, deduplicate preserving first-seen order. Accepts both
+/// repeated parameters (`types=image&types=chat`) and comma lists
+/// (`types=image,chat`).
+#[must_use]
+pub fn normalize_model_types(values: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for value in values {
+        for part in value.split(',') {
+            let part = part.trim().to_ascii_lowercase();
+            if !part.is_empty() && seen.insert(part.clone()) {
+                out.push(part);
+            }
+        }
+    }
+    out
+}
+
 pub fn build_registry() -> Registry {
     let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
     // env-presence decides live providers; always register so /api/model lists them
@@ -47,6 +139,18 @@ pub fn build_registry() -> Registry {
         infos: provider_infos(),
         models: crate::catalog::fallback_models(),
     }
+}
+
+/// [`build_registry`] merged with a merged-config value: config-defined
+/// providers appear in `infos` and their models in `models` (upserted, so
+/// re-applying the same config is idempotent). Callers with a live-refreshed
+/// catalog should instead call [`Registry::merge_config`] *after* assigning
+/// the refreshed models, or the refresh will overwrite the config models.
+#[must_use]
+pub fn build_registry_with_config(cfg: &Value) -> Registry {
+    let mut registry = build_registry();
+    registry.merge_config(cfg);
+    registry
 }
 
 /// Parse an OpenAI-style SSE byte stream into normalized StreamEvents.
@@ -162,6 +266,38 @@ where
 }
 
 impl Registry {
+    /// Merge a merged-config value (`config::load(...).raw`): upsert its
+    /// provider infos and append/replace its models (see
+    /// `catalog::config_models`).
+    pub fn merge_config(&mut self, cfg: &Value) {
+        for info in config_provider_infos(cfg) {
+            if let Some(existing) = self.infos.iter_mut().find(|existing| existing.id == info.id) {
+                *existing = info;
+            } else {
+                self.infos.push(info);
+            }
+        }
+        let extra = crate::catalog::config_models(cfg);
+        self.models = crate::catalog::merge_models(std::mem::take(&mut self.models), extra);
+    }
+
+    /// Models filtered by `types` (raw query values, normalized via
+    /// [`normalize_model_types`]); no effective types means all models.
+    /// Matching is case-insensitive against `ModelInfo::model_type`.
+    #[must_use]
+    pub fn filtered_models(&self, types: &[String]) -> Vec<ModelInfo> {
+        let wanted = normalize_model_types(types);
+        if wanted.is_empty() {
+            return self.models.clone();
+        }
+        let wanted: HashSet<String> = wanted.into_iter().collect();
+        self.models
+            .iter()
+            .filter(|model| wanted.contains(&model.model_type.to_ascii_lowercase()))
+            .cloned()
+            .collect()
+    }
+
     pub fn get(&self, provider_id: &str) -> Option<Arc<dyn Provider>> {
         self.providers.iter().find(|p| p.id() == provider_id).cloned()
     }
@@ -170,5 +306,78 @@ impl Registry {
             .iter()
             .find(|m| m.provider_id == provider_id && (m.id == model_id || m.model_id == model_id))
             .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn custom_cfg() -> Value {
+        json!({
+            "providers": {
+                "custom": {
+                    "name": "Configured Custom Provider",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {"apiKey": "secret"},
+                    "models": {"chat": {}, "pic": {"type": "image"}}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn config_provider_infos_parses_custom_and_falls_back_to_id() {
+        let infos = config_provider_infos(&custom_cfg());
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].id, "custom");
+        assert_eq!(infos[0].name, "Configured Custom Provider");
+        assert_eq!(infos[0].package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
+        assert_eq!(infos[0].settings, json!({"apiKey": "secret"}));
+
+        let bare = config_provider_infos(&json!({"providers": {"bare": {}}}));
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].name, "bare");
+        assert_eq!(bare[0].settings, json!({}));
+
+        assert!(config_provider_infos(&Value::Null).is_empty());
+        assert!(config_provider_infos(&json!({"providers": {"bad": 42}})).is_empty());
+    }
+
+    #[test]
+    fn merge_config_appends_custom_model_and_provider_idempotently() {
+        let mut registry = build_registry();
+        let base_models = registry.models.len();
+        let base_infos = registry.infos.len();
+        registry.merge_config(&custom_cfg());
+        assert_eq!(registry.models.len(), base_models + 2);
+        assert_eq!(registry.infos.len(), base_infos + 1);
+        let chat = registry.model("custom", "chat").expect("custom chat model");
+        assert_eq!(chat.model_type, "chat");
+        assert!(registry.infos.iter().any(|info| info.id == "custom"));
+
+        registry.merge_config(&custom_cfg());
+        assert_eq!(registry.models.len(), base_models + 2);
+        assert_eq!(registry.infos.len(), base_infos + 1);
+    }
+
+    #[test]
+    fn filtered_models_by_type_and_normalize_types() {
+        assert_eq!(
+            normalize_model_types(&["image, chat".into(), "IMAGE".into(), " ".into()]),
+            vec!["image".to_string(), "chat".to_string()]
+        );
+        let registry = build_registry_with_config(&custom_cfg());
+        let images = registry.filtered_models(&["image".into()]);
+        assert!(images.iter().all(|model| model.model_type == "image"));
+        assert!(images.iter().any(|model| model.provider_id == "custom" && model.id == "pic"));
+
+        let both = registry.filtered_models(&["IMAGE".into(), "chat".into()]);
+        assert!(both.iter().any(|model| model.provider_id == "custom" && model.id == "chat"));
+        assert!(!both.iter().any(|model| model.model_type == "embedding"));
+
+        assert_eq!(registry.filtered_models(&[]).len(), registry.models.len());
+        assert_eq!(registry.filtered_models(&[" ".into()]).len(), registry.models.len());
     }
 }

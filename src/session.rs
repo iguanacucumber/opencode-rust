@@ -15,6 +15,44 @@ pub struct SessionState {
     pub messages: Vec<Value>,
 }
 
+/// Session-scoped failure mirroring the wire error the HTTP layer maps to
+/// `404 {"_tag": "SessionNotFoundError", "sessionID": ...}`.
+#[derive(Debug)]
+pub enum SessionError {
+    NotFound(String),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionError::NotFound(id) => write!(f, "session not found: {id}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+/// Creation inputs (wire-shaped values, as accepted by POST /api/session).
+#[derive(Default, Clone)]
+pub struct CreateSessionInput {
+    pub parent_id: Option<String>,
+    pub location: Option<Value>,
+    pub agent: Option<String>,
+    pub model: Option<Value>,
+    pub title: Option<String>,
+    pub metadata: Option<Value>,
+    pub permissions: Option<Value>,
+}
+
+/// `parentID` list filter: `Any` includes every session, `Root` only
+/// sessions without a parent, `ChildrenOf(id)` only that parent's children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentFilter<'a> {
+    Any,
+    Root,
+    ChildrenOf(&'a str),
+}
+
 pub struct Engine {
     pub registry: Arc<Registry>,
     pub bus: EventBus,
@@ -49,21 +87,88 @@ impl Engine {
     }
 
     pub fn create_session(&self, agent: Option<String>, model: Option<Value>, title: Option<String>) -> Value {
+        self.create_session_with(CreateSessionInput {
+            agent,
+            model,
+            title,
+            ..Default::default()
+        })
+        .expect("create_session without a parent cannot fail with NotFound")
+    }
+
+    /// Create a session. With `parent_id`, the parent must exist (otherwise
+    /// [`SessionError::NotFound`]) and the child inherits the parent's
+    /// location (and `directory`), agent, model, metadata and permissions
+    /// for any of those the caller did not supply explicitly. A supplied
+    /// `location` is ignored when a parent is given, matching upstream.
+    pub fn create_session_with(&self, input: CreateSessionInput) -> Result<Value, SessionError> {
+        let parent = match input.parent_id.as_deref() {
+            Some(parent_id) => Some(
+                self.find_info(parent_id)
+                    .ok_or_else(|| SessionError::NotFound(parent_id.to_string()))?,
+            ),
+            None => None,
+        };
+        let location = parent
+            .as_ref()
+            .and_then(|p| p.get("location").cloned())
+            .filter(|v| v.is_object())
+            .or_else(|| input.location.clone().filter(|v| v.is_object()))
+            .unwrap_or_else(|| serde_json::json!({"directory": self.directory}));
+        let directory = location
+            .get("directory")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.directory.clone());
+        let agent = input
+            .agent
+            .clone()
+            .or_else(|| {
+                parent
+                    .as_ref()
+                    .and_then(|p| p.get("agent").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            })
+            .unwrap_or_else(|| "build".into());
+        let model = input
+            .model
+            .clone()
+            .or_else(|| parent.as_ref().and_then(|p| p.get("model").cloned()));
+        let metadata = input
+            .metadata
+            .clone()
+            .or_else(|| parent.as_ref().and_then(|p| p.get("metadata").cloned()));
+        let permissions = input
+            .permissions
+            .clone()
+            .or_else(|| parent.as_ref().and_then(|p| p.get("permissions").cloned()));
+        let project_id = parent
+            .as_ref()
+            .and_then(|p| p.get("projectID").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| "global".into());
         let id = gen_id("ses");
         let (pid, mid) = model
             .as_ref()
             .and_then(|m| Some((m.get("providerID")?.as_str()?.to_string(), m.get("id")?.as_str()?.to_string())))
             .unwrap_or_else(|| self.default_model());
         let now = now_ms();
-        let info = serde_json::json!({
-            "id": id, "projectID": "global", "directory": self.directory,
-            "location": {"directory": self.directory},
-            "agent": agent.unwrap_or_else(|| "build".into()),
+        let mut info = serde_json::json!({
+            "id": id, "projectID": project_id, "directory": directory,
+            "location": location,
+            "agent": agent,
             "model": {"id": mid, "providerID": pid},
-            "title": title.unwrap_or_default(), "cost": 0,
+            "title": input.title.clone().unwrap_or_default(), "cost": 0,
             "tokens": {"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
             "time": {"created": now, "updated": now}
         });
+        if let Some(parent_id) = input.parent_id.as_deref() {
+            info["parentID"] = serde_json::json!(parent_id);
+        }
+        if let Some(metadata) = metadata {
+            info["metadata"] = metadata;
+        }
+        if let Some(permissions) = permissions {
+            info["permissions"] = permissions;
+        }
         self.db.upsert_session(&info).ok();
         self.sessions.lock().unwrap().insert(
             id.clone(),
@@ -74,7 +179,15 @@ impl Engine {
         );
         self.bus.session_event("session.created", &id, info.clone());
         self.record_event(&id, "session.created", &info);
-        info
+        Ok(info)
+    }
+
+    /// Memory first, then the DB row (`storage::Db::get_session`).
+    fn find_info(&self, id: &str) -> Option<Value> {
+        if let Some(info) = self.get(id) {
+            return Some(info);
+        }
+        self.db.get_session(id).ok().flatten()
     }
 
     pub fn get(&self, id: &str) -> Option<Value> {
@@ -82,20 +195,66 @@ impl Engine {
     }
 
     pub fn list(&self) -> Vec<Value> {
+        self.list_filtered(ParentFilter::Any, None)
+    }
+
+    /// List sessions filtered by parent and archive state. `archived: None`
+    /// includes both archived and live sessions (upstream semantics);
+    /// `Some(true)`/`Some(false)` keep only matching sessions. A session is
+    /// archived when `time.archived` is present and non-null.
+    pub fn list_filtered(&self, parent: ParentFilter<'_>, archived: Option<bool>) -> Vec<Value> {
         // memory first, then db-only sessions
         let mut out: Vec<Value> = self.sessions.lock().unwrap().values().map(|s| s.info.clone()).collect();
-        let have: std::collections::HashSet<String> = out.iter().filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(|x| x.to_string())).collect();
-        for s in self.db.list_sessions().unwrap_or_default() {
+        let have: std::collections::HashSet<String> = out
+            .iter()
+            .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()))
+            .collect();
+        for s in self.db.list_sessions_including_archived().unwrap_or_default() {
             let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if !have.contains(id) { out.push(s); }
+            if !have.contains(id) {
+                out.push(s);
+            }
         }
         out.sort_by_key(|s| -(s.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0)));
+        out.retain(|s| {
+            let is_archived = s.pointer("/time/archived").is_some_and(|v| !v.is_null());
+            match archived {
+                Some(true) => is_archived,
+                Some(false) => !is_archived,
+                None => true,
+            }
+        });
+        out.retain(|s| match parent {
+            ParentFilter::Any => true,
+            ParentFilter::Root => !matches!(s.get("parentID"), Some(v) if !v.is_null()),
+            ParentFilter::ChildrenOf(id) => s.get("parentID").and_then(|v| v.as_str()) == Some(id),
+        });
         out
     }
 
+    /// Delete a session and, recursively, its children. The parent row is
+    /// removed before its children, matching upstream `Session.remove`.
+    /// Returns whether the session existed (memory or DB).
     pub fn delete(&self, id: &str) -> bool {
+        let children: Vec<String> = {
+            let guard = self.sessions.lock().unwrap();
+            guard
+                .values()
+                .filter(|s| s.info.get("parentID").and_then(|v| v.as_str()) == Some(id))
+                .filter_map(|s| s.info.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                .collect()
+        };
+        let existed = self.sessions.lock().unwrap().contains_key(id) || self.db.get_session(id).ok().flatten().is_some();
+        if !existed {
+            return false;
+        }
         self.db.delete_session(id).ok();
-        self.sessions.lock().unwrap().remove(id).is_some()
+        self.sessions.lock().unwrap().remove(id);
+        self.cancelled.lock().unwrap().remove(id);
+        for child in &children {
+            self.delete(child);
+        }
+        true
     }
 
     pub fn messages(&self, id: &str) -> Vec<Value> {
@@ -218,6 +377,68 @@ impl Engine {
     /// stored verbatim in `info["model"]` and upserted.
     pub fn switch_model(&self, id: &str, model: Value) -> anyhow::Result<Value> {
         self.update_info(id, |info| info["model"] = model)
+    }
+
+    /// Apply a PATCH /api/session/{id} body: `title`, `metadata`,
+    /// `permissions` and `archived` (plus `agent`/`model` for compatibility).
+    /// `metadata` and `permissions` replace the stored value wholesale.
+    /// `archived: true` stamps `time.archived` (repeating it is a no-op);
+    /// `archived: false` removes it. Prompt, shell and synthetic paths never
+    /// touch the archived state, so an archived session stays archived.
+    pub fn patch_session(&self, id: &str, patch: &Value) -> Result<Value, SessionError> {
+        self.load_or_get(id).map_err(|_| SessionError::NotFound(id.to_string()))?;
+        let patch = patch.clone();
+        let info = self
+            .update_info(id, |info| {
+                if let Some(t) = patch.get("title").and_then(|v| v.as_str()) {
+                    info["title"] = serde_json::json!(t);
+                }
+                if let Some(m) = patch.get("metadata") {
+                    info["metadata"] = m.clone();
+                }
+                if let Some(p) = patch.get("permissions") {
+                    info["permissions"] = p.clone();
+                }
+                if let Some(a) = patch.get("agent") {
+                    info["agent"] = a.clone();
+                }
+                if let Some(m) = patch.get("model") {
+                    info["model"] = m.clone();
+                }
+                if let Some(want) = patch.get("archived").and_then(|v| v.as_bool()) {
+                    let already = info.pointer("/time/archived").is_some_and(|v| !v.is_null());
+                    if want {
+                        if !already {
+                            let now = now_ms();
+                            if info.get("time").is_some_and(|t| t.is_object()) {
+                                info["time"]["archived"] = serde_json::json!(now);
+                            } else {
+                                info["time"] = serde_json::json!({"created": now, "updated": now, "archived": now});
+                            }
+                        }
+                    } else if let Some(obj) = info.get_mut("time").and_then(|t| t.as_object_mut()) {
+                        obj.remove("archived");
+                    }
+                }
+            })
+            .map_err(|_| SessionError::NotFound(id.to_string()))?;
+        if let Some(want) = patch.get("archived").and_then(|v| v.as_bool()) {
+            self.db.set_archived(id, want).ok();
+        }
+        Ok(info)
+    }
+
+    pub fn archive(&self, id: &str) -> Result<Value, SessionError> {
+        self.set_archived(id, true)
+    }
+
+    pub fn unarchive(&self, id: &str) -> Result<Value, SessionError> {
+        self.set_archived(id, false)
+    }
+
+    /// Archive (`true`) or restore (`false`) a session; see `patch_session`.
+    pub fn set_archived(&self, id: &str, archived: bool) -> Result<Value, SessionError> {
+        self.patch_session(id, &serde_json::json!({"archived": archived}))
     }
 
     /// Append a synthetic (model-injected) message to the session.

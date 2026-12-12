@@ -35,8 +35,7 @@ stub_get!(list_plugins, json!([]));
 stub_get!(list_mcp, json!([]));
 stub_get!(list_commands2, json!([]));
 stub_get!(list_skills2, json!([]));
-stub_get!(saved_permissions, json!([]));
-stub_get!(list_forms, json!([]));
+
 stub_get!(list_flats, json!([]));
 stub_get!(list_pty, json!([]));
 stub_get!(list_shell, json!([]));
@@ -53,6 +52,8 @@ stub_get!(debug_locations, json!([]));
 
 static CREDENTIALS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static PERMISSION_REQUESTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static SAVED_PERMISSIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static FORM_REQUESTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 macro_rules! lock_store {
     ($name:ident, $store:ident) => {
@@ -63,6 +64,8 @@ macro_rules! lock_store {
 }
 lock_store!(lock_credentials, CREDENTIALS);
 lock_store!(lock_permission_requests, PERMISSION_REQUESTS);
+lock_store!(lock_saved_permissions, SAVED_PERMISSIONS);
+lock_store!(lock_forms, FORM_REQUESTS);
 
 fn body_json(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or_else(|_| json!({}))
@@ -440,26 +443,82 @@ async fn fs_write(
 
 // --- permission ---
 
+fn payload_error(message: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "_tag": "InvalidRequestError",
+            "name": "InvalidRequestError",
+            "kind": "Payload",
+            "message": message,
+            "data": {"message": message},
+        })),
+    )
+}
+
+fn permission_not_found(request_id: &str) -> (StatusCode, Json<Value>) {
+    let message = format!("Permission request not found: {request_id}");
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "_tag": "PermissionNotFoundError",
+            "name": "PermissionNotFoundError",
+            "requestID": request_id,
+            "message": message.clone(),
+            "data": {"message": message, "requestID": request_id},
+        })),
+    )
+}
+
+fn string_array(value: Option<&Value>) -> Option<Vec<String>> {
+    let arr = value?.as_array()?;
+    arr.iter().map(|v| v.as_str().map(str::to_owned)).collect()
+}
+
 async fn permission_request_list(State(s): State<crate::AppState>) -> Json<Value> {
     let data = lock_permission_requests().clone();
     Json(located(&s.directory, json!(data)))
 }
 
-async fn permission_create(Path(session_id): Path<String>, body: axum::body::Bytes) -> Json<Value> {
-    let parsed = body_json(&body);
-    let id = parsed
-        .get("id")
-        .and_then(|v| v.as_str())
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_owned())
-        .unwrap_or_else(|| crate::types::gen_id("per"));
+async fn permission_create(Path(session_id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    // Upstream request decoding failure -> 400 InvalidRequestError (kind Payload).
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => {
+            return payload_error("request body must be a JSON object").into_response();
+        }
+    };
+    let Some(action) = parsed.get("action").and_then(|v| v.as_str()).map(str::to_owned) else {
+        return payload_error("action is required and must be a string").into_response();
+    };
+    let Some(resources) = string_array(parsed.get("resources")) else {
+        return payload_error("resources is required and must be an array of strings").into_response();
+    };
+    let save = match parsed.get("save") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => match string_array(Some(v)) {
+            Some(s) => s,
+            None => return payload_error("save must be an array of strings").into_response(),
+        },
+    };
+    if matches!(parsed.get("metadata"), Some(v) if !v.is_object()) {
+        return payload_error("metadata must be an object").into_response();
+    }
+    if matches!(parsed.get("effect"), Some(v) if !v.is_string()) {
+        return payload_error("effect must be a string").into_response();
+    }
+    let id = match parsed.get("id") {
+        None | Some(Value::Null) => crate::types::gen_id("per"),
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(_) => return payload_error("id must be a non-empty string").into_response(),
+    };
     let effect = parsed.get("effect").and_then(|v| v.as_str()).unwrap_or("ask").to_owned();
     let mut entry = json!({
         "id": id.clone(),
-        "sessionID": session_id,
-        "action": parsed.get("action").and_then(|v| v.as_str()).unwrap_or(""),
-        "resources": parsed.get("resources").cloned().unwrap_or_else(|| json!([])),
-        "save": parsed.get("save").cloned().unwrap_or_else(|| json!([])),
+        "sessionID": session_id.clone(),
+        "action": action,
+        "resources": resources,
+        "save": save,
         "metadata": parsed.get("metadata").cloned().unwrap_or_else(|| json!({})),
     });
     if let Some(obj) = entry.as_object_mut() {
@@ -469,9 +528,34 @@ async fn permission_create(Path(session_id): Path<String>, body: axum::body::Byt
         if let Some(message) = parsed.get("message") {
             obj.insert("message".to_string(), message.clone());
         }
+        if let Some(agent) = parsed.get("agent") {
+            obj.insert("agent".to_string(), agent.clone());
+        }
     }
-    lock_permission_requests().push(entry);
-    Json(json!({"data": {"id": id, "effect": effect}}))
+    {
+        let mut guard = lock_permission_requests();
+        // Upstream: duplicate pending id -> 409 ConflictError, original stays pending.
+        let duplicate = guard.iter().any(|e| {
+            e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+                && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str())
+        });
+        if duplicate {
+            let message = format!("Permission request already pending: {id}");
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "_tag": "ConflictError",
+                    "name": "ConflictError",
+                    "resource": id.clone(),
+                    "message": message.clone(),
+                    "data": {"message": message, "resource": id},
+                })),
+            )
+                .into_response();
+        }
+        guard.push(entry);
+    }
+    Json(json!({"data": {"id": id, "effect": effect}})).into_response()
 }
 
 async fn permission_list_for_session(Path(session_id): Path<String>) -> Json<Value> {
@@ -495,22 +579,149 @@ async fn permission_get(Path((session_id, request_id)): Path<(String, String)>) 
         .cloned();
     match found {
         Some(entry) => Json(json!({"data": entry})).into_response(),
-        None => err_body(
-            StatusCode::NOT_FOUND,
-            "PermissionNotFoundError",
-            format!("permission not found: {request_id}"),
-        )
-        .into_response(),
+        None => permission_not_found(&request_id).into_response(),
     }
 }
 
-async fn permission_reply(Path((session_id, request_id)): Path<(String, String)>, _body: axum::body::Bytes) -> StatusCode {
-    let mut guard = lock_permission_requests();
-    guard.retain(|e| {
-        !(e.get("id").and_then(|v| v.as_str()) == Some(request_id.as_str())
-            && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str()))
-    });
+async fn permission_reply(Path((session_id, request_id)): Path<(String, String)>, body: axum::body::Bytes) -> impl IntoResponse {
+    // Absent/empty body keeps legacy default "once"; present-but-invalid is a payload error.
+    let decision = if body.is_empty() {
+        "once".to_string()
+    } else {
+        let parsed: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return payload_error("request body must be valid JSON").into_response(),
+        };
+        match parsed.get("decision") {
+            None | Some(Value::Null) => "once".to_string(),
+            Some(Value::String(s)) if matches!(s.as_str(), "once" | "always" | "reject") => s.clone(),
+            Some(_) => return payload_error("decision must be one of: once, always, reject").into_response(),
+        }
+    };
+    let removed = {
+        let mut guard = lock_permission_requests();
+        let index = guard.iter().position(|e| {
+            e.get("id").and_then(|v| v.as_str()) == Some(request_id.as_str())
+                && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str())
+        });
+        index.map(|i| guard.remove(i))
+    };
+    let Some(entry) = removed else {
+        return permission_not_found(&request_id).into_response();
+    };
     // Spec: POST .../reply -> 204 No Content (decision in body: once|always|reject).
+    if decision == "always" {
+        let action = entry.get("action").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let save = string_array(entry.get("save")).unwrap_or_default();
+        if !action.is_empty() && !save.is_empty() {
+            let now = crate::types::now_ms();
+            let mut saved = lock_saved_permissions();
+            for resource in save {
+                let exists = saved.iter().any(|e| {
+                    e.get("action").and_then(|v| v.as_str()) == Some(action.as_str())
+                        && e.get("resource").and_then(|v| v.as_str()) == Some(resource.as_str())
+                });
+                if !exists {
+                    saved.push(json!({
+                        "id": crate::types::gen_id("psv"),
+                        "projectID": "global",
+                        "action": action.clone(),
+                        "resource": resource,
+                        "time": {"created": now, "updated": now},
+                    }));
+                }
+            }
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+// --- permission saved ---
+
+async fn saved_permissions(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let project = q.get("projectID");
+    let data: Vec<Value> = lock_saved_permissions()
+        .iter()
+        .filter(|e| project.is_none_or(|p| e.get("projectID").and_then(|v| v.as_str()) == Some(p.as_str())))
+        .cloned()
+        .collect();
+    Json(json!({"data": data}))
+}
+
+async fn saved_permission_patch(Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v @ Value::Object(_)) => v,
+        _ if body.is_empty() => json!({}),
+        _ => return payload_error("request body must be a JSON object").into_response(),
+    };
+    let action_patch = match parsed.get("action") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return payload_error("action must be a string").into_response(),
+    };
+    let resource_patch = match parsed.get("resource") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return payload_error("resource must be a string").into_response(),
+    };
+    let mut guard = lock_saved_permissions();
+    let Some(index) = guard.iter().position(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) else {
+        let message = format!("Saved permission not found: {id}");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "PermissionSavedNotFoundError",
+                "name": "PermissionSavedNotFoundError",
+                "id": id.clone(),
+                "message": message.clone(),
+                "data": {"message": message, "id": id},
+            })),
+        )
+            .into_response();
+    };
+    let current_action = guard[index].get("action").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let current_resource = guard[index].get("resource").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let created = guard[index].pointer("/time/created").cloned();
+    let new_action = action_patch.clone().unwrap_or(current_action);
+    let new_resource = resource_patch.clone().unwrap_or(current_resource);
+    let conflict = guard.iter().any(|e| {
+        e.get("id").and_then(|v| v.as_str()) != Some(id.as_str())
+            && e.get("action").and_then(|v| v.as_str()) == Some(new_action.as_str())
+            && e.get("resource").and_then(|v| v.as_str()) == Some(new_resource.as_str())
+    });
+    if conflict {
+        let message = format!("A saved permission already allows {new_action} for {new_resource}");
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "_tag": "ConflictError",
+                "name": "ConflictError",
+                "resource": id.clone(),
+                "message": message.clone(),
+                "data": {"message": message, "resource": id},
+            })),
+        )
+            .into_response();
+    }
+    let now = crate::types::now_ms();
+    let entry = &mut guard[index];
+    if let Some(obj) = entry.as_object_mut() {
+        if let Some(action) = action_patch {
+            obj.insert("action".to_string(), Value::String(action));
+        }
+        if let Some(resource) = resource_patch {
+            obj.insert("resource".to_string(), Value::String(resource));
+        }
+        obj.insert(
+            "time".to_string(),
+            json!({"created": created.unwrap_or_else(|| json!(now)), "updated": now}),
+        );
+    }
+    Json(json!({"data": entry.clone()})).into_response()
+}
+
+async fn saved_permission_delete(Path(id): Path<String>) -> StatusCode {
+    lock_saved_permissions().retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
     StatusCode::NO_CONTENT
 }
 
@@ -633,6 +844,56 @@ async fn generate_stub() -> Json<Value> {
     Json(json!({"text":"","usage":{"inputTokens":0,"outputTokens":0}}))
 }
 
+
+async fn mcp_resource_catalog(State(s): State<crate::AppState>) -> Json<Value> {
+    Json(located(&s.directory, json!({"resources": [], "templates": []})))
+}
+
+async fn rpc_call(
+    axum::extract::Path((_rpc_id, _method)): axum::extract::Path<(String, String)>,
+) -> impl axum::response::IntoResponse {
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        Json(json!({"_tag": "RpcError", "type": "rpc.unavailable", "message": "no plugin RPC handlers registered", "data": null})),
+    )
+}
+
+
+pub fn purge_session_interactions(session_id: &str) {
+    lock_permission_requests().retain(|r| r.get("sessionID").and_then(|v| v.as_str()) != Some(session_id));
+    lock_forms().retain(|r| r.get("sessionID").and_then(|v| v.as_str()) != Some(session_id));
+}
+
+async fn list_forms(State(s): State<crate::AppState>) -> Json<Value> {
+    Json(located(&s.directory, Value::Array(lock_forms().clone())))
+}
+
+async fn session_forms(State(s): State<crate::AppState>, axum::extract::Path(id): axum::extract::Path<String>) -> Json<Value> {
+    let rows: Vec<Value> = lock_forms().iter().filter(|r| r.get("sessionID").and_then(|v| v.as_str()) == Some(id.as_str())).cloned().collect();
+    Json(located(&s.directory, Value::Array(rows)))
+}
+
+async fn create_form(
+    State(s): State<crate::AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let form = json!({
+        "id": crate::types::gen_id("form"),
+        "sessionID": id,
+        "title": body.get("title").cloned().unwrap_or(json!("")),
+        "fields": body.get("fields").cloned().unwrap_or(json!([])),
+        "time": {"created": crate::types::now_ms()},
+    });
+    lock_forms().push(form.clone());
+    Json(json!({"data": form}))
+}
+
+async fn delete_form(axum::extract::Path((_sid, fid)): axum::extract::Path<(String, String)>) -> impl axum::response::IntoResponse {
+    lock_forms().retain(|r| r.get("id").and_then(|v| v.as_str()) != Some(fid.as_str()));
+    axum::http::StatusCode::NO_CONTENT
+}
+
 pub fn router() -> Router<crate::AppState> {
     Router::new()
         .route("/api/plugin", get(list_plugins))
@@ -640,15 +901,21 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/plugin/check", post(accept_empty))
         .route("/api/plugin/update", post(accept_empty))
         .route("/api/mcp", get(list_mcp))
-        .route("/api/mcp/resource", get(accept_list))
+        .route("/api/rpc/{rpcID}/{method}", post(rpc_call))
+        .route("/api/mcp/resource", get(mcp_resource_catalog))
         .route("/api/credential", get(credential_list).post(credential_create))
         .route("/api/credential/{credentialID}", patch(credential_patch).delete(credential_delete))
         .route("/api/credential/{credentialID}/activate", post(credential_activate))
         .route("/api/project", get(project_list))
         .route("/api/form", get(list_forms))
+        .route("/api/session/{sessionID}/form", get(session_forms).post(create_form))
+        .route("/api/session/{sessionID}/form/{formID}", axum::routing::delete(delete_form))
         .route("/api/permission/request", get(permission_request_list))
         .route("/api/permission/saved", get(saved_permissions))
-        .route("/api/permission/saved/{id}", patch(accept_empty).delete(no_content))
+        .route(
+            "/api/permission/saved/{id}",
+            patch(saved_permission_patch).delete(saved_permission_delete),
+        )
         .route(
             "/api/session/{sessionID}/permission",
             get(permission_list_for_session).post(permission_create),

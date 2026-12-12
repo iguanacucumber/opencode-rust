@@ -1,0 +1,1136 @@
+//! Round-2 session conformance ports (std-only, black-box HTTP).
+//!
+//! Upstream sources in `/tmp/opencode/upstream/packages/server/test/`:
+//! `message.test.ts`, `session-move-interactions.test.ts`, `session-diff.test.ts`,
+//! `session-import.test.ts`, `session-instances.test.ts`,
+//! `session-admit-location.test.ts`, `session-form.test.ts`, `session-shell.test.ts`.
+//!
+//! Helper copied from `tests/conformance.rs` (raw `TcpStream` HTTP/1.1, no
+//! external crates), with two adaptations: unique port `14212`, and a
+//! header-aware request variant for `x-opencode-directory` (the Rust server
+//! does not honour that header yet; see `docs/official-session2-notes.md`).
+//!
+//! Classification: tests that only assert shapes the Rust binary already
+//! serves are active. Tests asserting upstream behaviour Rust lacks are
+//! ignore-marked (`pending: …`) with the upstream test cited. One test
+//! (`session_instances_http_isolation_skeleton`) is not-black-box at its
+//! root: the upstream file drives Effect `LayerMap`/plugin/`TestLLM`
+//! internals that no HTTP client can reproduce.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PORT: u16 = 14212;
+const HOST: &str = "127.0.0.1";
+
+/// Serializes tests in this binary. Cargo runs integration tests on several
+/// threads, but every test binds the same fixed `PORT`; holding this lock for
+/// a server's whole lifetime keeps the servers strictly sequential.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// A spawned server process. Killing it in `Drop` also runs on test panic.
+struct Server {
+    child: Child,
+    port: u16,
+    directory: PathBuf,
+    db_path: PathBuf,
+    // Released only after `child` has been killed and reaped by `Drop`.
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for suffix in ["", "-wal", "-shm"] {
+            let path = PathBuf::from(format!("{}{}", self.db_path.display(), suffix));
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{nanos}-{counter}", std::process::id())
+}
+
+fn start_server() -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-session2-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for official-session2 server");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-session2-{suffix}.db"));
+
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+impl Server {
+    fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    panic!("opencode-rust exited early with {status} before becoming ready")
+                }
+                Ok(None) => {}
+                Err(err) => panic!("failed to poll opencode-rust child process: {err}"),
+            }
+            if let Ok((status, _)) = try_http_request("GET", self.port, "/api/info", None) {
+                if status == 200 {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!("opencode-rust did not answer GET /api/info within 5s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Performs one HTTP request, returning `(status, body)`.
+fn http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> (u16, String) {
+    try_http_request(method, port, path, body).unwrap_or_else(|err| panic!("{method} {path} failed: {err}"))
+}
+
+fn http_request_headers(method: &str, port: u16, path: &str, body: Option<&str>, headers: &[(&str, &str)]) -> (u16, String) {
+    try_http_request_with_headers(method, port, path, body, headers).unwrap_or_else(|err| panic!("{method} {path} failed: {err}"))
+}
+
+fn http_get(port: u16, path: &str) -> (u16, String) {
+    http_request("GET", port, path, None)
+}
+
+fn http_post_status_body(port: u16, path: &str, body: &str) -> (u16, String) {
+    http_request("POST", port, path, Some(body))
+}
+
+fn try_http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> std::io::Result<(u16, String)> {
+    try_http_request_with_headers(method, port, path, body, &[])
+}
+
+fn try_http_request_with_headers(
+    method: &str,
+    port: u16,
+    path: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> std::io::Result<(u16, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let payload = body.unwrap_or("");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: application/json\r\nConnection: close\r\n");
+    if body.is_some() {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+
+    stream.write_all(request.as_bytes())?;
+    let raw = read_response(&mut stream)?;
+    parse_response(&raw)
+}
+
+/// Reads until the response is complete (by headers), EOF, or read timeout.
+fn read_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if response_complete(&raw) {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && !raw.is_empty() => {
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(raw)
+}
+
+fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, 4));
+    }
+    raw.windows(2).position(|w| w == b"\n\n").map(|pos| (pos, 2))
+}
+
+fn header_value(headers: &str, name: &str) -> Option<String> {
+    headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(name) {
+            Some(value.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn is_chunked(headers: &str) -> bool {
+    header_value(headers, "transfer-encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+}
+
+fn content_length(headers: &str) -> Option<usize> {
+    header_value(headers, "content-length")?.parse().ok()
+}
+
+fn response_complete(raw: &[u8]) -> bool {
+    let Some((header_end, sep_len)) = find_header_end(raw) else {
+        return false;
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let body = &raw[header_end + sep_len..];
+    if is_chunked(&headers) {
+        return decode_chunked(body).is_some();
+    }
+    match content_length(&headers) {
+        Some(len) => body.len() >= len,
+        None => false,
+    }
+}
+
+fn parse_response(raw: &[u8]) -> std::io::Result<(u16, String)> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed HTTP response (no header terminator or status)",
+        )
+    };
+    let (header_end, sep_len) = find_header_end(raw).ok_or_else(invalid)?;
+    let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let status: u16 = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|token| token.parse().ok())
+        .ok_or_else(invalid)?;
+
+    let body = &raw[header_end + sep_len..];
+    let decoded: Vec<u8> = if is_chunked(&headers) {
+        decode_chunked(body).unwrap_or_else(|| body.to_vec())
+    } else if let Some(len) = content_length(&headers) {
+        body[..body.len().min(len)].to_vec()
+    } else {
+        body.to_vec()
+    };
+    Ok((status, String::from_utf8_lossy(&decoded).into_owned()))
+}
+
+/// Decodes a chunked body; `None` while the terminating chunk is incomplete.
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let line_end = body[pos..].iter().position(|&b| b == b'\n')? + pos;
+        let line = String::from_utf8_lossy(&body[pos..line_end]);
+        let size_str = line.trim().split(';').next()?.trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        pos = line_end + 1;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = pos.checked_add(size)?;
+        if body.len() < end {
+            return None;
+        }
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn assert_contains(body: &str, needle: &str, context: &str) {
+    assert!(body.contains(needle), "{context}: expected {needle:?} in body: {body}");
+}
+
+fn extract_id(body: &str) -> String {
+    let marker = "\"id\":\"";
+    let start = body
+        .find(marker)
+        .unwrap_or_else(|| panic!("expected an \"id\" field in body: {body}"))
+        + marker.len();
+    let rest = &body[start..];
+    let end = rest
+        .find('"')
+        .unwrap_or_else(|| panic!("unterminated \"id\" field in body: {body}"));
+    let id = &rest[..end];
+    assert!(!id.is_empty(), "session id must not be empty: {body}");
+    id.to_string()
+}
+
+/// All `"id":"..."` values in order. In message-list bodies these are the
+/// message ids (fixtures used below carry no nested ids).
+fn ids_in_order(body: &str) -> Vec<String> {
+    let marker = "\"id\":\"";
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = body[pos..].find(marker) {
+        let start = pos + rel + marker.len();
+        let rest = &body[start..];
+        let Some(end) = rest.find('"') else { break };
+        out.push(rest[..end].to_string());
+        pos = start + end + 1;
+    }
+    out
+}
+
+fn extract_str_field(body: &str, field: &str) -> String {
+    let marker = format!("\"{field}\":\"");
+    let start = body
+        .find(&marker)
+        .unwrap_or_else(|| panic!("expected \"{field}\" string field in body: {body}"))
+        + marker.len();
+    let rest = &body[start..];
+    let end = rest
+        .find('"')
+        .unwrap_or_else(|| panic!("unterminated \"{field}\" field in body: {body}"));
+    rest[..end].to_string()
+}
+
+/// The `data` object of a create-session response, as raw JSON text.
+/// Assumes the compact `{"data":{...}}` envelope the binary emits.
+fn data_object(body: &str) -> String {
+    let start = body
+        .find("\"data\":")
+        .unwrap_or_else(|| panic!("expected \"data\" envelope in body: {body}"));
+    let obj_start = body[start..]
+        .find('{')
+        .unwrap_or_else(|| panic!("expected data object in body: {body}"))
+        + start;
+    assert!(body.len() >= 2 && body.ends_with("}}"), "expected {{...}} envelope: {body}");
+    body[obj_start..body.len() - 1].to_string()
+}
+
+fn with_new_id(info: &str, old_id: &str, new_id: &str) -> String {
+    let from = format!("\"id\":\"{old_id}\"");
+    let to = format!("\"id\":\"{new_id}\"");
+    assert!(info.contains(&from), "info object lacks old id: {info}");
+    info.replacen(&from, &to, 1)
+}
+
+fn with_parent_id(info: &str, parent_id: &str) -> String {
+    assert!(info.ends_with('}'), "info object must end with }}: {info}");
+    format!("{},\"parentID\":\"{parent_id}\"}}", &info[..info.len() - 1])
+}
+
+fn fake_id(prefix: &str) -> String {
+    format!("{prefix}_{}", unique_suffix().replace('-', "_"))
+}
+
+fn temp_subdir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("opencode-rust-official-session2-{label}-{}", unique_suffix()));
+    std::fs::create_dir_all(&dir).expect("create temp subdir");
+    dir
+}
+
+fn create_session(port: u16, body: &str) -> (String, String) {
+    let (status, resp) = http_post_status_body(port, "/api/session", body);
+    assert_eq!(status, 200, "POST /api/session body: {resp}");
+    let id = extract_id(&resp);
+    (id, resp)
+}
+
+// ---------------------------------------------------------------------------
+// Active: shapes the Rust binary already serves.
+// Upstream slices: message.test.ts (empty-list/end-page shape),
+// session-form.test.ts (global form list), session-move-interactions.test.ts
+// (permission create effect=ask, reply 204) and session-instances.test.ts
+// (foreign permission GET -> 404).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn message_list_get_shapes_active() {
+    let server = start_server();
+    let port = server.port;
+    let (id, created) = create_session(port, "{\"title\":\"Message filtering\"}");
+    assert_contains(&created, "\"data\"", "session create wrapper");
+    assert_contains(&created, "\"location\"", "session create location");
+
+    let (status, body) = http_get(port, &format!("/api/session/{id}"));
+    assert_eq!(status, 200, "GET session body: {body}");
+    assert_contains(&body, "\"data\"", "session get wrapper");
+    assert_contains(&body, &id, "session get id");
+
+    // Upstream message.test.ts end-page expectation:
+    // {data: [], cursor: {previous: null, next: null}}.
+    let (status, body) = http_get(port, &format!("/api/session/{id}/message"));
+    assert_eq!(status, 200, "GET message list body: {body}");
+    assert_contains(&body, "\"data\":[]", "empty message list");
+    assert_contains(&body, "\"cursor\"", "message list cursor");
+    assert_contains(&body, "\"previous\":null", "message list previous cursor");
+    assert_contains(&body, "\"next\":null", "message list next cursor");
+}
+
+#[test]
+fn global_form_list_shape_active() {
+    let server = start_server();
+    // src/routes_misc.rs: GET /api/form is a located stub returning [].
+    let (status, body) = http_get(server.port, "/api/form");
+    assert_eq!(status, 200, "GET /api/form body: {body}");
+    assert_contains(&body, "\"data\":[]", "global form list");
+    assert_contains(&body, &server.directory.display().to_string(), "global form list location");
+}
+
+#[test]
+fn global_permission_request_list_shape_active() {
+    let server = start_server();
+    // src/routes_misc.rs: GET /api/permission/request returns the
+    // (fresh-process empty) permission-request store, location-wrapped.
+    let (status, body) = http_get(server.port, "/api/permission/request");
+    assert_eq!(status, 200, "GET /api/permission/request body: {body}");
+    assert_contains(&body, "\"data\":[]", "global permission request list");
+    assert_contains(&body, &server.directory.display().to_string(), "permission request location");
+}
+
+#[test]
+fn session_permission_lifecycle_active() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+    let (other_id, _) = create_session(port, "{}");
+
+    // Upstream move/instances tests expect effect "ask" for a shell permission.
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/permission"),
+        "{\"action\":\"shell\",\"resources\":[\"pwd\"]}",
+    );
+    assert_eq!(status, 200, "POST permission body: {body}");
+    assert_contains(&body, "\"effect\":\"ask\"", "permission create effect");
+    let permission_id = extract_id(&body);
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/permission"));
+    assert_eq!(status, 200, "GET permission list body: {body}");
+    assert_contains(&body, &permission_id, "permission list id");
+    assert_contains(&body, &format!("\"sessionID\":\"{session_id}\""), "permission list sessionID");
+    assert_contains(&body, "\"action\":\"shell\"", "permission list action");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/permission/{permission_id}"));
+    assert_eq!(status, 200, "GET permission body: {body}");
+    assert_contains(&body, &permission_id, "permission get id");
+
+    // session-instances.test.ts: an id belonging to another session is 404.
+    // (Rust implements this for GET; foreign reply still returns 204 today,
+    // so that half is covered by the ignored instances skeleton below.)
+    let (status, body) = http_get(port, &format!("/api/session/{other_id}/permission/{permission_id}"));
+    assert_eq!(status, 404, "foreign GET permission must be 404, body: {body}");
+    assert_contains(&body, "PermissionNotFoundError", "foreign permission tag");
+
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/permission/{permission_id}/reply"),
+        "{\"decision\":\"reject\"}",
+    );
+    assert_eq!(status, 204, "POST permission reply body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/permission"));
+    assert_eq!(status, 200, "GET permission list after reply body: {body}");
+    assert_contains(&body, "\"data\":[]", "permission list empty after reply");
+}
+
+// ---------------------------------------------------------------------------
+// Ignored-pending: upstream message.test.ts.
+// Seeding needs POST /api/experimental/session/import (absent); type filter,
+// order, limit and cursor pagination are ignored by the current handler
+// (src/main.rs session_messages takes no query).
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "pending: session import + message type filter/order/limit/cursor pagination"]
+fn message_filter_pagination_both_directions_pending() {
+    // Upstream: message.test.ts "filters message types before paginating in
+    // either direction through the generated client" (fixture of 9 messages
+    // imported, timestamps/ids deliberately non-monotonic vs insertion).
+    let server = start_server();
+    let port = server.port;
+    let (_template_id, created) = create_session(port, "{\"title\":\"Message filtering\"}");
+    let info = with_new_id(&data_object(&created), &extract_id(&created), &fake_id("ses"));
+    let session_id = extract_id(&format!("\"id\":\"{}\"", extract_str_field(&info, "id")));
+    let messages = r#"[
+      {"id":"msg_z","type":"user","text":"First request","time":{"created":300}},
+      {"id":"msg_assistant","type":"assistant","agent":"build","model":{"providerID":"test","id":"test"},"content":[{"type":"text","text":"First answer"}],"finish":"stop","time":{"created":400,"completed":500}},
+      {"id":"msg_b","type":"user","text":"Second request","time":{"created":100}},
+      {"id":"msg_synthetic","type":"synthetic","text":"Background completion","time":{"created":200}},
+      {"id":"msg_compaction","type":"compaction","status":"completed","reason":"manual","summary":"Conversation summary","time":{"created":700}},
+      {"id":"msg_x","type":"user","text":"Third request","time":{"created":600}},
+      {"id":"msg_system","type":"system","text":"Updated instructions","time":{"created":800}},
+      {"id":"msg_a","type":"user","text":"Fourth request","time":{"created":500}},
+      {"id":"msg_idle","type":"idle","outcome":"succeeded","time":{"created":900}}
+    ]"#;
+    let payload = format!("{{\"info\":{info},\"messages\":{messages}}}");
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 200, "POST import body: {body}");
+
+    // Default order: durable sequence reversed (msg_idle .. msg_z).
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/message"));
+    assert_eq!(status, 200, "GET messages body: {body}");
+    assert_eq!(
+        ids_in_order(&body),
+        [
+            "msg_idle",
+            "msg_a",
+            "msg_system",
+            "msg_x",
+            "msg_compaction",
+            "msg_synthetic",
+            "msg_b",
+            "msg_assistant",
+            "msg_z"
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>(),
+        "default message order body: {body}"
+    );
+
+    for (order, expected) in [
+        ("asc", ["msg_z", "msg_b", "msg_x", "msg_a"]),
+        ("desc", ["msg_a", "msg_x", "msg_b", "msg_z"]),
+    ] {
+        let base = format!("/api/session/{session_id}/message?type=user&limit=2&order={order}");
+        let (status, first) = http_get(port, &base);
+        assert_eq!(status, 200, "GET messages first page body: {first}");
+        assert_eq!(
+            ids_in_order(&first),
+            expected[..2].iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "first page: {first}"
+        );
+        let next = extract_str_field(&first, "next");
+        let (status, second) = http_get(port, &format!("{base}&cursor={next}"));
+        assert_eq!(status, 200, "GET messages second page body: {second}");
+        assert_eq!(
+            ids_in_order(&second),
+            expected[2..].iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "second page: {second}"
+        );
+        let previous = extract_str_field(&second, "previous");
+        let (_status, prev_body) = http_get(port, &format!("{base}&cursor={previous}"));
+        assert_eq!(
+            ids_in_order(&prev_body),
+            expected[..2].iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "previous page: {prev_body}"
+        );
+        let end_next = extract_str_field(&second, "next");
+        let (status, end) = http_get(port, &format!("{base}&cursor={end_next}"));
+        assert_eq!(status, 200, "GET messages end page body: {end}");
+        assert_eq!(end, "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}", "end page");
+    }
+
+    for (filter, expected) in [
+        ("compaction", vec!["msg_compaction"]),
+        ("idle", vec!["msg_idle"]),
+        ("shell", vec![]),
+    ] {
+        let (status, body) = http_get(port, &format!("/api/session/{session_id}/message?type={filter}"));
+        assert_eq!(status, 200, "GET messages filter={filter} body: {body}");
+        assert_eq!(
+            ids_in_order(&body),
+            expected.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "filter {filter}: {body}"
+        );
+    }
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/message?type=assistant&limit=1"));
+    assert_eq!(status, 200, "GET messages assistant body: {body}");
+    assert_eq!(ids_in_order(&body), ["msg_assistant"], "assistant filter: {body}");
+}
+
+#[test]
+#[ignore = "pending: message type validation at HTTP boundary (400 InvalidRequestError)"]
+fn message_unknown_type_rejected_pending() {
+    // Upstream: message.test.ts "rejects unknown message type filters at the
+    // HTTP boundary" for ["unknown", "tool", "User", ""].
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+    for ty in ["unknown", "tool", "User", ""] {
+        let (status, body) = http_get(port, &format!("/api/session/{session_id}/message?type={ty}"));
+        assert_eq!(status, 400, "type={ty:?} must be 400, body: {body}");
+        assert_contains(&body, "InvalidRequestError", "unknown message type tag");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ignored-pending: session-move-interactions.test.ts (move route absent;
+// Rust has a single global permission store and no per-location stores).
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "pending: POST /api/session/{id}/move + per-location form/permission stores"]
+fn session_move_clears_source_interactions_pending() {
+    // Upstream: session-move-interactions.test.ts "leaves no pending form or
+    // permission in the source Location after a move". The permission-agent
+    // wait (`waitForAskPermission`) is polling GET /api/agent and is
+    // black-boxable once per-location activation exists.
+    let server = start_server();
+    let port = server.port;
+    let source = temp_subdir("move-source");
+    let destination = temp_subdir("move-destination");
+    let source_dir = source.display().to_string();
+    let dest_dir = destination.display().to_string();
+    // Temp paths contain no characters needing URL-encoding.
+    let source_headers = [("x-opencode-directory", source_dir.as_str())];
+    let dest_headers = [("x-opencode-directory", dest_dir.as_str())];
+
+    let (status, body) = http_request_headers(
+        "POST",
+        port,
+        "/api/session",
+        Some(&format!("{{\"location\":{{\"directory\":\"{source_dir}\"}}}}")),
+        &source_headers,
+    );
+    assert_eq!(status, 200, "create session in source body: {body}");
+    let session_id = extract_id(&body);
+
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/form"),
+        "{\"title\":\"Pick one\",\"fields\":[{\"key\":\"answer\",\"type\":\"string\"}]}",
+    );
+    assert_eq!(status, 200, "create form body: {body}");
+    let form_id = extract_id(&body);
+
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/permission"),
+        "{\"action\":\"shell\",\"resources\":[\"pwd\"]}",
+    );
+    assert_eq!(status, 200, "create permission body: {body}");
+    assert_contains(&body, "\"effect\":\"ask\"", "source permission effect");
+    let permission_id = extract_id(&body);
+
+    let (status, body) = http_request_headers("GET", port, "/api/form", None, &source_headers);
+    assert_eq!(status, 200, "source form list body: {body}");
+    assert_contains(&body, &form_id, "source form listed before move");
+
+    let (status, body) = http_request_headers("GET", port, "/api/permission/request", None, &source_headers);
+    assert_eq!(status, 200, "source permission list body: {body}");
+    assert_contains(&body, &permission_id, "source permission listed before move");
+
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/move"),
+        &format!("{{\"directory\":\"{dest_dir}\"}}"),
+    );
+    assert_eq!(status, 204, "POST move body: {body}");
+
+    let mut moved_body = String::new();
+    for _ in 0..50 {
+        let (status, body) = http_get(port, &format!("/api/session/{session_id}"));
+        assert_eq!(status, 200, "GET moved session body: {body}");
+        moved_body.clone_from(&body);
+        if body.contains(&dest_dir) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_contains(&moved_body, &dest_dir, "session location after move");
+
+    let (status, body) = http_request_headers("GET", port, "/api/form", None, &source_headers);
+    assert_eq!(status, 200, "source form list after move body: {body}");
+    assert_contains(&body, "\"data\":[]", "source forms cleared after move");
+    let (status, body) = http_request_headers("GET", port, "/api/permission/request", None, &source_headers);
+    assert_eq!(status, 200, "source permission list after move body: {body}");
+    assert_contains(&body, "\"data\":[]", "source permissions cleared after move");
+
+    // Destination still answers interactions created there.
+    let (status, body) = http_request_headers(
+        "POST",
+        port,
+        &format!("/api/session/{session_id}/form"),
+        Some("{\"title\":\"Pick one\",\"fields\":[{\"key\":\"answer\",\"type\":\"string\"}]}"),
+        &dest_headers,
+    );
+    assert_eq!(status, 200, "destination form create body: {body}");
+    let dest_form_id = extract_id(&body);
+    let (status, body) = http_request_headers(
+        "POST",
+        port,
+        &format!("/api/session/{session_id}/form/{dest_form_id}/reply"),
+        Some("{\"answer\":{\"answer\":\"done\"}}"),
+        &dest_headers,
+    );
+    assert_eq!(status, 204, "destination form reply body: {body}");
+
+    let (status, body) = http_request_headers(
+        "POST",
+        port,
+        &format!("/api/session/{session_id}/permission"),
+        Some("{\"action\":\"shell\",\"resources\":[\"pwd\"]}"),
+        &dest_headers,
+    );
+    assert_eq!(status, 200, "destination permission create body: {body}");
+    assert_contains(&body, "\"effect\":\"ask\"", "destination permission effect");
+    let dest_permission_id = extract_id(&body);
+    let (status, body) = http_request_headers(
+        "POST",
+        port,
+        &format!("/api/session/{session_id}/permission/{dest_permission_id}/reply"),
+        Some("{\"decision\":\"reject\"}"),
+        &dest_headers,
+    );
+    assert_eq!(status, 204, "destination permission reply body: {body}");
+}
+
+// ---------------------------------------------------------------------------
+// Ignored-pending: session-diff.test.ts.
+// Route absent. Upstream additionally stubs SessionExecution and publishes
+// Bus events (InboxDelivered/Step.Started/Step.Ended) to seed a turn --
+// that seeding is not black-box; only the HTTP range validation below is.
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "pending: GET /api/session/{id}/diff turn diffs by user message with range validation"]
+fn session_diff_range_validation_pending() {
+    // Upstream: session-diff.test.ts "serves turn diffs by user message with
+    // range validation": empty diff 200 {data:[]}; from=<assistant id> -> 400
+    //{_tag:InvalidRequestError, field:"from"}; from=<unknown id> -> 404
+    // MessageNotFoundError; unknown session -> 404.
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/diff"));
+    assert_eq!(status, 200, "GET diff empty body: {body}");
+    assert_contains(&body, "\"data\":[]", "empty diff");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/diff?from=msg_missing_user&context=3"));
+    assert_eq!(status, 404, "GET diff unknown from body: {body}");
+    assert_contains(&body, "MessageNotFoundError", "unknown from tag");
+
+    // Assistant-id -> 400 case needs a seeded assistant message; upstream
+    // seeds it via SessionExecution/Bus internals (not black-box), so it is
+    // asserted here only as an unknown-id 404 until prompt seeding exists.
+    let unknown_session = fake_id("ses");
+    let (status, body) = http_get(port, &format!("/api/session/{unknown_session}/diff"));
+    assert_eq!(status, 404, "GET diff unknown session body: {body}");
+}
+
+// ---------------------------------------------------------------------------
+// Ignored-pending: session-import.test.ts (7 upstream tests).
+// POST /api/experimental/session/import and GET .../export are absent.
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "pending: experimental session import/export (parentID preservation)"]
+fn import_preserves_parent_id_pending() {
+    // Upstream: session-import.test.ts "preserves imported parentID through
+    // HTTP import, read, and parent filter".
+    let server = start_server();
+    let port = server.port;
+    let (parent_id, parent_body) = create_session(port, "{\"title\":\"Parent\"}");
+    let child_id = fake_id("ses");
+    let info = with_parent_id(
+        &with_new_id(&data_object(&parent_body), &parent_id, &child_id).replace("\"title\":\"Parent\"", "\"title\":\"Imported child\""),
+        &parent_id,
+    );
+    let payload = format!("{{\"info\":{info},\"messages\":[]}}");
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 200, "POST import body: {body}");
+    assert_contains(&body, &format!("\"parentID\":\"{parent_id}\""), "imported parentID");
+
+    let (status, body) = http_get(port, &format!("/api/session/{child_id}"));
+    assert_eq!(status, 200, "GET imported child body: {body}");
+    assert_contains(&body, &format!("\"parentID\":\"{parent_id}\""), "read parentID");
+
+    let (status, body) = http_get(port, &format!("/api/session?parentID={parent_id}"));
+    assert_eq!(status, 200, "GET children body: {body}");
+    assert_contains(&body, &child_id, "parent filter lists imported child");
+}
+
+#[test]
+#[ignore = "pending: experimental session import (legacy native-data upgrade)"]
+fn import_upgrades_legacy_native_pending() {
+    // Upstream: session-import.test.ts "upgrades native data in transcripts
+    // exported before v2.1": providerState -> native, compaction recent ->
+    // metadata.recent, location-switched kept.
+    let server = start_server();
+    let port = server.port;
+    let (template_id, created) = create_session(port, "{}");
+    let new_id = fake_id("ses");
+    let info = with_new_id(&data_object(&created), &template_id, &new_id);
+    let messages = r#"[
+      {"id":"msg_legacy","type":"assistant","agent":"build","model":{"providerID":"anthropic","id":"claude"},"providerState":{"finish":"kept"},"content":[{"type":"text","text":"Answer","state":{"signature":"text"}},{"type":"reasoning","text":"Thinking","state":{"signature":"reasoning"}},{"type":"tool","id":"call","name":"web_search","executed":true,"providerState":{"call":"kept"},"providerResultState":{"result":"kept"},"state":{"status":"completed","input":{},"content":[{"type":"text","text":"Found"}]},"time":{"created":1,"ran":1,"completed":2}}],"time":{"created":1,"completed":2}},
+      {"id":"msg_compaction","type":"compaction","status":"completed","reason":"manual","summary":"Summary","recent":"[User]: kept","providerState":{"compaction":"kept"},"time":{"created":3}},
+      {"id":"msg_moved","type":"location-switched","location":{"directory":"/moved"},"time":{"created":4}}
+    ]"#;
+    let payload = format!("{{\"info\":{info},\"messages\":{messages}}}");
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 200, "POST import body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{new_id}/message?order=asc"));
+    assert_eq!(status, 200, "GET imported messages body: {body}");
+    assert_contains(&body, "\"native\":{\"finish\":\"kept\"}", "legacy assistant native finish");
+    assert_contains(&body, "\"native\":{\"signature\":\"text\"}", "legacy text native signature");
+    assert_contains(
+        &body,
+        "\"native\":{\"signature\":\"reasoning\"}",
+        "legacy reasoning native signature",
+    );
+    assert_contains(&body, "\"native\":{\"call\":\"kept\",\"result\":\"kept\"}", "legacy tool native");
+    assert_contains(&body, "\"native\":{\"compaction\":\"kept\"}", "legacy compaction native");
+    assert_contains(
+        &body,
+        "\"metadata\":{\"recent\":\"[User]: kept\"}",
+        "legacy compaction metadata.recent",
+    );
+    assert_contains(&body, "\"directory\":\"/moved\"", "location-switched directory");
+}
+
+#[test]
+#[ignore = "pending: experimental session import/export (clone message-id conflict)"]
+fn import_rejects_clone_with_existing_messages_pending() {
+    // Upstream: session-import.test.ts "rejects an exported session imported
+    // under a new ID whose messages already exist" -> 409 ConflictError
+    // resource=<clone>, and the clone session is not created. Export route
+    // is also pending; this skeleton reuses the message id directly.
+    let server = start_server();
+    let port = server.port;
+    let (template_id, created) = create_session(port, "{}");
+    let template_info = data_object(&created);
+
+    let source_id = fake_id("ses");
+    let source_info = with_new_id(&template_info, &template_id, &source_id);
+    let payload = format!(
+        "{{\"info\":{source_info},\"messages\":[{{\"id\":\"msg_clone_source\",\"type\":\"user\",\"text\":\"Clone me\",\"time\":{{\"created\":1}}}}]}}"
+    );
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 200, "POST import source body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/experimental/session/{source_id}/export"));
+    assert_eq!(status, 200, "GET export body: {body}");
+
+    let clone_id = fake_id("ses");
+    let clone_info = with_new_id(&template_info, &template_id, &clone_id);
+    let payload = format!(
+        "{{\"info\":{clone_info},\"messages\":[{{\"id\":\"msg_clone_source\",\"type\":\"user\",\"text\":\"Clone me\",\"time\":{{\"created\":1}}}}]}}"
+    );
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 409, "POST import clone must conflict, body: {body}");
+    assert_contains(&body, "ConflictError", "clone conflict tag");
+    assert_contains(&body, &clone_id, "clone conflict resource");
+
+    let (status, body) = http_get(port, &format!("/api/session/{clone_id}"));
+    assert_eq!(status, 404, "GET clone must be 404, body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "clone not created tag");
+    assert_contains(&body, &clone_id, "clone not created sessionID");
+}
+
+#[test]
+#[ignore = "pending: experimental session import (duplicate message ids in payload)"]
+fn import_rejects_duplicate_message_ids_pending() {
+    // Upstream: session-import.test.ts "rejects an import whose message IDs
+    // repeat without creating the session" -> 409 ConflictError resource=<id>.
+    let server = start_server();
+    let port = server.port;
+    let (template_id, created) = create_session(port, "{}");
+    let new_id = fake_id("ses");
+    let info = with_new_id(&data_object(&created), &template_id, &new_id);
+    let message = "{\"id\":\"msg_duplicate\",\"type\":\"user\",\"text\":\"Twice\",\"time\":{\"created\":1}}";
+    let payload = format!("{{\"info\":{info},\"messages\":[{message},{message}]}}");
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 409, "POST duplicate import must conflict, body: {body}");
+    assert_contains(&body, "ConflictError", "duplicate conflict tag");
+    assert_contains(&body, &new_id, "duplicate conflict resource");
+
+    let (status, body) = http_get(port, &format!("/api/session/{new_id}"));
+    assert_eq!(status, 404, "GET rejected import must be 404, body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "rejected import not created tag");
+}
+
+#[test]
+#[ignore = "pending: experimental session import (invalid message payload)"]
+fn import_rejects_invalid_message_pending() {
+    // Upstream: session-import.test.ts "rejects an invalid imported message
+    // without creating the session" -> 400 InvalidRequestError kind=Payload,
+    // message mentioning ["messages"][0].
+    let server = start_server();
+    let port = server.port;
+    let (template_id, created) = create_session(port, "{}");
+    let new_id = fake_id("ses");
+    let info = with_new_id(&data_object(&created), &template_id, &new_id);
+    let payload = format!("{{\"info\":{info},\"messages\":[{{\"id\":\"msg_invalid\",\"type\":\"assistant\"}}]}}");
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 400, "POST invalid import must be 400, body: {body}");
+    assert_contains(&body, "InvalidRequestError", "invalid import tag");
+    assert_contains(&body, "\"kind\":\"Payload\"", "invalid import kind");
+    assert_contains(&body, "[\\\"messages\\\"][0]", "invalid import field path");
+
+    let (status, body) = http_get(port, &format!("/api/session/{new_id}"));
+    assert_eq!(status, 404, "GET rejected import must be 404, body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "rejected import not created tag");
+}
+
+#[test]
+#[ignore = "pending: experimental session import (missing parent)"]
+fn import_rejects_missing_parent_pending() {
+    // Upstream: session-import.test.ts "rejects a missing parent ..." ->
+    // 404 SessionNotFoundError sessionID=<parentID>, session not created.
+    let server = start_server();
+    let port = server.port;
+    let (template_id, created) = create_session(port, "{}");
+    let new_id = fake_id("ses");
+    let parent_id = fake_id("ses");
+    let info = with_parent_id(&with_new_id(&data_object(&created), &template_id, &new_id), &parent_id);
+    let payload = format!("{{\"info\":{info},\"messages\":[]}}");
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 404, "POST import with missing parent must be 404, body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "missing parent tag");
+    assert_contains(&body, &parent_id, "missing parent sessionID");
+
+    let (status, body) = http_get(port, &format!("/api/session/{new_id}"));
+    assert_eq!(status, 404, "GET rejected import must be 404, body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "rejected import not created tag");
+}
+
+#[test]
+#[ignore = "pending: experimental session import (self parent)"]
+fn import_rejects_self_parent_pending() {
+    // Upstream: session-import.test.ts "rejects a self parent ..." ->
+    // 404 SessionNotFoundError sessionID=<id>, session not created.
+    let server = start_server();
+    let port = server.port;
+    let (template_id, created) = create_session(port, "{}");
+    let new_id = fake_id("ses");
+    let info = with_parent_id(&with_new_id(&data_object(&created), &template_id, &new_id), &new_id);
+    let payload = format!("{{\"info\":{info},\"messages\":[]}}");
+    let (status, body) = http_post_status_body(port, "/api/experimental/session/import", &payload);
+    assert_eq!(status, 404, "POST import with self parent must be 404, body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "self parent tag");
+    assert_contains(&body, &new_id, "self parent sessionID");
+
+    let (status, body) = http_get(port, &format!("/api/session/{new_id}"));
+    assert_eq!(status, 404, "GET rejected import must be 404, body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "rejected import not created tag");
+}
+
+// ---------------------------------------------------------------------------
+// Not-black-box: session-instances.test.ts.
+// Upstream builds per-session Effect LayerMaps (Instance.Service selector),
+// registers plugin hooks (prompt/context/generate/permission/tool/command
+// transforms), drives a TestLLM, and reads Form/Permission services and
+// LocationServiceMap.keys directly. None of that seeding is reachable over
+// HTTP. The skeleton below asserts only the HTTP-observable isolation
+// (own form/permission visible, foreign ids 404, own reply 204) once
+// per-session instances + per-session form routes exist. Boot-once order,
+// hook temperature/tool/command effects and `locations.keys == []` remain
+// TS-internal assertions with no black-box equivalent.
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "not-black-box: per-session Effect instances/plugins/TestLLM internals; HTTP isolation pending per-session form routes"]
+fn session_instances_http_isolation_skeleton() {
+    let server = start_server();
+    let port = server.port;
+    let (first_id, _) = create_session(port, "{\"title\":\"instance_first\"}");
+    let (second_id, _) = create_session(port, "{\"title\":\"instance_second\"}");
+
+    for (session_id, foreign_id) in [(&first_id, &second_id), (&second_id, &first_id)] {
+        let (status, body) = http_post_status_body(
+            port,
+            &format!("/api/session/{session_id}/form"),
+            "{\"title\":\"instance\",\"fields\":[{\"key\":\"answer\",\"type\":\"string\"}]}",
+        );
+        assert_eq!(status, 200, "create own form body: {body}");
+        let form_id = extract_id(&body);
+
+        let (status, body) = http_post_status_body(
+            port,
+            &format!("/api/session/{session_id}/permission"),
+            "{\"action\":\"instance-test\",\"resources\":[\"instance\"]}",
+        );
+        assert_eq!(status, 200, "create own permission body: {body}");
+        let permission_id = extract_id(&body);
+
+        let (status, body) = http_get(port, &format!("/api/session/{session_id}/form"));
+        assert_eq!(status, 200, "list own forms body: {body}");
+        assert_contains(&body, &form_id, "own form listed");
+
+        // Foreign ids exist in the shared instance but belong to the other
+        // session: GET and reply must both be 404 (Rust GET already 404s;
+        // foreign reply returns 204 today, hence still ignored).
+        let (status, body) = http_get(port, &format!("/api/session/{foreign_id}/form/{form_id}"));
+        assert_eq!(status, 404, "foreign GET form must be 404, body: {body}");
+        let (status, body) = http_get(port, &format!("/api/session/{foreign_id}/permission/{permission_id}"));
+        assert_eq!(status, 404, "foreign GET permission must be 404, body: {body}");
+        let (status, body) = http_post_status_body(
+            port,
+            &format!("/api/session/{foreign_id}/form/{form_id}/reply"),
+            "{\"answer\":{\"answer\":\"wrong\"}}",
+        );
+        assert_eq!(status, 404, "foreign form reply must be 404, body: {body}");
+        let (status, body) = http_post_status_body(
+            port,
+            &format!("/api/session/{foreign_id}/permission/{permission_id}/reply"),
+            "{\"decision\":\"once\"}",
+        );
+        assert_eq!(status, 404, "foreign permission reply must be 404, body: {body}");
+
+        let (status, body) = http_post_status_body(
+            port,
+            &format!("/api/session/{session_id}/form/{form_id}/reply"),
+            "{\"answer\":{\"answer\":\"done\"}}",
+        );
+        assert_eq!(status, 204, "own form reply body: {body}");
+        let (status, body) = http_post_status_body(
+            port,
+            &format!("/api/session/{session_id}/permission/{permission_id}/reply"),
+            "{\"decision\":\"once\"}",
+        );
+        assert_eq!(status, 204, "own permission reply body: {body}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ignored-pending: session-admit-location.test.ts.
+// POST /api/session/{id}/synthetic and /compact routes are absent (only the
+// internal Engine::add_synthetic exists). `locations.keys`/`sessions.inbox`
+// assertions upstream are TS-internal; HTTP-visible admission is ported.
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "pending: POST /api/session/{id}/synthetic + /compact admission without location boot"]
+fn admit_synthetic_compact_deleted_location_pending() {
+    // Upstream: session-admit-location.test.ts "admits synthetic messages and
+    // compaction requests without booting or requiring the session Location".
+    let server = start_server();
+    let port = server.port;
+    let deleted = temp_subdir("admit-deleted");
+    let dir = deleted.display().to_string();
+    let (session_id, _) = create_session(port, &format!("{{\"location\":{{\"directory\":\"{dir}\"}}}}"));
+    std::fs::remove_dir_all(&deleted).expect("delete session worktree dir");
+
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/synthetic"),
+        "{\"text\":\"note on deleted worktree\",\"resume\":false}",
+    );
+    assert_eq!(status, 200, "POST synthetic on deleted location body: {body}");
+
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/compact"), "{}");
+    assert_eq!(status, 200, "POST compact on deleted location body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/message"));
+    assert_eq!(status, 200, "GET messages after admission body: {body}");
+    assert_contains(&body, "\"type\":\"synthetic\"", "admitted synthetic message");
+    assert_contains(&body, "\"type\":\"compaction\"", "admitted compaction message");
+}
+
+// ---------------------------------------------------------------------------
+// Ignored-pending: session-form.test.ts.
+// Per-session form routes (POST/GET /api/session/{id}/form) are absent;
+// only the global GET /api/form stub exists (covered actively above).
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "pending: per-session form routes + deleted-location list without boot/404"]
+fn session_form_deleted_and_live_location_pending() {
+    // Upstream: session-form.test.ts "lists no forms for a Session whose
+    // Location is not live, and pending forms once it is".
+    let server = start_server();
+    let port = server.port;
+    let deleted = temp_subdir("form-deleted");
+    let dir = deleted.display().to_string();
+    let (orphan_id, _) = create_session(port, &format!("{{\"location\":{{\"directory\":\"{dir}\"}}}}"));
+    std::fs::remove_dir_all(&deleted).expect("delete orphan worktree dir");
+
+    let (status, body) = http_get(port, &format!("/api/session/{orphan_id}/form"));
+    assert_eq!(status, 200, "GET forms for deleted-location session body: {body}");
+    assert_contains(&body, "\"data\":[]", "no forms for deleted-location session");
+
+    let (live_id, _) = create_session(port, "{}");
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{live_id}/form"),
+        "{\"title\":\"Pick one\",\"fields\":[{\"key\":\"answer\",\"type\":\"string\"}]}",
+    );
+    assert_eq!(status, 200, "POST form (live) body: {body}");
+    let form_id = extract_id(&body);
+    assert_contains(&body, "\"title\":\"Pick one\"", "created form title");
+
+    let (status, body) = http_get(port, &format!("/api/session/{live_id}/form"));
+    assert_eq!(status, 200, "GET forms (live) body: {body}");
+    assert_contains(&body, &form_id, "pending form listed for live session");
+}
+
+// ---------------------------------------------------------------------------
+// Ignored-pending: session-shell.test.ts (2 upstream tests).
+// Rust global shell/pty routes are 200 "running" stubs in all cases and
+// POST /api/session/{id}/shell does not exist; the declared-503
+// no-execution-plane semantics are absent.
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "pending: session shell without execution plane -> 503 ServiceUnavailableError(service=shell)"]
+fn session_shell_unavailable_host_503_pending() {
+    // Upstream: session-shell.test.ts "a shell command that cannot start
+    // answers 503, a declared status, instead of 500".
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/shell"), "{\"command\":\"echo hi\"}");
+    assert_eq!(status, 503, "POST session shell without host must be 503, body: {body}");
+    assert_contains(&body, "ServiceUnavailableError", "session shell unavailable tag");
+    assert_contains(&body, "\"service\":\"shell\"", "session shell unavailable service");
+}
+
+#[test]
+#[ignore = "pending: POST /api/shell + /api/pty without execution plane -> 503 ServiceUnavailableError"]
+fn global_shell_pty_unavailable_host_503_pending() {
+    // Upstream: session-shell.test.ts "POST /api/shell and POST /api/pty
+    // answer 503 when the host has no execution plane".
+    let server = start_server();
+    let port = server.port;
+    let dir = server.directory.display().to_string();
+    let (status, body) = http_post_status_body(port, &format!("/api/shell?location[directory]={dir}"), "{\"command\":\"echo hi\"}");
+    assert_eq!(status, 503, "POST /api/shell without host must be 503, body: {body}");
+    assert_contains(&body, "ServiceUnavailableError", "global shell unavailable tag");
+    assert_contains(&body, "\"service\":\"shell\"", "global shell unavailable service");
+
+    let (status, body) = http_post_status_body(port, &format!("/api/pty?location[directory]={dir}"), "{}");
+    assert_eq!(status, 503, "POST /api/pty without host must be 503, body: {body}");
+    assert_contains(&body, "ServiceUnavailableError", "pty unavailable tag");
+    assert_contains(&body, "\"service\":\"pty\"", "pty unavailable service");
+}

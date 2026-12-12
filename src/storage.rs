@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
 
-const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated";
+const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated, parent_id, location_json, metadata_json, permissions_json, time_archived";
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -30,11 +30,20 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         .unwrap_or_else(|| serde_json::json!({}));
     let created: i64 = row.get::<_, Option<i64>>(8)?.unwrap_or(0);
     let updated: i64 = row.get::<_, Option<i64>>(9)?.unwrap_or(0);
-    Ok(serde_json::json!({
+    let parent_id: Option<String> = row.get(10)?;
+    let parse = |i: usize| -> Option<Value> { row.get::<_, Option<String>>(i).ok().flatten().and_then(|m| serde_json::from_str::<Value>(&m).ok()) };
+    let time_archived: Option<i64> = row.get(14)?;
+    let mut v = serde_json::json!({
         "id": id, "projectID": project_id, "directory": directory, "agent": agent,
         "model": model, "title": title, "cost": cost, "tokens": tokens,
         "time": {"created": created, "updated": updated}
-    }))
+    });
+    if let Some(pid) = parent_id { v["parentID"] = Value::String(pid); }
+    if let Some(loc) = parse(11) { v["location"] = loc; }
+    if let Some(md) = parse(12) { v["metadata"] = md; }
+    if let Some(perms) = parse(13) { v["permissions"] = perms; }
+    if let Some(ta) = time_archived { v["time"]["archived"] = Value::from(ta); }
+    Ok(v)
 }
 
 /// Own SQLite DB (not upstream's). Sessions/messages/events persistence.
@@ -54,7 +63,7 @@ impl Db {
              CREATE TABLE IF NOT EXISTS sessions (
                id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT,
                model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}',
-               time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0);
+               time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER);
              CREATE TABLE IF NOT EXISTS messages (
                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER);
              CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, time_created);
@@ -63,6 +72,9 @@ impl Db {
         )?;
         // DBs created before `archived` existed: add the column (no-op if present).
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
+        for col in ["parent_id TEXT", "location_json TEXT", "metadata_json TEXT", "permissions_json TEXT", "time_archived INTEGER"] {
+            let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -70,7 +82,7 @@ impl Db {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
             "PRAGMA busy_timeout=5000;
-             CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT, model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}', time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0);
+             CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT, model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}', time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER);
              CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER);
              CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);",
         )?;
@@ -80,9 +92,9 @@ impl Db {
     pub fn upsert_session(&self, s: &Value) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute(
-            "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-             ON CONFLICT(id) DO UPDATE SET agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated",
+            "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+             ON CONFLICT(id) DO UPDATE SET agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived",
             rusqlite::params![
                 s.get("id").and_then(|v| v.as_str()),
                 s.get("projectID").and_then(|v| v.as_str()),
@@ -94,6 +106,11 @@ impl Db {
                 s.get("tokens").map(|v| v.to_string()),
                 s.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0),
                 s.pointer("/time/updated").and_then(|v| v.as_i64()).unwrap_or(0),
+                s.get("parentID").and_then(|v| v.as_str()),
+                s.get("location").map(|v| v.to_string()),
+                s.get("metadata").map(|v| v.to_string()),
+                s.get("permissions").map(|v| v.to_string()),
+                s.pointer("/time/archived").and_then(|v| v.as_i64()),
             ],
         )?;
         Ok(())
@@ -107,6 +124,14 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn list_sessions_including_archived(&self) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions ORDER BY time_created DESC");
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map([], session_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Same JSON shape as `list_sessions` entries. Archived sessions are still
     /// returned here; only listing hides them.
     pub fn get_session(&self, id: &str) -> anyhow::Result<Option<Value>> {
@@ -115,6 +140,76 @@ impl Db {
         let mut stmt = c.prepare(&sql)?;
         let mut rows = stmt.query_map([id], session_from_row)?;
         Ok(rows.next().transpose()?)
+    }
+
+    /// Export a session as `{info, messages}`. `Ok(None)` when absent.
+    pub fn export_session(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let Some(info) = self.get_session(id)? else {
+            return Ok(None);
+        };
+        let messages = self.list_messages(id)?;
+        Ok(Some(serde_json::json!({"info": info, "messages": messages})))
+    }
+
+    /// Import an exported session (`{info, messages}`), returning its id.
+    /// Idempotent by id: an existing `info.id` is returned unchanged, with
+    /// neither the session row nor its messages modified. The payload is
+    /// fully validated before anything is written, so a malformed import
+    /// (missing `info`/`id`, non-array `messages`, a message without a
+    /// string `id`, or a duplicated/already-stored message id) creates
+    /// nothing.
+    pub fn import_session(&self, data: &Value) -> anyhow::Result<String> {
+        let info = data
+            .get("info")
+            .filter(|info| info.is_object())
+            .context("import payload missing object `info`")?;
+        let id = info
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .context("import `info` missing non-empty string `id`")?
+            .to_owned();
+        if data.get("messages").is_some_and(|messages| !messages.is_array()) {
+            anyhow::bail!("import `messages` must be an array");
+        }
+        let messages: Vec<Value> = data.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        for message in &messages {
+            let message_id = message
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|mid| !mid.is_empty())
+                .context("import message missing non-empty string `id`")?;
+            if !seen.insert(message_id.to_owned()) {
+                anyhow::bail!("import messages contain duplicate id `{message_id}`");
+            }
+        }
+
+        if self.get_session(&id)?.is_some() {
+            return Ok(id);
+        }
+
+        // `messages.id` is the global primary key: ids already stored
+        // under another session would be stolen by INSERT OR REPLACE.
+        if !seen.is_empty() {
+            let conn = self.conn.lock().unwrap();
+            for message_id in &seen {
+                let owner: Option<String> = conn
+                    .query_row("SELECT session_id FROM messages WHERE id = ?1", [message_id.as_str()], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?;
+                if owner.is_some() {
+                    anyhow::bail!("import message id `{message_id}` already exists");
+                }
+            }
+        }
+
+        self.upsert_session(info)?;
+        for message in &messages {
+            self.insert_message(&id, message)?;
+        }
+        Ok(id)
     }
 
     pub fn set_archived(&self, id: &str, archived: bool) -> anyhow::Result<()> {
@@ -353,5 +448,88 @@ mod tests {
         let all = db.list_messages_page("ses_1", 10, None).unwrap();
         assert_eq!(message_ids(&all), ["msg_1", "msg_2", "msg_3", "msg_4", "msg_5"]);
         assert_eq!(all, db.list_messages("ses_1").unwrap());
+    }
+
+    #[test]
+    fn export_import_roundtrip() {
+        let source = Db::in_memory().unwrap();
+        source.upsert_session(&sample_session("ses_1", 100)).unwrap();
+        source.insert_message("ses_1", &sample_message("msg_1", 1)).unwrap();
+        source.insert_message("ses_1", &sample_message("msg_2", 2)).unwrap();
+
+        let exported = source.export_session("ses_1").unwrap().expect("session exists");
+        assert_eq!(exported["info"]["id"], "ses_1");
+        assert_eq!(message_ids(exported["messages"].as_array().unwrap()), ["msg_1", "msg_2"]);
+
+        let target = Db::in_memory().unwrap();
+        assert_eq!(target.import_session(&exported).unwrap(), "ses_1");
+        assert_eq!(target.get_session("ses_1").unwrap(), source.get_session("ses_1").unwrap());
+        assert_eq!(target.list_messages("ses_1").unwrap(), source.list_messages("ses_1").unwrap());
+        assert_eq!(target.export_session("ses_1").unwrap(), Some(exported));
+    }
+
+    #[test]
+    fn import_is_idempotent_by_id() {
+        let db = Db::in_memory().unwrap();
+        let first = serde_json::json!({
+            "info": sample_session("ses_1", 100),
+            "messages": [sample_message("msg_1", 1)],
+        });
+        assert_eq!(db.import_session(&first).unwrap(), "ses_1");
+
+        // Same id, different title/message: existing session wins, unchanged.
+        let mut changed_info = sample_session("ses_1", 100);
+        changed_info["title"] = serde_json::json!("changed");
+        let second = serde_json::json!({
+            "info": changed_info,
+            "messages": [sample_message("msg_2", 2)],
+        });
+        assert_eq!(db.import_session(&second).unwrap(), "ses_1");
+
+        let got = db.get_session("ses_1").unwrap().expect("session exists");
+        assert_eq!(got["title"], "hello");
+        assert_eq!(message_ids(&db.list_messages("ses_1").unwrap()), ["msg_1"]);
+    }
+
+    #[test]
+    fn export_missing_and_import_malformed() {
+        let db = Db::in_memory().unwrap();
+        assert!(db.export_session("missing").unwrap().is_none());
+
+        let payloads = [
+            serde_json::json!({}),
+            serde_json::json!({"info": null}),
+            serde_json::json!({"info": {}}),
+            serde_json::json!({"info": {"id": ""}}),
+            serde_json::json!({"info": {"id": "ses_1"}, "messages": {}}),
+            serde_json::json!({"info": {"id": "ses_1"}, "messages": [{"nope": 1}]}),
+            serde_json::json!({
+                "info": {"id": "ses_1"},
+                "messages": [sample_message("msg_1", 1), sample_message("msg_1", 1)],
+            }),
+        ];
+        for payload in &payloads {
+            assert!(db.import_session(payload).is_err(), "expected Err for {payload}");
+            // A rejected import never creates the session.
+            assert!(db.get_session("ses_1").unwrap().is_none(), "payload {payload} created a session");
+        }
+    }
+
+    #[test]
+    fn import_rejects_message_id_owned_by_another_session() {
+        let db = Db::in_memory().unwrap();
+        let first = serde_json::json!({
+            "info": sample_session("ses_1", 100),
+            "messages": [sample_message("msg_1", 1)],
+        });
+        db.import_session(&first).unwrap();
+
+        let clone = serde_json::json!({
+            "info": sample_session("ses_2", 100),
+            "messages": [sample_message("msg_1", 1)],
+        });
+        assert!(db.import_session(&clone).is_err());
+        assert!(db.get_session("ses_2").unwrap().is_none());
+        assert_eq!(message_ids(&db.list_messages("ses_1").unwrap()), ["msg_1"]);
     }
 }
