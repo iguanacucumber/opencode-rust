@@ -701,6 +701,30 @@ fn message_insert_on(conn: &Connection, session_id: &str, msg: &Value) -> rusqli
     )
 }
 
+const BLOB_CATALOG_COLUMNS: &str = "id, hash, mime, size, created, metadata_json";
+
+/// Row -> blob catalog JSON: `{id, hash, mime, size, time:{created}}`, plus
+/// `metadata` only when a non-null metadata value is stored.
+fn blob_catalog_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let id: Option<String> = row.get(0)?;
+    let hash: Option<String> = row.get(1)?;
+    let mime: Option<String> = row.get(2)?;
+    let size: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+    let created: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
+    let mut v = serde_json::json!({
+        "id": id.unwrap_or_default(), "hash": hash.unwrap_or_default(),
+        "mime": mime.unwrap_or_default(), "size": size, "time": {"created": created}
+    });
+    if let Some(metadata) = row
+        .get::<_, Option<String>>(5)?
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| !v.is_null())
+    {
+        v["metadata"] = metadata;
+    }
+    Ok(v)
+}
+
 /// Own SQLite DB (not upstream's). Sessions/messages/events persistence.
 pub struct Db {
     pub conn: Mutex<Connection>,
@@ -728,7 +752,11 @@ impl Db {
              CREATE TABLE IF NOT EXISTS events (
                seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
              CREATE TABLE IF NOT EXISTS blobs (
-               hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);",
+               hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
+             CREATE TABLE IF NOT EXISTS blob_catalog (
+               id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT);
+             CREATE TABLE IF NOT EXISTS blob_refs (
+               blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));",
         )?;
         // DBs created before `archived` existed: add the column (no-op if present).
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
@@ -763,7 +791,9 @@ impl Db {
              CREATE TABLE inbox_items (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
              CREATE INDEX idx_inbox_session ON inbox_items(session_id, time_created);
              CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
-             CREATE TABLE blobs (hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);",
+             CREATE TABLE blobs (hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
+             CREATE TABLE blob_catalog (id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT);
+             CREATE TABLE blob_refs (blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));",
         )?;
         // Migration guard (see `open`): stamp fresh DBs (version 0) as v1;
         // never downgrade a higher `user_version`.
@@ -1406,6 +1436,121 @@ impl Db {
         let mut stmt = c.prepare("SELECT hash FROM blobs ORDER BY created ASC, hash ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Insert (or replace) a blob catalog row: `id` is the `blob_…` catalog
+    /// id, `hash` the content hash of the bytes (see `put_blob`), `size` the
+    /// byte length. `metadata` (when `Some` and non-null) is stored verbatim
+    /// as JSON; `None`/null stores no metadata. `created` is stamped now.
+    pub fn put_catalog(&self, id: &str, hash: &str, mime: &str, size: i64, metadata: Option<&Value>) -> anyhow::Result<()> {
+        let metadata_json = metadata.filter(|v| !v.is_null()).map(|v| v.to_string());
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO blob_catalog(id, hash, mime, size, created, metadata_json) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, hash, mime, size, now_ms(), metadata_json],
+        )?;
+        Ok(())
+    }
+
+    /// Catalog row `id` as `{id, hash, mime, size, time:{created}}`, with
+    /// `metadata` present only when stored; `None` if absent.
+    pub fn get_catalog(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!("SELECT {BLOB_CATALOG_COLUMNS} FROM blob_catalog WHERE id = ?1");
+        let mut stmt = c.prepare(&sql)?;
+        let mut rows = stmt.query_map([id], blob_catalog_from_row)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// All catalog rows (same shape as `get_catalog`), oldest first
+    /// (`created ASC`, insertion order within the same millisecond).
+    pub fn list_catalog(&self) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!("SELECT {BLOB_CATALOG_COLUMNS} FROM blob_catalog ORDER BY created ASC, rowid ASC");
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map([], blob_catalog_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Replace catalog `metadata`: `Some(value)` stores it (`Some(null)`
+    /// clears), `None` clears. Other fields (incl. `created`) are untouched.
+    /// Returns `Ok(true)` iff the row exists. The metadata size cap is the
+    /// caller's job (handler maps oversize to 400 before lookup).
+    pub fn patch_catalog(&self, id: &str, metadata: Option<&Value>) -> anyhow::Result<bool> {
+        let metadata_json = metadata.filter(|v| !v.is_null()).map(|v| v.to_string());
+        let c = self.conn.lock().unwrap();
+        let n = c.execute(
+            "UPDATE blob_catalog SET metadata_json = ?1 WHERE id = ?2",
+            rusqlite::params![metadata_json, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Delete catalog row `id` and its refs (`blob_refs.blob_id = id`), in one
+    /// transaction. Returns `Some(hash)` iff the row existed and, after the
+    /// deletion, no reference to its bytes remains: no other catalog row with
+    /// the same `hash`, and no refs keyed by that `hash` or by a surviving
+    /// catalog id sharing it (such refs are kept, so `None` signals the
+    /// caller must retain the underlying `blobs` row). Missing id -> `None`.
+    pub fn delete_catalog(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let hash: Option<String> = tx
+            .query_row("SELECT hash FROM blob_catalog WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        let Some(hash) = hash else {
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM blob_refs WHERE blob_id = ?1", [id])?;
+        tx.execute("DELETE FROM blob_catalog WHERE id = ?1", [id])?;
+        let remaining_catalog: i64 = tx.query_row("SELECT COUNT(*) FROM blob_catalog WHERE hash = ?1", [&hash], |r| r.get(0))?;
+        let remaining_refs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM blob_refs \
+             WHERE blob_id = ?1 OR blob_id IN (SELECT id FROM blob_catalog WHERE hash = ?1)",
+            [&hash],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(if remaining_catalog == 0 && remaining_refs == 0 {
+            Some(hash)
+        } else {
+            None
+        })
+    }
+
+    /// Record that message `message_id` in session `session_id` references
+    /// `blob_id` (a catalog `blob_…` id). Idempotent on the PK triple.
+    pub fn add_ref(&self, blob_id: &str, session_id: &str, message_id: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR IGNORE INTO blob_refs(blob_id, session_id, message_id) VALUES(?1, ?2, ?3)",
+            rusqlite::params![blob_id, session_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Refs for `blob_id`, insertion order, each `{"blobID", "sessionID",
+    /// "messageID"}`.
+    pub fn refs_for_blob(&self, blob_id: &str) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT blob_id, session_id, message_id FROM blob_refs WHERE blob_id = ?1 ORDER BY rowid ASC")?;
+        let rows = stmt.query_map([blob_id], |r| {
+            let blob_id: Option<String> = r.get(0)?;
+            let session_id: Option<String> = r.get(1)?;
+            let message_id: Option<String> = r.get(2)?;
+            Ok(serde_json::json!({
+                "blobID": blob_id, "sessionID": session_id, "messageID": message_id
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Number of refs recorded for `blob_id`.
+    pub fn refcount(&self, blob_id: &str) -> anyhow::Result<i64> {
+        let c = self.conn.lock().unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM blob_refs WHERE blob_id = ?1", [blob_id], |r| r.get(0))?;
+        Ok(n)
     }
 }
 
@@ -2432,5 +2577,114 @@ mod tests {
         assert!(!db.delete_blob(&hash_a).unwrap());
         assert!(db.get_blob(&hash_a).unwrap().is_none());
         assert_eq!(db.list_blob_hashes().unwrap(), vec![hash_b]);
+    }
+
+    #[test]
+    fn blob_catalog_roundtrip() {
+        let db = Db::in_memory().unwrap();
+        assert!(db.get_catalog("blob_missing").unwrap().is_none());
+        assert!(db.list_catalog().unwrap().is_empty());
+        assert!(!db.patch_catalog("blob_missing", Some(&serde_json::json!({"x": 1}))).unwrap());
+        assert_eq!(db.delete_catalog("blob_missing").unwrap(), None);
+        assert_eq!(db.refcount("blob_missing").unwrap(), 0);
+        assert!(db.refs_for_blob("blob_missing").unwrap().is_empty());
+
+        let hash_a = sha256_hex(b"hello");
+        let hash_b = sha256_hex(b"");
+        db.put_catalog(
+            "blob_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &hash_a,
+            "image/png",
+            3,
+            Some(&serde_json::json!({"starred": true})),
+        )
+        .unwrap();
+        db.put_catalog("blob_bbbbbbbbbbbbbbbbbbbbbbbbbb", &hash_b, "text/plain", 0, None)
+            .unwrap();
+
+        let a = db.get_catalog("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap().unwrap();
+        assert_eq!(a["id"], "blob_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(a["hash"], hash_a);
+        assert_eq!(a["mime"], "image/png");
+        assert_eq!(a["size"], 3);
+        assert!(a["time"]["created"].as_i64().is_some_and(|t| t > 0));
+        assert_eq!(a["metadata"], serde_json::json!({"starred": true}));
+
+        // No metadata stored -> key omitted entirely.
+        let b = db.get_catalog("blob_bbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap().unwrap();
+        assert_eq!(b["hash"], hash_b);
+        assert_eq!(b["size"], 0);
+        assert!(b.get("metadata").is_none());
+        assert!(b.get("metadata_json").is_none());
+
+        // Oldest first (insertion order, even within one millisecond).
+        let listed = db.list_catalog().unwrap();
+        let ids: Vec<&str> = listed.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["blob_aaaaaaaaaaaaaaaaaaaaaaaaaa", "blob_bbbbbbbbbbbbbbbbbbbbbbbbbb"]);
+
+        // Patch replaces metadata, preserves created; None clears it.
+        let created = a["time"]["created"].clone();
+        assert!(
+            db.patch_catalog("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa", Some(&serde_json::json!({"note": "hi"})),)
+                .unwrap()
+        );
+        let patched = db.get_catalog("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap().unwrap();
+        assert_eq!(patched["metadata"], serde_json::json!({"note": "hi"}));
+        assert_eq!(patched["time"]["created"], created);
+        assert_eq!(patched["size"], 3);
+        assert!(db.patch_catalog("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa", None).unwrap());
+        let cleared = db.get_catalog("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap().unwrap();
+        assert!(cleared.get("metadata").is_none());
+
+        // Refs: PK-triple insert is idempotent, counts and listing follow.
+        db.add_ref("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa", "ses_1", "msg_1").unwrap();
+        db.add_ref("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa", "ses_1", "msg_2").unwrap();
+        db.add_ref("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa", "ses_1", "msg_1").unwrap();
+        db.add_ref("blob_bbbbbbbbbbbbbbbbbbbbbbbbbb", "ses_1", "msg_1").unwrap();
+        assert_eq!(db.refcount("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(), 2);
+        assert_eq!(db.refcount("blob_bbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap(), 1);
+        let refs = db.refs_for_blob("blob_aaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["blobID"], "blob_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(refs[0]["sessionID"], "ses_1");
+        assert_eq!(refs[0]["messageID"], "msg_1");
+        assert_eq!(refs[1]["messageID"], "msg_2");
+    }
+
+    #[test]
+    fn blob_catalog_delete_refcount() {
+        let db = Db::in_memory().unwrap();
+        let hash = sha256_hex(b"shared-bytes");
+        // Two catalog rows share one bytes row (same hash).
+        db.put_catalog("blob_11111111111111111111111111", &hash, "video/mp4", 12, None)
+            .unwrap();
+        db.put_catalog("blob_22222222222222222222222222", &hash, "video/mp4", 12, None)
+            .unwrap();
+        db.add_ref("blob_11111111111111111111111111", "ses_1", "msg_1").unwrap();
+        db.add_ref("blob_11111111111111111111111111", "ses_1", "msg_2").unwrap();
+        assert_eq!(db.refcount("blob_11111111111111111111111111").unwrap(), 2);
+
+        // Deleting the first row removes its row + refs (refcount drops to
+        // 0) but returns no hash: the second catalog row still names it.
+        assert_eq!(db.delete_catalog("blob_11111111111111111111111111").unwrap(), None);
+        assert!(db.get_catalog("blob_11111111111111111111111111").unwrap().is_none());
+        assert_eq!(db.refcount("blob_11111111111111111111111111").unwrap(), 0);
+        assert!(db.refs_for_blob("blob_11111111111111111111111111").unwrap().is_empty());
+        assert!(db.get_catalog("blob_22222222222222222222222222").unwrap().is_some());
+
+        // Deleting the last row naming the hash returns it (no catalog rows
+        // and no refs remain), so the caller may drop the `blobs` row.
+        assert_eq!(db.delete_catalog("blob_22222222222222222222222222").unwrap(), Some(hash.clone()));
+        assert_eq!(db.delete_catalog("blob_22222222222222222222222222").unwrap(), None);
+        assert!(db.list_catalog().unwrap().is_empty());
+
+        // Sole catalog row with refs: refs drop to 0 together with the row,
+        // so the hash is returned.
+        let solo_hash = sha256_hex(b"solo");
+        db.put_catalog("blob_33333333333333333333333333", &solo_hash, "image/png", 4, None)
+            .unwrap();
+        db.add_ref("blob_33333333333333333333333333", "ses_2", "msg_9").unwrap();
+        assert_eq!(db.delete_catalog("blob_33333333333333333333333333").unwrap(), Some(solo_hash));
+        assert_eq!(db.refcount("blob_33333333333333333333333333").unwrap(), 0);
     }
 }

@@ -2,9 +2,11 @@
 //!
 //! Holds registered machines and multi-use file tickets. Process-local
 //! only: a restart loses both maps. There is no link transport behind
-//! this store — invite `join` strings are minted in wire shape but
-//! redeemable by nobody, and file tickets are bearer ids bound to the
-//! exact `(machine, path)` pair they were minted for.
+//! this store, but invite `join` strings are self-contained payloads
+//! (`"ocjoin_" + base64url(JSON{name, reach, expires})`) redeemable via
+//! [`MachineStore::redeem_invite`] on any store instance, and file
+//! tickets are bearer ids bound to the exact `(machine, path)` pair
+//! they were minted for.
 //!
 //! Wire shapes emitted here:
 //! - [`MachineStore::add`] returns the spec `Machine.Invite`:
@@ -26,10 +28,19 @@
 //!   [`JOIN_MAX_LEN`] (unreachable at the current join size; kept as the
 //!   §4.3 guard).
 //!
-//! A failed `add` leaves the store unchanged. Re-adding a name upserts
-//! `reach` and the invite expiry (never a conflict) and preserves the
-//! original `added_ms`. Removing a machine does not revoke its tickets;
-//! reads re-check machine existence separately (r6 §4.4).
+//! [`MachineStore::redeem_invite`] error kinds:
+//! - [`ERR_MALFORMED_JOIN`] (`"malformed_join"`): missing `ocjoin_`
+//!   prefix, bad/non-canonical base64url, non-JSON or non-object
+//!   payload, or a payload `{name, reach, expires}` failing shape
+//!   validation (name/reach rules as in `add`, `expires` an integer).
+//! - [`ERR_EXPIRED_JOIN`] (`"expired_join"`): well-formed payload whose
+//!   `expires` is at or before now (validity is `now < expires`).
+//!
+//! A failed `add` or redeem leaves the store unchanged. Re-adding a
+//! name upserts `reach` and the invite expiry (never a conflict) and
+//! preserves the original `added_ms`. Removing a machine does not
+//! revoke its tickets; reads re-check machine existence separately
+//! (r6 §4.4).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard};
@@ -58,6 +69,13 @@ pub const ERR_INVALID_REACH: &str = "invalid_reach";
 /// [`MachineStore::add`] error kind: minted `join` too long.
 pub const ERR_JOIN_TOO_LONG: &str = "join_too_long";
 
+/// [`MachineStore::redeem_invite`] error kind: `join` is not a
+/// well-formed invite payload.
+pub const ERR_MALFORMED_JOIN: &str = "malformed_join";
+
+/// [`MachineStore::redeem_invite`] error kind: invite payload expired.
+pub const ERR_EXPIRED_JOIN: &str = "expired_join";
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
@@ -79,6 +97,64 @@ fn is_valid_reach(reach: &[Value]) -> bool {
         };
         map.len() == 2 && map.get("type").and_then(Value::as_str) == Some("url") && map.get("url").is_some_and(Value::is_string)
     })
+}
+
+const BASE64URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Manual base64url encoding (no padding), for the invite payload.
+fn base64url_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = u32::from_be_bytes([0, chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)]);
+        out.push(BASE64URL_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(BASE64URL_ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64URL_ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64URL_ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// Manual base64url decoding. Strict: optional trailing `=` padding is
+/// accepted, but any non-alphabet byte, a lone trailing char
+/// (`len % 4 == 1`), or a non-canonical encoding (non-zero trailing
+/// bits) is rejected.
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    if trimmed.is_empty() || trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut vals: Vec<u32> = Vec::with_capacity(trimmed.len());
+    for &b in trimmed.as_bytes() {
+        let v = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a' + 26),
+            b'0'..=b'9' => u32::from(b - b'0' + 52),
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        let mut n: u32 = 0;
+        for &v in chunk {
+            n = (n << 6) | v;
+        }
+        n <<= 6 * (4 - chunk.len());
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    (base64url_encode(&out) == trimmed).then_some(out)
 }
 
 /// One registered machine.
@@ -143,12 +219,13 @@ impl MachineStore {
         if !is_valid_reach(reach) {
             return Err(ERR_INVALID_REACH.to_owned());
         }
-        let join = crate::types::gen_id("ocjoin");
+        let expires = now_ms.saturating_add(INVITE_TTL_MS);
+        let reach = reach.to_vec();
+        let payload = json!({"name": name, "reach": &reach, "expires": expires});
+        let join = format!("ocjoin_{}", base64url_encode(payload.to_string().as_bytes()));
         if join.len() > JOIN_MAX_LEN {
             return Err(ERR_JOIN_TOO_LONG.to_owned());
         }
-        let expires = now_ms.saturating_add(INVITE_TTL_MS);
-        let reach = reach.to_vec();
         let mut inner = lock(&self.inner);
         match inner.machines.get_mut(name) {
             Some(entry) => {
@@ -173,6 +250,79 @@ impl MachineStore {
             "expires": expires,
             "reach": reach,
         }))
+    }
+
+    /// Redeem a `join` string minted by [`MachineStore::add`]: decode
+    /// its `{name, reach, expires}` payload, validate it (expiry
+    /// against the wall clock), and persist the machine in this store.
+    ///
+    /// Returns the spec `Machine.Info` value for the redeemed machine
+    /// (same wire as [`MachineStore::get`] / [`MachineStore::list`]).
+    /// Errors are [`ERR_MALFORMED_JOIN`] / [`ERR_EXPIRED_JOIN`]; on
+    /// error the store is unchanged. Redeeming is multi-use until
+    /// expiry (never consumed), and upserts like `add` when the name
+    /// is already registered (preserving the original `added_ms`,
+    /// taking `reach`/invite expiry from the payload).
+    pub fn redeem_invite(&self, join: &str) -> Result<Value, String> {
+        self.redeem_invite_at(join, crate::types::now_ms())
+    }
+
+    /// Like [`MachineStore::redeem_invite`], but expiry is evaluated
+    /// at the injected `now_ms` (validity is `now_ms < expires`).
+    pub fn redeem_invite_at(&self, join: &str, now_ms: i64) -> Result<Value, String> {
+        let malformed = || ERR_MALFORMED_JOIN.to_owned();
+        if join.len() > JOIN_MAX_LEN {
+            return Err(malformed());
+        }
+        let Some(payload) = join.strip_prefix("ocjoin_") else {
+            return Err(malformed());
+        };
+        let Some(bytes) = base64url_decode(payload) else {
+            return Err(malformed());
+        };
+        let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
+            return Err(malformed());
+        };
+        let Some(obj) = payload.as_object() else {
+            return Err(malformed());
+        };
+        if obj.len() != 3 {
+            return Err(malformed());
+        }
+        let (Some(name), Some(reach), Some(expires)) = (
+            obj.get("name").and_then(Value::as_str),
+            obj.get("reach").and_then(Value::as_array),
+            obj.get("expires").and_then(Value::as_i64),
+        ) else {
+            return Err(malformed());
+        };
+        if !is_valid_name(name) || !is_valid_reach(reach) {
+            return Err(malformed());
+        }
+        if expires <= now_ms {
+            return Err(ERR_EXPIRED_JOIN.to_owned());
+        }
+        let name = name.to_owned();
+        let reach = reach.clone();
+        let mut inner = lock(&self.inner);
+        let entry = match inner.machines.get_mut(&name) {
+            Some(existing) => {
+                existing.reach.clone_from(&reach);
+                existing.invite_expires_ms = expires;
+                existing.clone()
+            }
+            None => {
+                let entry = MachineEntry {
+                    name: name.clone(),
+                    reach: reach.clone(),
+                    invite_expires_ms: expires,
+                    added_ms: now_ms,
+                };
+                inner.machines.insert(name, entry.clone());
+                entry
+            }
+        };
+        Ok(info_wire(&entry))
     }
 
     /// All machines as spec `Machine.Info` values, sorted by id.
@@ -467,6 +617,134 @@ mod tests {
         let ticket = minted["ticket"].as_str().unwrap();
         assert!(store.verify_ticket_at(ticket, "ghost", "ghost:/x", T0));
         assert_eq!(store.get("ghost"), None);
+    }
+
+    #[test]
+    fn redeem_roundtrip_add_to_redeem_to_list() {
+        let source = MachineStore::new();
+        let invite = source.add_at("alpha", &url_reach(), T0).unwrap();
+        let join = invite["join"].as_str().unwrap().to_owned();
+
+        // The join payload is exactly `{name, reach, expires}`.
+        let payload: Value = serde_json::from_slice(&base64url_decode(join.strip_prefix("ocjoin_").unwrap()).unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            json!({"name": "alpha", "reach": url_reach(), "expires": T0 + INVITE_TTL_MS})
+        );
+
+        // Redeeming into a fresh store persists the machine there.
+        let target = MachineStore::new();
+        let info = target.redeem_invite_at(&join, T0 + 1).unwrap();
+        assert_eq!(keys(&info), BTreeSet::from(["id", "status"]));
+        assert_eq!(info["id"], "alpha");
+        assert_eq!(target.list(), vec![info]);
+        let entry = target.get_entry("alpha").unwrap();
+        assert_eq!(entry.reach, url_reach());
+        assert_eq!(entry.invite_expires_ms, T0 + INVITE_TTL_MS);
+        assert_eq!(entry.added_ms, T0 + 1);
+
+        // Wall-clock wrapper redeems a just-minted join on another store.
+        let other = MachineStore::new();
+        let minted = other.add("beta", &url_reach()).unwrap();
+        let third = MachineStore::new();
+        let info = third.redeem_invite(minted["join"].as_str().unwrap()).unwrap();
+        assert_eq!(info["id"], "beta");
+        assert!(third.list().iter().any(|m| m["id"] == "beta"));
+
+        // Redeeming on the originating store upserts, preserving `added_ms`.
+        source.redeem_invite_at(&join, T0 + 2).unwrap();
+        assert_eq!(source.get_entry("alpha").unwrap().added_ms, T0);
+        assert_eq!(source.list().len(), 1);
+    }
+
+    #[test]
+    fn redeem_expired_at_boundary_leaves_store_unchanged() {
+        let source = MachineStore::new();
+        let invite = source.add_at("alpha", &url_reach(), T0).unwrap();
+        let join = invite["join"].as_str().unwrap().to_owned();
+        let expires = T0 + INVITE_TTL_MS;
+
+        // One ms before expiry still redeems.
+        assert!(MachineStore::new().redeem_invite_at(&join, expires - 1).is_ok());
+        for now in [expires, expires + 1] {
+            let target = MachineStore::new();
+            assert_eq!(target.redeem_invite_at(&join, now), Err(ERR_EXPIRED_JOIN.to_owned()), "now {now}");
+            assert!(target.list().is_empty());
+            assert_eq!(target.get_entry("alpha"), None);
+        }
+    }
+
+    #[test]
+    fn redeem_rejects_tampered_and_malformed_joins() {
+        let source = MachineStore::new();
+        let invite = source.add_at("alpha", &url_reach(), T0).unwrap();
+        let join = invite["join"].as_str().unwrap().to_owned();
+        let payload = join.strip_prefix("ocjoin_").unwrap().to_owned();
+
+        // Flip the first payload char: the first decoded byte is no
+        // longer `{`, so the payload cannot parse as a JSON object.
+        let first = if payload.starts_with('A') { 'B' } else { 'A' };
+        let flipped = format!("ocjoin_{first}{}", &payload[1..]);
+        // Truncate the payload in half: the decoded JSON is cut off.
+        let truncated = format!("ocjoin_{}", &payload[..payload.len() / 2]);
+
+        let craft = |v: Value| format!("ocjoin_{}", base64url_encode(v.to_string().as_bytes()));
+        let bad_name = craft(json!({"name": "Bad Name", "reach": url_reach(), "expires": T0 + 1000}));
+        let bad_reach = craft(json!({"name": "alpha", "reach": [{"type": "iroh"}], "expires": T0 + 1000}));
+        let missing_expires = craft(json!({"name": "alpha", "reach": url_reach()}));
+        let extra_key = craft(json!({"name": "alpha", "reach": url_reach(), "expires": T0 + 1000, "extra": true}));
+        let string_expires = craft(json!({"name": "alpha", "reach": url_reach(), "expires": "soon"}));
+        let not_json = format!("ocjoin_{}", base64url_encode(b"hello"));
+        let not_object = craft(json!(["alpha"]));
+
+        let cases = [
+            String::new(),
+            "ocjoin_".to_owned(),
+            payload.clone(),
+            format!("ocjoin_{payload}!"),
+            "ocjoin_!!!".to_owned(),
+            flipped,
+            truncated,
+            bad_name,
+            bad_reach,
+            missing_expires,
+            extra_key,
+            string_expires,
+            not_json,
+            not_object,
+        ];
+        for case in &cases {
+            let target = MachineStore::new();
+            assert_eq!(
+                target.redeem_invite_at(case, T0 + 1),
+                Err(ERR_MALFORMED_JOIN.to_owned()),
+                "join {case:?}"
+            );
+            assert!(target.list().is_empty(), "store unchanged for {case:?}");
+        }
+    }
+
+    #[test]
+    fn base64url_known_vectors_roundtrip_and_rejects() {
+        assert_eq!(base64url_encode(b""), "");
+        assert_eq!(base64url_encode(b"f"), "Zg");
+        assert_eq!(base64url_encode(b"fo"), "Zm8");
+        assert_eq!(base64url_encode(b"foo"), "Zm9v");
+        assert_eq!(base64url_encode(b"hello"), "aGVsbG8");
+        assert_eq!(base64url_encode(&[0xff, 0xfe]), "__4");
+        assert_eq!(base64url_decode("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(base64url_decode("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(base64url_decode(""), None);
+        assert_eq!(base64url_decode("Z"), None);
+        assert_eq!(base64url_decode("Z!"), None);
+        // `Zh` decodes towards `f` but has non-zero trailing bits.
+        assert_eq!(base64url_decode("Zh"), None);
+
+        let data: Vec<u8> = (0..=255u8).collect();
+        for len in 1..=data.len() {
+            let slice = &data[..len];
+            assert_eq!(base64url_decode(&base64url_encode(slice)), Some(slice.to_vec()), "len {len}");
+        }
     }
 
     #[test]

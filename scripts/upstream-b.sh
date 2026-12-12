@@ -15,20 +15,38 @@
 #   OPENCODE_RUST_BIN  binary path (default <repo>/target/debug/opencode-rust)
 #   UPSTREAM_SERVER_DIR  upstream packages/server dir
 #                        (default /tmp/opencode/upstream/packages/server)
+#   OPENCODE_FLAGS   comma-separated flag overrides (e.g. -full_codemode);
+#                    exported unchanged to the Rust server and the bun/shim
+#                    test process (shim dedicated spawns inherit it via
+#                    their ...process.env spread). Passthrough only: this
+#                    script never sets or defaults it.
+#   RUST_SHIM_CHANNEL  shim channel passthrough (e.g. dev): exported
+#                    unchanged. The shim maps `dev` to
+#                    OPENCODE_RUST_CHANNEL=dev on dedicated spawns, and the
+#                    shared Rust server falls back to it for flag defaults.
+#                    Passthrough only: never set/defaulted by this script.
 #
 # The shared Rust server on RUST_TEST_PORT is the RUST_TEST_URL fallback for
 # shim paths without a per-config-directory dedicated spawn. The bun runs
 # also get RUST_BIN=$BIN, so shim dedicated spawns (per make/serveRoutes
 # with config.directory) use the same binary as the shared server.
 #
-# Prints a Markdown results table on stdout; per-file logs + server log
-# are kept under the printed temp dir. Exit 1 if any test fails/errors,
-# 2 on harness/setup errors, 0 only if every file passes.
+# Prints a Markdown results table on stdout, followed by one JSON object
+# per file plus a summary object; the same JSON lines are appended as
+# each file finishes (summary at the end) to results.json in the printed
+# temp dir, whose full path is printed with the table. Per-file logs +
+# server log are kept under the printed temp dir. Exit 1 if any test
+# fails/errors, 2 on harness/setup errors, 0 only if every file passes.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${OPENCODE_RUST_BIN:-$ROOT/target/debug/opencode-rust}"
 export RUST_BIN="$BIN"
+# Passthrough only (see header): keep caller-set values exported to the
+# Rust server and bun/shim children; export of an unset name is a no-op
+# and this script assigns neither variable a default.
+export OPENCODE_FLAGS
+export RUST_SHIM_CHANNEL
 PORT="${RUST_TEST_PORT:-14311}"
 BASE="http://127.0.0.1:$PORT"
 SERVER_DIR="${UPSTREAM_SERVER_DIR:-/tmp/opencode/upstream/packages/server}"
@@ -60,6 +78,7 @@ for arg in "$@"; do
 		printf 'file: test basename without .test.ts (e.g. flag fs); default: all files\n' >&2
 		printf 'files: %s\n' "${FILES[*]}" >&2
 		printf 'env: RUST_TEST_PORT (default 14311), OPENCODE_RUST_BIN, UPSTREAM_SERVER_DIR\n' >&2
+		printf 'env passthrough (exported unchanged, never defaulted): OPENCODE_FLAGS, RUST_SHIM_CHANNEL\n' >&2
 		exit 2
 		;;
 	-*)
@@ -161,7 +180,9 @@ TMP="$(mktemp -d)"
 LOGDIR="$TMP/logs"
 mkdir -p "$LOGDIR"
 RESULTS="$TMP/results.tsv"
+RESULTS_JSON="$TMP/results.json"
 : >"$RESULTS"
+: >"$RESULTS_JSON"
 PID=""
 
 kill_server() {
@@ -248,6 +269,13 @@ parse_counts() {
 	' "$1"
 }
 
+# Append one per-file JSON object to $RESULTS_JSON (echoed at the end).
+# File names come from the fixed FILES list and pass/fail are numeric by
+# construction in the run loop, so no JSON escaping is needed.
+append_result_json() {
+	printf '{"file":"%s.test.ts","pass":%s,"fail":%s,"status":"%s"}\n' "$1" "$2" "$3" "$4" >>"$RESULTS_JSON"
+}
+
 # --- run files sequentially --------------------------------------------------
 total_pass=0
 total_fail=0
@@ -257,6 +285,7 @@ aborted=0
 for f in "${FILES[@]}"; do
 	if [ "$aborted" = 1 ]; then
 		printf '%s\t0\t0\tERR\taborted (server died earlier)\n' "$f" >>"$RESULTS"
+		append_result_json "$f" 0 0 ERR
 		total_err=$((total_err + 1))
 		continue
 	fi
@@ -265,6 +294,7 @@ for f in "${FILES[@]}"; do
 		tail -n 30 "$TMP/server.log" >&2 2>/dev/null || true
 		aborted=1
 		printf '%s\t0\t0\tERR\tserver died before test\n' "$f" >>"$RESULTS"
+		append_result_json "$f" 0 0 ERR
 		total_err=$((total_err + 1))
 		continue
 	fi
@@ -314,6 +344,7 @@ for f in "${FILES[@]}"; do
 	total_pass=$((total_pass + pass))
 	total_fail=$((total_fail + fail))
 	printf '%s\t%s\t%s\t%s\trc=%s\n' "$f" "$pass" "$fail" "$status" "$rc" >>"$RESULTS"
+	append_result_json "$f" "$pass" "$fail" "$status"
 done
 
 # --- results table -----------------------------------------------------------
@@ -323,12 +354,19 @@ printf 'port: %s  RUST_TEST_URL: %s\n' "$PORT" "$BASE"
 printf 'binary: %s\n' "$BIN"
 printf 'upstream server dir: %s\n' "$SERVER_DIR"
 printf 'logs: %s (server.log: %s/server.log)\n' "$LOGDIR" "$TMP"
+printf 'results.json: %s\n' "$RESULTS_JSON"
 printf '\n'
 printf '| File | Pass | Fail | Result |\n'
 printf '|---|---:|---:|---|\n'
 awk -F '\t' '{printf "| %s.test.ts | %s | %s | %s |\n", $1, $2, $3, $4}' "$RESULTS"
 printf '| **Total** | **%s** | **%s** | %s |\n' \
 	"$total_pass" "$total_fail" "$(if [ "$total_err" = 0 ]; then printf 'no harness errors'; else printf '%s ERR (unparsed/aborted)' "$total_err"; fi)"
+
+# Summary JSON line last in the file, then echo the whole JSONL as the
+# final stdout lines (per-file objects were appended as each file ran).
+printf '{"summary":true,"pass":%s,"fail":%s,"errors":%s,"files":%s}\n' \
+	"$total_pass" "$total_fail" "$total_err" "${#FILES[@]}" >>"$RESULTS_JSON"
+cat "$RESULTS_JSON"
 
 kill_server
 trap - EXIT INT TERM

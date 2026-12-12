@@ -15,6 +15,13 @@ const INTERNAL_SETTINGS_KEYS: &[&str] = &["baseURL", "baseUrl", "base_url", "api
 /// Flat spellings of the reasoning effort accepted in settings. They are
 /// consumed and re-emitted in OpenRouter's `reasoning: { "effort": .. }` shape.
 const REASONING_EFFORT_ALIASES: &[&str] = &["reasoning_effort", "reasoningEffort"];
+/// Flat spellings of the reasoning token budget accepted in settings
+/// (top-level and inside a `reasoning` object). They are consumed and
+/// re-emitted as OpenRouter's `reasoning: { "max_tokens": .. }`: OpenRouter's
+/// reasoning object takes `effort` / `max_tokens` / `exclude`, and has no
+/// `budget_tokens` key (that is the Anthropic spelling), so `budget_tokens`
+/// is only an input alias here and never reaches the wire.
+const REASONING_BUDGET_ALIASES: &[&str] = &["budget_tokens", "budgetTokens"];
 
 /// Responses API path relative to the provider `base_url`
 /// (`POST {base_url}/responses`). Used by [`OpenRouterProvider::stream_chat`]
@@ -83,11 +90,14 @@ impl OpenRouterProvider {
 /// 2. Extra fields from `model.settings` (e.g. `provider` routing,
 ///    `transforms`, `temperature`), excluding managed fields, internal
 ///    provider-configuration keys (`baseURL`, `apiKey`, `headers`, ...), and the
-///    reasoning-effort aliases below.
+///    reasoning-effort / reasoning-budget aliases below.
 /// 3. Normalized `reasoning` derived from settings: an existing
 ///    `reasoning` object is preserved, a `reasoning` string becomes
 ///    `{"effort": <string>}`, and a flat `reasoning_effort` /
-///    `reasoningEffort` / `effort` value sets `effort` on that object.
+///    `reasoningEffort` / `effort` value sets `effort` on that object. A
+///    `budget_tokens` / `budgetTokens` budget (nested in `reasoning` or flat)
+///    is mapped to the OpenRouter reasoning key `max_tokens` (see
+///    [`reasoning_from_settings`]), preserving any `effort` alongside it.
 /// 4. Explicit `tools`, mapped to OpenAI function shape; omitted when empty.
 pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
     let mut stream_options = Map::new();
@@ -139,6 +149,7 @@ fn is_managed_or_consumed(key: &str, value: &Value) -> bool {
         || INTERNAL_SETTINGS_KEYS.contains(&key)
         || key == "reasoning"
         || REASONING_EFFORT_ALIASES.contains(&key)
+        || REASONING_BUDGET_ALIASES.contains(&key)
         || (key == "effort" && is_reasoning_effort_value(value))
 }
 
@@ -150,14 +161,46 @@ fn is_reasoning_effort_value(value: &Value) -> bool {
     }
 }
 
+/// A reasoning budget is a positive token count; anything else (zero,
+/// negative, fractional, or non-numeric) is dropped rather than emitted as
+/// an invalid `reasoning.max_tokens`.
+fn is_reasoning_budget_value(value: &Value) -> bool {
+    value.as_u64().is_some_and(|budget| budget > 0)
+}
+
 /// Normalize settings' reasoning configuration to OpenRouter's
 /// `reasoning: { ... }` object, or `None` when settings carry no reasoning.
+///
+/// OpenRouter's reasoning object takes `effort` / `max_tokens` / `exclude`
+/// (other keys present in a settings `reasoning` object are preserved
+/// as-is). A token budget may be spelled Anthropic-style as
+/// `budget_tokens` (or `budgetTokens`), either nested
+/// (`reasoning: { "budget_tokens": N }`) or flat (top-level
+/// `budget_tokens` in settings); it is mapped onto the OpenRouter key
+/// `max_tokens` and the `budget_tokens` spelling never reaches the wire.
+/// `effort` and the budget are independent fields: when both are given,
+/// both are emitted (`{"effort": .., "max_tokens": ..}`).
+///
+/// Budget precedence, highest first: a valid flat `budget_tokens` /
+/// `budgetTokens`, then an explicit nested `reasoning.max_tokens`, then a
+/// valid nested `reasoning.budget_tokens` alias. (Flat-over-nested mirrors
+/// flat effort; native-over-alias mirrors the Responses max-token
+/// translation.) Only positive integer budgets count
+/// ([`is_reasoning_budget_value`]); an invalid budget is dropped.
 fn reasoning_from_settings(settings: &Map<String, Value>) -> Option<Value> {
     let flat_effort = settings
         .get("reasoning_effort")
         .or_else(|| settings.get("reasoningEffort"))
         .or_else(|| settings.get("effort"))
         .filter(|value| is_reasoning_effort_value(value));
+
+    let mut flat_budget: Option<Value> = None;
+    for alias in REASONING_BUDGET_ALIASES {
+        if let Some(value) = settings.get(*alias).filter(|value| is_reasoning_budget_value(value)) {
+            flat_budget = Some(value.clone());
+            break;
+        }
+    }
 
     let mut reasoning = match settings.get("reasoning") {
         Some(Value::Object(map)) => map.clone(),
@@ -173,6 +216,24 @@ fn reasoning_from_settings(settings: &Map<String, Value>) -> Option<Value> {
         }
         _ => Map::new(),
     };
+
+    // Consume every nested budget spelling (never emitted), remembering the
+    // first valid one as the alias-tier candidate for `max_tokens`.
+    let mut nested_budget: Option<Value> = None;
+    for alias in REASONING_BUDGET_ALIASES {
+        if let Some(value) = reasoning.remove(*alias) {
+            if nested_budget.is_none() && is_reasoning_budget_value(&value) {
+                nested_budget = Some(value);
+            }
+        }
+    }
+    if let Some(budget) = flat_budget {
+        reasoning.insert("max_tokens".into(), budget);
+    } else if !reasoning.contains_key("max_tokens") {
+        if let Some(budget) = nested_budget {
+            reasoning.insert("max_tokens".into(), budget);
+        }
+    }
 
     if let Some(effort) = flat_effort {
         reasoning.insert("effort".into(), effort.clone());
@@ -410,6 +471,7 @@ fn is_responses_managed_or_consumed(key: &str, value: &Value) -> bool {
         || settings_key_in(RESPONSES_HINT_SETTING_KEYS, key)
         || key.eq_ignore_ascii_case("reasoning")
         || settings_key_in(REASONING_EFFORT_ALIASES, key)
+        || settings_key_in(REASONING_BUDGET_ALIASES, key)
         || (key.eq_ignore_ascii_case("effort") && is_reasoning_effort_value(value))
 }
 
@@ -1961,10 +2023,14 @@ pub fn variant_settings(model: &ModelInfo, variant_id: Option<&str>) -> Option<V
 ///   keys (`baseURL`, `apiKey`, `headers`, ...), which are never
 ///   overwritten or inserted (see `is_managed_or_consumed`).
 /// - Reasoning is normalised exactly as in [`build_body`] (a `reasoning`
-///   object/string/bool, or a flat `reasoning_effort`/`reasoningEffort`/
-///   `effort`, becomes `reasoning: {...}`): the variant's reasoning
-///   fields (e.g. `effort`) win per-key over an existing `body.reasoning`,
-///   whose other fields are preserved.
+///   object/string/bool, a flat `reasoning_effort`/`reasoningEffort`/
+///   `effort`, or a nested/flat `budget_tokens`/`budgetTokens` budget —
+///   emitted as `reasoning.max_tokens` — becomes `reasoning: {...}`): the
+///   variant's reasoning fields (e.g. `effort`, or a budget's `max_tokens`)
+///   win per-key over an existing `body.reasoning`, whose other fields
+///   are preserved. An existing `body.reasoning` is normalised the same
+///   way first, so a raw `budget_tokens` already in the body is mapped to
+///   `max_tokens` instead of surviving alongside the variant's fields.
 ///
 /// No-op when `variant_id` is `None`/empty or unknown, the matching
 /// variant has no settings object, or `body` is not a JSON object.
@@ -1982,8 +2048,18 @@ pub fn apply_variant(model: &ModelInfo, variant_id: Option<&str>, body: &mut Val
         body.insert(key.clone(), value.clone());
     }
     if let Some(reasoning) = reasoning_from_settings(&settings) {
+        // Normalise an existing body reasoning first (via a synthetic
+        // settings map) so e.g. a raw nested `budget_tokens` becomes
+        // `max_tokens` here too, instead of leaking next to the variant's.
         let mut merged = match body.get("reasoning") {
-            Some(Value::Object(existing)) => existing.clone(),
+            Some(Value::Object(existing)) => {
+                let mut synthetic = Map::new();
+                synthetic.insert("reasoning".into(), Value::Object(existing.clone()));
+                match reasoning_from_settings(&synthetic) {
+                    Some(Value::Object(normalised)) => normalised,
+                    _ => Map::new(),
+                }
+            }
             _ => Map::new(),
         };
         if let Value::Object(variant_reasoning) = reasoning {
@@ -2155,12 +2231,16 @@ mod variant_tests {
 
 /// Whether a settings key carries reasoning configuration that
 /// [`reasoning_from_settings`] consumes (`reasoning` itself, the flat
-/// `reasoning_effort`/`reasoningEffort` aliases, or a valid flat `effort`).
-/// Such keys are "consumed" per `is_managed_or_consumed`, but for
-/// [`with_variant`] they must be merged (normalised) rather than dropped,
-/// so that [`build_body`]'s reasoning passthrough picks them up.
+/// `reasoning_effort`/`reasoningEffort` effort aliases, the flat
+/// `budget_tokens`/`budgetTokens` budget aliases, or a valid flat
+/// `effort`). Such keys are "consumed" per `is_managed_or_consumed`, but
+/// for [`with_variant`] they must be merged (normalised) rather than
+/// dropped, so that [`build_body`]'s reasoning passthrough picks them up.
 fn is_reasoning_settings_key(key: &str, value: &Value) -> bool {
-    key == "reasoning" || REASONING_EFFORT_ALIASES.contains(&key) || (key == "effort" && is_reasoning_effort_value(value))
+    key == "reasoning"
+        || REASONING_EFFORT_ALIASES.contains(&key)
+        || REASONING_BUDGET_ALIASES.contains(&key)
+        || (key == "effort" && is_reasoning_effort_value(value))
 }
 
 /// Clone `model`, merging the settings of variant `variant_id` into the
@@ -2177,9 +2257,11 @@ fn is_reasoning_settings_key(key: &str, value: &Value) -> bool {
 ///   merged normalised (via [`reasoning_from_settings`]) per-key over the
 ///   model's existing reasoning and stored back under `settings.reasoning`
 ///   (flat aliases removed), so the variant's effort wins regardless of
-///   which spelling either side used, other reasoning fields (e.g.
-///   `exclude`) survive, and [`build_body`] emits
-///   `reasoning: { "effort": .. }` from the merged settings.
+///   which spelling either side used, a variant budget (nested or flat
+///   `budget_tokens`) is stored as `reasoning.max_tokens` and wins over a
+///   base `max_tokens`, other reasoning fields (e.g. `exclude`, or an
+///   `effort` when only the budget is overridden) survive, and
+///   [`build_body`] emits the merged `reasoning: { ... }` object.
 /// - When `variant_id` is `None`/empty/unknown, or the matching variant
 ///   has no settings object, the clone is returned unchanged. When a
 ///   variant does match but `model.settings` is not an object, merging
@@ -2216,6 +2298,9 @@ pub fn with_variant(model: &ModelInfo, variant_id: Option<&str>) -> ModelInfo {
         }
         settings.remove("reasoning");
         for alias in REASONING_EFFORT_ALIASES {
+            settings.remove(*alias);
+        }
+        for alias in REASONING_BUDGET_ALIASES {
             settings.remove(*alias);
         }
         if settings.get("effort").is_some_and(is_reasoning_effort_value) {
@@ -2498,5 +2583,214 @@ mod with_variant_tests {
             body.get("variant").is_none(),
             "variant selector must not leak into the body: {body}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reasoning `budget_tokens` support: a nested or flat budget is mapped to
+// OpenRouter's `reasoning.max_tokens` (see `reasoning_from_settings`),
+// preserving `effort` alongside it, via `build_body` and via variant
+// settings (`apply_variant` / `with_variant`).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod reasoning_budget_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn budget_model(settings: Value, variants: Vec<Value>) -> ModelInfo {
+        ModelInfo {
+            id: "anthropic/claude-test".into(),
+            model_id: "anthropic/claude-test".into(),
+            provider_id: "openrouter".into(),
+            model_type: "chat".into(),
+            family: None,
+            name: "Claude Test".into(),
+            package: None,
+            settings,
+            headers: std::collections::BTreeMap::new(),
+            capabilities: json!({}),
+            variants,
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: None,
+        }
+    }
+
+    fn body_for(settings: Value) -> Value {
+        let messages = [ChatMessage::text("user", "hello")];
+        build_body(&budget_model(settings, vec![]), &messages, &[]).expect("build_body")
+    }
+
+    #[test]
+    fn build_body_maps_nested_budget_tokens_to_reasoning_max_tokens() {
+        let body = body_for(json!({"reasoning": {"budget_tokens": 1024}}));
+
+        assert_eq!(body["reasoning"], json!({"max_tokens": 1024}));
+        assert!(body.get("budget_tokens").is_none(), "flat budget must not leak: {body}");
+    }
+
+    #[test]
+    fn build_body_maps_flat_budget_tokens_aliases_to_reasoning_max_tokens() {
+        for alias in ["budget_tokens", "budgetTokens"] {
+            let mut settings = Map::new();
+            settings.insert(alias.into(), json!(2048));
+            let body = body_for(Value::Object(settings));
+
+            assert_eq!(body["reasoning"], json!({"max_tokens": 2048}), "alias {alias}");
+            assert!(body.get(alias).is_none(), "alias {alias} must be consumed");
+        }
+    }
+
+    #[test]
+    fn build_body_preserves_effort_alongside_budget_tokens() {
+        // Nested effort + nested budget (+ exclude) all survive the mapping.
+        let body = body_for(json!({"reasoning": {"effort": "high", "budget_tokens": 1024, "exclude": true}}));
+        assert_eq!(body["reasoning"], json!({"effort": "high", "exclude": true, "max_tokens": 1024}));
+
+        // Flat effort alias + flat budget.
+        let body = body_for(json!({"reasoning_effort": "high", "budget_tokens": 512}));
+        assert_eq!(body["reasoning"], json!({"effort": "high", "max_tokens": 512}));
+        assert!(body.get("budget_tokens").is_none());
+
+        // Reasoning string + flat budget.
+        let body = body_for(json!({"reasoning": "medium", "budget_tokens": 512}));
+        assert_eq!(body["reasoning"], json!({"effort": "medium", "max_tokens": 512}));
+    }
+
+    #[test]
+    fn build_body_budget_precedence_flat_then_native_then_nested_alias() {
+        // A flat budget wins over a nested budget alias; effort is preserved.
+        let body = body_for(json!({"reasoning": {"effort": "low", "budget_tokens": 111}, "budget_tokens": 222}));
+        assert_eq!(body["reasoning"], json!({"effort": "low", "max_tokens": 222}));
+
+        // An explicit native `reasoning.max_tokens` wins over the nested
+        // `budget_tokens` alias at the same level.
+        let body = body_for(json!({"reasoning": {"max_tokens": 333, "budget_tokens": 111}}));
+        assert_eq!(body["reasoning"], json!({"max_tokens": 333}));
+        assert!(body["reasoning"].get("budget_tokens").is_none());
+
+        // Native `max_tokens` alone is preserved as before.
+        let body = body_for(json!({"reasoning": {"effort": "high", "max_tokens": 999}}));
+        assert_eq!(body["reasoning"], json!({"effort": "high", "max_tokens": 999}));
+    }
+
+    #[test]
+    fn build_body_drops_invalid_budget_tokens() {
+        for settings in [
+            json!({"budget_tokens": 0}),
+            json!({"budget_tokens": -5}),
+            json!({"budget_tokens": "1024"}),
+            json!({"budget_tokens": 1.5}),
+            json!({"reasoning": {"budget_tokens": 0}}),
+            json!({"reasoning": {"budget_tokens": "x", "budgetTokens": 7}}),
+        ] {
+            let body = body_for(settings.clone());
+            // The last case: the camel alias is still a valid budget, so it
+            // is the only one that yields reasoning.
+            if settings == json!({"reasoning": {"budget_tokens": "x", "budgetTokens": 7}}) {
+                assert_eq!(body["reasoning"], json!({"max_tokens": 7}), "settings {settings}");
+            } else {
+                assert!(
+                    body.get("reasoning").is_none(),
+                    "settings {settings} must not emit reasoning: {body}"
+                );
+            }
+            assert!(body.get("budget_tokens").is_none(), "settings {settings}");
+        }
+
+        // An invalid nested budget does not disturb a valid effort.
+        let body = body_for(json!({"reasoning": {"effort": "high", "budget_tokens": "x"}}));
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn build_responses_body_maps_flat_budget_tokens_to_reasoning_max_tokens() {
+        let messages = [ChatMessage::text("user", "hello")];
+        let model = budget_model(json!({"budget_tokens": 1024, "reasoning_effort": "high"}), vec![]);
+        let body = build_responses_body(&model, &messages, &[]).expect("build_responses_body");
+
+        assert_eq!(body["reasoning"], json!({"effort": "high", "max_tokens": 1024}));
+        assert!(body.get("budget_tokens").is_none(), "flat budget must be consumed: {body}");
+    }
+
+    #[test]
+    fn apply_variant_maps_nested_budget_tokens_preserving_body_effort() {
+        let model = budget_model(
+            Value::Null,
+            vec![json!({"id": "budget", "settings": {"reasoning": {"budget_tokens": 8000}}})],
+        );
+        let mut body = json!({"model": "anthropic/claude-test", "reasoning": {"effort": "low", "exclude": true}});
+
+        apply_variant(&model, Some("budget"), &mut body);
+
+        assert_eq!(body["reasoning"], json!({"effort": "low", "exclude": true, "max_tokens": 8000}));
+        assert!(body.get("budget_tokens").is_none());
+    }
+
+    #[test]
+    fn apply_variant_maps_flat_budget_tokens_and_wins_over_body_max_tokens() {
+        let model = budget_model(Value::Null, vec![json!({"id": "budget", "settings": {"budget_tokens": 4096}})]);
+        let mut body = json!({"model": "anthropic/claude-test", "reasoning": {"effort": "high", "max_tokens": 111}});
+
+        apply_variant(&model, Some("budget"), &mut body);
+
+        assert_eq!(body["reasoning"], json!({"effort": "high", "max_tokens": 4096}));
+        assert!(body.get("budget_tokens").is_none());
+    }
+
+    #[test]
+    fn apply_variant_normalises_existing_body_budget_tokens() {
+        let model = budget_model(
+            Value::Null,
+            vec![json!({"id": "high", "settings": {"reasoning": {"effort": "high"}}})],
+        );
+        let mut body = json!({"model": "anthropic/claude-test", "reasoning": {"effort": "low", "budget_tokens": 111}});
+
+        apply_variant(&model, Some("high"), &mut body);
+
+        assert_eq!(body["reasoning"], json!({"effort": "high", "max_tokens": 111}));
+    }
+
+    #[test]
+    fn with_variant_merges_nested_budget_into_settings_and_body() {
+        let model = budget_model(
+            json!({"reasoning": {"effort": "low", "exclude": true}}),
+            vec![json!({"id": "budget", "settings": {"reasoning": {"budget_tokens": 8000}}})],
+        );
+
+        let merged = with_variant(&model, Some("budget"));
+
+        // Stored back normalised: budget as `max_tokens`, effort preserved.
+        assert_eq!(
+            merged.settings["reasoning"],
+            json!({"effort": "low", "exclude": true, "max_tokens": 8000})
+        );
+        assert!(merged.settings["reasoning"].get("budget_tokens").is_none());
+
+        let messages = [ChatMessage::text("user", "hello")];
+        let body = build_body(&merged, &messages, &[]).expect("build_body");
+        assert_eq!(body["reasoning"], json!({"effort": "low", "exclude": true, "max_tokens": 8000}));
+    }
+
+    #[test]
+    fn with_variant_flat_budget_wins_and_stale_flat_aliases_are_removed() {
+        let model = budget_model(
+            json!({"reasoning_effort": "high", "budget_tokens": 111}),
+            vec![json!({"id": "budget", "settings": {"budget_tokens": 222}})],
+        );
+
+        let merged = with_variant(&model, Some("budget"));
+
+        assert_eq!(merged.settings["reasoning"], json!({"effort": "high", "max_tokens": 222}));
+        for alias in ["budget_tokens", "budgetTokens", "reasoning_effort"] {
+            assert!(merged.settings.get(alias).is_none(), "{alias} must be normalised away");
+        }
+
+        let messages = [ChatMessage::text("user", "hello")];
+        let body = build_body(&merged, &messages, &[]).expect("build_body");
+        assert_eq!(body["reasoning"], json!({"effort": "high", "max_tokens": 222}));
+        assert!(body.get("budget_tokens").is_none());
     }
 }

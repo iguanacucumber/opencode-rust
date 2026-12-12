@@ -2733,3 +2733,223 @@ mod speech_tests {
         );
     }
 }
+
+// --- Smart decisions dispatch (`generate_decisions_smart`) ---
+//
+// Native decision models (SystemOne-style) do not answer chat
+// prompts: they take `{model, state, questions}` and return typed
+// answers directly. [`generate_decisions_smart`] resolves the model
+// exactly like [`generate_text`] (trimmed `provider/model` ref, split
+// on the first `/`, [`GenerateError::NoModel`] /
+// [`GenerateError::ModelNotFound`] on failure), then:
+//
+// - decision model on `opencode-go`: call
+//   `go::GoProvider::from_env().decisions_systemone(model_id, state,
+//   questions_json)` (the trait-erased `registry.get("opencode-go")`
+//   provider cannot be downcast to `GoProvider`, so the check is on
+//   the resolved provider id and the Go provider is built from the
+//   environment, as elsewhere in this module). The reply is a JSON
+//   value, so it is serialized and mapped through the same
+//   [`decisions_result_from_reply`] normalization the chat path uses
+//   (which also handles a spec-shaped `{"answers": [...]}` envelope).
+// - anything else: the existing [`generate_decisions`] chat path.
+//
+// Provider failures on the native path become
+// [`GenerateError::Provider`], matching `generate_decisions`.
+
+/// Whether `model` is a native decision model. Heuristic, because
+/// not every catalog source carries a reliable decision marker (the
+/// live Go/OpenRouter parsers in this module tag every model `chat`):
+/// true when `model_type` is `"decision"`, or the model id contains
+/// `"-decision"`, or starts with `"jev-"` / `"gemini-decision"`.
+/// Both `id` and `model_id` are checked for the id patterns (they
+/// normally agree). Matching is case-insensitive after trimming. The
+/// id patterns can false-positive on unrelated models merely named
+/// e.g. `foo-decision-bar`; the explicit `type == "decision"` check
+/// is the precise signal when a catalog provides it.
+#[must_use]
+pub fn is_decision_model(model: &ModelInfo) -> bool {
+    if model.model_type.trim().eq_ignore_ascii_case("decision") {
+        return true;
+    }
+    [&model.id, &model.model_id].iter().any(|id| {
+        let id = id.trim().to_ascii_lowercase();
+        id.contains("-decision") || id.starts_with("jev-") || id.starts_with("gemini-decision")
+    })
+}
+
+/// Build the native SystemOne `questions` JSON array from
+/// `(name, payload)` pairs: each payload is parsed as serialized
+/// question JSON (what [`parse_decisions_request`] produces) and used
+/// verbatim, with `name` filled in only when the object lacks one.
+/// A payload that is not a JSON object (a bare instructions string, as
+/// hand-built pairs may carry) falls back to
+/// `{"name": name, "instructions": payload}`.
+#[must_use]
+fn native_decisions_questions_json(questions: &[(String, String)]) -> Value {
+    let items: Vec<Value> = questions
+        .iter()
+        .map(|(name, payload)| match serde_json::from_str::<Value>(payload) {
+            Ok(Value::Object(mut obj)) => {
+                if !obj.contains_key("name") {
+                    obj.insert("name".to_owned(), Value::String(name.clone()));
+                }
+                Value::Object(obj)
+            }
+            Ok(Value::String(text)) => serde_json::json!({"name": name, "instructions": text}),
+            _ => serde_json::json!({"name": name, "instructions": payload}),
+        })
+        .collect();
+    Value::Array(items)
+}
+
+/// Generate typed decisions answers, dispatching native decision
+/// models on `opencode-go` to the SystemOne decisions endpoint and
+/// everything else to [`generate_decisions`]; see the section notes.
+/// Model resolution (and its errors) matches [`generate_text`].
+pub async fn generate_decisions_smart(
+    registry: &Registry,
+    model_ref: &str,
+    state: &str,
+    questions: &[(String, String)],
+) -> Result<Value, GenerateError> {
+    let model_ref = model_ref.trim();
+    let Some((provider_id, model_id)) = model_ref.split_once('/') else {
+        return Err(GenerateError::NoModel);
+    };
+    let (provider_id, model_id) = (provider_id.trim(), model_id.trim());
+    if provider_id.is_empty() || model_id.is_empty() {
+        return Err(GenerateError::NoModel);
+    }
+    let Some(model) = registry.model(provider_id, model_id) else {
+        return Err(GenerateError::ModelNotFound {
+            providerID: provider_id.to_owned(),
+            modelID: model_id.to_owned(),
+        });
+    };
+    if !is_decision_model(&model) || provider_id != "opencode-go" {
+        return generate_decisions(registry, model_ref, state, questions).await;
+    }
+    // Native path: mirror `generate_decisions`' question guards, which
+    // the chat path would otherwise have applied.
+    let provider_error = |message: String| GenerateError::Provider {
+        providerID: provider_id.to_owned(),
+        message,
+    };
+    if questions.is_empty() {
+        return Err(provider_error("questions must have at least one question".into()));
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (name, _) in questions {
+        if !seen.insert(name.as_str()) {
+            return Err(provider_error("Decision question names must be unique".into()));
+        }
+    }
+    let questions_json = native_decisions_questions_json(questions);
+    let reply = go::GoProvider::from_env()
+        .decisions_systemone(model_id, state, &questions_json)
+        .await
+        .map_err(|e| provider_error(e.to_string()))?;
+    decisions_result_from_reply(&reply.to_string(), questions).map_err(provider_error)
+}
+
+#[cfg(test)]
+mod smart_decisions_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn smart_model(id: &str, model_type: &str) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            model_id: id.into(),
+            provider_id: "opencode-go".into(),
+            model_type: model_type.into(),
+            family: None,
+            name: id.into(),
+            package: None,
+            settings: json!({}),
+            headers: BTreeMap::new(),
+            capabilities: json!({}),
+            variants: vec![],
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn is_decision_model_table() {
+        let cases: &[(&str, &str, bool)] = &[
+            // Explicit catalog type is the precise signal.
+            ("plain-model", "decision", true),
+            ("plain-model", "Decision", true),
+            ("plain-model", " decision ", true),
+            // Id-pattern heuristics.
+            ("jev-1", "chat", true),
+            ("jev-sonnet-decision", "chat", true),
+            ("gemini-decision-2", "chat", true),
+            ("foo-decision", "chat", true),
+            ("foo-decision-bar", "chat", true),
+            // Ordinary chat models.
+            ("plain-model", "chat", false),
+            ("decision-model", "chat", false),
+            ("jev", "chat", false),
+            ("myjev-1", "chat", false),
+            ("gemini-chat", "chat", false),
+            ("", "chat", false),
+        ];
+        for &(id, model_type, expected) in cases {
+            assert_eq!(
+                is_decision_model(&smart_model(id, model_type)),
+                expected,
+                "id={id:?} type={model_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_questions_json_parses_payloads_and_falls_back_to_instructions() {
+        let questions = vec![
+            ("a".to_string(), r#"{"type":"predicate","name":"a","instructions":"x"}"#.to_string()),
+            ("b".to_string(), "bare instructions".to_string()),
+        ];
+        assert_eq!(
+            native_decisions_questions_json(&questions),
+            json!([
+                {"type": "predicate", "name": "a", "instructions": "x"},
+                {"name": "b", "instructions": "bare instructions"}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_decisions_smart_unknown_model_errors() {
+        let registry = Registry {
+            providers: vec![],
+            infos: vec![],
+            models: std::sync::RwLock::new(vec![]),
+        };
+        let questions = vec![("q1".to_string(), "{}".to_string())];
+
+        // Unknown models error before any provider/native call, even
+        // for ids that look like decision models.
+        for model_id in ["jev-test", "unknown"] {
+            assert_eq!(
+                generate_decisions_smart(&registry, &format!("opencode-go/{model_id}"), "state", &questions).await,
+                Err(GenerateError::ModelNotFound {
+                    providerID: "opencode-go".into(),
+                    modelID: model_id.into(),
+                }),
+                "model {model_id:?}"
+            );
+        }
+        for model_ref in ["", "   ", "noslash", "opencode-go/", "/jev-test"] {
+            assert_eq!(
+                generate_decisions_smart(&registry, model_ref, "state", &questions).await,
+                Err(GenerateError::NoModel),
+                "ref {model_ref:?}"
+            );
+        }
+    }
+}

@@ -58,6 +58,11 @@ pub fn tool_defs() -> Vec<ToolDef> {
             description: "Fetch content from a URL and extract readable text. Use this tool to retrieve web pages; format can be markdown (default), text, or raw html.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"url":{"type":"string"},"format":{"type":"string","enum":["markdown","text","html"],"default":"markdown"},"timeout":{"type":"integer"}},"required":["url"]}),
         },
+        ToolDef {
+            name: "websearch".into(),
+            description: "Search the web for a query and return matching titles, URLs, and snippets.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"count":{"type":"integer","default":5}},"required":["query"]}),
+        },
     ]
 }
 
@@ -1121,6 +1126,191 @@ fn run_webfetch(url: &str, format: &str, timeout_ms: u64) -> String {
     }
 }
 
+/// Percent-encode a query component (`application/x-www-form-urlencoded`
+/// style: space becomes `+`, unreserved bytes pass through).
+fn percent_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Percent-decode (`%XX` bytes, `+` as space); invalid UTF-8 decodes lossily.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                // Byte-wise hex parse: slicing `input` here could split a
+                // multi-byte char after an invalid `%`.
+                let byte = (bytes[i + 1] as char)
+                    .to_digit(16)
+                    .and_then(|hi| (bytes[i + 2] as char).to_digit(16).map(|lo| (hi << 4) | lo));
+                match byte {
+                    Some(byte) => {
+                        out.push(byte as u8);
+                        i += 3;
+                    }
+                    None => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Strip tags from an HTML fragment and collapse whitespace to single spaces.
+fn html_fragment_text(raw: &str) -> String {
+    strip_html(raw).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extract the `href` attribute value from an opening tag (entity-decoded).
+fn extract_href_attr(tag: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let eq = lower.find("href")? + "href".len();
+    let rest = &tag[eq..];
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let value = if let Some(stripped) = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\'')) {
+        stripped.split(rest.chars().next().unwrap_or('"')).next()?
+    } else {
+        rest.split_whitespace().next().unwrap_or("")
+    };
+    Some(decode_html_entities(value))
+}
+
+/// Resolve a DuckDuckGo result href: decode the `uddg` redirect parameter
+/// when present, otherwise keep the href (prefixing `https:` when
+/// protocol-relative).
+fn resolve_ddg_href(href: &str) -> String {
+    if let Some(qpos) = href.find('?') {
+        for param in href[qpos + 1..].split('&') {
+            if let Some(value) = param.strip_prefix("uddg=") {
+                return percent_decode(value);
+            }
+        }
+    }
+    if let Some(rest) = href.strip_prefix("//") {
+        format!("https://{rest}")
+    } else {
+        href.to_string()
+    }
+}
+
+/// Inner text of the anchor whose class attribute sits at `class_pos`
+/// (in a lowercased copy of `html` with identical byte indices):
+/// returns `(opening_tag_slice, inner_html, end_after_close_tag)`.
+fn anchor_parts<'a>(html: &'a str, lower: &str, class_pos: usize) -> Option<(&'a str, &'a str, usize)> {
+    let tag_start = lower[..class_pos].rfind('<')?;
+    let tag_end = class_pos + lower[class_pos..].find('>')?;
+    let content_start = tag_end + 1;
+    let close_rel = lower[content_start..].find("</a>")?;
+    let content_end = content_start + close_rel;
+    Some((
+        &html[tag_start..=tag_end],
+        &html[content_start..content_end],
+        content_end + "</a>".len(),
+    ))
+}
+
+/// Parse DuckDuckGo HTML search results into `(title, url, snippet)`
+/// triples, in page order. URLs are decoded from the `uddg` redirect
+/// parameter; titles and snippets have tags stripped and entities decoded.
+pub fn parse_ddg_html(html: &str) -> Vec<(String, String, String)> {
+    // ASCII lowercasing preserves byte length, so indices into `lower`
+    // are valid indices into `html`.
+    let lower = html.to_ascii_lowercase();
+    let mut results = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("result__a") {
+        let class_pos = search_from + rel;
+        let Some((tag, title_raw, after_title)) = anchor_parts(html, &lower, class_pos) else {
+            break;
+        };
+        let title = html_fragment_text(title_raw);
+        let url = extract_href_attr(tag).map(|h| resolve_ddg_href(&h)).unwrap_or_default();
+
+        // The snippet is the `result__snippet` anchor after this title
+        // but before the next result (if any).
+        let snippet = {
+            let next_a = lower[after_title..].find("result__a").map(|r| after_title + r);
+            match lower[after_title..].find("result__snippet") {
+                Some(srel) if next_a.is_none_or(|na| after_title + srel < na) => {
+                    let snippet_pos = after_title + srel;
+                    anchor_parts(html, &lower, snippet_pos)
+                        .map(|(_, raw, _)| html_fragment_text(raw))
+                        .unwrap_or_default()
+                }
+                _ => String::new(),
+            }
+        };
+        results.push((title, url, snippet));
+        search_from = after_title;
+    }
+    results
+}
+
+fn format_websearch_output(query: &str, results: &[(String, String, String)], count: usize) -> String {
+    let shown: Vec<String> = results
+        .iter()
+        .take(count)
+        .enumerate()
+        .map(|(i, (title, url, snippet))| format!("{}. {title}\n   {url}\n   {snippet}", i + 1))
+        .collect();
+    if shown.is_empty() {
+        format!("No results for query: {query}")
+    } else {
+        cap_bytes(&shown.join("\n"), MAX_OUTPUT_BYTES)
+    }
+}
+
+fn run_websearch(query: &str, count: usize) -> String {
+    let url = format!("https://html.duckduckgo.com/html/?q={}", percent_encode_query_component(query));
+    let output = Command::new("curl")
+        .arg("-fsSL")
+        .arg("-A")
+        .arg("opencode-rust/0.1")
+        .arg(&url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    match output {
+        Err(e) => format!("Error: {e}"),
+        Ok(o) if o.status.success() => {
+            let html = lossy(&o.stdout);
+            format_websearch_output(query, &parse_ddg_html(&html), count)
+        }
+        Ok(o) => {
+            let err = lossy(&o.stderr);
+            let err = err.trim();
+            if err.is_empty() {
+                format!("Error: curl failed with exit code {}", o.status.code().unwrap_or(-1))
+            } else {
+                format!("Error: {err}")
+            }
+        }
+    }
+}
+
 pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
     match name {
         "read" => {
@@ -1539,6 +1729,17 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
             }
             let timeout_ms = timeout_ms_arg(args, "timeout").unwrap_or(DEFAULT_WEBFETCH_TIMEOUT_MS);
             run_webfetch(url, &format_owned, timeout_ms)
+        }
+        "websearch" => {
+            let Some(query_raw) = non_empty_str_arg(args, "query") else {
+                return "Error: query is required".to_string();
+            };
+            let query = query_raw.trim();
+            if query.is_empty() {
+                return "Error: query is required".to_string();
+            }
+            let count = usize_arg(args, "count").unwrap_or(5);
+            run_websearch(query, count)
         }
         other => format!("Error: unknown tool {other}"),
     }
@@ -2591,6 +2792,85 @@ mod tests {
         assert_eq!(def.parameters["properties"]["format"]["enum"], json!(["markdown", "text", "html"]));
         assert!(def.parameters["properties"]["url"].is_object());
         assert!(def.parameters["properties"]["timeout"].is_object());
+        cleanup(&dir);
+    }
+
+    const DDG_FIXTURE_HTML: &str = "<html><body>\
+        <div class=\"result results_links web-result \">\
+        <h2 class=\"result__title\"><a rel=\"nofollow\" class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Frust%2Dlang.org%2F&amp;rut=3027b8d3118d\">Rust Programming Language</a></h2>\
+        <a class=\"result__snippet\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Frust%2Dlang.org%2F&amp;rut=3027b8d3118d\"><b>Rust</b> is blazingly fast &amp; safe &#39;always&#39;</a>\
+        </div>\
+        <div class=\"result results_links web-result \">\
+        <h2 class=\"result__title\"><a href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust%2Dlang.org%2Fbook%2F%3Fsearch%3Drust%26lang%3Den&amp;rut=abc\" class=\"result__a\">The Rust Book &lt;Guide&gt;</a></h2>\
+        </div>\
+        <div class=\"result results_links web-result \">\
+        <h2 class=\"result__title\"><a rel=\"nofollow\" class=\"result__a\" href=\"https://example.com/direct\">Direct &quot;Link&quot;</a></h2>\
+        <a class=\"result__snippet\" href=\"https://example.com/direct\">A <span>direct</span> snippet&nbsp;here</a>\
+        </div>\
+        </body></html>";
+
+    #[test]
+    fn websearch_parse_ddg_html_extracts_title_url_and_snippet() {
+        let parsed = parse_ddg_html(DDG_FIXTURE_HTML);
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    "Rust Programming Language".to_string(),
+                    "https://rust-lang.org/".to_string(),
+                    "Rust is blazingly fast & safe 'always'".to_string(),
+                ),
+                (
+                    "The Rust Book <Guide>".to_string(),
+                    // `uddg` is decoded after splitting on `&amp;`, so the
+                    // encoded `%26`/`%3D` inside it survive as data.
+                    "https://doc.rust-lang.org/book/?search=rust&lang=en".to_string(),
+                    // No snippet before the next result: not stolen from it.
+                    String::new(),
+                ),
+                (
+                    "Direct \"Link\"".to_string(),
+                    "https://example.com/direct".to_string(),
+                    "A direct snippet here".to_string(),
+                ),
+            ]
+        );
+        assert_eq!(parse_ddg_html(""), Vec::<(String, String, String)>::new());
+        assert_eq!(
+            parse_ddg_html("<html><body>No results</body></html>"),
+            Vec::<(String, String, String)>::new()
+        );
+    }
+
+    #[test]
+    fn websearch_percent_encodes_query_and_formats_output() {
+        assert_eq!(percent_encode_query_component("rust lang"), "rust+lang");
+        assert_eq!(percent_encode_query_component("a&b=c?d+e"), "a%26b%3Dc%3Fd%2Be");
+        assert_eq!(percent_encode_query_component("café ~ok-_.x"), "caf%C3%A9+~ok-_.x");
+
+        let results = parse_ddg_html(DDG_FIXTURE_HTML);
+        assert_eq!(
+            format_websearch_output("rust lang", &results, 2),
+            "1. Rust Programming Language\n   https://rust-lang.org/\n   Rust is blazingly fast & safe 'always'\n2. The Rust Book <Guide>\n   https://doc.rust-lang.org/book/?search=rust&lang=en\n   "
+        );
+        assert_eq!(format_websearch_output("rust lang", &[], 5), "No results for query: rust lang");
+        assert_eq!(format_websearch_output("rust lang", &results, 0), "No results for query: rust lang");
+    }
+
+    #[test]
+    fn websearch_validates_query_and_def() {
+        let dir = temp_root("websearch-validate");
+        assert!(execute("websearch", &json!({}), &dir).contains("query is required"));
+        assert!(execute("websearch", &json!({"query": ""}), &dir).contains("query is required"));
+        assert!(execute("websearch", &json!({"query": "   "}), &dir).contains("query is required"));
+        assert!(execute("websearch", &json!({"query": 42}), &dir).contains("query is required"));
+
+        let defs = tool_defs();
+        let def = defs.iter().find(|d| d.name == "websearch").expect("websearch tool def");
+        assert_eq!(def.parameters["required"], json!(["query"]));
+        assert_eq!(def.parameters["properties"]["query"]["type"], json!("string"));
+        assert_eq!(def.parameters["properties"]["count"]["type"], json!("integer"));
+        assert_eq!(def.parameters["properties"]["count"]["default"], json!(5));
         cleanup(&dir);
     }
 

@@ -1444,3 +1444,157 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+impl SpaceStore {
+    /// Single-space sync: delegate to [`Self::sync_spaces`] with one
+    /// request and unwrap its sole `pages[0]` (a spec `Space.Page`).
+    /// `limit` caps rows (entries + deletions) in the page: when the
+    /// `sync_spaces` page fits, it is returned as-is; otherwise the
+    /// request is re-paged via [`Self::sync`] so `revision`/`cursor`/
+    /// `next` stay correct for the truncated page (a delta's entries
+    /// and deletions interleave by revision, so they cannot simply be
+    /// sliced apart). The page is also bounded by
+    /// [`SYNC_ROW_BUDGET`], as in `sync_spaces`.
+    pub fn sync_one(&self, space: &str, cursor: Option<String>, limit: usize) -> Result<Value, String> {
+        let result = self.sync_spaces(&[SyncRequest {
+            space: space.to_string(),
+            cursor: cursor.clone(),
+        }])?;
+        let page = result["pages"][0].clone();
+        let rows = page["entries"].as_array().map_or(0, Vec::len) + page["deleted"].as_array().map_or(0, Vec::len);
+        if rows <= limit { Ok(page) } else { self.sync(space, cursor, limit) }
+    }
+
+    /// Single-change write: delegate to [`Self::write`] with one
+    /// change (`value: None` deletes). Returns the same spec body
+    /// `{"spaces":[{"space","revision","cursor"}]}` as `write`.
+    pub fn write_one(&self, space: &str, key: &str, value: Option<String>) -> Result<Value, String> {
+        self.write(space, vec![(key.to_string(), value)])
+    }
+}
+
+#[cfg(test)]
+mod sync_one_write_one_tests {
+    use super::*;
+
+    fn entry_keys(page: &Value) -> Vec<&str> {
+        page["entries"]
+            .as_array()
+            .expect("entries array")
+            .iter()
+            .map(|e| e["key"].as_str().expect("key"))
+            .collect()
+    }
+
+    #[test]
+    fn write_one_set_returns_spec_shape_and_sync_one_reads_it_back() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        let resp = store.write_one("s", "a", Some("1".into())).expect("write_one ok");
+        assert_eq!(
+            resp["spaces"][0],
+            json!({"space": "s", "revision": 1, "cursor": format!("{epoch}.1")})
+        );
+        store.write_one("s", "b", Some("2".into())).expect("write_one ok");
+        store.write_one("s", "c", Some("3".into())).expect("write_one ok");
+
+        let snap = store.sync_one("s", None, 10).expect("sync_one ok");
+        assert_eq!(snap["type"], "snapshot");
+        assert_eq!(snap["space"], "s");
+        assert_eq!(snap["epoch"], epoch);
+        assert_eq!(snap["revision"], 3);
+        assert_eq!(snap["cursor"], format!("{epoch}.3"));
+        assert_eq!(entry_keys(&snap), ["a", "b", "c"]);
+        assert_eq!(snap["entries"][1]["value"], "2");
+        assert!(snap.get("next").is_none());
+        assert!(snap.get("deleted").is_none(), "snapshots carry no deleted");
+    }
+
+    #[test]
+    fn sync_one_limit_paging_snapshot_continuation_and_delta() {
+        let store = SpaceStore::new();
+        for (key, value) in [("a", "1"), ("b", "2"), ("c", "3")] {
+            store.write_one("s", key, Some(value.into())).expect("write_one ok");
+        }
+        let epoch = store.epoch();
+
+        // limit caps the page; `next` continues the snapshot.
+        let p1 = store.sync_one("s", None, 2).expect("sync_one ok");
+        assert_eq!(p1["type"], "snapshot");
+        assert_eq!(entry_keys(&p1), ["a", "b"]);
+        assert_eq!(p1["revision"], 2);
+        assert_eq!(p1["cursor"], format!("{epoch}.2"));
+        assert_eq!(p1["next"], format!("{epoch}.2.3"));
+        let p2 = store.sync_one("s", Some(format!("{epoch}.2.3")), 10).expect("sync_one ok");
+        assert_eq!(p2["type"], "snapshot");
+        assert_eq!(entry_keys(&p2), ["c"]);
+        assert_eq!(p2["revision"], 3);
+        assert!(p2.get("next").is_none());
+
+        // limit 0: empty page whose `next` re-issues from the start.
+        let p0 = store.sync_one("s", None, 0).expect("sync_one ok");
+        assert_eq!(entry_keys(&p0), Vec::<&str>::new());
+        assert_eq!(p0["next"], format!("{epoch}.0.3"));
+        let rest = store
+            .sync_one("s", p0["next"].as_str().map(str::to_string), 10)
+            .expect("sync_one ok");
+        assert_eq!(entry_keys(&rest), ["a", "b", "c"]);
+
+        // Delta from a cursor at the head's predecessor.
+        store.write_one("s", "d", Some("4".into())).expect("write_one ok");
+        let delta = store.sync_one("s", Some(format!("{epoch}.3")), 10).expect("sync_one ok");
+        assert_eq!(delta["type"], "delta");
+        assert_eq!(entry_keys(&delta), ["d"]);
+        assert_eq!(delta["deleted"], json!([]));
+        assert_eq!(delta["revision"], 4);
+    }
+
+    #[test]
+    fn write_one_delete_noop_and_errors_change_no_revisions() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        store.write_one("s", "a", Some("1".into())).expect("set ok");
+        store.write_one("s", "a", Some("2".into())).expect("overwrite ok");
+        let resp = store.write_one("s", "a", None).expect("delete ok");
+        assert_eq!(resp["spaces"][0]["revision"], 3);
+        // No-op delete of an already-deleted key takes no revision.
+        let resp = store.write_one("s", "a", None).expect("noop delete ok");
+        assert_eq!(resp["spaces"][0]["revision"], 3);
+        assert_eq!(store.head("s"), 3);
+
+        let delta = store.sync_one("s", Some(format!("{epoch}.0")), 10).expect("sync_one ok");
+        assert_eq!(delta["type"], "delta");
+        assert_eq!(delta["deleted"], json!(["a"]));
+        assert_eq!(entry_keys(&delta), Vec::<&str>::new());
+
+        // Invalid inputs fail via the underlying write validation and
+        // commit nothing.
+        assert!(store.write_one("s", "", Some("v".into())).is_err(), "empty key must fail");
+        assert!(store.write_one("bad space!", "k", Some("v".into())).is_err(), "bad space must fail");
+        let big = "x".repeat(MAX_WRITE_BYTES + 1);
+        assert!(store.write_one("s", "big", Some(big)).is_err(), "over-size must fail");
+        assert_eq!(store.head("s"), 3);
+    }
+
+    #[test]
+    fn sync_one_empty_space_foreign_cursor_and_invalid_space() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        let snap = store.sync_one("never-written", None, 10).expect("sync_one ok");
+        assert_eq!(snap["type"], "snapshot");
+        assert_eq!(snap["space"], "never-written");
+        assert_eq!(snap["revision"], 0);
+        assert_eq!(snap["cursor"], format!("{epoch}.0"));
+        assert_eq!(entry_keys(&snap), Vec::<&str>::new());
+
+        store.write_one("s", "a", Some("1".into())).expect("write_one ok");
+        let snap = store
+            .sync_one("s", Some("00000000-0000-4000-8000-000000000000.1".into()), 10)
+            .expect("foreign cursor must snapshot, not error");
+        assert_eq!(snap["type"], "snapshot");
+        assert_eq!(snap["epoch"], epoch);
+        assert_eq!(entry_keys(&snap), ["a"]);
+
+        assert!(store.sync_one("bad space!", None, 10).is_err(), "bad space must fail");
+    }
+}

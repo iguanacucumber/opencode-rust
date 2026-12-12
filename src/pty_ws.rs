@@ -427,8 +427,8 @@ fn output_frame(bytes: &[u8]) -> Message {
 /// close frame are sent instead (the socket is already upgraded, so no
 /// HTTP status is possible at this point).
 pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
-    let mut child = match spawn_child(&cmd, &cwd, true) {
-        Ok(child) => child,
+    let mut child = match spawn_terminal(&cmd, &cwd, 80, 24) {
+        Ok(tc) => tc.child,
         Err(err) => {
             tracing::warn!("pty_ws: failed to spawn {cmd:?} in {}: {err}", cwd.display());
             let _ = ws
@@ -1541,5 +1541,285 @@ mod attach_tests {
         assert_eq!(hub.replay_frames(&id, 13), Some(Vec::new()), "empty range, no frames");
         assert!(hub.replay_frames(&id, 14).is_none(), "offset past head fails");
         assert!(hub.replay_frames("pty_persistent_missing", 0).is_none());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real-PTY child spawn (R9 slice): preferred util-linux `script` path.
+//
+// [`spawn_terminal`] upgrades the stdio shell above when a util-linux
+// `script` binary is found on `PATH`: `script -qec <inner> /dev/null`
+// allocates a real pseudo-terminal for the command (all three stdio fds
+// are the pty slave), so the child gets line discipline, job-control
+// signals from control bytes, and `isatty() == true`, while this process
+// still holds ordinary pipes to `script`'s stdin/stdout. Child stdout
+// and stderr are merged by the pty and arrive on `script`'s stdout;
+// `script`'s own stderr pipe carries only `script` diagnostics.
+//
+// Window size: `script` copies the winsize from its own stdio, which is
+// pipes here, so the fresh pty starts at 0x0 (verified: `stty size`
+// prints `0 0`). [`script_command`] therefore prefixes the command run
+// inside `script` with `stty cols <cols> rows <rows>; exec <cmd>`, which
+// performs `TIOCSWINSZ` on the slave before `exec`. A zero dimension is
+// replaced by the [`TerminalSize`] default (80x24).
+//
+// Limitations (script path):
+//
+// - No resize after spawn: this process holds no fd for the pty slave,
+//   so there is nothing to `TIOCSWINSZ` later. A later resize is only
+//   recorded (see [`PtyHub::resize`] / [`PersistentPtyHub::resize`] /
+//   [`parse_resize`]) and the running program never sees it. True
+//   post-spawn resize needs a directly opened pty (`openpty`/`forkpty`).
+// - The argv is joined into one string for `script`'s shell with POSIX
+//   single-quoting ([`shell_quote`]). `exec` means shell builtins,
+//   aliases and functions are unavailable (PATH lookup applies), and a
+//   missing program surfaces as that shell's error output / exit 127
+//   rather than a spawn `Err`.
+// - Only the presence of a `script` binary on `PATH` is checked, not
+//   its flavour: the `-qec ... /dev/null` form is util-linux syntax
+//   (BSD/macOS `script` differs). If spawning `script` itself fails,
+//   [`spawn_terminal`] falls back to stdio pipes and reports
+//   `is_real_pty == false`.
+// - Killing the returned child signals `script`, not a process group;
+//   grandchildren of the command can survive as orphans, as with the
+//   stdio paths above.
+//
+// This slice only adds the spawn primitive; wiring it into `ws_handler`
+// / the hubs is left to the integrator. When `script` is absent the
+// behaviour is exactly the existing stdio fallback ([`spawn_child`]
+// with captured output): separate piped stdout/stderr, `isatty() ==
+// false`, no line discipline, and cols/rows recorded nowhere in the
+// child (they are dropped on this path).
+
+/// A child spawned by [`spawn_terminal`]: the direct `Child` (the
+/// `script` process on the real-PTY path, the command itself on the
+/// stdio fallback) plus whether it drives the command through a real
+/// pseudo-terminal. Stdio is piped on both paths, so the caller drains
+/// `child.stdout` (the merged terminal stream on the PTY path) and
+/// writes `child.stdin` exactly as with `spawn_child`.
+#[derive(Debug)]
+pub struct TerminalChild {
+    /// Direct child process. On the `script` path this is `script`
+    /// itself; the command runs as its child on the pty slave.
+    pub child: Child,
+    /// `true` when the command runs on a real PTY slave allocated by
+    /// util-linux `script`; `false` for the stdio-pipe fallback.
+    pub is_real_pty: bool,
+}
+
+/// Alias matching the `ChildProcess` name used for this return type in
+/// the R9 task description.
+pub type ChildProcess = TerminalChild;
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.is_file() && path.metadata().is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn find_on_path_in(program: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if program.contains('/') {
+        let candidate = Path::new(program);
+        return is_executable_file(candidate).then_some(candidate.to_path_buf());
+    }
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolve `program` against this process's `PATH` (the first
+/// executable file wins). A program containing `/` is checked as a
+/// path directly, bypassing `PATH`. Returns `None` when `PATH` is unset
+/// or no executable candidate exists. Unix `PATH` semantics: the
+/// executable bit is required.
+#[must_use]
+pub fn find_on_path(program: &str) -> Option<PathBuf> {
+    find_on_path_in(program, std::env::var_os("PATH").as_deref())
+}
+
+/// Quote one argv element for the POSIX shell that `script -c` runs the
+/// command under. Safe characters (`[A-Za-z0-9_+.,/:=-]`) stay bare;
+/// embedded single quotes use the `'\''` close-escape-reopen idiom and
+/// the empty string becomes `''`.
+fn shell_quote(arg: &str) -> String {
+    let bare = !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':' | b'+' | b'='));
+    if bare {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Inner command run inside `script`'s shell: set the pty winsize with
+/// `stty` (0 dimensions fall back to the [`TerminalSize`] defaults),
+/// then `exec` the argv joined with [`shell_quote`].
+fn script_command(program: &str, args: &[String], cols: u16, rows: u16) -> String {
+    let default = TerminalSize::default();
+    let cols = if cols == 0 { default.cols } else { cols };
+    let rows = if rows == 0 { default.rows } else { rows };
+    let mut joined = shell_quote(program);
+    for arg in args {
+        joined.push(' ');
+        joined.push_str(&shell_quote(arg));
+    }
+    format!("stty cols {cols} rows {rows}; exec {joined}")
+}
+
+/// Spawn `cmd` (empty = [`DEFAULT_SHELL`]) in `cwd` for terminal use.
+///
+/// Preferred path: when util-linux `script` is found on `PATH`
+/// ([`find_on_path`]), spawn `script -qec <inner> /dev/null` with piped
+/// stdin/stdout/stderr, where `<inner>` is
+/// `stty cols <cols> rows <rows>; exec <joined cmd>` (see
+/// `script_command`). The command then runs on a real PTY slave
+/// (`isatty() == true`, line discipline active) whose initial size is
+/// the requested cols/rows; the returned child is `script` itself and
+/// `is_real_pty` is `true`. If spawning `script` fails, this falls
+/// through to the stdio path below.
+///
+/// Fallback path (no `script`, or `script` spawn failure): spawn the
+/// command directly with piped stdin/stdout/stderr — exactly
+/// `spawn_child` with captured output — and report
+/// `is_real_pty == false`. Cols/rows have no effect on this path.
+///
+/// Errors are returned as `String` (this slice's spawn API keeps the
+/// existing `io::Error` details in the message). Note the asymmetry:
+/// on the fallback path a missing program is an `Err` here, while on
+/// the PTY path it is the inner shell's exit-127 output.
+pub fn spawn_terminal(cmd: &[String], cwd: &Path, cols: u16, rows: u16) -> Result<TerminalChild, String> {
+    let (program, args) = command_parts(cmd);
+    if let Some(script) = find_on_path("script") {
+        let inner = script_command(&program, &args, cols, rows);
+        let spawned = Command::new(&script)
+            .args(["-qec", inner.as_str(), "/dev/null"])
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        match spawned {
+            Ok(child) => {
+                return Ok(TerminalChild { child, is_real_pty: true });
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "pty_ws: failed to spawn script {} for {cmd:?} in {}: {err}; falling back to stdio",
+                    script.display(),
+                    cwd.display()
+                );
+            }
+        }
+    }
+    match spawn_child(cmd, cwd, true) {
+        Ok(child) => Ok(TerminalChild { child, is_real_pty: false }),
+        Err(err) => Err(format!("spawn_terminal: failed to spawn {cmd:?} in {}: {err}", cwd.display())),
+    }
+}
+
+#[cfg(test)]
+mod spawn_terminal_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn terminal_cwd() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    /// Close stdin, drain stdout to EOF and reap. Asserts the child
+    /// exited successfully; returns `(is_real_pty, lossy stdout)`.
+    fn collect_output(mut term: TerminalChild) -> (bool, String) {
+        drop(term.child.stdin.take());
+        let mut stdout = term.child.stdout.take().expect("stdout is piped");
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).expect("read child stdout");
+        let status = term.child.wait().expect("wait for child");
+        assert!(status.success(), "child exited with {status}");
+        (term.is_real_pty, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    #[test]
+    fn spawn_terminal_echo_hello_and_flag_matches_script_presence() {
+        let script_present = find_on_path("script").is_some();
+        let term = spawn_terminal(&["echo".to_owned(), "hello".to_owned()], &terminal_cwd(), 120, 40).expect("spawn echo");
+        let (is_real_pty, output) = collect_output(term);
+        assert_eq!(
+            is_real_pty, script_present,
+            "is_real_pty must match script presence on PATH (present: {script_present})"
+        );
+        assert!(output.contains("hello"), "output contains hello: {output:?}");
+        if is_real_pty {
+            assert!(output.contains("hello\r\n"), "real PTY applies ONLCR (\\n -> \\r\\n): {output:?}");
+        }
+    }
+
+    #[test]
+    fn spawn_terminal_script_sets_winsize_before_exec() {
+        if find_on_path("script").is_none() {
+            return;
+        }
+        let term = spawn_terminal(&["stty".to_owned(), "size".to_owned()], &terminal_cwd(), 123, 37).expect("spawn stty size");
+        let (is_real_pty, output) = collect_output(term);
+        assert!(is_real_pty, "script path must report a real PTY");
+        assert!(
+            output.contains("37 123"),
+            "stty size reports <rows> <cols> set by the stty prefix: {output:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_terminal_empty_cmd_spawns_default_shell() {
+        let script_present = find_on_path("script").is_some();
+        let term = spawn_terminal(&[], &terminal_cwd(), 80, 24).expect("spawn default shell");
+        assert_eq!(term.is_real_pty, script_present);
+        // stdin is dropped by collect_output, so the interactive-style
+        // shell sees EOF and exits successfully on both paths.
+        let (is_real_pty, _output) = collect_output(term);
+        assert_eq!(is_real_pty, script_present);
+    }
+
+    #[test]
+    fn script_command_sets_size_execs_and_quotes_args() {
+        let cmd = script_command("/bin/echo", &["a b".to_owned(), "it's".to_owned(), String::new()], 120, 40);
+        assert!(
+            cmd.starts_with("stty cols 120 rows 40; exec /bin/echo"),
+            "size prefix then exec: {cmd}"
+        );
+        assert!(cmd.contains("'a b'"), "space arg single-quoted: {cmd}");
+        assert!(cmd.contains(r"'it'\''s'"), "embedded quote escaped: {cmd}");
+        assert!(cmd.ends_with(" ''"), "empty arg quoted: {cmd}");
+
+        let zero = script_command("/bin/echo", &[], 0, 0);
+        assert!(
+            zero.starts_with("stty cols 80 rows 24; exec /bin/echo"),
+            "zero dimensions fall back to 80x24: {zero}"
+        );
+    }
+
+    #[test]
+    fn find_on_path_uses_path_dirs_and_slash_exec_paths() {
+        assert_eq!(find_on_path_in("script", Some(OsStr::new("/nonexistent-pty-ws-dir"))), None);
+        assert_eq!(find_on_path_in("echo", None), None, "unset PATH finds nothing bare");
+        assert!(find_on_path_in("/bin/echo", None).is_some(), "slash path bypasses PATH");
+        assert_eq!(find_on_path_in("/nonexistent/pty-ws-echo", None), None);
+
+        if let Some(script) = find_on_path("script") {
+            assert_eq!(script.file_name().and_then(|name| name.to_str()), Some("script"));
+            assert!(is_executable_file(&script), "found script is executable: {script:?}");
+        }
+        assert!(find_on_path("opencode-rust-no-such-program-pty-ws").is_none());
     }
 }

@@ -335,6 +335,18 @@ fn config_headers(provider: &Value, model: &Value) -> BTreeMap<String, String> {
     headers
 }
 
+/// Explicit `variants` array from a config model def, passed through
+/// verbatim: every object entry (`{id, settings, ...}`) is cloned as-is,
+/// matching the object filter `variants_for` applies to live models.
+/// Absent or non-array yields no variants — unlike the live path, the
+/// config path synthesizes none from reasoning/effort fields.
+fn config_variants(raw: &Value) -> Vec<Value> {
+    raw.get("variants")
+        .and_then(Value::as_array)
+        .map(|variants| variants.iter().filter(|v| v.is_object()).cloned().collect())
+        .unwrap_or_default()
+}
+
 /// Build models from a merged `opencode.json` config value (the shape
 /// returned by `config::load(...).raw`): `providers.<id>.models` is a map
 /// whose keys are model ids (values may be `{}`), or an array of model
@@ -342,7 +354,9 @@ fn config_headers(provider: &Value, model: &Value) -> BTreeMap<String, String> {
 /// accepted. Explicit model fields (`name`, `type`, `family`, `package`,
 /// `settings`, `cost`, `limit`, `capabilities`, `variants`, `enabled`,
 /// `status`) win; `package`/`settings`/`headers` fall back to the provider
-/// entry. Malformed providers/models are skipped, never panicked on.
+/// entry. A `variants` array on the model def is preserved verbatim (see
+/// `config_variants`). Malformed providers/models are skipped, never
+/// panicked on.
 #[must_use]
 pub fn config_models(cfg: &Value) -> Vec<ModelInfo> {
     let mut models: Vec<ModelInfo> = Vec::new();
@@ -405,7 +419,7 @@ pub fn config_models(cfg: &Value) -> Vec<ModelInfo> {
                     settings: config_settings(provider, raw),
                     headers: config_headers(provider, raw),
                     capabilities: capabilities_for(raw),
-                    variants: raw.get("variants").and_then(Value::as_array).cloned().unwrap_or_default(),
+                    variants: config_variants(raw),
                     cost: raw.get("cost").filter(|v| !v.is_null()).cloned(),
                     limit: raw.get("limit").filter(|v| !v.is_null()).cloned(),
                     enabled: raw.get("enabled").and_then(Value::as_bool).unwrap_or(true),
@@ -426,8 +440,10 @@ pub fn config_models(cfg: &Value) -> Vec<ModelInfo> {
 }
 
 /// Upsert `extra` into `models` by `(provider_id, id/model_id)`: an existing
-/// entry is replaced in place (config values win), new entries are appended
-/// in order.
+/// entry is replaced in place, wholesale — `extra` wins every field, with
+/// no per-field merging or fallback to the replaced entry's values (so a
+/// config model with no `variants`/`cost`/`limit` clears the live model's).
+/// New entries are appended in order.
 #[must_use]
 pub fn merge_models(mut models: Vec<ModelInfo>, extra: Vec<ModelInfo>) -> Vec<ModelInfo> {
     for model in extra {
@@ -1395,5 +1411,131 @@ mod model_type_tests {
             assert!(!is_chat_model(find_model(&models, id)));
             assert!(!chats.contains(&id), "expected {id} excluded from chat_models");
         }
+    }
+}
+
+#[cfg(test)]
+mod config_variants_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn find_cfg<'a>(models: &'a [ModelInfo], id: &str) -> &'a ModelInfo {
+        models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("model {id} not found in {models:?}"))
+    }
+
+    #[test]
+    fn config_models_preserves_variants_array_verbatim() {
+        let cfg = json!({
+            "providers": {
+                "custom": {
+                    "models": {
+                        "m": {
+                            "name": "Em",
+                            "variants": [
+                                {"id": "low", "settings": {"reasoning": {"effort": "low"}}},
+                                {"id": "custom", "settings": {"temperature": 0.2}, "body": {"x": 1}, "headers": {"h": "v"}}
+                            ]
+                        },
+                        "no-variants": {},
+                        "empty-variants": {"variants": []},
+                        "bad-variants": {"variants": "nope"},
+                        "mixed-variants": {"variants": [{"id": "ok", "settings": {}}, "junk", 42, null]}
+                    }
+                }
+            }
+        });
+        let models = config_models(&cfg);
+
+        // Provided variants pass through exactly: ids, nested settings,
+        // and extra keys (`body`/`headers`) all survive.
+        assert_eq!(
+            find_cfg(&models, "m").variants,
+            vec![
+                json!({"id": "low", "settings": {"reasoning": {"effort": "low"}}}),
+                json!({"id": "custom", "settings": {"temperature": 0.2}, "body": {"x": 1}, "headers": {"h": "v"}})
+            ]
+        );
+        // Absent, empty, and non-array variants yield none (no synthesis).
+        assert!(find_cfg(&models, "no-variants").variants.is_empty());
+        assert!(find_cfg(&models, "empty-variants").variants.is_empty());
+        assert!(find_cfg(&models, "bad-variants").variants.is_empty());
+        // Non-object entries are dropped, as in the live `variants_for` path.
+        assert_eq!(
+            find_cfg(&models, "mixed-variants").variants,
+            vec![json!({"id": "ok", "settings": {}})]
+        );
+
+        // Same passthrough via the legacy singular `provider` section with
+        // array-form models.
+        let legacy = json!({
+            "provider": {
+                "custom": {
+                    "models": [
+                        {"id": "arr", "variants": [{"id": "high", "settings": {"reasoning": {"effort": "high"}}}]}
+                    ]
+                }
+            }
+        });
+        let legacy_models = config_models(&legacy);
+        assert_eq!(
+            find_cfg(&legacy_models, "arr").variants,
+            vec![json!({"id": "high", "settings": {"reasoning": {"effort": "high"}}})]
+        );
+    }
+
+    #[test]
+    fn merge_models_replaces_overlapping_model_wholesale() {
+        let mut live = fallback_models()[0].clone();
+        live.cost = Some(json!({"input": 1, "output": 2}));
+        live.limit = Some(json!({"context": 1000}));
+        assert!(!live.variants.is_empty());
+        let other = fallback_models()[2].clone();
+
+        // Config replacement for the same (provider_id, id): every field
+        // wins, including clearing ones the config def left empty/`None`.
+        let mut replacement = live.clone();
+        replacement.name = "Config Wins".into();
+        replacement.family = None;
+        replacement.variants = vec![json!({"id": "only", "settings": {"reasoning": {"effort": "max"}}})];
+        replacement.cost = None;
+        replacement.limit = None;
+        replacement.enabled = false;
+
+        let merged = merge_models(vec![other.clone(), live.clone()], vec![replacement]);
+        assert_eq!(merged.len(), 2);
+        // Untouched entry keeps its slot; the overlap is replaced in place.
+        assert_eq!(merged[0].id, other.id);
+        let got = &merged[1];
+        assert_eq!(got.name, "Config Wins");
+        assert_eq!(got.family, None);
+        assert_eq!(
+            got.variants,
+            vec![json!({"id": "only", "settings": {"reasoning": {"effort": "max"}}})]
+        );
+        assert_eq!(got.cost, None);
+        assert_eq!(got.limit, None);
+        assert!(!got.enabled);
+
+        // An empty-variants replacement clears the live model's variants
+        // wholesale rather than falling back to them.
+        let mut clearing = live.clone();
+        clearing.variants = Vec::new();
+        let merged = merge_models(vec![live], vec![clearing]);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].variants.is_empty());
+
+        // Upsert key matches on `model_id` even when `id` differs.
+        let mut live = fallback_models()[0].clone();
+        live.name = "Live".into();
+        let mut by_model_id = live.clone();
+        by_model_id.id = "renamed".into();
+        by_model_id.name = "By Model ID".into();
+        let merged = merge_models(vec![live], vec![by_model_id]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "renamed");
+        assert_eq!(merged[0].name, "By Model ID");
     }
 }

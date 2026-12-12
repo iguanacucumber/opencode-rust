@@ -425,6 +425,95 @@ fn plugin_list_empty_located_shape() {
     );
 }
 
+// ---- Active: plugin stub pinning vs spec (docs/spec/openapi.json plugin.*) ----
+//
+// Spec (`plugin.list|gui|check|update`):
+// * `plugin.list` GET /api/plugin -> 200 located
+//   `{location:{directory}, data:Plugin.Info[]}`. Already pinned above
+//   (`plugin_list_empty_located_shape`): located `{data:[]}` matches the
+//   spec empty case.
+// * `plugin.gui` GET /api/plugin/gui -> 200 located
+//   `{location, data:Plugin.GuiBundle}`, where GuiBundle requires
+//   `code`/`revision`/`options`; query `id` (Plugin.ID) is required and
+//   404 may be PluginNotFoundError.
+// * `plugin.check` POST /api/plugin/check -> 200 located
+//   `{location, data:Plugin.Info[]}` (results array); request body is
+//   required, `{target: string|null}` optional field.
+// * `plugin.update` POST /api/plugin/update -> spec success is 204
+//   (no body); request body requires `{targets: string[]}`.
+//
+// Divergence today (src/routes_misc.rs:8364-8367,6044-6046): gui/check/
+// update all route to `accept_empty`, i.e. 200 located `{data:{}}`
+// regardless of query/body (gui succeeds even without `id`; check
+// `data` is `{}` not the results array; update is 200/`{}` not 204).
+// The three tests below therefore pin only status 200 + located
+// `data` key presence, tolerating the current `{}` inner shape and a
+// future spec shape; they pass against the stubs today and should be
+// tightened (GuiBundle fields, check `[]` array, update 204) when the
+// routes owner implements the spec handlers.
+
+/// plugin.gui stub: GET /api/plugin/gui -> 200 located, `data` present
+/// (currently `{}` via `accept_empty`, not spec GuiBundle — see above).
+#[test]
+fn plugin_gui_returns_200_located_data_present() {
+    let server = start_server();
+    let (status, body) = http_get(server.port, "/api/plugin/gui");
+    assert_eq!(status, 200, "GET /api/plugin/gui body: {body}");
+    assert_contains(&body, "\"location\"", "plugin.gui located wrapper");
+    assert_contains(
+        &body,
+        &server.directory.display().to_string(),
+        "plugin.gui location.directory value",
+    );
+    assert_contains(
+        &body,
+        "\"data\":",
+        "plugin.gui located data key present (tolerant of stub {{}} vs GuiBundle)",
+    );
+}
+
+/// plugin.check stub: POST /api/plugin/check -> 200 located, `data`
+/// present (currently `{}` via `accept_empty`, not the spec
+/// `Plugin.Info[]` results array — see above).
+#[test]
+fn plugin_check_returns_200_located_data_present() {
+    let server = start_server();
+    let (status, body) = http_post(server.port, "/api/plugin/check", "{}");
+    assert_eq!(status, 200, "POST /api/plugin/check body: {body}");
+    assert_contains(&body, "\"location\"", "plugin.check located wrapper");
+    assert_contains(
+        &body,
+        &server.directory.display().to_string(),
+        "plugin.check location.directory value",
+    );
+    assert_contains(
+        &body,
+        "\"data\":",
+        "plugin.check located data key present (tolerant of stub {{}} vs results array)",
+    );
+}
+
+/// plugin.update stub: POST /api/plugin/update -> 200 located, `data`
+/// present (currently `{}` via `accept_empty`; spec success is 204 —
+/// see above). Body is the spec-required `{targets:[...]}` shape.
+#[test]
+fn plugin_update_returns_200_located_data_present() {
+    let server = start_server();
+    let (status, body) = http_post(server.port, "/api/plugin/update", r#"{"targets":[]}"#);
+    assert_eq!(status, 200, "POST /api/plugin/update body: {body}");
+    assert_contains(&body, "\"location\"", "plugin.update located wrapper");
+    assert_contains(
+        &body,
+        &server.directory.display().to_string(),
+        "plugin.update location.directory value",
+    );
+    assert_contains(
+        &body,
+        "\"data\":",
+        "plugin.update located data key present (tolerant of stub {{}} vs spec 204)",
+    );
+}
+
 // ---- Active (expected-red): upstream integration-policy.test.ts HTTP slices ----
 //
 // Upstream fixture (integration-policy.test.ts:18-37) is config-content

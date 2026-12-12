@@ -11,7 +11,10 @@
 //! (`OPENCODE_RUST_PASSWORD` on the child); pairing-token acceptance
 //! (`pairing_token_as_basic_password_200_wrong_token_401`) is likewise
 //! ACTIVE but expected-red until the auth middleware accepts
-//! `pairing.validate_token`. Server session-token auth,
+//! `pairing.validate_token`. The OpenAI OAuth connect/status cases below
+//! are likewise ACTIVE expected-red until `openai` is a known integration
+//! and the local callback-server design lands in routes. Server
+//! session-token auth,
 //! remote-access pair-policy, defect injection, and the `/api/*` 404
 //! fallback remain `#[ignore]` parity gaps citing the source case, so
 //! un-ignoring one is the parity checklist.
@@ -663,7 +666,7 @@ fn cors_preflight_allowed_origin() {
         None,
         &[("Origin", "http://localhost:3001"), ("Access-Control-Request-Method", "GET")],
     );
-    assert_eq!(resp.status, 200, "preflight body: {}", resp.body);
+    assert_eq!(resp.status, 204, "preflight body: {}", resp.body);
     assert_eq!(
         header_value(&resp.headers, "access-control-allow-origin").as_deref(),
         Some("http://localhost:3001"),
@@ -812,6 +815,51 @@ fn pairing_token_as_basic_password_200_wrong_token_401() {
     );
     assert_eq!(wrong.status, 401, "wrong pairing token body: {}", wrong.body);
     assert_contains(&wrong.body, "\"_tag\":\"UnauthorizedError\"", "wrong token _tag");
+}
+
+// --- integration OAuth connect/status (active; expected-red) ---
+
+/// Upstream `fetch.test.ts:446-468` (helper `connectOpenAI` :179-206):
+/// `POST /api/integration/openai/connect/oauth` -> 200 `{data:{attemptID,url}}`
+/// where `url` carries a `redirect_uri` to a local (127.0.0.1) callback.
+/// Upstream asserts the concrete provider-redirect ports 1455 (:455) and
+/// the 1457 fallback (:468) — those ports are provider-redirect targets
+/// and are NOT asserted here: the callback-server design (subagent 23) is
+/// still pending in routes, so this asserts tolerantly (200 + `data`
+/// envelope + non-empty `attemptID`/`url` field; `url` value unchecked).
+/// Sends upstream's `{methodID:"chatgpt-browser"}` (:203).
+#[test]
+fn integration_oauth_connect_openai_200_attempt_id() {
+    let server = start_server();
+    let resp = post(server.port, "/api/integration/openai/connect/oauth", "{\"methodID\":\"chatgpt-browser\"}");
+    assert_eq!(resp.status, 200, "openai oauth connect body: {}", resp.body);
+    assert_contains(&resp.body, "\"data\":{", "oauth connect envelope");
+    let attempt_id = extract_string_field(&resp.body, "attemptID");
+    assert!(!attempt_id.is_empty(), "attemptID must not be empty: {}", resp.body);
+    assert_contains(
+        &resp.body,
+        "\"url\":\"",
+        "oauth connect url field (value unchecked, callback pending)",
+    );
+}
+
+/// Upstream `fetch.test.ts:446+` OAuth cases + spec
+/// `IntegrationAttemptNotFoundErrorEncoded`: GET status for an unknown
+/// attempt -> 404 `{_tag,integrationID,attemptID,message}`.
+
+#[test]
+fn integration_oauth_status_unknown_attempt_404_attempt_not_found() {
+    let server = start_server();
+    let resp = get(server.port, "/api/integration/openai/connect/oauth/attempt_unknown_oauth");
+    assert_eq!(resp.status, 404, "unknown oauth attempt body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"IntegrationAttemptNotFoundError\"", "unknown attempt _tag");
+    assert_contains(&resp.body, "\"integrationID\":\"openai\"", "unknown attempt integrationID");
+    assert_contains(&resp.body, "\"attemptID\":\"attempt_unknown_oauth\"", "unknown attempt attemptID");
+    assert_contains(
+        &resp.body,
+        "\"message\":\"Integration attempt not found: attempt_unknown_oauth\"",
+        "unknown attempt message",
+    );
 }
 
 /// Upstream `auth.test.ts:11-30` + `remote-access.test.ts:61-68`: server

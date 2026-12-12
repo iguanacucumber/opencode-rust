@@ -2805,3 +2805,229 @@ mod tests {
         assert_eq!(server.captured_header("x-opencode-session"), None);
     }
 }
+
+impl GoProvider {
+    /// Normalized SystemOne decisions: call
+    /// [`GoProvider::decisions_systemone`], then normalize the reply
+    /// to `{"answers": [...]}` (see `decisions_result_from_systemone_reply`).
+    ///
+    /// # Errors
+    /// Propagates `decisions_systemone` errors (no API key, request
+    /// failure, non-success status, or non-JSON body). Errors never
+    /// contain the API key.
+    pub async fn decisions(&self, model: &str, state: &str, questions: &Value) -> anyhow::Result<Value> {
+        let reply = self.decisions_systemone(model, state, questions).await?;
+        Ok(decisions_result_from_systemone_reply(&reply, questions))
+    }
+}
+
+/// `(name, type)` per question in `questions` (an array of
+/// `{name, ...}` objects), in order; entries without a non-empty
+/// string `name` are skipped. `type` is kept only when it names a
+/// typed decision kind (`predicate`/`choice`/`score`/`error`).
+fn decisions_question_specs(questions: &Value) -> Vec<(String, Option<String>)> {
+    let Some(items) = questions.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|question| {
+            let name = question
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())?;
+            let kind = question.get("type").and_then(Value::as_str).and_then(|kind| {
+                let kind = kind.trim().to_ascii_lowercase();
+                matches!(kind.as_str(), "predicate" | "choice" | "score" | "error").then_some(kind)
+            });
+            Some((name.to_owned(), kind))
+        })
+        .collect()
+}
+
+/// One present map entry as an answer for `name`: object entries are
+/// kept verbatim except a missing `name`/`type` is filled (type from
+/// the question's declared kind, else inferred from a
+/// `choice`/`score`/`probability` field); a bare number for a
+/// predicate question becomes a clamped predicate answer; any other
+/// value passes through as-is.
+fn decisions_map_answer(entry: &Value, name: &str, question_type: Option<&str>) -> Value {
+    match entry {
+        Value::Object(obj) => {
+            let mut answer = obj.clone();
+            answer.entry("name".to_owned()).or_insert_with(|| Value::String(name.to_owned()));
+            if !answer.contains_key("type") {
+                let kind = question_type.map(ToOwned::to_owned).or_else(|| {
+                    if obj.contains_key("choice") {
+                        Some("choice".to_owned())
+                    } else if obj.contains_key("score") {
+                        Some("score".to_owned())
+                    } else if obj.contains_key("probability") {
+                        Some("predicate".to_owned())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(kind) = kind {
+                    answer.insert("type".to_owned(), Value::String(kind));
+                }
+            }
+            Value::Object(answer)
+        }
+        Value::Number(_) if question_type == Some("predicate") => {
+            let probability = match entry.as_f64().filter(|probability| probability.is_finite()) {
+                Some(probability) if (0.0..=1.0).contains(&probability) => entry.clone(),
+                Some(probability) => json!(probability.clamp(0.0, 1.0)),
+                None => entry.clone(),
+            };
+            json!({ "type": "predicate", "name": name, "probability": probability })
+        }
+        other => other.clone(),
+    }
+}
+
+/// Normalize a SystemOne reply to `{"answers": [...]}`. Minimal
+/// replica of the shape of `providers::decisions_result_from_reply`
+/// (private in `mod.rs`, so not callable here): an `answers` array
+/// (or a bare array reply) is wrapped verbatim as `{"answers": ...}`;
+/// otherwise the reply — or its `answers` object — is read as a
+/// name-to-answer map and converted in question order (names from
+/// `questions`), with a missing entry becoming
+/// `{"type": "error", "name": ..., "reason": "no_answer"}`. Unlike
+/// the `mod.rs` original there is no strict typed validation:
+/// present entries are kept as-is (see `decisions_map_answer`).
+fn decisions_result_from_systemone_reply(reply: &Value, questions: &Value) -> Value {
+    if let Some(answers) = reply.get("answers").and_then(Value::as_array) {
+        return json!({ "answers": answers });
+    }
+    if let Some(answers) = reply.as_array() {
+        return json!({ "answers": answers });
+    }
+    let source = reply
+        .get("answers")
+        .filter(|answers| answers.is_object())
+        .and_then(Value::as_object)
+        .or_else(|| reply.as_object());
+    let answers = decisions_question_specs(questions)
+        .iter()
+        .map(|(name, kind)| match source.and_then(|map| map.get(name)) {
+            Some(entry) => decisions_map_answer(entry, name, kind.as_deref()),
+            None => json!({ "type": "error", "name": name, "reason": "no_answer" }),
+        })
+        .collect::<Vec<_>>();
+    json!({ "answers": answers })
+}
+
+#[cfg(test)]
+mod decisions_normalization_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    /// One-shot fake HTTP server on an ephemeral port replying `200`
+    /// with `body`; returns the base URL (with the `/openai/v1`
+    /// suffix `decisions_systemone` strips via `inference_root`).
+    fn spawn_fake_server(body: String) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let port = listener.local_addr().expect("fake server addr").port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Some(header_end) = request.windows(4).position(|window| window == &b"\r\n\r\n"[..]) {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then_some(value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        format!("http://127.0.0.1:{port}/openai/v1")
+    }
+
+    fn decisions_questions() -> Value {
+        json!([
+            { "type": "predicate", "name": "refund", "instructions": "Is this a refund request?" },
+            { "type": "choice", "name": "channel", "instructions": "Which channel?", "choices": [{ "value": "phone" }, { "value": "email" }] },
+            { "type": "predicate", "name": "urgent", "instructions": "Is it urgent?" },
+        ])
+    }
+
+    #[tokio::test]
+    async fn decisions_passes_through_systemone_answers_array() {
+        let reply = json!({
+            "answers": [
+                { "type": "predicate", "name": "refund", "probability": 0.8 },
+                { "type": "choice", "name": "channel", "choice": "email", "probabilities": [{ "value": "email", "probability": 1.0 }], "confidence": 0.9 },
+            ],
+            "usage": { "total_tokens": 42 },
+        });
+        let provider = GoProvider::new(Some("test-key-decisions-passthrough".into()), spawn_fake_server(reply.to_string()));
+
+        let value = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.decisions("systemone-1", "state-abc", &decisions_questions()),
+        )
+        .await
+        .expect("decisions timed out")
+        .expect("decisions succeeds");
+
+        // Answers array verbatim, wrapped as {answers}; other
+        // top-level reply fields (usage) are dropped.
+        assert_eq!(value, json!({ "answers": reply["answers"].clone() }));
+    }
+
+    #[tokio::test]
+    async fn decisions_converts_name_map_in_question_order_with_no_answer_errors() {
+        // Map order differs from question order on purpose; `urgent`
+        // is absent. The `refund` entry omits type/name, which the
+        // conversion fills from the question.
+        let reply = json!({
+            "channel": { "type": "choice", "name": "channel", "choice": "phone", "probabilities": [{ "value": "phone", "probability": 0.7 }, { "value": "email", "probability": 0.3 }], "confidence": 0.7 },
+            "refund": { "probability": 0.9 },
+        });
+        let provider = GoProvider::new(Some("test-key-decisions-map".into()), spawn_fake_server(reply.to_string()));
+
+        let value = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.decisions("systemone-1", "state-abc", &decisions_questions()),
+        )
+        .await
+        .expect("decisions timed out")
+        .expect("decisions succeeds");
+
+        assert_eq!(
+            value,
+            json!({
+                "answers": [
+                    { "type": "predicate", "name": "refund", "probability": 0.9 },
+                    { "type": "choice", "name": "channel", "choice": "phone", "probabilities": [{ "value": "phone", "probability": 0.7 }, { "value": "email", "probability": 0.3 }], "confidence": 0.7 },
+                    { "type": "error", "name": "urgent", "reason": "no_answer" },
+                ]
+            })
+        );
+    }
+}

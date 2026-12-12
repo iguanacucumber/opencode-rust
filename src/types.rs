@@ -1717,3 +1717,91 @@ mod tests {
         assert_eq!(v["message"], "No workspace named \"wrk_nope\".");
     }
 }
+
+/// `Tool.FileContent` (`docs/spec/openapi.json`, also `Tool.FileContent_1`):
+/// required `type: "file"`, `uri`, `mime`; optional `name` (string|null).
+/// No `source`/`bytes`/`data` keys — those belong to the user-message
+/// `Prompt.FileAttachment`/`Prompt.MediaFileAttachment` shapes instead.
+/// Reached via `Tool.Content` in `Session.Message.ToolState.Completed`
+/// `content[]` of an assistant `tool` part (`Session.Message.Assistant.Tool`).
+///
+/// Wire form of the upstream media reference in
+/// `packages/server/test/media.test.ts:153` (content part):
+/// `{type: "file", uri: media(png), mime: "image/png", name: "shot.png"}`
+/// where `media(png)` is `` `media:${sha256hex}` `` (line 85). `hash` here
+/// is that bare lowercase-hex SHA-256, so `uri` is `media:<hash>`.
+/// `name: None` omits the key entirely (never `null`).
+pub fn media_ref_wire(hash: &str, mime: &str, name: Option<&str>) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("type".into(), Value::String("file".into()));
+    map.insert("uri".into(), Value::String(format!("media:{hash}")));
+    map.insert("mime".into(), Value::String(mime.into()));
+    if let Some(name) = name {
+        map.insert("name".into(), Value::String(name.into()));
+    }
+    Value::Object(map)
+}
+
+/// Minimal `Prompt.FileAttachment` (`docs/spec/openapi.json`,
+/// `additionalProperties: false`): required `data` (`Prompt.Base64`),
+/// `mime`, `source` (`Prompt.FileSource` union: `{type: "inline"}` |
+/// `{type: "uri", uri}`); optional `name`/`description`/`mention` omitted
+/// (no parameters for them here). Emits the inline source — cf. upstream
+/// `media.test.ts` user files
+/// `{data: png, mime: "image/png", source: {type: "inline"}, name: "shot.png"}`.
+pub fn file_attachment_data_wire(mime: &str, data_b64: &str) -> Value {
+    serde_json::json!({
+        "data": data_b64,
+        "mime": mime,
+        "source": {"type": "inline"},
+    })
+}
+
+#[cfg(test)]
+mod media_wire_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn mkeys(v: &Value) -> BTreeSet<&str> {
+        v.as_object().expect("wire is an object").keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn media_ref_wire_with_name_exact_keys() {
+        // Tool.FileContent media ref (media.test.ts:153): type/uri/mime/name.
+        let hash = "a".repeat(64);
+        let v = media_ref_wire(&hash, "image/png", Some("shot.png"));
+        assert_eq!(
+            v,
+            json!({
+                "type": "file",
+                "uri": format!("media:{hash}"),
+                "mime": "image/png",
+                "name": "shot.png",
+            })
+        );
+        assert_eq!(mkeys(&v), BTreeSet::from(["mime", "name", "type", "uri"]));
+    }
+
+    #[test]
+    fn media_ref_wire_without_name_omits_name_key() {
+        let v = media_ref_wire("abc123", "text/plain", None);
+        assert_eq!(mkeys(&v), BTreeSet::from(["mime", "type", "uri"]));
+        assert_eq!(v, json!({"type": "file", "uri": "media:abc123", "mime": "text/plain"}));
+        assert!(!v.as_object().expect("object").contains_key("name"));
+    }
+
+    #[test]
+    fn file_attachment_data_wire_exact_keys_inline_source() {
+        // Prompt.FileAttachment minimal: required data/mime/source only.
+        let v = file_attachment_data_wire("image/png", "iVBORw0KGgo=");
+        assert_eq!(mkeys(&v), BTreeSet::from(["data", "mime", "source"]));
+        assert_eq!(
+            v,
+            json!({"data": "iVBORw0KGgo=", "mime": "image/png", "source": {"type": "inline"}})
+        );
+        assert_eq!(mkeys(&v["source"]), BTreeSet::from(["type"]));
+        assert_eq!(v["source"]["type"], "inline");
+    }
+}
