@@ -6,8 +6,10 @@
 //! HTTP/1.1 over raw `TcpStream`s. No external crates are used.
 //!
 //! Adaptations to current `src/main.rs` / `src/routes_misc.rs` behaviour:
-//! `location[directory]` is ignored (server directory wins), fs paths are
-//! confined to that directory (escape = 400, not upstream 404), fs read is a
+//! `location[directory]` overrides the server directory for fs
+//! read/list/find/write (see `fs_location_directory_*` below), fs paths are
+//! confined to the resolved directory (read escape = 404
+//! `FileNotFoundError`, other endpoints = 400), fs read is a
 //! plain octet-stream body (no Range/etag), and the flag stub returns an
 //! empty `data` object. The skill test expects `/api/skill` to be wired to
 //! `config::discover_skills`. Range/HEAD/conditional/download-header and watch
@@ -310,7 +312,11 @@ fn config_document_listing_and_merging() {
     assert_contains(&body, "\"resource\":\"git status\"", "config_document_listing_and_merging");
     assert_contains(&body, "\"effect\":\"allow\"", "config_document_listing_and_merging");
     assert_contains(&body, "\"url\":\"https://example.com/mcp\"", "config_document_listing_and_merging");
-    assert_contains(&body, "\"model\":{\"model\":\"project\",\"providerID\":\"provider\"}", "config_document_listing_and_merging normalized model");
+    assert_contains(
+        &body,
+        "\"model\":{\"model\":\"project\",\"providerID\":\"provider\"}",
+        "config_document_listing_and_merging normalized model",
+    );
     assert_contains(&body, "\"subagent_depth\":2", "config_document_listing_and_merging parent merge");
     assert_not_contains(&body, "provider/parent", "config_document_listing_and_merging override");
     assert_not_contains(&body, "\"headers\"", "config_document_listing_and_merging no injected defaults");
@@ -421,6 +427,135 @@ fn fs_write_read_roundtrip_and_confinement() {
         &body,
         "\"_tag\":\"InvalidRequestError\"",
         "fs_write_read_roundtrip_and_confinement escape",
+    );
+}
+
+// `?location[directory]=<B>` must override the server directory (A) for fs
+// read/list/find/write: files live in B, the server is spawned in A.
+#[test]
+fn fs_location_directory_read_list_find_write() {
+    let root = temp_root("fsloc");
+    let serve_a = root.join("a");
+    let other_b = root.join("b");
+    write_file(&serve_a.join("hello.txt"), "hello-A");
+    write_file(&serve_a.join("only-a.txt"), "only-a");
+    write_file(&other_b.join("hello.txt"), "hello-B");
+    write_file(&other_b.join("only-b.txt"), "only-b");
+    write_file(&other_b.join("nested/deep.txt"), "deep-B");
+    let server = spawn_server(serve_a.clone(), root.clone());
+    let loc = format!("location[directory]={}", other_b.display());
+
+    // Read from B, not A (same relative name exists in both).
+    let (status, body) = http_get(server.port, &format!("/api/fs/read/hello.txt?{loc}"));
+    assert_eq!(status, 200, "GET fs/read?location[directory]=B body: {body}");
+    assert_eq!(body, "hello-B", "fs_location_directory_read_list_find_write read honours B");
+    let (status, body) = http_get(server.port, "/api/fs/read/hello.txt");
+    assert_eq!(status, 200, "GET fs/read (server dir) body: {body}");
+    assert_eq!(body, "hello-A", "fs_location_directory_read_list_find_write read defaults to A");
+
+    // List B root: B files and B location, no A-only file.
+    let (status, body) = http_get(server.port, &format!("/api/fs/list?path=.&{loc}"));
+    assert_eq!(status, 200, "GET fs/list?location[directory]=B body: {body}");
+    assert_contains(
+        &body,
+        &other_b.display().to_string(),
+        "fs_location_directory_read_list_find_write list location",
+    );
+    assert_contains(&body, "\"path\":\"hello.txt\"", "fs_location_directory_read_list_find_write list B");
+    assert_contains(
+        &body,
+        "\"path\":\"only-b.txt\"",
+        "fs_location_directory_read_list_find_write list B",
+    );
+    assert_not_contains(&body, "only-a.txt", "fs_location_directory_read_list_find_write list excludes A");
+    assert_not_contains(
+        &body,
+        &serve_a.display().to_string(),
+        "fs_location_directory_read_list_find_write list excludes A location",
+    );
+
+    // Find under B: B matches only, no A-only file.
+    let (status, body) = http_get(server.port, &format!("/api/fs/find?pattern=*.txt&{loc}"));
+    assert_eq!(status, 200, "GET fs/find?location[directory]=B body: {body}");
+    assert_contains(
+        &body,
+        &other_b.display().to_string(),
+        "fs_location_directory_read_list_find_write find location",
+    );
+    assert_contains(&body, "only-b.txt", "fs_location_directory_read_list_find_write find B");
+    assert_contains(&body, "nested/deep.txt", "fs_location_directory_read_list_find_write find B nested");
+    assert_not_contains(&body, "only-a.txt", "fs_location_directory_read_list_find_write find excludes A");
+
+    // Write under B: created in B (not A), readable back through B.
+    let (status, body) = http_post(
+        server.port,
+        &format!("/api/experimental/fs/write?path=notes/written.txt&{loc}"),
+        "written-in-B",
+    );
+    assert_eq!(status, 200, "POST fs/write?location[directory]=B body: {body}");
+    assert_eq!(
+        std::fs::read_to_string(other_b.join("notes/written.txt")).expect("written file exists in B"),
+        "written-in-B",
+        "fs_location_directory_read_list_find_write write creates in B",
+    );
+    assert!(
+        !serve_a.join("notes/written.txt").exists(),
+        "fs_location_directory_read_list_find_write write must not create in A",
+    );
+    let (status, body) = http_get(server.port, &format!("/api/fs/read/notes/written.txt?{loc}"));
+    assert_eq!(status, 200, "GET fs/read written?location[directory]=B body: {body}");
+    assert_eq!(body, "written-in-B");
+}
+
+// Escape from the `location[directory]` root (B) must stay confined even
+// though the target file (`../a/hello.txt`) really exists outside B.
+#[test]
+fn fs_location_directory_escape_is_confined() {
+    let root = temp_root("fslocexp");
+    let serve_a = root.join("a");
+    let other_b = root.join("b");
+    write_file(&serve_a.join("hello.txt"), "hello-A");
+    write_file(&other_b.join("hello.txt"), "hello-B");
+    let server = spawn_server(serve_a.clone(), root.clone());
+    let loc = format!("location[directory]={}", other_b.display());
+
+    // Read escape: 404 FileNotFoundError (upstream confinement mapping).
+    let (status, body) = http_get(server.port, &format!("/api/fs/read/../a/hello.txt?{loc}"));
+    assert_eq!(status, 404, "GET fs/read escape?location[directory]=B body: {body}");
+    assert_contains(
+        &body,
+        "\"_tag\":\"FileNotFoundError\"",
+        "fs_location_directory_escape_is_confined read escape",
+    );
+    assert_not_contains(&body, "hello-A", "fs_location_directory_escape_is_confined read escape not served");
+
+    // List/find/write escapes: rejected (not 200), nothing served or created
+    // outside B. (Status/tag for these endpoints are pinned to 400 in the
+    // non-location confinement tests above.)
+    let (status, body) = http_get(server.port, &format!("/api/fs/list?path=../a&{loc}"));
+    assert_ne!(status, 200, "GET fs/list escape?location[directory]=B body: {body}");
+    assert_not_contains(&body, "hello-A", "fs_location_directory_escape_is_confined list escape");
+
+    let (status, body) = http_get(server.port, &format!("/api/fs/find?pattern=hello&path=../a&{loc}"));
+    assert_ne!(status, 200, "GET fs/find escape?location[directory]=B body: {body}");
+
+    let (status, body) = http_post(
+        server.port,
+        &format!("/api/experimental/fs/write?path=../escape.txt&{loc}"),
+        "escape",
+    );
+    assert_ne!(status, 200, "POST fs/write escape?location[directory]=B body: {body}");
+    assert!(
+        !root.join("escape.txt").exists(),
+        "fs_location_directory_escape_is_confined write not created outside B"
+    );
+    assert!(
+        !serve_a.join("escape.txt").exists(),
+        "fs_location_directory_escape_is_confined write not created in A"
+    );
+    assert!(
+        !other_b.join("escape.txt").exists(),
+        "fs_location_directory_escape_is_confined write not created via escape"
     );
 }
 

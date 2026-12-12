@@ -7,7 +7,9 @@
 # default). Pass --build to run `cargo build` first with CARGO_BUILD_JOBS=2.
 #
 # Usage:
-#   scripts/upstream-b.sh [--build]
+#   scripts/upstream-b.sh [--build] [file ...]
+#   file   optional test basenames without .test.ts (e.g. flag fs);
+#          default runs every file in FILES
 # Env:
 #   RUST_TEST_PORT   port for Rust server + RUST_TEST_URL (default 14311)
 #   OPENCODE_RUST_BIN  binary path (default <repo>/target/debug/opencode-rust)
@@ -26,6 +28,7 @@ set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${OPENCODE_RUST_BIN:-$ROOT/target/debug/opencode-rust}"
+export RUST_BIN="$BIN"
 PORT="${RUST_TEST_PORT:-14311}"
 BASE="http://127.0.0.1:$PORT"
 SERVER_DIR="${UPSTREAM_SERVER_DIR:-/tmp/opencode/upstream/packages/server}"
@@ -48,20 +51,61 @@ FILES=(
 )
 
 BUILD=0
+REQUESTED=()
 for arg in "$@"; do
 	case "$arg" in
 	--build) BUILD=1 ;;
 	-h | --help)
-		printf 'usage: %s [--build]\n' "$0" >&2
+		printf 'usage: %s [--build] [file ...]\n' "$0" >&2
+		printf 'file: test basename without .test.ts (e.g. flag fs); default: all files\n' >&2
+		printf 'files: %s\n' "${FILES[*]}" >&2
 		printf 'env: RUST_TEST_PORT (default 14311), OPENCODE_RUST_BIN, UPSTREAM_SERVER_DIR\n' >&2
 		exit 2
 		;;
-	*)
+	-*)
 		printf 'upstream-b: unknown argument: %s\n' "$arg" >&2
 		exit 2
 		;;
+	*)
+		req="$arg"
+		req="${req#./test/}"
+		req="${req#test/}"
+		req="${req%.test.ts}"
+		req="${req%.ts}"
+		REQUESTED+=("$req")
+		;;
 	esac
 done
+
+# Optional positional file filter: keep only requested files (in the order
+# given, duplicates dropped); unknown names are a setup error (2).
+if [ "${#REQUESTED[@]}" -gt 0 ]; then
+	FILTERED=()
+	for req in "${REQUESTED[@]}"; do
+		found=0
+		for f in "${FILES[@]}"; do
+			if [ "$f" = "$req" ]; then
+				found=1
+				break
+			fi
+		done
+		if [ "$found" != 1 ]; then
+			printf 'upstream-b: unknown test file: %s (choose from: %s)\n' "$req" "${FILES[*]}" >&2
+			exit 2
+		fi
+		dup=0
+		for ((i = 0; i < ${#FILTERED[@]}; i++)); do
+			if [ "${FILTERED[i]}" = "$req" ]; then
+				dup=1
+				break
+			fi
+		done
+		if [ "$dup" = 0 ]; then
+			FILTERED+=("$req")
+		fi
+	done
+	FILES=("${FILTERED[@]}")
+fi
 
 case "$PORT" in
 '' | *[!0-9]*)

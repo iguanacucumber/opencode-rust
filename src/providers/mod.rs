@@ -2399,3 +2399,337 @@ mod decisions_tests {
         }
     }
 }
+
+// --- Speech / transcription / embedding provider payloads ---
+//
+// Pure request/response glue for the (proposed, non-upstream — see
+// `docs/r3-generate-notes.md` §8 and `docs/r7-speech-notes.md` §2)
+// `POST /api/experimental/generate/speech` and
+// `POST /api/experimental/generate/transcription` routes, plus the
+// OpenAI-compatible embeddings payload a future provider call will
+// consume. Canonical provider shapes only (no envelope guessing):
+//
+// - Transcription (OpenAI `POST /v1/audio/transcriptions`, JSON
+//   response): `{"text": "...", ...}` — only `text` is extracted;
+//   `language`/`duration`/`segments`/`words`/usage are the caller's
+//   concern. An empty string is a valid transcript (silent audio).
+//   Non-JSON formats (srt/vtt/plain text) never reach this parser.
+// - Speech request check: the HTTP body must carry `model` and a
+//   non-blank `text`. `model` is either a `Model.Ref` object
+//   (`{"providerID": ..., "id": ...}`, the shape every other
+//   generate route uses) or a `"provider/model"` string ref; both
+//   normalize to the `"provider/model"` ref string this module's
+//   provider calls take (split on the first `/` downstream, so model
+//   ids with slashes survive). A bare model id with no provider is
+//   rejected, as is missing/blank/non-string `text`. Extra fields
+//   (`voice`, `response_format`, ...) are ignored here — forwarding
+//   them stays the route owner's job.
+// - Embedding (OpenAI `POST /v1/embeddings`): `{"data": [{"embedding":
+//   [...], ...}, ...], ...}` — the *first* `data` entry's `embedding`
+//   array, positionally (entries are not re-sorted by `index`), every
+//   element a finite JSON number. Numeric strings are rejected.
+//
+// A top-level `error` field (string, or object with a `message`
+// string) in a transcription/embedding response becomes the `Err`
+// (message truncated to 512 chars, as elsewhere in this file).
+//
+// HTTP mapping (full spec in `docs/r7-speech-notes.md`): speech
+// check `Err(msg)` -> 400 `InvalidRequestError{message: msg}` before
+// model resolution; transcription/embedding parser `Err(msg)` is a
+// provider failure -> 502 `ProviderRequestError{providerID, ...}`;
+// no provider credential -> 503 `ServiceUnavailableError` like the
+// text route's no-key shape.
+
+/// Message of a top-level `error` envelope (string, or object with a
+/// `message` string), truncated to 512 chars; `None` when absent/null.
+fn provider_error_message(v: &Value) -> Option<String> {
+    let error = v.get("error")?;
+    if error.is_null() {
+        return None;
+    }
+    let message = match error {
+        Value::String(text) if !text.trim().is_empty() => text.clone(),
+        _ => error
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|message| !message.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| error.to_string()),
+    };
+    Some(message.chars().take(512).collect())
+}
+
+/// Extract the transcript `text` from an OpenAI-compatible
+/// transcription response (`{"text": "...", ...}`); see the section
+/// notes. Empty text is `Ok`.
+pub fn parse_transcription_response(v: &Value) -> Result<String, String> {
+    if let Some(message) = provider_error_message(v) {
+        return Err(format!("transcription response error: {message}"));
+    }
+    v.get("text")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "transcription response missing string `text` field".to_owned())
+}
+
+/// Validate a generate/speech request body, returning
+/// `(model_ref, text)` where `model_ref` is the normalized
+/// `"provider/model"` string (from a `Model.Ref` object or a string
+/// ref; see the section notes) and `text` is the request text
+/// unchanged. All failures are `Err(String)`; see the section notes
+/// for the documented 400 mapping.
+pub fn parse_speech_request_check(body: &Value) -> Result<(String, String), String> {
+    let Some(obj) = body.as_object() else {
+        return Err("speech request must be a JSON object".into());
+    };
+    let model = match obj.get("model") {
+        None | Some(Value::Null) => return Err("model is required".into()),
+        Some(Value::String(model)) => {
+            let trimmed = model.trim();
+            let Some((provider_id, model_id)) = trimmed.split_once('/') else {
+                return Err("model must be in `provider/model` form".into());
+            };
+            let (provider_id, model_id) = (provider_id.trim(), model_id.trim());
+            if provider_id.is_empty() || model_id.is_empty() {
+                return Err("model must be in `provider/model` form".into());
+            }
+            format!("{provider_id}/{model_id}")
+        }
+        Some(model) if model.is_object() => {
+            let provider_id = model.get("providerID").and_then(Value::as_str).map(str::trim);
+            let model_id = model.get("id").and_then(Value::as_str).map(str::trim);
+            match (provider_id, model_id) {
+                (Some(provider_id), Some(model_id)) if !provider_id.is_empty() && !model_id.is_empty() => {
+                    format!("{provider_id}/{model_id}")
+                }
+                _ => return Err("model.providerID and model.id are required".into()),
+            }
+        }
+        Some(_) => return Err("model must be a string `provider/model` ref or a Model.Ref object".into()),
+    };
+    let Some(text) = obj.get("text").and_then(Value::as_str) else {
+        return Err("text is required and must be a string".into());
+    };
+    if text.trim().is_empty() {
+        return Err("text must not be empty".into());
+    }
+    Ok((model, text.to_owned()))
+}
+
+/// Extract the first embedding from an OpenAI-compatible embeddings
+/// response (`{"data": [{"embedding": [...]}, ...]}`); see the
+/// section notes.
+pub fn parse_embedding_response(v: &Value) -> Result<Vec<f64>, String> {
+    if let Some(message) = provider_error_message(v) {
+        return Err(format!("embedding response error: {message}"));
+    }
+    let Some(data) = v.get("data").and_then(Value::as_array) else {
+        return Err("embedding response missing `data` array".into());
+    };
+    let Some(first) = data.first() else {
+        return Err("embedding response `data` array is empty".into());
+    };
+    let Some(embedding) = first.get("embedding").and_then(Value::as_array) else {
+        return Err("embedding response first `data` entry missing `embedding` array".into());
+    };
+    if embedding.is_empty() {
+        return Err("embedding response first embedding is empty".into());
+    }
+    let mut out = Vec::with_capacity(embedding.len());
+    for value in embedding {
+        let Some(number) = value.as_f64().filter(|number| number.is_finite()) else {
+            return Err("embedding response first embedding contains a non-numeric value".into());
+        };
+        out.push(number);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod speech_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// OpenAI whisper-style JSON transcription fixture (extra fields
+    /// must be ignored).
+    fn transcription_fixture() -> Value {
+        json!({
+            "text": "hello world",
+            "language": "en",
+            "duration": 1.5,
+            "segments": [{"id": 0, "text": "hello world"}]
+        })
+    }
+
+    #[test]
+    fn parse_transcription_response_extracts_text_fixture() {
+        assert_eq!(
+            parse_transcription_response(&transcription_fixture()),
+            Ok("hello world".to_string())
+        );
+        // Silent audio transcribes to an empty (but valid) string.
+        assert_eq!(parse_transcription_response(&json!({"text": ""})), Ok(String::new()));
+    }
+
+    #[test]
+    fn parse_transcription_response_rejects_missing_non_string_and_errors() {
+        let missing = "transcription response missing string `text` field".to_string();
+        for malformed in [
+            Value::Null,
+            json!([]),
+            json!("hello"),
+            json!({}),
+            json!({"text": 42}),
+            json!({"text": null}),
+            json!({"text": ["hello"]}),
+        ] {
+            assert_eq!(parse_transcription_response(&malformed), Err(missing.clone()), "input: {malformed}");
+        }
+        assert_eq!(
+            parse_transcription_response(&json!({"error": {"message": "Audio is too long", "code": "audio_too_long"}})),
+            Err("transcription response error: Audio is too long".to_string())
+        );
+        assert_eq!(
+            parse_transcription_response(&json!({"error": "boom"})),
+            Err("transcription response error: boom".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_speech_request_check_accepts_model_ref_object_and_string_ref() {
+        // Model.Ref object (the shape other generate routes take)
+        // normalizes to a "provider/model" ref.
+        let object_body = json!({
+            "model": {"providerID": "openai", "id": "tts-1"},
+            "text": "Say hello",
+            "voice": "alloy"
+        });
+        assert_eq!(
+            parse_speech_request_check(&object_body),
+            Ok(("openai/tts-1".to_string(), "Say hello".to_string()))
+        );
+
+        // String ref form; text is returned unchanged (not trimmed).
+        let string_body = json!({"model": "openai/tts-1", "text": "  Say hello  "});
+        assert_eq!(
+            parse_speech_request_check(&string_body),
+            Ok(("openai/tts-1".to_string(), "  Say hello  ".to_string()))
+        );
+
+        // Model ids with slashes survive: split is on the first `/`.
+        let slashed = json!({"model": {"providerID": "openrouter", "id": "openai/tts-1"}, "text": "hi"});
+        assert_eq!(
+            parse_speech_request_check(&slashed),
+            Ok(("openrouter/openai/tts-1".to_string(), "hi".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_speech_request_check_rejects_malformed_model_and_text() {
+        for (body, message) in [
+            (Value::Null, "speech request must be a JSON object"),
+            (json!([]), "speech request must be a JSON object"),
+            (json!({"text": "hi"}), "model is required"),
+            (json!({"model": null, "text": "hi"}), "model is required"),
+            (
+                json!({"model": 42, "text": "hi"}),
+                "model must be a string `provider/model` ref or a Model.Ref object",
+            ),
+            (json!({"model": {}, "text": "hi"}), "model.providerID and model.id are required"),
+            (
+                json!({"model": {"providerID": "openai"}, "text": "hi"}),
+                "model.providerID and model.id are required",
+            ),
+            (
+                json!({"model": {"providerID": "  ", "id": "tts-1"}, "text": "hi"}),
+                "model.providerID and model.id are required",
+            ),
+            (
+                json!({"model": {"providerID": "openai", "id": 42}, "text": "hi"}),
+                "model.providerID and model.id are required",
+            ),
+            (json!({"model": "tts-1", "text": "hi"}), "model must be in `provider/model` form"),
+            (json!({"model": "openai/", "text": "hi"}), "model must be in `provider/model` form"),
+            (json!({"model": "/tts-1", "text": "hi"}), "model must be in `provider/model` form"),
+            (json!({"model": "openai/tts-1"}), "text is required and must be a string"),
+            (
+                json!({"model": "openai/tts-1", "text": 42}),
+                "text is required and must be a string",
+            ),
+            (json!({"model": "openai/tts-1", "text": ""}), "text must not be empty"),
+            (json!({"model": "openai/tts-1", "text": "   "}), "text must not be empty"),
+        ] {
+            assert_eq!(parse_speech_request_check(&body), Err(message.to_string()), "input: {body}");
+        }
+    }
+
+    /// OpenAI-style embeddings fixture: two vectors; only the first
+    /// (positionally) may be returned.
+    fn embedding_fixture() -> Value {
+        json!({
+            "object": "list",
+            "data": [
+                {"object": "embedding", "embedding": [0.1, -0.2, 3], "index": 0},
+                {"object": "embedding", "embedding": [9.9, 9.9], "index": 1}
+            ],
+            "model": "text-embedding-3-small",
+            "usage": {"prompt_tokens": 2, "total_tokens": 2}
+        })
+    }
+
+    #[test]
+    fn parse_embedding_response_extracts_first_embedding_fixture() {
+        assert_eq!(parse_embedding_response(&embedding_fixture()), Ok(vec![0.1, -0.2, 3.0]));
+    }
+
+    #[test]
+    fn parse_embedding_response_rejects_missing_data_and_bad_values() {
+        let missing_data = "embedding response missing `data` array".to_string();
+        for malformed in [
+            Value::Null,
+            json!([]),
+            json!({}),
+            json!({"data": {}}),
+            json!({"data": "nope"}),
+            // A bare embedding / single-object shape is not canonical:
+            // the `data[0].embedding` envelope is required.
+            json!({"embedding": [0.1, 0.2]}),
+        ] {
+            assert_eq!(
+                parse_embedding_response(&malformed),
+                Err(missing_data.clone()),
+                "input: {malformed}"
+            );
+        }
+        for (body, message) in [
+            (json!({"data": []}), "embedding response `data` array is empty"),
+            (
+                json!({"data": [{}]}),
+                "embedding response first `data` entry missing `embedding` array",
+            ),
+            (
+                json!({"data": [{"embedding": "nope"}]}),
+                "embedding response first `data` entry missing `embedding` array",
+            ),
+            (json!({"data": [{"embedding": []}]}), "embedding response first embedding is empty"),
+            (
+                json!({"data": [{"embedding": [0.1, "0.2"]}]}),
+                "embedding response first embedding contains a non-numeric value",
+            ),
+            (
+                json!({"data": [{"embedding": [true]}]}),
+                "embedding response first embedding contains a non-numeric value",
+            ),
+            (
+                json!({"data": [{"embedding": [null]}]}),
+                "embedding response first embedding contains a non-numeric value",
+            ),
+        ] {
+            assert_eq!(parse_embedding_response(&body), Err(message.to_string()), "input: {body}");
+        }
+        assert_eq!(
+            parse_embedding_response(&json!({"error": {"message": "model not found"}})),
+            Err("embedding response error: model not found".to_string())
+        );
+    }
+}

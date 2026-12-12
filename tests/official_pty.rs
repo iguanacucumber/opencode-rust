@@ -817,6 +817,118 @@ fn persistent_pty_delete_then_get_404() {
     assert_contains(&body, "\"ptyID\":\"pty_doesnotexist\"", "persistent pty get-unknown ptyID");
 }
 
+// --- persistent-pty shutdown / handoff / terminal.read / snapshot-title (round 7, active) ---
+//
+// Verified impl in `src/routes_misc.rs`:
+// * `persistent_shutdown` -> 204, drains `PERSISTENT_PTYS` + clears
+//   current map; spec-matrix also records 204. 200 tolerated as stub
+//   variant per brief, other statuses rejected strictly.
+// * `persistent_handoff` -> 200 `{"handoff":null,"data":{"handoff":null}}`
+//   (both bare and data-wrapped spellings carried); asserting the
+//   `"handoff":null` needle accepts either wrapper but not a non-null
+//   handoff object.
+// * `persistent_read` -> 200 `{"data": <ReadResult|null>}`; null when
+//   the session has no current (connected) terminal. A fresh session id
+//   never created/connected here therefore reads `data: null`; a
+//   `data: {...}` object is tolerated in case a variant synthesizes one.
+// * `persistent_info` sets `title` to `userTitle` when set, and
+//   `persistent_snapshot` embeds that Info under `data.info`, so a PUT
+//   rename must surface as `snapshot.info.title`.
+
+/// POST /api/experimental/persistent-pty/shutdown -> 204 (spec/impl)
+/// or 200 (tolerated), then the list that contained the created
+/// terminal is empty.
+#[test]
+fn persistent_pty_shutdown_then_list_empty() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, list_path) = create_persistent_pty(server.port, &dir);
+
+    let (status, body) = http_get(server.port, &list_path);
+    assert_eq!(status, 200, "GET {list_path} before shutdown body: {body}");
+    assert_contains(
+        &body,
+        &format!("\"id\":\"{id}\""),
+        "persistent pty list before shutdown contains created id",
+    );
+
+    let shutdown_path = format!("{PERSISTENT_PTY_COLLECTION}/shutdown");
+    let (status, body) = http_post(server.port, &shutdown_path, "{}");
+    assert!(
+        status == 204 || status == 200,
+        "POST {shutdown_path} status: expected 204 or 200, got {status}, body: {body}"
+    );
+
+    let (status, body) = http_get(server.port, &list_path);
+    assert_eq!(status, 200, "GET {list_path} after shutdown body: {body}");
+    assert!(
+        !body.contains(&id),
+        "persistent pty list after shutdown must not contain shut-down id {id}: {body}"
+    );
+    assert!(
+        body.contains("\"data\":[]") || body.trim() == "[]",
+        "persistent pty list after shutdown is empty (data:[] or bare []): {body}"
+    );
+}
+
+/// POST /api/experimental/persistent-pty/handoff -> 200 with
+/// `"handoff":null`. Tolerant on wrapper: bare `{handoff:null}`,
+/// `{data:{handoff:null}}`, or both carried all pass; status strict.
+#[test]
+fn persistent_pty_handoff_returns_null_handoff() {
+    let server = start_server();
+
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} body: {body}");
+    assert_contains(&body, "\"handoff\":null", "persistent pty handoff null (bare or data-wrapped)");
+}
+
+/// GET /api/experimental/session/{sessionID}/terminal/read for a fresh
+/// session (never created or connected, so no current terminal) ->
+/// 200 `{data:null}`; `{data:{...}}` (or bare `null`) also tolerated.
+/// Status is strict.
+#[test]
+fn persistent_terminal_read_fresh_session_returns_null_or_object() {
+    let server = start_server();
+
+    let path = "/api/experimental/session/ses_round7freshread/terminal/read";
+    let (status, body) = http_get(server.port, path);
+    assert_eq!(status, 200, "GET {path} body: {body}");
+    assert!(
+        body.contains("\"data\":null") || body.contains("\"data\":{") || body.trim() == "null",
+        "persistent terminal read for fresh session is data:null or data object: {body}"
+    );
+}
+
+/// Snapshot after create+update: PUT `title` rename is reflected at
+/// `info.title` in GET /{id}/snapshot. The title needle is asserted in
+/// the substring starting at `"info":{`, so it is `info.title` (the
+/// snapshot `data` object has no sibling `title`).
+#[test]
+fn persistent_pty_snapshot_after_update_reflects_title_in_info_title() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_put(server.port, &path, "{\"title\":\"snapshot-renamed\"}");
+    assert_eq!(status, 200, "PUT {path} body: {body}");
+
+    let snapshot_path = format!("{path}/snapshot");
+    let (status, body) = http_get(server.port, &snapshot_path);
+    assert_eq!(status, 200, "GET {snapshot_path} body: {body}");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "persistent pty snapshot-after-update info id");
+    let info_pos = body
+        .find("\"info\":{")
+        .unwrap_or_else(|| panic!("persistent pty snapshot info object: {body}"));
+    assert_contains(
+        &body[info_pos..],
+        "\"title\":\"snapshot-renamed\"",
+        "persistent pty snapshot info.title after update",
+    );
+}
+
 // --- /api/shell routes (shell-machine-cwd.test.ts) ---
 
 /// Upstream `shell-machine-cwd.test.ts:40-54` creates a shell in a plain

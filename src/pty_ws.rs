@@ -916,6 +916,12 @@ pub struct PersistentSession {
     pub rows: u16,
     /// Creation time, unix epoch milliseconds.
     pub created_ms: u64,
+    /// Current controller stream/attachment id, if any. Set by
+    /// [`PersistentPtyHub::attach`] when no controller is set (or the
+    /// same stream re-attaches); cleared by [`PersistentPtyHub::detach`]
+    /// when the owning stream detaches (promoting no one — the next
+    /// `attach` becomes controller). `None` at creation.
+    pub controller: Option<String>,
 }
 
 impl PersistentSession {
@@ -1003,6 +1009,7 @@ impl PersistentPtyHub {
                 cols: size.cols,
                 rows: size.rows,
                 created_ms: u64::try_from(crate::types::now_ms()).unwrap_or(0),
+                controller: None,
             };
             let info = session.info_value();
             sessions.insert(id, session);
@@ -1289,5 +1296,250 @@ mod persistent_tests {
         assert!(!hub.remove(&id), "second remove finds nothing");
         assert!(hub.kill(&other));
         assert!(hub.is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent PTY attach/detach (R7 slice): single-controller bookkeeping
+// plus replay on (re)attach.
+//
+// Model (deliberately simpler than upstream shared control, see
+// `docs/r5-persistent-pty-notes.md` §3.1): one controller per session,
+// no takeover, no subscriber registry, no generation counter. The first
+// stream to attach while no controller is set becomes controller; a
+// later attach by a different stream is an observer attach (it still
+// receives replay, and `AttachState.controller` reports the incumbent).
+// Detaching the controller clears it and promotes no one: whichever
+// stream attaches next becomes controller. Detaching a non-controller
+// (or an unknown session/stream) changes nothing.
+
+/// Result of [`PersistentPtyHub::attach`]: who controls the session
+/// after the attach, plus the replay bytes from the requested offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachState {
+    /// Controller stream id after this attach (`Some` when a controller
+    /// is set — the attaching stream if it just became controller, the
+    /// incumbent otherwise).
+    pub controller: Option<String>,
+    /// Retained replay bytes in `[max(offset, tail), head)`, as returned
+    /// by [`PersistentPtyHub::read_range`] for the requested offset.
+    pub replay: Vec<u8>,
+    /// `true` when the requested offset was already evicted from the
+    /// ring (`offset < tail`); `replay` is then clamped to `tail`.
+    pub truncated: bool,
+}
+
+impl PersistentPtyHub {
+    /// Attach `stream_id` to session `id`, replaying retained output
+    /// from absolute `offset`.
+    ///
+    /// If no controller is set, or the set controller is `stream_id`
+    /// itself, `stream_id` becomes (or stays) controller; otherwise the
+    /// incumbent controller is kept and the caller attaches as observer.
+    /// Returns `None` for an unknown id or when `offset` is past the
+    /// next write offset (same bounds as
+    /// [`PersistentPtyHub::read_range`]); a failed attach does not
+    /// change the controller.
+    pub fn attach(&self, id: &str, stream_id: &str, offset: u64) -> Option<AttachState> {
+        let mut sessions = lock(&self.sessions);
+        let session = sessions.get_mut(id)?;
+        if offset > session.head {
+            return None;
+        }
+        // Same clamping as `read_range`, computed inline because the
+        // sessions lock is already held (it is not reentrant).
+        let available_offset = offset.max(session.tail);
+        let start = (available_offset - session.tail) as usize;
+        let replay = session.buffer.make_contiguous()[start..].to_vec();
+        let truncated = offset < session.tail;
+        if session.controller.is_none() || session.controller.as_deref() == Some(stream_id) {
+            session.controller = Some(stream_id.to_owned());
+        }
+        Some(AttachState {
+            controller: session.controller.clone(),
+            replay,
+            truncated,
+        })
+    }
+
+    /// Detach `stream_id` from session `id`. Clears the controller only
+    /// when `stream_id` owns it, promoting no one (the next
+    /// [`PersistentPtyHub::attach`] becomes controller). Returns `true`
+    /// only when the controller was cleared; unknown ids and
+    /// non-controller streams return `false` and change nothing.
+    pub fn detach(&self, id: &str, stream_id: &str) -> bool {
+        let mut sessions = lock(&self.sessions);
+        match sessions.get_mut(id) {
+            Some(session) if session.controller.as_deref() == Some(stream_id) => {
+                session.controller = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `stream_id` is the current controller of session `id`.
+    /// `false` for unknown ids and when no controller is set.
+    #[must_use]
+    pub fn is_controller(&self, id: &str, stream_id: &str) -> bool {
+        let sessions = lock(&self.sessions);
+        match sessions.get(id) {
+            Some(session) => session.controller.as_deref() == Some(stream_id),
+            None => false,
+        }
+    }
+
+    /// Replay output from absolute `offset` as WebSocket-ready frames:
+    /// `Some(vec![(is_binary, bytes)])` holding the whole retained
+    /// range in one frame (mirroring upstream's single replay blob),
+    /// where `is_binary` is `true` when `bytes` is not valid UTF-8
+    /// (the same text/binary choice as `output_frame`). An empty range
+    /// yields `Some(vec![])`. Returns `None` for an unknown id or an
+    /// `offset` past the next write offset (see
+    /// [`PersistentPtyHub::read_range`]); evicted offsets are clamped
+    /// to `tail` exactly as `read_range` does.
+    pub fn replay_frames(&self, id: &str, offset: u64) -> Option<Vec<(bool, Vec<u8>)>> {
+        let range = self.read_range(id, offset)?;
+        if range.bytes.is_empty() {
+            return Some(Vec::new());
+        }
+        let is_binary = std::str::from_utf8(&range.bytes).is_err();
+        Some(vec![(is_binary, range.bytes)])
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    fn attach_cwd() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    fn hub_with_output(bytes: &[u8]) -> (PersistentPtyHub, String) {
+        let hub = PersistentPtyHub::new();
+        let info = hub.create(
+            vec!["/bin/bash".to_owned(), "-c".to_owned(), "echo hi".to_owned()],
+            attach_cwd(),
+            "attach test".to_owned(),
+        );
+        let id = info["id"].as_str().expect("info id is a string").to_owned();
+        assert_eq!(hub.append_output(&id, bytes), Some(bytes.len() as u64));
+        (hub, id)
+    }
+
+    #[test]
+    fn attach_first_stream_becomes_controller_and_replays_from_offset() {
+        let (hub, id) = hub_with_output(b"0123456789");
+
+        let state = hub.attach(&id, "stream-1", 4).expect("known id, in-range offset");
+        assert_eq!(state.controller.as_deref(), Some("stream-1"));
+        assert_eq!(state.replay, b"456789".to_vec());
+        assert!(!state.truncated);
+        assert!(hub.is_controller(&id, "stream-1"));
+        assert!(!hub.is_controller(&id, "stream-2"));
+
+        // Re-attach by the same stream at the end: stays controller,
+        // replay is empty.
+        let at_end = hub.attach(&id, "stream-1", 10).expect("offset at head is in range");
+        assert_eq!(at_end.controller.as_deref(), Some("stream-1"));
+        assert!(at_end.replay.is_empty());
+        assert!(!at_end.truncated);
+    }
+
+    #[test]
+    fn attach_unknown_id_or_past_end_offset_fails_without_setting_controller() {
+        let (hub, id) = hub_with_output(b"abc");
+
+        assert!(hub.attach("pty_persistent_missing", "stream-1", 0).is_none());
+        assert!(hub.attach(&id, "stream-1", 4).is_none(), "offset past head (3) fails");
+        assert!(!hub.is_controller(&id, "stream-1"), "a failed attach must not become controller");
+        assert!(!hub.is_controller("pty_persistent_missing", "stream-1"));
+    }
+
+    #[test]
+    fn attach_replay_truncated_when_offset_evicted() {
+        let (hub, id) = hub_with_output(b"hello");
+        let full = vec![b'x'; PERSISTENT_REPLAY_CAPACITY_BYTES];
+        assert_eq!(hub.append_output(&id, &full), Some(5 + PERSISTENT_REPLAY_CAPACITY_BYTES as u64));
+
+        let state = hub.attach(&id, "stream-1", 0).expect("known id");
+        assert_eq!(state.controller.as_deref(), Some("stream-1"));
+        assert!(state.truncated, "offset 0 was evicted by the 2 MiB fill");
+        assert_eq!(state.replay.len(), PERSISTENT_REPLAY_CAPACITY_BYTES);
+        assert_eq!(state.replay.first(), Some(&b'x'));
+    }
+
+    #[test]
+    fn detach_non_controller_is_noop_and_owner_detach_clears() {
+        let (hub, id) = hub_with_output(b"data");
+        let first = hub.attach(&id, "stream-1", 0).expect("known id");
+        assert_eq!(first.controller.as_deref(), Some("stream-1"));
+
+        // A second stream attaches as observer: replay still delivered,
+        // controller stays with the first stream.
+        let second = hub.attach(&id, "stream-2", 0).expect("known id");
+        assert_eq!(second.controller.as_deref(), Some("stream-1"));
+        assert_eq!(second.replay, b"data".to_vec());
+        assert!(hub.is_controller(&id, "stream-1"));
+        assert!(!hub.is_controller(&id, "stream-2"));
+
+        // Non-owner detach: no-op.
+        assert!(!hub.detach(&id, "stream-2"), "only the owner can clear control");
+        assert!(hub.is_controller(&id, "stream-1"));
+
+        // Unknown session / repeated detach: no-op.
+        assert!(!hub.detach("pty_persistent_missing", "stream-1"));
+        assert_eq!(hub.detach(&id, "stream-1"), true, "owner detach clears");
+        assert!(!hub.is_controller(&id, "stream-1"));
+        assert!(!hub.detach(&id, "stream-1"), "second detach finds no controller");
+        assert!(!hub.is_controller(&id, "stream-2"), "detach promotes no one");
+    }
+
+    #[test]
+    fn promotion_after_detach_second_attach_becomes_controller() {
+        let (hub, id) = hub_with_output(b"0123");
+
+        let first = hub.attach(&id, "stream-1", 0).expect("known id");
+        assert_eq!(first.controller.as_deref(), Some("stream-1"));
+
+        let observer = hub.attach(&id, "stream-2", 0).expect("known id");
+        assert_eq!(observer.controller.as_deref(), Some("stream-1"), "observer while stream-1 holds");
+        assert!(!hub.is_controller(&id, "stream-2"));
+
+        assert!(hub.detach(&id, "stream-1"), "owner detach clears control, promotes none");
+
+        // The second stream's next attach now becomes controller.
+        let promoted = hub.attach(&id, "stream-2", 2).expect("known id");
+        assert_eq!(promoted.controller.as_deref(), Some("stream-2"));
+        assert_eq!(promoted.replay, b"23".to_vec());
+        assert!(!promoted.truncated);
+        assert!(hub.is_controller(&id, "stream-2"));
+        assert!(!hub.is_controller(&id, "stream-1"));
+    }
+
+    #[test]
+    fn replay_frames_text_binary_empty_and_missing() {
+        let (hub, id) = hub_with_output(b"hello \xff world");
+
+        // One frame for the whole range; is_binary iff not valid UTF-8.
+        assert_eq!(
+            hub.replay_frames(&id, 0),
+            Some(vec![(true, b"hello \xff world".to_vec())]),
+            "range containing 0xff is a single binary frame"
+        );
+        assert_eq!(
+            hub.replay_frames(&id, 6),
+            Some(vec![(true, b"\xff world".to_vec())]),
+            "range starting at the invalid byte is binary"
+        );
+        assert_eq!(
+            hub.replay_frames(&id, 8),
+            Some(vec![(false, b"world".to_vec())]),
+            "valid UTF-8 range is a text frame"
+        );
+        assert_eq!(hub.replay_frames(&id, 13), Some(Vec::new()), "empty range, no frames");
+        assert!(hub.replay_frames(&id, 14).is_none(), "offset past head fails");
+        assert!(hub.replay_frames("pty_persistent_missing", 0).is_none());
     }
 }

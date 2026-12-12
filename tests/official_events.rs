@@ -24,6 +24,12 @@
 //! revision/cursor, sync snapshot page with entry+cursor, the `/api/event`
 //! SSE stream space subscribe attaches to (status/content-type only), and
 //! reset -> old-cursor snapshot + empty-space snapshot.
+//!
+//! Round 7 active space subscribe flow (no `#[ignore]`, expected red
+//! until main wires subscribe -> per-stream EventBus/SpaceBus registry):
+//! SSE seed `data.stream` -> subscribe 204 -> write -> live space frame
+//! on the same SSE stream -> unsubscribe 204; unknown stream -> 400
+//! `kind:"stream_not_found"`.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -725,6 +731,103 @@ fn space_reset_then_sync_old_cursor_snapshot_and_empty_space_snapshot() {
     assert_contains(&empty.body, "\"revision\":0", "empty space snapshot revision 0");
     let empty_cursor = field_str(&empty.body, "\"cursor\":\"");
     assert!(!empty_cursor.is_empty(), "empty space snapshot cursor non-empty");
+}
+
+/// ACTIVE Round 7 (expected red until main wires subscribe -> the
+/// per-stream EventBus/SpaceBus registry). Full flow: open
+/// `GET /api/event`, capture `data.stream` from the `server.connected`
+/// seed frame, `POST /api/experimental/space/subscribe`
+/// `{stream, spaces:[{space:"s1",cursor:""}]}` -> 204, write a change
+/// to `s1`, then read SSE frames until a space frame for `s1` carrying
+/// the written key arrives (3s deadline, tolerant match: type contains
+/// `"space"`), then unsubscribe -> 204.
+///
+/// Sequential single-threaded by design: the write happens via a plain
+/// POST *between* frame reads, before any post-subscribe frame read —
+/// the broadcast/per-stream queue buffers the live frame server-side
+/// (and the socket buffers it client-side), so no concurrent reader is
+/// needed. The written-key requirement keeps a preceding `resync`
+/// frame (empty cursor is unusable -> catch-up resync for `s1`,
+/// enqueued at subscribe time, no key) from satisfying the wait.
+#[test]
+fn space_subscribe_streams_live_write_to_subscribed_sse_stream() {
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event");
+    assert_eq!(conn.status, 200, "space subscribe SSE stream status");
+
+    // Seed frame(s): capture `data.stream` from `server.connected`.
+    let seed_deadline = Instant::now() + Duration::from_secs(3);
+    let stream_id = loop {
+        let remaining = seed_deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for server.connected seed frame");
+        let frame = conn
+            .try_read_frame(remaining)
+            .unwrap_or_else(|| panic!("timed out waiting for server.connected seed frame"));
+        if frame.contains("\"server.connected\"") {
+            break field_str(&frame, "\"stream\":\"");
+        }
+    };
+    assert!(!stream_id.is_empty(), "seed data.stream non-empty");
+
+    let sub_body = format!(r#"{{"stream":"{stream_id}","spaces":[{{"space":"s1","cursor":""}}]}}"#);
+    let sub = post_json(server.port, "/api/experimental/space/subscribe", &sub_body);
+    assert_eq!(sub.status, 204, "space subscribe body: {}", sub.body);
+
+    // Write BEFORE reading any post-subscribe frames (buffers hold it).
+    let write = post_json(
+        server.port,
+        "/api/experimental/space/write",
+        r#"{"changes":[{"space":"s1","key":"a","value":"1"}]}"#,
+    );
+    assert_eq!(write.status, 200, "space write body: {}", write.body);
+
+    // Read until an updated-ish space frame for s1 (3s total deadline).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut seen = String::new();
+    let live = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!("timed out (3s) waiting for space updated frame for s1; frames seen: {seen}");
+        }
+        match conn.try_read_frame(remaining) {
+            Some(frame) => {
+                seen.push_str(&frame);
+                seen.push('\n');
+                // Tolerant type match (`contains "space"`); key check
+                // skips a cursor-"" resync frame for s1, which has no key.
+                if frame.contains("space") && frame.contains("\"space\":\"s1\"") && frame.contains("\"key\":\"a\"") {
+                    break frame;
+                }
+            }
+            None => {}
+        }
+    };
+    assert_contains(&live, "space", "live frame type mentions space");
+    assert_contains(&live, "\"value\":\"1\"", "live frame carries written value");
+
+    // Unsubscribe with the spec shape (`spaces: Space.Name[]`).
+    let unsub_body = format!(r#"{{"stream":"{stream_id}","spaces":["s1"]}}"#);
+    let unsub = post_json(server.port, "/api/experimental/space/unsubscribe", &unsub_body);
+    assert_eq!(unsub.status, 204, "space unsubscribe body: {}", unsub.body);
+}
+
+/// ACTIVE Round 7 (expected red until main wires subscribe -> the
+/// per-stream registry; the unknown-stream refusal itself may already
+/// land with the store). Spec (r5 §2.2): subscribe naming a stream id
+/// that was never opened -> 400
+/// `{_tag:"InvalidRequestError", kind:"stream_not_found", field:"stream"}`.
+#[test]
+fn space_subscribe_unknown_stream_400_stream_not_found() {
+    let server = start_server();
+    let resp = post_json(
+        server.port,
+        "/api/experimental/space/subscribe",
+        r#"{"stream":"unknown-stream-id","spaces":[{"space":"s1","cursor":""}]}"#,
+    );
+    assert_eq!(resp.status, 400, "space subscribe unknown stream body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"InvalidRequestError\"", "unknown stream error tag");
+    assert_contains(&resp.body, "\"kind\":\"stream_not_found\"", "unknown stream kind");
+    assert_contains(&resp.body, "\"field\":\"stream\"", "unknown stream field");
 }
 
 // ================= Class B: pending (ignored) =================

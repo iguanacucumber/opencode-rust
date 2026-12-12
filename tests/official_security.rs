@@ -7,11 +7,11 @@
 //! CORS preflight and cross-site request-site cases are now ACTIVE
 //! middleware-expectation tests: they assert upstream behaviour and are
 //! expected to fail until the middleware lands in the main integration.
-//! Basic-auth, remote-access pair-policy, defect injection, and the
-//! `/api/*` 404 fallback remain `#[ignore]` parity gaps citing the source
-//! case (auth/pair-policy also need spawn-time env/config the
-//! `start_server()` helper does not support), so un-ignoring one is the
-//! parity checklist.
+//! Basic-auth password cases are ACTIVE via `start_server_with_env`
+//! (`OPENCODE_RUST_PASSWORD` on the child); server session-token auth,
+//! remote-access pair-policy, defect injection, and the `/api/*` 404
+//! fallback remain `#[ignore]` parity gaps citing the source case, so
+//! un-ignoring one is the parity checklist.
 //!
 //! No external crates: spawn `CARGO_BIN_EXE_opencode-rust`, speak HTTP/1.1
 //! over raw `TcpStream`s (mirrors `tests/conformance.rs`).
@@ -58,22 +58,41 @@ fn unique_suffix() -> String {
 }
 
 fn start_server() -> Server {
+    start_server_inner(None)
+}
+
+/// Spawn variant that sets `OPENCODE_RUST_PASSWORD=<password>` on the child
+/// so Basic-auth middleware is engaged. Readiness accepts either 200 (no
+/// middleware yet) or 401 (unauthenticated probe, middleware live).
+fn start_server_with_env(password: &str) -> Server {
+    start_server_inner(Some(password))
+}
+
+fn start_server_inner(password: Option<&str>) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-security-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory for security server");
     let db_path = std::env::temp_dir().join(format!("opencode-rust-security-{suffix}.db"));
 
-    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
+    command
         .env("OPENCODE_RUST_PORT", PORT.to_string())
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn opencode-rust binary");
+        .stderr(Stdio::null());
+    match password {
+        Some(password) => {
+            command.env("OPENCODE_RUST_PASSWORD", password);
+        }
+        None => {
+            command.env_remove("OPENCODE_RUST_PASSWORD");
+        }
+    }
+    let child = command.spawn().expect("spawn opencode-rust binary");
 
     let mut server = Server {
         child,
@@ -82,7 +101,7 @@ fn start_server() -> Server {
         db_path,
         _serial: serial,
     };
-    server.wait_until_ready();
+    server.wait_until_ready(password.is_some());
     server
 }
 
@@ -93,7 +112,7 @@ struct Resp {
 }
 
 impl Server {
-    fn wait_until_ready(&mut self) {
+    fn wait_until_ready(&mut self, expect_auth: bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.child.try_wait() {
@@ -102,12 +121,12 @@ impl Server {
                 Err(err) => panic!("failed to poll opencode-rust child process: {err}"),
             }
             if let Ok(resp) = try_request(self.port, "GET", "/api/info", None, &[]) {
-                if resp.status == 200 {
+                if resp.status == 200 || (expect_auth && resp.status == 401) {
                     return;
                 }
             }
             if Instant::now() >= deadline {
-                panic!("opencode-rust did not answer GET /api/info within 5s");
+                panic!("opencode-rust did not answer GET /api/info within 5s (expect_auth={expect_auth})");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -638,31 +657,66 @@ fn cors_preflight_disallowed_origin() {
     );
 }
 
-/// Upstream `auth.test.ts:5-9`: only the fixed `opencode` username passes.
-/// Requires the server-password env set at spawn (password is `secret`
-/// below); `start_server()` has no env support, so this stays ignored.
+/// Upstream `auth.test.ts:5-9`: with a server password set at spawn, a
+/// request carrying no credentials is 401 UnauthorizedError. Active
+/// expectation: red until Basic-auth middleware lands in main.
 #[test]
-#[ignore = "pending: Basic-auth middleware + spawn env support (start_server() cannot set OPENCODE_*_PASSWORD on the child)"]
-fn basic_auth_fixed_username_password() {
-    let server = start_server();
+fn basic_auth_no_auth_401_when_password_set() {
+    let server = start_server_with_env("secret");
+
+    let resp = get(server.port, "/api/info");
+    assert_eq!(resp.status, 401, "no-auth body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"UnauthorizedError\"", "no-auth _tag");
+}
+
+/// Upstream `auth.test.ts:5-9`: only the fixed `opencode` username passes;
+/// `wrong:secret` is 401 UnauthorizedError.
+#[test]
+fn basic_auth_wrong_user_401_when_password_set() {
+    let server = start_server_with_env("secret");
 
     let wrong_user = request(
         server.port,
         "GET",
         "/api/info",
         None,
-        &[("Authorization", "Basic d3Jvbmc6c2VjcmV0")],
+        &[("Authorization", "Basic d3Jvbmc6c2VjcmV0")], // wrong:secret
     );
     assert_eq!(wrong_user.status, 401, "wrong username body: {}", wrong_user.body);
+    assert_contains(&wrong_user.body, "\"_tag\":\"UnauthorizedError\"", "wrong user _tag");
+}
+
+/// Upstream `auth.test.ts:5-9`: `opencode:secret` (the configured password)
+/// passes with 200.
+#[test]
+fn basic_auth_correct_opencode_password_200() {
+    let server = start_server_with_env("secret");
 
     let correct = request(
         server.port,
         "GET",
         "/api/info",
         None,
-        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")],
+        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")], // opencode:secret
     );
     assert_eq!(correct.status, 200, "opencode user body: {}", correct.body);
+}
+
+/// Upstream `auth.test.ts` garbage-credential analogue: a malformed
+/// `Authorization` header is 401 UnauthorizedError, not a 200 or a defect.
+#[test]
+fn basic_auth_garbage_header_401_when_password_set() {
+    let server = start_server_with_env("secret");
+
+    let garbage = request(
+        server.port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", "Basic !!!not-base64!!!")],
+    );
+    assert_eq!(garbage.status, 401, "garbage header body: {}", garbage.body);
+    assert_contains(&garbage.body, "\"_tag\":\"UnauthorizedError\"", "garbage header _tag");
 }
 
 /// Upstream `auth.test.ts:11-30` + `remote-access.test.ts:61-68`: server

@@ -741,6 +741,240 @@ pub fn permission_request_wire(
     Value::Object(map)
 }
 
+/// Integer count from a `by_type` stats bag (`stats_wire`): first present
+/// numeric key wins, clamped to the spec minimum of 0.
+fn stats_count(by_type: &Value, keys: &[&str]) -> i64 {
+    let src = by_type.as_object();
+    for key in keys {
+        if let Some(value) = wire_get(src, key) {
+            let n = value
+                .as_i64()
+                .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+                .or_else(|| value.as_f64().map(|v| v as i64))
+                .unwrap_or(0);
+            return n.max(0);
+        }
+    }
+    0
+}
+
+/// `SessionStats.Tools` union: `{mode: "none"}` |
+/// `{mode: "summary", totals}` | `{mode: "detail", totals, usage}`.
+/// A caller-supplied object in `by_type["tools"]` is filtered to its mode's
+/// keys with required totals/usage fields filled; anything else (absent,
+/// non-object, unknown mode) degrades to the minimal valid `{"mode": "none"}`.
+fn wire_stats_tools(by_type: &Value) -> Value {
+    let src = wire_get(by_type.as_object(), "tools").and_then(Value::as_object);
+    let mode = wire_get(src, "mode").and_then(Value::as_str).unwrap_or("");
+    let totals_src = wire_get(src, "totals").and_then(Value::as_object);
+    let totals = || {
+        let mut totals = wire_filtered(totals_src, &["calls", "succeeded", "failed", "unfinished"]);
+        for key in ["calls", "succeeded", "failed", "unfinished"] {
+            wire_ensure(&mut totals, key, Value::from(0));
+        }
+        Value::Object(totals)
+    };
+    match mode {
+        "summary" => serde_json::json!({"mode": "summary", "totals": totals()}),
+        "detail" => {
+            let usage_src = wire_get(src, "usage").and_then(Value::as_array);
+            let usage: Vec<Value> = usage_src
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            let item_src = item.as_object();
+                            let mut usage = wire_filtered(item_src, &["name", "calls", "succeeded", "failed", "unfinished", "durationP50"]);
+                            wire_ensure(&mut usage, "name", Value::String(String::new()));
+                            for key in ["calls", "succeeded", "failed", "unfinished"] {
+                                wire_ensure(&mut usage, key, Value::from(0));
+                            }
+                            Value::Object(usage)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            serde_json::json!({"mode": "detail", "totals": totals(), "usage": usage})
+        }
+        _ => serde_json::json!({"mode": "none"}),
+    }
+}
+
+/// Wire shape for upstream `SessionStats.Info` (`additionalProperties: false`,
+/// verified in `docs/spec/openapi.json`). All 12 keys are required and always
+/// emitted: `range{from,to}, sessions, subagents, prompts, steps, tokens,
+/// cost, tools, activeDays, streak, activity, models`.
+///
+/// Argument mapping (the spec has no `sessionID`/`total`/`byType` keys):
+/// `session_id` is accepted for call-site compatibility but not emitted (the
+/// stats endpoint is aggregate, not per-session — cf. `revert_wire`'s
+/// dropped `state`); `total` becomes `sessions`; `by_type` is a counts bag —
+/// `prompts`/`steps` read the `prompts`|`user` / `steps`|`assistant` keys,
+/// `subagents`/`activeDays`/`streak` read same-named numeric keys (all
+/// clamped to >= 0, default 0), `activity`/`models` pass through verbatim
+/// when arrays (else `[]`), and `tools` is normalized by `wire_stats_tools`
+/// (default `{"mode": "none"}`). `first`/`last` become `range.from`/`to`;
+/// `tokens` is normalized via `wire_tokens`; `cost` passes through when a
+/// number, else `0`.
+pub fn stats_wire(session_id: &str, total: i64, by_type: &Value, tokens: &Value, cost: &Value, first: i64, last: i64) -> Value {
+    let _ = session_id;
+    let cost = if cost.is_number() { cost.clone() } else { Value::from(0) };
+    let activity = by_type
+        .as_object()
+        .and_then(|map| map.get("activity"))
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let models = by_type
+        .as_object()
+        .and_then(|map| map.get("models"))
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    serde_json::json!({
+        "range": {"from": first, "to": last},
+        "sessions": total.max(0),
+        "subagents": stats_count(by_type, &["subagents", "subagent"]),
+        "prompts": stats_count(by_type, &["prompts", "user"]),
+        "steps": stats_count(by_type, &["steps", "assistant"]),
+        "tokens": wire_tokens(Some(tokens)),
+        "cost": cost,
+        "tools": wire_stats_tools(by_type),
+        "activeDays": stats_count(by_type, &["activeDays"]),
+        "streak": stats_count(by_type, &["streak"]),
+        "activity": activity,
+        "models": models,
+    })
+}
+
+/// One `SessionContextUsage.RawPart` (`additionalProperties: false`):
+/// required `index, slot, wire, role, category, title, chars, tokens,
+/// offsetTokens`; optional `meta, ref, text` kept only when present/non-null.
+/// Absent/null required fields are filled — `index` = array position,
+/// `offsetTokens` = cumulative `tokens` of preceding parts, `slot`
+/// `"messages"`, `role` `"user"`, `category` `"chat"`, `wire`/`title` `""`,
+/// `chars`/`tokens` `0`. A present object `ref` (`ItemRef`: required `kind`
+/// only) is filtered to its allowed keys with `kind` filled as `"message"`.
+fn wire_raw_part(part: &Value, index: usize, offset_tokens: i64) -> Value {
+    let src = part.as_object();
+    let mut out = wire_filtered(
+        src,
+        &[
+            "index",
+            "slot",
+            "wire",
+            "role",
+            "category",
+            "title",
+            "chars",
+            "tokens",
+            "offsetTokens",
+            "meta",
+            "ref",
+            "text",
+        ],
+    );
+    wire_ensure(&mut out, "index", Value::from(index));
+    wire_ensure(&mut out, "slot", Value::String("messages".into()));
+    wire_ensure(&mut out, "wire", Value::String(String::new()));
+    wire_ensure(&mut out, "role", Value::String("user".into()));
+    wire_ensure(&mut out, "category", Value::String("chat".into()));
+    wire_ensure(&mut out, "title", Value::String(String::new()));
+    wire_ensure(&mut out, "chars", Value::from(0));
+    wire_ensure(&mut out, "tokens", Value::from(0));
+    wire_ensure(&mut out, "offsetTokens", Value::from(offset_tokens));
+    if let Some(reference) = out.get("ref").cloned() {
+        match reference.as_object() {
+            Some(map) => {
+                let mut filtered = wire_filtered(Some(map), &["kind", "source", "messageID", "partID", "index", "name", "toolName"]);
+                wire_ensure(&mut filtered, "kind", Value::String("message".into()));
+                out.insert("ref".into(), Value::Object(filtered));
+            }
+            None => {
+                out.remove("ref");
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// Minimal `SessionContextUsage.RawInfo` (`additionalProperties: false`):
+/// required keys are exactly `sessionID, throughSeq, source, measuredPrompt,
+/// parts` — all emitted here; the optional `model` (`Model.Ref`) is omitted.
+/// `source` passes through verbatim (upstream enum `"live"` | `"estimated"`).
+/// `parts` must be a `RawPart` array; each entry is normalized by
+/// `wire_raw_part` (non-array `parts` becomes `[]`).
+pub fn raw_context_wire(session_id: &str, through_seq: i64, source: &str, measured_prompt: i64, parts: Value) -> Value {
+    let mut offset_tokens: i64 = 0;
+    let normalized: Vec<Value> = parts
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, part)| {
+                    let wired = wire_raw_part(part, index, offset_tokens);
+                    offset_tokens += wired.get("tokens").and_then(Value::as_i64).unwrap_or(0);
+                    wired
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "sessionID": session_id,
+        "throughSeq": through_seq,
+        "source": source,
+        "measuredPrompt": measured_prompt,
+        "parts": normalized,
+    })
+}
+
+/// Wire shape for one `SessionLogItem` (`GET .../session/{sessionID}/log`
+/// items are `SessionLogItemEncoded` strings of this):
+/// `Session.Event.Durable | EventLog.Synced` (verified in
+/// `docs/spec/openapi.json`). There is no flat `{seq, type, data, created}`
+/// schema upstream — `seq` exists only inside `durable`.
+///
+/// Durable variants require exactly `id, created, type, durable, data`
+/// (common core; per-variant `data` schemas are the caller's responsibility).
+/// Emitted: a generated `id` (`Event.ID`, `^evt_`), `created`/`type`/`data`
+/// verbatim, and `durable{aggregateID, seq, version}` where `aggregateID` is
+/// `data.sessionID` when `data` is an object carrying that string (else `""`),
+/// and `version` is `2` for the five v2 session events (`session.tool.success`,
+/// `session.tool.failed`, `session.instructions.updated`, `session.forked`,
+/// `session.deleted`) and `1` for all other session types (44 of 49 durable
+/// variants in the spec). The `log.synced` marker instead emits its exact
+/// shape `{type, aggregateID, seq}` (`aggregateID` from `data.aggregateID`,
+/// else `data.sessionID`, else `""`); `data`/`created` are then unused.
+pub fn log_entry_wire(seq: i64, ty: &str, data: Value, created: i64) -> Value {
+    let aggregate_id = |key: &str| {
+        data.as_object()
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    if ty == "log.synced" {
+        let aggregate_id = if data.as_object().is_some_and(|map| map.contains_key("aggregateID")) {
+            aggregate_id("aggregateID")
+        } else {
+            aggregate_id("sessionID")
+        };
+        return serde_json::json!({"type": "log.synced", "aggregateID": aggregate_id, "seq": seq});
+    }
+    let version = match ty {
+        "session.tool.success" | "session.tool.failed" | "session.instructions.updated" | "session.forked" | "session.deleted" => 2,
+        _ => 1,
+    };
+    serde_json::json!({
+        "id": gen_id("evt"),
+        "created": created,
+        "type": ty,
+        "durable": {"aggregateID": aggregate_id("sessionID"), "seq": seq, "version": version},
+        "data": data,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1170,5 +1404,204 @@ mod tests {
         assert_eq!(v["message"], "allow?");
         assert_eq!(v["save"], json!(["pwd"]));
         assert_eq!(v["metadata"], json!({"k": 1}));
+    }
+
+    #[test]
+    fn stats_wire_exact_keys_and_mapping() {
+        // SessionStats.Info: all 12 keys required, additionalProperties false.
+        // No sessionID/total/by_type keys exist on the wire.
+        let by_type = json!({
+            "user": 10, "assistant": 7, "subagents": 1, "activeDays": 2, "streak": 1, "bogus": 9,
+        });
+        let tokens = json!({"input": 100, "cache": {"read": 5}});
+        let v = stats_wire("ses_1", 3, &by_type, &tokens, &json!(1.25), 1000, 2000);
+        assert_eq!(
+            keys(&v),
+            BTreeSet::from([
+                "activeDays",
+                "activity",
+                "cost",
+                "models",
+                "prompts",
+                "range",
+                "sessions",
+                "steps",
+                "streak",
+                "subagents",
+                "tokens",
+                "tools",
+            ])
+        );
+        assert_eq!(v["range"], json!({"from": 1000, "to": 2000}));
+        assert_eq!(v["sessions"], 3);
+        assert_eq!(v["prompts"], 10);
+        assert_eq!(v["steps"], 7);
+        assert_eq!(v["subagents"], 1);
+        assert_eq!(v["activeDays"], 2);
+        assert_eq!(v["streak"], 1);
+        assert_eq!(
+            v["tokens"],
+            json!({"input": 100, "output": 0, "reasoning": 0, "cache": {"read": 5, "write": 0}})
+        );
+        assert_eq!(v["cost"], 1.25);
+        assert_eq!(v["tools"], json!({"mode": "none"}));
+        assert_eq!(v["activity"], json!([]));
+        assert_eq!(v["models"], json!([]));
+    }
+
+    #[test]
+    fn stats_wire_prompts_steps_keys_tools_and_passthrough() {
+        let activity = json!([{"date": "2026-01-01", "steps": 5}]);
+        let models = json!([{
+            "model": {"id": "m1", "providerID": "p1"}, "steps": 2, "cost": 0.5,
+            "tokens": {"input": 1, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        }]);
+        let by_type = json!({
+            "prompts": 4, "steps": 5, "activity": activity, "models": models,
+            "tools": {"mode": "summary", "totals": {"calls": 9, "succeeded": 8, "bogus": 1}, "usage": []},
+        });
+        let v = stats_wire("ses_2", 1, &by_type, &json!({}), &json!(0), 0, 10);
+        assert_eq!(v["prompts"], 4);
+        assert_eq!(v["steps"], 5);
+        assert_eq!(
+            v["tools"],
+            json!({"mode": "summary", "totals": {"calls": 9, "succeeded": 8, "failed": 0, "unfinished": 0}})
+        );
+        assert_eq!(v["activity"], activity);
+        assert_eq!(v["models"], models);
+        // Non-object `tools`/unknown mode degrade to the minimal none variant.
+        let by_type = json!({"tools": {"mode": "bogus"}});
+        let v = stats_wire("ses_2", 1, &by_type, &json!({}), &json!(0), 0, 10);
+        assert_eq!(v["tools"], json!({"mode": "none"}));
+    }
+
+    #[test]
+    fn stats_wire_defaults_and_clamps() {
+        let v = stats_wire("ses_3", -2, &Value::Null, &Value::Null, &json!("free"), 5, 9);
+        assert_eq!(v["sessions"], 0);
+        assert_eq!(v["prompts"], 0);
+        assert_eq!(v["steps"], 0);
+        assert_eq!(v["subagents"], 0);
+        assert_eq!(v["activeDays"], 0);
+        assert_eq!(v["streak"], 0);
+        assert_eq!(
+            v["tokens"],
+            json!({"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}})
+        );
+        assert_eq!(v["cost"], 0);
+        assert_eq!(v["range"], json!({"from": 5, "to": 9}));
+    }
+
+    #[test]
+    fn raw_context_wire_exact_keys_and_part_normalization() {
+        // RawInfo required: sessionID, throughSeq, source, measuredPrompt, parts.
+        let parts = json!([
+            {
+                "index": 0, "slot": "system", "wire": "sys", "role": "system", "category": "baseline",
+                "title": "sys", "chars": 10, "tokens": 3, "offsetTokens": 0, "kind": "x", "id": "drop",
+            },
+            {"slot": "messages", "role": "user", "category": "chat", "title": "m", "chars": 5, "tokens": 2},
+        ]);
+        let v = raw_context_wire("ses_1", 42, "estimated", 5, parts);
+        assert_eq!(
+            keys(&v),
+            BTreeSet::from(["measuredPrompt", "parts", "sessionID", "source", "throughSeq"])
+        );
+        assert_eq!(v["sessionID"], "ses_1");
+        assert_eq!(v["throughSeq"], 42);
+        assert_eq!(v["source"], "estimated");
+        assert_eq!(v["measuredPrompt"], 5);
+        let parts = v["parts"].as_array().expect("parts is an array");
+        assert_eq!(parts.len(), 2);
+        // RawPart required keys only: kind/id extras dropped.
+        assert_eq!(
+            keys(&parts[0]),
+            BTreeSet::from([
+                "category",
+                "chars",
+                "index",
+                "offsetTokens",
+                "role",
+                "slot",
+                "title",
+                "tokens",
+                "wire"
+            ])
+        );
+        assert_eq!(parts[0]["tokens"], 3);
+        // Missing required fields filled: index by position, offset cumulative.
+        assert_eq!(
+            keys(&parts[1]),
+            BTreeSet::from([
+                "category",
+                "chars",
+                "index",
+                "offsetTokens",
+                "role",
+                "slot",
+                "title",
+                "tokens",
+                "wire"
+            ])
+        );
+        assert_eq!(parts[1]["index"], 1);
+        assert_eq!(parts[1]["wire"], "");
+        assert_eq!(parts[1]["offsetTokens"], 3);
+    }
+
+    #[test]
+    fn raw_context_wire_non_array_parts_becomes_empty() {
+        let v = raw_context_wire("ses_2", 0, "live", 0, json!({"bogus": true}));
+        assert_eq!(
+            keys(&v),
+            BTreeSet::from(["measuredPrompt", "parts", "sessionID", "source", "throughSeq"])
+        );
+        assert_eq!(v["parts"], json!([]));
+        assert!(!v.as_object().expect("object").contains_key("model"));
+    }
+
+    #[test]
+    fn log_entry_wire_durable_exact_keys() {
+        // Session.Event.Durable common core: id, created, type, durable, data.
+        // seq lives only inside durable; there is no top-level seq upstream.
+        let v = log_entry_wire(7, "session.created", json!({"sessionID": "ses_1", "slug": "s"}), 42);
+        assert_eq!(keys(&v), BTreeSet::from(["created", "data", "durable", "id", "type"]));
+        assert!(v["id"].as_str().expect("id is a string").starts_with("evt_"));
+        assert_eq!(v["created"], 42);
+        assert_eq!(v["type"], "session.created");
+        assert_eq!(v["data"], json!({"sessionID": "ses_1", "slug": "s"}));
+        assert_eq!(keys(&v["durable"]), BTreeSet::from(["aggregateID", "seq", "version"]));
+        assert_eq!(v["durable"], json!({"aggregateID": "ses_1", "seq": 7, "version": 1}));
+    }
+
+    #[test]
+    fn log_entry_wire_version_two_and_missing_session_id() {
+        // The five v2 session durable events carry version 2, all others 1.
+        for ty in [
+            "session.tool.success",
+            "session.tool.failed",
+            "session.instructions.updated",
+            "session.forked",
+            "session.deleted",
+        ] {
+            let v = log_entry_wire(1, ty, json!({"sessionID": "ses_1"}), 0);
+            assert_eq!(v["durable"]["version"], 2, "{ty}");
+        }
+        let v = log_entry_wire(3, "session.step.ended", json!({"finish": "stop"}), 9);
+        assert_eq!(v["durable"], json!({"aggregateID": "", "seq": 3, "version": 1}));
+        let v = log_entry_wire(4, "session.step.ended", json!("payload"), 9);
+        assert_eq!(v["durable"]["aggregateID"], "");
+        assert_eq!(v["data"], "payload");
+    }
+
+    #[test]
+    fn log_entry_wire_synced_marker_exact_keys() {
+        // EventLog.Synced: required type + aggregateID, optional seq; no
+        // id/created/durable/data keys.
+        let v = log_entry_wire(11, "log.synced", json!({"sessionID": "ses_9"}), 99);
+        assert_eq!(keys(&v), BTreeSet::from(["aggregateID", "seq", "type"]));
+        assert_eq!(v, json!({"type": "log.synced", "aggregateID": "ses_9", "seq": 11}));
+        let v = log_entry_wire(12, "log.synced", json!({"aggregateID": "agg_1", "sessionID": "ses_9"}), 0);
+        assert_eq!(v["aggregateID"], "agg_1");
     }
 }

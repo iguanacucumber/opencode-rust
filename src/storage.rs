@@ -1258,6 +1258,111 @@ impl Db {
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+
+    /// Events for `session_id` only (SQL `WHERE session_id = ?1`), ASC by
+    /// `seq`, at most `limit` of them. Same event shape as
+    /// [`Db::list_events`]; `limit = 0` or an unknown session yields an
+    /// empty vec.
+    pub fn list_events_for_session(&self, session_id: &str, limit: usize) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT seq, session_id, type, data_json, time_created FROM events \
+             WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(rusqlite::params![session_id, limit], |r| {
+            let seq: i64 = r.get(0)?;
+            let session_id: Option<String> = r.get(1)?;
+            let ty: Option<String> = r.get(2)?;
+            let data: Value = r
+                .get::<_, Option<String>>(3)?
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or(Value::Null);
+            let created: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
+            Ok(serde_json::json!({
+                "seq": seq, "sessionID": session_id, "type": ty, "data": data,
+                "time": {"created": created}
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Aggregate stats for one session from its durable messages
+    /// ([`Db::list_messages_durable`]). Computed in Rust, not SQL: `type`,
+    /// `role`, `tokens` and `cost` live inside `messages.data_json`, not
+    /// columns, so SQL cannot aggregate them.
+    ///
+    /// Shape: `{sessionID, totalMessages, byType, byRole,
+    /// tokens: {input, output, reasoning}, cost, firstAt, lastAt}`.
+    /// - `byType` counts by `type` (falling back to `role`, then
+    ///   `"unknown"`); `byRole` mirrors that with `role` first.
+    /// - `tokens` sums `tokens.input`/`output`/`reasoning` over assistant
+    ///   messages only (effective type `assistant`); absent, negative or
+    ///   non-numeric counts contribute 0.
+    /// - `cost` sums top-level numeric `cost` over all messages.
+    /// - `firstAt`/`lastAt` are the min/max numeric `time.created`, or
+    ///   `null` when no message carries one. An empty or unknown session
+    ///   yields the same zeroed shape (not an error).
+    pub fn session_stats(&self, session_id: &str) -> anyhow::Result<Value> {
+        let messages = self.list_messages_durable(session_id)?;
+        let counter = |msg: &Value, primary: &str, fallback: &str| -> String {
+            msg.get(primary)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| msg.get(fallback).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+                .unwrap_or("unknown")
+                .to_string()
+        };
+        let token_count = |msg: &Value, key: &str| -> u64 {
+            msg.get("tokens")
+                .and_then(|t| t.get(key))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_i64().filter(|n| *n >= 0).map(|n| n as u64))
+                        .or_else(|| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64))
+                })
+                .unwrap_or(0)
+        };
+        let mut by_type: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        let mut by_role: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        let (mut input, mut output, mut reasoning) = (0u64, 0u64, 0u64);
+        let mut cost = 0.0f64;
+        let mut first_at: Option<i64> = None;
+        let mut last_at: Option<i64> = None;
+        for msg in &messages {
+            let ty = counter(msg, "type", "role");
+            let role = counter(msg, "role", "type");
+            *by_type.entry(ty.clone()).or_insert(0) += 1;
+            *by_role.entry(role).or_insert(0) += 1;
+            if ty == "assistant" {
+                input = input.saturating_add(token_count(msg, "input"));
+                output = output.saturating_add(token_count(msg, "output"));
+                reasoning = reasoning.saturating_add(token_count(msg, "reasoning"));
+            }
+            if let Some(c) = msg.get("cost").and_then(|v| v.as_f64()).filter(|c| c.is_finite()) {
+                cost += c;
+            }
+            if let Some(created) = msg
+                .pointer("/time/created")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|n| n.is_finite()).map(|n| n as i64)))
+            {
+                first_at = Some(first_at.map_or(created, |f| f.min(created)));
+                last_at = Some(last_at.map_or(created, |l| l.max(created)));
+            }
+        }
+        let by_type: serde_json::Map<String, Value> = by_type.into_iter().map(|(k, v)| (k, Value::from(v))).collect();
+        let by_role: serde_json::Map<String, Value> = by_role.into_iter().map(|(k, v)| (k, Value::from(v))).collect();
+        Ok(serde_json::json!({
+            "sessionID": session_id,
+            "totalMessages": messages.len(),
+            "byType": by_type,
+            "byRole": by_role,
+            "tokens": {"input": input, "output": output, "reasoning": reasoning},
+            "cost": cost,
+            "firstAt": first_at.map(|v| Value::from(v)).unwrap_or(Value::Null),
+            "lastAt": last_at.map(|v| Value::from(v)).unwrap_or(Value::Null),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -2003,5 +2108,150 @@ mod tests {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn session_stats_empty_and_unknown_are_zeroed() {
+        let db = Db::in_memory().unwrap();
+        for id in ["missing", "ses_empty"] {
+            if id == "ses_empty" {
+                db.upsert_session(&sample_session(id, 100)).unwrap();
+            }
+            let stats = db.session_stats(id).unwrap();
+            assert_eq!(stats["sessionID"], id);
+            assert_eq!(stats["totalMessages"], 0);
+            assert_eq!(stats["byType"], serde_json::json!({}));
+            assert_eq!(stats["byRole"], serde_json::json!({}));
+            assert_eq!(stats["tokens"], serde_json::json!({"input": 0, "output": 0, "reasoning": 0}));
+            assert_eq!(stats["cost"].as_f64(), Some(0.0));
+            assert!(stats["firstAt"].is_null());
+            assert!(stats["lastAt"].is_null());
+        }
+    }
+
+    #[test]
+    fn session_stats_aggregates_durable_messages() {
+        let db = Db::in_memory().unwrap();
+        // Inserted out of time order on purpose: first/last are min/max
+        // `time.created`, not first/last inserted. Role-only and typeless
+        // messages fall back to `role` / `"unknown"` for `byType`.
+        db.insert_message(
+            "ses_1",
+            &serde_json::json!({
+                "id": "msg_a1", "type": "assistant", "role": "assistant",
+                "tokens": {"input": 10, "output": 20, "reasoning": 3}, "cost": 0.5,
+                "time": {"created": 300},
+            }),
+        )
+        .unwrap();
+        db.insert_message(
+            "ses_1",
+            &serde_json::json!({
+                "id": "msg_u1", "type": "user", "role": "user",
+                "tokens": {"input": 999, "output": 999, "reasoning": 999},
+                "time": {"created": 100},
+            }),
+        )
+        .unwrap();
+        db.insert_message(
+            "ses_1",
+            &serde_json::json!({
+                "id": "msg_a2", "type": "assistant",
+                "tokens": {"input": -5, "output": 2, "reasoning": 4}, "cost": 0.25,
+                "time": {"created": 200},
+            }),
+        )
+        .unwrap();
+        db.insert_message(
+            "ses_1",
+            &serde_json::json!({
+                "id": "msg_t1", "role": "tool",
+                "tokens": {"input": 888, "output": 888, "reasoning": 888},
+                "time": {"created": 400},
+            }),
+        )
+        .unwrap();
+        db.insert_message("ses_1", &serde_json::json!({"id": "msg_x1", "time": {"created": 50}}))
+            .unwrap();
+        db.insert_message("ses_1", &serde_json::json!({"id": "msg_s1", "type": "system", "text": "sys"}))
+            .unwrap();
+        // Another session never leaks into ses_1 stats.
+        db.insert_message(
+            "ses_2",
+            &serde_json::json!({
+                "id": "msg_other", "type": "assistant", "role": "assistant",
+                "tokens": {"input": 1000, "output": 1000, "reasoning": 1000}, "cost": 9.0,
+                "time": {"created": 1},
+            }),
+        )
+        .unwrap();
+
+        let stats = db.session_stats("ses_1").unwrap();
+        assert_eq!(stats["sessionID"], "ses_1");
+        assert_eq!(stats["totalMessages"], 6);
+        assert_eq!(
+            stats["byType"],
+            serde_json::json!({"assistant": 2, "system": 1, "tool": 1, "unknown": 1, "user": 1})
+        );
+        assert_eq!(
+            stats["byRole"],
+            serde_json::json!({"assistant": 2, "system": 1, "tool": 1, "unknown": 1, "user": 1})
+        );
+        // Assistant-only token sums; negative `input` on msg_a2 counts as
+        // 0, and the user/tool token decoys are ignored.
+        assert_eq!(stats["tokens"], serde_json::json!({"input": 10, "output": 22, "reasoning": 7}));
+        assert_eq!(stats["cost"].as_f64(), Some(0.75));
+        assert_eq!(stats["firstAt"], 50);
+        assert_eq!(stats["lastAt"], 400);
+
+        let other = db.session_stats("ses_2").unwrap();
+        assert_eq!(other["totalMessages"], 1);
+        assert_eq!(
+            other["tokens"],
+            serde_json::json!({"input": 1000, "output": 1000, "reasoning": 1000})
+        );
+        assert_eq!(other["cost"].as_f64(), Some(9.0));
+        assert_eq!(other["firstAt"], 1);
+        assert_eq!(other["lastAt"], 1);
+    }
+
+    #[test]
+    fn list_events_for_session_filters_by_session() {
+        let db = Db::in_memory().unwrap();
+        let seq1 = db
+            .insert_event(Some("ses_1"), "session.created", &serde_json::json!({"a": 1}))
+            .unwrap();
+        let seq2 = db
+            .insert_event(Some("ses_2"), "session.created", &serde_json::json!({"a": 2}))
+            .unwrap();
+        db.insert_event(None, "global", &serde_json::json!({"g": 1})).unwrap();
+        let seq4 = db
+            .insert_event(Some("ses_1"), "session.updated", &serde_json::json!({"b": 2}))
+            .unwrap();
+
+        let events = db.list_events_for_session("ses_1", 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["seq"].as_i64(), Some(seq1));
+        assert_eq!(events[0]["sessionID"], "ses_1");
+        assert_eq!(events[0]["type"], "session.created");
+        assert_eq!(events[0]["data"], serde_json::json!({"a": 1}));
+        assert_eq!(events[1]["seq"].as_i64(), Some(seq4));
+        assert_eq!(events[1]["type"], "session.updated");
+        assert_eq!(events[1]["data"], serde_json::json!({"b": 2}));
+        // Exactly the ses_1 subset of the global log, in the same shape.
+        let global: Vec<Value> = db
+            .list_events(0, 10)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["sessionID"] == "ses_1")
+            .collect();
+        assert_eq!(events, global);
+        assert!(global.iter().all(|e| e["seq"].as_i64() != Some(seq2)));
+
+        // Limit caps the page; 0 and an unknown session are empty.
+        assert_eq!(db.list_events_for_session("ses_1", 1).unwrap().len(), 1);
+        assert!(db.list_events_for_session("ses_1", 0).unwrap().is_empty());
+        assert!(db.list_events_for_session("missing", 10).unwrap().is_empty());
+        assert_eq!(db.list_events_for_session("ses_2", 10).unwrap().len(), 1);
     }
 }

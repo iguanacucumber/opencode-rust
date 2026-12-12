@@ -53,12 +53,14 @@ stub_get!(list_flats, json!([]));
 stub_get!(list_pty, json!([]));
 stub_get!(list_references, json!([]));
 stub_get!(list_worktrees, json!([]));
-async fn list_flags_out(State(s): State<crate::AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> Json<Value> {
+async fn list_flags_out(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    let dir = crate::query_one(&pairs, "location[directory]")
-        .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| s.directory.clone());
-    Json(serde_json::to_value(crate::config::feature_flags_response(&dir)).unwrap_or(Value::Null))
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    Json(crate::config::feature_flags_response(&dir))
 }
 stub_get!(voice_models, json!([]));
 stub_get!(search_providers, json!([]));
@@ -79,7 +81,7 @@ async fn usage_limits(State(s): State<crate::AppState>) -> Json<Value> {
 }
 stub_get!(migration_status, json!({"status":"done"}));
 async fn debug_locations() -> Json<Value> {
-    Json(json!([]))
+    Json(Value::Array(crate::location_tracker::list()))
 }
 
 // --- in-memory stores (no seeded secrets) ---
@@ -724,7 +726,13 @@ fn walk_files(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<Value
     }
 }
 
-async fn fs_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>, axum::extract::RawQuery(raw): axum::extract::RawQuery, headers: HeaderMap, body: axum::body::Bytes) -> impl IntoResponse {
+async fn fs_list(
+    State(s): State<crate::AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
     let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let mut rel = q.get("path").cloned();
     if rel.is_none() && !body.is_empty() {
@@ -928,7 +936,13 @@ fn read_slice(path: &std::path::Path, start: u64, len: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-async fn fs_read(State(s): State<crate::AppState>, method: Method, headers: HeaderMap, axum::extract::RawQuery(raw): axum::extract::RawQuery, Path(path): Path<String>) -> impl IntoResponse {
+async fn fs_read(
+    State(s): State<crate::AppState>,
+    method: Method,
+    headers: HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    Path(path): Path<String>,
+) -> impl IntoResponse {
     let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     // Upstream (handlers/fs.ts): missing/escape/symlink/dir all map to 404 FileNotFoundError.
     let target = match confine(&root_dir, &path) {
@@ -1066,7 +1080,12 @@ async fn fs_watch_delete() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn fs_find(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>, axum::extract::RawQuery(raw): axum::extract::RawQuery, headers: HeaderMap) -> impl IntoResponse {
+async fn fs_find(
+    State(s): State<crate::AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let pattern = q
         .get("pattern")
@@ -5881,6 +5900,12 @@ async fn rpc_call(axum::extract::Path((_rpc_id, _method)): axum::extract::Path<(
 pub fn purge_session_interactions(session_id: &str) {
     lock_permission_requests().retain(|r| r.get("sessionID").and_then(|v| v.as_str()) != Some(session_id));
     lock_forms().retain(|r| r.get("sessionID").and_then(|v| v.as_str()) != Some(session_id));
+    lock_session_env().retain(|r| r.get("sessionID").and_then(|v| v.as_str()) != Some(session_id));
+    lock_instruction_entries().retain(|r| r.get("sessionID").and_then(|v| v.as_str()) != Some(session_id));
+    RUNNING_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|r| r != session_id);
 }
 
 // --- session forms (docs/r3-form-notes.md) ---
@@ -6607,8 +6632,13 @@ async fn push_session_remove(Path(session_id): Path<String>) -> StatusCode {
 fn space_stream_not_found() -> axum::response::Response {
     (
         StatusCode::BAD_REQUEST,
-        Json(crate::types::err_body("InvalidRequestError", "stream_not_found", vec![("kind", json!("stream_not_found")), ("field", json!("stream"))])),
-    ).into_response()
+        Json(crate::types::err_body(
+            "InvalidRequestError",
+            "stream_not_found",
+            vec![("kind", json!("stream_not_found")), ("field", json!("stream"))],
+        )),
+    )
+        .into_response()
 }
 
 async fn space_write(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
@@ -6628,7 +6658,17 @@ async fn space_write(State(s): State<crate::AppState>, body: axum::body::Bytes) 
         batch.push(crate::space::WriteChange::new(space, key, value));
     }
     match s.space_store.write_batch(&batch) {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            for c in &batch {
+                let change = if let Some(val) = &c.value {
+                    json!({"key": c.key, "value": val})
+                } else {
+                    json!({"key": c.key, "deleted": true})
+                };
+                s.bus.publish_space(&c.space, change);
+            }
+            Json(v).into_response()
+        }
         Err(e) => bad_request(&e).into_response(),
     }
 }
@@ -6643,7 +6683,10 @@ async fn space_sync(State(s): State<crate::AppState>, body: axum::body::Bytes) -
         let Some(name) = sp.get("space").and_then(|v| v.as_str()) else {
             return bad_request("each space requires a name").into_response();
         };
-        reqs.push(crate::space::SyncRequest { space: name.to_string(), cursor: sp.get("cursor").and_then(|v| v.as_str()).map(|x| x.to_string()) });
+        reqs.push(crate::space::SyncRequest {
+            space: name.to_string(),
+            cursor: sp.get("cursor").and_then(|v| v.as_str()).map(|x| x.to_string()),
+        });
     }
     match s.space_store.sync_spaces(&reqs) {
         Ok(v) => Json(v).into_response(),
@@ -6669,7 +6712,16 @@ async fn space_subscribe(State(s): State<crate::AppState>, body: axum::body::Byt
         let Some(name) = sp.get("space").and_then(|v| v.as_str()) else {
             return bad_request("each space requires a name and cursor").into_response();
         };
-        reqs.push(crate::space::SubscribeRequest { space: name.to_string(), cursor: sp.get("cursor").and_then(|v| v.as_str()).unwrap_or("").to_string() });
+        reqs.push(crate::space::SubscribeRequest {
+            space: name.to_string(),
+            cursor: sp.get("cursor").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        });
+    }
+    if let Err(e) = s
+        .bus
+        .subscribe_spaces_for(stream, reqs.iter().map(|r| r.space.clone()).collect::<Vec<_>>())
+    {
+        return space_stream_not_found();
     }
     match s.space_store.subscribe(stream, &reqs) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -6686,12 +6738,836 @@ async fn space_unsubscribe(State(s): State<crate::AppState>, body: axum::body::B
     let Some(spaces) = parsed.get("spaces").and_then(|v| v.as_array()) else {
         return bad_request("stream (string) and spaces (array) are required").into_response();
     };
-    let names: Vec<String> = spaces.iter().filter_map(|sp| sp.get("space").and_then(|v| v.as_str()).map(|x| x.to_string())).collect();
+    let names: Vec<String> = spaces
+        .iter()
+        .filter_map(|sp| {
+            sp.as_str()
+                .map(|x| x.to_string())
+                .or_else(|| sp.get("space").and_then(|v| v.as_str()).map(|x| x.to_string()))
+        })
+        .collect();
+    let _ = s.bus.unsubscribe_spaces_for(&stream, names.clone());
     match s.space_store.unsubscribe(&stream, &names) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) if e == crate::space::STREAM_NOT_FOUND => space_stream_not_found(),
         Err(e) => bad_request(&e).into_response(),
     }
+}
+
+// --- session parameter routes (docs/spec/openapi.json, session tag) ---
+// Spec-verified shapes: command/background/environment/skill/wait are 204,
+// generate/message.get/context-raw/stats/log/instructions carry `data`.
+
+static SESSION_ENV: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static INSTRUCTION_ENTRIES: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static RUNNING_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+lock_store!(lock_session_env, SESSION_ENV);
+lock_store!(lock_instruction_entries, INSTRUCTION_ENTRIES);
+
+const MAX_INSTRUCTION_ENTRY_BYTES: u64 = 64 * 1024;
+
+fn session_not_found_resp(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "SessionNotFoundError",
+            &format!("Session not found: {id}"),
+            vec![("sessionID", json!(id))],
+        ),
+    )
+}
+
+fn running_mark(id: &str) {
+    let mut guard = RUNNING_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.iter().any(|x| x == id) {
+        guard.push(id.to_owned());
+    }
+}
+
+fn running_clear(id: &str) {
+    RUNNING_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x != id);
+}
+
+fn session_is_running(id: &str) -> bool {
+    RUNNING_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|x| x == id)
+}
+
+/// Spawn `run_prompt` like main's `session_prompt`, tracking the session
+/// in `RUNNING_SESSIONS` so `experimental.session.wait` can poll it.
+fn spawn_session_run(engine: std::sync::Arc<crate::session::Engine>, id: String, text: String) {
+    running_mark(&id);
+    tokio::spawn(async move {
+        let result = engine.run_prompt(&id, text).await;
+        running_clear(&id);
+        if let Err(e) = result {
+            engine
+                .bus
+                .session_event("session.execution.failed", &id, json!({"error": e.to_string()}));
+        }
+    });
+}
+
+fn value_as_u64(v: &Value) -> u64 {
+    v.as_u64()
+        .or_else(|| v.as_i64().filter(|n| *n >= 0).map(|n| n as u64))
+        .or_else(|| v.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64))
+        .unwrap_or(0)
+}
+
+fn value_as_f64(v: &Value) -> f64 {
+    v.as_f64().unwrap_or(0.0)
+}
+
+fn msg_type_of(m: &Value) -> String {
+    m.get("type")
+        .and_then(Value::as_str)
+        .or_else(|| m.get("role").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn msg_text_of(m: &Value) -> String {
+    if let Some(t) = m.get("text").and_then(Value::as_str) {
+        return t.to_string();
+    }
+    if let Some(parts) = m.get("content").and_then(Value::as_array) {
+        let joined: Vec<&str> = parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
+        if !joined.is_empty() {
+            return joined.join("\n");
+        }
+    }
+    m.get("summary").and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// `[input, output, reasoning, cache.read, cache.write]` from a tokens
+/// object in either spec (`input/output/...`) or provider casing.
+fn tokens_of(v: Option<&Value>) -> [u64; 5] {
+    let Some(t) = v else { return [0; 5] };
+    let num = |keys: &[&str]| -> u64 {
+        for k in keys {
+            if let Some(val) = t.get(*k) {
+                return value_as_u64(val);
+            }
+        }
+        0
+    };
+    let cache_read = t
+        .pointer("/cache/read")
+        .map(value_as_u64)
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| num(&["cacheRead", "cache_read", "cachedRead"]));
+    let cache_write = t
+        .pointer("/cache/write")
+        .map(value_as_u64)
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| num(&["cacheWrite", "cache_write", "cachedWrite"]));
+    [
+        num(&["input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "prompt"]),
+        num(&[
+            "output",
+            "outputTokens",
+            "output_tokens",
+            "completionTokens",
+            "completion_tokens",
+            "completion",
+        ]),
+        num(&["reasoning", "reasoningTokens", "reasoning_tokens"]),
+        cache_read,
+        cache_write,
+    ]
+}
+
+fn tokens_wire(t: [u64; 5]) -> Value {
+    json!({"input": t[0], "output": t[1], "reasoning": t[2], "cache": {"read": t[3], "write": t[4]}})
+}
+
+fn strip_command_frontmatter(text: &str) -> String {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some(first) if first.trim() == "---" => {}
+        _ => return text.to_string(),
+    }
+    for line in lines.by_ref() {
+        if line.trim() == "---" {
+            return lines.collect::<Vec<_>>().join("\n");
+        }
+    }
+    text.to_string()
+}
+
+/// Named command template: config `commands`/`command` entries
+/// (string, or `{template|prompt|text}`), then
+/// `<dir>/.opencode/{command,commands}/<name>.md`, then builtin `init`.
+fn command_template(directory: &str, name: &str) -> Option<String> {
+    let raw = crate::config::load(directory).raw;
+    for key in ["commands", "command"] {
+        if let Some(entry) = raw.get(key).and_then(|o| o.get(name)) {
+            match entry {
+                Value::String(s) => return Some(s.clone()),
+                Value::Object(_) => {
+                    if let Some(t) = entry
+                        .get("template")
+                        .or_else(|| entry.get("prompt"))
+                        .or_else(|| entry.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        return Some(t.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let safe = !name.is_empty() && !name.contains('/') && !name.contains('\\') && name != "." && name != "..";
+    if safe {
+        for sub in [".opencode/command", ".opencode/commands", "command", "commands"] {
+            let path = std::path::Path::new(directory).join(sub).join(format!("{name}.md"));
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return Some(strip_command_frontmatter(text.trim()));
+            }
+        }
+    }
+    if name == "init" {
+        return Some(
+            "Run the init command: inspect this project and create or update AGENTS.md with guided setup notes. Arguments: $ARGUMENTS"
+                .to_string(),
+        );
+    }
+    None
+}
+
+async fn session_command(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let Some(info) = session_info(&s, &id) else {
+        return session_not_found_resp(&id).into_response();
+    };
+    let parsed = body_json(&body);
+    let Some(name) = parsed.get("name").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return bad_request("name is required and must be a non-empty string").into_response();
+    };
+    let name = name.to_owned();
+    let Some(text) = parsed.get("text").and_then(Value::as_str) else {
+        return bad_request("text is required and must be a string").into_response();
+    };
+    let text = text.to_owned();
+    let dir = session_directory(&info).unwrap_or_else(|| s.directory.clone());
+    let Some(template) = command_template(&dir, &name) else {
+        return err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "CommandNotFoundError",
+                &format!("Command not found: {name}"),
+                vec![("command", json!(name))],
+            ),
+        )
+        .into_response();
+    };
+    let substituted = template.replace("$ARGUMENTS", &text);
+    let mut payload = json!({"text": substituted.clone()});
+    for key in ["files", "agents", "skills"] {
+        if let Some(v) = parsed.get(key) {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    let delivery = parsed.get("delivery").and_then(Value::as_str).unwrap_or("steer");
+    s.engine.enqueue(&id, "user", payload, delivery);
+    spawn_session_run(s.engine.clone(), id, substituted);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_background(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !session_exists(&s, &id) {
+        return session_not_found_resp(&id).into_response();
+    }
+    // No async/backgroundable tool registry exists (tools run synchronously
+    // inside run_prompt): idle no-op, correct per spec for idle sessions.
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_environment(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    if !session_exists(&s, &id) {
+        return session_not_found_resp(&id).into_response();
+    }
+    let parsed = body_json(&body);
+    let vars = parsed
+        .get("variables")
+        .filter(|v| v.is_object())
+        .or_else(|| parsed.get("env").filter(|v| v.is_object()));
+    let Some(vars) = vars else {
+        return bad_request("variables is required and must be an object of strings").into_response();
+    };
+    if !vars.as_object().unwrap().values().all(|v| v.is_string()) {
+        return bad_request("variables values must be strings").into_response();
+    }
+    let vars = vars.clone();
+    {
+        let mut guard = lock_session_env();
+        guard.retain(|e| e.get("sessionID").and_then(Value::as_str) != Some(id.as_str()));
+        guard.push(json!({"sessionID": id, "variables": vars}));
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn usage_tokens_and_cost(usage: &Value) -> (Value, f64) {
+    let cache_read = usage
+        .pointer("/cache/read")
+        .map(value_as_u64)
+        .filter(|n| *n > 0)
+        .or_else(|| usage.get("cacheRead").map(value_as_u64))
+        .unwrap_or(0);
+    let cache_write = usage
+        .pointer("/cache/write")
+        .map(value_as_u64)
+        .filter(|n| *n > 0)
+        .or_else(|| usage.get("cacheWrite").map(value_as_u64))
+        .unwrap_or(0);
+    let tokens = json!({
+        "input": tokens_of(Some(usage))[0],
+        "output": tokens_of(Some(usage))[1],
+        "reasoning": tokens_of(Some(usage))[2],
+        "cache": {"read": cache_read, "write": cache_write},
+    });
+    let cost = ["cost", "totalCost", "total_cost"]
+        .iter()
+        .find_map(|k| usage.get(*k).map(value_as_f64))
+        .unwrap_or(0.0);
+    (tokens, cost)
+}
+
+fn add_usage_to_session(s: &crate::AppState, id: &str, tokens: &Value, cost: f64) {
+    let Some(mut info) = session_info(s, id) else { return };
+    let cur = tokens_of(info.get("tokens"));
+    let add = tokens_of(Some(tokens));
+    let merged: Vec<u64> = (0..5).map(|i| cur[i] + add[i]).collect();
+    info["tokens"] = tokens_wire([merged[0], merged[1], merged[2], merged[3], merged[4]]);
+    let cur_cost = info.get("cost").map(value_as_f64).unwrap_or(0.0);
+    info["cost"] = json!(cur_cost + cost);
+    {
+        let mut guard = s.engine.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.get_mut(id) {
+            sess.info = info.clone();
+        }
+    }
+    s.engine.db.upsert_session(&info).ok();
+}
+
+async fn session_generate(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let Some(info) = session_info(&s, &id) else {
+        return session_not_found_resp(&id).into_response();
+    };
+    let parsed = body_json(&body);
+    let Some(prompt) = parsed.get("prompt").and_then(Value::as_str) else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("prompt is required and must be a string"),
+        )
+        .into_response();
+    };
+    let prompt = prompt.to_owned();
+    let session_model = info.get("model").and_then(|m| {
+        let pid = m.get("providerID").and_then(Value::as_str)?.to_string();
+        let mid = m.get("id").and_then(Value::as_str)?.to_string();
+        if pid.is_empty() || mid.is_empty() { None } else { Some((pid, mid)) }
+    });
+    let (pid, mid) = session_model.unwrap_or_else(|| s.engine.default_model());
+    let model = match s.registry.model(&pid, &mid) {
+        Some(m) if m.model_type.eq_ignore_ascii_case("chat") => m,
+        _ => return generate_unavailable("No model specified and no supported model is available").into_response(),
+    };
+    if !has_any_credential() {
+        return generate_unavailable("Generation credentials are unavailable").into_response();
+    }
+    let context: Vec<String> = s
+        .engine
+        .context_messages(&id)
+        .iter()
+        .map(msg_text_of)
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    let full_prompt = if context.is_empty() {
+        prompt
+    } else {
+        format!("{}\n\n{prompt}", context.join("\n\n"))
+    };
+    let reference = format!("{}/{}", model.provider_id, model.model_id);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        crate::providers::generate_text(&s.registry, &reference, &full_prompt, None),
+    )
+    .await;
+    match result {
+        Ok(Ok((text, usage))) => {
+            let (tokens, cost) = usage_tokens_and_cost(&usage);
+            add_usage_to_session(&s, &id, &tokens, cost);
+            Json(json!({"data": {"text": text, "tokens": tokens, "cost": cost}})).into_response()
+        }
+        _ => generate_unavailable("Generation is unavailable from the session model provider").into_response(),
+    }
+}
+
+async fn session_message_get(State(s): State<crate::AppState>, Path((id, message_id)): Path<(String, String)>) -> impl IntoResponse {
+    if !session_exists(&s, &id) {
+        return session_not_found_resp(&id).into_response();
+    }
+    match s
+        .engine
+        .messages(&id)
+        .into_iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(message_id.as_str()))
+    {
+        Some(msg) => Json(json!({"data": crate::types::message_wire(&msg)})).into_response(),
+        None => err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "MessageNotFoundError",
+                &format!("Message not found: {message_id}"),
+                vec![("sessionID", json!(id)), ("messageID", json!(message_id))],
+            ),
+        )
+        .into_response(),
+    }
+}
+
+async fn session_stats(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let tools_mode = q.get("tools").map(|v| v.as_str()).unwrap_or("summary");
+    if !matches!(tools_mode, "none" | "summary" | "detail") {
+        return bad_request("tools must be one of: none, summary, detail").into_response();
+    }
+    let parse_ms = |raw: &str| -> Option<i64> {
+        raw.trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| raw.trim().parse::<f64>().ok().map(|f| f as i64))
+    };
+    let from_q = match q.get("from") {
+        Some(v) => match parse_ms(v) {
+            Some(n) => Some(n),
+            None => return bad_request("from must be Unix milliseconds").into_response(),
+        },
+        None => None,
+    };
+    let to_q = match q.get("to") {
+        Some(v) => match parse_ms(v) {
+            Some(n) => Some(n),
+            None => return bad_request("to must be Unix milliseconds").into_response(),
+        },
+        None => None,
+    };
+    let project = q.get("project").cloned();
+    // Aggregate the per-session `Engine::session_stats` values over the
+    // project-filtered sessions (range/tools detail adjust only the
+    // envelope fields and mode shape on top of the summed totals).
+    let (mut sessions, mut subagents, mut prompts, mut steps) = (0u64, 0u64, 0u64, 0u64);
+    let mut tokens_total = [0u64; 5];
+    let mut cost_total: f64 = 0.0;
+    let mut totals = [0u64; 4];
+    let mut range_from: Option<i64> = None;
+    let mut range_to: Option<i64> = None;
+    let mut activity_map: HashMap<String, u64> = HashMap::new();
+    let mut model_groups: Vec<(Value, u64, [u64; 5], f64)> = Vec::new();
+    let mut filtered_ids: Vec<String> = Vec::new();
+    for info in s.engine.list() {
+        if let Some(p) = &project {
+            if info.get("projectID").and_then(Value::as_str) != Some(p.as_str()) {
+                continue;
+            }
+        }
+        let sid = info.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        if sid.is_empty() {
+            continue;
+        }
+        filtered_ids.push(sid.clone());
+        let st = s.engine.session_stats(&sid);
+        sessions += st.get("sessions").map(value_as_u64).unwrap_or(0);
+        subagents += st.get("subagents").map(value_as_u64).unwrap_or(0);
+        prompts += st.get("prompts").map(value_as_u64).unwrap_or(0);
+        steps += st.get("steps").map(value_as_u64).unwrap_or(0);
+        let tt = tokens_of(st.get("tokens"));
+        for i in 0..5 {
+            tokens_total[i] += tt[i];
+        }
+        cost_total += st.get("cost").map(value_as_f64).unwrap_or(0.0);
+        if let Some(t) = st.pointer("/tools/totals") {
+            totals[0] += t.get("calls").map(value_as_u64).unwrap_or(0);
+            totals[1] += t.get("succeeded").map(value_as_u64).unwrap_or(0);
+            totals[2] += t.get("failed").map(value_as_u64).unwrap_or(0);
+            totals[3] += t.get("unfinished").map(value_as_u64).unwrap_or(0);
+        }
+        if let Some(f) = st.pointer("/range/from").and_then(Value::as_i64) {
+            range_from = Some(range_from.map_or(f, |cur: i64| cur.min(f)));
+        }
+        if let Some(t) = st.pointer("/range/to").and_then(Value::as_i64) {
+            range_to = Some(range_to.map_or(t, |cur: i64| cur.max(t)));
+        }
+        if let Some(activity) = st.get("activity").and_then(Value::as_array) {
+            for entry in activity {
+                if let Some(date) = entry.get("date").and_then(Value::as_str) {
+                    *activity_map.entry(date.to_string()).or_insert(0) += entry.get("steps").map(value_as_u64).unwrap_or(0);
+                }
+            }
+        }
+        if let Some(models) = st.get("models").and_then(Value::as_array) {
+            for entry in models {
+                let Some(model) = entry.get("model").cloned() else { continue };
+                let mt = tokens_of(entry.get("tokens"));
+                let mc = entry.get("cost").map(value_as_f64).unwrap_or(0.0);
+                let msteps = entry.get("steps").map(value_as_u64).unwrap_or(0);
+                match model_groups.iter_mut().find(|g| g.0 == model) {
+                    Some(g) => {
+                        g.1 += msteps;
+                        for i in 0..5 {
+                            g.2[i] += mt[i];
+                        }
+                        g.3 += mc;
+                    }
+                    None => model_groups.push((model, msteps, mt, mc)),
+                }
+            }
+        }
+    }
+    let mut activity_dates: Vec<&String> = activity_map.keys().collect();
+    activity_dates.sort();
+    let activity: Vec<Value> = activity_dates
+        .iter()
+        .map(|d| json!({"date": d, "steps": activity_map.get(*d).copied().unwrap_or(0)}))
+        .collect();
+    let active_days = activity_dates.len() as u64;
+    // Trailing consecutive-day streak over the merged activity dates.
+    let mut streak: u64 = 0;
+    let mut prev_day: Option<i64> = None;
+    for date in &activity_dates {
+        let parts: Vec<i64> = date.split('-').filter_map(|p| p.parse().ok()).collect();
+        let day = if parts.len() == 3 {
+            days_from_civil(parts[0], parts[1], parts[2])
+        } else {
+            i64::MIN
+        };
+        streak = if prev_day == Some(day - 1) { streak + 1 } else { 1 };
+        prev_day = Some(day);
+    }
+    if activity_dates.is_empty() {
+        streak = 0;
+    }
+    let totals_value = json!({
+        "calls": totals[0], "succeeded": totals[1], "failed": totals[2], "unfinished": totals[3],
+    });
+    let tools_value = match tools_mode {
+        "none" => json!({"mode": "none"}),
+        "detail" => {
+            let mut usage_map: HashMap<String, [u64; 4]> = HashMap::new();
+            for sid in &filtered_ids {
+                for m in s.engine.messages(sid) {
+                    if msg_type_of(&m) != "assistant" {
+                        continue;
+                    }
+                    if let Some(parts) = m.get("content").and_then(Value::as_array) {
+                        for part in parts {
+                            if part.get("type").and_then(Value::as_str) != Some("tool") {
+                                continue;
+                            }
+                            let name = part.get("name").and_then(Value::as_str).unwrap_or("unknown").to_string();
+                            let status = part
+                                .pointer("/state/status")
+                                .and_then(Value::as_str)
+                                .or_else(|| part.get("status").and_then(Value::as_str))
+                                .or_else(|| part.get("state").and_then(Value::as_str))
+                                .unwrap_or("")
+                                .to_string();
+                            let entry = usage_map.entry(name).or_insert([0; 4]);
+                            entry[0] += 1;
+                            match status.as_str() {
+                                "completed" | "success" | "succeeded" | "done" | "finished" => entry[1] += 1,
+                                "error" | "failed" | "errored" => entry[2] += 1,
+                                _ => entry[3] += 1,
+                            }
+                        }
+                    }
+                }
+            }
+            let mut names: Vec<&String> = usage_map.keys().collect();
+            names.sort();
+            let usage: Vec<Value> = names
+                .iter()
+                .map(|n| {
+                    let v = usage_map.get(*n).copied().unwrap_or([0; 4]);
+                    json!({"name": n, "calls": v[0], "succeeded": v[1], "failed": v[2], "unfinished": v[3]})
+                })
+                .collect();
+            json!({"mode": "detail", "totals": totals_value, "usage": usage})
+        }
+        _ => json!({"mode": "summary", "totals": totals_value}),
+    };
+    let models: Vec<Value> = model_groups
+        .iter()
+        .map(|g| json!({"model": g.0, "steps": g.1, "tokens": tokens_wire(g.2), "cost": g.3}))
+        .collect();
+    let from = from_q.unwrap_or_else(|| range_from.unwrap_or(0));
+    let to = to_q.unwrap_or_else(|| range_to.unwrap_or_else(crate::types::now_ms));
+    Json(json!({"data": {
+        "range": {"from": from, "to": to},
+        "sessions": sessions,
+        "subagents": subagents,
+        "prompts": prompts,
+        "steps": steps,
+        "tokens": tokens_wire(tokens_total),
+        "cost": cost_total,
+        "tools": tools_value,
+        "activeDays": active_days,
+        "streak": streak,
+        "activity": activity,
+        "models": models,
+    }}))
+    .into_response()
+}
+
+fn agents_md_text(directory: &str) -> String {
+    let mut chain: Vec<PathBuf> = Vec::new();
+    let mut cur = PathBuf::from(directory);
+    loop {
+        chain.push(cur.clone());
+        if !cur.pop() {
+            break;
+        }
+    }
+    chain.reverse();
+    let mut parts: Vec<String> = Vec::new();
+    for dir in &chain {
+        if let Ok(text) = std::fs::read_to_string(dir.join("AGENTS.md")) {
+            let text = text.trim();
+            if !text.is_empty() {
+                parts.push(text.to_string());
+            }
+        }
+    }
+    parts.join("\n\n")
+}
+
+async fn session_context_raw(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(info) = session_info(&s, &id) else {
+        return session_not_found_resp(&id).into_response();
+    };
+    let mut data = s.engine.context_raw(&id);
+    // includePrompt: embed verbatim text on system/tools parts only.
+    if q.get("includePrompt").is_some_and(|v| v == "true") {
+        let dir = session_directory(&info).unwrap_or_else(|| s.directory.clone());
+        let system_text = agents_md_text(&dir);
+        let tools_text = crate::tools::tool_defs()
+            .iter()
+            .map(|tool| json!({"name": tool.name, "description": tool.description, "parameters": tool.parameters}).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(parts) = data.get_mut("parts").and_then(Value::as_array_mut) {
+            for part in parts.iter_mut() {
+                let slot = part.get("slot").and_then(Value::as_str).unwrap_or("").to_string();
+                match slot.as_str() {
+                    "system" => part["text"] = json!(system_text.clone()),
+                    "tools" => part["text"] = json!(tools_text.clone()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Json(json!({"data": data})).into_response()
+}
+
+fn valid_instruction_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+}
+
+async fn instruction_entries_list(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !session_exists(&s, &id) {
+        return session_not_found_resp(&id).into_response();
+    }
+    let mut data: Vec<Value> = lock_instruction_entries()
+        .iter()
+        .filter(|e| e.get("sessionID").and_then(Value::as_str) == Some(id.as_str()))
+        .map(|e| json!({"key": e.get("key").cloned().unwrap_or(Value::Null), "value": e.get("value").cloned().unwrap_or(Value::Null)}))
+        .collect();
+    data.sort_by(|a, b| a.get("key").and_then(Value::as_str).cmp(&b.get("key").and_then(Value::as_str)));
+    Json(json!({"data": data})).into_response()
+}
+
+async fn instruction_entry_put(
+    State(s): State<crate::AppState>,
+    Path((id, key)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if !session_exists(&s, &id) {
+        return session_not_found_resp(&id).into_response();
+    }
+    if !valid_instruction_key(&key) {
+        return bad_request("key must match ^[a-z0-9][a-z0-9._-]*$").into_response();
+    }
+    let parsed = body_json(&body);
+    let Some(value) = parsed.get("value") else {
+        return bad_request("value is required").into_response();
+    };
+    let value = value.clone();
+    let actual = serde_json::to_string(&value).map(|v| v.len() as u64).unwrap_or(0);
+    if actual > MAX_INSTRUCTION_ENTRY_BYTES {
+        return err_status(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            crate::types::err_body(
+                "InstructionEntryValueTooLargeError",
+                &format!("Instruction entry value too large: {actual} bytes exceeds max {MAX_INSTRUCTION_ENTRY_BYTES}"),
+                vec![("actualBytes", json!(actual)), ("maxBytes", json!(MAX_INSTRUCTION_ENTRY_BYTES))],
+            ),
+        )
+        .into_response();
+    }
+    {
+        let mut guard = lock_instruction_entries();
+        guard.retain(|e| {
+            !(e.get("sessionID").and_then(Value::as_str) == Some(id.as_str()) && e.get("key").and_then(Value::as_str) == Some(key.as_str()))
+        });
+        guard.push(json!({"sessionID": id, "key": key, "value": value}));
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn instruction_entry_delete(State(s): State<crate::AppState>, Path((id, key)): Path<(String, String)>) -> impl IntoResponse {
+    if !session_exists(&s, &id) {
+        return session_not_found_resp(&id).into_response();
+    }
+    lock_instruction_entries().retain(|e| {
+        !(e.get("sessionID").and_then(Value::as_str) == Some(id.as_str()) && e.get("key").and_then(Value::as_str) == Some(key.as_str()))
+    });
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_log(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !session_exists(&s, &id) {
+        return session_not_found_resp(&id).into_response();
+    }
+    let after: i64 = match q.get("after") {
+        Some(v) => match v.trim().parse::<i64>() {
+            Ok(n) => n,
+            Err(_) => return bad_request("after must be a sequence number").into_response(),
+        },
+        None => 0,
+    };
+    // Stored events only via Engine::session_log; `follow=true` live tail
+    // is not held open. Frames wrap each row as a spec SessionLogItem.
+    let events: Vec<Value> = s
+        .engine
+        .session_log(&id, 100_000)
+        .into_iter()
+        .filter(|e| e.get("seq").and_then(Value::as_i64).unwrap_or(0) > after)
+        .collect();
+    let mut text = String::new();
+    let mut last_seq = after;
+    for event in &events {
+        let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        last_seq = seq;
+        let ty = event.get("type").and_then(Value::as_str).unwrap_or("message").to_string();
+        let created = event.pointer("/time/created").and_then(Value::as_i64).unwrap_or(0);
+        let mut data = event.get("data").cloned().unwrap_or(Value::Null);
+        if let Some(obj) = data.as_object_mut() {
+            obj.entry("sessionID".to_string()).or_insert_with(|| json!(id));
+        }
+        let wire = crate::types::log_entry_wire(seq, &ty, data, created);
+        text.push_str(&format!("id: {seq}\nevent: {ty}\ndata: {}\n\n", wire.to_string()));
+    }
+    let synced = crate::types::log_entry_wire(last_seq, "log.synced", json!({"sessionID": id}), 0);
+    text.push_str(&format!("event: log.synced\ndata: {}\n\n", synced.to_string()));
+    bytes_response(
+        StatusCode::OK,
+        vec![("content-type".to_string(), "text/event-stream".to_string())],
+        text.into_bytes(),
+    )
+    .into_response()
+}
+
+async fn session_skill_activate(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let Some(info) = session_info(&s, &id) else {
+        return session_not_found_resp(&id).into_response();
+    };
+    let parsed = body_json(&body);
+    let Some(skill_id) = parsed.get("id").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return bad_request("id is required and must be a non-empty string").into_response();
+    };
+    let skill_id = skill_id.to_owned();
+    let dir = session_directory(&info).unwrap_or_else(|| s.directory.clone());
+    let skill = crate::config::discover_skills(&dir).into_iter().find(|sk| {
+        sk.get("id").and_then(Value::as_str) == Some(skill_id.as_str()) || sk.get("name").and_then(Value::as_str) == Some(skill_id.as_str())
+    });
+    let Some(skill) = skill else {
+        return err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "SkillNotFoundError",
+                &format!("Skill not found: {skill_id}"),
+                vec![("skill", json!(skill_id))],
+            ),
+        )
+        .into_response();
+    };
+    let skill_name = skill.get("name").and_then(Value::as_str).unwrap_or(&skill_id).to_string();
+    let text = skill.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+    let msg = json!({
+        "id": crate::types::gen_id("msg"),
+        "sessionID": id,
+        "role": "skill",
+        "type": "skill",
+        "skill": skill_id.clone(),
+        "name": skill_name.clone(),
+        "text": text.clone(),
+        "content": [{"type": "text", "text": text.clone()}],
+        "time": {"created": crate::types::now_ms()},
+    });
+    let loaded_messages = s.engine.messages(&id);
+    {
+        let mut guard = s.engine.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(id.clone()).or_insert_with(|| crate::session::SessionState {
+            info: info.clone(),
+            messages: loaded_messages,
+        });
+        if let Some(sess) = guard.get_mut(&id) {
+            sess.messages.push(msg.clone());
+        }
+    }
+    s.engine.db.insert_message(&id, &msg).ok();
+    let event_data = json!({"id": skill_id, "name": skill_name, "text": text});
+    s.engine.bus.session_event("session.skill.activated", &id, event_data.clone());
+    s.engine.db.insert_event(Some(&id), "session.skill.activated", &event_data).ok();
+    let resume = parsed.get("resume").and_then(Value::as_bool).unwrap_or(true);
+    if resume {
+        spawn_session_run(s.engine.clone(), id, String::new());
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_wait(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !session_exists(&s, &id) {
+        return session_not_found_resp(&id).into_response();
+    }
+    while session_is_running(&id) || s.engine.is_running(&id) {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        if !session_exists(&s, &id) {
+            break;
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+
+async fn client_mcp_token(State(s): State<crate::AppState>) -> Json<Value> {
+    let ticket = s.pty_tickets.mint("client-mcp");
+    Json(located(&s.directory, json!({"ticket": ticket, "expires_in": 300})))
 }
 
 pub fn router() -> Router<crate::AppState> {
@@ -6707,6 +7583,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/mcp/{server}/app/call", post(mcp_app_call))
         .route("/api/experimental/mcp/{server}/app/resource", post(mcp_app_resource))
         .route("/api/rpc/{rpcID}/{method}", post(rpc_call))
+        .route("/api/experimental/client-mcp/token", post(client_mcp_token))
         .route("/api/mcp/resource", get(mcp_resource_catalog))
         .route("/api/credential", get(credential_list).post(credential_create))
         .route("/api/credential/{credentialID}", patch(credential_patch).delete(credential_delete))
@@ -6728,6 +7605,24 @@ pub fn router() -> Router<crate::AppState> {
         )
         .route("/api/session/{sessionID}/permission/{requestID}", get(permission_get))
         .route("/api/session/{sessionID}/permission/{requestID}/reply", post(permission_reply))
+        .route("/api/session/{sessionID}/command", post(session_command))
+        .route("/api/session/{sessionID}/background", post(session_background))
+        .route("/api/session/{sessionID}/environment", put(session_environment))
+        .route("/api/session/{sessionID}/generate", post(session_generate))
+        .route("/api/session/{sessionID}/message/{messageID}", get(session_message_get))
+        .route("/api/experimental/session/stats", get(session_stats))
+        .route("/api/experimental/session/{sessionID}/context/raw", get(session_context_raw))
+        .route(
+            "/api/experimental/session/{sessionID}/instructions/entries",
+            get(instruction_entries_list),
+        )
+        .route(
+            "/api/experimental/session/{sessionID}/instructions/entries/{key}",
+            put(instruction_entry_put).delete(instruction_entry_delete),
+        )
+        .route("/api/experimental/session/{sessionID}/log", get(session_log))
+        .route("/api/experimental/session/{sessionID}/skill", post(session_skill_activate))
+        .route("/api/experimental/session/{sessionID}/wait", post(session_wait))
         .route("/api/fs/list", get(fs_list).post(fs_list))
         .route("/api/fs/find", get(fs_find))
         .route("/api/fs/read/{*path}", get(fs_read).head(fs_read))

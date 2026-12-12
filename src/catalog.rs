@@ -937,7 +937,8 @@ pub async fn refresh_loop(
                 consecutive_failures = 0;
                 let extra = config_models(&crate::config::load(&directory).raw);
                 let merged = merge_models(models, extra);
-                registry.replace_models(merged);
+                registry.replace_models(merged.clone());
+                save_cached_models(&merged);
                 let body = serde_json::to_string(&json!({"location": {"directory": &location_dir}, "data": registry.models_snapshot()}))
                     .unwrap_or_default();
                 if let Ok(mut g) = cache.write() {
@@ -994,5 +995,228 @@ mod refresh_delay_tests {
     fn zero_base_stays_zero_on_failure() {
         assert_eq!(next_refresh_delay(1, 0), Duration::from_secs(0));
         assert_eq!(next_refresh_delay(5, 0), Duration::from_secs(0));
+    }
+}
+
+/// Cache directory: `$XDG_CACHE_HOME` when set and non-empty, else
+/// `~/.cache`, else `.cache` (mirrors `config::config_home`).
+fn cache_home() -> std::path::PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return std::path::PathBuf::from(xdg);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return std::path::PathBuf::from(home).join(".cache");
+        }
+    }
+    std::path::PathBuf::from(".cache")
+}
+
+/// Disk cache path for the catalog: `$XDG_CACHE_HOME/opencode-rust/models.json`,
+/// or `~/.cache/opencode-rust/models.json` when `XDG_CACHE_HOME` is unset
+/// or empty.
+#[must_use]
+pub fn cache_path() -> std::path::PathBuf {
+    cache_home().join("opencode-rust").join("models.json")
+}
+
+/// Whether `provider_id` is one of the two supported catalog providers.
+fn is_supported_provider(provider_id: &str) -> bool {
+    matches!(provider_id, "opencode-go" | "openrouter")
+}
+
+/// Load cached models from `path` (see [`load_cached_from`]).
+#[must_use]
+pub fn load_cached_models() -> Vec<ModelInfo> {
+    load_cached_from(&cache_path())
+}
+
+/// Load models from the disk cache at `path`.
+///
+/// The cache stores our own serialized `Vec<ModelInfo>` as a JSON array
+/// (not the `parse_models_dev` shape). A missing/unreadable file or
+/// malformed JSON yields an empty vec. Entries whose `provider_id` is
+/// neither `opencode-go` nor `openrouter` are dropped.
+#[must_use]
+pub fn load_cached_from(path: &std::path::Path) -> Vec<ModelInfo> {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(models) = serde_json::from_str::<Vec<ModelInfo>>(&contents) else {
+        return Vec::new();
+    };
+    models
+        .into_iter()
+        .filter(|model| is_supported_provider(&model.provider_id))
+        .collect()
+}
+
+/// Save `models` to the disk cache at [`cache_path`] (see [`save_cached_to`]).
+pub fn save_cached_models(models: &[ModelInfo]) {
+    save_cached_to(&cache_path(), models);
+}
+
+static CACHE_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Save `models` to the disk cache at `path`, best-effort: serialization
+/// is our own `Vec<ModelInfo>` JSON array. Parent directories are
+/// created, then the payload is written to a temp file in the same
+/// directory and renamed over `path`, so a failed or interrupted save
+/// never truncates an existing cache. Any error (unwritable directory,
+/// rename failure, …) is swallowed and the temp file removed — caching
+/// must never break catalog refresh.
+pub fn save_cached_to(path: &std::path::Path, models: &[ModelInfo]) {
+    let Ok(contents) = serde_json::to_string(models) else {
+        return;
+    };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let dir = parent.unwrap_or_else(|| std::path::Path::new("."));
+    let n = CACHE_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".models.json.tmp-{}-{n}", std::process::id()));
+    if std::fs::write(&tmp, contents).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("opencode-rust-catalog-cache-test-{}-{name}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tmp_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn cache_path_ends_with_opencode_rust_models_json() {
+        let path = cache_path();
+        assert!(
+            path.ends_with("opencode-rust/models.json"),
+            "unexpected cache path: {}",
+            path.display()
+        );
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("models.json"));
+    }
+
+    #[test]
+    fn cache_roundtrip_preserves_supported_models() {
+        let dir = temp_root("roundtrip");
+        // Nested parents do not exist yet: save must create them.
+        let path = dir.join("opencode-rust").join("models.json");
+        let models = fallback_models();
+
+        save_cached_to(&path, &models);
+        let loaded = load_cached_from(&path);
+
+        assert_eq!(loaded.len(), models.len());
+        for (got, want) in loaded.iter().zip(&models) {
+            assert_eq!(got.id, want.id);
+            assert_eq!(got.model_id, want.model_id);
+            assert_eq!(got.provider_id, want.provider_id);
+            assert_eq!(got.name, want.name);
+            assert_eq!(got.variants, want.variants);
+        }
+        assert!(tmp_leftovers(path.parent().expect("cache parent")).is_empty());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn cache_save_overwrites_previous_contents() {
+        let dir = temp_root("overwrite");
+        let path = dir.join("models.json");
+        let models = fallback_models();
+
+        save_cached_to(&path, &models[..1]);
+        assert_eq!(load_cached_from(&path).len(), 1);
+
+        save_cached_to(&path, &models);
+        let loaded = load_cached_from(&path);
+        assert_eq!(loaded.len(), models.len());
+        assert_eq!(loaded[0].id, models[0].id);
+        assert!(tmp_leftovers(&dir).is_empty());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn load_cached_from_missing_or_malformed_is_empty() {
+        let dir = temp_root("malformed");
+        assert!(load_cached_from(&dir.join("missing.json")).is_empty());
+
+        let path = dir.join("models.json");
+        for contents in ["not json", "{}", "42", "\"models\""] {
+            std::fs::write(&path, contents).expect("write malformed cache");
+            assert!(load_cached_from(&path).is_empty(), "expected empty for {contents:?}");
+        }
+        std::fs::write(&path, "[]").expect("write empty cache");
+        assert!(load_cached_from(&path).is_empty());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn load_cached_from_drops_unsupported_providers() {
+        let dir = temp_root("filter");
+        let path = dir.join("models.json");
+        let models = fallback_models();
+        let mut unsupported = models[0].clone();
+        unsupported.id = "claude-x".into();
+        unsupported.model_id = "claude-x".into();
+        unsupported.provider_id = "anthropic".into();
+        let cached = vec![unsupported, models[0].clone(), models[2].clone()];
+        std::fs::write(&path, serde_json::to_string(&cached).expect("serialize cache")).expect("write cache");
+
+        let loaded = load_cached_from(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded.iter().map(|m| m.provider_id.as_str()).collect::<Vec<_>>(),
+            ["opencode-go", "openrouter"]
+        );
+        assert!(!loaded.iter().any(|m| m.id == "claude-x"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn save_cached_to_unwritable_target_is_best_effort() {
+        let dir = temp_root("unwritable");
+        // Target is an existing directory: the rename must fail silently,
+        // leave the directory untouched, and not leak the temp file.
+        let target = dir.join("models.json");
+        std::fs::create_dir(&target).expect("create target dir");
+
+        save_cached_to(&target, &fallback_models());
+
+        assert!(target.is_dir());
+        assert!(load_cached_from(&target).is_empty());
+        assert!(tmp_leftovers(&dir).is_empty());
+        cleanup(&dir);
     }
 }
