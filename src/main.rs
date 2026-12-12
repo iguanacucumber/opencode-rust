@@ -4,6 +4,7 @@ mod config;
 mod events;
 mod location_tracker;
 mod machine;
+mod oauth_callback;
 mod pairing;
 mod providers;
 mod pty_ws;
@@ -88,7 +89,7 @@ async fn pair_connect(State(s): State<AppState>, Path(code): Path<String>) -> im
 async fn info(State(_s): State<AppState>) -> Json<Value> {
     let port = std::env::var("OPENCODE_RUST_PORT").unwrap_or_else(|_| "4096".into());
     Json(json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": std::env::var("OPENCODE_RUST_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
         "pid": std::process::id(),
         "hostname": hostname(),
         "urls": [format!("http://127.0.0.1:{port}")],
@@ -669,7 +670,9 @@ async fn session_prompt(State(s): State<AppState>, Path(id): Path<String>, Json(
     // V2 semantics: enqueue inbox item first (its id becomes the stored
     // user message id), return it immediately; execution async.
     let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer");
-    let item = s.engine.enqueue(&id, "user", json!({"text": text.clone()}), delivery);
+    let mut payload = json!({"text": text.clone()});
+    if let Some(files) = body.get("files") { payload["files"] = files.clone(); }
+    let item = s.engine.enqueue(&id, "user", payload, delivery);
     let wire = item.to_wire();
     let engine = s.engine.clone();
     let sid = id.clone();
@@ -881,7 +884,14 @@ async fn session_context_usage(State(s): State<AppState>, Path(id): Path<String>
 }
 
 
-async fn session_view(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+async fn session_view(State(s): State<AppState>, Path(id): Path<String>, body: Option<Json<Value>>) -> impl IntoResponse {
+    if let Some(b) = &body {
+        if let Some(idle) = b.get("idle") {
+            if !idle.is_boolean() {
+                return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("idle must be a boolean"))).into_response();
+            }
+        }
+    }
     if !s.engine.exists(&id) {
         return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
     }
@@ -935,9 +945,12 @@ async fn session_messages(
     }
 }
 
-async fn session_interrupt(State(s): State<AppState>, Path(id): Path<String>) -> Json<Value> {
+async fn session_interrupt(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !s.engine.exists(&id) {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
+    }
     s.engine.cancelled.lock().unwrap().insert(id.clone());
-    Json(json!({"cancelled": true}))
+    Json(json!({"cancelled": true})).into_response()
 }
 
 async fn active_sessions(State(s): State<AppState>) -> Json<Value> {
@@ -1102,12 +1115,7 @@ async fn cors_and_site_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> impl IntoResponse {
-    let extra: Vec<String> = config::load(&s.directory)
-        .raw
-        .get("cors")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|y| y.to_string())).collect())
-        .unwrap_or_default();
+    let extra: Vec<String> = config::cors_origins(&s.directory);
     // Basic auth (upstream ServerAuth): when a server password is configured,
     // /api/* requires Authorization: Basic opencode:<password> (session
     // tokens issued by pairing are also accepted upstream; not minted here).
@@ -1150,7 +1158,7 @@ async fn cors_and_site_middleware(
         if is_allowed_cors_origin(&o, &extra) {
             let acao = axum::http::HeaderValue::from_str(&o).unwrap_or_else(|_| axum::http::HeaderValue::from_static("*"));
             return axum::response::Response::builder()
-                .status(StatusCode::OK)
+                .status(StatusCode::NO_CONTENT)
                 .header("access-control-allow-origin", acao)
                 .header("access-control-allow-methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
                 .header("access-control-allow-headers", "Content-Type,Authorization,x-opencode-password,x-opencode-directory")

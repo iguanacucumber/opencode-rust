@@ -359,3 +359,103 @@ startup directory *is* the test directory, should benefit from v3 even though fs
 - Without `RUST_SHIM_CHANNEL=dev`, behavior is byte-identical to shim v2 for `make`/`serveRoutes`.
 - Leak check after the final fs run: `ss`/curl on 14601–14606 all down, no `opencode-rust`
   processes with shim-owned ports (other concurrent subagents' 14809/14810 servers untouched).
+
+## Round 9 shim v5 — flag overrides, CORS materialization, auth readiness (subagent 1/24, 2026-12-12)
+
+Upstream-only patches (repo `src/` untouched, no cargo build; existing
+`target/debug/opencode-rust` used as-is). Files touched this round:
+`packages/server/src/fetch.ts`, `packages/server/test/fixture/routes.ts` (flag forwarding),
+`packages/server/test/fixture/server.ts` (comment only). Overall upstream diff vs HEAD
+(incl. prior rounds): 3 files, +380/-35. Runner: `/tmp/opencode/r9-1/run.sh` — shared Rust
+fallback on 17431 (temp DB), `nice -n 10`, sequential, from `packages/server` via
+`bun run ../core/script/test.ts test/<f>.test.ts` with `OPENCODE_FLAGS` /
+`OPENCODE_RUST_CHANNEL` / `RUST_SHIM_CHANNEL` unset; logs
+`/tmp/opencode/r9-1/logs/{before,after,regression}-<file>.log`.
+
+### (a) Flag overrides — boot param is opaque; `Flag.Overrides` service is the translatable channel
+
+- `BootOptions.overrides` (`fetch.ts:19`) is `LayerNode.Replacements`: `ReplacementValue`
+  objects whose only payload is `{source, target}` behind `Symbol(LayerNode.Replacement)`
+  (`packages/util/src/effect/layer-node.ts:181-188`), target being an arbitrary Effect
+  `Layer`/node. Probe (synthetic `Flag.node.replace(Layer.succeed(Flag.Service, …))`):
+  `Object.keys` = [], own symbols = `[Symbol(LayerNode.Replacement)]`,
+  `JSON.stringify` = `{}`, source/target name `@opencode/Flag`, target definition
+  `{kind:"layer", implIsLayer:true}`. There is no enumerable flag string to translate —
+  extracting one would require building arbitrary replacement layers (dependencies,
+  acquisition, side-effects), so boot overrides remain untranslated (debug line via
+  `RUST_SHIM_DEBUG` when non-empty). This matches actual usage: no server test passes flags
+  via boot/serveRoutes `overrides` (they carry `Global`/`Generate`/`Job`/`Voice`/… nodes).
+- The recognizable channel flag.test.ts actually uses is
+  `ServerFetch.make({...}).pipe(Effect.provideService(Flag.Overrides, input.overrides))`
+  (`flag.test.ts:26`), where `Flag.Overrides` is a `Context.Reference<string|undefined>`
+  defaulting to `process.env.OPENCODE_FLAGS` (`packages/core/src/flag/resolve.ts:17-19`;
+  probe verified `serviceOption` = `Some("full_codemode")` when provided, `Some(undefined)`
+  when provided-undefined or unset). `makeWithContext` now reads it via
+  `Effect.serviceOption(Flag.Overrides)`: string → child `OPENCODE_FLAGS` verbatim
+  (`key`/`-key`/`all`/lists; Rust `parse_flag_overrides` mirrors upstream), explicit
+  `undefined` → `""` (clears inherited harness env, upstream `resolve` semantics), `None`
+  → inherit. `spawnDedicatedRust` gained a 5th positional `flags?: string` set after
+  `...process.env`. `serveRoutes` (fixture/routes.ts) forwards the same way; `startServer`
+  has no options surface (inherits).
+- Options-level equivalents already forwarded pre-v5 and unchanged: `options.app.channel`
+  → `OPENCODE_RUST_CHANNEL` (dev/latest defaults in Rust `flag_channel`), and
+  `experimental.*` via config.content / per-request project `opencode.json` (Rust reads
+  per location). No `ServerOptions` flag field exists to translate.
+
+### (b) CORS — `options.cors` merged only on the materialize-from-content branch
+
+- `options.cors` exists: `HttpListenerOptions.cors?` (`src/options.ts:64`), spread into
+  `ServerOptions` (:67-72). Rust side reads its extra allowlist from the top-level `cors`
+  array of the startup directory's merged `opencode.json` (`src/main.rs`
+  `cors_and_site_middleware`: `config.load(raw).get("cors")`).
+- `materializeConfigContent(content, cors)` now merges a non-empty `options.cors` into the
+  written JSON (union+dedupe with any existing `cors` array; absent content →
+  `{"cors":[…]}`; non-object/unparseable content written unchanged with a debug line).
+  This branch runs only when `config.directory` is absent — fetch.test's custom-CORS case
+  (`fetch.test.ts:277-281`, `password:"secret"`, `cors:["http://192.168.1.10:3001"]`, no
+  directory) depends on exactly this. With `config.directory` the shim writes nothing into
+  the caller's directory (per brief; a caller/test wanting CORS there writes `cors` into
+  its own `opencode.json`). `cors.test.ts` is a pure unit test of `isAllowedCorsOrigin` —
+  never spawns, unaffected. `serveRoutes` only spawns for `config.directory`, so no CORS
+  materialization there either.
+- Direct Rust probe (temp dir with `{"cors":["http://192.168.1.10:3001"]}`, password set):
+  allowed-origin preflight → `access-control-allow-origin: http://192.168.1.10:3001`;
+  untrusted origin → no ACAO; allowed-origin GET → ACAO present. Remaining fetch.test
+  failures inside that case are Rust parity, not shim: preflight status 200 vs upstream 204
+  (`fetch.test.ts:299`), fixed allow-headers list vs echoed `authorization` (:301),
+  untrusted preflight 405 vs 204-without-ACAO.
+
+### (c) Password verification + collateral readiness fix
+
+Password forwarding itself (r8) works, but the dedicated-spawn readiness probe did not:
+with a password, unauthenticated `GET /api/info` always returns 401, so `response.ok`
+never passed, every password spawn burned the 10s budget, and silently fell back to the
+shared unauthenticated server. Probe now sends `Basic opencode:<password>` and treats a
+bare 401 as ready. Measured on fetch.test (below): auth case 10041ms → 55ms, custom-CORS
+case 10040ms → 54ms, file 27.18s → 7.21s. This also un-breaks `startServer`'s fixed
+`"secret"` spawns (fixture/server.ts, comment updated).
+
+### Before / after counts
+
+| File | Before | After | Note |
+|---|---:|---:|---|
+| flag.test.ts | 4 pass / 1 fail | **5 pass / 0 fail** | only failure was "lets OPENCODE_FLAGS override config" (`:68` `full_codemode` false vs true); now passes both `full_codemode` and `-full_codemode` subcases. Expects 7 → 8. |
+| fetch.test.ts | 5 pass / 9 fail | 5 pass / 9 fail | same 9 tests fail, but auth/CORS cases now run against dedicated servers (see below). Expects 584 → 587, 27.18s → 7.21s. |
+
+fetch.test deltas by case:
+
+- **Auth** ("enforces Basic auth", `fetch.test.ts:209`): before — denied request got 200
+  from shared fallback, failed `:214` (401 expected) after 10041ms. After — denied 401 ✓,
+  authorized 200 ✓, `ServerInfo` decode ✓, fails only `:227` `body.version`:
+  expected `"test-version"`, Rust `"0.1.0"` (Rust gap, out of this brief). **Password
+  forwarding verified working.**
+- **Custom CORS** (`fetch.test.ts:275`): before — 10040ms shared fallback, preflight 405
+  vs 204 at `:299`. After — dedicated with materialized `cors`, preflight 200 vs 204 at
+  `:299` (ACAO itself verified by direct probe above).
+- Other 7 fetch failures unchanged (LocationNotFound/deleted-dir semantics, OpenAI OAuth
+  ports 1455/1457 timeouts, session view/pending parity) — identical assertions before/after.
+
+Regression spot-checks after (not run before this round; known-passing since Round 4/6):
+`skill.test.ts` 1/0, `model.test.ts` 1/0 (both `serveRoutes`), `session-create.test.ts`
+2/0 (`make` shared/dedicated path with explicit `OPENCODE_FLAGS=""`). No leaked listeners
+on 146xx/17431 after any run (`ss` checked).

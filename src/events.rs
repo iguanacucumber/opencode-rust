@@ -1385,3 +1385,224 @@ mod stream_registry_tests {
         assert_eq!(bus.unsubscribe_spaces_for("nope", ["alpha"]), Err("stream_not_found".to_string()));
     }
 }
+
+impl EventBus {
+    /// Number of live receivers on the main channel
+    /// ([`Self::subscribe`]): `tx.receiver_count()`.
+    ///
+    /// Zero on a fresh bus (the channel's initial receiver is dropped
+    /// at construction), incremented per subscription and decremented
+    /// when a receiver is dropped. Clones share one channel, so a
+    /// subscription made through a clone counts here too. This is a
+    /// point-in-time snapshot: a receiver may drop immediately after
+    /// the count is read.
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    /// Number of live receivers on the space channel
+    /// ([`Self::subscribe_space`]): `spaces.receiver_count()`.
+    ///
+    /// The `spaces` sender field and [`SpaceBus`] wrap the same
+    /// channel, so receivers from either spelling count here. Does
+    /// not include main-channel subscribers; see
+    /// [`Self::subscriber_count`].
+    #[must_use]
+    pub fn space_subscriber_count(&self) -> usize {
+        self.spaces.receiver_count()
+    }
+
+    /// Whether the main channel currently has at least one receiver:
+    /// `subscriber_count() > 0`, the guard [`Self::publish_if_subscribed`]
+    /// uses. Space-channel receivers do not count; use
+    /// `space_subscriber_count() > 0` for those.
+    #[must_use]
+    pub fn has_subscribers(&self) -> bool {
+        self.subscriber_count() > 0
+    }
+
+    /// Publish `event` on the main channel only if it currently has
+    /// at least one receiver (see [`Self::has_subscribers`]).
+    ///
+    /// Returns `true` when the event was handed to the broadcast
+    /// channel, `false` when there were no receivers — in which case
+    /// nothing is sent or queued for later subscribers, matching
+    /// [`Self::publish`]'s drop-on-no-subscribers behaviour — or when
+    /// every receiver dropped between the check and the send. Lets
+    /// hot-path publishers skip work (e.g. envelope building) when
+    /// nobody is listening.
+    #[must_use]
+    pub fn publish_if_subscribed(&self, event: Value) -> bool {
+        if !self.has_subscribers() {
+            return false;
+        }
+        self.tx.send(event).is_ok()
+    }
+}
+
+impl SpaceBus {
+    /// Number of live receivers on the space channel:
+    /// `tx.receiver_count()`; see [`EventBus::space_subscriber_count`],
+    /// which reads the same channel through [`EventBus`].
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    /// Whether the space channel currently has at least one receiver:
+    /// `subscriber_count() > 0`, the guard [`Self::publish_if_subscribed`]
+    /// uses.
+    #[must_use]
+    pub fn has_subscribers(&self) -> bool {
+        self.subscriber_count() > 0
+    }
+
+    /// Publish one tagged space `change` (see [`Self::publish_space`])
+    /// only if the space channel currently has at least one receiver.
+    /// Returns `true` when the change was handed to the broadcast
+    /// channel, `false` when there were no receivers — nothing is
+    /// sent or queued then — or when every receiver dropped between
+    /// the check and the send.
+    #[must_use]
+    pub fn publish_if_subscribed(&self, space: &str, change: Value) -> bool {
+        if !self.has_subscribers() {
+            return false;
+        }
+        self.tx.send(tag_space_change(space, change)).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod subscriber_count_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn counts_start_at_zero_and_has_subscribers_is_false() {
+        let bus = EventBus::new();
+        assert_eq!(bus.subscriber_count(), 0);
+        assert_eq!(bus.space_subscriber_count(), 0);
+        assert!(!bus.has_subscribers());
+        assert!(!bus.space_bus.has_subscribers());
+        assert_eq!(bus.space_bus.subscriber_count(), bus.space_subscriber_count());
+    }
+
+    #[test]
+    fn subscriber_count_tracks_subscribe_and_drop_on_main_channel() {
+        let bus = EventBus::new();
+        let _rx1 = bus.subscribe();
+        assert_eq!(bus.subscriber_count(), 1);
+        assert!(bus.has_subscribers());
+        let _rx2 = bus.subscribe();
+        assert_eq!(bus.subscriber_count(), 2);
+        drop(_rx1);
+        assert_eq!(bus.subscriber_count(), 1);
+        assert!(bus.has_subscribers());
+        drop(_rx2);
+        assert_eq!(bus.subscriber_count(), 0);
+        assert!(!bus.has_subscribers());
+    }
+
+    #[test]
+    fn space_subscriber_count_tracks_space_subscriptions_separately() {
+        let bus = EventBus::new();
+        // Main subscription does not count towards the space channel.
+        let _main_rx = bus.subscribe();
+        assert_eq!(bus.subscriber_count(), 1);
+        assert_eq!(bus.space_subscriber_count(), 0);
+
+        // Every spelling shares the one space channel: typed wrapper,
+        // EventBus alias, and the raw `spaces` sender all count.
+        let _space_rx = bus.subscribe_space();
+        let _alias_rx = bus.subscribe_spaces();
+        let _typed_rx = bus.space_bus.subscribe_space();
+        let _raw_rx = bus.spaces.subscribe();
+        assert_eq!(bus.space_subscriber_count(), 4);
+        assert_eq!(bus.space_bus.subscriber_count(), 4);
+        // Space receivers alone do not make the main channel subscribed.
+        drop(_main_rx);
+        assert_eq!(bus.subscriber_count(), 0);
+        assert!(!bus.has_subscribers());
+        assert!(bus.space_bus.has_subscribers());
+
+        drop(_space_rx);
+        drop(_alias_rx);
+        drop(_typed_rx);
+        assert_eq!(bus.space_subscriber_count(), 1);
+        drop(_raw_rx);
+        assert_eq!(bus.space_subscriber_count(), 0);
+        assert!(!bus.space_bus.has_subscribers());
+    }
+
+    #[test]
+    fn subscriber_counts_are_shared_across_clones() {
+        let bus = EventBus::new();
+        let clone = bus.clone();
+        let _rx = clone.subscribe();
+        let _space_rx = clone.subscribe_space();
+        assert_eq!(bus.subscriber_count(), 1);
+        assert_eq!(bus.space_subscriber_count(), 1);
+        assert_eq!(clone.subscriber_count(), 1);
+        drop(_rx);
+        drop(_space_rx);
+        assert_eq!(bus.subscriber_count(), 0);
+        assert_eq!(bus.space_subscriber_count(), 0);
+    }
+
+    #[test]
+    fn publish_if_subscribed_without_receivers_sends_nothing() {
+        let bus = EventBus::new();
+        assert!(!bus.publish_if_subscribed(json!({"type": "session.created"})));
+        // Not queued: a later subscriber sees nothing.
+        let mut rx = bus.subscribe();
+        assert_eq!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+        // With a receiver it publishes and reports success.
+        assert!(bus.publish_if_subscribed(json!({"type": "session.created"})));
+        assert_eq!(
+            rx.try_recv().expect("publish_if_subscribed published"),
+            json!({"type": "session.created"})
+        );
+        // After the last receiver drops it goes back to `false`.
+        drop(rx);
+        assert!(!bus.has_subscribers());
+        assert!(!bus.publish_if_subscribed(json!({"type": "session.deleted"})));
+    }
+
+    #[test]
+    fn publish_if_subscribed_only_reaches_main_channel() {
+        let bus = EventBus::new();
+        let mut space_rx = bus.subscribe_space();
+        // A space-only receiver does not count as a main subscriber.
+        assert!(!bus.publish_if_subscribed(json!({"type": "session.created"})));
+        assert_eq!(space_rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        let mut main_rx = bus.subscribe();
+        assert!(bus.publish_if_subscribed(json!({"type": "session.created"})));
+        assert_eq!(
+            main_rx.try_recv().expect("main publish received"),
+            json!({"type": "session.created"})
+        );
+        assert_eq!(space_rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn space_bus_publish_if_subscribed_tracks_receivers() {
+        let bus = SpaceBus::new();
+        assert_eq!(bus.subscriber_count(), 0);
+        assert!(!bus.publish_if_subscribed("alpha", json!({"key": "k"})));
+        // Not queued for a later subscriber.
+        let mut rx = bus.subscribe_space();
+        assert_eq!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+        assert_eq!(bus.subscriber_count(), 1);
+        assert!(bus.has_subscribers());
+        assert!(bus.publish_if_subscribed("alpha", json!({"key": "k"})));
+        assert_eq!(
+            rx.try_recv().expect("space publish_if_subscribed published"),
+            json!({"space": "alpha", "key": "k"})
+        );
+        drop(rx);
+        assert_eq!(bus.subscriber_count(), 0);
+        assert!(!bus.publish_if_subscribed("alpha", json!({"key": "k2"})));
+    }
+}

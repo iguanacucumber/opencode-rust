@@ -4282,7 +4282,10 @@ mod tests {
         let entries = config_documents_in(&project.display().to_string(), &global);
         let commands = discover_commands_in(&project.display().to_string(), &entries);
         let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(Value::Array(commands), json!([{"name": "init", "description": "guided AGENTS.md setup"}]));
+        assert_eq!(
+            Value::Array(commands),
+            json!([{"name": "init", "description": "guided AGENTS.md setup"}])
+        );
     }
 
     #[test]
@@ -4379,5 +4382,213 @@ mod tests {
         assert_eq!(hello, &json!({"name": "hello", "description": "Say hello"}));
         let hi = command_by_name(&commands, "hi").unwrap_or_else(|| panic!("commands: {commands:?}"));
         assert_eq!(hi, &json!({"name": "hi", "description": "Hi there"}));
+    }
+}
+
+// --- CORS origins from config documents (shim-materialized `cors`) ---
+
+/// String entries of one config `info` value's `cors` array, in order,
+/// duplicates dropped (first occurrence wins). A missing/non-array `cors`,
+/// or a non-object `info`, yields an empty list. Pure; no I/O.
+///
+/// Upstream has no config-file `cors` key: `CorsOptions.cors` is a server
+/// option (`packages/server/src/cors.ts`, `ServerOptions` in
+/// `packages/server/src/options.ts`), not a `Config.Info` field. This Rust
+/// port's shim materializes that server option into the dedicated
+/// directory's `opencode.json` (`{"cors":[...]}`) so the middleware in
+/// `src/main.rs` can read it as config; this helper is the document-side
+/// counterpart of that materialization.
+pub fn config_cors_in(info: &Value) -> Vec<String> {
+    let Some(list) = info.as_object().and_then(|map| map.get("cors")).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for origin in list.iter().filter_map(Value::as_str) {
+        if seen.insert(origin) {
+            out.push(origin.to_string());
+        }
+    }
+    out
+}
+
+fn push_cors_origins(out: &mut Vec<String>, seen: &mut HashSet<String>, origins: Vec<String>) {
+    for origin in origins {
+        if seen.insert(origin.clone()) {
+            out.push(origin);
+        }
+    }
+}
+
+/// Merge [`config_cors_in`] over document `entries` (in [`config_documents`]
+/// order, lowest to highest precedence): later documents *extend* earlier
+/// ones (union), duplicates keep their first occurrence, and
+/// `{type:"directory"}` entries never contribute.
+///
+/// [`normalize_config`] drops the non-canonical `cors` key (see
+/// [`config_cors_in`]), so a document `info` normally has no `cors` at all;
+/// when the key is absent *and* the entry carries a `path`, the listed file
+/// is re-read raw (JSONC-stripped) and its `cors` recovered. An `info` that
+/// does carry `cors` (e.g. if normalization ever preserves it) always wins,
+/// so nothing is ever counted twice.
+fn cors_origins_in_entries(entries: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in entries {
+        if cfg_str(entry, "type") != Some("document") {
+            continue;
+        }
+        let Some(info) = entry.get("info") else {
+            continue;
+        };
+        let mut origins = config_cors_in(info);
+        let info_has_cors = info.as_object().is_some_and(|map| map.contains_key("cors"));
+        if !info_has_cors {
+            if let Some(path) = cfg_str(entry, "path") {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&strip_jsonc(&text)) {
+                        origins = config_cors_in(&parsed);
+                    }
+                }
+            }
+        }
+        push_cors_origins(&mut out, &mut seen, origins);
+    }
+    out
+}
+
+fn cors_origins_in(directory: &str, global_dir: &Path) -> Vec<String> {
+    cors_origins_in_entries(&config_documents_in(directory, global_dir))
+}
+
+/// CORS origins for `directory`, merged over every config document
+/// [`config_documents`] emits for it (global, then ancestors, then
+/// `.opencode`): later documents extend earlier ones, strings only,
+/// duplicates dropped keeping first occurrence. See [`config_cors_in`] for
+/// why a `cors` key exists in a config file at all (upstream puts it on
+/// server options; the shim materializes it into config), and for the
+/// raw-file fallback that recovers it past [`normalize_config`].
+///
+/// Difference from the live middleware path: `src/main.rs`
+/// (`cors_and_site_middleware`) reads `load(directory).raw["cors"]` per
+/// request, where [`load`]'s `merge` *replaces* a non-object value
+/// wholesale — so only the highest-precedence document's `cors` array
+/// survives there, the global config directory is not consulted, and no
+/// cross-document union happens. This helper is the union counterpart; its
+/// result is a superset of the middleware's whenever more than one document
+/// sets `cors`.
+pub fn cors_origins(directory: &str) -> Vec<String> {
+    cors_origins_in_entries(&config_documents(directory))
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+
+    fn cors_temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("opencode-rust-cors-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn cors_write_at(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn config_cors_in_strings_only_dedupes_preserving_order() {
+        let info = json!({
+            "cors": ["https://b.example", "https://a.example", 42, true, null, ["https://nested.example"], {"h": 1}, "https://b.example", ""]
+        });
+        assert_eq!(config_cors_in(&info), vec!["https://b.example", "https://a.example", ""]);
+    }
+
+    #[test]
+    fn config_cors_in_missing_or_non_array_is_empty() {
+        assert!(config_cors_in(&json!({})).is_empty());
+        assert!(config_cors_in(&json!({"cors": "https://a.example"})).is_empty());
+        assert!(config_cors_in(&json!({"cors": null})).is_empty());
+        assert!(config_cors_in(&json!([])).is_empty());
+        assert!(config_cors_in(&json!("https://a.example")).is_empty());
+        assert!(config_cors_in(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn cors_origins_in_entries_uses_info_and_skips_directory_entries() {
+        let entries = vec![
+            json!({"type": "directory", "path": "/x", "info": {"cors": ["https://ignored.example"]}}),
+            json!({"type": "document", "path": "/nonexistent-cors-test/opencode.json", "info": {"cors": ["https://info.example", 7, "https://info.example"]}}),
+            json!({"type": "document", "info": {"cors": "bad"}}),
+            json!({"type": "document", "path": "/nonexistent-cors-test/opencode.json", "info": {}}),
+        ];
+        assert_eq!(cors_origins_in_entries(&entries), vec!["https://info.example"]);
+    }
+
+    #[test]
+    fn cors_origins_in_extends_global_root_and_opencode_documents() {
+        let base = cors_temp_root("merge");
+        let global = base.join("global");
+        let project = base.join("project");
+        // JSONC comment in the global file: the raw fallback must strip it.
+        cors_write_at(
+            &global.join("opencode.json"),
+            "// shim-materialized server cors\n{\"cors\":[\"https://global.example\",\"https://shared.example\",123]}",
+        );
+        cors_write_at(
+            &project.join("opencode.json"),
+            r#"{"cors":["https://shared.example","https://root.example"]}"#,
+        );
+        cors_write_at(
+            &project.join(".opencode/opencode.json"),
+            r#"{"cors":["https://inner.example","https://global.example"]}"#,
+        );
+        let origins = cors_origins_in(&project.display().to_string(), &global);
+        let _ = std::fs::remove_dir_all(&base);
+        // Later documents extend (never replace); first occurrence wins.
+        assert_eq!(
+            origins,
+            vec![
+                "https://global.example",
+                "https://shared.example",
+                "https://root.example",
+                "https://inner.example"
+            ]
+        );
+    }
+
+    #[test]
+    fn cors_origins_in_empty_when_no_document_sets_cors() {
+        let base = cors_temp_root("empty");
+        let global = base.join("global");
+        let project = base.join("project");
+        std::fs::create_dir_all(&global).unwrap();
+        cors_write_at(&project.join("opencode.json"), r#"{"theme":"dark"}"#);
+        // A bare `.opencode` dir contributes only a directory entry.
+        std::fs::create_dir_all(project.join(".opencode")).unwrap();
+        let origins = cors_origins_in(&project.display().to_string(), &global);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(origins.is_empty(), "origins: {origins:?}");
+    }
+
+    #[test]
+    fn cors_origins_pub_reads_project_documents() {
+        let project = cors_temp_root("pub");
+        cors_write_at(
+            &project.join("opencode.json"),
+            r#"{"cors":["https://first.example","https://second.example"]}"#,
+        );
+        let origins = cors_origins(&project.display().to_string());
+        let _ = std::fs::remove_dir_all(&project);
+        // The public entry point resolves the global dir via the shim
+        // heuristic, which may prepend another temp global's origins;
+        // assert membership and relative order, not exact equality.
+        let first = origins.iter().position(|o| o == "https://first.example");
+        let second = origins.iter().position(|o| o == "https://second.example");
+        assert!(matches!((first, second), (Some(a), Some(b)) if a < b), "origins: {origins:?}");
     }
 }

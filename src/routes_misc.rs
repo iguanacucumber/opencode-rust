@@ -103,6 +103,9 @@ static HEAP_LOCK: Mutex<()> = Mutex::new(());
 struct BlobEntry {
     info: Value,
     bytes: Vec<u8>,
+    /// `crate::storage::sha256_hex(bytes)`; keys the durable byte row in
+    /// `Db` (`blobs` table). Not emitted in `info` (wire shape unchanged).
+    hash: String,
 }
 static BLOBS: Mutex<Vec<BlobEntry>> = Mutex::new(Vec::new());
 
@@ -1287,14 +1290,25 @@ async fn permission_create(Path(session_id): Path<String>, body: axum::body::Byt
     Json(json!({"data": {"id": id, "effect": effect}})).into_response()
 }
 
-async fn permission_list_for_session(Path(session_id): Path<String>) -> Json<Value> {
+async fn permission_list_for_session(
+    State(s): State<crate::AppState>,
+    Path(session_id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) { return g; }
+    if !s.engine.exists(&session_id) {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &session_id))).into_response();
+    }
     let guard = lock_permission_requests();
     let data: Vec<Value> = guard
         .iter()
         .filter(|e| e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str()))
         .cloned()
         .collect();
-    Json(json!({"data": data}))
+    Json(json!({"data": data})).into_response()
 }
 
 async fn permission_get(Path((session_id, request_id)): Path<(String, String)>) -> impl IntoResponse {
@@ -4487,6 +4501,27 @@ fn blob_info_of(entry: &BlobEntry) -> Value {
     entry.info.clone()
 }
 
+fn blob_entry_hash(entry: &BlobEntry) -> String {
+    if entry.hash.is_empty() {
+        crate::storage::sha256_hex(&entry.bytes)
+    } else {
+        entry.hash.clone()
+    }
+}
+
+/// `Blob.Info.type` from the final mime prefix (docs/r8-media-notes.md §3.2).
+fn blob_type_for_mime(mime: &str) -> String {
+    if mime.starts_with("image/") {
+        "image".to_string()
+    } else if mime.starts_with("video/") {
+        "video".to_string()
+    } else if mime.starts_with("audio/") {
+        "audio".to_string()
+    } else {
+        "file".to_string()
+    }
+}
+
 fn detect_blob_type(bytes: &[u8], name: Option<&str>) -> (String, String) {
     if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
         return ("video".to_string(), "video/mp4".to_string());
@@ -4575,6 +4610,7 @@ async fn blob_list(Query(q): Query<HashMap<String, String>>) -> impl IntoRespons
 async fn blob_create(
     State(s): State<crate::AppState>,
     Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     if let Some(sid) = q.get("sessionID") {
@@ -4592,11 +4628,57 @@ async fn blob_create(
     }
     let bytes = body.to_vec();
     let name = q.get("name").cloned();
-    let (btype, mime) = detect_blob_type(&bytes, name.as_deref());
+    let (mut btype, mut mime) = detect_blob_type(&bytes, name.as_deref());
+    // Sniff/extension detection wins; only its octet-stream fallback defers
+    // to the claimed Content-Type header (docs/r8-media-notes.md §4 create:
+    // sniffed ?? header ?? octet-stream), preserving existing wire shapes.
+    if mime == "application/octet-stream" {
+        if let Some(claimed) = header_str(&headers, "content-type") {
+            let claimed = claimed.trim().to_owned();
+            if !claimed.is_empty() {
+                mime = claimed;
+                btype = blob_type_for_mime(&mime);
+            }
+        }
+    }
+    // Bytes go to the durable content-addressed store so
+    // `GET /api/experimental/media/{hash}` works, and a catalog row mirrors
+    // id/hash/mime/size via `Db::put_catalog`. The catalog row shape
+    // (`{id,hash,mime,size,time.created,metadata?}`) cannot carry
+    // name/sessionID/type/updated, so the in-memory entry below remains
+    // the wire source for the unchanged `Blob.Info` shape. `put_blob` is
+    // INSERT OR REPLACE — skip when present to keep the first row's
+    // mime/created (upstream media `save()` is do-nothing-on-conflict).
+    let hash = crate::storage::sha256_hex(&bytes);
+    if !matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) {
+        if let Err(e) = s.engine.db.put_blob(&hash, &bytes, &mime) {
+            return err_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::types::err_body(
+                    "ServiceUnavailableError",
+                    &format!("Blob storage unavailable: {e}"),
+                    vec![("service", json!("blob"))],
+                ),
+            )
+            .into_response();
+        }
+    }
+    let blob_id = make_blob_id();
+    if let Err(e) = s.engine.db.put_catalog(&blob_id, &hash, &mime, bytes.len() as i64, None) {
+        return err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                &format!("Blob storage unavailable: {e}"),
+                vec![("service", json!("blob"))],
+            ),
+        )
+        .into_response();
+    }
     let now = crate::types::now_ms();
     let mut info = json!({
         "type": btype,
-        "id": make_blob_id(),
+        "id": blob_id,
         "mime": mime,
         "bytes": bytes.len(),
         "time": {"created": now, "updated": now},
@@ -4610,7 +4692,7 @@ async fn blob_create(
         }
     }
     let data = info.clone();
-    lock_blobs().push(BlobEntry { info, bytes });
+    lock_blobs().push(BlobEntry { info, bytes, hash });
     Json(json!({"data": data})).into_response()
 }
 
@@ -4628,7 +4710,7 @@ async fn blob_get(Path(id): Path<String>) -> impl IntoResponse {
     }
 }
 
-async fn blob_patch(Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn blob_patch(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
@@ -4678,18 +4760,69 @@ async fn blob_patch(Path(id): Path<String>, body: axum::body::Bytes) -> impl Int
         }
         obj.insert("time".to_string(), json!({"created": created, "updated": crate::types::now_ms()}));
     }
-    Json(json!({"data": blob_info_of(entry)})).into_response()
+    let info = blob_info_of(entry);
+    drop(guard);
+    if let Some(meta_patch) = parsed.get("metadata") {
+        let _ = s.engine.db.patch_catalog(&id, Some(meta_patch));
+    }
+    Json(json!({"data": info})).into_response()
 }
 
-async fn blob_delete(Path(id): Path<String>) -> impl IntoResponse {
+async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
-    let mut guard = lock_blobs();
-    let before = guard.len();
-    guard.retain(|e| e.info.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
-    if guard.len() == before {
-        return blob_not_found(&id).into_response();
+    // Remove the in-memory wire-catalog entry; when absent there (e.g.
+    // created before a restart), fall back to the durable catalog row for
+    // existence/hash. Both missing -> 404 as before.
+    let (hash, in_memory_remaining) = {
+        let mut guard = lock_blobs();
+        match guard
+            .iter()
+            .position(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+        {
+            Some(pos) => {
+                let removed = guard.remove(pos);
+                let hash = blob_entry_hash(&removed);
+                let remaining = guard.iter().any(|e| blob_entry_hash(e) == hash);
+                (Some(hash), remaining)
+            }
+            None => (None, false),
+        }
+    };
+    let hash = match hash {
+        Some(hash) => hash,
+        None => match s.engine.db.get_catalog(&id) {
+            Ok(Some(row)) => row.get("hash").and_then(|v| v.as_str()).map(str::to_owned).unwrap_or_default(),
+            _ => return blob_not_found(&id).into_response(),
+        },
+    };
+    // `Db::delete_catalog` is refcount-aware over catalog rows sharing the
+    // hash plus `blob_refs` (keyed by catalog blob_id): `Some(hash)` iff
+    // nothing references the bytes anymore. Its `None` also covers a
+    // missing Db row (in-memory-only entry), so in that case drop the
+    // bytes only when no in-memory entry and no Db catalog row names it.
+    // `delete_catalog` clears refs keyed by this id, so capture the
+    // refcount first: bytes survive while any ref names this blob.
+    let refs_before = s.engine.db.refcount(&id).unwrap_or(0);
+    match s.engine.db.delete_catalog(&id) {
+        Ok(Some(db_hash)) => {
+            if refs_before == 0 {
+                let _ = s.engine.db.delete_blob(&db_hash);
+            }
+        }
+        Ok(None) => {
+            let db_still_named = s
+                .engine
+                .db
+                .list_catalog()
+                .map(|rows| rows.iter().any(|r| r.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str())))
+                .unwrap_or(false);
+            if refs_before == 0 && !in_memory_remaining && !db_still_named {
+                let _ = s.engine.db.delete_blob(&hash);
+            }
+        }
+        Err(_) => {}
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -4771,23 +4904,66 @@ async fn blob_content(headers: HeaderMap, Path(id): Path<String>) -> impl IntoRe
     bytes_response(StatusCode::OK, hs, bytes)
 }
 
-async fn media_get(Path(hash): Path<String>) -> impl IntoResponse {
+async fn media_get(State(s): State<crate::AppState>, headers: HeaderMap, Path(hash): Path<String>) -> impl IntoResponse {
     let valid = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
     if !valid {
         return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid media hash")).into_response();
     }
-    // The Rust blob store is not keyed by content hash and media rows are
-    // only reachable via upstream DB seeding (class C): absent or
-    // unreferenced hashes are both 404 with the upstream shape.
-    err_status(
-        StatusCode::NOT_FOUND,
-        crate::types::err_body(
-            "FileNotFoundError",
-            &format!("Media blob not found: {hash}"),
-            vec![("path", json!(format!("/api/experimental/media/{hash}")))],
+    // Serve from the durable content-addressed byte store (`Db` blobs,
+    // written by `blob_create`). Deviation from docs/r8-media-notes.md §4:
+    // upstream also requires a referenced (`blob_refs`) row, but that
+    // table is keyed by catalog blob_id (`Db::add_ref`, no caller wired
+    // into message paths yet) and this slice's contract is
+    // stored-bytes-serve; missing stays 404 below.
+    let found = match s.engine.db.get_blob(&hash) {
+        Ok(found) => found,
+        Err(e) => {
+            return err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("UnknownError", &e.to_string(), Vec::new()),
+            )
+            .into_response();
+        }
+    };
+    let Some((bytes, stored_mime)) = found else {
+        return err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "FileNotFoundError",
+                &format!("Media blob not found: {hash}"),
+                vec![("path", json!(format!("/api/experimental/media/{hash}")))],
+            ),
+        )
+        .into_response();
+    };
+    // Inline only raster images; every other stored mime is octet-stream
+    // (docs/r8-media-notes.md §4 media.get).
+    let mime_core = stored_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let content_type = match mime_core.as_str() {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => mime_core,
+        _ => "application/octet-stream".to_string(),
+    };
+    let etag = format!("\"{hash}\"");
+    let hs: Vec<(String, String)> = vec![
+        ("content-type".to_string(), content_type),
+        ("etag".to_string(), etag.clone()),
+        ("content-disposition".to_string(), "attachment".to_string()),
+        ("cache-control".to_string(), "private, max-age=31536000, immutable".to_string()),
+        (
+            "content-security-policy".to_string(),
+            "default-src 'none'; img-src 'self'; media-src 'self'; sandbox".to_string(),
         ),
-    )
-    .into_response()
+        ("referrer-policy".to_string(), "no-referrer".to_string()),
+        ("x-content-type-options".to_string(), "nosniff".to_string()),
+    ];
+    if let Some(inm) = header_str(&headers, "if-none-match") {
+        if inm.split(',').any(|tag| tag.trim() == "*" || strip_weak(tag) == strip_weak(&etag)) {
+            return bytes_response(StatusCode::NOT_MODIFIED, hs, Vec::new());
+        }
+    }
+    let mut hs = hs;
+    hs.push(("content-length".to_string(), bytes.len().to_string()));
+    bytes_response(StatusCode::OK, hs, bytes)
 }
 
 // --- pty / shell shape stubs ---
@@ -4856,7 +5032,9 @@ async fn pty_connect(
     use axum::extract::FromRequestParts;
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     // Ticket required + consumed BEFORE upgrade/existence: bad/absent -> 403.
-    let ticket_ok = crate::query_one(&pairs, "ticket").map(|t| s.pty_tickets.consume(&t, &id)).unwrap_or(false);
+    let ticket_ok = crate::query_one(&pairs, "ticket")
+        .map(|t| s.pty_tickets.consume(&t, &id))
+        .unwrap_or(false);
     if !ticket_ok {
         return err_status(
             StatusCode::FORBIDDEN,
@@ -4876,7 +5054,9 @@ async fn pty_connect(
     let cwd = handle.cwd.clone();
     let (mut parts, _body) = req.into_parts();
     match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-        Ok(ws) => ws.on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd)).into_response(),
+        Ok(ws) => ws
+            .on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd))
+            .into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -5321,6 +5501,10 @@ fn known_integration(id: &str) -> Option<(&'static str, Value)> {
             "OpenCode",
             json!([{"id": "oauth", "type": "oauth", "label": "Sign in to OpenCode"}, {"type": "key"}]),
         )),
+        "openai" => Some((
+            "OpenAI",
+            json!([{"id": "chatgpt-browser", "type": "oauth", "label": "Sign in with ChatGPT"}, {"type": "key"}]),
+        )),
         _ => None,
     }
 }
@@ -5405,8 +5589,10 @@ async fn integration_list(
 ) -> impl IntoResponse {
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
-    if let Some(g) = crate::loc_gate(&dir) { return g; }
-    let data: Vec<Value> = ["openrouter", "opencode"]
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    let data: Vec<Value> = ["openrouter", "opencode", "openai"]
         .iter()
         .filter_map(|id| integration_info(&dir, id))
         .collect();
@@ -5421,7 +5607,9 @@ async fn integration_get(
 ) -> impl IntoResponse {
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
-    if let Some(g) = crate::loc_gate(&dir) { return g; }
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
     match integration_info(&dir, &id) {
         Some(info) => Json(located(&dir, info)).into_response(),
         None => integration_not_found(&id),
@@ -6547,7 +6735,8 @@ struct MachineRecord {
 }
 
 static MACHINES: Mutex<Vec<MachineRecord>> = Mutex::new(Vec::new());
-static MACHINE_FILE_TICKETS: std::sync::LazyLock<Mutex<HashMap<String, (String, i64)>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static MACHINE_FILE_TICKETS: std::sync::LazyLock<Mutex<HashMap<String, (String, i64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn lock_machines() -> MutexGuard<'static, Vec<MachineRecord>> {
     MACHINES.lock().unwrap_or_else(|e| e.into_inner())
@@ -7453,7 +7642,15 @@ async fn space_sync(State(s): State<crate::AppState>, body: axum::body::Bytes) -
         let mut seen = std::collections::HashSet::new();
         for r in &reqs {
             if !seen.insert(r.space.clone()) {
-                return (StatusCode::BAD_REQUEST, Json(crate::types::err_body("InvalidRequestError", "duplicate space in sync request", vec![("field", json!("spaces"))]))).into_response();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(crate::types::err_body(
+                        "InvalidRequestError",
+                        "duplicate space in sync request",
+                        vec![("field", json!("spaces"))],
+                    )),
+                )
+                    .into_response();
             }
         }
     }
@@ -8338,7 +8535,6 @@ async fn client_mcp_token(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!({"ticket": ticket, "expires_in": 300})))
 }
 
-
 async fn client_mcp_attach(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
@@ -8346,15 +8542,23 @@ async fn client_mcp_attach(
 ) -> impl IntoResponse {
     use axum::extract::FromRequestParts;
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    let ticket_ok = crate::query_one(&pairs, "ticket").map(|t| s.pty_tickets.consume(&t, "client-mcp")).unwrap_or(false);
+    let ticket_ok = crate::query_one(&pairs, "ticket")
+        .map(|t| s.pty_tickets.consume(&t, "client-mcp"))
+        .unwrap_or(false);
     if !ticket_ok {
-        return (StatusCode::FORBIDDEN, Json(crate::types::err_body("ForbiddenError", "Invalid client MCP ticket", Vec::new()))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(crate::types::err_body("ForbiddenError", "Invalid client MCP ticket", Vec::new())),
+        )
+            .into_response();
     }
     let cmd = vec!["/bin/bash".to_string()];
     let cwd = std::path::PathBuf::from(&s.directory);
     let (mut parts, _body) = req.into_parts();
     match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-        Ok(ws) => ws.on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd)).into_response(),
+        Ok(ws) => ws
+            .on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd))
+            .into_response(),
         Err(e) => e.into_response(),
     }
 }

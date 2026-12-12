@@ -36,6 +36,13 @@
 //! delta page (`entries` + `deleted` keys, per `SpacePage::to_value`
 //! in `src/space.rs`); garbage cursor `"x.y"` -> 200 snapshot (not an
 //! error); unknown space -> 200 empty snapshot at revision 0.
+//!
+//! Round 9 active media/blob slices (no `#[ignore]`, expected red
+//! until subagents 2/3 land DB-backed blob/media + prompt file
+//! attachments): blob create -> content round-trip (`"hello-media"`),
+//! prompt `files` attachment -> user message content carries a
+//! 64-hex media hash, media GET by sha256(`"hello"`) seeded via a
+//! blob POST -> 200 `"hello"`.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -963,6 +970,160 @@ fn space_sync_unknown_space_returns_empty_snapshot_revision_0() {
     assert_contains(&resp.body, "\"entries\":[]", "unknown-space snapshot has no entries");
     let cursor = field_str(&resp.body, "\"cursor\":\"");
     assert!(!cursor.is_empty(), "unknown-space snapshot cursor non-empty");
+}
+
+// ================= Round 9 ACTIVE media/blob (expected red) ==========
+//
+// Current handlers (read before writing): `blob_create`
+// (`src/routes_misc.rs`) checks `sessionID` when present, stores the
+// raw body in-memory, and returns `{"data": info}` (no location
+// wrapper) with `id` = `blob_...`; its mime sniffing ignores the
+// request content-type, so content-type is not pinned below.
+// `media_get` is an unconditional 404 today (blob store not keyed by
+// content hash), and `session_prompt` (`src/main.rs`) enqueues only
+// `{"text": ...}` — prompt `files` are ignored. Tests 2/3 are
+// therefore expected red until subagents 2/3 land the DB-backed
+// blob/media store and prompt file attachments; test 1 pins the
+// blob round-trip shape the DB-backed rewrite must preserve.
+
+/// sha256(`"hello"`) — media hash for the seeded `"hello"` bytes.
+const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+/// First run of exactly 64 hex digits (bounded by non-hex or edges).
+fn find_hex64(body: &str) -> Option<String> {
+    let bytes = body.as_bytes();
+    if bytes.len() < 64 {
+        return None;
+    }
+    for start in 0..=bytes.len() - 64 {
+        if start > 0 && bytes[start - 1].is_ascii_hexdigit() {
+            continue;
+        }
+        if start + 64 < bytes.len() && bytes[start + 64].is_ascii_hexdigit() {
+            continue;
+        }
+        if bytes[start..start + 64].iter().all(|b| b.is_ascii_hexdigit()) {
+            return Some(body[start..start + 64].to_string());
+        }
+    }
+    None
+}
+
+/// Poll `GET /api/session/{id}/message` until the (stringified) body
+/// contains a 64-hex substring or `timeout` elapses.
+fn poll_messages_hex64(port: u16, session_id: &str, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let resp = http_request(port, "GET", &format!("/api/session/{session_id}/message"), None);
+        if resp.status == 200 {
+            if let Some(hash) = find_hex64(&resp.body) {
+                return Some(hash);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn post_blob_raw(port: u16, session_id: &str, raw: &str, content_type: &str) -> Response {
+    http_request_with_headers(
+        port,
+        "POST",
+        &format!("/api/experimental/blob?sessionID={session_id}"),
+        Some(raw),
+        &[("Content-Type", content_type)],
+    )
+}
+
+/// Prompt with one inline `text/plain` file whose base64 data is
+/// `"hello"` (`aGVsbG8=`).
+fn post_prompt_hello_file(port: u16, session_id: &str) -> Response {
+    post_json(
+        port,
+        &format!("/api/session/{session_id}/prompt"),
+        r#"{"text":"look","files":[{"mime":"text/plain","data":"aGVsbG8="}]}"#,
+    )
+}
+
+/// ACTIVE Round 9. Blob round-trip: POST raw `"hello-media"` with
+/// `sessionID` of a created session -> 200 `{data:{id:"blob_..."}}`,
+/// then GET `blob/{id}/content` -> 200 with the exact bytes.
+#[test]
+fn blob_create_hello_media_then_content_roundtrip_200() {
+    let server = start_server();
+    let session_id = create_session(server.port);
+
+    let created = post_blob_raw(server.port, &session_id, "hello-media", "text/plain");
+    assert_eq!(created.status, 200, "blob create body: {}", created.body);
+    assert_contains(&created.body, "\"data\":{", "blob create data wrapper");
+    let blob_id = field_str(&created.body, "\"id\":\"");
+    assert!(blob_id.starts_with("blob_"), "blob id prefix blob_, got {blob_id}");
+    assert_contains(
+        &created.body,
+        &format!("\"sessionID\":\"{session_id}\""),
+        "blob create echoes sessionID",
+    );
+
+    let content = http_request(server.port, "GET", &format!("/api/experimental/blob/{blob_id}/content"), None);
+    assert_eq!(content.status, 200, "blob content body: {}", content.body);
+    assert_eq!(content.body, "hello-media", "blob content bytes round-trip");
+}
+
+/// ACTIVE Round 9 (expected red until prompt `files` attachments land
+/// in `session_prompt`). Prompt `{text:"look", files:[{mime,data}]}`
+/// with base64 `"hello"` -> 200; following via the messages list, the
+/// user content (stringified) contains a 64-hex media hash. Tolerant
+/// by design: any 64-hex substring qualifies, not a pinned hash.
+#[test]
+fn prompt_files_attachment_user_message_contains_media_hash_64hex() {
+    let server = start_server();
+    let session_id = create_session(server.port);
+
+    let prompt = post_prompt_hello_file(server.port, &session_id);
+    assert_eq!(prompt.status, 200, "prompt with files body: {}", prompt.body);
+
+    let hash = match poll_messages_hex64(server.port, &session_id, Duration::from_secs(3)) {
+        Some(hash) => hash,
+        None => {
+            let last = http_request(server.port, "GET", &format!("/api/session/{session_id}/message"), None);
+            panic!(
+                "no 64-hex media hash in messages list within 3s; last status {} body: {}",
+                last.status, last.body
+            );
+        }
+    };
+    assert_eq!(hash.len(), 64, "media hash length 64, got {hash}");
+    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "media hash is hex, got {hash}");
+}
+
+/// ACTIVE Round 9 (expected red until media reads the DB-backed blob
+/// store). Seed `"hello"` via blob POST (content hash
+/// sha256(`"hello"`)), prompt the same bytes as a file attachment as
+/// an additional reference for referenced-only serving, then
+/// GET `/api/experimental/media/{sha256}` -> 200 with body `"hello"`.
+#[test]
+fn media_get_seeded_hello_blob_by_sha256_hash_200_hello() {
+    let server = start_server();
+    let session_id = create_session(server.port);
+
+    let created = post_blob_raw(server.port, &session_id, "hello", "text/plain");
+    assert_eq!(created.status, 200, "blob seed body: {}", created.body);
+    assert_contains(&created.body, "\"data\":{", "blob seed data wrapper");
+    let blob_id = field_str(&created.body, "\"id\":\"");
+    assert!(blob_id.starts_with("blob_"), "blob seed id prefix blob_, got {blob_id}");
+
+    // Best-effort prompt reference (its status/hash are pinned by
+    // `prompt_files_attachment_user_message_contains_media_hash_64hex`
+    // above); the poll only waits for the reference to materialize —
+    // the media GET below is the assertion.
+    let _prompt = post_prompt_hello_file(server.port, &session_id);
+    let _ = poll_messages_hex64(server.port, &session_id, Duration::from_secs(2));
+
+    let resp = http_request(server.port, "GET", &format!("/api/experimental/media/{HELLO_SHA256}"), None);
+    assert_eq!(resp.status, 200, "media get by sha256(hello) body: {}", resp.body);
+    assert_eq!(resp.body, "hello", "media get bytes are the seeded hello");
 }
 
 // ================= Class B: pending (ignored) =================

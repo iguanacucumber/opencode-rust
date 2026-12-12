@@ -93,6 +93,17 @@ fn spawn_server(serve: PathBuf, cleanup: PathBuf) -> Server {
     server
 }
 
+/// Variant spawn helper mirroring `spawn_with_dir` in
+/// `tests/official_mcp.rs`: writes `opencode_json` as
+/// `<root>/opencode.json` before spawning with `root` as both the server
+/// directory (`OPENCODE_RUST_DIRECTORY`) and cleanup root, so
+/// `config::load(directory)` (whose `.raw` the CORS middleware reads per
+/// request) sees the fixture config.
+fn spawn_with_config_json(root: PathBuf, opencode_json: &str) -> Server {
+    write_file(&root.join("opencode.json"), opencode_json);
+    spawn_server(root.clone(), root)
+}
+
 impl Server {
     fn wait_until_ready(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1192,4 +1203,41 @@ fn flag_get_shape() {
     assert_contains(&body, "\"location\":{", "flag_get_shape");
     assert_contains(&body, &root.display().to_string(), "flag_get_shape location directory");
     assert_contains(&body, "\"data\":{", "flag_get_shape data object");
+}
+
+// Configured CORS origins (`cors` in opencode.json, read per request by the
+// main CORS middleware from `load().raw.cors`): a preflight from the
+// configured origin echoes it in `access-control-allow-origin`; a
+// preflight from an unconfigured origin gets no ACAO header.
+#[test]
+fn config_cors_preflight_echoes_configured_origin_only() {
+    let root = temp_root("cors");
+    let server = spawn_with_config_json(root.clone(), r#"{"cors":["https://app.example.com"]}"#);
+
+    let (status, headers, body) = http_request_full(
+        "OPTIONS",
+        server.port,
+        "/api/info",
+        &[("Origin", "https://app.example.com"), ("Access-Control-Request-Method", "GET")],
+        None,
+    );
+    assert_eq!(status, 204, "OPTIONS /api/info configured preflight body: {body}");
+    assert_eq!(
+        header_value(&headers, "access-control-allow-origin").as_deref(),
+        Some("https://app.example.com"),
+        "configured preflight headers: {headers}"
+    );
+
+    let (status, headers, body) = http_request_full(
+        "OPTIONS",
+        server.port,
+        "/api/info",
+        &[("Origin", "https://evil.example.com"), ("Access-Control-Request-Method", "GET")],
+        None,
+    );
+    assert_eq!(
+        header_value(&headers, "access-control-allow-origin"),
+        None,
+        "unconfigured preflight must get no ACAO (status {status}): {headers} body: {body}"
+    );
 }

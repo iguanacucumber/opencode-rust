@@ -12,8 +12,10 @@
 //! `src/routes_misc.rs` (pty/shell/vcs/worktree stubs): the upstream cases
 //! often expect a real git repo, a live websocket, or ticket lifecycle
 //! enforcement that the stubs do not implement yet. Those divergences are
-//! called out inline and the cases that need a websocket / handoff daemon
-//! are `#[ignore]`d below, citing the upstream file and case.
+//! called out inline and the advanced cases that need a websocket /
+//! handoff daemon are `#[ignore]`d below, citing the upstream file and
+//! case; the basic connect + echo round-trip is active via the minimal
+//! std-only WebSocket client in the round-9 section below.
 //!
 //! Port 14218 is reserved for this binary (see conformance.rs: 14199).
 
@@ -569,12 +571,14 @@ fn pty_connect_token_shape() {
 // The connect ticket itself is presented as the `?ticket=` query param
 // (the spec transport, and what `persistent_connect` reads) — the
 // `x-opencode-ticket` header carries the mint guard value `1`, not the
-// ticket, so no header-as-ticket acceptance is asserted. The std helper
-// sends no `Sec-WebSocket-*` upgrade headers and `parse_response`
-// expects a framed HTTP reply, so a real 101 upgrade is impossible here:
-// a ticket that passes the gate must surface as != 403 (likely a 400 or
-// 426 upgrade rejection, or 404 when existence is checked pre-upgrade
-// against an id the hub does not hold).
+// ticket, so no header-as-ticket acceptance is asserted. The plain HTTP
+// helper sends no `Sec-WebSocket-*` upgrade headers and
+// `parse_response` expects a framed HTTP reply, so a real 101 upgrade
+// cannot be asserted with it: a ticket that passes the gate must
+// surface as != 403 (likely a 400 or 426 upgrade rejection, or 404
+// when existence is checked pre-upgrade against an id the hub does not
+// hold). The real 101 upgrade is asserted by the round-9
+// `ws_connect` tests below.
 
 fn create_ordinary_pty(port: u16, dir: &str) -> String {
     let create = format!("{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"sleep 30\"],\"cwd\":\"{dir}\",\"title\":\"term\"}}");
@@ -1123,6 +1127,217 @@ fn shell_routes_shapes() {
 
     let (status, body) = http_delete(server.port, &path);
     assert_eq!(status, 204, "DELETE {path} body: {body}");
+}
+
+// --- Minimal WebSocket client + ordinary PTY connect/echo (round 9, active) ---
+//
+// Std-only WS client over `TcpStream` for `/api/pty/{id}/connect`
+// (`pty_ws::ws_handler` spawns a fresh child per connection from the
+// hub handle's cmd/cwd and forwards text/binary frames to its stdin,
+// stdout/stderr chunks back as text/binary frames). The advanced
+// pty-socket / pty-transport cases stay `#[ignore]`d below; only the
+// basic upgrade and echo round-trip are active here.
+
+/// Fixed `Sec-WebSocket-Key` (RFC 6455 example nonce) and masking key:
+/// deterministic, so frames are reproducible and no RNG is needed.
+const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+const WS_MASK: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+
+/// HTTP Upgrade handshake for `path` (e.g.
+/// `/api/pty/{id}/connect?ticket=...`): sends `Upgrade: websocket`,
+/// `Connection: Upgrade`, the fixed `Sec-WebSocket-Key`, and
+/// `Sec-WebSocket-Version: 13`, plus any extra `headers` lines (each
+/// without trailing CRLF). Reads byte-by-byte until `\r\n\r\n` — never
+/// past the terminator, so a server frame sent immediately after the
+/// 101 stays in the socket buffer for [`ws_recv_frame`]. Asserts the
+/// status is 101 (panic carries the full response headers) and
+/// returns `(stream, status_line)`.
+pub fn ws_connect(port: u16, path: &str, headers: &[&str]) -> (TcpStream, String) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap_or_else(|err| panic!("ws connect to {addr} failed: {err}"));
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("ws set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("ws set write timeout");
+
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {WS_KEY}\r\nSec-WebSocket-Version: 13\r\n"
+    );
+    for header in headers {
+        request.push_str(header);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .unwrap_or_else(|err| panic!("ws handshake write for {path} failed: {err}"));
+
+    let mut raw: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(0) => panic!(
+                "ws handshake for {path}: EOF before end of headers, got: {}",
+                String::from_utf8_lossy(&raw)
+            ),
+            Ok(_) => raw.push(byte[0]),
+            Err(err) => panic!(
+                "ws handshake for {path} read failed: {err}; headers so far: {}",
+                String::from_utf8_lossy(&raw)
+            ),
+        }
+        assert!(
+            raw.len() <= 64 * 1024,
+            "ws handshake for {path}: headers exceed 64KiB: {}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+    let headers_text = String::from_utf8_lossy(&raw).into_owned();
+    let status_line = headers_text.lines().next().unwrap_or("").to_string();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|token| token.parse().ok())
+        .unwrap_or_else(|| panic!("ws handshake for {path}: malformed status line {status_line:?}; headers: {headers_text}"));
+    assert_eq!(
+        status, 101,
+        "ws handshake for {path}: expected 101 upgrade, got {status_line:?}; headers: {headers_text}"
+    );
+    (stream, status_line)
+}
+
+/// Sends one masked text frame (FIN + opcode 1, fixed [`WS_MASK`]):
+/// payload length in 7-bit / 16-bit / 64-bit form, payload XOR-masked.
+pub fn ws_send_text(stream: &mut TcpStream, text: &str) {
+    let payload = text.as_bytes();
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x81);
+    let len = payload.len();
+    if len < 126 {
+        frame.push(0x80 | len as u8);
+    } else if len <= u16::MAX as usize {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&WS_MASK);
+    frame.extend(payload.iter().enumerate().map(|(i, byte)| byte ^ WS_MASK[i % 4]));
+    stream
+        .write_all(&frame)
+        .unwrap_or_else(|err| panic!("ws send text frame failed: {err}"));
+    stream.flush().expect("ws flush text frame");
+}
+
+/// Receives one server frame within `timeout` (applied per read):
+/// `(opcode, payload lossy)`, or `None` on EOF/timeout/truncated
+/// frame. Handles 7-bit, 16-bit (126), and 64-bit (127) payload
+/// lengths; server frames are unmasked, but a masked frame is unmasked
+/// tolerantly. Reads are exact-size, so no bytes of the next frame are
+/// consumed.
+pub fn ws_recv_frame(stream: &mut TcpStream, timeout: Duration) -> Option<(u8, String)> {
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).ok()?;
+    let opcode = head[0] & 0x0f;
+    let masked = head[1] & 0x80 != 0;
+    let len = match head[1] & 0x7f {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as u64
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext)
+        }
+        low => low as u64,
+    };
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).ok()?;
+    }
+    let mut payload = vec![0u8; len as usize];
+    stream.read_exact(&mut payload).ok()?;
+    if masked {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+    Some((opcode, String::from_utf8_lossy(&payload).into_owned()))
+}
+
+/// Ordinary PTY whose command reads stdin commands: `/bin/sh` with no
+/// args (the ws handler's per-connection spawn inherits no tty, so the
+/// shell executes piped lines). `create_ordinary_pty`'s
+/// `sh -c "sleep 30"` would swallow input and never echo output.
+fn create_interactive_ordinary_pty(port: u16, dir: &str) -> String {
+    let create = format!("{{\"command\":\"/bin/sh\",\"args\":[],\"cwd\":\"{dir}\",\"title\":\"term-ws\"}}");
+    let (status, body) = http_post(port, "/api/pty", &create);
+    assert_eq!(status, 200, "POST /api/pty (interactive) body: {body}");
+    let id = extract_field(&body, "id");
+    assert!(id.starts_with("pty_"), "interactive pty id prefix: {id}");
+    id
+}
+
+/// Create ordinary PTY, mint a ticket (`x-opencode-ticket: 1` mint
+/// guard via `mint_ordinary_connect_ticket`), then WS-connect with
+/// `?ticket=` -> 101 upgrade (upstream pty-transport.test.ts connect;
+/// fetch.test.ts:275 ticket consumption, at the transport level).
+#[test]
+fn pty_ws_connect_with_minted_ticket_upgrades_101() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_ordinary_pty(server.port, &dir);
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (_stream, status_line) = ws_connect(server.port, &path, &[]);
+    assert!(status_line.contains("101"), "ws connect status line is 101: {status_line}");
+    // Dropping the stream closes the socket; the handler kills its child.
+}
+
+/// Interactive ordinary PTY: send `echo hello-ws\n` as a masked text
+/// frame and receive frames until the accumulated payload contains
+/// `hello-ws` (5s deadline). Upstream pty-transport.test.ts text input.
+#[test]
+fn pty_ws_send_echo_hello_ws_receives_output() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_interactive_ordinary_pty(server.port, &dir);
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, status_line) = ws_connect(server.port, &path, &[]);
+    assert!(status_line.contains("101"), "ws connect status line is 101: {status_line}");
+
+    ws_send_text(&mut stream, "echo hello-ws\n");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut received = String::new();
+    while Instant::now() < deadline {
+        let remaining = deadline - Instant::now();
+        match ws_recv_frame(&mut stream, remaining) {
+            Some((8, _)) => break, // close frame: output ended
+            Some((_, payload)) => {
+                received.push_str(&payload);
+                if received.contains("hello-ws") {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    assert!(
+        received.contains("hello-ws"),
+        "ws echo: expected accumulated output to contain \"hello-ws\" within 5s, got: {received:?}"
+    );
 }
 
 // --- WebSocket PTY transport: pending (pty-socket / pty-transport) ---

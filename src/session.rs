@@ -88,6 +88,20 @@ fn inbox_payload_text(payload: &Value) -> String {
     }
 }
 
+/// File attachments carried by an inbox payload (`files`, falling
+/// back to `attachments`): the raw array entries, unvalidated —
+/// [`Engine::externalize_attachments`] decides what is storable.
+/// Empty when the payload carries neither key as an array.
+fn inbox_payload_files(payload: &Value) -> Vec<Value> {
+    payload
+        .get("files")
+        .filter(|v| v.is_array())
+        .or_else(|| payload.get("attachments").filter(|v| v.is_array()))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Session-scoped failure mirroring the wire errors the HTTP layer maps:
 /// `NotFound` to `404 {"_tag": "SessionNotFoundError", "sessionID": ...}`,
 /// `MessageNotFound` to `404 {"_tag": "MessageNotFoundError",
@@ -1539,21 +1553,145 @@ impl Engine {
         Some(items.remove(pos))
     }
 
-    /// Resolve the `(message id, text)` for the user message
+    /// Resolve the `(message id, text, files)` for the user message
     /// `run_prompt` is about to store: when a `user` inbox item is
-    /// pending it is popped and its id becomes the message id, and
-    /// its payload text (when non-empty) becomes the message text;
-    /// otherwise a fresh `msg_` id is minted and the caller's `text`
-    /// is used verbatim (the pre-inbox direct-prompt path).
-    fn next_user_message(&self, session_id: &str, text: String) -> (String, String) {
+    /// pending it is popped and its id becomes the message id, its
+    /// payload text (when non-empty) becomes the message text, and
+    /// its payload `files` (see [`inbox_payload_files`]) become the
+    /// message's attachments; otherwise a fresh `msg_` id is minted
+    /// and the caller's `text` is used verbatim with no files (the
+    /// pre-inbox direct-prompt path).
+    fn next_user_message(&self, session_id: &str, text: String) -> (String, String, Vec<Value>) {
         match self.take_next_user_inbox(session_id) {
             Some(item) => {
                 let queued_text = inbox_payload_text(&item.payload);
                 let text = if queued_text.is_empty() { text } else { queued_text };
-                (item.id, text)
+                let files = inbox_payload_files(&item.payload);
+                (item.id, text, files)
             }
-            None => (gen_id("msg"), text),
+            None => (gen_id("msg"), text, Vec::new()),
         }
+    }
+
+    /// Externalize inline file attachments into content-addressed
+    /// blobs and return media-ref content parts for them.
+    ///
+    /// Each entry of `files` is an attachment object (upstream
+    /// prompt-input file shape; `packages/server/test/media.test.ts`):
+    /// `{data?, mime?, name?, source?, url?|uri?}`. Bytes come from
+    /// `data` (base64, optionally a `data:<mime>;base64,<payload>`
+    /// URI) or from a `data:` URI in `url`/`uri`; an already-external
+    /// `media:<sha256-hex>` ref (in `url`/`uri`, or a `media` field
+    /// holding the bare hash) passes through as a ref without
+    /// re-storing. Entries with no decodable bytes — missing/invalid
+    /// `data`, or a non-`data:` remote/file URL this synchronous
+    /// engine cannot fetch — are skipped. Decoded bytes are stored
+    /// via `Db::put_blob` under their `storage::sha256_hex` digest
+    /// (`mime` falling back to the data-URI mime, then
+    /// `application/octet-stream`); there is no `Db::add_ref` in the
+    /// storage API to record the reference in, so the linkage is the
+    /// returned parts themselves, stored on the message
+    /// (`session_id`/`message_id` are carried for that future ref
+    /// record and for call-site symmetry).
+    ///
+    /// Each returned part is
+    /// `{type: "file", media: <hash>, uri: "media:<hash>", mime, bytes, name?, source?}`:
+    /// `media` is the bare content hash, `uri` the upstream ref form
+    /// (media.test.ts storage refs are `media:${sha256hex}`, in user
+    /// `files[]` entries and in tool `{type: "file", uri, mime, name}`
+    /// content parts alike), `bytes` the decoded length (upstream
+    /// user-file refs carry it), `name`/`source` only when the input
+    /// carried them. Failed blob stores are skipped rather than
+    /// emitting a ref to a missing blob.
+    pub fn externalize_attachments(&self, session_id: &str, message_id: &str, files: &[Value]) -> Vec<Value> {
+        let _ = (session_id, message_id);
+        /// `media:<64 lowercase hex>` (bare hash in `media`) is an
+        /// already-external ref; anything else is not a ref.
+        fn media_ref_hash(value: &str) -> Option<&str> {
+            let hash = value.strip_prefix("media:").unwrap_or(value);
+            (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(hash)
+        }
+        /// Split a `data:` URI into (mime, payload); `None` for
+        /// non-`data:` values. The payload is still base64-validated
+        /// by the caller, so percent-encoded payloads are skipped
+        /// there rather than mis-decoded.
+        fn split_data_uri(value: &str) -> Option<(Option<String>, &str)> {
+            let rest = value.strip_prefix("data:")?;
+            let (header, payload) = rest.split_once(',')?;
+            let mime = header.split(';').next().unwrap_or("");
+            Some(((!mime.is_empty()).then(|| mime.to_string()), payload))
+        }
+
+        let mut out: Vec<Value> = Vec::new();
+        for file in files {
+            let Some(file) = file.as_object() else { continue };
+            let get_str = |key: &str| file.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let mime_in = get_str("mime").map(|s| s.to_string());
+            let name = get_str("name").or_else(|| get_str("filename")).map(|s| s.to_string());
+            let source = file.get("source").filter(|v| v.is_object()).cloned();
+
+            // Resolve to (bytes, mime) from inline data, or to an
+            // existing media hash for pass-through refs.
+            enum Resolved {
+                Bytes(Vec<u8>, Option<String>),
+                Ref(String),
+            }
+            let resolved = match get_str("data").or_else(|| get_str("url")).or_else(|| get_str("uri")) {
+                Some(raw) if raw.starts_with("data:") => match split_data_uri(raw) {
+                    Some((uri_mime, payload)) => base64_decode(payload).map(|b| Resolved::Bytes(b, uri_mime)),
+                    None => None,
+                },
+                Some(raw) => match raw.strip_prefix("media:").and_then(media_ref_hash) {
+                    Some(hash) => Some(Resolved::Ref(hash.to_string())),
+                    None => base64_decode(raw).map(|b| Resolved::Bytes(b, None)),
+                },
+                None => match file.get("media").and_then(|v| v.as_str()).and_then(media_ref_hash) {
+                    Some(hash) => Some(Resolved::Ref(hash.to_string())),
+                    None => None,
+                },
+            };
+            let Some(resolved) = resolved else { continue };
+
+            let (hash, bytes_len, mime) = match resolved {
+                Resolved::Bytes(bytes, uri_mime) => {
+                    let mime = mime_in.or(uri_mime).unwrap_or_else(|| "application/octet-stream".to_string());
+                    let hash = crate::storage::sha256_hex(&bytes);
+                    if self.db.put_blob(&hash, &bytes, &mime).is_err() {
+                        continue;
+                    }
+                    (hash, Some(bytes.len() as u64), mime)
+                }
+                Resolved::Ref(hash) => {
+                    let stored = self.db.get_blob(&hash).ok().flatten();
+                    let mime = mime_in
+                        .or_else(|| stored.as_ref().map(|(_, m)| m.clone()).filter(|m| !m.is_empty()))
+                        .unwrap_or_else(|| "application/octet-stream".to_string());
+                    let bytes_len = file
+                        .get("bytes")
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| stored.map(|(b, _)| b.len() as u64));
+                    (hash, bytes_len, mime)
+                }
+            };
+
+            let mut part = serde_json::json!({
+                "type": "file",
+                "media": hash,
+                "uri": format!("media:{hash}"),
+                "mime": mime,
+            });
+            if let Some(bytes_len) = bytes_len {
+                part["bytes"] = serde_json::json!(bytes_len);
+            }
+            if let Some(name) = name {
+                part["name"] = serde_json::json!(name);
+            }
+            if let Some(source) = source {
+                part["source"] = source;
+            }
+            out.push(part);
+        }
+        out
     }
 
     fn push_provider_error(&self, session_id: &str, agent: &str, pid: &str, mid: &str, err: &anyhow::Error) -> Value {
@@ -1653,13 +1791,24 @@ impl Engine {
 
     /// Run prompt: executes tool loop server-side until model stops calling tools.
     pub async fn run_prompt(&self, session_id: &str, text: String) -> anyhow::Result<Value> {
+        self.run_prompt_with_files(session_id, text, Vec::new()).await
+    }
+
+    /// [`Engine::run_prompt`] with direct file attachments: `files`
+    /// entries (see [`Engine::externalize_attachments`]) are
+    /// externalized into blobs and appended to the stored user
+    /// message as media-ref content parts (and as top-level `files`
+    /// in the upstream user-message shape). Files carried by a
+    /// popped `user` inbox item's payload are included first, then
+    /// these direct files.
+    pub async fn run_prompt_with_files(&self, session_id: &str, text: String, files: Vec<Value>) -> anyhow::Result<Value> {
         self.running.lock().unwrap().insert(session_id.to_string());
-        let result = self.run_prompt_inner(session_id, text).await;
+        let result = self.run_prompt_inner(session_id, text, files).await;
         self.running.lock().unwrap().remove(session_id);
         result
     }
 
-    async fn run_prompt_inner(&self, session_id: &str, text: String) -> anyhow::Result<Value> {
+    async fn run_prompt_inner(&self, session_id: &str, text: String, direct_files: Vec<Value>) -> anyhow::Result<Value> {
         self.cancelled.lock().unwrap().remove(session_id);
         let info = self.get(session_id).context("session not found")?;
         let agent = info.get("agent").and_then(|v| v.as_str()).unwrap_or("build").to_string();
@@ -1675,19 +1824,55 @@ impl Engine {
         let cwd = PathBuf::from(&self.directory);
 
         // Delivery: pop the next pending `user` inbox item when one
-        // is queued — its id becomes this user message's id and its
-        // payload text (when present) its text; otherwise mint a
-        // fresh id and use the direct `text` argument. Popped only
+        // is queued — its id becomes this user message's id, its
+        // payload text (when present) its text and its payload
+        // `files` its attachments; otherwise mint a fresh id and
+        // use the direct `text` argument. Popped only
         // after model/provider resolution above succeeded, so a
         // not-found error never consumes a queued item.
-        let (user_id, text) = self.next_user_message(session_id, text);
-        let user_msg = serde_json::json!({
+        let (user_id, text, inbox_files) = self.next_user_message(session_id, text);
+        // Attachments: inbox payload files first, then any direct
+        // files. Externalizing stores each blob content-addressed
+        // and yields media-ref parts appended after the text part;
+        // the same refs are mirrored into top-level `files` in the
+        // upstream user-message shape (`{uri: "media:<hash>", mime,
+        // bytes?, name?, source?}` — the wire projection keeps
+        // `files` for user messages and drops `content`).
+        let mut all_files = inbox_files;
+        all_files.extend(direct_files);
+        let file_refs = self.externalize_attachments(session_id, &user_id, &all_files);
+        let mut content: Vec<Value> = vec![serde_json::json!({"type":"text","text": text})];
+        content.extend(file_refs.clone());
+        let mut user_msg = serde_json::json!({
             "id": user_id, "sessionID": session_id, "role": "user",
             "type": "user", "text": text,
             "agent": agent, "model": {"id": mid, "providerID": pid},
-            "content": [{"type":"text","text": text}],
+            "content": content,
             "time": {"created": now_ms()}
         });
+        if !file_refs.is_empty() {
+            user_msg["files"] = Value::Array(
+                file_refs
+                    .iter()
+                    .map(|r| {
+                        let mut entry = serde_json::Map::new();
+                        entry.insert("uri".to_string(), r.get("uri").cloned().unwrap_or(Value::Null));
+                        entry.insert(
+                            "mime".to_string(),
+                            r.get("mime")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!("application/octet-stream")),
+                        );
+                        for key in ["bytes", "name", "source"] {
+                            if let Some(v) = r.get(key) {
+                                entry.insert(key.to_string(), v.clone());
+                            }
+                        }
+                        Value::Object(entry)
+                    })
+                    .collect(),
+            );
+        }
         self.push_message(session_id, user_msg);
         let delivered = serde_json::json!({"inboxID": user_id});
         self.bus.session_event("session.inbox.delivered", session_id, delivered.clone());
@@ -1923,6 +2108,55 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
             _ => return None,
         };
         vals.push(v);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        let mut n: u32 = 0;
+        for &v in chunk {
+            n = (n << 6) | v;
+        }
+        n <<= 6 * (4 - chunk.len());
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Standard base64 decode for attachment payloads: both the `+/`
+/// and urlsafe `-_` alphabets are accepted, whitespace is ignored,
+/// and `=` padding is optional (count is not validated beyond
+/// requiring padding, when present, to trail the payload). Empty
+/// input decodes to empty bytes; a lone trailing char
+/// (`len % 4 == 1`), padding followed by payload, or any
+/// non-alphabet byte is rejected (`None`).
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u32> = Vec::with_capacity(input.len());
+    let mut seen_pad = false;
+    for &b in input.as_bytes() {
+        match b {
+            b'=' => seen_pad = true,
+            b if b.is_ascii_whitespace() => {}
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'-' | b'_' if !seen_pad => {
+                let v = match b {
+                    b'A'..=b'Z' => u32::from(b - b'A'),
+                    b'a'..=b'z' => u32::from(b - b'a' + 26),
+                    b'0'..=b'9' => u32::from(b - b'0' + 52),
+                    b'+' | b'-' => 62,
+                    b'/' | b'_' => 63,
+                    _ => unreachable!("guarded by the match arm"),
+                };
+                vals.push(v);
+            }
+            _ => return None,
+        }
+    }
+    if vals.len() % 4 == 1 {
+        return None;
     }
     let mut out: Vec<u8> = Vec::with_capacity(vals.len() * 3 / 4);
     for chunk in vals.chunks(4) {
@@ -3609,9 +3843,10 @@ mod tests {
 
     /// The `run_prompt` delivery step (`next_user_message`): a
     /// pending `user` item is popped, its id becomes the user
-    /// message id and its payload text the message text; other
-    /// kinds stay queued. With no user item pending, a fresh `msg_`
-    /// id is minted and the direct text is used.
+    /// message id, its payload text the message text and its
+    /// payload `files` the message attachments; other kinds stay
+    /// queued. With no user item pending, a fresh `msg_` id is
+    /// minted and the direct text is used with no files.
     #[test]
     fn prompt_delivery_uses_queued_item_id_and_text() {
         let engine = engine_at(".");
@@ -3619,27 +3854,151 @@ mod tests {
 
         // A synthetic item queued first must not be consumed as the prompt.
         let synthetic = engine.enqueue(&id, "synthetic", serde_json::json!({"text": "bg note"}), "steer");
-        let queued = engine.enqueue(&id, "user", serde_json::json!({"text": "queued prompt"}), "queue");
+        let queued = engine.enqueue(
+            &id,
+            "user",
+            serde_json::json!({
+                "text": "queued prompt",
+                "files": [{"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"}]
+            }),
+            "queue",
+        );
 
-        let (message_id, text) = engine.next_user_message(&id, "direct fallback".to_string());
+        let (message_id, text, files) = engine.next_user_message(&id, "direct fallback".to_string());
         assert_eq!(message_id, queued.id);
         assert_eq!(text, "queued prompt");
+        assert_eq!(
+            files,
+            serde_json::json!([{"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"}])
+                .as_array()
+                .unwrap()
+                .clone()
+        );
         // Popped: no longer pending; the synthetic item remains.
         assert_eq!(engine.get_inbox(&id, &queued.id), None);
         assert_eq!(engine.get_inbox(&id, &synthetic.id), Some(synthetic.clone()));
 
-        // No user item left: fresh id, direct text.
-        let (fresh_id, text) = engine.next_user_message(&id, "direct fallback".to_string());
+        // No user item left: fresh id, direct text, no files.
+        let (fresh_id, text, files) = engine.next_user_message(&id, "direct fallback".to_string());
         assert!(fresh_id.starts_with("msg_"));
         assert_ne!(fresh_id, queued.id);
         assert_eq!(text, "direct fallback");
+        assert!(files.is_empty());
 
         // A queued user item without payload text keeps its id but
         // falls back to the direct text.
         let bare = engine.enqueue(&id, "user", serde_json::json!({}), "steer");
-        let (message_id, text) = engine.next_user_message(&id, "direct fallback".to_string());
+        let (message_id, text, files) = engine.next_user_message(&id, "direct fallback".to_string());
         assert_eq!(message_id, bare.id);
         assert_eq!(text, "direct fallback");
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn base64_decode_vectors() {
+        assert_eq!(base64_decode(""), Some(Vec::new()));
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode("aGVsbG8").unwrap(), b"hello");
+        assert_eq!(base64_decode("TWFu").unwrap(), b"Man");
+        assert_eq!(base64_decode("TWE=").unwrap(), b"Ma");
+        assert_eq!(base64_decode("TQ==").unwrap(), b"M");
+        // Whitespace is ignored; urlsafe alphabet decodes like standard.
+        assert_eq!(base64_decode("aGVs bG8=\n").unwrap(), b"hello");
+        assert_eq!(base64_decode("-_8=").unwrap(), vec![0xfb, 0xff]);
+        // Rejected: non-alphabet bytes, lone trailing char, payload after padding.
+        assert_eq!(base64_decode("!!!"), None);
+        assert_eq!(base64_decode("a"), None);
+        assert_eq!(base64_decode("a==="), None);
+        assert_eq!(base64_decode("TQ==TQ=="), None);
+    }
+
+    /// Inline attachments are stored content-addressed and returned
+    /// as media-ref parts (`media` = bare sha256 hex, `uri` =
+    /// upstream `media:<hash>` ref form).
+    #[test]
+    fn externalize_stores_blob_and_returns_ref_parts() {
+        let engine = engine_at(".");
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let files = serde_json::json!([
+            {"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"},
+            {"data": png, "mime": "image/png", "name": "shot.png"},
+            {"url": "data:text/plain;base64,TWFu", "name": "man.txt"}
+        ])
+        .as_array()
+        .unwrap()
+        .clone();
+        let refs = engine.externalize_attachments("ses_test", "msg_test", &files);
+        assert_eq!(refs.len(), 3);
+
+        let hello_hash = crate::storage::sha256_hex(b"hello");
+        assert_eq!(refs[0]["type"], serde_json::json!("file"));
+        assert_eq!(refs[0]["media"], serde_json::json!(hello_hash));
+        assert_eq!(refs[0]["uri"], serde_json::json!(format!("media:{hello_hash}")));
+        assert_eq!(refs[0]["mime"], serde_json::json!("text/plain"));
+        assert_eq!(refs[0]["name"], serde_json::json!("hi.txt"));
+        assert_eq!(refs[0]["bytes"].as_u64(), Some(5));
+        assert_eq!(
+            engine.db.get_blob(&hello_hash).unwrap(),
+            Some((b"hello".to_vec(), "text/plain".to_string()))
+        );
+
+        let png_hash = refs[1]["media"].as_str().unwrap().to_string();
+        assert_eq!(png_hash.len(), 64);
+        assert_eq!(refs[1]["uri"], serde_json::json!(format!("media:{png_hash}")));
+        assert_eq!(refs[1]["mime"], serde_json::json!("image/png"));
+        assert_eq!(refs[1]["name"], serde_json::json!("shot.png"));
+        assert_eq!(engine.db.get_blob(&png_hash).unwrap().unwrap().1, "image/png");
+
+        // Data-URI url: mime taken from the URI when not given explicitly.
+        assert_eq!(refs[2]["media"], serde_json::json!(crate::storage::sha256_hex(b"Man")));
+        assert_eq!(refs[2]["mime"], serde_json::json!("text/plain"));
+        assert_eq!(refs[2]["name"], serde_json::json!("man.txt"));
+        assert_eq!(refs[2]["bytes"].as_u64(), Some(3));
+    }
+
+    /// Attachments without decodable bytes are skipped (no blob, no
+    /// ref); a storable entry without mime/name defaults the mime
+    /// and omits `name`.
+    #[test]
+    fn externalize_skips_missing_or_invalid_data() {
+        let engine = engine_at(".");
+        let files = serde_json::json!([
+            {"mime": "image/png", "name": "nope.png"},
+            {"url": "https://example.com/x.png", "mime": "image/png", "name": "remote.png"},
+            {"data": "!!!not-base64!!!", "mime": "text/plain"},
+            {"name": "empty.txt"},
+            "not-an-object",
+            {"data": "aGVsbG8="}
+        ])
+        .as_array()
+        .unwrap()
+        .clone();
+        let refs = engine.externalize_attachments("ses_test", "msg_test", &files);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["media"], serde_json::json!(crate::storage::sha256_hex(b"hello")));
+        assert_eq!(refs[0]["mime"], serde_json::json!("application/octet-stream"));
+        assert!(refs[0].get("name").is_none());
+        assert_eq!(engine.db.list_blob_hashes().unwrap(), vec![crate::storage::sha256_hex(b"hello")]);
+    }
+
+    /// An already-external `media:<hash>` ref passes through as a
+    /// ref part without needing inline bytes.
+    #[test]
+    fn externalize_passes_through_existing_media_ref() {
+        let engine = engine_at(".");
+        let hash = "a".repeat(64);
+        let files = serde_json::json!([{"uri": format!("media:{hash}"), "mime": "image/png", "name": "again.png"}])
+            .as_array()
+            .unwrap()
+            .clone();
+        let refs = engine.externalize_attachments("ses_test", "msg_test", &files);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["media"], serde_json::json!(hash));
+        assert_eq!(refs[0]["uri"], serde_json::json!(format!("media:{hash}")));
+        assert_eq!(refs[0]["mime"], serde_json::json!("image/png"));
+        assert_eq!(refs[0]["name"], serde_json::json!("again.png"));
+        assert!(refs[0].get("bytes").is_none());
+        assert!(engine.db.list_blob_hashes().unwrap().is_empty());
     }
 
     fn durable_ids(engine: &Engine, id: &str) -> Vec<String> {
