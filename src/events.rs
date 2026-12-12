@@ -16,8 +16,9 @@
 //! an aggregate ID or seq would fabricate durable state.
 
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
@@ -213,6 +214,10 @@ pub struct EventBus {
     pub spaces: broadcast::Sender<Value>,
     /// Typed wrapper over the same channel as `spaces`.
     pub space_bus: SpaceBus,
+    /// Per-stream subscribed-space registry (see [`StreamRegistry`]),
+    /// keyed by the `server.connected` seed stream id. Shared across
+    /// clones (`Arc`), like the broadcast senders.
+    pub streams: Arc<StreamRegistry>,
 }
 
 impl Default for EventBus {
@@ -226,7 +231,12 @@ impl EventBus {
         let (tx, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         let (spaces, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         let space_bus = SpaceBus { tx: spaces.clone() };
-        Self { tx, spaces, space_bus }
+        Self {
+            tx,
+            spaces,
+            space_bus,
+            streams: Arc::new(StreamRegistry::new()),
+        }
     }
     pub fn publish(&self, event: Value) {
         let _ = self.tx.send(event);
@@ -999,5 +1009,266 @@ mod space_bus_tests {
         assert!(!matches_space(&json!({"space": 1}), "alpha"));
         assert!(!matches_space(&json!({"data": {"space": "alpha"}}), "alpha"));
         assert!(!matches_space(&json!("alpha"), "alpha"));
+    }
+}
+
+/// Registry of live SSE streams and the spaces each stream subscribed
+/// to (keyed by the `server.connected` seed stream id), implementing
+/// `docs/r6-space-events-notes.md` section 3.3.
+///
+/// The SSE handler registers a stream on connect
+/// ([`EventBus::register_stream`]), consults [`Self::spaces_for`] to
+/// decide which space-channel frames to forward to that stream (via
+/// [`matches_space`]), and unregisters it on disconnect
+/// ([`Self::unregister`]). `experimental.space.subscribe` /
+/// `unsubscribe` add/remove space names ([`Self::add_spaces`] /
+/// [`Self::remove_spaces`]).
+///
+/// A registered stream with no spaces is distinct from an unknown
+/// stream: [`Self::spaces_for`] returns `Some(empty)` for the former
+/// and `None` for the latter, and subscribe/unsubscribe on an unknown
+/// id fail (see [`EventBus::subscribe_spaces_for`]).
+#[derive(Default)]
+pub struct StreamRegistry {
+    streams: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+impl StreamRegistry {
+    pub fn new() -> Self {
+        Self {
+            streams: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, HashSet<String>>> {
+        self.streams.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Register `id` with an empty subscribed-space set. Idempotent:
+    /// re-registering an existing id preserves its subscriptions.
+    pub fn register(&self, id: &str) {
+        self.lock().entry(id.to_string()).or_default();
+    }
+
+    /// Add `spaces` to `id`'s subscribed set (duplicates collapse).
+    /// Returns whether `id` is registered; an unknown id is not
+    /// created.
+    pub fn add_spaces<S: AsRef<str>>(&self, id: &str, spaces: impl IntoIterator<Item = S>) -> bool {
+        let mut streams = self.lock();
+        match streams.get_mut(id) {
+            None => false,
+            Some(set) => {
+                set.extend(spaces.into_iter().map(|s| s.as_ref().to_string()));
+                true
+            }
+        }
+    }
+
+    /// Remove `spaces` from `id`'s subscribed set (absent names are
+    /// ignored; the stream stays registered even when its set becomes
+    /// empty). Returns whether `id` is registered.
+    pub fn remove_spaces<S: AsRef<str>>(&self, id: &str, spaces: impl IntoIterator<Item = S>) -> bool {
+        let mut streams = self.lock();
+        match streams.get_mut(id) {
+            None => false,
+            Some(set) => {
+                for space in spaces {
+                    set.remove(space.as_ref());
+                }
+                true
+            }
+        }
+    }
+
+    /// Drop `id`'s registration entirely (stream disconnect).
+    /// Returns whether it was registered.
+    pub fn unregister(&self, id: &str) -> bool {
+        self.lock().remove(id).is_some()
+    }
+
+    /// Snapshot clone of `id`'s subscribed spaces, or `None` when
+    /// `id` is not registered.
+    #[must_use]
+    pub fn spaces_for(&self, id: &str) -> Option<HashSet<String>> {
+        self.lock().get(id).cloned()
+    }
+
+    /// Whether `id` is currently registered (regardless of whether
+    /// it has subscribed to any spaces yet).
+    #[must_use]
+    pub fn contains(&self, id: &str) -> bool {
+        self.lock().contains_key(id)
+    }
+}
+
+impl EventBus {
+    /// Register a freshly seeded stream id (see [`stream_id`]) with
+    /// no subscribed spaces; see [`StreamRegistry::register`].
+    pub fn register_stream(&self, id: &str) {
+        self.streams.register(id);
+    }
+
+    /// Add `spaces` to stream `id`'s subscribed set. Returns
+    /// `Err("stream_not_found")` — exactly the string
+    /// `crate::space::STREAM_NOT_FOUND`, mapping to HTTP
+    /// `400 {kind:"stream_not_found", field:"stream"}` — when `id`
+    /// is not registered, without creating a registration.
+    pub fn subscribe_spaces_for<S: AsRef<str>>(&self, id: &str, spaces: impl IntoIterator<Item = S>) -> Result<(), String> {
+        if self.streams.add_spaces(id, spaces) {
+            Ok(())
+        } else {
+            Err("stream_not_found".to_string())
+        }
+    }
+
+    /// Remove `spaces` from stream `id`'s subscribed set (absent
+    /// names ignored; stream stays registered). Same
+    /// `stream_not_found` error as [`Self::subscribe_spaces_for`]
+    /// when `id` is not registered.
+    pub fn unsubscribe_spaces_for<S: AsRef<str>>(&self, id: &str, spaces: impl IntoIterator<Item = S>) -> Result<(), String> {
+        if self.streams.remove_spaces(id, spaces) {
+            Ok(())
+        } else {
+            Err("stream_not_found".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_registry_tests {
+    use super::*;
+
+    fn set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn register_creates_registered_stream_with_empty_set() {
+        let reg = StreamRegistry::new();
+        assert!(!reg.contains("s1"));
+        assert_eq!(reg.spaces_for("s1"), None);
+        reg.register("s1");
+        assert!(reg.contains("s1"));
+        assert_eq!(reg.spaces_for("s1"), Some(HashSet::new()));
+        // `Default` is `new()`.
+        assert!(!StreamRegistry::default().contains("s1"));
+    }
+
+    #[test]
+    fn register_is_idempotent_and_preserves_subscriptions() {
+        let reg = StreamRegistry::new();
+        reg.register("s1");
+        assert!(reg.add_spaces("s1", ["alpha"]));
+        reg.register("s1");
+        assert_eq!(reg.spaces_for("s1"), Some(set(&["alpha"])));
+    }
+
+    #[test]
+    fn add_spaces_accumulates_and_dedupes() {
+        let reg = StreamRegistry::new();
+        reg.register("s1");
+        assert!(reg.add_spaces("s1", ["alpha", "beta"]));
+        assert!(reg.add_spaces("s1", ["beta", "gamma"]));
+        assert_eq!(reg.spaces_for("s1"), Some(set(&["alpha", "beta", "gamma"])));
+        // Owned strings and borrowed slices both accepted.
+        assert!(reg.add_spaces("s1", vec!["delta".to_string()]));
+        assert!(reg.add_spaces("s1", &["epsilon".to_string()]));
+        assert_eq!(reg.spaces_for("s1"), Some(set(&["alpha", "beta", "gamma", "delta", "epsilon"])));
+    }
+
+    #[test]
+    fn add_spaces_unknown_stream_fails_without_creating_it() {
+        let reg = StreamRegistry::new();
+        assert!(!reg.add_spaces("nope", ["alpha"]));
+        assert!(!reg.contains("nope"));
+        assert_eq!(reg.spaces_for("nope"), None);
+    }
+
+    #[test]
+    fn remove_spaces_drops_named_spaces_and_keeps_registration() {
+        let reg = StreamRegistry::new();
+        reg.register("s1");
+        assert!(reg.add_spaces("s1", ["alpha", "beta", "gamma"]));
+        // Absent names ignored; removing all leaves `Some(empty)`.
+        assert!(reg.remove_spaces("s1", ["beta", "absent"]));
+        assert_eq!(reg.spaces_for("s1"), Some(set(&["alpha", "gamma"])));
+        assert!(reg.remove_spaces("s1", ["alpha", "gamma"]));
+        assert!(reg.contains("s1"));
+        assert_eq!(reg.spaces_for("s1"), Some(HashSet::new()));
+    }
+
+    #[test]
+    fn remove_spaces_unknown_stream_fails() {
+        let reg = StreamRegistry::new();
+        assert!(!reg.remove_spaces("nope", ["alpha"]));
+    }
+
+    #[test]
+    fn unregister_removes_registration_and_reports_existence() {
+        let reg = StreamRegistry::new();
+        reg.register("s1");
+        assert!(reg.add_spaces("s1", ["alpha"]));
+        assert!(reg.unregister("s1"));
+        assert!(!reg.contains("s1"));
+        assert_eq!(reg.spaces_for("s1"), None);
+        assert!(!reg.unregister("s1"));
+    }
+
+    #[test]
+    fn spaces_for_returns_independent_snapshot() {
+        let reg = StreamRegistry::new();
+        reg.register("s1");
+        assert!(reg.add_spaces("s1", ["alpha"]));
+        let mut snapshot = reg.spaces_for("s1").expect("registered");
+        snapshot.insert("bogus".to_string());
+        snapshot.remove("alpha");
+        assert_eq!(reg.spaces_for("s1"), Some(set(&["alpha"])));
+    }
+
+    #[test]
+    fn streams_are_isolated_per_id() {
+        let reg = StreamRegistry::new();
+        reg.register("s1");
+        reg.register("s2");
+        assert!(reg.add_spaces("s1", ["alpha"]));
+        assert_eq!(reg.spaces_for("s1"), Some(set(&["alpha"])));
+        assert_eq!(reg.spaces_for("s2"), Some(HashSet::new()));
+    }
+
+    #[test]
+    fn event_bus_register_and_subscribe_spaces_for() {
+        let bus = EventBus::new();
+        let stream = stream_id();
+        bus.register_stream(&stream);
+        assert!(bus.streams.contains(&stream));
+        assert_eq!(bus.subscribe_spaces_for(&stream, ["alpha", "beta"]), Ok(()));
+        assert_eq!(bus.streams.spaces_for(&stream), Some(set(&["alpha", "beta"])));
+        // Cloned buses share the registry through the `Arc`.
+        let clone = bus.clone();
+        assert_eq!(clone.streams.spaces_for(&stream), Some(set(&["alpha", "beta"])));
+        assert_eq!(clone.subscribe_spaces_for(&stream, ["gamma"]), Ok(()));
+        assert_eq!(bus.streams.spaces_for(&stream), Some(set(&["alpha", "beta", "gamma"])));
+    }
+
+    #[test]
+    fn event_bus_subscribe_unknown_stream_is_stream_not_found() {
+        let bus = EventBus::new();
+        assert_eq!(bus.subscribe_spaces_for("nope", ["alpha"]), Err("stream_not_found".to_string()));
+        // Failure does not resurrect/create the stream.
+        assert!(!bus.streams.contains("nope"));
+    }
+
+    #[test]
+    fn event_bus_unsubscribe_spaces_for_removes_and_checks_stream() {
+        let bus = EventBus::new();
+        bus.register_stream("s1");
+        assert_eq!(bus.subscribe_spaces_for("s1", ["alpha", "beta"]), Ok(()));
+        assert_eq!(bus.unsubscribe_spaces_for("s1", ["alpha", "absent"]), Ok(()));
+        assert_eq!(bus.streams.spaces_for("s1"), Some(set(&["beta"])));
+        // Removing the last space keeps the registration.
+        assert_eq!(bus.unsubscribe_spaces_for("s1", ["beta"]), Ok(()));
+        assert_eq!(bus.streams.spaces_for("s1"), Some(HashSet::new()));
+        // Unknown stream: exact `stream_not_found` error, as subscribe.
+        assert_eq!(bus.unsubscribe_spaces_for("nope", ["alpha"]), Err("stream_not_found".to_string()));
     }
 }

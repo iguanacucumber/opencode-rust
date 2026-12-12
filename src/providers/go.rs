@@ -34,6 +34,10 @@ const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 const ANTHROPIC_MESSAGES_PATH: &str = "/anthropic/v1/messages";
 const OPENAI_RESPONSES_PATH: &str = "/openai/v1/responses";
 const OPENAI_CHAT_PATH: &str = "/openai/v1/chat/completions";
+/// Audio/embedding paths, relative to [`inference_root`].
+const OPENAI_TRANSCRIPTIONS_PATH: &str = "/openai/v1/audio/transcriptions";
+const OPENAI_SPEECH_PATH: &str = "/openai/v1/audio/speech";
+const OPENAI_EMBEDDINGS_PATH: &str = "/openai/v1/embeddings";
 
 /// Body keys owned by [`build_body`]; values for these in
 /// `model.settings` never override the constructed request.
@@ -632,6 +636,78 @@ fn truncate_body(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// `Content-Type` for an audio file name, by extension (matched
+/// case-insensitively). Unknown or missing extensions fall back to
+/// `application/octet-stream`.
+fn audio_content_type(file_name: &str) -> &'static str {
+    let extension = file_name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    match extension.to_ascii_lowercase().as_str() {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "webm" => "audio/webm",
+        "aac" => "audio/aac",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Final path segment of `audio_path` (either separator counts), or
+/// `"audio"` when the path has no non-empty segment.
+fn audio_file_name(audio_path: &str) -> String {
+    audio_path
+        .rsplit(|c| c == '/' || c == '\\')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("audio")
+        .to_owned()
+}
+
+/// File name safe for a multipart `filename="..."` parameter: quotes,
+/// backslashes and CR/LF characters, which could break out of the
+/// quoted parameter or inject headers, become `_`.
+fn multipart_file_name(file_name: &str) -> String {
+    file_name
+        .chars()
+        .map(|c| if matches!(c, '"' | '\\' | '\r' | '\n') { '_' } else { c })
+        .collect()
+}
+
+/// Pure: hand-built `multipart/form-data` body for a transcription
+/// request — a `file` part carrying `audio` under `file_name`
+/// (sanitised via [`multipart_file_name`]), then a `model` part.
+/// Built manually because the `reqwest` `multipart` feature is not
+/// enabled (see `Cargo.toml`: default-features off, json/stream/
+/// rustls only).
+#[must_use]
+pub fn build_transcription_multipart(model: &str, file_name: &str, audio: &[u8], boundary: &str) -> Vec<u8> {
+    let file_name = multipart_file_name(file_name);
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(format!("Content-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n").as_bytes());
+    body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", audio_content_type(&file_name)).as_bytes());
+    body.extend_from_slice(audio);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+    body.extend_from_slice(model.as_bytes());
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Boundary for a hand-built multipart body: process id, wall-clock
+/// nanoseconds and a per-process counter keep successive bodies (and
+/// other processes) from colliding with the file contents.
+fn multipart_boundary() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("----opencode-go-{}-{nanos}-{sequence}", std::process::id())
+}
+
 pub struct GoProvider {
     pub client: reqwest::Client,
     pub api_key: Option<String>,
@@ -753,6 +829,94 @@ impl GoProvider {
             .json()
             .await
             .with_context(|| format!("opencode-go {operation} response was not valid JSON"))
+    }
+
+    fn ensure_api_key(&self) -> anyhow::Result<()> {
+        // Only the env-var *name* appears in errors, never the key.
+        if self.api_key.as_deref().filter(|key| !key.is_empty()).is_none() {
+            anyhow::bail!("OPENCODE_API_KEY not set");
+        }
+        Ok(())
+    }
+
+    /// Send `request` and return the response on success; on a
+    /// non-success status, fail with the status and a truncated body.
+    /// Errors never contain the API key.
+    async fn checked_response(request: reqwest::RequestBuilder, operation: &str) -> anyhow::Result<reqwest::Response> {
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("opencode-go {operation} request failed"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = truncate_body(&response.text().await.unwrap_or_default(), 512);
+            if text.is_empty() {
+                anyhow::bail!("opencode-go {operation} failed with status {status}");
+            }
+            anyhow::bail!("opencode-go {operation} failed with status {status}: {text}");
+        }
+        Ok(response)
+    }
+
+    /// `POST {root}/openai/v1/audio/transcriptions`, where `{root}` is
+    /// [`inference_root`] of the configured `base_url`. The body is
+    /// hand-built `multipart/form-data` (see
+    /// [`build_transcription_multipart`]): the audio file at
+    /// `audio_path` as the `file` part, `model` as the `model` field.
+    ///
+    /// # Errors
+    /// Fails if no API key is configured, `audio_path` cannot be read,
+    /// the request fails, the status is not successful, or the body is
+    /// not valid JSON. Errors never contain the API key.
+    pub async fn transcribe(&self, model: &str, audio_path: &str) -> anyhow::Result<Value> {
+        self.ensure_api_key()?;
+        let audio = tokio::fs::read(audio_path)
+            .await
+            .with_context(|| format!("opencode-go transcribe: failed to read audio file {audio_path}"))?;
+        let boundary = multipart_boundary();
+        let body = build_transcription_multipart(model, &audio_file_name(audio_path), &audio, &boundary);
+        let mut headers = self.request_headers();
+        push_header(&mut headers, "Content-Type", &format!("multipart/form-data; boundary={boundary}"));
+        let url = format!("{}{}", inference_root(&self.base_url), OPENAI_TRANSCRIPTIONS_PATH);
+        let response = Self::checked_response(apply_headers(self.client.post(&url), &headers).body(body), "transcribe").await?;
+        response.json().await.context("opencode-go transcribe response was not valid JSON")
+    }
+
+    /// `POST {root}/openai/v1/embeddings`, where `{root}` is
+    /// [`inference_root`] of the configured `base_url`, with a JSON
+    /// body of `model` and the `input` strings. The decoded embedding
+    /// response (whose `data[].embedding` vectors callers read) is
+    /// returned verbatim.
+    ///
+    /// # Errors
+    /// Fails if no API key is configured, the request fails, the
+    /// status is not successful, or the body is not valid JSON.
+    /// Errors never contain the API key.
+    pub async fn embed(&self, model: &str, input: &[String]) -> anyhow::Result<Value> {
+        self.ensure_api_key()?;
+        let url = format!("{}{}", inference_root(&self.base_url), OPENAI_EMBEDDINGS_PATH);
+        let body = json!({ "model": model, "input": input });
+        let response = Self::checked_response(apply_headers(self.client.post(&url), &self.request_headers()).json(&body), "embed").await?;
+        response.json().await.context("opencode-go embed response was not valid JSON")
+    }
+
+    /// `POST {root}/openai/v1/audio/speech`, where `{root}` is
+    /// [`inference_root`] of the configured `base_url`, with a JSON
+    /// body of `model`, `input` text and `voice`. Returns the raw
+    /// audio bytes (the server-chosen format; no `response_format`
+    /// is requested).
+    ///
+    /// # Errors
+    /// Fails if no API key is configured, the request fails, the
+    /// status is not successful, or the response body cannot be read.
+    /// Errors never contain the API key.
+    pub async fn speech(&self, model: &str, input: &str, voice: &str) -> anyhow::Result<Vec<u8>> {
+        self.ensure_api_key()?;
+        let url = format!("{}{}", inference_root(&self.base_url), OPENAI_SPEECH_PATH);
+        let body = json!({ "model": model, "input": input, "voice": voice });
+        let response = Self::checked_response(apply_headers(self.client.post(&url), &self.request_headers()).json(&body), "speech").await?;
+        let bytes = response.bytes().await.context("opencode-go speech response body read failed")?;
+        Ok(bytes.to_vec())
     }
 }
 
@@ -2371,5 +2535,153 @@ mod tests {
         let mut events = parse_responses_sse_line("data: {oops");
         assert_eq!(events.len(), 1);
         assert!(events.pop().expect("one event").is_err());
+    }
+
+    #[test]
+    fn transcription_multipart_builder_layout_and_name_helpers() {
+        let body = build_transcription_multipart("whisper-1", "clip.MP3", b"abc", "BOUNDARY");
+        let expected = concat!(
+            "--BOUNDARY\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"clip.MP3\"\r\n",
+            "Content-Type: audio/mpeg\r\n",
+            "\r\n",
+            "abc\r\n",
+            "--BOUNDARY\r\n",
+            "Content-Disposition: form-data; name=\"model\"\r\n",
+            "\r\n",
+            "whisper-1\r\n",
+            "--BOUNDARY--\r\n",
+        );
+        assert_eq!(body, expected.as_bytes());
+        assert_eq!(audio_file_name("/tmp/a/b/clip.wav"), "clip.wav");
+        assert_eq!(audio_file_name("C:\\media\\clip.flac"), "clip.flac");
+        assert_eq!(audio_file_name("/tmp/a/b/"), "b");
+        assert_eq!(audio_file_name(""), "audio");
+        assert_eq!(audio_content_type("clip.WAV"), "audio/wav");
+        assert_eq!(audio_content_type("clip.unknown"), "application/octet-stream");
+        assert_eq!(audio_content_type("clip"), "application/octet-stream");
+        assert_eq!(multipart_file_name("a\"b\\c.wav"), "a_b_c.wav");
+    }
+
+    #[tokio::test]
+    async fn transcribe_posts_manual_multipart_file_and_model_fields() {
+        let server = spawn_fake_server(200, "OK", json!({ "text": "hello world", "language": "en" }).to_string());
+        let provider = GoProvider::new(Some("test-key-transcribe".into()), server.base_url.clone());
+        let audio_path = std::env::temp_dir().join(format!("opencode-go-transcribe-test-{}.wav", std::process::id()));
+        std::fs::write(&audio_path, b"fake-wav-bytes").expect("write audio fixture");
+        let audio_path_str = audio_path.to_string_lossy().into_owned();
+
+        let value = tokio::time::timeout(Duration::from_secs(2), provider.transcribe("whisper-1", &audio_path_str))
+            .await
+            .expect("transcribe timed out")
+            .expect("transcribe succeeds");
+        let _ = std::fs::remove_file(&audio_path);
+
+        assert_eq!(value["text"], json!("hello world"));
+        assert_eq!(value["language"], json!("en"));
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /openai/v1/audio/transcriptions"), "request: {captured}");
+        assert_eq!(
+            server.captured_header("Authorization").as_deref(),
+            Some("Bearer test-key-transcribe")
+        );
+        let content_type = server.captured_header("Content-Type").expect("content type present");
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .expect("multipart content type with boundary");
+        assert!(!boundary.is_empty(), "request: {captured}");
+        let expected_name = format!("opencode-go-transcribe-test-{}.wav", std::process::id());
+        assert!(
+            captured.contains(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{expected_name}\""
+            )),
+            "request: {captured}"
+        );
+        assert!(captured.contains("Content-Type: audio/wav"), "request: {captured}");
+        assert!(captured.contains("\r\n\r\nfake-wav-bytes\r\n"), "request: {captured}");
+        assert!(captured.contains("name=\"model\"\r\n\r\nwhisper-1\r\n"), "request: {captured}");
+        assert!(captured.contains(&format!("--{boundary}--\r\n")), "request: {captured}");
+    }
+
+    #[tokio::test]
+    async fn embed_posts_model_and_input_and_parses_embedding_vectors() {
+        let server = spawn_fake_server(
+            200,
+            "OK",
+            json!({
+                "object": "list",
+                "model": "text-embedding-3-small",
+                "data": [
+                    { "object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3] },
+                    { "object": "embedding", "index": 1, "embedding": [0.4, 0.5, 0.6] },
+                ],
+                "usage": { "prompt_tokens": 2, "total_tokens": 2 },
+            })
+            .to_string(),
+        );
+        let provider = GoProvider::new(Some("test-key-embed".into()), server.base_url.clone());
+        let input = ["hello world".to_owned(), "goodbye".to_owned()];
+
+        let value = tokio::time::timeout(Duration::from_secs(2), provider.embed("text-embedding-3-small", &input))
+            .await
+            .expect("embed timed out")
+            .expect("embed succeeds");
+
+        assert_eq!(value["model"], json!("text-embedding-3-small"));
+        let first = value["data"][0]["embedding"].as_array().expect("first embedding array");
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0].as_f64(), Some(0.1));
+        assert_eq!(first[1].as_f64(), Some(0.2));
+        assert_eq!(first[2].as_f64(), Some(0.3));
+        assert_eq!(value["data"][1]["embedding"][2].as_f64(), Some(0.6));
+        assert_eq!(value["usage"]["total_tokens"], json!(2));
+
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /openai/v1/embeddings"), "request: {captured}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer test-key-embed"));
+        let body = server.captured_body();
+        assert_eq!(body["model"], json!("text-embedding-3-small"));
+        assert_eq!(body["input"], json!(["hello world", "goodbye"]));
+    }
+
+    #[tokio::test]
+    async fn speech_posts_model_input_voice_and_returns_raw_bytes() {
+        let server = spawn_fake_server(200, "OK", "fake-mp3-bytes".to_owned());
+        let provider = GoProvider::new(Some("test-key-speech".into()), server.base_url.clone());
+
+        let bytes = tokio::time::timeout(Duration::from_secs(2), provider.speech("tts-1", "Say hello", "alloy"))
+            .await
+            .expect("speech timed out")
+            .expect("speech succeeds");
+
+        assert_eq!(bytes.as_slice(), b"fake-mp3-bytes".as_slice());
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /openai/v1/audio/speech"), "request: {captured}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer test-key-speech"));
+        let body = server.captured_body();
+        assert_eq!(body["model"], json!("tts-1"));
+        assert_eq!(body["input"], json!("Say hello"));
+        assert_eq!(body["voice"], json!("alloy"));
+    }
+
+    #[tokio::test]
+    async fn transcribe_missing_file_and_embed_without_key_fail_before_request() {
+        let provider = GoProvider::new(Some("test-key-transcribe-missing".into()), "http://127.0.0.1:9/openai/v1");
+        let missing = std::env::temp_dir().join(format!("opencode-go-missing-{}.wav", std::process::id()));
+        let missing_str = missing.to_string_lossy().into_owned();
+        let err = provider
+            .transcribe("whisper-1", &missing_str)
+            .await
+            .expect_err("missing audio file must fail");
+        let message = format!("{err:#}");
+        assert!(message.contains("failed to read audio file"), "error: {message}");
+        assert!(!message.contains("test-key-transcribe-missing"), "error leaked key: {message}");
+
+        let provider = GoProvider::new(None, "http://127.0.0.1:9/openai/v1");
+        let err = provider
+            .embed("text-embedding-3-small", &["hi".to_owned()])
+            .await
+            .expect_err("missing API key must fail");
+        assert_eq!(format!("{err:#}"), "OPENCODE_API_KEY not set");
     }
 }

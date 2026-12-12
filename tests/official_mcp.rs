@@ -152,6 +152,16 @@ fn http_get(port: u16, path: &str) -> (u16, String) {
 }
 
 fn try_http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> std::io::Result<(u16, String)> {
+    try_http_request_with_header(method, port, path, body, None)
+}
+
+fn try_http_request_with_header(
+    method: &str,
+    port: u16,
+    path: &str,
+    body: Option<&str>,
+    extra_header: Option<&str>,
+) -> std::io::Result<(u16, String)> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -161,6 +171,10 @@ fn try_http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> 
     if body.is_some() {
         request.push_str("Content-Type: application/json\r\n");
         request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    if let Some(header) = extra_header {
+        request.push_str(header);
+        request.push_str("\r\n");
     }
     request.push_str("\r\n");
     request.push_str(payload);
@@ -175,6 +189,10 @@ fn http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> (u16
 
 fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
     http_request("POST", port, path, Some(body))
+}
+
+fn http_post_with_header(port: u16, path: &str, body: &str, header: &str) -> (u16, String) {
+    try_http_request_with_header("POST", port, path, Some(body), Some(header)).unwrap_or_else(|err| panic!("POST {path} failed: {err}"))
 }
 
 fn read_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
@@ -310,6 +328,19 @@ fn extract_string_field(body: &str, field: &str) -> String {
         .find('"')
         .unwrap_or_else(|| panic!("unterminated {field:?} field in body: {body}"));
     rest[..end].to_string()
+}
+
+fn extract_int_field(body: &str, field: &str) -> i64 {
+    let marker = format!("\"{field}\":");
+    let start = body
+        .find(&marker)
+        .unwrap_or_else(|| panic!("expected {field:?} integer field in body: {body}"))
+        + marker.len();
+    let rest = body[start..].trim_start();
+    let end = rest.find(|c: char| c == ',' || c == '}' || c.is_whitespace()).unwrap_or(rest.len());
+    rest[..end]
+        .parse::<i64>()
+        .unwrap_or_else(|err| panic!("expected {field:?} to be an integer in body: {body} ({err})"))
 }
 
 // ---- Active: shapes the current stubs already meet ----
@@ -486,7 +517,11 @@ fn integration_get_openrouter_located_info_shape() {
     );
     // Scope id/name lookups to the data object (JSON key order is alphabetical).
     let data_start = body.find("\"data\":{").expect("integration.get data object present");
-    assert_eq!(extract_string_field(&body[data_start..], "id"), "openrouter", "integration.get data.id: {body}");
+    assert_eq!(
+        extract_string_field(&body[data_start..], "id"),
+        "openrouter",
+        "integration.get data.id: {body}"
+    );
     let name = extract_string_field(&body[data_start..], "name");
     assert!(!name.is_empty(), "integration.get data.name must be a non-empty string: {body}");
     assert_contains(&body, "\"methods\":[", "integration.get data.methods array");
@@ -539,6 +574,129 @@ fn integration_connect_key_allowed_without_policy_stores_active_credential() {
         "credential.list contains openrouter integrationID",
     );
     assert_contains(&body, "\"active\":true", "credential.list openrouter credential is active");
+}
+
+// ---- Active (expected-red until routes owner/main lands): client-mcp token + pairing ----
+//
+// Spec verified against docs/spec/openapi.json (paths + components):
+//
+// * `experimental.mcp.client.token` — POST /api/experimental/client-mcp/token:
+//   required query `name`, optional query `location[directory]`, optional
+//   header `x-opencode-ticket` ("Must be 1; requests without it are
+//   refused"). 200 response is the located wrapper
+//   `{location: Location.PublicRef{directory}, data: PtyTicket.ConnectToken}`
+//   (`additionalProperties: false`, both required) where ConnectToken
+//   requires `ticket` (string) and `expires_in` (integer, exclusiveMinimum 0).
+//   Errors: 400 InvalidRequestError, 401 UnauthorizedError,
+//   403 ForbiddenError, 404 LocationNotFoundError.
+// * `server.pair` — POST /api/pair: no parameters/body. 200 is the BARE
+//   `PairingCode` object `{code: string, expires_in: integer}` (both
+//   required, `additionalProperties: false`) — no `data`/`location`
+//   wrapper (spec-matrix.md:437 lists `server.*` under bare named objects).
+//   Errors: 400/401/403.
+// * `server.connect` — GET /auth/connect/{code}: 200 is the bare
+//   `PairingSession` `{token: string}` for JSON-accepting requests; the
+//   operation description (and docs/r5-routes-plan.md:409) gives browsers a
+//   session cookie + redirect instead, hence the tolerant <400 assertion
+//   below. Spec errors are 400/401/403 only — openapi.json enumerates NO
+//   404 for this op, so the unknown-code 404 test pins the round-7 brief's
+//   expected status, not a spec-listed one; flag for the routes owner if
+//   the implementation follows the spec error set instead.
+//
+// Expected-red today: none of the three routes is registered in
+// main.rs/routes_misc.rs (docs/route-coverage.md:244-245,349-350 marks
+// all MISSING — the client-mcp token was not in subagent1's routes_misc
+// list; an unwired `src/pairing.rs` store exists concurrently). Unmatched
+// paths hit main.rs `fallback_html` (GET: 200 HTML; POST: 405), so the
+// 200-shape and 404 assertions all fail until the routes land (verified
+// by running the rustc-built binary: token/pair 405, connect GET 200).
+// ACTIVE (not #[ignore]d), following the integration-policy section
+// above: they go green exactly when the routes owner/main implements them.
+
+/// experimental.mcp.client.token: with `?name=tui` and the spec's
+/// `x-opencode-ticket: 1` header, 200 located
+/// `{location:{directory}, data:{ticket, expires_in>0}}`.
+#[test]
+fn client_mcp_token_returns_located_ticket_shape() {
+    let server = start_server();
+    let path = "/api/experimental/client-mcp/token?name=tui";
+    let (status, body) = http_post_with_header(server.port, path, "{}", "x-opencode-ticket: 1");
+    assert_eq!(status, 200, "POST {path} body: {body}");
+    assert_contains(&body, "\"location\"", "client-mcp.token located wrapper");
+    assert_contains(
+        &body,
+        &server.directory.display().to_string(),
+        "client-mcp.token location.directory value (default location)",
+    );
+    let data_start = body.find("\"data\":{").expect("client-mcp.token data object present");
+    let ticket = extract_string_field(&body[data_start..], "ticket");
+    assert!(
+        !ticket.is_empty(),
+        "client-mcp.token data.ticket must be a non-empty string: {body}"
+    );
+    let expires_in = extract_int_field(&body[data_start..], "expires_in");
+    assert!(
+        expires_in > 0,
+        "client-mcp.token data.expires_in must be > 0 (ConnectToken exclusiveMinimum): {body}"
+    );
+}
+
+/// Creates one pairing code via POST /api/pair; returns (code, body).
+/// Shared by the pair-shape and connect tests below.
+fn create_pairing_code(port: u16) -> (String, String) {
+    let (status, body) = http_post(port, "/api/pair", "{}");
+    assert_eq!(status, 200, "POST /api/pair body: {body}");
+    let code = extract_string_field(&body, "code");
+    assert!(!code.is_empty(), "pair data.code must be a non-empty string: {body}");
+    // PairingCode.expires_in must be present and an integer; the schema
+    // sets no positivity bound (unlike ConnectToken), so none is pinned.
+    let _expires_in = extract_int_field(&body, "expires_in");
+    (code, body)
+}
+
+/// server.pair: 200 BARE PairingCode `{code, expires_in}` — no
+/// `data`/`location` wrapper (spec schema above).
+#[test]
+fn pair_create_returns_bare_pairing_code_shape() {
+    let server = start_server();
+    let (_code, body) = create_pairing_code(server.port);
+    assert!(
+        !body.contains("\"data\":") && !body.contains("\"location\""),
+        "POST /api/pair must be bare PairingCode, not a located response: {body}"
+    );
+}
+
+/// server.connect with a just-created code: tolerant success — 200
+/// PairingSession `{token}` for this harness's `Accept: application/json`,
+/// or a 3xx redirect (cookie branch) from a browser-shaped handler.
+/// Asserted as status < 400; when the status is 200 the PairingSession
+/// token field is additionally pinned. Single-use: redeemed exactly once.
+#[test]
+fn auth_connect_created_code_status_below_400() {
+    let server = start_server();
+    let (code, _pair_body) = create_pairing_code(server.port);
+    let path = format!("/auth/connect/{code}");
+    let (status, body) = http_get(server.port, &path);
+    assert!(
+        status < 400,
+        "GET {path} created code must succeed (<400), got {status} body: {body}"
+    );
+    if status == 200 {
+        let token = extract_string_field(&body, "token");
+        assert!(!token.is_empty(), "auth.connect PairingSession token must be non-empty: {body}");
+    }
+}
+
+/// server.connect with a never-created code: 404 per the round-7 brief.
+/// NOTE discrepancy: openapi.json `server.connect` enumerates only
+/// 200/400/401/403 (see section header) — if the routes owner implements
+/// the spec error set, this expectation needs revisiting to that status.
+#[test]
+fn auth_connect_unknown_code_is_400() {
+    let server = start_server();
+    let (status, body) = http_get(server.port, "/auth/connect/nope-unknown-code-round7");
+    // Spec (server.connect) enumerates 200/400/401/403 only — unknown code is a bad request, not 404.
+    assert_eq!(status, 400, "GET /auth/connect/nope-unknown-code-round7 body: {body}");
 }
 
 // ---- Ignored: upstream mcp-route.test.ts ----

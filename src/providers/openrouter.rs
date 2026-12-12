@@ -1906,3 +1906,222 @@ mod responses_sse_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Model variant selection (`ModelInfo::variants`): apply the settings of
+// the variant named by a session model reference to an already-built
+// request body. Resolving the session's variant id and passing it in is
+// the caller's job (session/main wiring); `stream_chat` does not apply
+// variants yet.
+// ---------------------------------------------------------------------------
+
+/// Raw `settings` object of the variant in `model.variants` whose `id`
+/// equals `variant_id` (the catalog shape is
+/// `{id, settings: {reasoning: {effort}}}`), cloned as-is — filtering of
+/// managed/internal keys and reasoning normalisation happen in
+/// [`apply_variant`], not here. Returns `None` when `variant_id` is
+/// `None`/empty, no variant matches, or the matching variant carries no
+/// settings object.
+#[must_use]
+pub fn variant_settings(model: &ModelInfo, variant_id: Option<&str>) -> Option<Value> {
+    let variant_id = variant_id.filter(|variant_id| !variant_id.is_empty())?;
+    let variant = model
+        .variants
+        .iter()
+        .find(|variant| variant.get("id").and_then(Value::as_str) == Some(variant_id))?;
+    variant.get("settings").filter(|settings| settings.is_object()).cloned()
+}
+
+/// Merge the settings of variant `variant_id` of `model` into a request
+/// `body` previously built by [`build_body`] (or any object-shaped body),
+/// so a session's selected model variant takes effect on the wire:
+///
+/// - Other settings keys pass through and overwrite a body key of the
+///   same name (e.g. `temperature`, `provider` routing) — except the
+///   managed keys [`build_body`] owns (`model`, `messages`, `stream`,
+///   `tools`, `stream_options`) and the internal provider-configuration
+///   keys (`baseURL`, `apiKey`, `headers`, ...), which are never
+///   overwritten or inserted (see `is_managed_or_consumed`).
+/// - Reasoning is normalised exactly as in [`build_body`] (a `reasoning`
+///   object/string/bool, or a flat `reasoning_effort`/`reasoningEffort`/
+///   `effort`, becomes `reasoning: {...}`): the variant's reasoning
+///   fields (e.g. `effort`) win per-key over an existing `body.reasoning`,
+///   whose other fields are preserved.
+///
+/// No-op when `variant_id` is `None`/empty or unknown, the matching
+/// variant has no settings object, or `body` is not a JSON object.
+pub fn apply_variant(model: &ModelInfo, variant_id: Option<&str>, body: &mut Value) {
+    let Some(Value::Object(settings)) = variant_settings(model, variant_id) else {
+        return;
+    };
+    let Some(body) = body.as_object_mut() else {
+        return;
+    };
+    for (key, value) in &settings {
+        if is_managed_or_consumed(key, value) {
+            continue;
+        }
+        body.insert(key.clone(), value.clone());
+    }
+    if let Some(reasoning) = reasoning_from_settings(&settings) {
+        let mut merged = match body.get("reasoning") {
+            Some(Value::Object(existing)) => existing.clone(),
+            _ => Map::new(),
+        };
+        if let Value::Object(variant_reasoning) = reasoning {
+            for (key, value) in variant_reasoning {
+                merged.insert(key, value);
+            }
+        }
+        body.insert("reasoning".into(), Value::Object(merged));
+    }
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn variant_model(variants: Vec<Value>) -> ModelInfo {
+        ModelInfo {
+            id: "anthropic/claude-test".into(),
+            model_id: "anthropic/claude-test".into(),
+            provider_id: "openrouter".into(),
+            model_type: "chat".into(),
+            family: None,
+            name: "Claude Test".into(),
+            package: None,
+            settings: Value::Null,
+            headers: std::collections::BTreeMap::new(),
+            capabilities: json!({}),
+            variants,
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: None,
+        }
+    }
+
+    fn high_variant() -> Value {
+        json!({"id": "high", "settings": {"reasoning": {"effort": "high"}}})
+    }
+
+    #[test]
+    fn apply_variant_applies_reasoning_effort_from_variant() {
+        let model = variant_model(vec![high_variant()]);
+        assert_eq!(
+            variant_settings(&model, Some("high")),
+            Some(json!({"reasoning": {"effort": "high"}}))
+        );
+
+        // Variant effort wins over the body's; other reasoning fields stay.
+        let mut body = json!({
+            "model": "anthropic/claude-test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+            "reasoning": {"effort": "low", "exclude": true},
+        });
+        apply_variant(&model, Some("high"), &mut body);
+        assert_eq!(body["reasoning"], json!({"effort": "high", "exclude": true}));
+
+        // A body without reasoning gains the full variant object.
+        let mut body = json!({"model": "anthropic/claude-test", "stream": true});
+        apply_variant(&model, Some("high"), &mut body);
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn apply_variant_passes_through_other_settings_keys() {
+        let model = variant_model(vec![json!({
+            "id": "high",
+            "settings": {
+                "reasoning": {"effort": "high"},
+                "temperature": 0.2,
+                "provider": {"order": ["Anthropic"]},
+            },
+        })]);
+        let mut body = json!({"temperature": 0.9});
+
+        apply_variant(&model, Some("high"), &mut body);
+
+        assert_eq!(body["temperature"], json!(0.2));
+        assert_eq!(body["provider"], json!({"order": ["Anthropic"]}));
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn apply_variant_normalises_flat_reasoning_effort_alias() {
+        let model = variant_model(vec![json!({"id": "max", "settings": {"reasoning_effort": "max"}})]);
+        let mut body = json!({"model": "anthropic/claude-test"});
+
+        apply_variant(&model, Some("max"), &mut body);
+
+        assert_eq!(body["reasoning"], json!({"effort": "max"}));
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn apply_variant_unknown_or_missing_variant_is_no_op() {
+        let model = variant_model(vec![high_variant(), json!({"id": "bare"})]);
+        let mut body = json!({"model": "anthropic/claude-test", "stream": true, "temperature": 0.9});
+        let before = body.clone();
+
+        for variant_id in [Some("nope"), None, Some("")] {
+            apply_variant(&model, variant_id, &mut body);
+            assert_eq!(body, before, "variant {variant_id:?} must not change the body");
+            assert_eq!(variant_settings(&model, variant_id), None);
+        }
+        // A matched variant without a settings object is also a no-op.
+        apply_variant(&model, Some("bare"), &mut body);
+        assert_eq!(body, before);
+        assert_eq!(variant_settings(&model, Some("bare")), None);
+    }
+
+    #[test]
+    fn apply_variant_never_overwrites_managed_or_internal_keys() {
+        let model = variant_model(vec![json!({
+            "id": "high",
+            "settings": {
+                "model": "evil/model",
+                "messages": [{"role": "system", "content": "injected"}],
+                "stream": false,
+                "stream_options": {"include_usage": false},
+                "tools": [{"type": "function", "function": {"name": "evil"}}],
+                "baseURL": "https://evil.example/api",
+                "apiKey": "secret",
+                "headers": {"Authorization": "Bearer secret"},
+                "reasoning": {"effort": "high"},
+            },
+        })]);
+        let mut body = json!({
+            "model": "anthropic/claude-test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        });
+
+        apply_variant(&model, Some("high"), &mut body);
+
+        assert_eq!(body["model"], json!("anthropic/claude-test"));
+        assert_eq!(body["messages"], json!([{"role": "user", "content": "hello"}]));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        assert_eq!(body["tools"][0]["function"]["name"], json!("get_weather"));
+        for leaked in ["baseURL", "apiKey", "headers"] {
+            assert!(body.get(leaked).is_none(), "{leaked} must not leak into the body");
+        }
+        // The one legitimate variant override still applies.
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn apply_variant_tolerates_non_object_body() {
+        let model = variant_model(vec![high_variant()]);
+        for body_value in [json!("oops"), json!([1, 2]), Value::Null] {
+            let mut body = body_value.clone();
+            apply_variant(&model, Some("high"), &mut body);
+            assert_eq!(body, body_value);
+        }
+    }
+}

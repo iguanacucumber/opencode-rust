@@ -159,12 +159,18 @@ struct SpaceState {
 struct Attached {
     tx: mpsc::UnboundedSender<Value>,
     covered: HashMap<String, u64>,
+    /// Set by [`SpaceStore::attach_bus_stream`]: live frames arrive
+    /// via the bus-forwarding task, so `write_batch` must not also
+    /// deliver them directly on this channel (duplicates). Catch-up
+    /// from `subscribe` still uses this channel directly.
+    bus_forwarded: bool,
 }
 
 struct Inner {
     epoch: String,
     spaces: BTreeMap<String, SpaceState>,
     streams: HashMap<String, Attached>,
+    bus: Option<crate::events::SpaceBus>,
 }
 
 /// In-memory MVS space store. One global lock, never held across
@@ -187,12 +193,22 @@ impl SpaceStore {
                 epoch: new_epoch(),
                 spaces: BTreeMap::new(),
                 streams: HashMap::new(),
+                bus: None,
             }),
         }
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Attach the space broadcast bus: every revision-changing
+    /// write (and every `reset`, as a per-space resync) is then
+    /// published on it, in revision order, under the store lock.
+    /// Publish is a non-blocking broadcast send, so this never
+    /// blocks the writer. Replaces any previously set bus.
+    pub fn set_bus(&self, bus: crate::events::SpaceBus) {
+        self.lock_inner().bus = Some(bus);
     }
 
     /// Current epoch (`Space.Epoch`, a UUIDv4 string).
@@ -218,11 +234,21 @@ impl SpaceStore {
     /// Replace the epoch only (spaces, heads, tombstones, and stream
     /// subscriptions survive). Every previously issued cursor becomes
     /// unusable: the next sync snapshots, subscribe resyncs. Returns
-    /// the new epoch.
+    /// the new epoch. If a bus is set (see [`Self::set_bus`]), one
+    /// resync frame per known space is published on it.
     pub fn reset(&self) -> String {
         let mut inner = self.lock_inner();
         inner.epoch = new_epoch();
-        inner.epoch.clone()
+        let epoch = inner.epoch.clone();
+        // No entries change on reset (data survives), so there are
+        // no per-change frames to publish; notify bus subscribers
+        // per known space that their cursors are now unusable.
+        if let Some(bus) = &inner.bus {
+            for space in inner.spaces.keys() {
+                bus.publish_space(space, frame("experimental.space.resync", json!({"space": space})));
+            }
+        }
+        epoch
     }
 
     /// Alias for [`Self::reset`].
@@ -251,6 +277,7 @@ impl SpaceStore {
             Attached {
                 tx,
                 covered: HashMap::new(),
+                bus_forwarded: false,
             },
         );
         rx
@@ -261,6 +288,52 @@ impl SpaceStore {
     /// [`STREAM_NOT_FOUND`].
     pub fn detach(&self, stream_id: &str) -> bool {
         self.lock_inner().streams.remove(stream_id).is_some()
+    }
+
+    /// Like [`Self::attach`], plus a spawned task forwarding every
+    /// frame published on `bus` into this stream's channel, so a
+    /// handler merging only the returned receiver sees bus-driven
+    /// live frames alongside direct subscribe catch-up. Returns
+    /// `(stream_id, receiver)`; mirror of `attach` — the receiver
+    /// must be returned to the caller or forwarded frames have
+    /// nowhere to go.
+    ///
+    /// Must be called from within a Tokio runtime (the async
+    /// handlers): it `tokio::spawn`s the forwarding task, which
+    /// panics outside a runtime, and ends when the receiver is
+    /// dropped, the stream is detached and drained, or `bus`
+    /// closes. Pass the same bus given to [`Self::set_bus`] (same
+    /// channel): live delivery to bus-forwarded streams is via
+    /// the bus alone, never also direct, so a different bus would
+    /// silently lose their live frames. Forwarding is unfiltered
+    /// (every space, verbatim) — the caller filters by subscribed
+    /// space via the top-level `space` tag (see
+    /// `crate::events::matches_space`). Lagged bus frames are
+    /// skipped, not fatal.
+    pub fn attach_bus_stream(&self, bus: &crate::events::SpaceBus) -> (String, mpsc::UnboundedReceiver<Value>) {
+        let id = crate::events::stream_id();
+        let rx = self.register_stream(&id);
+        let tx = {
+            let mut inner = self.lock_inner();
+            let att = inner.streams.get_mut(&id).expect("stream just registered");
+            att.bus_forwarded = true;
+            att.tx.clone()
+        };
+        let mut bus_rx = bus.subscribe_space();
+        let _ = tokio::spawn(async move {
+            loop {
+                match bus_rx.recv().await {
+                    Ok(v) => {
+                        if tx.send(v).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        (id, rx)
     }
 
     /// Single-space write: apply `changes` in order (each entry is
@@ -346,11 +419,25 @@ impl SpaceStore {
 
         // Live delivery, still under the lock: per written change in
         // order, to every stream whose covered revision precedes it.
+        // Bus-forwarded streams are skipped when a bus is set: they
+        // receive the same change once via the publish below.
+        let has_bus = inner.bus.is_some();
         for w in &written {
             for att in inner.streams.values_mut() {
+                if has_bus && att.bus_forwarded {
+                    continue;
+                }
                 if att.covered.get(&w.space).is_some_and(|&c| w.revision > c) {
                     let _ = att.tx.send(change_frame(&w.space, &w.key, w.value.as_deref(), w.revision));
                 }
+            }
+        }
+
+        // Bus subscribers see the same change, in the same order,
+        // tagged with its space by `publish_space`.
+        if let Some(bus) = &inner.bus {
+            for w in &written {
+                bus.publish_space(&w.space, bus_change_frame(&w.space, &w.key, w.value.as_deref(), w.revision));
             }
         }
 
@@ -509,7 +596,7 @@ fn new_epoch() -> String {
 }
 
 /// SSE envelope mirroring `EventBus::envelope`'s common core
-/// (`id`/`created`/`type`/`data`); the store holds no bus instance.
+/// (`id`/`created`/`type`/`data`).
 fn frame(ty: &str, data: Value) -> Value {
     json!({
         "id": crate::types::gen_id("evt"),
@@ -530,6 +617,23 @@ fn change_frame(space: &str, key: &str, value: Option<&str>, revision: u64) -> V
             json!({"space": space, "key": key, "revision": revision}),
         ),
     }
+}
+
+/// Frame published on the space bus for one written change: the
+/// [`change_frame`] envelope, plus the bare change fields
+/// (`key`, `value` — `null` on delete, `revision`, `deleted`)
+/// repeated at top level so bus subscribers can route/filter
+/// without unwrapping `data` (`publish_space` adds the `space`
+/// routing tag on top of this).
+fn bus_change_frame(space: &str, key: &str, value: Option<&str>, revision: u64) -> Value {
+    let mut envelope = change_frame(space, key, value, revision);
+    if let Value::Object(map) = &mut envelope {
+        map.insert("key".to_string(), json!(key));
+        map.insert("value".to_string(), value.map_or(Value::Null, |v| json!(v)));
+        map.insert("revision".to_string(), json!(revision));
+        map.insert("deleted".to_string(), json!(value.is_none()));
+    }
+    envelope
 }
 
 fn valid_space_name(s: &str) -> bool {
@@ -1028,5 +1132,73 @@ mod tests {
         ]);
         assert!(dup.is_err(), "duplicate spaces must fail");
         assert!(store.sync_spaces(&[]).is_err(), "empty spaces must fail");
+    }
+
+    #[test]
+    fn write_publishes_change_frames_to_bus_subscriber() {
+        let store = SpaceStore::new();
+        let bus = crate::events::SpaceBus::new();
+        let mut rx = bus.subscribe_space();
+        store.set_bus(bus);
+
+        store.write("s", vec![set("a", "1")]).expect("write ok");
+        let ev = rx.try_recv().expect("bus received set frame");
+        assert_eq!(ev["space"], "s");
+        assert_eq!(ev["key"], "a");
+        assert_eq!(ev["value"], "1");
+        assert_eq!(ev["revision"], 1);
+        assert_eq!(ev["deleted"], json!(false));
+        assert_eq!(ev["type"], "experimental.space.updated");
+        assert_eq!(ev["data"], json!({"space": "s", "key": "a", "value": "1", "revision": 1}));
+
+        store.write("s", vec![del("a")]).expect("delete ok");
+        let ev = rx.try_recv().expect("bus received delete frame");
+        assert_eq!(ev["space"], "s");
+        assert_eq!(ev["key"], "a");
+        assert_eq!(ev["value"], Value::Null);
+        assert_eq!(ev["revision"], 2);
+        assert_eq!(ev["deleted"], json!(true));
+        assert_eq!(ev["type"], "experimental.space.deleted");
+        assert_eq!(ev["data"], json!({"space": "s", "key": "a", "revision": 2}));
+
+        // A no-op delete takes no revision and publishes nothing.
+        store.write("s", vec![del("a")]).expect("noop delete ok");
+        assert!(rx.try_recv().is_err(), "no frame for a no-op delete");
+    }
+
+    #[test]
+    fn reset_publishes_resync_per_known_space_to_bus_subscriber() {
+        let store = SpaceStore::new();
+        let bus = crate::events::SpaceBus::new();
+        let mut rx = bus.subscribe_space();
+        store.set_bus(bus);
+        store.write("s", vec![set("a", "1")]).expect("write ok");
+        rx.try_recv().expect("bus received set frame");
+
+        store.reset();
+        let ev = rx.try_recv().expect("bus received resync frame");
+        assert_eq!(ev["space"], "s");
+        assert_eq!(ev["type"], "experimental.space.resync");
+        assert_eq!(ev["data"], json!({"space": "s"}));
+        assert!(rx.try_recv().is_err(), "exactly one resync frame");
+    }
+
+    #[tokio::test]
+    async fn attach_bus_stream_forwards_bus_frames_to_stream_receiver() {
+        let store = SpaceStore::new();
+        let bus = crate::events::SpaceBus::new();
+        store.set_bus(bus.clone());
+        let (stream_id, mut rx) = store.attach_bus_stream(&bus);
+
+        store.write("s", vec![set("a", "1")]).expect("write ok");
+        let ev = rx.recv().await.expect("forwarded bus frame");
+        assert_eq!(ev["space"], "s");
+        assert_eq!(ev["key"], "a");
+        assert_eq!(ev["value"], "1");
+        assert_eq!(ev["revision"], 1);
+        assert_eq!(ev["deleted"], json!(false));
+
+        assert!(store.detach(&stream_id));
+        assert!(!store.detach(&stream_id));
     }
 }

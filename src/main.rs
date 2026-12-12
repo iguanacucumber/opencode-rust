@@ -2,6 +2,8 @@
 mod catalog;
 mod config;
 mod events;
+mod location_tracker;
+mod pairing;
 mod providers;
 mod pty_ws;
 mod routes_misc;
@@ -48,6 +50,8 @@ pub struct AppState {
     pub pty_tickets: Arc<pty_ws::TicketStore>,
     pub pty_persistent: Arc<pty_ws::PersistentPtyHub>,
     pub space_store: Arc<space::SpaceStore>,
+    pub password: Option<String>,
+    pub pairing: Arc<pairing::PairingStore>,
 }
 
 fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
@@ -55,6 +59,25 @@ fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
         "location": {"directory": dir},
         "data": serde_json::to_value(data).unwrap_or(Value::Null)
     }))
+}
+
+
+async fn pair_create(State(s): State<AppState>) -> Json<Value> {
+    Json(s.pairing.create())
+}
+
+async fn pair_connect(State(s): State<AppState>, Path(code): Path<String>) -> impl IntoResponse {
+    match s.pairing.redeem(&code) {
+        Ok(session) => Json(session).into_response(),
+        Err(e) if e == pairing::ERR_ALREADY_REDEEMED => (
+            StatusCode::FORBIDDEN,
+            Json(crate::types::err_body("ForbiddenError", "pairing code already redeemed", vec![])),
+        ).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body("InvalidRequestError", &e, vec![])),
+        ).into_response(),
+    }
 }
 
 async fn info(State(_s): State<AppState>) -> Json<Value> {
@@ -98,14 +121,16 @@ fn percent_decode_or_raw(s: &str) -> String {
 /// Location resolution precedence (upstream location.ts): non-empty
 /// `location[directory]` query > `x-opencode-directory` header > server dir.
 fn request_dir(s: &AppState, pairs: &[(String, String)], headers: &axum::http::HeaderMap) -> String {
-    if query_one(pairs, "location[directory]").is_some_and(|v| !v.is_empty()) {
-        return config::resolve_location_dir(&s.directory, pairs);
-    }
-    if let Some(h) = headers.get("x-opencode-directory").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
+    let dir = if query_one(pairs, "location[directory]").is_some_and(|v| !v.is_empty()) {
+        config::resolve_location_dir(&s.directory, pairs)
+    } else if let Some(h) = headers.get("x-opencode-directory").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
         let decoded = percent_decode_or_raw(h);
-        return config::resolve_location_dir(&s.directory, &[("location[directory]".to_string(), decoded)]);
-    }
-    s.directory.clone()
+        config::resolve_location_dir(&s.directory, &[("location[directory]".to_string(), decoded)])
+    } else {
+        s.directory.clone()
+    };
+    location_tracker::register(&dir);
+    dir
 }
 
 fn loc_gate(dir: &str) -> Option<axum::response::Response> {
@@ -891,6 +916,18 @@ async fn active_sessions(State(s): State<AppState>) -> Json<Value> {
     Json(json!({"data": {}}))
 }
 
+struct StreamGuard {
+    registry: Arc<events::StreamRegistry>,
+    store: Arc<space::SpaceStore>,
+    id: String,
+}
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.registry.unregister(&self.id);
+        self.store.detach(&self.id);
+    }
+}
+
 async fn event_stream(
     State(s): State<AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
@@ -903,34 +940,52 @@ async fn event_stream(
             return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e))).into_response();
         }
     }
+    let stream_id = events::stream_id();
+    s.bus.register_stream(&stream_id);
+    let store_rx = s.space_store.register_stream(&stream_id);
     let mut rx = s.bus.subscribe();
-    let seed = s.bus.connected_envelope(&events::stream_id());
+    let seed = s.bus.connected_envelope(&stream_id);
     let seed_ev = Event::default().json_data(seed).unwrap_or_else(|_| Event::default().data("{}"));
-    let rest = futures_util::stream::unfold((rx, types), |(mut rx, types)| async move {
+    let guard = StreamGuard { registry: s.bus.streams.clone(), store: s.space_store.clone(), id: stream_id.clone() };
+    let init = (rx, store_rx, types, guard);
+    let rest = futures_util::stream::unfold(init, |(mut rx, mut store_rx, types, guard)| async move {
         loop {
-            match rx.recv().await {
-                Ok(v) => {
-                    {
-                        let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                        if !events::matches_types(ty, &types) {
-                            continue;
+            tokio::select! {
+                biased;
+                main = rx.recv() => {
+                    match main {
+                        Ok(v) => {
+                            let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                            if !events::matches_types(ty, &types) { continue; }
+                            return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, types, guard)));
+                        }
+                        Err(_) => return None,
+                    }
+                }
+                catchup = store_rx.recv() => {
+                    match catchup {
+                        Some(v) => return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, types, guard))),
+                        None => {
+                            // store sender dropped (detach raced): wait on main only by
+                            // parking store_rx branch — emulate with long pending recv via main loop:
+                            match rx.recv().await {
+                                Ok(v) => {
+                                    let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                                    if !events::matches_types(ty, &types) { continue; }
+                                    return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, types, guard)));
+                                }
+                                Err(_) => return None,
+                            }
                         }
                     }
-                    return Some((
-                        Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))),
-                        (rx, types),
-                    ));
                 }
-                // Lagged: terminate only this subscriber (upstream SubscriberOverflowError),
-                // encode failure also terminates rather than emitting placeholder frames.
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return None,
             }
         }
     });
     let stream = futures_util::stream::once(async move { Ok(seed_ev) }).chain(rest);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("ping")).into_response()
 }
+
 
 async fn fallback_html() -> Html<&'static str> {
     Html("<!doctype html><html><head><title>opencode-rust</title></head><body>opencode-rust</body></html>")
@@ -973,6 +1028,21 @@ fn is_allowed_request_origin(origin: &str, host: Option<&str>, extra: &[String])
     is_allowed_cors_origin(origin, extra)
 }
 
+
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 async fn cors_and_site_middleware(
     State(s): State<AppState>,
     req: axum::extract::Request,
@@ -984,6 +1054,20 @@ async fn cors_and_site_middleware(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|y| y.to_string())).collect())
         .unwrap_or_default();
+    // Basic auth (upstream ServerAuth): when a server password is configured,
+    // /api/* requires Authorization: Basic opencode:<password> (session
+    // tokens issued by pairing are also accepted upstream; not minted here).
+    if let Some(pw) = &s.password {
+        let path_now = req.uri().path();
+        let is_preflight_now = req.method() == axum::http::Method::OPTIONS && req.headers().contains_key("access-control-request-method");
+        if (path_now == "/api" || path_now.starts_with("/api/")) && !path_now.starts_with("/auth/") && !is_preflight_now {
+            let expected = format!("Basic {}", b64_encode(format!("opencode:{pw}").as_bytes()));
+            let provided = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if provided != expected {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"_tag": "UnauthorizedError", "message": "Authentication required"}))).into_response();
+            }
+        }
+    }
     let origin = req.headers().get("origin").and_then(|v| v.to_str().ok()).map(|x| x.to_string());
     let host = req.headers().get("host").and_then(|v| v.to_str().ok()).map(|x| x.to_string());
     let site = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -1061,6 +1145,12 @@ async fn main() -> anyhow::Result<()> {
 
     let mut registry = providers::build_registry();
     {
+        let cached = catalog::load_cached_models();
+        if !cached.is_empty() {
+            registry.replace_models(cached);
+        }
+    }
+    {
         let cfg = config::load(&directory);
         registry.merge_config(&cfg.raw);
         // Policy gate: `provider.use` deny rules remove providers (and their
@@ -1091,6 +1181,8 @@ async fn main() -> anyhow::Result<()> {
         pty_tickets: Arc::new(pty_ws::TicketStore::default()),
         pty_persistent: Arc::new(pty_ws::PersistentPtyHub::default()),
         space_store: Arc::new(space::SpaceStore::new()),
+        password: std::env::var("OPENCODE_RUST_PASSWORD").ok().filter(|v| !v.is_empty()),
+        pairing: Arc::new(pairing::PairingStore::default()),
     };
 
     // Background catalog refresh loop: listener binds immediately with the
@@ -1105,8 +1197,11 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    state.space_store.set_bus(state.bus.space_bus.clone());
     let app = Router::new()
         .route("/api/info", get(info))
+        .route("/api/pair", post(pair_create))
+        .route("/auth/connect/{code}", get(pair_connect))
         .route("/api/location", get(location))
         .route("/api/location/reload", post(location_reload))
         .route("/api/model", get(list_models))

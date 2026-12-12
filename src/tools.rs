@@ -1302,6 +1302,10 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
             } else {
                 text.to_string()
             };
+            // Best-effort snapshot of the existing file before overwrite.
+            if existed {
+                let _ = snapshot_before_write_in(cwd, &path);
+            }
             match std::fs::write(&path, final_content) {
                 Ok(_) => {
                     if existed {
@@ -1409,6 +1413,8 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
                         };
                     }
                     let final_content = if bom { format!("\u{FEFF}{replaced}") } else { replaced };
+                    // Best-effort snapshot before modifying the existing file.
+                    let _ = snapshot_before_write_in(cwd, &path);
                     match std::fs::write(&path, final_content) {
                         Ok(_) => format!(
                             "Edited {resource} ({replacements_count} replacement{})",
@@ -1543,11 +1549,11 @@ const MAX_FILE_DIFF_LINES: usize = 200;
 
 // --- File snapshots (content-addressed store under `.opencode/snapshots`) ---
 //
-// `execute` has no session context, so snapshotting is exposed as helpers
-// for the session/main layer to call around a write/edit:
-// `snapshot_before_write_in(cwd, path)` (preferred: the store is exactly
-// `snapshot_store_dir(cwd)`) before mutating, and `restore_snapshot_in`
-// to undo. The bare `snapshot_before_write` / `restore_snapshot` forms
+// `execute`'s write/edit branches call `snapshot_before_write_in(cwd,
+// path)` best-effort before overwriting an existing file (the store is
+// exactly `snapshot_store_dir(cwd)`); the helpers are also exposed for
+// the session/main layer, which can undo via `restore_snapshot_in`.
+// The bare `snapshot_before_write` / `restore_snapshot` forms
 // (no `cwd`) infer the store root from the target path's ancestors:
 // nearest ancestor containing `.opencode` or `.git`, else the process
 // working directory when the path is under it, else the file's own
@@ -1664,11 +1670,7 @@ fn snapshot_before_write_to(store: &Path, path: &Path) -> Option<String> {
         Err(_) => {
             let _ = std::fs::remove_file(&tmp);
             // A racing snapshot of the same content may have landed.
-            if dest.is_file() {
-                Some(hash)
-            } else {
-                None
-            }
+            if dest.is_file() { Some(hash) } else { None }
         }
     }
 }
@@ -2711,6 +2713,59 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&nested).expect("nested restored"), "nested\n");
 
         cleanup(&proj);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn execute_write_and_edit_snapshot_before_modify_and_restore() {
+        let dir = temp_root("snapshot-execute");
+        let file = dir.join("a.txt");
+
+        // `write` creates the file; nothing exists to snapshot yet.
+        assert_eq!(
+            execute("write", &json!({"filePath": "a.txt", "content": "original\n"}), &dir),
+            "Created file successfully: a.txt"
+        );
+        assert_eq!(list_snapshots(&dir), Vec::<(String, PathBuf)>::new());
+
+        // `edit` snapshots the pre-edit content before modifying it.
+        assert_eq!(
+            execute(
+                "edit",
+                &json!({"filePath": "a.txt", "oldString": "original", "newString": "edited"}),
+                &dir
+            ),
+            "Edited a.txt (1 replacement)"
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("edited"), "edited\n");
+        let listed = list_snapshots(&dir);
+        assert_eq!(listed.len(), 1, "edit must snapshot exactly once: {listed:?}");
+        let (hash, stored) = &listed[0];
+        assert_eq!(stored, &snapshot_store_dir(&dir).join(hash));
+        assert!(stored.is_file(), "snapshot exists in store dir");
+        assert_eq!(std::fs::read_to_string(stored).expect("stored"), "original\n");
+
+        restore_snapshot_in(&dir, hash, &file).expect("restore original");
+        assert_eq!(std::fs::read_to_string(&file).expect("restored"), "original\n");
+
+        // `write` overwriting an existing file snapshots it too.
+        assert_eq!(
+            execute("write", &json!({"filePath": "a.txt", "content": "edited\n"}), &dir),
+            "Wrote file successfully: a.txt"
+        );
+        assert_eq!(
+            execute("write", &json!({"filePath": "a.txt", "content": "overwritten\n"}), &dir),
+            "Wrote file successfully: a.txt"
+        );
+        restore_snapshot_in(&dir, hash, &file).expect("restore original again");
+        assert_eq!(std::fs::read_to_string(&file).expect("restored"), "original\n");
+        let edited_hash = list_snapshots(&dir)
+            .into_iter()
+            .find(|(_, p)| std::fs::read_to_string(p).ok().as_deref() == Some("edited\n"))
+            .map(|(h, _)| h)
+            .expect("write-overwrite snapshot of edited content");
+        restore_snapshot_in(&dir, &edited_hash, &file).expect("restore edited");
+        assert_eq!(std::fs::read_to_string(&file).expect("restored"), "edited\n");
         cleanup(&dir);
     }
 

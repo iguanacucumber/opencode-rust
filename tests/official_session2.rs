@@ -63,10 +63,43 @@ fn unique_suffix() -> String {
 }
 
 fn start_server() -> Server {
+    start_server_with_config(None, &[])
+}
+
+/// Variant spawn helper (mirrors `spawn_with_dir` in tests/official_mcp.rs):
+/// the base helper creates the server directory empty, so a fixture
+/// `opencode.json` must be written before spawn. `config::load` reads
+/// `<directory>/opencode.json` (src/config.rs `load`), and both the legacy
+/// `command` and native `commands` spellings normalize to a command entry
+/// requiring `template` (src/config.rs `migrate_legacy_command` /
+/// `normalize_native_command`). Also writes a `.opencode/command/test.md`
+/// markdown command so implementations discovering commands from files see
+/// the same `test` command.
+fn spawn_with_config(opencode_json: &str) -> Server {
+    start_server_with_config(
+        Some(opencode_json),
+        &[(
+            ".opencode/command/test.md",
+            "---\ndescription: fixture test command\n---\nTestCommandTemplate42 $ARGUMENTS\n",
+        )],
+    )
+}
+
+fn start_server_with_config(opencode_json: Option<&str>, extra_files: &[(&str, &str)]) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-session2-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory for official-session2 server");
+    if let Some(content) = opencode_json {
+        std::fs::write(directory.join("opencode.json"), content).expect("write fixture opencode.json");
+    }
+    for (rel, content) in extra_files {
+        let path = directory.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create fixture file parent directory");
+        }
+        std::fs::write(&path, content).expect("write fixture file");
+    }
     let db_path = std::env::temp_dir().join(format!("opencode-rust-official-session2-{suffix}.db"));
 
     let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
@@ -1651,4 +1684,202 @@ fn session_inbox_missing_session_active() {
     assert_eq!(status, 404, "GET inbox missing session body: {body}");
     assert_contains(&body, "SessionNotFoundError", "inbox missing session tag");
     assert_contains(&body, &missing, "inbox missing sessionID");
+}
+
+// ---------------------------------------------------------------------------
+// Active (round 7): remaining session param routes, being wired by the
+// routes_misc owner (subagent 1). None of the five routes below exists in
+// src/main.rs / src/routes_misc.rs today (grep-verified), so all six tests
+// are EXPECTED-RED until that wiring lands — deliberately active (not
+// #[ignore]), same pattern as the round-5/6 sections above. Shapes are
+// pinned to docs/spec/openapi.json, with two documented tolerances where
+// the round-7 brief and the spec diverge:
+//   * command body: brief sends {command, arguments}, spec sends
+//     {name, text} (both required, additionalProperties:false). Bodies
+//     below carry BOTH spellings so either parser sees its required
+//     fields; `Json<Value>` handlers in this codebase ignore extras.
+//   * environment body: brief sends {env}, spec sends {variables};
+//     both keys are sent with the same map.
+//   * known command success: brief expects 200 {data} (inbox-ish), spec
+//     says 204 No Content. 200|204 accepted; a 200 must carry {data}.
+// The brief's unknown-command example name "init" is NOT used as the
+// unknown probe: GET /api/command hardcodes `init` (src/main.rs
+// `list_commands`), so init may legitimately resolve as known. A unique
+// name is unknown under any command registry.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_command_unknown_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    let unknown_command = "missing-cmd-xyz";
+    let body =
+        format!("{{\"command\":\"{unknown_command}\",\"name\":\"{unknown_command}\",\"arguments\":\"cmdarg42\",\"text\":\"cmdarg42\"}}");
+    let (status, resp) = http_post_status_body(port, &format!("/api/session/{session_id}/command"), &body);
+    assert_eq!(status, 404, "POST command unknown must be 404, body: {resp}");
+    assert_contains(&resp, "CommandNotFoundError", "unknown command tag");
+    assert_contains(&resp, &format!("\"command\":\"{unknown_command}\""), "unknown command name field");
+    assert_contains(&resp, "\"message\":", "unknown command message field");
+
+    // Missing session is also 404 (spec anyOf SessionNotFound |
+    // CommandNotFound | LocationNotFound; tag not pinned here).
+    let missing = fake_id("ses");
+    let (status, resp) = http_post_status_body(port, &format!("/api/session/{missing}/command"), &body);
+    assert_eq!(status, 404, "POST command missing session must be 404, body: {resp}");
+}
+
+#[test]
+fn session_command_known_fixture_active_route() {
+    // Fixture command `test` defined three ways so any discovery path in
+    // the implementation finds it: legacy `command` and native `commands`
+    // in opencode.json (both require `template` per config normalization)
+    // and `.opencode/command/test.md` (written by spawn_with_config).
+    let opencode_json = r#"{"command":{"test":{"template":"TestCommandTemplate42 $ARGUMENTS","description":"fixture test command"}},"commands":{"test":{"template":"TestCommandTemplate42 $ARGUMENTS","description":"fixture test command"}}}"#;
+    let server = spawn_with_config(opencode_json);
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    let (status, resp) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/command"),
+        "{\"command\":\"test\",\"name\":\"test\",\"arguments\":\"cmdarg42\",\"text\":\"cmdarg42\"}",
+    );
+    assert!(
+        status == 200 || status == 204,
+        "POST known command must be 200 (brief) or 204 (spec), got {status}: {resp}"
+    );
+    assert!(
+        !resp.contains("CommandNotFoundError"),
+        "known command must not answer CommandNotFoundError: {resp}"
+    );
+    if status == 200 {
+        assert_contains(&resp, "\"data\":", "known command data envelope");
+    }
+
+    // Inbox-ish follow-up: when the 200 shape carries the enqueued item
+    // id, that item must be listed in the session inbox.
+    if resp.contains("\"id\":\"") {
+        let item_id = extract_id(&resp);
+        assert!(item_id.starts_with("msg_"), "known command item id must be msg_*: {item_id}");
+        let (status, body) = http_get(port, &format!("/api/session/{session_id}/inbox"));
+        assert_eq!(status, 200, "GET inbox after known command body: {body}");
+        assert_contains(&body, &item_id, "inbox contains known-command item");
+        assert_contains(&body, &format!("\"sessionID\":\"{session_id}\""), "inbox item sessionID");
+    }
+}
+
+#[test]
+fn session_environment_put_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Both spellings sent: brief {env:{...}}, spec {variables:{...}}.
+    let (status, body) = http_request(
+        "PUT",
+        port,
+        &format!("/api/session/{session_id}/environment"),
+        Some("{\"env\":{\"A\":\"1\"},\"variables\":{\"A\":\"1\"}}"),
+    );
+    assert!((200..300).contains(&status), "PUT environment must be 2xx, got {status}: {body}");
+
+    let missing = fake_id("ses");
+    let (status, body) = http_request(
+        "PUT",
+        port,
+        &format!("/api/session/{missing}/environment"),
+        Some("{\"env\":{\"A\":\"1\"},\"variables\":{\"A\":\"1\"}}"),
+    );
+    assert_eq!(status, 404, "PUT environment missing session body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "environment missing session tag");
+    assert_contains(&body, &missing, "environment missing sessionID");
+}
+
+#[test]
+fn session_generate_no_provider_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Fresh server: no provider key configured for the session model, so
+    // generation cannot succeed. Brief accepts 502 ProviderRequestError
+    // or 503 (spec: 503 ServiceUnavailableError); _tag must be present
+    // and name one of the two.
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/generate"), "{\"prompt\":\"hi\"}");
+    assert!(
+        status == 502 || status == 503,
+        "POST generate without provider must be 502/503, got {status}: {body}"
+    );
+    assert_contains(&body, "\"_tag\":\"", "generate error _tag present");
+    assert!(
+        body.contains("ProviderRequestError") || body.contains("ServiceUnavailableError"),
+        "generate error tag must be ProviderRequestError or ServiceUnavailableError: {body}"
+    );
+}
+
+#[test]
+fn session_message_get_found_missing_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Seed via synthetic. NOTE: POST /synthetic today returns the INBOX
+    // item id (src/main.rs `session_synthetic` returns the enqueue item;
+    // the stored message id is minted separately in
+    // `Engine::add_synthetic`), so the found-case id is taken from the
+    // message list — the messages()-backed lookup the route is specified
+    // against (docs/r5-session-notes.md row 11).
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/synthetic"),
+        "{\"text\":\"Message get seed\",\"resume\":false}",
+    );
+    assert_eq!(status, 200, "POST synthetic seed body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/message"));
+    assert_eq!(status, 200, "GET message list (seeded) body: {body}");
+    let listed = ids_in_order(&body);
+    assert!(!listed.is_empty(), "seeded synthetic must appear in message list: {body}");
+    let message_id = listed[0].clone();
+    assert!(message_id.starts_with("msg_"), "seeded message id must be msg_*: {message_id}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/message/{message_id}"));
+    assert_eq!(status, 200, "GET message by id body: {body}");
+    assert_contains(&body, "\"data\":", "message get data envelope");
+    assert_contains(&body, &message_id, "message get id");
+    assert_contains(&body, "\"type\":\"synthetic\"", "message get synthetic type");
+    assert_contains(&body, "Message get seed", "message get text");
+
+    let missing_message = fake_id("msg");
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/message/{missing_message}"));
+    assert_eq!(status, 404, "GET missing message body: {body}");
+    assert_contains(&body, "MessageNotFoundError", "missing message tag");
+    assert_contains(&body, &format!("\"sessionID\":\"{session_id}\""), "missing message sessionID");
+    assert_contains(&body, &format!("\"messageID\":\"{missing_message}\""), "missing message messageID");
+
+    // Missing session: 404 (spec anyOf SessionNotFound | MessageNotFound;
+    // tag not pinned here).
+    let missing_session = fake_id("ses");
+    let (status, body) = http_get(port, &format!("/api/session/{missing_session}/message/{message_id}"));
+    assert_eq!(status, 404, "GET message missing session body: {body}");
+}
+
+#[test]
+fn session_background_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Idle session: spec says backgrounding is a no-op -> 204; any 2xx
+    // accepted here (brief: "POST .../background -> 2xx").
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/background"), "{}");
+    assert!((200..300).contains(&status), "POST background must be 2xx, got {status}: {body}");
+
+    let missing = fake_id("ses");
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{missing}/background"), "{}");
+    assert_eq!(status, 404, "POST background missing session body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "background missing session tag");
+    assert_contains(&body, &missing, "background missing sessionID");
 }

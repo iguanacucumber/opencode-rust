@@ -230,6 +230,9 @@ pub struct Engine {
     pub directory: String,
     pub sessions: Mutex<HashMap<String, SessionState>>,
     pub cancelled: Mutex<HashSet<String>>,
+    /// Sessions with a `run_prompt` call currently in flight in this
+    /// process (see [`Engine::is_running`]). In-memory only.
+    pub running: Mutex<HashSet<String>>,
     /// Pending inbox items per session id, oldest first (insertion
     /// order). In-memory only; see [`InboxItem`].
     pub inbox: Mutex<HashMap<String, Vec<InboxItem>>>,
@@ -244,6 +247,7 @@ impl Engine {
             directory,
             sessions: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
+            running: Mutex::new(HashSet::new()),
             inbox: Mutex::new(HashMap::new()),
         }
     }
@@ -446,6 +450,7 @@ impl Engine {
         self.db.delete_session(id).ok();
         self.sessions.lock().unwrap().remove(id);
         self.cancelled.lock().unwrap().remove(id);
+        self.running.lock().unwrap().remove(id);
         self.inbox.lock().unwrap().remove(id);
         for child in &children {
             self.delete(child);
@@ -1446,6 +1451,13 @@ impl Engine {
 
     /// Run prompt: executes tool loop server-side until model stops calling tools.
     pub async fn run_prompt(&self, session_id: &str, text: String) -> anyhow::Result<Value> {
+        self.running.lock().unwrap().insert(session_id.to_string());
+        let result = self.run_prompt_inner(session_id, text).await;
+        self.running.lock().unwrap().remove(session_id);
+        result
+    }
+
+    async fn run_prompt_inner(&self, session_id: &str, text: String) -> anyhow::Result<Value> {
         self.cancelled.lock().unwrap().remove(session_id);
         let info = self.get(session_id).context("session not found")?;
         let agent = info.get("agent").and_then(|v| v.as_str()).unwrap_or("build").to_string();
@@ -2082,6 +2094,466 @@ impl Engine {
                 }
             }
         }
+    }
+}
+
+/// Epoch milliseconds from a stored message's `time.created` (integer
+/// or float); `None` when absent or non-numeric.
+fn message_time_ms(m: &Value) -> Option<i64> {
+    let v = m.pointer("/time/created")?;
+    v.as_i64().or_else(|| v.as_f64().map(|n| n as i64))
+}
+
+/// A usable `Model.Ref` (`id` + `providerID`, plus `variant` when it
+/// is a string) from a stored `model` value; `None` otherwise.
+fn valid_model_ref(model: Option<&Value>) -> Option<Value> {
+    let model = model?.as_object()?;
+    let id = model.get("id")?.as_str()?;
+    let provider_id = model.get("providerID")?.as_str()?;
+    let mut out = serde_json::json!({"id": id, "providerID": provider_id});
+    if let Some(variant) = model.get("variant").and_then(|v| v.as_str()) {
+        out["variant"] = serde_json::json!(variant);
+    }
+    Some(out)
+}
+
+/// `YYYY-MM-DD` (UTC) for an epoch day number (days since 1970-01-01).
+/// Howard Hinnant's `civil_from_days`; no chrono dependency.
+fn epoch_day_date(day: i64) -> String {
+    let z = day + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `SessionContextUsage.RawRole` for a stored message: system /
+/// assistant / tool pass through; everything else (user, synthetic,
+/// compaction, shell, skill, idle, unknown) is presented to the model
+/// as `user` (mirroring `to_chat`) and maps to `user`.
+fn raw_context_role(m: &Value) -> &'static str {
+    match message_role(m).as_str() {
+        "system" => "system",
+        "assistant" => "assistant",
+        "tool" => "tool",
+        _ => "user",
+    }
+}
+
+impl Engine {
+    /// Per-session statistics in spec `SessionStats.Info` shape (exact
+    /// required field set, no extras; that schema is
+    /// `additionalProperties: false`).
+    ///
+    /// The upstream route aggregates every session; this helper is the
+    /// single-session derivation it (or a per-session report) is built
+    /// from. Everything is computed from the session's durable
+    /// messages:
+    /// * `sessions` is 1 when the session exists (memory or DB), else 0;
+    ///   `subagents` counts its direct children (`parentID == id`).
+    /// * `prompts` counts user-role messages; `steps` assistant ones.
+    /// * `tokens`/`cost` sum the assistant messages' stored `tokens`
+    ///   and `cost` fields (absent values count 0).
+    /// * `tools` is the spec-default `summary` mode: totals over
+    ///   assistant tool parts, classified by part
+    ///   `state.status`/`status` (`completed|succeeded|success|done|
+    ///   finished` succeeded, `failed|error|errored` failed, anything
+    ///   else unfinished).
+    /// * `range` is `{from,to}` = first/last message `time.created`,
+    ///   falling back to the session's `time.created`/`updated`, then 0.
+    /// * `activity` groups assistant steps by UTC day
+    ///   (`{date: YYYY-MM-DD, steps}`, ascending; an assistant without
+    ///   a numeric timestamp contributes no entry); `activeDays` is its
+    ///   length and `streak` the run of consecutive active days ending
+    ///   at the most recent active day (0 when none).
+    /// * `models` groups assistant steps by stored model ref
+    ///   (`id` + `providerID`, plus `variant` when present), first-seen
+    ///   order; assistants without a usable ref still count in the
+    ///   totals but have no `models` entry.
+    ///
+    /// An unknown session yields the same shape zeroed — callers that
+    /// must 404 check [`Engine::exists`] first.
+    pub fn session_stats(&self, id: &str) -> Value {
+        struct ModelAcc {
+            key: String,
+            model: Value,
+            steps: u64,
+            input: u64,
+            output: u64,
+            reasoning: u64,
+            cache_read: u64,
+            cache_write: u64,
+            cost: f64,
+        }
+
+        let messages = self.durable_messages(id);
+        let info = self.find_info(id);
+        let sessions: u64 = u64::from(info.is_some());
+        let subagents = self.list_filtered(ParentFilter::ChildrenOf(id), None).len() as u64;
+
+        let mut prompts: u64 = 0;
+        let mut steps: u64 = 0;
+        let mut tok_input: u64 = 0;
+        let mut tok_output: u64 = 0;
+        let mut tok_reasoning: u64 = 0;
+        let mut tok_cache_read: u64 = 0;
+        let mut tok_cache_write: u64 = 0;
+        let mut cost: f64 = 0.0;
+        let mut tool_calls: u64 = 0;
+        let mut tool_succeeded: u64 = 0;
+        let mut tool_failed: u64 = 0;
+        let mut tool_unfinished: u64 = 0;
+        let mut first: Option<i64> = None;
+        let mut last: Option<i64> = None;
+        let mut activity_by_day: HashMap<i64, u64> = HashMap::new();
+        let mut model_accs: Vec<ModelAcc> = Vec::new();
+
+        for m in &messages {
+            let created = message_time_ms(m);
+            if let Some(t) = created {
+                first = Some(first.map_or(t, |f: i64| f.min(t)));
+                last = Some(last.map_or(t, |l: i64| l.max(t)));
+            }
+            match message_role(m).as_str() {
+                "user" => prompts += 1,
+                "assistant" => {
+                    steps += 1;
+                    let input = token_field(m, "input");
+                    let output = token_field(m, "output");
+                    let reasoning = token_field(m, "reasoning");
+                    let cache_read = token_field(m, "cache.read");
+                    let cache_write = token_field(m, "cache.write");
+                    tok_input += input;
+                    tok_output += output;
+                    tok_reasoning += reasoning;
+                    tok_cache_read += cache_read;
+                    tok_cache_write += cache_write;
+                    let msg_cost = m.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    cost += msg_cost;
+                    if let Some(t) = created {
+                        *activity_by_day.entry(t.div_euclid(86_400_000)).or_insert(0) += 1;
+                    }
+                    if let Some(model) = valid_model_ref(m.get("model")) {
+                        let variant = model.get("variant").and_then(|v| v.as_str()).unwrap_or("");
+                        let key = format!(
+                            "{}\u{0}{}\u{0}{variant}",
+                            model.get("providerID").and_then(|v| v.as_str()).unwrap_or(""),
+                            model.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                        );
+                        let pos = match model_accs.iter().position(|a| a.key == key) {
+                            Some(pos) => pos,
+                            None => {
+                                model_accs.push(ModelAcc {
+                                    key,
+                                    model,
+                                    steps: 0,
+                                    input: 0,
+                                    output: 0,
+                                    reasoning: 0,
+                                    cache_read: 0,
+                                    cache_write: 0,
+                                    cost: 0.0,
+                                });
+                                model_accs.len() - 1
+                            }
+                        };
+                        let acc = &mut model_accs[pos];
+                        acc.steps += 1;
+                        acc.input += input;
+                        acc.output += output;
+                        acc.reasoning += reasoning;
+                        acc.cache_read += cache_read;
+                        acc.cache_write += cache_write;
+                        acc.cost += msg_cost;
+                    }
+                    if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
+                        for part in parts {
+                            if part.get("type").and_then(|v| v.as_str()) != Some("tool") {
+                                continue;
+                            }
+                            tool_calls += 1;
+                            let status = part
+                                .pointer("/state/status")
+                                .or_else(|| part.get("status"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            match status.as_str() {
+                                "completed" | "succeeded" | "success" | "done" | "finished" => tool_succeeded += 1,
+                                "failed" | "error" | "errored" => tool_failed += 1,
+                                _ => tool_unfinished += 1,
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (from, to) = match (first, last) {
+            (Some(f), Some(l)) => (f, l),
+            _ => {
+                let stamp = |key: &str| {
+                    info.as_ref()
+                        .and_then(|i| match key {
+                            "created" => i.pointer("/time/created"),
+                            _ => i.pointer("/time/updated"),
+                        })
+                        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|n| n as i64)))
+                };
+                let created = stamp("created").unwrap_or(0);
+                (created, stamp("updated").unwrap_or(created))
+            }
+        };
+
+        let mut days: Vec<i64> = activity_by_day.keys().copied().collect();
+        days.sort_unstable();
+        let activity: Vec<Value> = days
+            .iter()
+            .map(|day| serde_json::json!({"date": epoch_day_date(*day), "steps": activity_by_day.get(day).copied().unwrap_or(0)}))
+            .collect();
+        let active_days = days.len() as u64;
+        let mut streak: u64 = 0;
+        let mut prev_day: Option<i64> = None;
+        for day in &days {
+            streak = if prev_day == Some(day - 1) { streak + 1 } else { 1 };
+            prev_day = Some(*day);
+        }
+
+        let models: Vec<Value> = model_accs
+            .iter()
+            .map(|acc| {
+                serde_json::json!({
+                    "model": acc.model.clone(),
+                    "steps": acc.steps,
+                    "tokens": {
+                        "input": acc.input,
+                        "output": acc.output,
+                        "reasoning": acc.reasoning,
+                        "cache": {"read": acc.cache_read, "write": acc.cache_write},
+                    },
+                    "cost": acc.cost,
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "range": {"from": from, "to": to},
+            "sessions": sessions,
+            "subagents": subagents,
+            "prompts": prompts,
+            "steps": steps,
+            "tokens": {
+                "input": tok_input,
+                "output": tok_output,
+                "reasoning": tok_reasoning,
+                "cache": {"read": tok_cache_read, "write": tok_cache_write},
+            },
+            "cost": cost,
+            "tools": {
+                "mode": "summary",
+                "totals": {
+                    "calls": tool_calls,
+                    "succeeded": tool_succeeded,
+                    "failed": tool_failed,
+                    "unfinished": tool_unfinished,
+                },
+            },
+            "activeDays": active_days,
+            "streak": streak,
+            "activity": activity,
+            "models": models,
+        })
+    }
+
+    /// Raw context index in spec `SessionContextUsage.RawInfo` shape
+    /// (required fields plus `model` when the session has a usable
+    /// model ref; no other extras).
+    ///
+    /// Wire order: the session directory's `AGENTS.md` system prompt
+    /// when non-empty (slot/role `system`, category `baseline`), one
+    /// aggregated tools part over the built-in tool definitions
+    /// (slot/role `tools`, category `baseline`), then one part per
+    /// active-epoch message ([`Engine::context_messages`], slot
+    /// `messages`, category from `usage_bucket`). Message roles map
+    /// tolerantly via `raw_context_role` (system/assistant/tool pass
+    /// through, everything else `user`); `wire` carries that mapped
+    /// role (`system`/`tools` on the prompt parts). `chars`/`tokens`
+    /// use the same chars/4 estimator as [`Engine::context_usage`],
+    /// `offsetTokens` is the cumulative token count before the part,
+    /// and `measuredPrompt` is the total over all parts (an estimate,
+    /// hence `source: "estimated"`). `ref` is `{kind: "message"|"compaction",
+    /// messageID?}` on message parts (`messageID` only for `msg_` ids)
+    /// and `{kind: "system"|"tools"}` on the prompt parts. No part
+    /// carries verbatim `text` (the upstream `includePrompt` query is
+    /// not honored by this helper). `throughSeq` counts every durable
+    /// message, as in `context_usage`. An unknown session still yields
+    /// the prompt parts with no message parts — callers that must 404
+    /// check [`Engine::exists`] first.
+    pub fn context_raw(&self, id: &str) -> Value {
+        let mut parts: Vec<Value> = Vec::new();
+        let mut index: u64 = 0;
+        let mut offset: u64 = 0;
+
+        let info = self.find_info(id);
+        let session_dir = info
+            .as_ref()
+            .and_then(session_location_directory)
+            .unwrap_or_else(|| self.directory.clone());
+        let system_text = system_prompt(&session_dir);
+        if !system_text.is_empty() {
+            let chars = system_text.chars().count() as u64;
+            let tokens = estimate_tokens(chars);
+            parts.push(serde_json::json!({
+                "index": index,
+                "slot": "system",
+                "wire": "system",
+                "role": "system",
+                "category": "baseline",
+                "title": "system",
+                "chars": chars,
+                "tokens": tokens,
+                "offsetTokens": offset,
+                "ref": {"kind": "system"},
+            }));
+            index += 1;
+            offset += tokens;
+        }
+
+        let mut tool_chars: u64 = 0;
+        for tool in tools::tool_defs() {
+            let body = serde_json::json!({
+                "name": tool.name, "description": tool.description, "parameters": tool.parameters
+            })
+            .to_string();
+            tool_chars += body.len() as u64;
+        }
+        if tool_chars > 0 {
+            let tokens = estimate_tokens(tool_chars);
+            parts.push(serde_json::json!({
+                "index": index,
+                "slot": "tools",
+                "wire": "tools",
+                "role": "tools",
+                "category": "baseline",
+                "title": "tools",
+                "chars": tool_chars,
+                "tokens": tokens,
+                "offsetTokens": offset,
+                "ref": {"kind": "tools"},
+            }));
+            index += 1;
+            offset += tokens;
+        }
+
+        for m in &self.context_messages(id) {
+            let role = raw_context_role(m);
+            let chars = message_char_estimate(m);
+            let tokens = estimate_tokens(chars);
+            let label = message_role(m);
+            let title = if label.is_empty() { role.to_string() } else { label };
+            let kind = if usage_bucket(m) == "compaction" { "compaction" } else { "message" };
+            let mut item_ref = serde_json::json!({"kind": kind});
+            if let Some(message_id) = m.get("id").and_then(|v| v.as_str()) {
+                if message_id.starts_with("msg_") {
+                    item_ref["messageID"] = serde_json::json!(message_id);
+                }
+            }
+            parts.push(serde_json::json!({
+                "index": index,
+                "slot": "messages",
+                "wire": role,
+                "role": role,
+                "category": usage_bucket(m),
+                "title": title,
+                "chars": chars,
+                "tokens": tokens,
+                "offsetTokens": offset,
+                "ref": item_ref,
+            }));
+            index += 1;
+            offset += tokens;
+        }
+
+        let through_seq = self.durable_messages(id).len() as u64;
+        let mut out = serde_json::json!({
+            "sessionID": id,
+            "throughSeq": through_seq,
+            "source": "estimated",
+            "measuredPrompt": offset,
+            "parts": parts,
+        });
+        if let Some(model) = info.as_ref().and_then(|i| valid_model_ref(i.get("model"))) {
+            out["model"] = model;
+        }
+        out
+    }
+
+    /// Durable events for one session, oldest first, each projected to
+    /// exactly `{seq, type, data, time}` (the `Db::list_events` row
+    /// shape minus `sessionID`, which the caller already knows).
+    /// `limit` caps the number of *matching* events returned (0 →
+    /// empty); the underlying global log is paged through in batches
+    /// so the cap applies after filtering, not before. Unknown
+    /// sessions simply yield whatever events were recorded under
+    /// their id (usually none) — callers that must 404 check
+    /// [`Engine::exists`] first.
+    pub fn session_log(&self, id: &str, limit: usize) -> Vec<Value> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<Value> = Vec::new();
+        let mut since: i64 = 0;
+        loop {
+            let batch = match self.db.list_events(since, 512) {
+                Ok(batch) => batch,
+                Err(_) => break,
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let page_len = batch.len();
+            let last_seq = batch.last().and_then(|e| e.get("seq").and_then(|v| v.as_i64()));
+            for event in &batch {
+                if event.get("sessionID").and_then(|v| v.as_str()) == Some(id) {
+                    out.push(serde_json::json!({
+                        "seq": event.get("seq").cloned().unwrap_or(Value::Null),
+                        "type": event.get("type").cloned().unwrap_or(Value::Null),
+                        "data": event.get("data").cloned().unwrap_or(Value::Null),
+                        "time": event.get("time").cloned().unwrap_or_else(|| serde_json::json!({"created": 0})),
+                    }));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            if out.len() >= limit {
+                break;
+            }
+            match last_seq {
+                Some(seq) if seq > since => since = seq,
+                _ => break,
+            }
+            if page_len < 512 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Whether a `run_prompt` call for `id` is currently in flight in
+    /// this process: present in the `running` set and not flagged in
+    /// the `cancelled` set (a run whose cancellation was requested
+    /// but which has not exited yet reports not running). Unknown or
+    /// idle sessions report `false`.
+    pub fn is_running(&self, id: &str) -> bool {
+        self.running.lock().unwrap().contains(id) && !self.cancelled.lock().unwrap().contains(id)
     }
 }
 
@@ -2913,5 +3385,239 @@ mod tests {
         assert!(matches!(&err, SessionError::MessageNotFound(mid) if mid == "msg_b"), "err={err:?}");
         assert_eq!(durable_ids(&engine, "ses_test").len(), 8);
         assert_eq!(engine.get("ses_test").unwrap()["revert"], serde_json::json!({"messageID": "msg_b"}));
+    }
+
+    /// `session_stats` returns exactly the required
+    /// `SessionStats.Info` fields, derived from durable messages:
+    /// user/assistant counts, assistant token/cost sums, summary tool
+    /// totals by part status, UTC-day activity with
+    /// activeDays/streak, first/last range, and per-model grouping.
+    #[test]
+    fn session_stats_derives_from_messages() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u1","sessionID":id,"role":"user","type":"user","text":"hi","time":{"created":0}}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_syn","sessionID":id,"role":"synthetic","type":"synthetic","text":"note","time":{"created":1000}}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_a1","sessionID":id,"role":"assistant","type":"assistant","agent":"build","model":{"providerID":"test","id":"m1"},"cost":1.5,"tokens":{"input":10,"output":2,"reasoning":1,"cache":{"read":3,"write":4}},"content":[{"type":"text","text":"one"},{"type":"tool","id":"call_1","name":"read","state":{"status":"completed"}},{"type":"tool","id":"call_2","name":"bash","state":{"status":"error"}},{"type":"tool","id":"call_3","name":"read","state":{"status":"pending"}}],"time":{"created":3600000}}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_a2","sessionID":id,"role":"assistant","type":"assistant","agent":"build","model":{"providerID":"test","id":"m1"},"cost":0.5,"tokens":{"input":5,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"content":[{"type":"text","text":"two"}],"time":{"created":86401000}}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u2","sessionID":id,"role":"user","type":"user","text":"again","time":{"created":172800000}}),
+        );
+
+        let stats = engine.session_stats(&id);
+        // Exact SessionStats.Info required field set, no extras.
+        let mut keys: Vec<&str> = stats.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "activeDays",
+                "activity",
+                "cost",
+                "models",
+                "prompts",
+                "range",
+                "sessions",
+                "steps",
+                "streak",
+                "subagents",
+                "tokens",
+                "tools"
+            ]
+        );
+        assert_eq!(stats["sessions"], serde_json::json!(1));
+        assert_eq!(stats["subagents"], serde_json::json!(0));
+        assert_eq!(stats["prompts"], serde_json::json!(2));
+        assert_eq!(stats["steps"], serde_json::json!(2));
+        assert_eq!(
+            stats["tokens"],
+            serde_json::json!({"input":15,"output":3,"reasoning":1,"cache":{"read":3,"write":4}})
+        );
+        assert_eq!(stats["cost"].as_f64(), Some(2.0));
+        assert_eq!(
+            stats["tools"],
+            serde_json::json!({"mode":"summary","totals":{"calls":3,"succeeded":1,"failed":1,"unfinished":1}})
+        );
+        assert_eq!(stats["range"], serde_json::json!({"from":0,"to":172800000}));
+        assert_eq!(
+            stats["activity"],
+            serde_json::json!([
+                {"date":"1970-01-01","steps":1},
+                {"date":"1970-01-02","steps":1}
+            ])
+        );
+        assert_eq!(stats["activeDays"], serde_json::json!(2));
+        assert_eq!(stats["streak"], serde_json::json!(2));
+        let models = stats["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["model"], serde_json::json!({"id":"m1","providerID":"test"}));
+        assert_eq!(models[0]["steps"], serde_json::json!(2));
+        assert_eq!(models[0]["tokens"], stats["tokens"]);
+        assert_eq!(models[0]["cost"].as_f64(), Some(2.0));
+
+        // Unknown session: same shape, zeroed.
+        let unknown = engine.session_stats("ses_nope");
+        assert_eq!(unknown["sessions"], serde_json::json!(0));
+        assert_eq!(unknown["subagents"], serde_json::json!(0));
+        assert_eq!(unknown["prompts"], serde_json::json!(0));
+        assert_eq!(unknown["steps"], serde_json::json!(0));
+        assert_eq!(
+            unknown["tokens"],
+            serde_json::json!({"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}})
+        );
+        assert_eq!(unknown["cost"].as_f64(), Some(0.0));
+        assert_eq!(unknown["range"], serde_json::json!({"from":0,"to":0}));
+        assert_eq!(unknown["activity"], serde_json::json!([]));
+        assert_eq!(unknown["models"], serde_json::json!([]));
+        assert_eq!(
+            unknown["tools"],
+            serde_json::json!({"mode":"summary","totals":{"calls":0,"succeeded":0,"failed":0,"unfinished":0}})
+        );
+        assert_eq!(unknown["activeDays"], serde_json::json!(0));
+        assert_eq!(unknown["streak"], serde_json::json!(0));
+    }
+
+    /// `session_log` returns only the requested session's events,
+    /// projected to exactly `{seq,type,data,time}` in ascending seq
+    /// order, with `limit` applied after filtering.
+    #[test]
+    fn session_log_filters_by_session_and_caps_after_filtering() {
+        let engine = engine_at(".");
+        // Creating the session records one `session.created` event.
+        let id = created_id(&engine);
+        engine
+            .db
+            .insert_event(Some(&id), "custom.one", &serde_json::json!({"x": 1}))
+            .unwrap();
+        engine
+            .db
+            .insert_event(Some("ses_other"), "custom.other", &serde_json::json!({"y": 2}))
+            .unwrap();
+        engine
+            .db
+            .insert_event(Some(&id), "custom.two", &serde_json::json!({"z": 3}))
+            .unwrap();
+
+        let log = engine.session_log(&id, 50);
+        assert_eq!(log.len(), 3);
+        for event in &log {
+            let mut keys: Vec<&str> = event.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["data", "seq", "time", "type"]);
+            assert!(event["time"]["created"].as_i64().unwrap_or(0) > 0);
+        }
+        let seqs: Vec<i64> = log.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert!(seqs[0] < seqs[1] && seqs[1] < seqs[2], "seqs={seqs:?}");
+        assert_eq!(log[0]["type"], serde_json::json!("session.created"));
+        assert_eq!(log[1]["type"], serde_json::json!("custom.one"));
+        assert_eq!(log[1]["data"], serde_json::json!({"x": 1}));
+        assert_eq!(log[2]["type"], serde_json::json!("custom.two"));
+        assert_eq!(log[2]["data"], serde_json::json!({"z": 3}));
+
+        let capped = engine.session_log(&id, 2);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[1]["type"], serde_json::json!("custom.one"));
+        assert!(engine.session_log(&id, 0).is_empty());
+
+        let other = engine.session_log("ses_other", 10);
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0]["type"], serde_json::json!("custom.other"));
+        assert!(engine.session_log("ses_nope", 10).is_empty());
+    }
+
+    /// `context_raw` indexes the prompt parts before the active-epoch
+    /// messages, maps message roles tolerantly, keeps indices and
+    /// offsets sequential, sums `measuredPrompt` over all parts, and
+    /// never embeds verbatim text.
+    #[test]
+    fn context_raw_indexes_prompt_and_epoch_messages() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u","sessionID":id,"role":"user","type":"user","content":[{"type":"text","text":"12345678"}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_a","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"text","text":"abcd"}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_t","sessionID":id,"role":"tool","content":[{"type":"tool-result","id":"call_1","name":"read","text":"x"}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_s","sessionID":id,"role":"system","type":"system","text":"sys!"}),
+        );
+
+        let raw = engine.context_raw(&id);
+        assert_eq!(raw["sessionID"], serde_json::json!(id));
+        assert_eq!(raw["throughSeq"], serde_json::json!(4));
+        assert_eq!(raw["source"], serde_json::json!("estimated"));
+        let parts = raw["parts"].as_array().unwrap();
+        assert!(!parts.is_empty());
+        let mut total: u64 = 0;
+        for (pos, part) in parts.iter().enumerate() {
+            assert_eq!(part["index"].as_u64(), Some(pos as u64));
+            assert!(part.get("text").is_none(), "part embeds text: {part}");
+            assert_eq!(part["offsetTokens"].as_u64(), Some(total));
+            total += part["tokens"].as_u64().unwrap();
+        }
+        assert_eq!(raw["measuredPrompt"].as_u64(), Some(total));
+
+        let msg_parts: Vec<&Value> = parts.iter().filter(|p| p["slot"] == "messages").collect();
+        let roles: Vec<&str> = msg_parts.iter().map(|p| p["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "system"]);
+        let tokens: Vec<u64> = msg_parts.iter().map(|p| p["tokens"].as_u64().unwrap()).collect();
+        assert_eq!(tokens, [2, 1, 1, 1]);
+        assert_eq!(msg_parts[0]["ref"]["messageID"], serde_json::json!("msg_u"));
+        assert_eq!(msg_parts[3]["category"], serde_json::json!("baseline"));
+        assert_eq!(msg_parts[0]["category"], serde_json::json!("chat"));
+        // Prompt parts (when present) precede the message parts.
+        let first_msg = parts.iter().position(|p| p["slot"] == "messages").unwrap();
+        assert!(
+            parts[..first_msg]
+                .iter()
+                .all(|p| matches!(p["slot"].as_str(), Some("system" | "tools")))
+        );
+    }
+
+    /// `is_running` is the running set minus the cancelled set.
+    #[test]
+    fn is_running_tracks_running_and_cancelled_sets() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        assert!(!engine.is_running(&id));
+        assert!(!engine.is_running("ses_nope"));
+        engine.running.lock().unwrap().insert(id.clone());
+        assert!(engine.is_running(&id));
+        engine.cancelled.lock().unwrap().insert(id.clone());
+        assert!(!engine.is_running(&id));
+        engine.cancelled.lock().unwrap().remove(&id);
+        assert!(engine.is_running(&id));
+        engine.running.lock().unwrap().remove(&id);
+        assert!(!engine.is_running(&id));
     }
 }
