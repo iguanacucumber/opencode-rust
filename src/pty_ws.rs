@@ -2371,36 +2371,201 @@ pub fn mcp_rpc_reply(req: &serde_json::Value) -> Option<serde_json::Value> {
     }
 }
 
-/// Run the client-MCP JSON-RPC loop over an established WebSocket until
-/// either side ends. Each text/binary frame is parsed as one JSON-RPC
-/// value and answered via [`mcp_rpc_reply`] when a reply is owed;
-/// invalid JSON and notifications are silently ignored. Close, receive
-/// error, or a failed send ends the loop silently.
-pub async fn client_mcp_ws_handler(mut ws: WebSocket) {
-    while let Some(message) = ws.next().await {
-        let Ok(message) = message else { break };
-        let reply = match message {
-            Message::Text(text) => serde_json::from_str::<serde_json::Value>(&text.to_string())
-                .ok()
-                .and_then(|req| mcp_rpc_reply(&req)),
-            Message::Binary(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|req| mcp_rpc_reply(&req)),
-            Message::Ping(payload) => {
-                if ws.send(Message::Pong(payload)).await.is_err() {
-                    break;
-                }
-                continue;
+/// Close code when client-MCP attach fails its initialize handshake
+/// (upstream `client-mcp.test.ts` "closes with 1011 when the client
+/// rejects initialize": attach failure is deliberately not a normal
+/// close).
+pub const CLIENT_MCP_CLOSE_ATTACH_FAILED: u16 = 1011;
+
+/// Close code sent to live client-MCP sockets on location reload /
+/// service restart (upstream `client-mcp.test.ts` reload test expects
+/// the socket to close with 1012 so the client reconnects and
+/// re-attaches to the fresh location).
+pub const CLIENT_MCP_CLOSE_SERVICE_RESTART: u16 = 1012;
+
+static CLIENT_MCP_SOCKETS: std::sync::LazyLock<Mutex<HashMap<u64, mpsc::UnboundedSender<u16>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static CLIENT_MCP_SOCKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn register_client_mcp_socket(sender: mpsc::UnboundedSender<u16>) -> u64 {
+    let id = CLIENT_MCP_SOCKET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    lock(&*CLIENT_MCP_SOCKETS).insert(id, sender);
+    id
+}
+
+fn unregister_client_mcp_socket(id: u64) {
+    lock(&*CLIENT_MCP_SOCKETS).remove(&id);
+}
+
+/// Number of live client-MCP sockets currently registered (one per
+/// running [`client_mcp_ws_handler`]).
+#[must_use]
+pub fn client_mcp_socket_count() -> usize {
+    lock(&*CLIENT_MCP_SOCKETS).len()
+}
+
+/// Signal every live client-MCP socket to close with `code` and return
+/// how many sockets were signalled. Synchronous and non-blocking: the
+/// per-socket channel is unbounded, so queueing a close never waits on
+/// the receiving handler (which owns the WebSocket and sends the actual
+/// `Close` frame with `code`). Sockets whose handler has already gone
+/// away are skipped (not counted) and are removed from the registry by
+/// the handler itself on exit, so this never clears the registry.
+///
+/// The reload route is expected to call
+/// `close_all_client_mcp(CLIENT_MCP_CLOSE_SERVICE_RESTART)` (1012) so a
+/// client reconnects and re-attaches to the fresh location.
+pub fn close_all_client_mcp(code: u16) -> usize {
+    let senders: Vec<mpsc::UnboundedSender<u16>> = lock(&*CLIENT_MCP_SOCKETS).values().cloned().collect();
+    let mut signalled = 0usize;
+    for sender in &senders {
+        if sender.send(code).is_ok() {
+            signalled += 1;
+        }
+    }
+    signalled
+}
+
+fn client_mcp_close_frame(code: u16) -> Message {
+    let reason = match code {
+        CLIENT_MCP_CLOSE_ATTACH_FAILED => "client-mcp attach failed",
+        CLIENT_MCP_CLOSE_SERVICE_RESTART => "service restart",
+        _ => "closing",
+    };
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
+/// Stateful counterpart of [`mcp_rpc_reply`]: same replies, plus the
+/// attach handshake lifecycle. Returns `(reply, close_code)` where
+/// `close_code` is `Some(1011)` ([`CLIENT_MCP_CLOSE_ATTACH_FAILED`])
+/// for a lifecycle violation — no reply is owed in that case, the
+/// caller closes the socket with that code.
+///
+/// Rules (deliberately stricter than the stateless compat fn, whose
+/// existing behaviour and tests are unchanged):
+///
+/// - `initialize` with missing, empty, or non-string
+///   `params.protocolVersion` is rejected for any later frame too:
+///   `(None, Some(1011))`, `initialized` unchanged. A valid initialize
+///   sets `*initialized = true` and replies exactly like
+///   [`mcp_rpc_reply`] (echoing `protocolVersion`).
+/// - A JSON-RPC error *response* (`error` present, no `method`) before
+///   initialize — the upstream shape where the client rejects the
+///   server's initialize with `-32603 "not today"` — closes 1011.
+///   Result responses, and responses after initialize, are ignored.
+/// - `tools/*` requests (`tools/list`, `tools/call`, ...) before a
+///   valid initialize close 1011: tools only exist once the socket is
+///   attached, and attach happens at initialize (upstream attaches a
+///   client's tools only after its initialize succeeds).
+/// - Everything else keeps stateless compat behaviour: `ping` and
+///   unknown methods get their usual replies even before initialize,
+///   notifications get none, and after initialize `tools/call` still
+///   falls through to `-32601` (executing tools is the server->client
+///   direction upstream; this peer does not host tool execution).
+#[must_use]
+pub fn mcp_rpc_reply_state(req: &serde_json::Value, initialized: &mut bool) -> (Option<serde_json::Value>, Option<u16>) {
+    let Some(obj) = req.as_object() else {
+        return (None, None);
+    };
+    let Some(method) = obj.get("method").and_then(serde_json::Value::as_str) else {
+        // JSON-RPC response (result/error, no method).
+        if !*initialized && obj.contains_key("error") {
+            return (None, Some(CLIENT_MCP_CLOSE_ATTACH_FAILED));
+        }
+        return (None, None);
+    };
+    match method {
+        "initialize" => {
+            let valid = req
+                .pointer("/params/protocolVersion")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|version| !version.is_empty());
+            if !valid {
+                return (None, Some(CLIENT_MCP_CLOSE_ATTACH_FAILED));
             }
-            Message::Pong(_) => continue,
-            Message::Close(_) => break,
-        };
-        if let Some(reply) = reply {
-            if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+            *initialized = true;
+            (mcp_rpc_reply(req), None)
+        }
+        _ if !*initialized && method.starts_with("tools/") => (None, Some(CLIENT_MCP_CLOSE_ATTACH_FAILED)),
+        _ => (mcp_rpc_reply(req), None),
+    }
+}
+
+/// Run the client-MCP JSON-RPC loop over an established WebSocket until
+/// either side ends. The socket is registered in the live-socket
+/// registry for its whole lifetime ([`close_all_client_mcp`] /
+/// [`client_mcp_socket_count`]) and unregistered on exit. Each
+/// text/binary frame is parsed as one JSON-RPC value and answered via
+/// [`mcp_rpc_reply_state`] when a reply is owed; invalid JSON and
+/// notifications are silently ignored. A lifecycle violation from
+/// [`mcp_rpc_reply_state`] (invalid or rejected initialize, `tools/*`
+/// before initialize) closes the socket with 1011, and a registry
+/// close request (e.g. reload, 1012) closes it with that code. Close,
+/// receive error, or a failed send ends the loop silently.
+pub async fn client_mcp_ws_handler(mut ws: WebSocket) {
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
+    let socket_id = register_client_mcp_socket(close_tx);
+    let mut initialized = false;
+    loop {
+        tokio::select! {
+            biased;
+            close_code = close_rx.recv() => {
+                if let Some(code) = close_code {
+                    let _ = ws.send(client_mcp_close_frame(code)).await;
+                }
                 break;
+            }
+            message = ws.next() => {
+                let Some(message) = message else { break };
+                let Ok(message) = message else { break };
+                match message {
+                    Message::Text(text) => {
+                        let parsed = serde_json::from_str::<serde_json::Value>(&text.to_string()).ok();
+                        let (reply, close_code) = match parsed {
+                            Some(req) => mcp_rpc_reply_state(&req, &mut initialized),
+                            None => (None, None),
+                        };
+                        if let Some(reply) = reply {
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        if let Some(code) = close_code {
+                            let _ = ws.send(client_mcp_close_frame(code)).await;
+                            break;
+                        }
+                    }
+                    Message::Binary(bytes) => {
+                        let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+                        let (reply, close_code) = match parsed {
+                            Some(req) => mcp_rpc_reply_state(&req, &mut initialized),
+                            None => (None, None),
+                        };
+                        if let Some(reply) = reply {
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        if let Some(code) = close_code {
+                            let _ = ws.send(client_mcp_close_frame(code)).await;
+                            break;
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        if ws.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => break,
+                }
             }
         }
     }
+    unregister_client_mcp_socket(socket_id);
 }
 
 #[cfg(test)]
@@ -2503,5 +2668,164 @@ mod export_import_mcp_tests {
         for (req, expected) in cases {
             assert_eq!(mcp_rpc_reply(&req), expected, "request: {req}");
         }
+    }
+}
+
+#[cfg(test)]
+mod client_mcp_lifecycle_tests {
+    use super::*;
+
+    fn valid_initialize() -> serde_json::Value {
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}}})
+    }
+
+    #[test]
+    fn initialize_without_protocol_version_closes_1011() {
+        let invalid = [
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ""}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 123}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": null}}),
+        ];
+        for req in &invalid {
+            let mut initialized = false;
+            assert_eq!(
+                mcp_rpc_reply_state(req, &mut initialized),
+                (None, Some(CLIENT_MCP_CLOSE_ATTACH_FAILED)),
+                "invalid initialize must close 1011 with no reply: {req}"
+            );
+            assert!(!initialized, "rejected initialize must not mark initialized: {req}");
+            assert_eq!(CLIENT_MCP_CLOSE_ATTACH_FAILED, 1011);
+        }
+        // Stateless compat fn is unchanged: it still defaults a missing
+        // protocolVersion instead of rejecting (see mcp_rpc_reply_table).
+        let compat = mcp_rpc_reply(&invalid[0]).expect("compat reply");
+        assert_eq!(compat["result"]["protocolVersion"], "2024-11-05");
+    }
+
+    #[test]
+    fn valid_initialize_then_tools_list_and_call_do_not_close() {
+        let mut initialized = false;
+        let (reply, close) = mcp_rpc_reply_state(&valid_initialize(), &mut initialized);
+        assert_eq!(close, None);
+        assert!(initialized, "valid initialize marks the socket initialized");
+        assert_eq!(
+            reply,
+            Some(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode-rust", "version": "0.1.0"}}})
+            )
+        );
+
+        let tools_list = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}});
+        assert_eq!(
+            mcp_rpc_reply_state(&tools_list, &mut initialized),
+            (Some(serde_json::json!({"jsonrpc": "2.0", "id": 3, "result": {"tools": []}})), None),
+            "tools/list after initialize is answered, not closed"
+        );
+
+        // tools/call after initialize does not close either; execution
+        // is the server->client direction upstream, so the compat
+        // -32601 answer is preserved.
+        let tools_call = serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "open_terminal"}});
+        assert_eq!(
+            mcp_rpc_reply_state(&tools_call, &mut initialized),
+            (
+                Some(serde_json::json!({"jsonrpc": "2.0", "id": 4, "error": {"code": -32601, "message": "Method not found: tools/call"}})),
+                None
+            )
+        );
+        assert!(initialized);
+    }
+
+    #[test]
+    fn tools_before_initialize_close_1011() {
+        for method in ["tools/call", "tools/list"] {
+            let mut initialized = false;
+            let req = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": {}});
+            assert_eq!(
+                mcp_rpc_reply_state(&req, &mut initialized),
+                (None, Some(1011)),
+                "{method} before initialize must close 1011 with no reply"
+            );
+            assert!(!initialized);
+            // The pure fn does not latch closed: a later valid
+            // initialize still succeeds (the handler closes the socket
+            // on Some(close_code), so this is unreachable over the wire).
+            let (reply, close) = mcp_rpc_reply_state(&valid_initialize(), &mut initialized);
+            assert_eq!(close, None);
+            assert!(reply.is_some());
+            assert!(initialized);
+        }
+    }
+
+    #[test]
+    fn error_response_before_initialize_closes_1011_upstream_rejection() {
+        // Upstream client-mcp.test.ts:286-314 shape: the peer answers
+        // initialize with JSON-RPC error -32603 "not today" and the
+        // server closes the socket 1011.
+        let rejected = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "not today"}});
+        let mut initialized = false;
+        assert_eq!(mcp_rpc_reply_state(&rejected, &mut initialized), (None, Some(1011)));
+        assert!(!initialized);
+
+        // Result responses are never a rejection, and an error response
+        // after initialize is ignored (no reply, no close).
+        let ok_response = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+        assert_eq!(mcp_rpc_reply_state(&ok_response, &mut initialized), (None, None));
+        initialized = true;
+        assert_eq!(mcp_rpc_reply_state(&rejected, &mut initialized), (None, None));
+    }
+
+    #[test]
+    fn ping_and_unknown_method_before_initialize_keep_compat_replies() {
+        let mut initialized = false;
+        let ping = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        assert_eq!(
+            mcp_rpc_reply_state(&ping, &mut initialized),
+            (Some(serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {}})), None)
+        );
+        let unknown = serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "frobnicate"});
+        assert_eq!(
+            mcp_rpc_reply_state(&unknown, &mut initialized),
+            (
+                Some(serde_json::json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32601, "message": "Method not found: frobnicate"}})),
+                None
+            )
+        );
+        assert!(!initialized, "ping/unknown do not initialize the socket");
+    }
+
+    #[test]
+    fn registry_close_all_signals_registered_sockets_and_count_tracks() {
+        // Single registry-touching test in this module, so exact
+        // counts hold against the global registry baseline.
+        let before = client_mcp_socket_count();
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<u16>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<u16>();
+        let id1 = register_client_mcp_socket(tx1);
+        let id2 = register_client_mcp_socket(tx2);
+        assert_eq!(client_mcp_socket_count(), before + 2);
+
+        assert_eq!(CLIENT_MCP_CLOSE_SERVICE_RESTART, 1012);
+        let signalled = close_all_client_mcp(CLIENT_MCP_CLOSE_SERVICE_RESTART);
+        assert!(signalled >= 2, "every live socket is signalled, got {signalled}");
+        assert_eq!(rx1.try_recv(), Ok(1012), "first socket got the reload close code");
+        assert_eq!(rx2.try_recv(), Ok(1012), "second socket got the reload close code");
+
+        unregister_client_mcp_socket(id1);
+        assert_eq!(client_mcp_socket_count(), before + 1, "unregister removes exactly one");
+        unregister_client_mcp_socket(id2);
+        assert_eq!(client_mcp_socket_count(), before);
+        assert_eq!(close_all_client_mcp(1012), before, "nothing left of ours to signal");
+
+        // A sender whose receiver is gone is not counted as signalled.
+        let (tx3, rx3) = mpsc::unbounded_channel::<u16>();
+        let id3 = register_client_mcp_socket(tx3);
+        drop(rx3);
+        assert_eq!(close_all_client_mcp(1012), before, "dead receiver is skipped");
+        unregister_client_mcp_socket(id3);
+        assert_eq!(client_mcp_socket_count(), before);
     }
 }

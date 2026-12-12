@@ -11,6 +11,7 @@ mod pairing;
 mod providers;
 mod pty_ws;
 mod routes_misc;
+mod service_status;
 mod session;
 mod space;
 mod storage;
@@ -57,6 +58,7 @@ pub struct AppState {
     pub space_store: Arc<space::SpaceStore>,
     pub password: Option<String>,
     pub pairing: Arc<pairing::PairingStore>,
+    pub service_status: service_status::SharedServiceStatus,
 }
 
 fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
@@ -110,9 +112,11 @@ async fn pair_connect(State(s): State<AppState>, Path(code): Path<String>, heade
     }
 }
 
-async fn info(State(_s): State<AppState>) -> Json<Value> {
+async fn info(State(s): State<AppState>) -> impl IntoResponse {
     let port = std::env::var("OPENCODE_RUST_PORT").unwrap_or_else(|_| "4096".into());
-    Json(json!({
+    let snap = s.service_status.snapshot();
+    let status = service_status::info_status_for(snap.state);
+    let mut resp = Json(json!({
         "version": std::env::var("OPENCODE_RUST_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
         "pid": std::process::id(),
         "hostname": hostname(),
@@ -120,6 +124,12 @@ async fn info(State(_s): State<AppState>) -> Json<Value> {
         "paths": {"tmp": "/tmp/opencode"},
         "capabilities": {"persistentPty": true}
     }))
+    .into_response();
+    *resp.status_mut() = axum::http::StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    if let Some(secs) = service_status::retry_after_secs_for(snap.state) {
+        resp.headers_mut().insert("retry-after", axum::http::HeaderValue::from(secs as u16));
+    }
+    resp
 }
 
 fn hostname() -> String {
@@ -181,14 +191,37 @@ async fn location(
     if let Some(g) = loc_gate(&dir) {
         return g;
     }
+    // Non-server directories get a stable project id derived from the
+    // resolved directory itself (canonical when it exists, else the
+    // absolutized path); the server directory keeps the "global" id.
+    // No other handler reads this id: session/project defaults that use
+    // "global" are independent fallbacks, not derived from this field.
+    let project_id = if dir != s.directory {
+        let canon = std::path::Path::new(&dir)
+            .canonicalize()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| {
+                let p = std::path::Path::new(&dir);
+                if p.is_absolute() {
+                    dir.clone()
+                } else {
+                    std::env::current_dir().unwrap_or_default().join(p).display().to_string()
+                }
+            });
+        let hash = crate::storage::sha256_hex(canon.as_bytes());
+        format!("proj_{}", &hash[..16])
+    } else {
+        "global".to_string()
+    };
     Json(json!({
         "directory": dir,
-        "project": {"id":"global","directory":dir,"canonical":dir}
+        "project": {"id":project_id,"directory":dir,"canonical":dir}
     }))
     .into_response()
 }
 
 async fn location_reload(State(_s): State<AppState>) -> impl IntoResponse {
+    crate::pty_ws::close_all_client_mcp(crate::pty_ws::CLIENT_MCP_CLOSE_SERVICE_RESTART);
     StatusCode::NO_CONTENT
 }
 
@@ -1893,6 +1926,7 @@ async fn main() -> anyhow::Result<()> {
         space_store: Arc::new(space::SpaceStore::new()),
         password: std::env::var("OPENCODE_RUST_PASSWORD").ok().filter(|v| !v.is_empty()),
         pairing: Arc::new(pairing::PairingStore::default()),
+        service_status: service_status::SharedServiceStatus::new(),
     };
 
     // Background catalog refresh loop: listener binds immediately with the
@@ -1908,6 +1942,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     state.space_store.set_bus(state.bus.space_bus.clone());
+    let service_status = state.service_status.clone();
     let app = Router::new()
         .route("/api/info", get(info))
         .route("/api/pair", post(pair_create))
@@ -1962,6 +1997,7 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
     tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());
+    service_status.ready();
     axum::serve(listener, app).await?;
     Ok(())
 }

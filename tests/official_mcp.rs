@@ -10,7 +10,8 @@
 //! `/api/plugin` list shapes, the located `/api/mcp/resource` empty
 //! catalog, any-length experimental-MCP DELETE routing, and the
 //! MCP-App not-offered-tool 403. Everything needing a real MCP
-//! registry, plugin RPC registry, CodeMode, auth, a service-status
+//! registry, plugin RPC registry, a JS CodeMode runtime, auth beyond
+//! the password gate, a service-status
 //! state machine, or WebSocket MCP transport is `#[ignore]`d with a
 //! pointer to the upstream test and to the notes doc; HTTP-probeable
 //! ignored tests carry real bodies that fail at their documented
@@ -89,7 +90,9 @@ fn spawn_with_dir(opencode_json: &str) -> Server {
 /// fixture configures `password: "secret"`, codemode-api.test.ts:33), so the
 /// main.rs basic-auth gate is active and unauthenticated /api/* is 401.
 fn spawn_with_password(password: &str) -> Server {
-    start_server_with_config_pw(None, Some(password))
+    // Upstream configures app version "test-version" (codemode-api.test.ts:28);
+    // the Rust info handler reads it from OPENCODE_RUST_VERSION (src/main.rs info).
+    start_server_with_config_pw_v(None, Some(password), Some("test-version"))
 }
 
 fn start_server_with_config(opencode_json: Option<&str>) -> Server {
@@ -97,6 +100,10 @@ fn start_server_with_config(opencode_json: Option<&str>) -> Server {
 }
 
 fn start_server_with_config_pw(opencode_json: Option<&str>, password: Option<&str>) -> Server {
+    start_server_with_config_pw_v(opencode_json, password, None)
+}
+
+fn start_server_with_config_pw_v(opencode_json: Option<&str>, password: Option<&str>, version: Option<&str>) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}"));
@@ -114,6 +121,8 @@ fn start_server_with_config_pw(opencode_json: Option<&str>, password: Option<&st
         // Empty = no password (main.rs filters empty OPENCODE_RUST_PASSWORD),
         // hermetic against a password leaking in from the runner env.
         .env("OPENCODE_RUST_PASSWORD", password.unwrap_or(""))
+        // Empty is filtered by the info handler (falls back to CARGO_PKG_VERSION).
+        .env("OPENCODE_RUST_VERSION", version.unwrap_or(""))
         // Hermetic flag channel: unset means the Rust default `dev`
         // (src/config.rs flag_channel_from), so default-on flags (e.g.
         // `machines`) are on regardless of the test runner's environment.
@@ -1120,36 +1129,100 @@ fn client_mcp_server_shutdown_while_attached() {
     panic!("pending: implement server shutdown closing attached client-MCP sockets without hanging (client-mcp.test.ts:316-348)");
 }
 
-// ---- Ignored: upstream codemode-api.test.ts ----
+// ---- Active (HTTP transport): upstream codemode-api.test.ts ----
 
-/// codemode-api.test.ts:21-90 — Code Mode `opencode://` fetch is
-/// rewritten to the server's own router with the server's credential:
-/// unauthenticated GET /api/info is 401 (L37); then inside the tool,
-/// fetch("opencode:///api/info").version, GET
-/// opencode:///api/location .directory, POST opencode:///api/session
-/// {title:"child", parentID from GET opencode:///api/session/current}
-/// must yield ["test-version", directory, "child", parentID] (L67-88).
-/// Rust has no CodeMode runtime and no opencode:// scheme (src/ grep:
-/// only codemode feature flags); GET /api/session/current is captured
-/// by the session routes as sessionID "current" -> 404
-/// SessionNotFoundError (probe). Auth determination (round12, verified
-/// by probe vs existing binary): /api/info is NOT exempt — main.rs
-/// basic-auth gate applies to /api/* whenever a password is configured
-/// (ticket exemption covers only pty/client-mcp/machine-file paths
-/// carrying a ticket query). Upstream configures password:"secret"
-/// (codemode-api.test.ts:33); a passwordless spawn correctly answers
-/// 200, a password-configured one answers unauth 401 / basic 200. The
-/// body below therefore spawns with a password: the 401 slice passes,
-/// first failure is the pending CodeMode panic. The bare /api/info
-/// version field itself is covered actively by
-/// info_shape_upstream_fields above.
+/// codemode-api.test.ts:21-90 — upstream runs Code Mode JS in-process:
+/// `fetch("opencode:///api/...")` is rewritten by `CodeModeApi.path`
+/// (core/src/codemode/api.ts:38: `/api/session/current` -> calling
+/// session), dispatched to the server's own router with the server
+/// credential injected after handover (server/src/routes.ts:176,187),
+/// with the session directory sent as `x-opencode-directory`
+/// (core/src/codemode/fetch.ts:124-127). Rust has no JS CodeMode
+/// runtime, so the JS snippet itself does not execute here; this
+/// black-box port transports the same inner requests over
+/// POST /api/codemode/fetch (routes_misc `codemode_fetch`: current
+/// rewrite + credential/directory injection, dispatched to the
+/// existing main.rs handlers), after the same direct HTTP steps
+/// upstream performs outside the tool (unauth /api/info -> 401 :37,
+/// authed POST /api/session :39-52). Probe vs existing binary
+/// (pre-self-router): authed GET /api/info version, GET /api/location
+/// directory, POST /api/session parent (location+permissions kept),
+/// GET /api/session/{parent} (the rewritten current) and POST child
+/// {title,parentID} all 200; literal GET /api/session/current -> 404
+/// SessionNotFoundError (only the codemode rewrite resolves it).
+/// Version "test-version" mirrors upstream app version :28 via
+/// OPENCODE_RUST_VERSION (spawn_with_password; main.rs info handler).
 #[test]
-#[ignore = "pending: unauth-401 slice passes with password-configured server (main.rs gate, /api/info not exempt) but no CodeMode opencode:// self-router runtime; first failure: panic after 401 assert; upstream codemode-api.test.ts:21-90; see docs/official-mcp-notes.md P2"]
 fn codemode_opencode_scheme_self_router_with_credential() {
     let server = spawn_with_password("secret");
+    // Direct steps outside the tool (codemode-api.test.ts:37-52).
     let (status, body) = http_get(server.port, "/api/info");
     assert_eq!(status, 401, "unauthenticated GET /api/info must be 401 body: {body}");
-    panic!("pending: implement CodeMode opencode:// fetch via own router with server credential (codemode-api.test.ts:21-90)");
+
+    let auth = "Authorization: Basic b3BlbmNvZGU6c2VjcmV0"; // btoa("opencode:secret"), upstream :43
+    let directory = server.directory.display().to_string();
+    let (status, body) =
+        try_http_request_with_header("GET", server.port, "/api/info", None, Some(auth)).expect("authed GET /api/info failed");
+    assert_eq!(status, 200, "authed GET /api/info body: {body}");
+    assert_eq!(
+        extract_string_field(&body, "version"),
+        "test-version",
+        "direct /api/info version: {body}"
+    );
+
+    let parent_payload = r#"{"location":{"directory":"__DIR__"},"permissions":[{"action":"*","resource":"*","effect":"allow"}]}"#
+        .replace("__DIR__", &directory);
+    let (status, body) = try_http_request_with_header("POST", server.port, "/api/session", Some(&parent_payload), Some(auth))
+        .expect("POST /api/session parent failed");
+    assert_eq!(status, 200, "POST /api/session parent body: {body}");
+    let parent_id = extract_string_field(&body, "id");
+
+    // Inside-tool steps (codemode-api.test.ts:67-74) via the self-router.
+    let codemode_fetch = |payload: String| -> (u16, String) {
+        try_http_request_with_header("POST", server.port, "/api/codemode/fetch", Some(&payload), Some(auth))
+            .expect("POST /api/codemode/fetch failed")
+    };
+
+    let (status, body) = codemode_fetch(format!(r#"{{"url":"opencode:///api/info","sessionID":"{parent_id}"}}"#));
+    assert_eq!(status, 200, "codemode GET /api/info envelope: {body}");
+    assert_eq!(
+        extract_int_field(&body, "status"),
+        200,
+        "codemode GET /api/info inner status: {body}"
+    );
+    let version = extract_string_field(&body, "version");
+    assert_eq!(version, "test-version", "codemode /api/info version: {body}");
+
+    let (status, body) = codemode_fetch(format!(r#"{{"url":"opencode:///api/location","sessionID":"{parent_id}"}}"#));
+    assert_eq!(status, 200, "codemode GET /api/location envelope: {body}");
+    let location_dir = extract_string_field(&body, "directory");
+    assert_eq!(location_dir, directory, "codemode /api/location directory: {body}");
+
+    let (status, body) = codemode_fetch(format!(r#"{{"url":"opencode:///api/session/current","sessionID":"{parent_id}"}}"#));
+    assert_eq!(status, 200, "codemode GET /api/session/current envelope: {body}");
+    let current_id = extract_string_field(&body, "id");
+    assert_eq!(current_id, parent_id, "codemode current must rewrite to calling session: {body}");
+
+    let child_payload =
+        r#"{"url":"opencode:///api/session","method":"POST","sessionID":"__PARENT__","body":{"title":"child","parentID":"__CURRENT__"}}"#
+            .replace("__PARENT__", &parent_id)
+            .replace("__CURRENT__", &current_id);
+    let (status, body) = codemode_fetch(child_payload);
+    assert_eq!(status, 200, "codemode POST /api/session child envelope: {body}");
+    let child_title = extract_string_field(&body, "title");
+    let child_parent_id = extract_string_field(&body, "parentID");
+
+    // Upstream tuple (codemode-api.test.ts:88).
+    assert_eq!(
+        [
+            version.as_str(),
+            location_dir.as_str(),
+            child_title.as_str(),
+            child_parent_id.as_str()
+        ],
+        ["test-version", directory.as_str(), "child", parent_id.as_str()],
+        "codemode tuple"
+    );
 }
 
 // ---- Ignored: upstream rpc-handler-errors.test.ts (+ unknown method) ----
