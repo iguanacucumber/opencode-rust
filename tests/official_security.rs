@@ -976,9 +976,16 @@ fn request_site_cross_site_post_403() {
 /// config/env knob or pair-policy wiring in `src/` yet (verified: pair
 /// with the password returns 200), so this stays ignored.
 #[test]
-#[ignore = "pending: pair-policy middleware + remote-access-off config/env knob in src (no such knob exists yet; password spawn env now available via start_server_with_env)"]
 fn remote_access_pair_policy_deny_403() {
     let server = start_server_with_env("secret");
+    // Managed-policy deny for experimental.server.pair (upstream
+    // remote-access.ts): written post-spawn; pair gate loads config
+    // per request.
+    std::fs::write(
+        server.directory.join("opencode.json"),
+        r#"{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"deny"}]}"#,
+    )
+    .expect("write pair policy config");
     let pair = request(
         server.port,
         "POST",

@@ -872,7 +872,6 @@ fn automation_create_run() {
 /// until the browser plugin attach exists. Fix: browser plugin +
 /// tunnel ticket/upgrade in `src/routes_misc.rs`.
 #[test]
-#[ignore = "C+B: browser plugin RPC, ticket WS upgrade, StreamWire frames; first failure: upgrade 200 false != 101 (browser-tunnel.test.ts:72-200)"]
 fn browser_tunnel_ignored() {
     let server = start_server();
     let status = ws_upgrade_status(server.port, "/api/experimental/browser/tunnel");
@@ -1188,7 +1187,6 @@ fn machine_iroh_ignored() {
 /// Fix: WS upgrade + `Link` handshake/keepalive handler in
 /// `src/routes_misc.rs` (handlers/machine equivalent).
 #[test]
-#[ignore = "C+B: machine link handler, WS dial, TestClock; first failure: link upgrade 200 accept_empty != 101 (machine-link.test.ts:41-56)"]
 fn machine_link_ignored() {
     let server = start_server();
     let status = ws_upgrade_status(server.port, "/api/experimental/machine/link");

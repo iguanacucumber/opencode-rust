@@ -88,6 +88,14 @@ fn spawn_with_config(opencode_json: &str) -> Server {
 }
 
 fn start_server_with_config(opencode_json: Option<&str>, extra_files: &[(&str, &str)]) -> Server {
+    start_server_with_config_env(opencode_json, extra_files, &[])
+}
+
+fn start_server_no_execution_plane() -> Server {
+    start_server_with_config_env(None, &[], &[("OPENCODE_RUST_NO_EXECUTION_PLANE", "1")])
+}
+
+fn start_server_with_config_env(opencode_json: Option<&str>, extra_files: &[(&str, &str)], extra_env: &[(&str, &str)]) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-session2-{suffix}"));
@@ -109,6 +117,7 @@ fn start_server_with_config(opencode_json: Option<&str>, extra_files: &[(&str, &
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .envs(extra_env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1356,11 +1365,10 @@ fn session_delete_purges_pending_interactions_active() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "pending: src/main.rs session_shell (~L572) executes via tools::run_shell_capture -> 204; needs execution-plane gate -> 503 ServiceUnavailableError(service=shell) before spawn. Observed 204."]
-fn session_shell_unavailable_host_503_pending() {
+fn session_shell_unavailable_host_503_active() {
     // Upstream: session-shell.test.ts "a shell command that cannot start
     // answers 503, a declared status, instead of 500".
-    let server = start_server();
+    let server = start_server_no_execution_plane();
     let port = server.port;
     let (session_id, _) = create_session(port, "{}");
     let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/shell"), "{\"command\":\"echo hi\"}");
@@ -1370,11 +1378,10 @@ fn session_shell_unavailable_host_503_pending() {
 }
 
 #[test]
-#[ignore = "pending: src/routes_misc.rs shell_create (~L6416) spawns /bin/bash -> 200 running and pty_create (~L5381) -> 200 running stub; needs execution-plane gate -> 503 ServiceUnavailableError(service=shell|pty) before spawn. Observed shell 200."]
-fn global_shell_pty_unavailable_host_503_pending() {
+fn global_shell_pty_unavailable_host_503_active() {
     // Upstream: session-shell.test.ts "POST /api/shell and POST /api/pty
     // answer 503 when the host has no execution plane".
-    let server = start_server();
+    let server = start_server_no_execution_plane();
     let port = server.port;
     let dir = server.directory.display().to_string();
     let (status, body) = http_post_status_body(port, &format!("/api/shell?location[directory]={dir}"), "{\"command\":\"echo hi\"}");

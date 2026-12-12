@@ -85,7 +85,18 @@ fn spawn_with_dir(opencode_json: &str) -> Server {
     start_server_with_config(Some(opencode_json))
 }
 
+/// Variant spawn helper: sets `OPENCODE_RUST_PASSWORD` (upstream codemode
+/// fixture configures `password: "secret"`, codemode-api.test.ts:33), so the
+/// main.rs basic-auth gate is active and unauthenticated /api/* is 401.
+fn spawn_with_password(password: &str) -> Server {
+    start_server_with_config_pw(None, Some(password))
+}
+
 fn start_server_with_config(opencode_json: Option<&str>) -> Server {
+    start_server_with_config_pw(opencode_json, None)
+}
+
+fn start_server_with_config_pw(opencode_json: Option<&str>, password: Option<&str>) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}"));
@@ -100,6 +111,9 @@ fn start_server_with_config(opencode_json: Option<&str>) -> Server {
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
+        // Empty = no password (main.rs filters empty OPENCODE_RUST_PASSWORD),
+        // hermetic against a password leaking in from the runner env.
+        .env("OPENCODE_RUST_PASSWORD", password.unwrap_or(""))
         // Hermetic flag channel: unset means the Rust default `dev`
         // (src/config.rs flag_channel_from), so default-on flags (e.g.
         // `machines`) are on regardless of the test runner's environment.
@@ -134,7 +148,8 @@ impl Server {
                 Err(err) => panic!("failed to poll opencode-rust child process: {err}"),
             }
             if let Ok((status, _)) = try_http_get(self.port, "/api/info") {
-                if status == 200 {
+                // 401 = responding under a password-configured auth gate.
+                if status == 200 || status == 401 {
                     return;
                 }
             }
@@ -1044,13 +1059,14 @@ fn client_mcp_reload_closes_1012_and_reattaches() {
 /// opens; token for another directory fetched over HTTP is 403;
 /// fresh ticket opens and attaches; reused ticket never opens.
 /// Rust now mints/consumes tickets (`client_mcp_token` /
-/// `client_mcp_attach`, routes_misc.rs:9116-9146) but minting ignores
-/// the name query and the preflight header entirely and tickets are
-/// bound only to the "client-mcp" label, not to name/directory.
-/// Real body below fails at its first assertion (verified by probe:
-/// mint without header -> 200 located ticket, expected 403).
+/// `client_mcp_attach`, routes_misc.rs): mint requires
+/// `x-opencode-ticket: 1` plus same-host/allowed Origin when present,
+/// mirroring `persistent_connect_token` (round12) — the first
+/// assertion below (mint without header -> 403) now passes. Tickets
+/// are still bound only to the "client-mcp" label, not name/directory,
+/// and the WS attach legs need a WS client + JSON-RPC transport.
 #[test]
-#[ignore = "pending: token mint ignores x-opencode-ticket/name (200 not 403 without header, routes_misc:9116) + no name/directory-bound ticket consumption; first failure: mint-no-header status 200 != 403; upstream client-mcp.test.ts:214-267; see docs/official-mcp-notes.md P3"]
+#[ignore = "pending: mint guard slice passes (403 without x-opencode-ticket: 1, client_mcp_token mirrors persistent_connect_token) but tickets bound only to client-mcp label, no name/directory consumption or WS JSON-RPC; first failure: panic after 403 assert (unauth WS never opens); upstream client-mcp.test.ts:214-267; see docs/official-mcp-notes.md P3"]
 fn client_mcp_single_use_ticket_flow() {
     let server = start_server();
     let (status, body) = http_post(server.port, "/api/experimental/client-mcp/token?name=tui", "{}");
@@ -1064,13 +1080,12 @@ fn client_mcp_single_use_ticket_flow() {
 /// client-mcp.test.ts:269-284 — invalid client name: HTTP GET with
 /// name="bad name!" is 400; WS with name="bad.name" closes before
 /// open. Name pattern is ^[a-zA-Z0-9_-]+$ (protocol groups/mcp.ts:17-22).
-/// Rust's attach handler (`client_mcp_attach`, routes_misc.rs:9121)
-/// checks the ticket before any name handling and never reads `name`
-/// at all. Real body below asserts the HTTP slice and fails at its
-/// first assertion (verified by probe: bad-name GET -> 403
-/// ForbiddenError "Invalid client MCP ticket", expected 400).
+/// Rust's attach handler (`client_mcp_attach`, routes_misc.rs) now
+/// validates `name` against the pattern before the ticket check
+/// (round12) — the HTTP assertion below (bad-name GET -> 400) now
+/// passes; the WS bad.name pre-open close leg remains pending.
 #[test]
-#[ignore = "pending: no client-MCP name validation (bad-name GET 403 ticket-gate, routes_misc:9121, expected 400); first failure: status 403 != 400; upstream client-mcp.test.ts:269-284; see docs/official-mcp-notes.md P3"]
+#[ignore = "pending: HTTP bad-name 400 slice passes (client_mcp_attach validates name before ticket) but WS bad.name pre-open close needs WS client + JSON-RPC transport; first failure: panic after 400 assert; upstream client-mcp.test.ts:269-284; see docs/official-mcp-notes.md P3"]
 fn client_mcp_rejects_invalid_name() {
     let server = start_server();
     let path = format!("/api/experimental/client-mcp?name={}", percent_encode_component("bad name!"));
@@ -1114,18 +1129,24 @@ fn client_mcp_server_shutdown_while_attached() {
 /// opencode:///api/location .directory, POST opencode:///api/session
 /// {title:"child", parentID from GET opencode:///api/session/current}
 /// must yield ["test-version", directory, "child", parentID] (L67-88).
-/// Rust has no auth anywhere, no CodeMode runtime, and no
-/// opencode:// scheme (src/ grep: only codemode feature flags);
-/// GET /api/session/current is captured by the session routes as
-/// sessionID "current" -> 404 SessionNotFoundError (probe). Real
-/// body below asserts the unauth slice and fails at its first
-/// assertion (verified by probe: unauthenticated GET /api/info
-/// -> 200, expected 401). The bare /api/info version field itself
-/// is covered actively by info_shape_upstream_fields above.
+/// Rust has no CodeMode runtime and no opencode:// scheme (src/ grep:
+/// only codemode feature flags); GET /api/session/current is captured
+/// by the session routes as sessionID "current" -> 404
+/// SessionNotFoundError (probe). Auth determination (round12, verified
+/// by probe vs existing binary): /api/info is NOT exempt — main.rs
+/// basic-auth gate applies to /api/* whenever a password is configured
+/// (ticket exemption covers only pty/client-mcp/machine-file paths
+/// carrying a ticket query). Upstream configures password:"secret"
+/// (codemode-api.test.ts:33); a passwordless spawn correctly answers
+/// 200, a password-configured one answers unauth 401 / basic 200. The
+/// body below therefore spawns with a password: the 401 slice passes,
+/// first failure is the pending CodeMode panic. The bare /api/info
+/// version field itself is covered actively by
+/// info_shape_upstream_fields above.
 #[test]
-#[ignore = "pending: no auth (unauth GET /api/info 200 not 401) + no CodeMode opencode:// runtime; first failure: info status 200 != 401; upstream codemode-api.test.ts:21-90; see docs/official-mcp-notes.md P2"]
+#[ignore = "pending: unauth-401 slice passes with password-configured server (main.rs gate, /api/info not exempt) but no CodeMode opencode:// self-router runtime; first failure: panic after 401 assert; upstream codemode-api.test.ts:21-90; see docs/official-mcp-notes.md P2"]
 fn codemode_opencode_scheme_self_router_with_credential() {
-    let server = start_server();
+    let server = spawn_with_password("secret");
     let (status, body) = http_get(server.port, "/api/info");
     assert_eq!(status, 401, "unauthenticated GET /api/info must be 401 body: {body}");
     panic!("pending: implement CodeMode opencode:// fetch via own router with server credential (codemode-api.test.ts:21-90)");
@@ -1182,13 +1203,16 @@ fn rpc_schema_defect_is_500_without_leaking_detail() {
 /// "Unknown RPC method: {rpcID}.{name}" (core/src/rpc.ts:113-114).
 /// handlers/rpc.ts:14-21 maps both to RpcError (HTTP 400,
 /// protocol/src/errors.ts:21-29), unlike the 500 RpcInternalError
-/// defect shape above. Rust's rpc_call stub (routes_misc.rs:6751-6756)
-/// returns 400 RpcError rpc.unavailable for every id/method with the
-/// fixed message "no plugin RPC handlers registered". Real body
-/// below: status/_tag/type pass for the unknown-id half, first
-/// failure is the message assertion (verified by probe).
+/// defect shape above. Rust's rpc_call (routes_misc.rs) has no plugin
+/// RPC registry, so every id is unknown: round12 made the message
+/// dynamic "RPC is unavailable: {rpcID}" (rpcID, not method) — the
+/// unknown-id half below now passes. First failure is the second
+/// leg: "broken" is a known id only when a plugin registered it
+/// (upstream rpc-handler-errors.test.ts registers Broken handler/
+/// schema methods); with no registry Rust cannot honestly return
+/// rpc.method_not_found for it.
 #[test]
-#[ignore = "pending: rpc_call stub message \"no plugin RPC handlers registered\" not \"RPC is unavailable: {rpcID}\", and no rpc.method_not_found differentiation; first failure: unknown-id message; derived core/rpc.ts:111-114 + handlers/rpc.ts:14-21; see docs/official-mcp-notes.md P1"]
+#[ignore = "pending: unknown-id leg passes (message RPC is unavailable: {rpcID}) but no plugin RPC registry knows id broken, so no rpc.method_not_found differentiation; first failure: broken/nope type rpc.unavailable != rpc.method_not_found; derived core/rpc.ts:111-114 + handlers/rpc.ts:14-21; see docs/official-mcp-notes.md P1"]
 fn rpc_unknown_id_or_method_error_shape() {
     let server = start_server();
     let (status, body) = http_post(server.port, "/api/rpc/nope/method", r#"{"input":"hello"}"#);
@@ -1198,7 +1222,7 @@ fn rpc_unknown_id_or_method_error_shape() {
     assert_contains(
         &body,
         "\"message\":\"RPC is unavailable: nope\"",
-        "rpc unknown id message (first failure vs stub: no plugin RPC handlers registered)",
+        "rpc unknown id message (dynamic rpcID)",
     );
     let (status, body) = http_post(server.port, "/api/rpc/broken/nope", r#"{"input":"hello"}"#);
     assert_eq!(status, 400, "POST /api/rpc/broken/nope body: {body}");

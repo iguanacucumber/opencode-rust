@@ -620,3 +620,252 @@ mod verify_tests {
         assert_eq!(mask_token_prefix("éé"), "…");
     }
 }
+
+// --- remote-access pair policy (upstream `packages/server/src/remote-access.ts`) ---
+
+/// Managed-policy action denying remote access upstream
+/// (`@opencode/schema/config/policy.ts` `ConfigPolicy.Action`).
+pub const PAIR_POLICY_ACTION: &str = "experimental.server.pair";
+
+/// Resource the pair statement is matched against upstream
+/// (`ManagedPolicy.match(statements, "experimental.server.pair", "*")`).
+pub const PAIR_POLICY_RESOURCE: &str = "*";
+
+/// Statement effect that denies pairing upstream.
+pub const PAIR_POLICY_EFFECT_DENY: &str = "deny";
+
+/// Top-level config key holding native policy statements.
+pub const POLICIES_CONFIG_KEY: &str = "policies";
+
+/// Legacy config object: `experimental.policies` merges into top-level
+/// `policies` during upstream normalization, before native statements.
+pub const EXPERIMENTAL_CONFIG_KEY: &str = "experimental";
+
+/// `_tag` of the upstream denial body.
+pub const REMOTE_ACCESS_DENIED_TAG: &str = "ForbiddenError";
+
+/// Denial message: upstream `ManagedPolicy.statements` prefixes plain
+/// documents with `"Blocked by configuration policy"`, and
+/// `RemoteAccess.make` appends `": remote access is turned off"`.
+pub const REMOTE_ACCESS_DENIED_MESSAGE: &str = "Blocked by configuration policy: remote access is turned off";
+
+/// HTTP status of the upstream denial (`HttpServerResponse` 403 in
+/// `remote-access.ts` layer; `ForbiddenError` encodes as 403).
+pub const REMOTE_ACCESS_DENIED_STATUS: u16 = 403;
+
+/// Whether `pattern` wildcard-matches the literal `"*"` resource.
+/// Mirrors upstream `Wildcard.match("*", pattern)` (`*` -> any run,
+/// `?` -> exactly one char): a pattern of only `*`/`?` chars with at
+/// most one `?` matches (same check as upstream cli-rs `remote_denied`).
+fn pair_policy_resource_matches_star(pattern: &str) -> bool {
+    !pattern.is_empty() && pattern.bytes().all(|b| matches!(b, b'*' | b'?')) && pattern.matches('?').count() <= 1
+}
+
+/// Effect of the deciding `experimental.server.pair` statement in one
+/// config document (or one `{"type":"document","info":{...}}` entry),
+/// if any matching statement exists. Legacy `experimental.policies`
+/// scans before native `policies` (upstream `normalizePolicies` merge
+/// order), so within a document the last matching statement wins.
+/// Statements with a missing/non-string `action`/`resource`/`effect`
+/// never decide.
+fn pair_policy_deciding_effect(config: &Value) -> Option<String> {
+    fn scan(list: Option<&Value>, deciding: &mut Option<String>) {
+        let Some(statements) = list.and_then(Value::as_array) else {
+            return;
+        };
+        for statement in statements {
+            if statement.get("action").and_then(Value::as_str) != Some(PAIR_POLICY_ACTION) {
+                continue;
+            }
+            let Some(resource) = statement.get("resource").and_then(Value::as_str) else {
+                continue;
+            };
+            if !pair_policy_resource_matches_star(resource) {
+                continue;
+            }
+            if let Some(effect) = statement.get("effect").and_then(Value::as_str) {
+                *deciding = Some(effect.to_owned());
+            }
+        }
+    }
+
+    // Unwrap a config-document entry to its `info` when that is the
+    // part carrying policies; otherwise treat `config` as the document.
+    let info = config
+        .get("info")
+        .filter(|info| info.is_object() && (info.get(POLICIES_CONFIG_KEY).is_some() || info.get(EXPERIMENTAL_CONFIG_KEY).is_some()))
+        .unwrap_or(config);
+    let mut deciding: Option<String> = None;
+    scan(
+        info.get(EXPERIMENTAL_CONFIG_KEY).and_then(|exp| exp.get(POLICIES_CONFIG_KEY)),
+        &mut deciding,
+    );
+    scan(info.get(POLICIES_CONFIG_KEY), &mut deciding);
+    deciding
+}
+
+/// Whether pairing is allowed by the upstream remote-access policy
+/// (`experimental.server.pair` deny turns remote access off).
+///
+/// Upstream has no env knob and no `experimental.remote_access`
+/// boolean for this, and the server password is irrelevant here:
+/// `RemoteAccess.make` reads managed-policy statements from config
+/// entries and denies when the deciding statement's effect is
+/// `"deny"`. The condition is purely:
+///
+/// ```json
+/// {"policies": [{"action": "experimental.server.pair",
+///                 "resource": "*", "effect": "deny"}]}
+/// ```
+///
+/// (legacy spelling: the same statement under `experimental.policies`).
+///
+/// `config` may be a single config document (`config::load(dir).raw`,
+/// normalized or not), a single document entry
+/// (`{"type":"document","info":{...}}`), or an array of such entries
+/// (`config_documents(dir)`). Precedence mirrors upstream
+/// `ManagedPolicy.statements` + `match` (earliest-loaded document
+/// wins across documents; last matching statement wins within one),
+/// with native `policies` after legacy `experimental.policies`
+/// within a document. No matching statement (including malformed
+/// input) defaults to allowed, as upstream.
+#[must_use]
+pub fn pair_allowed_by_policy(config: &Value) -> bool {
+    if let Some(entries) = config.as_array() {
+        for entry in entries {
+            if let Some(effect) = pair_policy_deciding_effect(entry) {
+                return effect != PAIR_POLICY_EFFECT_DENY;
+            }
+        }
+        return true;
+    }
+    pair_policy_deciding_effect(config).is_none_or(|effect| effect != PAIR_POLICY_EFFECT_DENY)
+}
+
+/// Upstream denial body for a denied pair request: exactly
+/// `{"_tag":"ForbiddenError","message":REMOTE_ACCESS_DENIED_MESSAGE}`,
+/// served with [`REMOTE_ACCESS_DENIED_STATUS`] (403).
+#[must_use]
+pub fn pair_policy_denied_body() -> Value {
+    crate::types::err_body(REMOTE_ACCESS_DENIED_TAG, REMOTE_ACCESS_DENIED_MESSAGE, Vec::new())
+}
+
+#[cfg(test)]
+mod pair_policy_tests {
+    use super::*;
+
+    // Upstream `remote-access.test.ts:10` deny fixture, verbatim shape.
+    const DENY_DOC: &str = r#"{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"deny"}]}"#;
+
+    fn doc(json_text: &str) -> Value {
+        serde_json::from_str(json_text).unwrap()
+    }
+
+    #[test]
+    fn allowed_by_default_without_matching_statement() {
+        for config in [
+            json!(null),
+            json!({}),
+            json!([]),
+            json!({"policies": []}),
+            // Other actions never decide pairing, even when denied.
+            doc(r#"{"policies":[{"action":"provider.use","resource":"*","effect":"deny"}]}"#),
+            // Malformed statements are ignored.
+            doc(r#"{"policies":[{"action":"experimental.server.pair","resource":"*"}]}"#),
+            doc(r#"{"policies":[{"action":"experimental.server.pair","effect":"deny"}]}"#),
+            doc(r#"{"policies":[{"resource":"*","effect":"deny"}]}"#),
+            doc(r#"{"policies":["experimental.server.pair"]}"#),
+            doc(r#"{"policies":"deny"}"#),
+        ] {
+            assert!(pair_allowed_by_policy(&config), "config: {config}");
+        }
+    }
+
+    #[test]
+    fn native_deny_star_refuses_pairing() {
+        assert!(!pair_allowed_by_policy(&doc(DENY_DOC)));
+        // A single document entry unwraps to its `info`.
+        let entry = json!({"type": "document", "path": "/tmp/opencode.json", "info": doc(DENY_DOC)});
+        assert!(!pair_allowed_by_policy(&entry));
+    }
+
+    #[test]
+    fn last_matching_statement_wins_within_document() {
+        let allow_last = doc(
+            r#"{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"deny"},{"action":"experimental.server.pair","resource":"*","effect":"allow"}]}"#,
+        );
+        assert!(pair_allowed_by_policy(&allow_last));
+        let deny_last = doc(
+            r#"{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"allow"},{"action":"experimental.server.pair","resource":"*","effect":"deny"}]}"#,
+        );
+        assert!(!pair_allowed_by_policy(&deny_last));
+        // Only the literal effect "deny" denies; any other deciding
+        // effect (schema allows only allow/deny) counts as allowed.
+        let ask = doc(r#"{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"ask"}]}"#);
+        assert!(pair_allowed_by_policy(&ask));
+    }
+
+    #[test]
+    fn legacy_experimental_policies_and_native_precedence() {
+        let legacy = doc(r#"{"experimental":{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"deny"}]}}"#);
+        assert!(!pair_allowed_by_policy(&legacy));
+
+        // Native `policies` merge after `experimental.policies`, so a
+        // native statement wins a same-document tie.
+        let native_allow = doc(
+            r#"{"experimental":{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"deny"}]},"policies":[{"action":"experimental.server.pair","resource":"*","effect":"allow"}]}"#,
+        );
+        assert!(pair_allowed_by_policy(&native_allow));
+        let native_deny = doc(
+            r#"{"experimental":{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"allow"}]},"policies":[{"action":"experimental.server.pair","resource":"*","effect":"deny"}]}"#,
+        );
+        assert!(!pair_allowed_by_policy(&native_deny));
+    }
+
+    #[test]
+    fn resource_pattern_must_wildcard_match_star() {
+        for pattern in ["*", "**", "?", "*?", "?*", "**?"] {
+            let config = json!({"policies": [{"action": PAIR_POLICY_ACTION, "resource": pattern, "effect": "deny"}]});
+            assert!(!pair_allowed_by_policy(&config), "pattern {pattern:?} should match");
+        }
+        for pattern in ["", "??", "??*", "phone", "*a", "a*"] {
+            let config = json!({"policies": [{"action": PAIR_POLICY_ACTION, "resource": pattern, "effect": "deny"}]});
+            assert!(pair_allowed_by_policy(&config), "pattern {pattern:?} should not match");
+        }
+    }
+
+    #[test]
+    fn entries_first_document_with_statement_wins() {
+        let deny_entry = json!({"type": "document", "info": doc(DENY_DOC)});
+        let allow_entry =
+            doc(r#"{"type":"document","info":{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"allow"}]}}"#);
+        let directory_entry = json!({"type": "directory", "path": "/tmp"});
+
+        // Earliest-loaded document carrying a statement decides
+        // (upstream `ManagedPolicy.statements` + `match`).
+        assert!(!pair_allowed_by_policy(&json!([deny_entry.clone(), allow_entry.clone()])));
+        assert!(pair_allowed_by_policy(&json!([allow_entry.clone(), deny_entry.clone()])));
+        // Non-document entries and statement-free documents are skipped.
+        assert!(!pair_allowed_by_policy(&json!([
+            directory_entry,
+            json!({"type":"document","info":{}}),
+            deny_entry
+        ])));
+        assert!(pair_allowed_by_policy(&json!([directory_entry, allow_entry])));
+    }
+
+    #[test]
+    fn denied_body_exact_upstream_shape() {
+        let body = pair_policy_denied_body();
+        assert_eq!(body.as_object().unwrap().len(), 2);
+        assert_eq!(body["_tag"], json!(REMOTE_ACCESS_DENIED_TAG));
+        assert_eq!(body["_tag"], json!("ForbiddenError"));
+        assert_eq!(body["message"], json!(REMOTE_ACCESS_DENIED_MESSAGE));
+        assert_eq!(
+            body["message"],
+            json!("Blocked by configuration policy: remote access is turned off")
+        );
+        assert_eq!(REMOTE_ACCESS_DENIED_STATUS, 403);
+        assert_eq!(PAIR_POLICY_RESOURCE, "*");
+    }
+}

@@ -1150,16 +1150,22 @@ fn event_encode_once_per_publish() {
 }
 
 /// Upstream `event-feed.test.ts` filtered subscribers + `handlers/event.ts`
-/// `ctx.query.types`: only requested types (plus initial frame) are sent.
-/// The `server.connected` seed is that exempt initial frame, so consume it
-/// first. The main bus branch then filters `session.created`, but the space
-/// catchup branch in `main.rs` `event_stream` returns `store_rx` frames
-/// without a `matches_types` check: a space-subscribed filtered stream
-/// receives `experimental.space.resync`/`updated` despite
-/// `?types=credential.switched`. That last assertion keeps this test red
-/// (ignored) until that branch filters like the main branch.
+/// `ctx.query.types`: only requested types (plus initial frame) are sent
+/// *on the main bus publish path* (`event-feed.ts:76`: `if (types &&
+/// !types.has(event.type)) continue`). The `server.connected` seed is that
+/// exempt initial frame, so consume it first; the main bus branch then
+/// filters `session.created` for `?types=credential.switched`.
+/// Per-stream *extension* frames are different by design: upstream
+/// `EventFeed.Extension.send` reaches its stream "whatever its `types`"
+/// (`event-feed.ts:31-33`, send at `:112-121` checks only that the
+/// subscriber is still registered, never the filter), which is how
+/// `experimental.space.*` catch-up frames reach a filtered stream that
+/// subscribed to a space. In Rust that is the space-store `store_rx`
+/// branch of `main.rs` `event_stream`, intentionally left unfiltered
+/// (see `events::event_matches_filter` docs) — so this asserts the
+/// bypass: the filtered stream receives `experimental.space.updated`
+/// despite the filter, while still not receiving `session.created`.
 #[test]
-#[ignore = "pending: main.rs event_stream space catchup branch (store_rx Some(v) arm) bypasses ?types= matches_types filter, leaking experimental.space.* to filtered subscribers; upstream event-feed.test.ts + handlers/event.ts"]
 fn event_types_filter() {
     let server = start_server();
     let mut conn = connect_sse(server.port, "/api/event?types=credential.switched");
@@ -1185,35 +1191,237 @@ fn event_types_filter() {
     );
     assert_eq!(write.status, 200, "space write body: {}", write.body);
 
-    let mut leaked = String::new();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
+    // Extension (space catch-up) frames bypass the types filter upstream
+    // (`event-feed.ts` Extension.send): expect resync then updated for s1
+    // with the written key, and no session.created anywhere in the wait.
+    let mut seen = String::new();
+    let mut saw_space_updated = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !saw_space_updated {
         match conn.try_read_frame(Duration::from_millis(200)) {
-            Some(frame) => leaked.push_str(&frame),
+            Some(frame) => {
+                if frame.contains("\"type\":\"experimental.space.updated\"")
+                    && frame.contains("\"space\":\"s1\"")
+                    && frame.contains("\"key\":\"a\"")
+                {
+                    saw_space_updated = true;
+                }
+                seen.push_str(&frame);
+                seen.push('\n');
+            }
             None => {}
         }
     }
     assert!(
-        leaked.is_empty(),
-        "filtered subscriber must not receive space frames via catchup branch; leaked: {leaked}"
+        saw_space_updated,
+        "types-filtered stream must still receive space extension frames (upstream Extension.send bypasses types); frames seen: {seen}"
+    );
+    assert!(
+        !seen.contains("\"type\":\"session.created\""),
+        "filtered subscriber must not receive session.created; frames seen: {seen}"
+    );
+    assert_contains(&seen, "\"value\":\"1\"", "space updated frame carries written value");
+}
+
+/// Upstream `event-feed.test.ts` "fails only the subscriber that
+/// exceeds its lag capacity" (`SubscriberCapacity = 4096` in
+/// `event-feed.ts`; Rust `events::SUBSCRIBER_CAPACITY` mirrors it and
+/// `main.rs` `event_stream` maps a broadcast `Lagged` recv to `None`,
+/// ending only that stream). Black-box trigger problem: a no-read
+/// subscriber's server task drains its broadcast receiver into
+/// kernel/hyper socket buffers, so plain `session.created` publishes
+/// (few ms each, ~200-450 B/frame) reach the ring-overflow point only
+/// after >20k publishes and then only if OS buffer autotuning cooperates
+/// — not deterministic at reasonable cost. Stall the slow stream
+/// first instead: space extension frames carry the written value
+/// verbatim, so 20 writes of 1 MB (just under the 1 MiB space-write
+/// cap) offer ~20 MB to a socket nobody reads; the SSE task blocks on
+/// the socket write (send buffer + peer window + hyper channel fill,
+/// observed ~4 MB on this host) and stops polling its broadcast
+/// receiver. Then publishing 5200 `credential.switched` events
+/// (>4096 capacity, while a reading fast subscriber on a thread keeps
+/// up) must lag the slow receiver: when drained, its stream ends
+/// (chunked terminator or EOF) without the post-overflow sentinel,
+/// while the fast subscriber receives every event plus the sentinel.
+///
+/// Kept `#[ignore]` despite the body passing once locally (measured
+/// 28.6s end-to-end): the trigger is not portable-deterministic —
+/// plain `session.created` publishes are drained into socket buffers
+/// (5,001 delivered intact in probing, no lag), so the stall relies
+/// on OS send-buffer autotuning caps being below the ~20 MB offered
+/// (4 MiB `tcp_wmem` max on the probe host) plus a settle sleep for
+/// the SSE task to block, and the flood alone costs ~25s of
+/// sequential posts. Re-enabling needs a trigger that stalls the
+/// SSE task independently of host buffer configuration.
+#[test]
+#[ignore = "pending: lag-overflow trigger is host-buffer-dependent and slow (probed: 5001 session.created frames absorbed by TCP buffers with no lag; 20MB space-frame stall + 5200 posts passes locally in 28.6s but relies on tcp_wmem caps <20MB and a settle sleep); upstream event-feed.test.ts"]
+fn event_lag_overflow_fails_only_slow_subscriber() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+        if needle.is_empty() || haystack.len() < needle.len() {
+            return 0;
+        }
+        haystack.windows(needle.len()).filter(|w| *w == needle).count()
+    }
+
+    let server = start_server();
+
+    // Slow subscriber: seed, subscribe to s1, then never read again
+    // until the drain at the end.
+    let mut slow = connect_sse(server.port, "/api/event");
+    let seed = slow.read_frame(Duration::from_secs(3));
+    let slow_stream_id = field_str(&seed, "\"stream\":\"");
+    let sub_body = format!(r#"{{"stream":"{slow_stream_id}","spaces":[{{"space":"s1","cursor":""}}]}}"#);
+    let sub = post_json(server.port, "/api/experimental/space/subscribe", &sub_body);
+    assert_eq!(sub.status, 204, "lag space subscribe body: {}", sub.body);
+
+    // Stall: ~20 MB of space extension frames into the unread socket.
+    let big_value = "x".repeat(1_000_000);
+    for i in 0..20 {
+        let body = format!(r#"{{"changes":[{{"space":"s1","key":"k{i}","value":"{big_value}"}}]}}"#);
+        let resp = post_json(server.port, "/api/experimental/space/write", &body);
+        assert_eq!(resp.status, 200, "lag stall space write {i} body: {}", resp.body);
+    }
+    // Let the SSE task copy into kernel/hyper buffers and block on write.
+    std::thread::sleep(Duration::from_secs(2));
+
+    // Fast subscriber: raw reader thread keeps its socket drained.
+    let mut fast = connect_sse(server.port, "/api/event");
+    let fast_seed = fast.read_frame(Duration::from_secs(3));
+    assert_contains(&fast_seed, "\"type\":\"server.connected\"", "fast seed frame");
+    let SseConn { stream: fast_stream, .. } = fast;
+    let fast_bytes: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let sentinel_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fast_stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let fast_bytes = Arc::clone(&fast_bytes);
+        let sentinel_id = Arc::clone(&sentinel_id);
+        let fast_stop = Arc::clone(&fast_stop);
+        std::thread::spawn(move || {
+            let mut stream = fast_stream;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut tail: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                if fast_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        let mut combined = tail.clone();
+                        combined.extend_from_slice(chunk);
+                        fast_bytes.lock().unwrap().extend_from_slice(chunk);
+                        let hit = sentinel_id
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|id| count_occurrences(&combined, id.as_bytes()) > 0);
+                        tail = combined[combined.len().saturating_sub(128)..].to_vec();
+                        if hit {
+                            break;
+                        }
+                    }
+                    Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+
+    // Overflow the 4096 ring while slow is stalled on its socket write.
+    const FLOOD: usize = 5200;
+    for i in 0..FLOOD {
+        let resp = post_json(
+            server.port,
+            "/api/credential",
+            r#"{"integrationID":"openai","value":"sk-test","activate":true}"#,
+        );
+        assert_eq!(resp.status, 200, "lag flood credential {i} body: {}", resp.body);
+    }
+
+    // Fast subscriber kept up with the whole flood.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let got = count_occurrences(&fast_bytes.lock().unwrap(), b"credential.switched");
+        if got >= FLOOD {
+            break;
+        }
+        assert!(Instant::now() < deadline, "fast subscriber only got {got} of {FLOOD} flood events");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Sentinel after the overflow: fast sees it, slow must not.
+    let sentinel_resp = post_json(
+        server.port,
+        "/api/credential",
+        r#"{"integrationID":"sentinel-lag","value":"sk-s","activate":true}"#,
+    );
+    assert_eq!(sentinel_resp.status, 200, "lag sentinel credential body: {}", sentinel_resp.body);
+    let sentinel = field_str(&sentinel_resp.body, "\"id\":\"");
+    *sentinel_id.lock().unwrap() = Some(sentinel.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if count_occurrences(&fast_bytes.lock().unwrap(), sentinel.as_bytes()) > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "fast subscriber never got sentinel {sentinel}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Drain slow raw (its SseConn buffers hold only the seed): the
+    // stream must end (chunked terminator seen, or TCP EOF) and the
+    // sentinel must be absent from everything delivered.
+    let _ = slow.stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut drained: Vec<u8> = Vec::new();
+    let mut ended = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let terminator: &[u8] = b"\r\n0\r\n\r\n";
+    let mut buf = [0u8; 65536];
+    while Instant::now() < deadline && !ended {
+        match slow.stream.read(&mut buf) {
+            Ok(0) => ended = true,
+            Ok(n) => {
+                let start = drained.len().saturating_sub(terminator.len());
+                drained.extend_from_slice(&buf[..n]);
+                if drained[start..].windows(terminator.len()).any(|w| w == terminator) {
+                    ended = true;
+                }
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => ended = true,
+        }
+    }
+    fast_stop.store(true, Ordering::Relaxed);
+    let _ = reader.join();
+
+    assert!(
+        ended,
+        "slow subscriber stream must end after lag overflow (terminator/EOF); drained {} bytes",
+        drained.len()
+    );
+    assert!(
+        count_occurrences(&drained, b"experimental.space.updated") > 0,
+        "slow subscriber received the stall space frames before overflowing"
+    );
+    assert_eq!(
+        count_occurrences(&drained, sentinel.as_bytes()),
+        0,
+        "slow (lagged) subscriber must not receive the post-overflow sentinel {sentinel}"
     );
 }
 
-#[test]
-#[ignore = "pending: subscriber lag-overflow isolation absent (broadcast Lagged maps to bare {} in main.rs); upstream event-feed.test.ts"]
-fn event_lag_overflow_fails_only_slow_subscriber() {
-    todo!("pending: per-subscriber overflow failure; upstream event-feed.test.ts")
-}
-
 /// Upstream `event-feed.test.ts` global credential events reach public
-/// subscribers. Rust credential routes publish nothing on the bus:
-/// `credential_create` (`routes_misc.rs`, already has `State`) never
-/// publishes even with `activate:true`, and `credential_activate` has no
-/// `State` and publishes nothing. Spec `credential.switched` data requires
-/// `integrationID` + `credentialID` (openapi.json). Loop past the
-/// `server.connected` seed until the switched frame (or 3s deadline).
+/// subscribers. Rust credential routes publish `credential.switched` on
+/// the bus: `credential_create` with `activate:true` and
+/// `credential_activate` (`routes_misc.rs`) both publish the envelope.
+/// Spec `credential.switched` data requires `integrationID` +
+/// `credentialID` (openapi.json). Loop past the `server.connected` seed
+/// until the switched frame (or 3s deadline).
 #[test]
-#[ignore = "pending: routes_misc credential_create (activate:true) and credential_activate publish no credential.switched on AppState.bus; upstream event-feed.test.ts"]
 fn event_global_credential_event_delivered() {
     let server = start_server();
     let mut conn = connect_sse(server.port, "/api/event");

@@ -2129,3 +2129,379 @@ mod snapshot_text_tests {
         assert!(hub.snapshot_terminal("pty_persistent_missing").is_none());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Persistent-state export/import + client-MCP WebSocket (R12 slice).
+//
+// `export_state`/`import_state` snapshot every persistent session as one
+// JSON row each (sorted by id) and recreate them in a fresh hub without
+// spawning anything: the replay buffer is carried base64 (`buffer`), so
+// `snapshot` text / offsets / checkpoint survive a restart exactly. Rows
+// with a missing/empty/duplicate `id` or an undecodable `buffer` are
+// skipped; unknown extra fields are ignored, and `sessionID` is accepted
+// as an alias of `session_id` on import.
+//
+// The MCP half is a minimal JSON-RPC peer for the client-MCP WebSocket:
+// `initialize` echoes the client's `protocolVersion` (default
+// `2024-11-05`), `ping` answers `{}`, `tools/list` answers an empty tool
+// list, `notifications/initialized` (and any notification / response /
+// non-object input) gets no reply, and an unknown method carrying an
+// `id` gets `-32601`.
+
+/// Standard-alphabet base64 (padded), local to this module so the export
+/// format does not depend on another module's encode helper.
+fn pty_b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let mut n: u32 = 0;
+        for (i, b) in chunk.iter().enumerate() {
+            n |= (*b as u32) << (16 - 8 * i);
+        }
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Inverse of [`pty_b64_encode`]: whitespace ignored, `=` padding optional
+/// but trailing-only, urlsafe `-_` accepted alongside `+/`. `None` for a
+/// lone trailing sextet (`len % 4 == 1`) or any non-alphabet byte.
+fn pty_b64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u32> = Vec::with_capacity(input.len());
+    let mut seen_pad = false;
+    for &b in input.as_bytes() {
+        match b {
+            b'=' => seen_pad = true,
+            b if b.is_ascii_whitespace() => {}
+            b if !seen_pad => {
+                let v = match b {
+                    b'A'..=b'Z' => u32::from(b - b'A'),
+                    b'a'..=b'z' => u32::from(b - b'a' + 26),
+                    b'0'..=b'9' => u32::from(b - b'0' + 52),
+                    b'+' | b'-' => 62,
+                    b'/' | b'_' => 63,
+                    _ => return None,
+                };
+                vals.push(v);
+            }
+            _ => return None,
+        }
+    }
+    if vals.len() % 4 == 1 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        let mut n: u32 = 0;
+        for &v in chunk {
+            n = (n << 6) | v;
+        }
+        n <<= 6 * (4 - chunk.len());
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+impl PersistentPtyHub {
+    /// Export every session as one JSON row, sorted by id. Row fields:
+    /// `id`, `session_id` (also aliased as `sessionID`), `cols`, `rows`,
+    /// `title`, `checkpoint` (string or `null`), `buffer` (retained replay
+    /// bytes, standard base64), plus `cmd`, `cwd`, `head`/`tail` (internal
+    /// absolute offsets), `pid`, `created_ms`, and `controller` so an
+    /// imported session's `info`/`snapshot` match the original.
+    #[must_use]
+    pub fn export_state(&self) -> Vec<serde_json::Value> {
+        let sessions = lock(&self.sessions);
+        let mut registered: Vec<&PersistentSession> = sessions.values().collect();
+        registered.sort_by(|a, b| a.id.cmp(&b.id));
+        registered
+            .into_iter()
+            .map(|session| {
+                let buffer: Vec<u8> = session.buffer.iter().copied().collect();
+                serde_json::json!({
+                    "id": session.id,
+                    "session_id": session.session_id,
+                    "sessionID": session.session_id,
+                    "cols": session.cols,
+                    "rows": session.rows,
+                    "title": session.title,
+                    "checkpoint": session.checkpoint,
+                    "buffer": pty_b64_encode(&buffer),
+                    "cmd": session.cmd,
+                    "cwd": session.cwd.to_string_lossy(),
+                    "head": session.head,
+                    "tail": session.tail,
+                    "pid": session.pid,
+                    "created_ms": session.created_ms,
+                    "controller": session.controller,
+                })
+            })
+            .collect()
+    }
+
+    /// Recreate sessions from [`PersistentPtyHub::export_state`] rows
+    /// without spawning anything (imported sessions report `pid` from the
+    /// row, `0` when absent/`null`). Buffer bytes are restored verbatim
+    /// (front-truncated to the replay capacity if oversized) with
+    /// `head` derived from the row's `head`/`tail` when consistent, else
+    /// `tail + buffer.len()`, so `snapshot` text and offsets round-trip.
+    /// Rows with a missing/empty/duplicate `id` or an undecodable
+    /// `buffer` are skipped. Returns the number of sessions imported.
+    pub fn import_state(&self, rows: &[serde_json::Value]) -> usize {
+        let mut sessions = lock(&self.sessions);
+        let mut imported = 0usize;
+        for row in rows {
+            let Some(id) = row.get("id").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if sessions.contains_key(id) {
+                continue;
+            }
+            let bytes: Vec<u8> = match row.get("buffer") {
+                Some(value) if value.is_string() => match pty_b64_decode(value.as_str().unwrap_or_default()) {
+                    Some(bytes) => bytes,
+                    None => continue,
+                },
+                Some(value) if value.is_array() => value
+                    .as_array()
+                    .map(|items| items.iter().filter_map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok())).collect())
+                    .unwrap_or_default(),
+                Some(_) => continue,
+                None => Vec::new(),
+            };
+            let mut buffer = std::collections::VecDeque::from(bytes);
+            if buffer.len() > PERSISTENT_REPLAY_CAPACITY_BYTES {
+                let excess = buffer.len() - PERSISTENT_REPLAY_CAPACITY_BYTES;
+                buffer.drain(..excess);
+            }
+            let len = buffer.len() as u64;
+            let tail_raw = row.get("tail").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let head = row
+                .get("head")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|head| *head >= len)
+                .unwrap_or_else(|| tail_raw.saturating_add(len));
+            let tail = head.saturating_sub(len);
+            let default_size = TerminalSize::default();
+            let cmd = row
+                .get("cmd")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            let session = PersistentSession {
+                id: id.to_owned(),
+                pid: row
+                    .get("pid")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok()),
+                cmd,
+                cwd: row
+                    .get("cwd")
+                    .and_then(serde_json::Value::as_str)
+                    .map(PathBuf::from)
+                    .unwrap_or_default(),
+                title: row.get("title").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned(),
+                session_id: row
+                    .get("session_id")
+                    .or_else(|| row.get("sessionID"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                buffer,
+                head,
+                tail,
+                checkpoint: row.get("checkpoint").and_then(serde_json::Value::as_str).map(str::to_owned),
+                cols: row.get("cols").and_then(json_dim).unwrap_or(default_size.cols),
+                rows: row.get("rows").and_then(json_dim).unwrap_or(default_size.rows),
+                created_ms: row.get("created_ms").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                controller: row.get("controller").and_then(serde_json::Value::as_str).map(str::to_owned),
+            };
+            sessions.insert(id.to_owned(), session);
+            imported += 1;
+        }
+        imported
+    }
+}
+
+/// Pure JSON-RPC reply for one client-MCP request value, or `None` when
+/// no reply is owed (notifications, responses, non-objects, missing
+/// method). The response `id` echoes the request `id` verbatim (string
+/// or number; `null` when absent on a recognised method).
+#[must_use]
+pub fn mcp_rpc_reply(req: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = req.as_object()?;
+    let method = obj.get("method")?.as_str()?;
+    let has_id = obj.contains_key("id");
+    let id = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    let reply = |result: serde_json::Value| Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    match method {
+        "initialize" => {
+            let protocol_version = req
+                .pointer("/params/protocolVersion")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("2024-11-05");
+            reply(serde_json::json!({
+                "protocolVersion": protocol_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "opencode-rust", "version": "0.1.0"},
+            }))
+        }
+        "notifications/initialized" => None,
+        "ping" => reply(serde_json::json!({})),
+        "tools/list" => reply(serde_json::json!({"tools": []})),
+        _ if has_id => Some(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": format!("Method not found: {method}")},
+        })),
+        _ => None,
+    }
+}
+
+/// Run the client-MCP JSON-RPC loop over an established WebSocket until
+/// either side ends. Each text/binary frame is parsed as one JSON-RPC
+/// value and answered via [`mcp_rpc_reply`] when a reply is owed;
+/// invalid JSON and notifications are silently ignored. Close, receive
+/// error, or a failed send ends the loop silently.
+pub async fn client_mcp_ws_handler(mut ws: WebSocket) {
+    while let Some(message) = ws.next().await {
+        let Ok(message) = message else { break };
+        let reply = match message {
+            Message::Text(text) => serde_json::from_str::<serde_json::Value>(&text.to_string())
+                .ok()
+                .and_then(|req| mcp_rpc_reply(&req)),
+            Message::Binary(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|req| mcp_rpc_reply(&req)),
+            Message::Ping(payload) => {
+                if ws.send(Message::Pong(payload)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            Message::Pong(_) => continue,
+            Message::Close(_) => break,
+        };
+        if let Some(reply) = reply {
+            if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod export_import_mcp_tests {
+    use super::*;
+
+    #[test]
+    fn export_import_roundtrip_restores_snapshot_text_and_fields() {
+        let hub = PersistentPtyHub::new();
+        let info = hub.create_in_session(
+            "sess-1",
+            vec!["/bin/bash".to_owned(), "-c".to_owned(), "echo hi".to_owned()],
+            std::env::temp_dir(),
+            "roundtrip".to_owned(),
+        );
+        let id = info["id"].as_str().expect("info id is a string").to_owned();
+        let replay: &[u8] = b"\x1b[32mhello\x1b[0m\r\nworld \xff\r\n";
+        assert_eq!(hub.append_output(&id, replay), Some(replay.len() as u64));
+        assert!(hub.resize(&id, TerminalSize::new(120, 40)));
+        assert!(hub.set_checkpoint(&id, "ckpt-1".to_owned()));
+        let before = hub.snapshot(&id).expect("known id");
+
+        let rows = hub.export_state();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], id);
+        assert_eq!(rows[0]["session_id"], "sess-1");
+        assert_eq!(rows[0]["sessionID"], "sess-1");
+        assert_eq!(rows[0]["cols"], 120);
+        assert_eq!(rows[0]["rows"], 40);
+        assert_eq!(rows[0]["title"], "roundtrip");
+        assert_eq!(rows[0]["checkpoint"], "ckpt-1");
+        assert_eq!(rows[0]["buffer"], pty_b64_encode(replay));
+
+        let fresh = PersistentPtyHub::new();
+        assert_eq!(fresh.import_state(&rows), 1, "one session recreated, nothing spawned");
+        assert_eq!(fresh.import_state(&rows), 0, "duplicate id is not overwritten");
+        let after = fresh.snapshot(&id).expect("imported id resolves");
+        assert_eq!(after["text"], before["text"], "snapshot text round-trips");
+        assert_eq!(after["checkpoint"], "ckpt-1");
+        assert_eq!(after["info"], before["info"], "info (incl. offsets) round-trips");
+        assert_eq!(after["info"]["pid"], 0, "import spawns nothing");
+        assert_eq!(
+            fresh.read_range(&id, 0).expect("known id").bytes,
+            replay.to_vec(),
+            "buffer bytes restored verbatim"
+        );
+
+        // Malformed rows are skipped without creating sessions.
+        assert_eq!(
+            fresh.import_state(&[
+                serde_json::json!({"session_id": "x"}),
+                serde_json::json!({"id": "", "buffer": ""}),
+                serde_json::json!({"id": "pty_bad", "buffer": "!!!not-base64"}),
+            ]),
+            0
+        );
+        assert!(fresh.snapshot("pty_bad").is_none());
+        assert_eq!(
+            pty_b64_decode(&rows[0]["buffer"].as_str().expect("buffer string")),
+            Some(replay.to_vec())
+        );
+    }
+
+    #[test]
+    fn mcp_rpc_reply_table() {
+        let cases: Vec<(serde_json::Value, Option<serde_json::Value>)> = vec![
+            (
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}}}),
+                Some(
+                    serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode-rust", "version": "0.1.0"}}}),
+                ),
+            ),
+            (
+                serde_json::json!({"jsonrpc": "2.0", "id": "abc", "method": "initialize", "params": {}}),
+                Some(
+                    serde_json::json!({"jsonrpc": "2.0", "id": "abc", "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode-rust", "version": "0.1.0"}}}),
+                ),
+            ),
+            (serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), None),
+            (
+                serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+                Some(serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {}})),
+            ),
+            (
+                serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+                Some(serde_json::json!({"jsonrpc": "2.0", "id": 3, "result": {"tools": []}})),
+            ),
+            (
+                serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "frobnicate"}),
+                Some(serde_json::json!({"jsonrpc": "2.0", "id": 4, "error": {"code": -32601, "message": "Method not found: frobnicate"}})),
+            ),
+            (
+                serde_json::json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}}),
+                None,
+            ),
+            (serde_json::json!({"jsonrpc": "2.0", "id": 9, "result": {}}), None),
+            (serde_json::json!(["not", "an", "object"]), None),
+            (serde_json::json!({"jsonrpc": "2.0", "id": 5}), None),
+        ];
+        for (req, expected) in cases {
+            assert_eq!(mcp_rpc_reply(&req), expected, "request: {req}");
+        }
+    }
+}

@@ -565,7 +565,10 @@ async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Va
     if activate {
         let iid = entry.get("integrationID").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let cid = entry.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        s.bus.publish(s.bus.envelope("credential.switched", None, json!({"integrationID": iid, "credentialID": cid})));
+        s.bus.publish(
+            s.bus
+                .envelope("credential.switched", None, json!({"integrationID": iid, "credentialID": cid})),
+        );
     }
     Json(json!({"data": entry})).into_response()
 }
@@ -606,7 +609,10 @@ async fn credential_activate(State(s): State<crate::AppState>, Path(id): Path<St
         }
     }
     if let Some(iid) = integration_id {
-        s.bus.publish(s.bus.envelope("credential.switched", None, json!({"integrationID": iid, "credentialID": id})));
+        s.bus.publish(
+            s.bus
+                .envelope("credential.switched", None, json!({"integrationID": iid, "credentialID": id})),
+        );
     }
     StatusCode::NO_CONTENT
 }
@@ -2584,7 +2590,10 @@ pub fn load_automations(db: &crate::storage::Db) {
 }
 
 fn persist_automation_by_id(db: &crate::storage::Db, id: &str) {
-    let entry = lock_automations().iter().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id)).cloned();
+    let entry = lock_automations()
+        .iter()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id))
+        .cloned();
     if let Some(entry) = entry {
         let _ = db.put_automation(&entry);
     }
@@ -4846,7 +4855,7 @@ async fn blob_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<Str
     let page: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
     let mut cursor_obj = serde_json::Map::new();
     let next_offset = offset + page.len();
-    if next_offset < total {
+    if !page.is_empty() {
         cursor_obj.insert("next".to_string(), json!(format!("v1_{next_offset}")));
     }
     if offset > 0 {
@@ -5450,7 +5459,21 @@ fn pty_shape(id: &str, dir: &str, title: &str, command: &str, args: Value, statu
     })
 }
 
-async fn pty_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> Json<Value> {
+async fn pty_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    // No-execution-plane gate (see session_shell in main.rs): upstream this
+    // is the composition-root `EnvironmentHost.unavailableLayer` swap, with
+    // the spawner failure mapped to 503 service="pty" before any spawn.
+    if std::env::var("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
+        return err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                "This location has no execution plane: no workspace is attached and the host cannot spawn processes",
+                vec![("service", json!("pty"))],
+            ),
+        )
+        .into_response();
+    }
     let parsed = body_json(&body);
     let id = crate::types::gen_id("pty");
     let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("pty");
@@ -5467,7 +5490,7 @@ async fn pty_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -
         cmd.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)));
     }
     let _ = s.pty_hub.create_with_id(id.clone(), cmd, PathBuf::from(cwd));
-    Json(located(&s.directory, pty_shape(&id, cwd, title, command, args, "running")))
+    Json(located(&s.directory, pty_shape(&id, cwd, title, command, args, "running"))).into_response()
 }
 
 async fn pty_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> Json<Value> {
@@ -6505,6 +6528,13 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
         Ok(p) => p,
         Err(e) => return shell_unavailable(&e).into_response(),
     };
+    // No-execution-plane gate (see session_shell in main.rs): upstream this
+    // is the composition-root `EnvironmentHost.unavailableLayer` swap, with
+    // the spawner failure mapped to 503 service="shell" before spawn.
+    if std::env::var("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
+        return shell_unavailable("This location has no execution plane: no workspace is attached and the host cannot spawn processes")
+            .into_response();
+    }
     let id = crate::types::gen_id("sh");
     // `timeout` is milliseconds (tools.rs bash semantics); absent/0 -> 120s default.
     let timeout_ms = parsed
@@ -6665,8 +6695,215 @@ async fn shell_output(
     .into_response()
 }
 
-async fn worktree_refresh(_body: axum::body::Bytes) -> StatusCode {
-    StatusCode::NO_CONTENT
+static WORKTREE_INVENTORY: std::sync::LazyLock<Mutex<HashMap<String, Vec<Value>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_worktree_inventory() -> MutexGuard<'static, HashMap<String, Vec<Value>>> {
+    WORKTREE_INVENTORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn git_worktree_dirs(root: &str) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Ok(out) = std::process::Command::new("git").args(["-C", root, "worktree", "list", "--porcelain"]).output() {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(p) = line.strip_prefix("worktree ") {
+                    dirs.push(p.trim().to_string());
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn git_origin(root: &str) -> Option<String> {
+    let out = std::process::Command::new("git").args(["-C", root, "remote", "get-url", "origin"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Seed saved worktree inventory for a session's project from its git
+/// repository (called on session create).
+pub fn seed_worktree_inventory(info: &Value) {
+    let Some(dir) = info
+        .get("directory")
+        .and_then(|v| v.as_str())
+        .or_else(|| info.pointer("/location/directory").and_then(|v| v.as_str()))
+        .map(|x| x.to_string())
+    else {
+        return;
+    };
+    let Some(root) = git_toplevel(&dir) else {
+        return;
+    };
+    let pid = info.get("projectID").and_then(|v| v.as_str()).unwrap_or("global").to_string();
+    let mut dirs = git_worktree_dirs(&root);
+    if dirs.is_empty() {
+        dirs.push(root.clone());
+    }
+    if !dirs.iter().any(|d| d == &root) {
+        dirs.insert(0, root);
+    }
+    let entries: Vec<Value> = dirs.iter().map(|d| json!({"directory": d})).collect();
+    lock_worktree_inventory().insert(pid, entries);
+}
+
+fn worktree_error_body(message: &str) -> Value {
+    json!({"_tag": "WorktreeError", "name": "WorktreeError", "data": {"message": message}})
+}
+
+fn worktree_project_known(s: &crate::AppState, pid: &str) -> bool {
+    if lock_worktree_inventory().contains_key(pid) {
+        return true;
+    }
+    s.engine.list().iter().any(|i| i.get("projectID").and_then(|v| v.as_str()) == Some(pid))
+}
+
+fn worktree_not_found(pid: &str) -> axum::response::Response {
+    err_status(StatusCode::NOT_FOUND, worktree_error_body(&format!("Project not found: {pid}")))
+}
+
+async fn worktree_list(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let Some(pid) = crate::query_one(&pairs, "projectID") else {
+        if crate::query_one(&pairs, "location[directory]").is_some() {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body("InvalidRequestError", "projectID is required", vec![("field", json!("projectID"))]),
+            )
+            .into_response();
+        }
+        return Json(Value::Array(vec![])).into_response();
+    };
+    if !worktree_project_known(&s, &pid) {
+        return worktree_not_found(&pid);
+    }
+    let entries = lock_worktree_inventory().get(&pid).cloned().unwrap_or_default();
+    Json(Value::Array(entries)).into_response()
+}
+
+async fn worktree_create_route(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let Some(pid) = parsed.get("projectID").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", "projectID is required", vec![("field", json!("projectID"))]),
+        )
+        .into_response();
+    };
+    if !worktree_project_known(&s, &pid) {
+        return worktree_not_found(&pid);
+    }
+    let root = lock_worktree_inventory()
+        .get(&pid)
+        .and_then(|e| e.first())
+        .and_then(|x| x.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()));
+    let Some(root) = root else {
+        return err_status(StatusCode::BAD_REQUEST, worktree_error_body("Worktree directory unavailable"));
+    };
+    if !std::path::Path::new(&root).exists() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            worktree_error_body(&format!("Worktree directory unavailable: {root}")),
+        );
+    }
+    let target = parsed
+        .get("directory")
+        .and_then(|v| v.as_str())
+        .map(|x| x.to_string())
+        .or_else(|| {
+            parsed.get("name").and_then(|v| v.as_str()).map(|n| {
+                std::path::Path::new(&root)
+                    .parent()
+                    .map(|p| p.join(n).display().to_string())
+                    .unwrap_or_else(|| n.to_string())
+            })
+        });
+    let Some(target) = target else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", "directory is required", vec![("field", json!("directory"))]),
+        );
+    };
+    match std::process::Command::new("git").args(["-C", &root, "worktree", "add", &target]).output() {
+        Ok(out) if out.status.success() => {
+            lock_worktree_inventory().entry(pid.clone()).or_default().push(json!({"directory": target}));
+            Json(located(&s.directory, json!({"directory": target}))).into_response()
+        }
+        Ok(out) => err_status(
+            StatusCode::BAD_REQUEST,
+            worktree_error_body(&format!("git worktree add failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        ),
+        Err(e) => err_status(StatusCode::BAD_REQUEST, worktree_error_body(&format!("git worktree add unavailable: {e}"))),
+    }
+}
+
+async fn worktree_delete_route(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let pid = crate::query_one(&pairs, "projectID").unwrap_or_default();
+    let dir = crate::query_one(&pairs, "directory").unwrap_or_default();
+    let root = lock_worktree_inventory().get(&pid).and_then(|e| e.first()).and_then(|x| x.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()));
+    if let Some(entries) = lock_worktree_inventory().get_mut(&pid) {
+        entries.retain(|e| e.get("directory").and_then(|v| v.as_str()) != Some(dir.as_str()));
+    }
+    if let Some(root) = root {
+        if std::path::Path::new(&dir).exists() {
+            let _ = std::process::Command::new("git").args(["-C", &root, "worktree", "remove", "--force", &dir]).output();
+        }
+    }
+    let _ = &s;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn worktree_refresh(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let Some(pid) = parsed.get("projectID").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let root = lock_worktree_inventory()
+        .get(&pid)
+        .and_then(|e| e.first())
+        .and_then(|x| x.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()));
+    let Some(root) = root else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    if !std::path::Path::new(&root).exists() {
+        lock_worktree_inventory().insert(pid, Vec::new());
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let mut dirs = git_worktree_dirs(&root);
+    if dirs.is_empty() {
+        dirs.push(root.clone());
+    }
+    // Discover clones: sibling repositories sharing this repo's origin.
+    if let Some(origin) = git_origin(&root) {
+        if let Some(parent) = std::path::Path::new(&root).parent() {
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() && path.join(".git").exists() {
+                        let pstr = path.display().to_string();
+                        if !dirs.contains(&pstr) && git_origin(&pstr).as_deref() == Some(origin.as_str()) {
+                            dirs.push(pstr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let entries: Vec<Value> = dirs.iter().map(|d| json!({"directory": d})).collect();
+    lock_worktree_inventory().insert(pid, entries);
+    let _ = &s;
+    StatusCode::NO_CONTENT.into_response()
 }
 
 static PROJECTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
@@ -6761,8 +6998,77 @@ async fn project_update(State(s): State<crate::AppState>, Path(id): Path<String>
     };
     Json(updated).into_response()
 }
-async fn vcs_info(State(s): State<crate::AppState>) -> Json<Value> {
-    Json(located(&s.directory, json!({"branch":{}})))
+fn find_git_root(dir: &str) -> Option<String> {
+    let mut cur = std::path::PathBuf::from(dir);
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur.display().to_string());
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn git_toplevel(dir: &str) -> Option<String> {
+    let out = std::process::Command::new("git").args(["-C", dir, "rev-parse", "--show-toplevel"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+async fn vcs_info(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let provider = if find_git_root(&dir).is_some() { json!("git") } else { Value::Null };
+    Json(located(&dir, json!({"provider": provider})))
+}
+
+async fn vcs_init(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    if let Some(p) = crate::query_one(&pairs, "provider") {
+        if p != "git" {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body("InvalidRequestError", &format!("Unsupported VCS provider: {p}"), vec![("field", json!("provider"))]),
+            )
+            .into_response();
+        }
+    }
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    if std::path::Path::new(&dir).join(".git").exists() {
+        return err_status(
+            StatusCode::CONFLICT,
+            crate::types::err_body("ConflictError", "Directory is already a Git repository", Vec::new()),
+        )
+        .into_response();
+    }
+    match std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).output() {
+        Ok(out) if out.status.success() => StatusCode::NO_CONTENT.into_response(),
+        Ok(out) => err_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::types::err_body("UnknownError", &format!("git init failed: {}", String::from_utf8_lossy(&out.stderr).trim()), Vec::new()),
+        )
+        .into_response(),
+        Err(e) => err_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::types::err_body("UnknownError", &format!("git init unavailable: {e}"), Vec::new()),
+        )
+        .into_response(),
+    }
 }
 async fn vcs_status(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!({"files":[]})))
@@ -6770,8 +7076,42 @@ async fn vcs_status(State(s): State<crate::AppState>) -> Json<Value> {
 async fn vcs_branches(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!([])))
 }
-async fn vcs_diff(State(s): State<crate::AppState>) -> Json<Value> {
-    Json(located(&s.directory, json!([])))
+async fn vcs_diff(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let Some(root) = git_toplevel(&dir) else {
+        return Json(located(&dir, json!([])));
+    };
+    let mode = crate::query_one(&pairs, "mode").unwrap_or_else(|| "working".to_string());
+    let args: Vec<&str> = if mode == "staged" {
+        vec!["-C", &root, "diff", "--cached", "--name-only"]
+    } else {
+        vec!["-C", &root, "status", "--porcelain"]
+    };
+    let mut files: Vec<Value> = Vec::new();
+    if let Ok(out) = std::process::Command::new("git").args(&args).output() {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let file = if mode == "staged" {
+                    line.trim().to_string()
+                } else {
+                    let rest = line.get(3..).unwrap_or(line).trim();
+                    match rest.rsplit_once(" -> ") {
+                        Some((_, new)) => new.to_string(),
+                        None => rest.to_string(),
+                    }
+                };
+                if !file.is_empty() {
+                    files.push(json!({"file": file}));
+                }
+            }
+        }
+    }
+    Json(located(&dir, json!(files)))
 }
 async fn vcs_base(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!({})))
@@ -6822,10 +7162,11 @@ async fn mcp_resource_catalog(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!({"resources": [], "templates": []})))
 }
 
-async fn rpc_call(axum::extract::Path((_rpc_id, _method)): axum::extract::Path<(String, String)>) -> impl axum::response::IntoResponse {
+async fn rpc_call(axum::extract::Path((rpc_id, _method)): axum::extract::Path<(String, String)>) -> impl axum::response::IntoResponse {
+    // No plugin RPC registry: every id is unknown -> rpc.unavailable (core rpc.ts).
     (
         axum::http::StatusCode::BAD_REQUEST,
-        Json(json!({"_tag": "RpcError", "type": "rpc.unavailable", "message": "no plugin RPC handlers registered", "data": null})),
+        Json(json!({"_tag": "RpcError", "type": "rpc.unavailable", "message": format!("RPC is unavailable: {rpc_id}"), "data": null})),
     )
 }
 
@@ -7288,15 +7629,49 @@ fn artifact_not_found(id: &str) -> axum::response::Response {
     )
 }
 
-async fn artifact_get(Path(id): Path<String>) -> impl IntoResponse {
+fn artifacts_gate(s: &crate::AppState) -> Option<axum::response::Response> {
+    if crate::config::artifacts_enabled(&s.directory) {
+        None
+    } else {
+        Some(err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "Artifacts are disabled; set experimental.artifacts in config", Vec::new()),
+        ))
+    }
+}
+
+async fn artifact_list(State(s): State<crate::AppState>) -> impl IntoResponse {
+    if let Some(g) = artifacts_gate(&s) {
+        return g;
+    }
+    Json(located(&s.directory, json!([]))).into_response()
+}
+
+async fn artifact_providers_list(State(s): State<crate::AppState>) -> impl IntoResponse {
+    if let Some(g) = artifacts_gate(&s) {
+        return g;
+    }
+    Json(located(&s.directory, Value::Array(crate::config::artifact_providers(&s.directory)))).into_response()
+}
+
+async fn artifact_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(g) = artifacts_gate(&s) {
+        return g;
+    }
     artifact_not_found(&id)
 }
 
-async fn artifact_delete(Path(id): Path<String>) -> impl IntoResponse {
+async fn artifact_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(g) = artifacts_gate(&s) {
+        return g;
+    }
     artifact_not_found(&id)
 }
 
-async fn artifact_patch(Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn artifact_patch(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(g) = artifacts_gate(&s) {
+        return g;
+    }
     let parsed = body_json(&body);
     if parsed.get("files").and_then(|v| v.as_object()).is_none() {
         return bad_request("files is required and must be an object").into_response();
@@ -7304,16 +7679,26 @@ async fn artifact_patch(Path(id): Path<String>, body: axum::body::Bytes) -> impl
     artifact_not_found(&id)
 }
 
-async fn artifact_view(Path((id, _path)): Path<(String, String)>) -> impl IntoResponse {
+async fn artifact_view(State(s): State<crate::AppState>, Path((id, _path)): Path<(String, String)>) -> impl IntoResponse {
+    if let Some(g) = artifacts_gate(&s) {
+        return g;
+    }
     artifact_not_found(&id)
 }
 
-async fn artifact_view_empty(Path(id): Path<String>) -> impl IntoResponse {
+async fn artifact_view_empty(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(g) = artifacts_gate(&s) {
+        return g;
+    }
     artifact_not_found(&id)
 }
 
-async fn browser_tunnel() -> Json<Value> {
-    Json(json!(false))
+async fn browser_tunnel(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(|socket| crate::tunnel_ws::browser_tunnel_ws(socket))
+}
+
+async fn machine_link_upgrade(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(|socket| crate::tunnel_ws::machine_link_ws(socket))
 }
 
 async fn job_cancel(Path(_id): Path<String>) -> StatusCode {
@@ -7703,14 +8088,13 @@ fn machine_resolve(
 ) -> Result<(String, PathBuf), axum::response::Response> {
     let prefix_name = match kind {
         MachinePrefix::Workspace(workspace) => {
-            return Err(err_status(
-                StatusCode::NOT_FOUND,
-                crate::types::err_body(
-                    "MachineNotFoundError",
-                    &format!("No workspace named \"{workspace}\"."),
-                    vec![("machine", json!(workspace))],
-                ),
-            ));
+            return match crate::machine_workspace::global().resolve(&workspace, rest) {
+                Ok(target) => Ok((workspace.to_string(), target)),
+                Err((status, body)) => Err(err_status(
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    body,
+                )),
+            };
         }
         MachinePrefix::Machine(name) => name.clone(),
     };
@@ -9199,9 +9583,25 @@ async fn session_wait(State(s): State<crate::AppState>, Path(id): Path<String>) 
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn client_mcp_token(State(s): State<crate::AppState>) -> Json<Value> {
+async fn client_mcp_token(State(s): State<crate::AppState>, headers: HeaderMap) -> impl IntoResponse {
+    // Mirror persistent_connect_token: custom header (forces CORS preflight)
+    // plus same-host/allowed Origin when Origin+Host present; absent Origin
+    // (non-browser) passes the origin leg only.
+    let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
+    let origin_ok = match (header_str(&headers, "origin"), header_str(&headers, "host")) {
+        (Some(origin), Some(host)) => {
+            origin.contains(&host) || crate::is_allowed_cors_origin(&origin, &crate::config::cors_origins(&s.directory))
+        }
+        _ => true,
+    };
+    if !header_ok || !origin_ok {
+        return err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "Invalid client MCP connect token request", Vec::new()),
+        );
+    }
     let ticket = s.pty_tickets.mint("client-mcp");
-    Json(located(&s.directory, json!({"ticket": ticket, "expires_in": 300})))
+    Json(located(&s.directory, json!({"ticket": ticket, "expires_in": 300}))).into_response()
 }
 
 async fn client_mcp_attach(
@@ -9211,6 +9611,12 @@ async fn client_mcp_attach(
 ) -> impl IntoResponse {
     use axum::extract::FromRequestParts;
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    // Name pattern ^[a-zA-Z0-9_-]+$ (upstream schema decode) precedes ticket.
+    if let Some(name) = crate::query_one(&pairs, "name") {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return payload_error("invalid client MCP name").into_response();
+        }
+    }
     let ticket_ok = crate::query_one(&pairs, "ticket")
         .map(|t| s.pty_tickets.consume(&t, "client-mcp"))
         .unwrap_or(false);
@@ -9221,12 +9627,10 @@ async fn client_mcp_attach(
         )
             .into_response();
     }
-    let cmd = vec!["/bin/bash".to_string()];
-    let cwd = std::path::PathBuf::from(&s.directory);
     let (mut parts, _body) = req.into_parts();
     match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(ws) => ws
-            .on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd))
+            .on_upgrade(move |socket| crate::pty_ws::client_mcp_ws_handler(socket))
             .into_response(),
         Err(e) => e.into_response(),
     }
@@ -9300,14 +9704,14 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/shell/{id}", get(shell_get).delete(shell_delete))
         .route("/api/shell/{id}/output", get(shell_output))
         .route("/api/reference", get(list_references))
-        .route("/api/worktree", get(list_worktrees).post(accept_empty).delete(no_content))
+        .route("/api/worktree", get(worktree_list).post(worktree_create_route).delete(worktree_delete_route))
         .route("/api/worktree/refresh", post(worktree_refresh))
         .route("/api/vcs", get(vcs_info))
         .route("/api/vcs/status", get(vcs_status))
         .route("/api/vcs/branch", get(vcs_branches))
         .route("/api/vcs/diff", get(vcs_diff))
         .route("/api/vcs/base", get(vcs_base))
-        .route("/api/vcs/init", post(accept_empty))
+        .route("/api/vcs/init", post(vcs_init))
         .route("/api/config/shell", get(config_shell))
         .route("/api/websearch/provider", get(search_providers))
         .route("/api/websearch", post(accept_list))
@@ -9338,8 +9742,8 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/automation/{automationID}/pause", post(automation_pause))
         .route("/api/experimental/automation/{automationID}/resume", post(automation_resume))
         .route("/api/experimental/automation/{automationID}/run", post(automation_run))
-        .route("/api/experimental/artifacts", get(accept_list).post(accept_empty))
-        .route("/api/experimental/artifacts/providers", get(accept_list))
+        .route("/api/experimental/artifacts", get(artifact_list).post(artifact_list))
+        .route("/api/experimental/artifacts/providers", get(artifact_providers_list))
         .route(
             "/api/experimental/artifacts/{artifactID}",
             get(artifact_get).patch(artifact_patch).delete(artifact_delete),
@@ -9354,7 +9758,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/machine/file/ticket", post(machine_file_ticket))
         .route("/api/experimental/machine/file/read", get(machine_file_read))
         .route("/api/experimental/machine/file/list", get(machine_file_list))
-        .route("/api/experimental/machine/link", get(accept_empty))
+        .route("/api/experimental/machine/link", get(machine_link_upgrade))
         .route("/api/experimental/machine/{name}", delete(machine_remove))
         .route("/api/experimental/machine/{name}/update", post(machine_update))
         .route("/api/experimental/secret", get(secret_list).put(secret_set).delete(secret_remove))

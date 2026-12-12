@@ -59,395 +59,395 @@ None — every spec operation is registered.
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/agent` | `agent.list` | REGISTERED | `/api/agent` (src/main.rs:1895) |
-| GET | `/api/agent/{agentID}` | `agent.get` | REGISTERED | `/api/agent/{agentID}` (src/main.rs:1896) |
+| GET | `/api/agent` | `agent.list` | REGISTERED | `/api/agent` (src/main.rs:1922) |
+| GET | `/api/agent/{agentID}` | `agent.get` | REGISTERED | `/api/agent/{agentID}` (src/main.rs:1923) |
 
 ### `command` (1/1 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/command` | `command.list` | REGISTERED | `/api/command` (src/main.rs:1897) |
+| GET | `/api/command` | `command.list` | REGISTERED | `/api/command` (src/main.rs:1924) |
 
 ### `config` (3/3 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/config` | `config.get` | REGISTERED | `/api/config` (src/main.rs:1894) |
-| GET | `/api/config/shell` | `config.shells` | REGISTERED | `/api/config/shell` (src/routes_misc.rs:9311) |
-| PATCH | `/api/experimental/config` | `experimental.config.update` | REGISTERED | `/api/experimental/config` (src/routes_misc.rs:9325) |
+| GET | `/api/config` | `config.get` | REGISTERED | `/api/config` (src/main.rs:1921) |
+| GET | `/api/config/shell` | `config.shells` | REGISTERED | `/api/config/shell` (src/routes_misc.rs:9715) |
+| PATCH | `/api/experimental/config` | `experimental.config.update` | REGISTERED | `/api/experimental/config` (src/routes_misc.rs:9729) |
 
 ### `credential` (5/5 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/credential` | `credential.list` | REGISTERED | `/api/credential` (src/routes_misc.rs:9251) |
-| POST | `/api/credential` | `credential.create` | REGISTERED | `/api/credential` (src/routes_misc.rs:9251) |
-| DELETE | `/api/credential/{credentialID}` | `credential.remove` | REGISTERED | `/api/credential/{credentialID}` (src/routes_misc.rs:9252) |
-| PATCH | `/api/credential/{credentialID}` | `credential.update` | REGISTERED | `/api/credential/{credentialID}` (src/routes_misc.rs:9252) |
-| POST | `/api/credential/{credentialID}/activate` | `credential.activate` | REGISTERED | `/api/credential/{credentialID}/activate` (src/routes_misc.rs:9253) |
+| GET | `/api/credential` | `credential.list` | REGISTERED | `/api/credential` (src/routes_misc.rs:9655) |
+| POST | `/api/credential` | `credential.create` | REGISTERED | `/api/credential` (src/routes_misc.rs:9655) |
+| DELETE | `/api/credential/{credentialID}` | `credential.remove` | REGISTERED | `/api/credential/{credentialID}` (src/routes_misc.rs:9656) |
+| PATCH | `/api/credential/{credentialID}` | `credential.update` | REGISTERED | `/api/credential/{credentialID}` (src/routes_misc.rs:9656) |
+| POST | `/api/credential/{credentialID}/activate` | `credential.activate` | REGISTERED | `/api/credential/{credentialID}/activate` (src/routes_misc.rs:9657) |
 
 ### `debug` (3/3 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| POST | `/api/debug/heap-dump` | `debug.heapDump` | REGISTERED | `/api/debug/heap-dump` (src/routes_misc.rs:9439) |
-| GET | `/api/debug/location` | `debug.location.list` | REGISTERED | `/api/debug/location` (src/routes_misc.rs:9438) |
-| DELETE | `/api/debug/location` | `debug.location.evict` | REGISTERED | `/api/debug/location` (src/routes_misc.rs:9438) |
+| POST | `/api/debug/heap-dump` | `debug.heapDump` | REGISTERED | `/api/debug/heap-dump` (src/routes_misc.rs:9843) |
+| GET | `/api/debug/location` | `debug.location.list` | REGISTERED | `/api/debug/location` (src/routes_misc.rs:9842) |
+| DELETE | `/api/debug/location` | `debug.location.evict` | REGISTERED | `/api/debug/location` (src/routes_misc.rs:9842) |
 
 ### `event` (1/1 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/event` | `event.subscribe` | REGISTERED | `/api/event` (src/main.rs:1930) |
+| GET | `/api/event` | `event.subscribe` | REGISTERED | `/api/event` (src/main.rs:1957) |
 
 ### `experimental` (50/50 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/experimental/artifacts` | `experimental.artifacts.list` | REGISTERED | `/api/experimental/artifacts` (src/routes_misc.rs:9341) |
-| POST | `/api/experimental/artifacts` | `experimental.artifacts.create` | REGISTERED | `/api/experimental/artifacts` (src/routes_misc.rs:9341) |
-| GET | `/api/experimental/artifacts/providers` | `experimental.artifacts.providers` | REGISTERED | `/api/experimental/artifacts/providers` (src/routes_misc.rs:9342) |
-| GET | `/api/experimental/artifacts/{artifactID}` | `experimental.artifacts.get` | REGISTERED | `/api/experimental/artifacts/{artifactID}` (src/routes_misc.rs:9343) |
-| DELETE | `/api/experimental/artifacts/{artifactID}` | `experimental.artifacts.delete` | REGISTERED | `/api/experimental/artifacts/{artifactID}` (src/routes_misc.rs:9343) |
-| PATCH | `/api/experimental/artifacts/{artifactID}` | `experimental.artifacts.update` | REGISTERED | `/api/experimental/artifacts/{artifactID}` (src/routes_misc.rs:9343) |
-| GET | `/api/experimental/artifacts/{artifactID}/view/*` | `experimental.artifacts.view` | REGISTERED | `/api/experimental/artifacts/{artifactID}/view/{*path}` (src/routes_misc.rs:9347) |
-| GET | `/api/experimental/automation` | `experimental.automation.list` | REGISTERED | `/api/experimental/automation` (src/routes_misc.rs:9333) |
-| POST | `/api/experimental/automation` | `experimental.automation.create` | REGISTERED | `/api/experimental/automation` (src/routes_misc.rs:9333) |
-| GET | `/api/experimental/automation/{automationID}` | `experimental.automation.get` | REGISTERED | `/api/experimental/automation/{automationID}` (src/routes_misc.rs:9334) |
-| DELETE | `/api/experimental/automation/{automationID}` | `experimental.automation.delete` | REGISTERED | `/api/experimental/automation/{automationID}` (src/routes_misc.rs:9334) |
-| POST | `/api/experimental/automation/{automationID}/pause` | `experimental.automation.pause` | REGISTERED | `/api/experimental/automation/{automationID}/pause` (src/routes_misc.rs:9338) |
-| POST | `/api/experimental/automation/{automationID}/resume` | `experimental.automation.resume` | REGISTERED | `/api/experimental/automation/{automationID}/resume` (src/routes_misc.rs:9339) |
-| POST | `/api/experimental/automation/{automationID}/run` | `experimental.automation.run` | REGISTERED | `/api/experimental/automation/{automationID}/run` (src/routes_misc.rs:9340) |
-| GET | `/api/experimental/blob` | `experimental.blob.list` | REGISTERED | `/api/experimental/blob` (src/routes_misc.rs:9326) |
-| POST | `/api/experimental/blob` | `experimental.blob.create` | REGISTERED | `/api/experimental/blob` (src/routes_misc.rs:9326) |
-| GET | `/api/experimental/blob/{blobID}` | `experimental.blob.get` | REGISTERED | `/api/experimental/blob/{blobID}` (src/routes_misc.rs:9327) |
-| DELETE | `/api/experimental/blob/{blobID}` | `experimental.blob.remove` | REGISTERED | `/api/experimental/blob/{blobID}` (src/routes_misc.rs:9327) |
-| PATCH | `/api/experimental/blob/{blobID}` | `experimental.blob.update` | REGISTERED | `/api/experimental/blob/{blobID}` (src/routes_misc.rs:9327) |
-| GET | `/api/experimental/blob/{blobID}/content` | `experimental.blob.content` | REGISTERED | `/api/experimental/blob/{blobID}/content` (src/routes_misc.rs:9331) |
-| GET | `/api/experimental/browser/tunnel` | `experimental.browser.tunnel` | REGISTERED | `/api/experimental/browser/tunnel` (src/routes_misc.rs:9350) |
-| GET | `/api/experimental/job` | `experimental.job.list` | REGISTERED | `/api/experimental/job` (src/routes_misc.rs:9351) |
-| POST | `/api/experimental/job/{id}/cancel` | `experimental.job.cancel` | REGISTERED | `/api/experimental/job/{id}/cancel` (src/routes_misc.rs:9352) |
-| GET | `/api/experimental/machine` | `experimental.machine.list` | REGISTERED | `/api/experimental/machine` (src/routes_misc.rs:9353) |
-| POST | `/api/experimental/machine` | `experimental.machine.add` | REGISTERED | `/api/experimental/machine` (src/routes_misc.rs:9353) |
-| GET | `/api/experimental/machine/file/list` | `experimental.machine.file.list` | REGISTERED | `/api/experimental/machine/file/list` (src/routes_misc.rs:9356) |
-| GET | `/api/experimental/machine/file/read` | `experimental.machine.file.read` | REGISTERED | `/api/experimental/machine/file/read` (src/routes_misc.rs:9355) |
-| POST | `/api/experimental/machine/file/ticket` | `experimental.machine.file.ticket` | REGISTERED | `/api/experimental/machine/file/ticket` (src/routes_misc.rs:9354) |
-| GET | `/api/experimental/machine/link` | `experimental.machine.link` | REGISTERED | `/api/experimental/machine/link` (src/routes_misc.rs:9357) |
-| DELETE | `/api/experimental/machine/{name}` | `experimental.machine.remove` | REGISTERED | `/api/experimental/machine/{name}` (src/routes_misc.rs:9358) |
-| POST | `/api/experimental/machine/{name}/update` | `experimental.machine.update` | REGISTERED | `/api/experimental/machine/{name}/update` (src/routes_misc.rs:9359) |
-| GET | `/api/experimental/media/{hash}` | `experimental.media.get` | REGISTERED | `/api/experimental/media/{hash}` (src/routes_misc.rs:9332) |
-| GET | `/api/experimental/push` | `experimental.push.get` | REGISTERED | `/api/experimental/push` (src/routes_misc.rs:9361) |
-| PUT | `/api/experimental/push/device/{deviceID}` | `experimental.push.device.register` | REGISTERED | `/api/experimental/push/device/{deviceID}` (src/routes_misc.rs:9362) |
-| DELETE | `/api/experimental/push/device/{deviceID}` | `experimental.push.device.remove` | REGISTERED | `/api/experimental/push/device/{deviceID}` (src/routes_misc.rs:9362) |
-| PATCH | `/api/experimental/push/device/{deviceID}` | `experimental.push.device.update` | REGISTERED | `/api/experimental/push/device/{deviceID}` (src/routes_misc.rs:9362) |
-| PUT | `/api/experimental/push/device/{deviceID}/session/{sessionID}` | `experimental.push.device.session.set` | REGISTERED | `/api/experimental/push/device/{deviceID}/session/{sessionID}` (src/routes_misc.rs:9366) |
-| DELETE | `/api/experimental/push/device/{deviceID}/session/{sessionID}` | `experimental.push.device.session.remove` | REGISTERED | `/api/experimental/push/device/{deviceID}/session/{sessionID}` (src/routes_misc.rs:9366) |
-| PUT | `/api/experimental/push/session/{sessionID}` | `experimental.push.session.set` | REGISTERED | `/api/experimental/push/session/{sessionID}` (src/routes_misc.rs:9370) |
-| DELETE | `/api/experimental/push/session/{sessionID}` | `experimental.push.session.remove` | REGISTERED | `/api/experimental/push/session/{sessionID}` (src/routes_misc.rs:9370) |
-| PUT | `/api/experimental/push/settings` | `experimental.push.settings.set` | REGISTERED | `/api/experimental/push/settings` (src/routes_misc.rs:9374) |
-| GET | `/api/experimental/secret` | `experimental.secret.list` | REGISTERED | `/api/experimental/secret` (src/routes_misc.rs:9360) |
-| PUT | `/api/experimental/secret` | `experimental.secret.set` | REGISTERED | `/api/experimental/secret` (src/routes_misc.rs:9360) |
-| DELETE | `/api/experimental/secret` | `experimental.secret.remove` | REGISTERED | `/api/experimental/secret` (src/routes_misc.rs:9360) |
-| GET | `/api/experimental/skill/{skillID}/file/*` | `experimental.skill.file` | REGISTERED | `/api/experimental/skill/{skillID}/file/{*path}` (src/main.rs:1899) |
-| POST | `/api/experimental/space/reset` | `experimental.space.reset` | REGISTERED | `/api/experimental/space/reset` (src/routes_misc.rs:9375) |
-| POST | `/api/experimental/space/subscribe` | `experimental.space.subscribe` | REGISTERED | `/api/experimental/space/subscribe` (src/routes_misc.rs:9387) |
-| POST | `/api/experimental/space/sync` | `experimental.space.sync` | REGISTERED | `/api/experimental/space/sync` (src/routes_misc.rs:9383) |
-| POST | `/api/experimental/space/unsubscribe` | `experimental.space.unsubscribe` | REGISTERED | `/api/experimental/space/unsubscribe` (src/routes_misc.rs:9391) |
-| POST | `/api/experimental/space/write` | `experimental.space.write` | REGISTERED | `/api/experimental/space/write` (src/routes_misc.rs:9379) |
+| GET | `/api/experimental/artifacts` | `experimental.artifacts.list` | REGISTERED | `/api/experimental/artifacts` (src/routes_misc.rs:9745) |
+| POST | `/api/experimental/artifacts` | `experimental.artifacts.create` | REGISTERED | `/api/experimental/artifacts` (src/routes_misc.rs:9745) |
+| GET | `/api/experimental/artifacts/providers` | `experimental.artifacts.providers` | REGISTERED | `/api/experimental/artifacts/providers` (src/routes_misc.rs:9746) |
+| GET | `/api/experimental/artifacts/{artifactID}` | `experimental.artifacts.get` | REGISTERED | `/api/experimental/artifacts/{artifactID}` (src/routes_misc.rs:9747) |
+| DELETE | `/api/experimental/artifacts/{artifactID}` | `experimental.artifacts.delete` | REGISTERED | `/api/experimental/artifacts/{artifactID}` (src/routes_misc.rs:9747) |
+| PATCH | `/api/experimental/artifacts/{artifactID}` | `experimental.artifacts.update` | REGISTERED | `/api/experimental/artifacts/{artifactID}` (src/routes_misc.rs:9747) |
+| GET | `/api/experimental/artifacts/{artifactID}/view/*` | `experimental.artifacts.view` | REGISTERED | `/api/experimental/artifacts/{artifactID}/view/{*path}` (src/routes_misc.rs:9751) |
+| GET | `/api/experimental/automation` | `experimental.automation.list` | REGISTERED | `/api/experimental/automation` (src/routes_misc.rs:9737) |
+| POST | `/api/experimental/automation` | `experimental.automation.create` | REGISTERED | `/api/experimental/automation` (src/routes_misc.rs:9737) |
+| GET | `/api/experimental/automation/{automationID}` | `experimental.automation.get` | REGISTERED | `/api/experimental/automation/{automationID}` (src/routes_misc.rs:9738) |
+| DELETE | `/api/experimental/automation/{automationID}` | `experimental.automation.delete` | REGISTERED | `/api/experimental/automation/{automationID}` (src/routes_misc.rs:9738) |
+| POST | `/api/experimental/automation/{automationID}/pause` | `experimental.automation.pause` | REGISTERED | `/api/experimental/automation/{automationID}/pause` (src/routes_misc.rs:9742) |
+| POST | `/api/experimental/automation/{automationID}/resume` | `experimental.automation.resume` | REGISTERED | `/api/experimental/automation/{automationID}/resume` (src/routes_misc.rs:9743) |
+| POST | `/api/experimental/automation/{automationID}/run` | `experimental.automation.run` | REGISTERED | `/api/experimental/automation/{automationID}/run` (src/routes_misc.rs:9744) |
+| GET | `/api/experimental/blob` | `experimental.blob.list` | REGISTERED | `/api/experimental/blob` (src/routes_misc.rs:9730) |
+| POST | `/api/experimental/blob` | `experimental.blob.create` | REGISTERED | `/api/experimental/blob` (src/routes_misc.rs:9730) |
+| GET | `/api/experimental/blob/{blobID}` | `experimental.blob.get` | REGISTERED | `/api/experimental/blob/{blobID}` (src/routes_misc.rs:9731) |
+| DELETE | `/api/experimental/blob/{blobID}` | `experimental.blob.remove` | REGISTERED | `/api/experimental/blob/{blobID}` (src/routes_misc.rs:9731) |
+| PATCH | `/api/experimental/blob/{blobID}` | `experimental.blob.update` | REGISTERED | `/api/experimental/blob/{blobID}` (src/routes_misc.rs:9731) |
+| GET | `/api/experimental/blob/{blobID}/content` | `experimental.blob.content` | REGISTERED | `/api/experimental/blob/{blobID}/content` (src/routes_misc.rs:9735) |
+| GET | `/api/experimental/browser/tunnel` | `experimental.browser.tunnel` | REGISTERED | `/api/experimental/browser/tunnel` (src/routes_misc.rs:9754) |
+| GET | `/api/experimental/job` | `experimental.job.list` | REGISTERED | `/api/experimental/job` (src/routes_misc.rs:9755) |
+| POST | `/api/experimental/job/{id}/cancel` | `experimental.job.cancel` | REGISTERED | `/api/experimental/job/{id}/cancel` (src/routes_misc.rs:9756) |
+| GET | `/api/experimental/machine` | `experimental.machine.list` | REGISTERED | `/api/experimental/machine` (src/routes_misc.rs:9757) |
+| POST | `/api/experimental/machine` | `experimental.machine.add` | REGISTERED | `/api/experimental/machine` (src/routes_misc.rs:9757) |
+| GET | `/api/experimental/machine/file/list` | `experimental.machine.file.list` | REGISTERED | `/api/experimental/machine/file/list` (src/routes_misc.rs:9760) |
+| GET | `/api/experimental/machine/file/read` | `experimental.machine.file.read` | REGISTERED | `/api/experimental/machine/file/read` (src/routes_misc.rs:9759) |
+| POST | `/api/experimental/machine/file/ticket` | `experimental.machine.file.ticket` | REGISTERED | `/api/experimental/machine/file/ticket` (src/routes_misc.rs:9758) |
+| GET | `/api/experimental/machine/link` | `experimental.machine.link` | REGISTERED | `/api/experimental/machine/link` (src/routes_misc.rs:9761) |
+| DELETE | `/api/experimental/machine/{name}` | `experimental.machine.remove` | REGISTERED | `/api/experimental/machine/{name}` (src/routes_misc.rs:9762) |
+| POST | `/api/experimental/machine/{name}/update` | `experimental.machine.update` | REGISTERED | `/api/experimental/machine/{name}/update` (src/routes_misc.rs:9763) |
+| GET | `/api/experimental/media/{hash}` | `experimental.media.get` | REGISTERED | `/api/experimental/media/{hash}` (src/routes_misc.rs:9736) |
+| GET | `/api/experimental/push` | `experimental.push.get` | REGISTERED | `/api/experimental/push` (src/routes_misc.rs:9765) |
+| PUT | `/api/experimental/push/device/{deviceID}` | `experimental.push.device.register` | REGISTERED | `/api/experimental/push/device/{deviceID}` (src/routes_misc.rs:9766) |
+| DELETE | `/api/experimental/push/device/{deviceID}` | `experimental.push.device.remove` | REGISTERED | `/api/experimental/push/device/{deviceID}` (src/routes_misc.rs:9766) |
+| PATCH | `/api/experimental/push/device/{deviceID}` | `experimental.push.device.update` | REGISTERED | `/api/experimental/push/device/{deviceID}` (src/routes_misc.rs:9766) |
+| PUT | `/api/experimental/push/device/{deviceID}/session/{sessionID}` | `experimental.push.device.session.set` | REGISTERED | `/api/experimental/push/device/{deviceID}/session/{sessionID}` (src/routes_misc.rs:9770) |
+| DELETE | `/api/experimental/push/device/{deviceID}/session/{sessionID}` | `experimental.push.device.session.remove` | REGISTERED | `/api/experimental/push/device/{deviceID}/session/{sessionID}` (src/routes_misc.rs:9770) |
+| PUT | `/api/experimental/push/session/{sessionID}` | `experimental.push.session.set` | REGISTERED | `/api/experimental/push/session/{sessionID}` (src/routes_misc.rs:9774) |
+| DELETE | `/api/experimental/push/session/{sessionID}` | `experimental.push.session.remove` | REGISTERED | `/api/experimental/push/session/{sessionID}` (src/routes_misc.rs:9774) |
+| PUT | `/api/experimental/push/settings` | `experimental.push.settings.set` | REGISTERED | `/api/experimental/push/settings` (src/routes_misc.rs:9778) |
+| GET | `/api/experimental/secret` | `experimental.secret.list` | REGISTERED | `/api/experimental/secret` (src/routes_misc.rs:9764) |
+| PUT | `/api/experimental/secret` | `experimental.secret.set` | REGISTERED | `/api/experimental/secret` (src/routes_misc.rs:9764) |
+| DELETE | `/api/experimental/secret` | `experimental.secret.remove` | REGISTERED | `/api/experimental/secret` (src/routes_misc.rs:9764) |
+| GET | `/api/experimental/skill/{skillID}/file/*` | `experimental.skill.file` | REGISTERED | `/api/experimental/skill/{skillID}/file/{*path}` (src/main.rs:1926) |
+| POST | `/api/experimental/space/reset` | `experimental.space.reset` | REGISTERED | `/api/experimental/space/reset` (src/routes_misc.rs:9779) |
+| POST | `/api/experimental/space/subscribe` | `experimental.space.subscribe` | REGISTERED | `/api/experimental/space/subscribe` (src/routes_misc.rs:9791) |
+| POST | `/api/experimental/space/sync` | `experimental.space.sync` | REGISTERED | `/api/experimental/space/sync` (src/routes_misc.rs:9787) |
+| POST | `/api/experimental/space/unsubscribe` | `experimental.space.unsubscribe` | REGISTERED | `/api/experimental/space/unsubscribe` (src/routes_misc.rs:9795) |
+| POST | `/api/experimental/space/write` | `experimental.space.write` | REGISTERED | `/api/experimental/space/write` (src/routes_misc.rs:9783) |
 
 ### `filesystem` (6/6 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| POST | `/api/experimental/fs/watch` | `experimental.fs.watch` | REGISTERED | `/api/experimental/fs/watch` (src/routes_misc.rs:9293) |
-| DELETE | `/api/experimental/fs/watch` | `experimental.fs.unwatch` | REGISTERED | `/api/experimental/fs/watch` (src/routes_misc.rs:9293) |
-| POST | `/api/experimental/fs/write` | `experimental.fs.write` | REGISTERED | `/api/experimental/fs/write` (src/routes_misc.rs:9294) |
-| GET | `/api/fs/find` | `fs.find` | REGISTERED | `/api/fs/find` (src/routes_misc.rs:9291) |
-| GET | `/api/fs/list` | `fs.list` | REGISTERED | `/api/fs/list` (src/routes_misc.rs:9290) |
-| GET | `/api/fs/read/*` | `fs.read` | REGISTERED | `/api/fs/read/{*path}` (src/routes_misc.rs:9292) |
+| POST | `/api/experimental/fs/watch` | `experimental.fs.watch` | REGISTERED | `/api/experimental/fs/watch` (src/routes_misc.rs:9697) |
+| DELETE | `/api/experimental/fs/watch` | `experimental.fs.unwatch` | REGISTERED | `/api/experimental/fs/watch` (src/routes_misc.rs:9697) |
+| POST | `/api/experimental/fs/write` | `experimental.fs.write` | REGISTERED | `/api/experimental/fs/write` (src/routes_misc.rs:9698) |
+| GET | `/api/fs/find` | `fs.find` | REGISTERED | `/api/fs/find` (src/routes_misc.rs:9695) |
+| GET | `/api/fs/list` | `fs.list` | REGISTERED | `/api/fs/list` (src/routes_misc.rs:9694) |
+| GET | `/api/fs/read/*` | `fs.read` | REGISTERED | `/api/fs/read/{*path}` (src/routes_misc.rs:9696) |
 
 ### `flag` (1/1 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/experimental/flag` | `experimental.flag.get` | REGISTERED | `/api/experimental/flag` (src/routes_misc.rs:9315) |
+| GET | `/api/experimental/flag` | `experimental.flag.get` | REGISTERED | `/api/experimental/flag` (src/routes_misc.rs:9719) |
 
 ### `form` (1/1 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/form` | `form.list` | REGISTERED | `/api/form` (src/routes_misc.rs:9256) |
+| GET | `/api/form` | `form.list` | REGISTERED | `/api/form` (src/routes_misc.rs:9660) |
 
 ### `generate` (6/6 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| POST | `/api/experimental/generate` | `experimental.generate.textLegacy` | REGISTERED | `/api/experimental/generate` (src/routes_misc.rs:9320) |
-| POST | `/api/experimental/generate/decisions` | `experimental.generate.decisions` | REGISTERED | `/api/experimental/generate/decisions` (src/routes_misc.rs:9324) |
-| POST | `/api/experimental/generate/image` | `experimental.generate.image` | REGISTERED | `/api/experimental/generate/image` (src/routes_misc.rs:9321) |
-| POST | `/api/experimental/generate/text` | `experimental.generate.text` | REGISTERED | `/api/experimental/generate/text` (src/routes_misc.rs:9319) |
-| POST | `/api/experimental/generate/video` | `experimental.generate.video.create` | REGISTERED | `/api/experimental/generate/video` (src/routes_misc.rs:9322) |
-| GET | `/api/experimental/generate/video/{id}` | `experimental.generate.video.get` | REGISTERED | `/api/experimental/generate/video/{id}` (src/routes_misc.rs:9323) |
+| POST | `/api/experimental/generate` | `experimental.generate.textLegacy` | REGISTERED | `/api/experimental/generate` (src/routes_misc.rs:9724) |
+| POST | `/api/experimental/generate/decisions` | `experimental.generate.decisions` | REGISTERED | `/api/experimental/generate/decisions` (src/routes_misc.rs:9728) |
+| POST | `/api/experimental/generate/image` | `experimental.generate.image` | REGISTERED | `/api/experimental/generate/image` (src/routes_misc.rs:9725) |
+| POST | `/api/experimental/generate/text` | `experimental.generate.text` | REGISTERED | `/api/experimental/generate/text` (src/routes_misc.rs:9723) |
+| POST | `/api/experimental/generate/video` | `experimental.generate.video.create` | REGISTERED | `/api/experimental/generate/video` (src/routes_misc.rs:9726) |
+| GET | `/api/experimental/generate/video/{id}` | `experimental.generate.video.get` | REGISTERED | `/api/experimental/generate/video/{id}` (src/routes_misc.rs:9727) |
 
 ### `integration` (12/12 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| POST | `/api/experimental/integration/wellknown` | `experimental.integration.wellknown.add` | REGISTERED | `/api/experimental/integration/wellknown` (src/routes_misc.rs:9418) |
-| GET | `/api/integration` | `integration.list` | REGISTERED | `/api/integration` (src/routes_misc.rs:9416) |
-| GET | `/api/integration/{integrationID}` | `integration.get` | REGISTERED | `/api/integration/{integrationID}` (src/routes_misc.rs:9417) |
-| POST | `/api/integration/{integrationID}/connect/command` | `integration.command.connect` | REGISTERED | `/api/integration/{integrationID}/connect/command` (src/routes_misc.rs:9433) |
-| GET | `/api/integration/{integrationID}/connect/command/{attemptID}` | `integration.command.status` | REGISTERED | `/api/integration/{integrationID}/connect/command/{attemptID}` (src/routes_misc.rs:9434) |
-| DELETE | `/api/integration/{integrationID}/connect/command/{attemptID}` | `integration.command.cancel` | REGISTERED | `/api/integration/{integrationID}/connect/command/{attemptID}` (src/routes_misc.rs:9434) |
-| POST | `/api/integration/{integrationID}/connect/external` | `integration.connect.external` | REGISTERED | `/api/integration/{integrationID}/connect/external` (src/routes_misc.rs:9420) |
-| POST | `/api/integration/{integrationID}/connect/key` | `integration.connect.key` | REGISTERED | `/api/integration/{integrationID}/connect/key` (src/routes_misc.rs:9419) |
-| POST | `/api/integration/{integrationID}/connect/oauth` | `integration.oauth.connect` | REGISTERED | `/api/integration/{integrationID}/connect/oauth` (src/routes_misc.rs:9424) |
-| GET | `/api/integration/{integrationID}/connect/oauth/{attemptID}` | `integration.oauth.status` | REGISTERED | `/api/integration/{integrationID}/connect/oauth/{attemptID}` (src/routes_misc.rs:9425) |
-| DELETE | `/api/integration/{integrationID}/connect/oauth/{attemptID}` | `integration.oauth.cancel` | REGISTERED | `/api/integration/{integrationID}/connect/oauth/{attemptID}` (src/routes_misc.rs:9425) |
-| POST | `/api/integration/{integrationID}/connect/oauth/{attemptID}/complete` | `integration.oauth.complete` | REGISTERED | `/api/integration/{integrationID}/connect/oauth/{attemptID}/complete` (src/routes_misc.rs:9429) |
+| POST | `/api/experimental/integration/wellknown` | `experimental.integration.wellknown.add` | REGISTERED | `/api/experimental/integration/wellknown` (src/routes_misc.rs:9822) |
+| GET | `/api/integration` | `integration.list` | REGISTERED | `/api/integration` (src/routes_misc.rs:9820) |
+| GET | `/api/integration/{integrationID}` | `integration.get` | REGISTERED | `/api/integration/{integrationID}` (src/routes_misc.rs:9821) |
+| POST | `/api/integration/{integrationID}/connect/command` | `integration.command.connect` | REGISTERED | `/api/integration/{integrationID}/connect/command` (src/routes_misc.rs:9837) |
+| GET | `/api/integration/{integrationID}/connect/command/{attemptID}` | `integration.command.status` | REGISTERED | `/api/integration/{integrationID}/connect/command/{attemptID}` (src/routes_misc.rs:9838) |
+| DELETE | `/api/integration/{integrationID}/connect/command/{attemptID}` | `integration.command.cancel` | REGISTERED | `/api/integration/{integrationID}/connect/command/{attemptID}` (src/routes_misc.rs:9838) |
+| POST | `/api/integration/{integrationID}/connect/external` | `integration.connect.external` | REGISTERED | `/api/integration/{integrationID}/connect/external` (src/routes_misc.rs:9824) |
+| POST | `/api/integration/{integrationID}/connect/key` | `integration.connect.key` | REGISTERED | `/api/integration/{integrationID}/connect/key` (src/routes_misc.rs:9823) |
+| POST | `/api/integration/{integrationID}/connect/oauth` | `integration.oauth.connect` | REGISTERED | `/api/integration/{integrationID}/connect/oauth` (src/routes_misc.rs:9828) |
+| GET | `/api/integration/{integrationID}/connect/oauth/{attemptID}` | `integration.oauth.status` | REGISTERED | `/api/integration/{integrationID}/connect/oauth/{attemptID}` (src/routes_misc.rs:9829) |
+| DELETE | `/api/integration/{integrationID}/connect/oauth/{attemptID}` | `integration.oauth.cancel` | REGISTERED | `/api/integration/{integrationID}/connect/oauth/{attemptID}` (src/routes_misc.rs:9829) |
+| POST | `/api/integration/{integrationID}/connect/oauth/{attemptID}/complete` | `integration.oauth.complete` | REGISTERED | `/api/integration/{integrationID}/connect/oauth/{attemptID}/complete` (src/routes_misc.rs:9833) |
 
 ### `location` (2/2 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/location` | `location.get` | REGISTERED | `/api/location` (src/main.rs:1888) |
-| POST | `/api/location/reload` | `location.reload` | REGISTERED | `/api/location/reload` (src/main.rs:1889) |
+| GET | `/api/location` | `location.get` | REGISTERED | `/api/location` (src/main.rs:1915) |
+| POST | `/api/location/reload` | `location.reload` | REGISTERED | `/api/location/reload` (src/main.rs:1916) |
 
 ### `mcp` (10/10 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/experimental/client-mcp` | `experimental.mcp.client` | REGISTERED | `/api/experimental/client-mcp` (src/routes_misc.rs:9249) |
-| POST | `/api/experimental/client-mcp/token` | `experimental.mcp.client.token` | REGISTERED | `/api/experimental/client-mcp/token` (src/routes_misc.rs:9248) |
-| PUT | `/api/experimental/mcp/{server}` | `experimental.mcp.add` | REGISTERED | `/api/experimental/mcp/{server}` (src/routes_misc.rs:9242) |
-| DELETE | `/api/experimental/mcp/{server}` | `experimental.mcp.remove` | REGISTERED | `/api/experimental/mcp/{server}` (src/routes_misc.rs:9242) |
-| POST | `/api/experimental/mcp/{server}/app/call` | `experimental.mcp.app.call` | REGISTERED | `/api/experimental/mcp/{server}/app/call` (src/routes_misc.rs:9245) |
-| POST | `/api/experimental/mcp/{server}/app/resource` | `experimental.mcp.app.resource` | REGISTERED | `/api/experimental/mcp/{server}/app/resource` (src/routes_misc.rs:9246) |
-| POST | `/api/experimental/mcp/{server}/connect` | `experimental.mcp.connect` | REGISTERED | `/api/experimental/mcp/{server}/connect` (src/routes_misc.rs:9243) |
-| POST | `/api/experimental/mcp/{server}/disconnect` | `experimental.mcp.disconnect` | REGISTERED | `/api/experimental/mcp/{server}/disconnect` (src/routes_misc.rs:9244) |
-| GET | `/api/mcp` | `mcp.list` | REGISTERED | `/api/mcp` (src/routes_misc.rs:9241) |
-| GET | `/api/mcp/resource` | `mcp.resource.catalog` | REGISTERED | `/api/mcp/resource` (src/routes_misc.rs:9250) |
+| GET | `/api/experimental/client-mcp` | `experimental.mcp.client` | REGISTERED | `/api/experimental/client-mcp` (src/routes_misc.rs:9653) |
+| POST | `/api/experimental/client-mcp/token` | `experimental.mcp.client.token` | REGISTERED | `/api/experimental/client-mcp/token` (src/routes_misc.rs:9652) |
+| PUT | `/api/experimental/mcp/{server}` | `experimental.mcp.add` | REGISTERED | `/api/experimental/mcp/{server}` (src/routes_misc.rs:9646) |
+| DELETE | `/api/experimental/mcp/{server}` | `experimental.mcp.remove` | REGISTERED | `/api/experimental/mcp/{server}` (src/routes_misc.rs:9646) |
+| POST | `/api/experimental/mcp/{server}/app/call` | `experimental.mcp.app.call` | REGISTERED | `/api/experimental/mcp/{server}/app/call` (src/routes_misc.rs:9649) |
+| POST | `/api/experimental/mcp/{server}/app/resource` | `experimental.mcp.app.resource` | REGISTERED | `/api/experimental/mcp/{server}/app/resource` (src/routes_misc.rs:9650) |
+| POST | `/api/experimental/mcp/{server}/connect` | `experimental.mcp.connect` | REGISTERED | `/api/experimental/mcp/{server}/connect` (src/routes_misc.rs:9647) |
+| POST | `/api/experimental/mcp/{server}/disconnect` | `experimental.mcp.disconnect` | REGISTERED | `/api/experimental/mcp/{server}/disconnect` (src/routes_misc.rs:9648) |
+| GET | `/api/mcp` | `mcp.list` | REGISTERED | `/api/mcp` (src/routes_misc.rs:9645) |
+| GET | `/api/mcp/resource` | `mcp.resource.catalog` | REGISTERED | `/api/mcp/resource` (src/routes_misc.rs:9654) |
 
 ### `migration` (1/1 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/experimental/migration/v1` | `experimental.migration.v1.status` | REGISTERED | `/api/experimental/migration/v1` (src/routes_misc.rs:9316) |
+| GET | `/api/experimental/migration/v1` | `experimental.migration.v1.status` | REGISTERED | `/api/experimental/migration/v1` (src/routes_misc.rs:9720) |
 
 ### `model` (2/2 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/model` | `model.list` | REGISTERED | `/api/model` (src/main.rs:1890) |
-| GET | `/api/model/default` | `model.default` | REGISTERED | `/api/model/default` (src/main.rs:1891) |
+| GET | `/api/model` | `model.list` | REGISTERED | `/api/model` (src/main.rs:1917) |
+| GET | `/api/model/default` | `model.default` | REGISTERED | `/api/model/default` (src/main.rs:1918) |
 
 ### `permission` (8/8 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/permission/request` | `permission.request.list` | REGISTERED | `/api/permission/request` (src/routes_misc.rs:9260) |
-| GET | `/api/permission/saved` | `permission.saved.list` | REGISTERED | `/api/permission/saved` (src/routes_misc.rs:9261) |
-| DELETE | `/api/permission/saved/{id}` | `permission.saved.remove` | REGISTERED | `/api/permission/saved/{id}` (src/routes_misc.rs:9262) |
-| PATCH | `/api/permission/saved/{id}` | `permission.saved.update` | REGISTERED | `/api/permission/saved/{id}` (src/routes_misc.rs:9262) |
-| GET | `/api/session/{sessionID}/permission` | `session.permission.list` | REGISTERED | `/api/session/{sessionID}/permission` (src/routes_misc.rs:9266) |
-| POST | `/api/session/{sessionID}/permission` | `session.permission.create` | REGISTERED | `/api/session/{sessionID}/permission` (src/routes_misc.rs:9266) |
-| GET | `/api/session/{sessionID}/permission/{requestID}` | `session.permission.get` | REGISTERED | `/api/session/{sessionID}/permission/{requestID}` (src/routes_misc.rs:9270) |
-| POST | `/api/session/{sessionID}/permission/{requestID}/reply` | `session.permission.reply` | REGISTERED | `/api/session/{sessionID}/permission/{requestID}/reply` (src/routes_misc.rs:9271) |
+| GET | `/api/permission/request` | `permission.request.list` | REGISTERED | `/api/permission/request` (src/routes_misc.rs:9664) |
+| GET | `/api/permission/saved` | `permission.saved.list` | REGISTERED | `/api/permission/saved` (src/routes_misc.rs:9665) |
+| DELETE | `/api/permission/saved/{id}` | `permission.saved.remove` | REGISTERED | `/api/permission/saved/{id}` (src/routes_misc.rs:9666) |
+| PATCH | `/api/permission/saved/{id}` | `permission.saved.update` | REGISTERED | `/api/permission/saved/{id}` (src/routes_misc.rs:9666) |
+| GET | `/api/session/{sessionID}/permission` | `session.permission.list` | REGISTERED | `/api/session/{sessionID}/permission` (src/routes_misc.rs:9670) |
+| POST | `/api/session/{sessionID}/permission` | `session.permission.create` | REGISTERED | `/api/session/{sessionID}/permission` (src/routes_misc.rs:9670) |
+| GET | `/api/session/{sessionID}/permission/{requestID}` | `session.permission.get` | REGISTERED | `/api/session/{sessionID}/permission/{requestID}` (src/routes_misc.rs:9674) |
+| POST | `/api/session/{sessionID}/permission/{requestID}/reply` | `session.permission.reply` | REGISTERED | `/api/session/{sessionID}/permission/{requestID}/reply` (src/routes_misc.rs:9675) |
 
 ### `persistentPty` (11/11 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| POST | `/api/experimental/persistent-pty/handoff` | `experimental.persistentPty.handoff` | REGISTERED | `/api/experimental/persistent-pty/handoff` (src/routes_misc.rs:9400) |
-| POST | `/api/experimental/persistent-pty/shutdown` | `experimental.persistentPty.shutdown` | REGISTERED | `/api/experimental/persistent-pty/shutdown` (src/routes_misc.rs:9399) |
-| GET | `/api/experimental/persistent-pty/{ptyID}` | `experimental.persistentPty.get` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}` (src/routes_misc.rs:9401) |
-| PUT | `/api/experimental/persistent-pty/{ptyID}` | `experimental.persistentPty.update` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}` (src/routes_misc.rs:9401) |
-| DELETE | `/api/experimental/persistent-pty/{ptyID}` | `experimental.persistentPty.remove` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}` (src/routes_misc.rs:9401) |
-| GET | `/api/experimental/persistent-pty/{ptyID}/connect` | `experimental.persistentPty.connect` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}/connect` (src/routes_misc.rs:9410) |
-| POST | `/api/experimental/persistent-pty/{ptyID}/connect-token` | `experimental.persistentPty.connectToken` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}/connect-token` (src/routes_misc.rs:9406) |
-| GET | `/api/experimental/persistent-pty/{ptyID}/snapshot` | `experimental.persistentPty.snapshot` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}/snapshot` (src/routes_misc.rs:9405) |
-| GET | `/api/experimental/session/{sessionID}/terminal` | `experimental.persistentPty.list` | REGISTERED | `/api/experimental/session/{sessionID}/terminal` (src/routes_misc.rs:9411) |
-| POST | `/api/experimental/session/{sessionID}/terminal` | `experimental.persistentPty.create` | REGISTERED | `/api/experimental/session/{sessionID}/terminal` (src/routes_misc.rs:9411) |
-| GET | `/api/experimental/session/{sessionID}/terminal/read` | `experimental.persistentPty.read` | REGISTERED | `/api/experimental/session/{sessionID}/terminal/read` (src/routes_misc.rs:9415) |
+| POST | `/api/experimental/persistent-pty/handoff` | `experimental.persistentPty.handoff` | REGISTERED | `/api/experimental/persistent-pty/handoff` (src/routes_misc.rs:9804) |
+| POST | `/api/experimental/persistent-pty/shutdown` | `experimental.persistentPty.shutdown` | REGISTERED | `/api/experimental/persistent-pty/shutdown` (src/routes_misc.rs:9803) |
+| GET | `/api/experimental/persistent-pty/{ptyID}` | `experimental.persistentPty.get` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}` (src/routes_misc.rs:9805) |
+| PUT | `/api/experimental/persistent-pty/{ptyID}` | `experimental.persistentPty.update` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}` (src/routes_misc.rs:9805) |
+| DELETE | `/api/experimental/persistent-pty/{ptyID}` | `experimental.persistentPty.remove` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}` (src/routes_misc.rs:9805) |
+| GET | `/api/experimental/persistent-pty/{ptyID}/connect` | `experimental.persistentPty.connect` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}/connect` (src/routes_misc.rs:9814) |
+| POST | `/api/experimental/persistent-pty/{ptyID}/connect-token` | `experimental.persistentPty.connectToken` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}/connect-token` (src/routes_misc.rs:9810) |
+| GET | `/api/experimental/persistent-pty/{ptyID}/snapshot` | `experimental.persistentPty.snapshot` | REGISTERED | `/api/experimental/persistent-pty/{ptyID}/snapshot` (src/routes_misc.rs:9809) |
+| GET | `/api/experimental/session/{sessionID}/terminal` | `experimental.persistentPty.list` | REGISTERED | `/api/experimental/session/{sessionID}/terminal` (src/routes_misc.rs:9815) |
+| POST | `/api/experimental/session/{sessionID}/terminal` | `experimental.persistentPty.create` | REGISTERED | `/api/experimental/session/{sessionID}/terminal` (src/routes_misc.rs:9815) |
+| GET | `/api/experimental/session/{sessionID}/terminal/read` | `experimental.persistentPty.read` | REGISTERED | `/api/experimental/session/{sessionID}/terminal/read` (src/routes_misc.rs:9819) |
 
 ### `plugin` (4/4 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/plugin` | `plugin.list` | REGISTERED | `/api/plugin` (src/routes_misc.rs:9237) |
-| POST | `/api/plugin/check` | `plugin.check` | REGISTERED | `/api/plugin/check` (src/routes_misc.rs:9239) |
-| GET | `/api/plugin/gui` | `plugin.gui` | REGISTERED | `/api/plugin/gui` (src/routes_misc.rs:9238) |
-| POST | `/api/plugin/update` | `plugin.update` | REGISTERED | `/api/plugin/update` (src/routes_misc.rs:9240) |
+| GET | `/api/plugin` | `plugin.list` | REGISTERED | `/api/plugin` (src/routes_misc.rs:9641) |
+| POST | `/api/plugin/check` | `plugin.check` | REGISTERED | `/api/plugin/check` (src/routes_misc.rs:9643) |
+| GET | `/api/plugin/gui` | `plugin.gui` | REGISTERED | `/api/plugin/gui` (src/routes_misc.rs:9642) |
+| POST | `/api/plugin/update` | `plugin.update` | REGISTERED | `/api/plugin/update` (src/routes_misc.rs:9644) |
 
 ### `project` (2/2 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/project` | `project.list` | REGISTERED | `/api/project` (src/routes_misc.rs:9254) |
-| PATCH | `/api/project/{projectID}` | `project.update` | REGISTERED | `/api/project/{projectID}` (src/routes_misc.rs:9255) |
+| GET | `/api/project` | `project.list` | REGISTERED | `/api/project` (src/routes_misc.rs:9658) |
+| PATCH | `/api/project/{projectID}` | `project.update` | REGISTERED | `/api/project/{projectID}` (src/routes_misc.rs:9659) |
 
 ### `provider` (2/2 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/provider` | `provider.list` | REGISTERED | `/api/provider` (src/main.rs:1892) |
-| GET | `/api/provider/{providerID}` | `provider.get` | REGISTERED | `/api/provider/{providerID}` (src/main.rs:1893) |
+| GET | `/api/provider` | `provider.list` | REGISTERED | `/api/provider` (src/main.rs:1919) |
+| GET | `/api/provider/{providerID}` | `provider.get` | REGISTERED | `/api/provider/{providerID}` (src/main.rs:1920) |
 
 ### `pty` (7/7 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/pty` | `pty.list` | REGISTERED | `/api/pty` (src/routes_misc.rs:9295) |
-| POST | `/api/pty` | `pty.create` | REGISTERED | `/api/pty` (src/routes_misc.rs:9295) |
-| GET | `/api/pty/{ptyID}` | `pty.get` | REGISTERED | `/api/pty/{ptyID}` (src/routes_misc.rs:9296) |
-| PUT | `/api/pty/{ptyID}` | `pty.update` | REGISTERED | `/api/pty/{ptyID}` (src/routes_misc.rs:9296) |
-| DELETE | `/api/pty/{ptyID}` | `pty.remove` | REGISTERED | `/api/pty/{ptyID}` (src/routes_misc.rs:9296) |
-| GET | `/api/pty/{ptyID}/connect` | `pty.connect` | REGISTERED | `/api/pty/{ptyID}/connect` (src/routes_misc.rs:9298) |
-| POST | `/api/pty/{ptyID}/connect-token` | `pty.connect.token` | REGISTERED | `/api/pty/{ptyID}/connect-token` (src/routes_misc.rs:9297) |
+| GET | `/api/pty` | `pty.list` | REGISTERED | `/api/pty` (src/routes_misc.rs:9699) |
+| POST | `/api/pty` | `pty.create` | REGISTERED | `/api/pty` (src/routes_misc.rs:9699) |
+| GET | `/api/pty/{ptyID}` | `pty.get` | REGISTERED | `/api/pty/{ptyID}` (src/routes_misc.rs:9700) |
+| PUT | `/api/pty/{ptyID}` | `pty.update` | REGISTERED | `/api/pty/{ptyID}` (src/routes_misc.rs:9700) |
+| DELETE | `/api/pty/{ptyID}` | `pty.remove` | REGISTERED | `/api/pty/{ptyID}` (src/routes_misc.rs:9700) |
+| GET | `/api/pty/{ptyID}/connect` | `pty.connect` | REGISTERED | `/api/pty/{ptyID}/connect` (src/routes_misc.rs:9702) |
+| POST | `/api/pty/{ptyID}/connect-token` | `pty.connect.token` | REGISTERED | `/api/pty/{ptyID}/connect-token` (src/routes_misc.rs:9701) |
 
 ### `reference` (1/1 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/reference` | `reference.list` | REGISTERED | `/api/reference` (src/routes_misc.rs:9302) |
+| GET | `/api/reference` | `reference.list` | REGISTERED | `/api/reference` (src/routes_misc.rs:9706) |
 
 ### `rpc` (1/1 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| POST | `/api/rpc/{rpcID}/{method}` | `rpc.call` | REGISTERED | `/api/rpc/{rpcID}/{method}` (src/routes_misc.rs:9247) |
+| POST | `/api/rpc/{rpcID}/{method}` | `rpc.call` | REGISTERED | `/api/rpc/{rpcID}/{method}` (src/routes_misc.rs:9651) |
 
 ### `server` (3/3 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/info` | `server.info` | REGISTERED | `/api/info` (src/main.rs:1885) |
-| POST | `/api/pair` | `server.pair` | REGISTERED | `/api/pair` (src/main.rs:1886) |
-| GET | `/auth/connect/{code}` | `server.connect` | REGISTERED | `/auth/connect/{code}` (src/main.rs:1887) |
+| GET | `/api/info` | `server.info` | REGISTERED | `/api/info` (src/main.rs:1912) |
+| POST | `/api/pair` | `server.pair` | REGISTERED | `/api/pair` (src/main.rs:1913) |
+| GET | `/auth/connect/{code}` | `server.connect` | REGISTERED | `/auth/connect/{code}` (src/main.rs:1914) |
 
 ### `session` (46/46 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| POST | `/api/experimental/session/import` | `experimental.session.import` | REGISTERED | `/api/experimental/session/import` (src/main.rs:1907) |
-| GET | `/api/experimental/session/stats` | `experimental.session.stats` | REGISTERED | `/api/experimental/session/stats` (src/routes_misc.rs:9277) |
-| GET | `/api/experimental/session/{sessionID}/context/raw` | `experimental.session.contextRaw` | REGISTERED | `/api/experimental/session/{sessionID}/context/raw` (src/routes_misc.rs:9278) |
-| GET | `/api/experimental/session/{sessionID}/context/usage` | `experimental.session.contextUsage` | REGISTERED | `/api/experimental/session/{sessionID}/context/usage` (src/main.rs:1929) |
-| GET | `/api/experimental/session/{sessionID}/export` | `experimental.session.export` | REGISTERED | `/api/experimental/session/{sessionID}/export` (src/main.rs:1908) |
-| GET | `/api/experimental/session/{sessionID}/instructions/entries` | `experimental.session.instructions.entry.list` | REGISTERED | `/api/experimental/session/{sessionID}/instructions/entries` (src/routes_misc.rs:9279) |
-| PUT | `/api/experimental/session/{sessionID}/instructions/entries/{key}` | `experimental.session.instructions.entry.put` | REGISTERED | `/api/experimental/session/{sessionID}/instructions/entries/{key}` (src/routes_misc.rs:9283) |
-| DELETE | `/api/experimental/session/{sessionID}/instructions/entries/{key}` | `experimental.session.instructions.entry.remove` | REGISTERED | `/api/experimental/session/{sessionID}/instructions/entries/{key}` (src/routes_misc.rs:9283) |
-| GET | `/api/experimental/session/{sessionID}/log` | `experimental.session.log` | REGISTERED | `/api/experimental/session/{sessionID}/log` (src/routes_misc.rs:9287) |
-| POST | `/api/experimental/session/{sessionID}/skill` | `experimental.session.skill` | REGISTERED | `/api/experimental/session/{sessionID}/skill` (src/routes_misc.rs:9288) |
-| POST | `/api/experimental/session/{sessionID}/wait` | `experimental.session.wait` | REGISTERED | `/api/experimental/session/{sessionID}/wait` (src/routes_misc.rs:9289) |
-| GET | `/api/session` | `session.list` | REGISTERED | `/api/session` (src/main.rs:1900) |
-| POST | `/api/session` | `session.create` | REGISTERED | `/api/session` (src/main.rs:1900) |
-| GET | `/api/session/active` | `session.active` | REGISTERED | `/api/session/active` (src/main.rs:1901) |
-| GET | `/api/session/{sessionID}` | `session.get` | REGISTERED | `/api/session/{sessionID}` (src/main.rs:1902) |
-| DELETE | `/api/session/{sessionID}` | `session.remove` | REGISTERED | `/api/session/{sessionID}` (src/main.rs:1902) |
-| PATCH | `/api/session/{sessionID}` | `session.update` | REGISTERED | `/api/session/{sessionID}` (src/main.rs:1902) |
-| POST | `/api/session/{sessionID}/agent` | `session.switchAgent` | REGISTERED | `/api/session/{sessionID}/agent` (src/main.rs:1923) |
-| POST | `/api/session/{sessionID}/background` | `session.background` | REGISTERED | `/api/session/{sessionID}/background` (src/routes_misc.rs:9273) |
-| POST | `/api/session/{sessionID}/command` | `session.command` | REGISTERED | `/api/session/{sessionID}/command` (src/routes_misc.rs:9272) |
-| POST | `/api/session/{sessionID}/compact` | `session.compact` | REGISTERED | `/api/session/{sessionID}/compact` (src/main.rs:1925) |
-| GET | `/api/session/{sessionID}/context` | `session.context` | REGISTERED | `/api/session/{sessionID}/context` (src/main.rs:1926) |
-| GET | `/api/session/{sessionID}/diff` | `session.diff` | REGISTERED | `/api/session/{sessionID}/diff` (src/main.rs:1927) |
-| PUT | `/api/session/{sessionID}/environment` | `session.environment` | REGISTERED | `/api/session/{sessionID}/environment` (src/routes_misc.rs:9274) |
-| POST | `/api/session/{sessionID}/fork` | `session.fork` | REGISTERED | `/api/session/{sessionID}/fork` (src/main.rs:1922) |
-| GET | `/api/session/{sessionID}/form` | `session.form.list` | REGISTERED | `/api/session/{sessionID}/form` (src/routes_misc.rs:9257) |
-| POST | `/api/session/{sessionID}/form` | `session.form.create` | REGISTERED | `/api/session/{sessionID}/form` (src/routes_misc.rs:9257) |
-| GET | `/api/session/{sessionID}/form/{formID}` | `session.form.get` | REGISTERED | `/api/session/{sessionID}/form/{formID}` (src/routes_misc.rs:9258) |
-| DELETE | `/api/session/{sessionID}/form/{formID}` | `session.form.cancel` | REGISTERED | `/api/session/{sessionID}/form/{formID}` (src/routes_misc.rs:9258) |
-| POST | `/api/session/{sessionID}/form/{formID}/reply` | `session.form.reply` | REGISTERED | `/api/session/{sessionID}/form/{formID}/reply` (src/routes_misc.rs:9259) |
-| POST | `/api/session/{sessionID}/generate` | `session.generate` | REGISTERED | `/api/session/{sessionID}/generate` (src/routes_misc.rs:9275) |
-| GET | `/api/session/{sessionID}/inbox` | `session.inbox.list` | REGISTERED | `/api/session/{sessionID}/inbox` (src/main.rs:1916) |
-| DELETE | `/api/session/{sessionID}/inbox/{inboxID}` | `session.inbox.cancel` | REGISTERED | `/api/session/{sessionID}/inbox/{inboxID}` (src/main.rs:1917) |
-| PATCH | `/api/session/{sessionID}/inbox/{inboxID}` | `session.inbox.update` | REGISTERED | `/api/session/{sessionID}/inbox/{inboxID}` (src/main.rs:1917) |
-| POST | `/api/session/{sessionID}/interrupt` | `session.interrupt` | REGISTERED | `/api/session/{sessionID}/interrupt` (src/main.rs:1921) |
-| GET | `/api/session/{sessionID}/message` | `session.message.list` | REGISTERED | `/api/session/{sessionID}/message` (src/main.rs:1906) |
-| GET | `/api/session/{sessionID}/message/{messageID}` | `session.message.get` | REGISTERED | `/api/session/{sessionID}/message/{messageID}` (src/routes_misc.rs:9276) |
-| POST | `/api/session/{sessionID}/model` | `session.switchModel` | REGISTERED | `/api/session/{sessionID}/model` (src/main.rs:1924) |
-| POST | `/api/session/{sessionID}/move` | `session.move` | REGISTERED | `/api/session/{sessionID}/move` (src/main.rs:1911) |
-| POST | `/api/session/{sessionID}/prompt` | `session.prompt` | REGISTERED | `/api/session/{sessionID}/prompt` (src/main.rs:1909) |
-| DELETE | `/api/session/{sessionID}/revert` | `session.revert.clear` | REGISTERED | `/api/session/{sessionID}/revert` (src/main.rs:1913) |
-| POST | `/api/session/{sessionID}/revert/commit` | `session.revert.commit` | REGISTERED | `/api/session/{sessionID}/revert/commit` (src/main.rs:1914) |
-| POST | `/api/session/{sessionID}/revert/stage` | `session.revert.stage` | REGISTERED | `/api/session/{sessionID}/revert/stage` (src/main.rs:1912) |
-| POST | `/api/session/{sessionID}/shell` | `session.shell` | REGISTERED | `/api/session/{sessionID}/shell` (src/main.rs:1910) |
-| POST | `/api/session/{sessionID}/synthetic` | `session.synthetic` | REGISTERED | `/api/session/{sessionID}/synthetic` (src/main.rs:1915) |
-| POST | `/api/session/{sessionID}/view` | `session.view` | REGISTERED | `/api/session/{sessionID}/view` (src/main.rs:1928) |
+| POST | `/api/experimental/session/import` | `experimental.session.import` | REGISTERED | `/api/experimental/session/import` (src/main.rs:1934) |
+| GET | `/api/experimental/session/stats` | `experimental.session.stats` | REGISTERED | `/api/experimental/session/stats` (src/routes_misc.rs:9681) |
+| GET | `/api/experimental/session/{sessionID}/context/raw` | `experimental.session.contextRaw` | REGISTERED | `/api/experimental/session/{sessionID}/context/raw` (src/routes_misc.rs:9682) |
+| GET | `/api/experimental/session/{sessionID}/context/usage` | `experimental.session.contextUsage` | REGISTERED | `/api/experimental/session/{sessionID}/context/usage` (src/main.rs:1956) |
+| GET | `/api/experimental/session/{sessionID}/export` | `experimental.session.export` | REGISTERED | `/api/experimental/session/{sessionID}/export` (src/main.rs:1935) |
+| GET | `/api/experimental/session/{sessionID}/instructions/entries` | `experimental.session.instructions.entry.list` | REGISTERED | `/api/experimental/session/{sessionID}/instructions/entries` (src/routes_misc.rs:9683) |
+| PUT | `/api/experimental/session/{sessionID}/instructions/entries/{key}` | `experimental.session.instructions.entry.put` | REGISTERED | `/api/experimental/session/{sessionID}/instructions/entries/{key}` (src/routes_misc.rs:9687) |
+| DELETE | `/api/experimental/session/{sessionID}/instructions/entries/{key}` | `experimental.session.instructions.entry.remove` | REGISTERED | `/api/experimental/session/{sessionID}/instructions/entries/{key}` (src/routes_misc.rs:9687) |
+| GET | `/api/experimental/session/{sessionID}/log` | `experimental.session.log` | REGISTERED | `/api/experimental/session/{sessionID}/log` (src/routes_misc.rs:9691) |
+| POST | `/api/experimental/session/{sessionID}/skill` | `experimental.session.skill` | REGISTERED | `/api/experimental/session/{sessionID}/skill` (src/routes_misc.rs:9692) |
+| POST | `/api/experimental/session/{sessionID}/wait` | `experimental.session.wait` | REGISTERED | `/api/experimental/session/{sessionID}/wait` (src/routes_misc.rs:9693) |
+| GET | `/api/session` | `session.list` | REGISTERED | `/api/session` (src/main.rs:1927) |
+| POST | `/api/session` | `session.create` | REGISTERED | `/api/session` (src/main.rs:1927) |
+| GET | `/api/session/active` | `session.active` | REGISTERED | `/api/session/active` (src/main.rs:1928) |
+| GET | `/api/session/{sessionID}` | `session.get` | REGISTERED | `/api/session/{sessionID}` (src/main.rs:1929) |
+| DELETE | `/api/session/{sessionID}` | `session.remove` | REGISTERED | `/api/session/{sessionID}` (src/main.rs:1929) |
+| PATCH | `/api/session/{sessionID}` | `session.update` | REGISTERED | `/api/session/{sessionID}` (src/main.rs:1929) |
+| POST | `/api/session/{sessionID}/agent` | `session.switchAgent` | REGISTERED | `/api/session/{sessionID}/agent` (src/main.rs:1950) |
+| POST | `/api/session/{sessionID}/background` | `session.background` | REGISTERED | `/api/session/{sessionID}/background` (src/routes_misc.rs:9677) |
+| POST | `/api/session/{sessionID}/command` | `session.command` | REGISTERED | `/api/session/{sessionID}/command` (src/routes_misc.rs:9676) |
+| POST | `/api/session/{sessionID}/compact` | `session.compact` | REGISTERED | `/api/session/{sessionID}/compact` (src/main.rs:1952) |
+| GET | `/api/session/{sessionID}/context` | `session.context` | REGISTERED | `/api/session/{sessionID}/context` (src/main.rs:1953) |
+| GET | `/api/session/{sessionID}/diff` | `session.diff` | REGISTERED | `/api/session/{sessionID}/diff` (src/main.rs:1954) |
+| PUT | `/api/session/{sessionID}/environment` | `session.environment` | REGISTERED | `/api/session/{sessionID}/environment` (src/routes_misc.rs:9678) |
+| POST | `/api/session/{sessionID}/fork` | `session.fork` | REGISTERED | `/api/session/{sessionID}/fork` (src/main.rs:1949) |
+| GET | `/api/session/{sessionID}/form` | `session.form.list` | REGISTERED | `/api/session/{sessionID}/form` (src/routes_misc.rs:9661) |
+| POST | `/api/session/{sessionID}/form` | `session.form.create` | REGISTERED | `/api/session/{sessionID}/form` (src/routes_misc.rs:9661) |
+| GET | `/api/session/{sessionID}/form/{formID}` | `session.form.get` | REGISTERED | `/api/session/{sessionID}/form/{formID}` (src/routes_misc.rs:9662) |
+| DELETE | `/api/session/{sessionID}/form/{formID}` | `session.form.cancel` | REGISTERED | `/api/session/{sessionID}/form/{formID}` (src/routes_misc.rs:9662) |
+| POST | `/api/session/{sessionID}/form/{formID}/reply` | `session.form.reply` | REGISTERED | `/api/session/{sessionID}/form/{formID}/reply` (src/routes_misc.rs:9663) |
+| POST | `/api/session/{sessionID}/generate` | `session.generate` | REGISTERED | `/api/session/{sessionID}/generate` (src/routes_misc.rs:9679) |
+| GET | `/api/session/{sessionID}/inbox` | `session.inbox.list` | REGISTERED | `/api/session/{sessionID}/inbox` (src/main.rs:1943) |
+| DELETE | `/api/session/{sessionID}/inbox/{inboxID}` | `session.inbox.cancel` | REGISTERED | `/api/session/{sessionID}/inbox/{inboxID}` (src/main.rs:1944) |
+| PATCH | `/api/session/{sessionID}/inbox/{inboxID}` | `session.inbox.update` | REGISTERED | `/api/session/{sessionID}/inbox/{inboxID}` (src/main.rs:1944) |
+| POST | `/api/session/{sessionID}/interrupt` | `session.interrupt` | REGISTERED | `/api/session/{sessionID}/interrupt` (src/main.rs:1948) |
+| GET | `/api/session/{sessionID}/message` | `session.message.list` | REGISTERED | `/api/session/{sessionID}/message` (src/main.rs:1933) |
+| GET | `/api/session/{sessionID}/message/{messageID}` | `session.message.get` | REGISTERED | `/api/session/{sessionID}/message/{messageID}` (src/routes_misc.rs:9680) |
+| POST | `/api/session/{sessionID}/model` | `session.switchModel` | REGISTERED | `/api/session/{sessionID}/model` (src/main.rs:1951) |
+| POST | `/api/session/{sessionID}/move` | `session.move` | REGISTERED | `/api/session/{sessionID}/move` (src/main.rs:1938) |
+| POST | `/api/session/{sessionID}/prompt` | `session.prompt` | REGISTERED | `/api/session/{sessionID}/prompt` (src/main.rs:1936) |
+| DELETE | `/api/session/{sessionID}/revert` | `session.revert.clear` | REGISTERED | `/api/session/{sessionID}/revert` (src/main.rs:1940) |
+| POST | `/api/session/{sessionID}/revert/commit` | `session.revert.commit` | REGISTERED | `/api/session/{sessionID}/revert/commit` (src/main.rs:1941) |
+| POST | `/api/session/{sessionID}/revert/stage` | `session.revert.stage` | REGISTERED | `/api/session/{sessionID}/revert/stage` (src/main.rs:1939) |
+| POST | `/api/session/{sessionID}/shell` | `session.shell` | REGISTERED | `/api/session/{sessionID}/shell` (src/main.rs:1937) |
+| POST | `/api/session/{sessionID}/synthetic` | `session.synthetic` | REGISTERED | `/api/session/{sessionID}/synthetic` (src/main.rs:1942) |
+| POST | `/api/session/{sessionID}/view` | `session.view` | REGISTERED | `/api/session/{sessionID}/view` (src/main.rs:1955) |
 
 ### `shell` (5/5 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/shell` | `shell.list` | REGISTERED | `/api/shell` (src/routes_misc.rs:9299) |
-| POST | `/api/shell` | `shell.create` | REGISTERED | `/api/shell` (src/routes_misc.rs:9299) |
-| GET | `/api/shell/{id}` | `shell.get` | REGISTERED | `/api/shell/{id}` (src/routes_misc.rs:9300) |
-| DELETE | `/api/shell/{id}` | `shell.remove` | REGISTERED | `/api/shell/{id}` (src/routes_misc.rs:9300) |
-| GET | `/api/shell/{id}/output` | `shell.output` | REGISTERED | `/api/shell/{id}/output` (src/routes_misc.rs:9301) |
+| GET | `/api/shell` | `shell.list` | REGISTERED | `/api/shell` (src/routes_misc.rs:9703) |
+| POST | `/api/shell` | `shell.create` | REGISTERED | `/api/shell` (src/routes_misc.rs:9703) |
+| GET | `/api/shell/{id}` | `shell.get` | REGISTERED | `/api/shell/{id}` (src/routes_misc.rs:9704) |
+| DELETE | `/api/shell/{id}` | `shell.remove` | REGISTERED | `/api/shell/{id}` (src/routes_misc.rs:9704) |
+| GET | `/api/shell/{id}/output` | `shell.output` | REGISTERED | `/api/shell/{id}/output` (src/routes_misc.rs:9705) |
 
 ### `skill` (1/1 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/skill` | `skill.list` | REGISTERED | `/api/skill` (src/main.rs:1898) |
+| GET | `/api/skill` | `skill.list` | REGISTERED | `/api/skill` (src/main.rs:1925) |
 
 ### `usage` (1/1 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/experimental/usage/limits` | `experimental.usage.limits` | REGISTERED | `/api/experimental/usage/limits` (src/routes_misc.rs:9314) |
+| GET | `/api/experimental/usage/limits` | `experimental.usage.limits` | REGISTERED | `/api/experimental/usage/limits` (src/routes_misc.rs:9718) |
 
 ### `vcs` (6/6 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/vcs` | `vcs.get` | REGISTERED | `/api/vcs` (src/routes_misc.rs:9305) |
-| GET | `/api/vcs/base` | `vcs.base` | REGISTERED | `/api/vcs/base` (src/routes_misc.rs:9309) |
-| GET | `/api/vcs/branch` | `vcs.branch.list` | REGISTERED | `/api/vcs/branch` (src/routes_misc.rs:9307) |
-| GET | `/api/vcs/diff` | `vcs.diff` | REGISTERED | `/api/vcs/diff` (src/routes_misc.rs:9308) |
-| POST | `/api/vcs/init` | `vcs.init` | REGISTERED | `/api/vcs/init` (src/routes_misc.rs:9310) |
-| GET | `/api/vcs/status` | `vcs.status` | REGISTERED | `/api/vcs/status` (src/routes_misc.rs:9306) |
+| GET | `/api/vcs` | `vcs.get` | REGISTERED | `/api/vcs` (src/routes_misc.rs:9709) |
+| GET | `/api/vcs/base` | `vcs.base` | REGISTERED | `/api/vcs/base` (src/routes_misc.rs:9713) |
+| GET | `/api/vcs/branch` | `vcs.branch.list` | REGISTERED | `/api/vcs/branch` (src/routes_misc.rs:9711) |
+| GET | `/api/vcs/diff` | `vcs.diff` | REGISTERED | `/api/vcs/diff` (src/routes_misc.rs:9712) |
+| POST | `/api/vcs/init` | `vcs.init` | REGISTERED | `/api/vcs/init` (src/routes_misc.rs:9714) |
+| GET | `/api/vcs/status` | `vcs.status` | REGISTERED | `/api/vcs/status` (src/routes_misc.rs:9710) |
 
 ### `voice` (2/2 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/experimental/voice/models` | `experimental.voice.models` | REGISTERED | `/api/experimental/voice/models` (src/routes_misc.rs:9317) |
-| POST | `/api/experimental/voice/session` | `experimental.voice.session` | REGISTERED | `/api/experimental/voice/session` (src/routes_misc.rs:9318) |
+| GET | `/api/experimental/voice/models` | `experimental.voice.models` | REGISTERED | `/api/experimental/voice/models` (src/routes_misc.rs:9721) |
+| POST | `/api/experimental/voice/session` | `experimental.voice.session` | REGISTERED | `/api/experimental/voice/session` (src/routes_misc.rs:9722) |
 
 ### `websearch` (2/2 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| POST | `/api/websearch` | `websearch.query` | REGISTERED | `/api/websearch` (src/routes_misc.rs:9313) |
-| GET | `/api/websearch/provider` | `websearch.providers` | REGISTERED | `/api/websearch/provider` (src/routes_misc.rs:9312) |
+| POST | `/api/websearch` | `websearch.query` | REGISTERED | `/api/websearch` (src/routes_misc.rs:9717) |
+| GET | `/api/websearch/provider` | `websearch.providers` | REGISTERED | `/api/websearch/provider` (src/routes_misc.rs:9716) |
 
 ### `worktree` (4/4 registered)
 
 | Method | Path | OperationId | Status | Matched registration |
 |---|---|---|---|---|
-| GET | `/api/worktree` | `worktree.list` | REGISTERED | `/api/worktree` (src/routes_misc.rs:9303) |
-| POST | `/api/worktree` | `worktree.create` | REGISTERED | `/api/worktree` (src/routes_misc.rs:9303) |
-| DELETE | `/api/worktree` | `worktree.remove` | REGISTERED | `/api/worktree` (src/routes_misc.rs:9303) |
-| POST | `/api/worktree/refresh` | `worktree.refresh` | REGISTERED | `/api/worktree/refresh` (src/routes_misc.rs:9304) |
+| GET | `/api/worktree` | `worktree.list` | REGISTERED | `/api/worktree` (src/routes_misc.rs:9707) |
+| POST | `/api/worktree` | `worktree.create` | REGISTERED | `/api/worktree` (src/routes_misc.rs:9707) |
+| DELETE | `/api/worktree` | `worktree.remove` | REGISTERED | `/api/worktree` (src/routes_misc.rs:9707) |
+| POST | `/api/worktree/refresh` | `worktree.refresh` | REGISTERED | `/api/worktree/refresh` (src/routes_misc.rs:9708) |
 
 ## Registered routes not in spec (15)
 
 | Method | Axum pattern | Source |
 |---|---|---|
-| GET | `/api/experimental/artifacts/{artifactID}/view` | src/routes_misc.rs:9348 |
-| GET | `/api/experimental/persistent-pty` | src/routes_misc.rs:9395 |
-| POST | `/api/experimental/persistent-pty` | src/routes_misc.rs:9395 |
-| GET | `/api/experimental/space/reset` | src/routes_misc.rs:9375 |
-| DELETE | `/api/experimental/space/reset` | src/routes_misc.rs:9375 |
-| GET | `/api/experimental/space/subscribe` | src/routes_misc.rs:9387 |
-| DELETE | `/api/experimental/space/subscribe` | src/routes_misc.rs:9387 |
-| GET | `/api/experimental/space/sync` | src/routes_misc.rs:9383 |
-| DELETE | `/api/experimental/space/sync` | src/routes_misc.rs:9383 |
-| GET | `/api/experimental/space/unsubscribe` | src/routes_misc.rs:9391 |
-| DELETE | `/api/experimental/space/unsubscribe` | src/routes_misc.rs:9391 |
-| GET | `/api/experimental/space/write` | src/routes_misc.rs:9379 |
-| DELETE | `/api/experimental/space/write` | src/routes_misc.rs:9379 |
-| POST | `/api/fs/list` | src/routes_misc.rs:9290 |
-| HEAD | `/api/fs/read/{*path}` | src/routes_misc.rs:9292 |
+| GET | `/api/experimental/artifacts/{artifactID}/view` | src/routes_misc.rs:9752 |
+| GET | `/api/experimental/persistent-pty` | src/routes_misc.rs:9799 |
+| POST | `/api/experimental/persistent-pty` | src/routes_misc.rs:9799 |
+| GET | `/api/experimental/space/reset` | src/routes_misc.rs:9779 |
+| DELETE | `/api/experimental/space/reset` | src/routes_misc.rs:9779 |
+| GET | `/api/experimental/space/subscribe` | src/routes_misc.rs:9791 |
+| DELETE | `/api/experimental/space/subscribe` | src/routes_misc.rs:9791 |
+| GET | `/api/experimental/space/sync` | src/routes_misc.rs:9787 |
+| DELETE | `/api/experimental/space/sync` | src/routes_misc.rs:9787 |
+| GET | `/api/experimental/space/unsubscribe` | src/routes_misc.rs:9795 |
+| DELETE | `/api/experimental/space/unsubscribe` | src/routes_misc.rs:9795 |
+| GET | `/api/experimental/space/write` | src/routes_misc.rs:9783 |
+| DELETE | `/api/experimental/space/write` | src/routes_misc.rs:9783 |
+| POST | `/api/fs/list` | src/routes_misc.rs:9694 |
+| HEAD | `/api/fs/read/{*path}` | src/routes_misc.rs:9696 |
