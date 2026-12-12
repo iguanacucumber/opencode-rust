@@ -10,7 +10,9 @@
 //! confined to that directory (escape = 400, not upstream 404), fs read is a
 //! plain octet-stream body (no Range/etag), and the flag stub returns an
 //! empty `data` object. The skill test expects `/api/skill` to be wired to
-//! `config::discover_skills`.
+//! `config::discover_skills`. Range/HEAD/conditional/download-header and watch
+//! cases from `fs.test.ts` are `#[ignore]`d pending handler work — see
+//! `docs/r3-fs-notes.md`.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -144,6 +146,31 @@ fn http_get(port: u16, path: &str) -> (u16, String) {
 fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
     let (status, _, response) = http_request("POST", port, path, Some(body));
     (status, response)
+}
+
+/// Like `http_request` but with caller-supplied headers (Range/conditional/HEAD probes).
+fn http_request_full(method: &str, port: u16, path: &str, headers: &[(&str, &str)], body: Option<&str>) -> (u16, String, String) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap_or_else(|err| panic!("{method} {path} connect failed: {err}"));
+    stream.set_read_timeout(Some(Duration::from_secs(10))).expect("set read timeout");
+    stream.set_write_timeout(Some(Duration::from_secs(5))).expect("set write timeout");
+    let payload = body.unwrap_or("");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: application/json\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if body.is_some() {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+    stream
+        .write_all(request.as_bytes())
+        .unwrap_or_else(|err| panic!("{method} {path} write failed: {err}"));
+    let raw = read_response(&mut stream).unwrap_or_else(|err| panic!("{method} {path} read failed: {err}"));
+    parse_response(&raw).unwrap_or_else(|err| panic!("{method} {path} failed: {err}"))
 }
 
 fn read_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
@@ -298,7 +325,7 @@ fn config_shells_shape() {
 
     let (status, body) = http_get(server.port, "/api/config/shell");
     assert_eq!(status, 200, "GET /api/config/shell body: {body}");
-    assert_contains(&body, "\"data\":[", "config_shells_shape");
+    assert!(body.starts_with('['), "config shells bare array: {body}");
     assert_contains(&body, "\"id\":\"bash\"", "config_shells_shape");
     assert_contains(&body, "\"path\":\"/bin/bash\"", "config_shells_shape");
 }
@@ -360,7 +387,7 @@ fn fs_write_read_roundtrip_and_confinement() {
     assert_eq!(status, 200, "GET fs/read body: {body}");
     assert_eq!(body, "written-by-test");
     let content_type = header_value(&headers, "content-type").unwrap_or_default();
-    assert!(content_type.contains("application/octet-stream"), "fs read content-type: {headers}");
+    assert!(content_type.contains("text/plain"), "fs read content-type: {headers}");
 
     let (status, body) = http_post(
         server.port,
@@ -381,10 +408,10 @@ fn fs_write_read_roundtrip_and_confinement() {
     );
 
     let (status, body) = http_get(server.port, "/api/fs/read/nested");
-    assert_eq!(status, 400, "GET fs/read directory body: {body}");
+    assert_eq!(status, 404, "GET fs/read directory body: {body}");
     assert_contains(
         &body,
-        "\"_tag\":\"InvalidRequestError\"",
+        "\"_tag\":\"FileNotFoundError\"",
         "fs_write_read_roundtrip_and_confinement directory",
     );
 
@@ -410,7 +437,438 @@ fn fs_read_rejects_symlink_escape() {
 
     let (status, body) = http_get(server.port, "/api/fs/read/escape-link/secret.txt");
     assert_ne!(status, 200, "symlink escape must not be served: {body}");
-    assert_eq!(status, 400, "GET fs/read symlink escape body: {body}");
+    assert_eq!(status, 404, "GET fs/read symlink escape body: {body}");
+}
+
+// Upstream fs.test.ts:81-300 "streams files with Range, conditional requests,
+// confinement, and multi-megabyte byte integrity" (sections 1,3,4,5,6,7 below).
+// Pending: routes_misc fs_read serves plain 200 octet-stream only — no Range,
+// ETag/Last-Modified, conditional, or 206/416/304 handling yet (docs/r3-fs-notes.md §3).
+// Confinement (§8) cases stay in the non-ignored tests above (Rust 400 vs upstream 404; see r3 notes §3.1).
+#[test]
+#[ignore = "pending: fs range/head"]
+fn fs_read_range_and_conditionals() {
+    let root = temp_root("fsrange");
+    write_file(&root.join("clip.mp4"), "0123456789");
+    write_file(&root.join("empty.bin"), "");
+    let server = spawn_server(root.clone(), root);
+
+    // §1 full 200 headers/body (fs.test.ts:118-131)
+    let (status, headers, body) = http_request_full("GET", server.port, "/api/fs/read/clip.mp4", &[], None);
+    assert_eq!(status, 200, "full GET body: {body}");
+    assert_eq!(
+        header_value(&headers, "accept-ranges").as_deref(),
+        Some("bytes"),
+        "full GET headers: {headers}"
+    );
+    assert_eq!(
+        header_value(&headers, "content-length").as_deref(),
+        Some("10"),
+        "full GET headers: {headers}"
+    );
+    assert_eq!(
+        header_value(&headers, "content-type").as_deref(),
+        Some("video/mp4"),
+        "full GET headers: {headers}"
+    );
+    assert_eq!(header_value(&headers, "content-encoding"), None, "full GET headers: {headers}");
+    assert_eq!(
+        header_value(&headers, "cache-control").as_deref(),
+        Some("private, no-cache, no-transform"),
+        "full GET headers: {headers}"
+    );
+    assert_eq!(
+        header_value(&headers, "referrer-policy").as_deref(),
+        Some("no-referrer"),
+        "full GET headers: {headers}"
+    );
+    let etag = header_value(&headers, "etag").expect("full GET must send etag");
+    let inner = etag
+        .strip_prefix("W/\"")
+        .and_then(|v| v.strip_suffix('"'))
+        .expect("etag is weak quoted");
+    assert!(
+        !inner.is_empty()
+            && inner
+                .chars()
+                .all(|c| c == '-' || (c.is_ascii_hexdigit() && !c.is_ascii_uppercase())),
+        "etag must match W/\"<hex>-<hex>\": {etag}"
+    );
+    let last_modified = header_value(&headers, "last-modified").expect("full GET must send last-modified");
+    assert_eq!(body, "0123456789");
+
+    // §3 satisfiable ranges -> 206 (fs.test.ts:144-168)
+    for (range, expected_body, expected_range) in [
+        ("bytes=0-0", "0", "bytes 0-0/10"),
+        ("bytes=2-5", "2345", "bytes 2-5/10"),
+        ("bytes=7-99", "789", "bytes 7-9/10"),
+        ("bytes=6-", "6789", "bytes 6-9/10"),
+        ("bytes=-3", "789", "bytes 7-9/10"),
+        ("bytes=-99", "0123456789", "bytes 0-9/10"),
+    ] {
+        let (status, headers, body) = http_request_full("GET", server.port, "/api/fs/read/clip.mp4", &[("Range", range)], None);
+        assert_eq!(status, 206, "Range {range} body: {body}");
+        assert_eq!(
+            header_value(&headers, "accept-ranges").as_deref(),
+            Some("bytes"),
+            "Range {range} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "content-range").as_deref(),
+            Some(expected_range),
+            "Range {range} headers: {headers}"
+        );
+        let expected_len = expected_body.len().to_string();
+        assert_eq!(
+            header_value(&headers, "content-length").as_deref(),
+            Some(expected_len.as_str()),
+            "Range {range} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "content-type").as_deref(),
+            Some("video/mp4"),
+            "Range {range} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "cache-control").as_deref(),
+            Some("private, no-cache, no-transform"),
+            "Range {range} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "referrer-policy").as_deref(),
+            Some("no-referrer"),
+            "Range {range} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "etag"),
+            Some(etag.clone()),
+            "Range {range} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "last-modified"),
+            Some(last_modified.clone()),
+            "Range {range} headers: {headers}"
+        );
+        assert_eq!(body, expected_body, "Range {range}");
+    }
+
+    // §4 unsatisfiable ranges -> 416 (fs.test.ts:170-187)
+    for (file, range, total) in [
+        ("clip.mp4", "bytes=10-12", "10"),
+        ("clip.mp4", "bytes=10-", "10"),
+        ("clip.mp4", "bytes=5-2", "10"),
+        ("clip.mp4", "bytes=-0", "10"),
+        ("empty.bin", "bytes=0-0", "0"),
+    ] {
+        let path = format!("/api/fs/read/{file}");
+        let (status, headers, body) = http_request_full("GET", server.port, &path, &[("Range", range)], None);
+        assert_eq!(status, 416, "Range {range} on {file} body: {body}");
+        let expected_content_range = format!("bytes */{total}");
+        assert_eq!(
+            header_value(&headers, "content-range").as_deref(),
+            Some(expected_content_range.as_str()),
+            "Range {range} on {file} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "cache-control").as_deref(),
+            Some("private, no-store"),
+            "Range {range} on {file} headers: {headers}"
+        );
+        assert_eq!(body, "", "Range {range} on {file}");
+    }
+
+    // §5 multi-range/malformed -> full 200 fallback (fs.test.ts:189-200)
+    for range in ["bytes=0-1, 4-5", "items=0-3", "bytes=", "bytes=-", "bytes=abc-def", "bytes=0-1-2"] {
+        let (status, headers, body) = http_request_full("GET", server.port, "/api/fs/read/clip.mp4", &[("Range", range)], None);
+        assert_eq!(status, 200, "Range {range} body: {body}");
+        assert_eq!(header_value(&headers, "content-range"), None, "Range {range} headers: {headers}");
+        assert_eq!(
+            header_value(&headers, "content-length").as_deref(),
+            Some("10"),
+            "Range {range} headers: {headers}"
+        );
+        assert_eq!(body, "0123456789", "Range {range}");
+    }
+
+    // §6 conditionals -> 304 (fs.test.ts:202-236); If-None-Match takes precedence over If-Modified-Since
+    let strong_etag = etag[2..].to_string();
+    let inm_other = format!("\"other\", {etag}");
+    for (name, value) in [
+        ("If-None-Match", etag.as_str()),
+        ("If-None-Match", strong_etag.as_str()),
+        ("If-None-Match", inm_other.as_str()),
+        ("If-None-Match", "*"),
+        ("If-Modified-Since", last_modified.as_str()),
+    ] {
+        let (status, headers, body) = http_request_full("GET", server.port, "/api/fs/read/clip.mp4", &[(name, value)], None);
+        assert_eq!(status, 304, "{name}: {value} body: {body}");
+        assert_eq!(
+            header_value(&headers, "etag"),
+            Some(etag.clone()),
+            "{name}: {value} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "last-modified"),
+            Some(last_modified.clone()),
+            "{name}: {value} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "cache-control").as_deref(),
+            Some("private, no-cache, no-transform"),
+            "{name}: {value} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "referrer-policy").as_deref(),
+            Some("no-referrer"),
+            "{name}: {value} headers: {headers}"
+        );
+        assert_eq!(body, "", "{name}: {value}");
+    }
+    let (status, _, body) = http_request_full(
+        "GET",
+        server.port,
+        "/api/fs/read/clip.mp4",
+        &[("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT")],
+        None,
+    );
+    assert_eq!(status, 200, "stale If-Modified-Since body: {body}");
+    assert_eq!(body, "0123456789");
+    let (status, _, body) = http_request_full(
+        "GET",
+        server.port,
+        "/api/fs/read/clip.mp4",
+        &[("If-None-Match", "W/\"mismatch\""), ("If-Modified-Since", last_modified.as_str())],
+        None,
+    );
+    assert_eq!(status, 200, "mismatched If-None-Match beats If-Modified-Since body: {body}");
+    assert_eq!(body, "0123456789");
+
+    // §7 If-Range: match -> 206, mismatch -> full 200 (fs.test.ts:238-260)
+    for if_range in [etag.as_str(), strong_etag.as_str(), last_modified.as_str()] {
+        let (status, headers, body) = http_request_full(
+            "GET",
+            server.port,
+            "/api/fs/read/clip.mp4",
+            &[("Range", "bytes=1-4"), ("If-Range", if_range)],
+            None,
+        );
+        assert_eq!(status, 206, "If-Range {if_range} body: {body}");
+        assert_eq!(
+            header_value(&headers, "content-range").as_deref(),
+            Some("bytes 1-4/10"),
+            "If-Range {if_range} headers: {headers}"
+        );
+        assert_eq!(body, "1234", "If-Range {if_range}");
+    }
+    for if_range in ["W/\"stale\"", "\"stale\"", "Wed, 01 Jan 2020 00:00:00 GMT", "not-a-date"] {
+        let (status, headers, body) = http_request_full(
+            "GET",
+            server.port,
+            "/api/fs/read/clip.mp4",
+            &[("Range", "bytes=1-4"), ("If-Range", if_range)],
+            None,
+        );
+        assert_eq!(status, 200, "If-Range {if_range} body: {body}");
+        assert_eq!(
+            header_value(&headers, "content-range"),
+            None,
+            "If-Range {if_range} headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "content-length").as_deref(),
+            Some("10"),
+            "If-Range {if_range} headers: {headers}"
+        );
+        assert_eq!(body, "0123456789", "If-Range {if_range}");
+    }
+}
+
+// Upstream fs.test.ts:133-142 (HEAD, §2) + 302-373 (download headers, Test 3) + 273-278 (gzip §9).
+// Pending: same fs_read gap as above (docs/r3-fs-notes.md §3.5-3.6). HEAD fd/abort semantics
+// (fs.test.ts:375-414) are not portable black-box and are intentionally not asserted here.
+#[test]
+#[ignore = "pending: fs range/head"]
+fn fs_read_head_and_download_headers() {
+    let root = temp_root("fshead");
+    write_file(&root.join("clip.mp4"), "0123456789");
+    write_file(&root.join("page.html"), "<!doctype html><script>document.title = 'x'</script>");
+    write_file(&root.join("logo.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    write_file(&root.join("feed.xml"), "<feed/>");
+    write_file(&root.join("app.js"), "export {}");
+    write_file(&root.join("photo.png"), "png");
+    write_file(&root.join("notes.txt"), &"compressible ".repeat(1024));
+    write_file(&root.join("naïve 100% (1).txt"), "text");
+    let server = spawn_server(root.clone(), root);
+
+    let assert_download = |headers: &str, filename: &str| {
+        assert_eq!(
+            header_value(headers, "content-disposition"),
+            Some(format!("attachment; filename=\"{filename}\"; filename*=UTF-8''{filename}")),
+            "download headers: {headers}"
+        );
+        assert_eq!(
+            header_value(headers, "content-security-policy").as_deref(),
+            Some("default-src 'none'; img-src 'self'; media-src 'self'; sandbox"),
+            "download headers: {headers}"
+        );
+        assert_eq!(
+            header_value(headers, "x-content-type-options").as_deref(),
+            Some("nosniff"),
+            "download headers: {headers}"
+        );
+    };
+
+    // Full GET validators, captured for HEAD equality (§1-2).
+    let (status, full_headers, _) = http_request_full("GET", server.port, "/api/fs/read/clip.mp4", &[], None);
+    assert_eq!(status, 200, "full GET headers: {full_headers}");
+    let etag = header_value(&full_headers, "etag").expect("full GET must send etag");
+    let last_modified = header_value(&full_headers, "last-modified").expect("full GET must send last-modified");
+
+    // §2 HEAD probe: Range ignored, full-length headers, empty body (fs.test.ts:133-142)
+    let (status, headers, body) = http_request_full("HEAD", server.port, "/api/fs/read/clip.mp4", &[("Range", "bytes=0-3")], None);
+    assert_eq!(status, 200, "HEAD body: {body}");
+    assert_eq!(
+        header_value(&headers, "accept-ranges").as_deref(),
+        Some("bytes"),
+        "HEAD headers: {headers}"
+    );
+    assert_eq!(
+        header_value(&headers, "content-length").as_deref(),
+        Some("10"),
+        "HEAD headers: {headers}"
+    );
+    assert_eq!(
+        header_value(&headers, "content-type").as_deref(),
+        Some("video/mp4"),
+        "HEAD headers: {headers}"
+    );
+    assert_eq!(header_value(&headers, "content-range"), None, "HEAD headers: {headers}");
+    assert_eq!(header_value(&headers, "etag"), Some(etag), "HEAD headers: {headers}");
+    assert_eq!(
+        header_value(&headers, "last-modified"),
+        Some(last_modified),
+        "HEAD headers: {headers}"
+    );
+    assert_eq!(body, "");
+
+    // Test 3 table: remapped content types + download headers on GET and HEAD (fs.test.ts:321-353)
+    for (file, expected_type) in [
+        ("page.html", "text/plain; charset=utf-8"),
+        ("logo.svg", "text/plain; charset=utf-8"),
+        ("feed.xml", "text/plain; charset=utf-8"),
+        ("app.js", "text/plain; charset=utf-8"),
+        ("photo.png", "image/png"),
+        ("clip.mp4", "video/mp4"),
+    ] {
+        let path = format!("/api/fs/read/{file}");
+        let (status, headers, _) = http_request_full("GET", server.port, &path, &[], None);
+        assert_eq!(status, 200, "GET {file} headers: {headers}");
+        assert_eq!(
+            header_value(&headers, "content-type").as_deref(),
+            Some(expected_type),
+            "GET {file} headers: {headers}"
+        );
+        assert_download(&headers, file);
+        let (status, headers, body) = http_request_full("HEAD", server.port, &path, &[], None);
+        assert_eq!(status, 200, "HEAD {file} body: {body}");
+        assert_eq!(
+            header_value(&headers, "content-type").as_deref(),
+            Some(expected_type),
+            "HEAD {file} headers: {headers}"
+        );
+        assert_download(&headers, file);
+        assert_eq!(body, "", "HEAD {file}");
+    }
+
+    let (status, _, body) = http_request_full("GET", server.port, "/api/fs/read/page.html", &[], None);
+    assert_eq!(status, 200, "GET page.html body: {body}");
+    assert_eq!(body, "<!doctype html><script>document.title = 'x'</script>");
+
+    // Download headers also ride on 206 and 304 (fs.test.ts:358-366)
+    let (status, headers, body) = http_request_full("GET", server.port, "/api/fs/read/clip.mp4", &[("Range", "bytes=2-5")], None);
+    assert_eq!(status, 206, "partial GET body: {body}");
+    assert_eq!(
+        header_value(&headers, "content-type").as_deref(),
+        Some("video/mp4"),
+        "partial GET headers: {headers}"
+    );
+    assert_download(&headers, "clip.mp4");
+    assert_eq!(body, "2345");
+    let (status, headers, body) = http_request_full("GET", server.port, "/api/fs/read/clip.mp4", &[("If-None-Match", "*")], None);
+    assert_eq!(status, 304, "cached GET body: {body}");
+    assert_download(&headers, "clip.mp4");
+    assert_eq!(body, "");
+
+    // UTF-8 filename disposition (fs.test.ts:368-371)
+    let (status, headers, _) = http_request_full("GET", server.port, "/api/fs/read/na%C3%AFve%20100%25%20(1).txt", &[], None);
+    assert_eq!(status, 200, "GET named headers: {headers}");
+    assert_eq!(
+        header_value(&headers, "content-disposition").as_deref(),
+        Some("attachment; filename=\"na_ve 100_ (1).txt\"; filename*=UTF-8''na%C3%AFve%20100%25%20%281%29.txt"),
+        "GET named headers: {headers}"
+    );
+
+    // §9 compressible file is never gzipped (fs.test.ts:273-278)
+    let (status, headers, body) = http_request_full("GET", server.port, "/api/fs/read/notes.txt", &[("Accept-Encoding", "gzip")], None);
+    assert_eq!(status, 200, "GET notes.txt body: {body}");
+    assert_eq!(header_value(&headers, "content-encoding"), None, "GET notes.txt headers: {headers}");
+    assert_eq!(
+        header_value(&headers, "content-length").as_deref(),
+        Some("13312"),
+        "GET notes.txt headers: {headers}"
+    );
+    assert_eq!(body, "compressible ".repeat(1024));
+}
+
+// Upstream fs.test.ts:416-443 "confines watch requests like read and reports a disabled watcher".
+// Pending: no /api/experimental/fs/watch route in Rust (405 today); spec in docs/r3-fs-notes.md §4.
+#[test]
+#[ignore = "pending: fs watch"]
+fn fs_watch_confinement_and_disabled() {
+    let root = temp_root("fswatch");
+    let project = root.join("project");
+    write_file(&project.join("a.ts"), "a");
+    write_file(&root.join("outside.ts"), "outside");
+    let server = spawn_server(project, root);
+
+    let (status, _, body) = http_request_full(
+        "POST",
+        server.port,
+        "/api/experimental/fs/watch",
+        &[],
+        Some("{\"path\":\"../outside.ts\"}"),
+    );
+    assert_eq!(status, 404, "POST watch escape body: {body}");
+    assert_contains(&body, "\"_tag\":\"FileNotFoundError\"", "fs_watch_confinement_and_disabled escape");
+
+    let (status, _, body) = http_request_full(
+        "POST",
+        server.port,
+        "/api/experimental/fs/watch",
+        &[],
+        Some("{\"path\":\"missing.ts\"}"),
+    );
+    assert_eq!(status, 404, "POST watch missing body: {body}");
+    assert_contains(&body, "\"_tag\":\"FileNotFoundError\"", "fs_watch_confinement_and_disabled missing");
+
+    let (status, _, body) = http_request_full("POST", server.port, "/api/experimental/fs/watch", &[], Some("{\"path\":\"a.ts\"}"));
+    assert_eq!(status, 503, "POST watch disabled body: {body}");
+    assert_contains(
+        &body,
+        "\"_tag\":\"ServiceUnavailableError\"",
+        "fs_watch_confinement_and_disabled disabled",
+    );
+    assert_contains(&body, "filewatcher", "fs_watch_confinement_and_disabled disabled service");
+
+    let (status, _, body) = http_request_full(
+        "DELETE",
+        server.port,
+        "/api/experimental/fs/watch",
+        &[],
+        Some("{\"path\":\"a.ts\"}"),
+    );
+    assert_eq!(status, 204, "DELETE watch body: {body}");
+    assert_eq!(body, "");
 }
 
 // Upstream: "lists configured skills and reads their files"; here skills are

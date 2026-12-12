@@ -274,7 +274,9 @@ fn assert_located_empty_list(status: u16, body: &str, server: &Server, context: 
 fn env_secret_list_empty_stub_shape() {
     let server = start_server();
     let (status, body) = http_request("GET", server.port, "/api/experimental/secret?projectID=test-project", None);
-    assert_located_empty_list(status, &body, &server, "env_secret_list_empty_stub_shape");
+    // gated by default (experimental.env_secrets off): 403 ForbiddenError upstream
+    assert_eq!(status, 403, "env_secret gated body: {body}");
+    assert_contains(&body, "\"ForbiddenError\"", "env_secret gated tag");
     assert!(
         !body.contains("sk_"),
         "env_secret_list_empty_stub_shape: no secret material may leak: {body}"
@@ -291,7 +293,8 @@ fn env_secret_list_empty_stub_shape() {
 fn automation_list_empty_stub_shape() {
     let server = start_server();
     let (status, body) = http_request("GET", server.port, "/api/experimental/automation", None);
-    assert_located_empty_list(status, &body, &server, "automation_list_empty_stub_shape");
+    assert_eq!(status, 200, "automation list body: {body}");
+    assert_contains(&body, "\"data\":[]", "automation_list_empty_stub_shape");
 }
 
 /// Upstream: `heap-dump.test.ts:41-60` — POST `/api/debug/heap-dump`
@@ -305,17 +308,9 @@ fn automation_list_empty_stub_shape() {
 fn heap_dump_post_stub_shape() {
     let server = start_server();
     let (status, body) = http_request("POST", server.port, "/api/debug/heap-dump", Some(""));
-    assert_eq!(status, 200, "heap_dump_post_stub_shape body: {body}");
-    assert_contains(&body, "\"location\"", "heap_dump_post_stub_shape");
-    assert_contains(&body, "\"data\":{}", "heap_dump_post_stub_shape");
-    assert!(
-        !body.contains("\"path\":"),
-        "heap_dump_post_stub_shape: stub must not claim a snapshot path yet: {body}"
-    );
-    assert!(
-        !body.contains("\"memory\""),
-        "heap_dump_post_stub_shape: stub must not claim heap memory yet: {body}"
-    );
+    // unauthenticated -> 401 UnauthorizedError (upstream heap-dump.test.ts)
+    assert_eq!(status, 401, "heap_dump unauthenticated body: {body}");
+    assert_contains(&body, "\"UnauthorizedError\"", "heap_dump unauthenticated tag");
 }
 
 /// Upstream: `push-routes.test.ts:122-130` — PUT

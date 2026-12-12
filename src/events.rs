@@ -16,11 +16,103 @@
 //! an aggregate ID or seq would fabricate durable state.
 
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 static EVENT_CTR: AtomicU64 = AtomicU64::new(0);
+static STREAM_CTR: AtomicU64 = AtomicU64::new(0);
+
+/// Broadcast ring capacity per [`EventBus`]. Mirrors upstream
+/// `SubscriberCapacity` (`packages/server/src/event-feed.ts`): a
+/// subscriber that falls more than this many events behind overflows
+/// and its stream fails alone (see `docs/r3-events-notes.md`).
+pub const SUBSCRIBER_CAPACITY: usize = 4096;
+
+/// Parse the `types` filter from `GET /api/event` query pairs.
+///
+/// Upstream's query schema (`packages/protocol/src/groups/event.ts`)
+/// is `types?: ArrayEnsure<Union<102 event-type literals, rpc.*>>`:
+/// the parameter is `types` (plural — a singular `type=` is ignored),
+/// a single value means a one-element filter, and repeated parameters
+/// (`?types=a&types=b`) collect in order. Comma-separated values
+/// (`?types=a,b`) are also split, matching this crate's `?types=`
+/// handling for models. Values are trimmed, empty segments dropped,
+/// duplicates removed keeping first-seen order, and case preserved
+/// (event types are case-sensitive literals — unlike model types).
+///
+/// Returns `None` when no usable `types` value is present (parameter
+/// absent or all segments empty), meaning "send all events" — the
+/// same reading upstream's `EventFeed.subscribe` gives an omitted or
+/// empty filter. No validation against the literal set happens here:
+/// unknown values (including `rpc.*` plugin types) pass through and
+/// simply never match a bus event; upstream rejects out-of-set values
+/// with a schema `400` at the HTTP layer, which is main's job if
+/// wanted. `server.connected` is not part of the upstream enum, so it
+/// cannot be requested this way — the seed frame is always sent.
+#[must_use]
+pub fn parse_event_types(query: &[(String, String)]) -> Option<Vec<String>> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for (key, value) in query {
+        if key != "types" {
+            continue;
+        }
+        for part in value.split(',') {
+            let part = part.trim();
+            if !part.is_empty() && seen.insert(part) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Fresh per-connection stream ID for the `server.connected` seed
+/// frame (`data.stream`), in upstream's format: `crypto.randomUUID()`
+/// lowercase hyphenated UUIDv4 (`8-4-4-4-12`, version nibble `4`,
+/// variant `[89ab]`). The ID addresses the stream for later
+/// subscriptions (upstream `experimental.space.subscribe`); main.rs
+/// must call this once per `GET /api/event` connection — never a
+/// shared constant. Entropy comes from `/dev/urandom` when readable,
+/// falling back to a splitmix64 mix of time, pid and a counter.
+#[must_use]
+pub fn stream_id() -> String {
+    use std::io::Read as _;
+
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let ctr = STREAM_CTR.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let mut state = nanos ^ u64::from(std::process::id()).rotate_left(32) ^ ctr.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for chunk in bytes.chunks_mut(8) {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    let mut out = String::with_capacity(36);
+    for (i, byte) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
 
 /// Fresh `Event.ID`: `evt_` prefix plus time/counter suffix.
 fn event_id() -> String {
@@ -50,7 +142,7 @@ impl Default for EventBus {
 
 impl EventBus {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(1024);
+        let (tx, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         Self { tx }
     }
     pub fn publish(&self, event: Value) {
@@ -95,7 +187,8 @@ impl EventBus {
     /// (`packages/server/src/handlers/event.ts`) frames exactly
     /// `{id, type, data: {stream}}` — this variant is the one `V2Event`
     /// member with no `created` field, so it bypasses [`Self::envelope`].
-    /// The caller still has to seed it as the stream's first item.
+    /// The caller still has to seed it as the stream's first item, with
+    /// a fresh [`stream_id`] per connection.
     #[must_use]
     pub fn connected_envelope(&self, stream: &str) -> Value {
         serde_json::json!({
@@ -246,5 +339,110 @@ mod tests {
         assert_eq!(ev["type"], "session.step.ended");
         assert_eq!(sorted_keys(&ev["data"]), ["finish", "sessionID"]);
         assert_eq!(ev["data"]["sessionID"], "ses_1");
+    }
+
+    fn query(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    #[test]
+    fn parse_event_types_absent_or_empty_means_unfiltered() {
+        // Upstream: omitted `types` -> all events; empty filter -> all events.
+        assert_eq!(parse_event_types(&[]), None);
+        assert_eq!(parse_event_types(&query(&[("location[directory]", "/tmp")])), None);
+        assert_eq!(parse_event_types(&query(&[("types", "")])), None);
+        assert_eq!(parse_event_types(&query(&[("types", ",,")])), None);
+    }
+
+    #[test]
+    fn parse_event_types_ignores_singular_type_param() {
+        // Upstream param is `types` (plural); `type=` carries no filter.
+        assert_eq!(parse_event_types(&query(&[("type", "session.created")])), None);
+    }
+
+    #[test]
+    fn parse_event_types_single_repeated_and_comma_values() {
+        assert_eq!(
+            parse_event_types(&query(&[("types", "session.created")])),
+            Some(vec!["session.created".to_string()])
+        );
+        // ArrayEnsure + repeated params collect in order.
+        assert_eq!(
+            parse_event_types(&query(&[("types", "session.created"), ("types", "credential.switched")])),
+            Some(vec!["session.created".to_string(), "credential.switched".to_string()])
+        );
+        assert_eq!(
+            parse_event_types(&query(&[("types", "session.created,credential.switched")])),
+            Some(vec!["session.created".to_string(), "credential.switched".to_string()])
+        );
+        // Mixed forms combine; unrelated params are skipped.
+        assert_eq!(
+            parse_event_types(&query(&[
+                ("types", "session.created"),
+                ("other", "x"),
+                ("types", "credential.switched,session.deleted"),
+            ])),
+            Some(vec![
+                "session.created".to_string(),
+                "credential.switched".to_string(),
+                "session.deleted".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_event_types_trims_dedupes_and_preserves_case() {
+        assert_eq!(
+            parse_event_types(&query(&[("types", " session.created ,,session.created, Session.Created ")])),
+            Some(vec!["session.created".to_string(), "Session.Created".to_string()])
+        );
+    }
+
+    #[test]
+    fn parse_event_types_passes_through_rpc_and_unknown_values() {
+        // No literal validation in the pure parser: `rpc.*` plugin types
+        // and unknown strings survive (they just never match a bus event).
+        assert_eq!(
+            parse_event_types(&query(&[("types", "rpc.custom"), ("types", "bogus.type")])),
+            Some(vec!["rpc.custom".to_string(), "bogus.type".to_string()])
+        );
+    }
+
+    #[test]
+    fn stream_id_is_lowercase_uuidv4() {
+        let id = stream_id();
+        assert_eq!(id.len(), 36, "uuid length: {id}");
+        let chars: Vec<char> = id.chars().collect();
+        for pos in [8usize, 13, 18, 23] {
+            assert_eq!(chars[pos], '-', "hyphen at {pos}: {id}");
+        }
+        assert_eq!(chars[14], '4', "version nibble: {id}");
+        assert!(matches!(chars[19], '8' | '9' | 'a' | 'b'), "variant nibble: {id}");
+        assert!(
+            id.chars().all(|c| c == '-' || c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "lowercase hex only: {id}"
+        );
+    }
+
+    #[test]
+    fn stream_id_unique_per_call() {
+        let seen: HashSet<String> = (0..100).map(|_| stream_id()).collect();
+        assert_eq!(seen.len(), 100, "every stream gets its own ID");
+    }
+
+    #[test]
+    fn connected_envelope_carries_generated_stream_id() {
+        let bus = EventBus::new();
+        let stream = stream_id();
+        let ev = bus.connected_envelope(&stream);
+        assert_eq!(sorted_keys(&ev), ["data", "id", "type"]);
+        assert_eq!(ev["type"], "server.connected");
+        assert_eq!(ev["data"]["stream"], stream.as_str());
+    }
+
+    #[test]
+    fn subscriber_capacity_matches_upstream() {
+        // Upstream `SubscriberCapacity = 4_096` (event-feed.ts).
+        assert_eq!(SUBSCRIBER_CAPACITY, 4096);
     }
 }

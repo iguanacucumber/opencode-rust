@@ -32,6 +32,83 @@ impl std::fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+/// Message types accepted by the `type` filter of
+/// [`Engine::list_messages_page_ordered`]: upstream `SessionMessagesQuery.type`
+/// (`packages/protocol/src/groups/message.ts`), keyed by
+/// `SessionMessage.Type`. Matching is exact and case-sensitive; anything else
+/// (including `"tool"`, `"User"` and `""`) is
+/// [`MessageListError::InvalidType`].
+pub const VALID_MESSAGE_TYPES: &[&str] = &[
+    "agent-switched",
+    "model-switched",
+    "location-switched",
+    "user",
+    "synthetic",
+    "system",
+    "skill",
+    "shell",
+    "assistant",
+    "compaction",
+    "idle",
+];
+
+/// Page order for [`Engine::list_messages_page_ordered`]: `asc` walks durable
+/// (insertion) sequence order, `desc` its reverse. Upstream default: `desc`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MessageOrder {
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl MessageOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MessageOrder::Asc => "asc",
+            MessageOrder::Desc => "desc",
+        }
+    }
+
+    /// Parse an `order` query value; anything but exactly `asc`/`desc` is
+    /// [`MessageListError::InvalidOrder`].
+    pub fn from_query(value: &str) -> Result<Self, MessageListError> {
+        match value {
+            "asc" => Ok(MessageOrder::Asc),
+            "desc" => Ok(MessageOrder::Desc),
+            other => Err(MessageListError::InvalidOrder(other.to_string())),
+        }
+    }
+
+    fn flipped(self) -> Self {
+        match self {
+            MessageOrder::Asc => MessageOrder::Desc,
+            MessageOrder::Desc => MessageOrder::Asc,
+        }
+    }
+}
+
+/// Why a message page could not be listed. The HTTP layer maps
+/// `InvalidType`/`InvalidOrder` to `400 {"_tag": "InvalidRequestError", ...}`
+/// and `InvalidCursor` to `400 {"_tag": "InvalidCursorError", ...}`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MessageListError {
+    InvalidType(String),
+    InvalidOrder(String),
+    InvalidCursor(String),
+}
+
+impl std::fmt::Display for MessageListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MessageListError::InvalidType(t) => write!(f, "unknown message type: {t:?}"),
+            MessageListError::InvalidOrder(o) => write!(f, "unknown message order: {o:?}"),
+            MessageListError::InvalidCursor(m) => write!(f, "invalid cursor: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for MessageListError {}
+
 /// Creation inputs (wire-shaped values, as accepted by POST /api/session).
 #[derive(Default, Clone)]
 pub struct CreateSessionInput {
@@ -194,6 +271,12 @@ impl Engine {
         self.sessions.lock().unwrap().get(id).map(|s| s.info.clone())
     }
 
+    /// Whether the session exists in memory or in the DB (`find_info`).
+    /// Unlike `get`, DB-only sessions count as existing.
+    pub fn exists(&self, id: &str) -> bool {
+        self.find_info(id).is_some()
+    }
+
     pub fn list(&self) -> Vec<Value> {
         self.list_filtered(ParentFilter::Any, None)
     }
@@ -262,6 +345,146 @@ impl Engine {
             return s.messages.clone();
         }
         self.db.list_messages(id).unwrap_or_default()
+    }
+
+    /// One page of a session's messages, newest first (upstream default
+    /// `desc` order): the `type` filter (see [`VALID_MESSAGE_TYPES`]) is
+    /// applied before pagination, and `limit` caps the page. Returns
+    /// `(data, previous_cursor, next_cursor)`; cursors are the opaque
+    /// upstream tokens (base64url JSON of `id`/`order`/`direction`) and are
+    /// `None` on an empty page (upstream then omits them; the wire renders
+    /// them `null`). Follow `next_cursor`/`previous_cursor` with the same
+    /// `type_filter`/`limit` to walk either direction; no session-existence
+    /// check is made (an unknown session simply yields an empty page).
+    pub fn list_messages_page(
+        &self,
+        session_id: &str,
+        type_filter: Option<String>,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Value>, Option<String>, Option<String>), MessageListError> {
+        self.list_messages_page_ordered(session_id, type_filter, limit, None, cursor)
+    }
+
+    /// [`Engine::list_messages_page`] with an explicit first-page `order`
+    /// (`asc`/`desc`, defaulting to `desc`). A cursor token carries its own
+    /// order and direction (upstream `handlers/message.ts`); combining a
+    /// cursor with an explicit `order` is
+    /// [`MessageListError::InvalidCursor`], matching upstream. A cursor
+    /// naming a message that is not in this session yields an empty page.
+    pub fn list_messages_page_ordered(
+        &self,
+        session_id: &str,
+        type_filter: Option<String>,
+        limit: usize,
+        order: Option<MessageOrder>,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Value>, Option<String>, Option<String>), MessageListError> {
+        if let Some(t) = &type_filter {
+            if !VALID_MESSAGE_TYPES.contains(&t.as_str()) {
+                return Err(MessageListError::InvalidType(t.clone()));
+            }
+        }
+        if cursor.is_some() && order.is_some() {
+            return Err(MessageListError::InvalidCursor("Cursor cannot be combined with order".to_string()));
+        }
+        let decoded = match &cursor {
+            Some(c) => Some(decode_message_cursor(c)?),
+            None => None,
+        };
+        let requested = decoded.as_ref().map(|d| d.order).unwrap_or(order.unwrap_or_default());
+        let direction = decoded.as_ref().map_or(CursorDirection::Next, |d| d.direction);
+        // Upstream SessionStore.messageRows: `previous` flips the query order
+        // and the fetched rows are reversed back for presentation.
+        let effective = match direction {
+            CursorDirection::Next => requested,
+            CursorDirection::Previous => requested.flipped(),
+        };
+
+        let all = self.durable_messages(session_id);
+        // The anchor is located in the full, unfiltered durable sequence
+        // (upstream looks its `seq` up without the type condition).
+        let anchor = match &decoded {
+            None => None,
+            Some(d) => match all.iter().position(|m| m.get("id").and_then(|v| v.as_str()) == Some(d.id.as_str())) {
+                Some(pos) => Some(pos),
+                None => return Ok((Vec::new(), None, None)),
+            },
+        };
+        let indexed: Vec<(usize, &Value)> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| match &type_filter {
+                None => true,
+                Some(t) => m.get("type").and_then(|v| v.as_str()) == Some(t.as_str()),
+            })
+            .filter(|(seq, _)| match anchor {
+                None => true,
+                Some(a) => match effective {
+                    MessageOrder::Asc => *seq > a,
+                    MessageOrder::Desc => *seq < a,
+                },
+            })
+            .collect();
+        let mut page: Vec<Value> = match effective {
+            MessageOrder::Asc => indexed.iter().take(limit).map(|(_, v)| (*v).clone()).collect(),
+            MessageOrder::Desc => indexed.iter().rev().take(limit).map(|(_, v)| (*v).clone()).collect(),
+        };
+        if direction == CursorDirection::Previous {
+            page.reverse();
+        }
+        let previous = page
+            .first()
+            .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+            .map(|id| encode_message_cursor(id, requested, CursorDirection::Previous));
+        let next = page
+            .last()
+            .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+            .map(|id| encode_message_cursor(id, requested, CursorDirection::Next));
+        Ok((page, previous, next))
+    }
+
+    /// Messages in durable (insertion) sequence — the order upstream
+    /// paginates by (`SessionMessageTable.seq`), NOT `(time.created, id)`:
+    /// `Db::list_messages` sorts by time/id, which scrambles imported
+    /// transcripts whose timestamps/ids are non-monotonic vs insertion.
+    /// The `messages` table is rowid-backed and `rowid` increases with
+    /// insertion, so it serves as the sequence. Messages only in memory
+    /// (DB inserts are swallowed with `.ok()` in `push_message`) are
+    /// appended in memory order.
+    fn durable_messages(&self, session_id: &str) -> Vec<Value> {
+        let mut out = self.db_messages_in_seq_order(session_id);
+        if out.is_empty() {
+            return self.messages(session_id);
+        }
+        let mut seen: HashSet<String> = out
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
+        if let Some(state) = self.sessions.lock().unwrap().get(session_id) {
+            for m in &state.messages {
+                match m.get("id").and_then(|v| v.as_str()) {
+                    Some(id) if !seen.insert(id.to_string()) => {}
+                    _ => out.push(m.clone()),
+                }
+            }
+        }
+        out
+    }
+
+    fn db_messages_in_seq_order(&self, session_id: &str) -> Vec<Value> {
+        let result = (|| -> rusqlite::Result<Vec<Value>> {
+            let conn = self.db.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT data_json FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
+            let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+            Ok(rows
+                .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })();
+        match result {
+            Ok(v) => v,
+            Err(_) => self.db.list_messages(session_id).unwrap_or_default(),
+        }
     }
 
     /// Load `(info, messages)` from memory, falling back to the DB and
@@ -709,6 +932,125 @@ impl Engine {
     }
 }
 
+/// Direction baked into a message cursor token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorDirection {
+    Previous,
+    Next,
+}
+
+impl CursorDirection {
+    fn as_str(self) -> &'static str {
+        match self {
+            CursorDirection::Previous => "previous",
+            CursorDirection::Next => "next",
+        }
+    }
+}
+
+struct MessageCursor {
+    id: String,
+    order: MessageOrder,
+    direction: CursorDirection,
+}
+
+/// Upstream token: `base64url(JSON {"id":..,"order":..,"direction":..})`
+/// with no padding (Node `Buffer.toString("base64url")` in
+/// `packages/server/src/handlers/message.ts`). Opaque to clients, but
+/// byte-identical tokens keep both implementations interchangeable.
+fn encode_message_cursor(id: &str, order: MessageOrder, direction: CursorDirection) -> String {
+    let payload = format!(
+        "{{\"id\":{},\"order\":{},\"direction\":{}}}",
+        serde_json::json!(id),
+        serde_json::json!(order.as_str()),
+        serde_json::json!(direction.as_str())
+    );
+    base64url_encode(payload.as_bytes())
+}
+
+fn invalid_cursor() -> MessageListError {
+    MessageListError::InvalidCursor("Invalid cursor".to_string())
+}
+
+fn decode_message_cursor(input: &str) -> Result<MessageCursor, MessageListError> {
+    let bytes = base64url_decode(input.trim()).ok_or_else(invalid_cursor)?;
+    let text = String::from_utf8(bytes).map_err(|_| invalid_cursor())?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| invalid_cursor())?;
+    // Upstream validates `id` as SessionMessage.ID: must start with `msg_`.
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .filter(|s| s.starts_with("msg_"))
+        .ok_or_else(invalid_cursor)?
+        .to_string();
+    let order = match v.get("order").and_then(|x| x.as_str()) {
+        Some("asc") => MessageOrder::Asc,
+        Some("desc") => MessageOrder::Desc,
+        _ => return Err(invalid_cursor()),
+    };
+    let direction = match v.get("direction").and_then(|x| x.as_str()) {
+        Some("previous") => CursorDirection::Previous,
+        Some("next") => CursorDirection::Next,
+        _ => return Err(invalid_cursor()),
+    };
+    Ok(MessageCursor { id, order, direction })
+}
+
+const BASE64URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = u32::from_be_bytes([0, chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)]);
+        out.push(BASE64URL_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(BASE64URL_ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64URL_ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64URL_ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// Strict-ish base64url decode: optional trailing `=` padding is accepted,
+/// any other non-alphabet byte (or a lone trailing char) is rejected.
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    if trimmed.is_empty() || trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut vals: Vec<u32> = Vec::with_capacity(trimmed.len());
+    for &b in trimmed.as_bytes() {
+        let v = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a' + 26),
+            b'0'..=b'9' => u32::from(b - b'0' + 52),
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        let mut n: u32 = 0;
+        for &v in chunk {
+            n = (n << 6) | v;
+        }
+        n <<= 6 * (4 - chunk.len());
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
 fn touch_updated(info: &mut Value) {
     if !info.is_object() {
         return;
@@ -770,4 +1112,178 @@ fn max_steps_from_env() -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(50)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Upstream `message.test.ts` fixture, in import (durable) order.
+    /// Timestamps and ids are deliberately non-monotonic vs insertion.
+    fn fixture_messages() -> Vec<Value> {
+        serde_json::json!([
+            {"id":"msg_z","type":"user","text":"First request","time":{"created":300}},
+            {"id":"msg_assistant","type":"assistant","agent":"build","model":{"providerID":"test","id":"test"},"content":[{"type":"text","text":"First answer"}],"finish":"stop","time":{"created":400,"completed":500}},
+            {"id":"msg_b","type":"user","text":"Second request","time":{"created":100}},
+            {"id":"msg_synthetic","type":"synthetic","text":"Background completion","time":{"created":200}},
+            {"id":"msg_compaction","type":"compaction","status":"completed","reason":"manual","summary":"Conversation summary","time":{"created":700}},
+            {"id":"msg_x","type":"user","text":"Third request","time":{"created":600}},
+            {"id":"msg_system","type":"system","text":"Updated instructions","time":{"created":800}},
+            {"id":"msg_a","type":"user","text":"Fourth request","time":{"created":500}},
+            {"id":"msg_idle","type":"idle","outcome":"succeeded","time":{"created":900}}
+        ])
+        .as_array()
+        .unwrap()
+        .clone()
+    }
+
+    /// Engine whose session `ses_test` exists only in the DB (as after an
+    /// import), messages inserted in fixture order.
+    fn engine_with_fixture() -> Engine {
+        let db = Arc::new(Db::in_memory().unwrap());
+        db.upsert_session(&serde_json::json!({"id":"ses_test","time":{"created":1,"updated":1}}))
+            .unwrap();
+        for m in fixture_messages() {
+            db.insert_message("ses_test", &m).unwrap();
+        }
+        Engine::new(
+            Arc::new(Registry {
+                providers: Vec::new(),
+                infos: Vec::new(),
+                models: Vec::new(),
+            }),
+            EventBus::new(),
+            db,
+            ".".to_string(),
+        )
+    }
+
+    fn ids(page: &[Value]) -> Vec<String> {
+        page.iter()
+            .map(|m| m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// Upstream: omission retains the full transcript in durable sequence
+    /// reversed (default `desc`); type filter applies before pagination in
+    /// either direction, with `previous`/`next` round-trips.
+    #[test]
+    fn filters_types_before_paginating_in_both_directions() {
+        let engine = engine_with_fixture();
+        let (all, _, _) = engine.list_messages_page("ses_test", None, 50, None).unwrap();
+        let expected: Vec<String> = fixture_messages()
+            .iter()
+            .rev()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids(&all), expected);
+
+        for (order, expected_ids) in [
+            (MessageOrder::Asc, vec!["msg_z", "msg_b", "msg_x", "msg_a"]),
+            (MessageOrder::Desc, vec!["msg_a", "msg_x", "msg_b", "msg_z"]),
+        ] {
+            let (first, _prev, next) = engine
+                .list_messages_page_ordered("ses_test", Some("user".to_string()), 2, Some(order), None)
+                .unwrap();
+            assert_eq!(ids(&first), expected_ids[..2]);
+            let next = next.expect("first page must have a next cursor");
+            let (second, prev, next) = engine
+                .list_messages_page("ses_test", Some("user".to_string()), 2, Some(next))
+                .unwrap();
+            assert_eq!(ids(&second), expected_ids[2..]);
+            let prev = prev.expect("second page must have a previous cursor");
+            let (again, _, _) = engine
+                .list_messages_page("ses_test", Some("user".to_string()), 2, Some(prev))
+                .unwrap();
+            assert_eq!(again, first);
+            let end = next.expect("second page must have a next cursor");
+            let (empty, prev, next) = engine
+                .list_messages_page("ses_test", Some("user".to_string()), 2, Some(end))
+                .unwrap();
+            assert!(empty.is_empty());
+            assert_eq!((prev, next), (None, None));
+        }
+    }
+
+    #[test]
+    fn single_type_filters_match_upstream() {
+        let engine = engine_with_fixture();
+        // DB-only session (memory untouched by the fixture helper).
+        assert!(engine.exists("ses_test"));
+        assert!(!engine.exists("ses_nope"));
+        for (ty, expected) in [
+            ("compaction", vec!["msg_compaction"]),
+            ("idle", vec!["msg_idle"]),
+            ("synthetic", vec!["msg_synthetic"]),
+            ("system", vec!["msg_system"]),
+            ("shell", Vec::new()),
+        ] {
+            let (page, _, _) = engine.list_messages_page("ses_test", Some(ty.to_string()), 50, None).unwrap();
+            assert_eq!(ids(&page), expected, "type={ty}");
+        }
+        let messages = fixture_messages();
+        let (page, _, _) = engine
+            .list_messages_page("ses_test", Some("assistant".to_string()), 1, None)
+            .unwrap();
+        assert_eq!(page, vec![messages[1].clone()]);
+    }
+
+    #[test]
+    fn unknown_types_are_rejected() {
+        let engine = engine_with_fixture();
+        for ty in ["unknown", "tool", "User", ""] {
+            let err = engine.list_messages_page("ses_test", Some(ty.to_string()), 50, None).unwrap_err();
+            assert_eq!(err, MessageListError::InvalidType(ty.to_string()));
+        }
+        for ty in VALID_MESSAGE_TYPES {
+            assert!(engine.list_messages_page("ses_test", Some(ty.to_string()), 50, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn bad_cursors_and_cursor_plus_order_are_rejected() {
+        let engine = engine_with_fixture();
+        for cursor in [
+            String::new(),
+            "!!!not-base64url!!!".to_string(),
+            base64url_encode(br#"{"id":"msg_a","order":"sideways","direction":"next"}"#),
+            base64url_encode(br#"{"id":"ses_1","order":"asc","direction":"next"}"#),
+            base64url_encode(br#"{"id":"msg_a","order":"asc"}"#),
+            base64url_encode(b"not json"),
+        ] {
+            let err = engine.list_messages_page("ses_test", None, 2, Some(cursor.clone())).unwrap_err();
+            assert!(matches!(err, MessageListError::InvalidCursor(_)), "cursor={cursor:?} err={err:?}");
+        }
+        let token = encode_message_cursor("msg_a", MessageOrder::Asc, CursorDirection::Next);
+        let err = engine
+            .list_messages_page_ordered("ses_test", None, 2, Some(MessageOrder::Asc), Some(token))
+            .unwrap_err();
+        assert!(matches!(err, MessageListError::InvalidCursor(_)));
+        // Unknown anchor id: empty page, no cursors (upstream `[]`).
+        let token = encode_message_cursor("msg_nope", MessageOrder::Desc, CursorDirection::Next);
+        let (page, prev, next) = engine.list_messages_page("ses_test", None, 2, Some(token)).unwrap();
+        assert!(page.is_empty());
+        assert_eq!((prev, next), (None, None));
+    }
+
+    #[test]
+    fn cursor_token_matches_upstream_bytes() {
+        // Node: Buffer.from(JSON.stringify({id:"msg_a",order:"asc",direction:"next"})).toString("base64url")
+        let token = encode_message_cursor("msg_a", MessageOrder::Asc, CursorDirection::Next);
+        assert_eq!(token, "eyJpZCI6Im1zZ19hIiwib3JkZXIiOiJhc2MiLCJkaXJlY3Rpb24iOiJuZXh0In0");
+        let decoded = decode_message_cursor(&token).unwrap();
+        assert_eq!(decoded.id, "msg_a");
+        assert_eq!(decoded.order, MessageOrder::Asc);
+        assert_eq!(decoded.direction, CursorDirection::Next);
+    }
+
+    #[test]
+    fn order_parsing_is_exact() {
+        assert_eq!(MessageOrder::from_query("asc"), Ok(MessageOrder::Asc));
+        assert_eq!(MessageOrder::from_query("desc"), Ok(MessageOrder::Desc));
+        assert_eq!(
+            MessageOrder::from_query("ASC"),
+            Err(MessageListError::InvalidOrder("ASC".to_string()))
+        );
+    }
 }

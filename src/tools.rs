@@ -96,6 +96,48 @@ fn bool_arg(args: &Value, key: &str) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
+/// Resolve `workdir` against `cwd` and verify it is an existing directory,
+/// using the upstream shell-tool error strings verbatim:
+/// `Working directory does not exist: {path}` /
+/// `Working directory is not a directory: {path}`, where `{path}` is the
+/// resolved path (relative input is joined onto `cwd`).
+/// An empty `workdir` validates `cwd` itself.
+///
+/// Machine-prefixed paths (`nope:/tmp`) are NOT special-cased here: they
+/// resolve as relative paths under `cwd` and report does-not-exist. HTTP
+/// shell handlers (`POST /api/shell`, `POST /api/session/{id}/shell`) must
+/// detect a machine prefix before calling this and answer
+/// `503 ServiceUnavailableError{service:"shell"}` instead (upstream
+/// `shell-machine-cwd.test.ts`).
+pub fn validate_workdir(cwd: &Path, workdir: &str) -> Result<PathBuf, String> {
+    let effective = resolve(cwd, workdir);
+    if !effective.exists() {
+        return Err(format!("Working directory does not exist: {}", effective.display()));
+    }
+    if !effective.is_dir() {
+        return Err(format!("Working directory is not a directory: {}", effective.display()));
+    }
+    Ok(effective)
+}
+
+/// Extract the `command` string from shell/tool args. `Some` only for a
+/// non-empty string (the same requirement the `bash` tool applies), so
+/// session-shell and global-shell handlers can reuse it for their
+/// `{command, ...}` payloads before validating the working directory with
+/// [`validate_workdir`] / [`shell_workdir_string`].
+pub fn shell_command_string(args: &Value) -> Option<String> {
+    non_empty_str_arg(args, "command").map(|s| s.to_owned())
+}
+
+/// Extract the requested working directory from shell/tool args: the
+/// canonical `workdir` wins, `cwd` is honored as an alias when `workdir`
+/// is absent or empty (upstream tool-input-repair semantics).
+pub fn shell_workdir_string(args: &Value) -> Option<String> {
+    non_empty_str_arg(args, "workdir")
+        .or_else(|| non_empty_str_arg(args, "cwd"))
+        .map(|s| s.to_owned())
+}
+
 /// Truncate at `max` bytes on a char boundary (plain `str::truncate` panics mid-char).
 fn cap_bytes(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -424,23 +466,18 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
         }
         // Upstream names this tool "shell"; accept it as an alias for "bash".
         "bash" | "shell" => {
-            let Some(cmd) = non_empty_str_arg(args, "command") else {
+            let Some(cmd) = shell_command_string(args) else {
                 return "Error: command is required".to_string();
             };
             // Upstream canonical arg is `workdir`; models pass `cwd` instead
             // (upstream tool-input-repair renames it only when `workdir` is
             // absent), so honor `cwd` as an alias and let `workdir` win.
-            let workdir = non_empty_str_arg(args, "workdir").or_else(|| non_empty_str_arg(args, "cwd"));
-            let effective_cwd = match workdir {
-                Some(w) => resolve(cwd, w),
-                None => cwd.to_path_buf(),
+            // With neither key, validate_workdir(cwd, "") checks `cwd` itself.
+            let workdir = shell_workdir_string(args);
+            let effective_cwd = match validate_workdir(cwd, workdir.as_deref().unwrap_or("")) {
+                Ok(p) => p,
+                Err(e) => return e,
             };
-            if !effective_cwd.exists() {
-                return format!("Working directory does not exist: {}", effective_cwd.display());
-            }
-            if !effective_cwd.is_dir() {
-                return format!("Working directory is not a directory: {}", effective_cwd.display());
-            }
             // Timeout is milliseconds upstream (0 = no deadline); tolerate a
             // fractional JSON number by truncating toward zero.
             let timeout_ms = u64_arg(args, "timeout")
@@ -451,7 +488,7 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
                         .map(|f| f as u64)
                 })
                 .unwrap_or(DEFAULT_BASH_TIMEOUT_MS);
-            run_bash(cmd, &effective_cwd, timeout_ms)
+            run_bash(&cmd, &effective_cwd, timeout_ms)
         }
         "list" => {
             let path = resolve(cwd, non_empty_str_arg(args, "path").unwrap_or("."));
@@ -748,6 +785,80 @@ mod tests {
         let out = execute("bash", &json!({"command": "sleep 5", "timeout": 250}), &dir);
         assert!(start.elapsed() < Duration::from_secs(4), "took {:?}: {out}", start.elapsed());
         assert!(out.contains("timeout after 250ms"), "{out}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn validate_workdir_resolves_and_reports_upstream_messages() {
+        let dir = temp_root("validate-workdir");
+        std::fs::create_dir_all(dir.join("sub")).expect("create subdir");
+        write_fixture(&dir, "afile.txt", "x");
+
+        // Relative, absolute, "."-normalized, and empty (= cwd itself) all pass.
+        assert_eq!(validate_workdir(&dir, "sub").expect("relative subdir"), dir.join("sub"));
+        assert_eq!(
+            validate_workdir(&dir, &dir.join("sub").display().to_string()).expect("absolute subdir"),
+            dir.join("sub")
+        );
+        assert_eq!(validate_workdir(&dir, "./sub").expect("dot subdir"), dir.join("sub"));
+        assert_eq!(validate_workdir(&dir, "").expect("empty means cwd"), dir);
+
+        // Exact upstream strings, with the resolved path (not the raw input).
+        assert_eq!(
+            validate_workdir(&dir, "missing").expect_err("missing must fail"),
+            format!("Working directory does not exist: {}", dir.join("missing").display())
+        );
+        assert_eq!(
+            validate_workdir(&dir, "afile.txt").expect_err("file must fail"),
+            format!("Working directory is not a directory: {}", dir.join("afile.txt").display())
+        );
+        // A missing cwd itself is reported the same way (bash with no workdir set).
+        let gone = dir.join("gone");
+        assert_eq!(
+            validate_workdir(&gone, "").expect_err("missing cwd must fail"),
+            format!("Working directory does not exist: {}", gone.display())
+        );
+        // Machine-prefixed cwd is NOT interpreted here (handlers map it to 503
+        // before calling); it resolves under cwd and reports does-not-exist.
+        assert_eq!(
+            validate_workdir(&dir, "nope:/tmp").expect_err("machine prefix must fail locally"),
+            format!("Working directory does not exist: {}", dir.join("nope:/tmp").display())
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn shell_command_and_workdir_strings_extract_for_handlers() {
+        // Command: present non-empty string only.
+        assert_eq!(shell_command_string(&json!({"command": "echo hi"})).as_deref(), Some("echo hi"));
+        assert_eq!(shell_command_string(&json!({})), None);
+        assert_eq!(shell_command_string(&json!({"command": ""})), None);
+        assert_eq!(shell_command_string(&json!({"command": 42})), None);
+        assert_eq!(shell_command_string(&json!("not-an-object")), None);
+
+        // Workdir: canonical `workdir` wins, `cwd` is the alias, empty loses.
+        assert_eq!(shell_workdir_string(&json!({"workdir": "a", "cwd": "b"})).as_deref(), Some("a"));
+        assert_eq!(shell_workdir_string(&json!({"cwd": "b"})).as_deref(), Some("b"));
+        assert_eq!(shell_workdir_string(&json!({"workdir": "", "cwd": "b"})).as_deref(), Some("b"));
+        assert_eq!(shell_workdir_string(&json!({"workdir": 42, "cwd": "b"})).as_deref(), Some("b"));
+        assert_eq!(shell_workdir_string(&json!({})), None);
+        assert_eq!(shell_workdir_string(&json!({"command": "echo hi"})), None);
+
+        // Handler-shaped reuse (session/global shell): extract, then validate.
+        let dir = temp_root("shell-extract");
+        std::fs::create_dir_all(dir.join("sub")).expect("create subdir");
+        let body = json!({"command": "pwd -L", "cwd": "sub"});
+        let command = shell_command_string(&body).expect("command present");
+        let workdir = shell_workdir_string(&body).expect("cwd alias present");
+        assert_eq!(validate_workdir(&dir, &workdir).expect("valid workdir"), dir.join("sub"));
+        assert_eq!(command, "pwd -L");
+
+        let bad = json!({"command": "echo hi", "workdir": "missing"});
+        let workdir = shell_workdir_string(&bad).expect("workdir present");
+        assert_eq!(
+            validate_workdir(&dir, &workdir).expect_err("missing workdir must fail"),
+            format!("Working directory does not exist: {}", dir.join("missing").display())
+        );
         cleanup(&dir);
     }
 }

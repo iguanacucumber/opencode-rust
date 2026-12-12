@@ -442,15 +442,21 @@ fn shell_routes_shapes() {
     let (status, body) = http_get(server.port, &path);
     assert_eq!(status, 200, "GET {path} body: {body}");
     assert_contains(&body, &format!("\"id\":\"{id}\""), "shell get id");
-    assert_contains(&body, "\"status\":\"exited\"", "shell get status stub");
+    // real spawn is async: poll until exited
+    let mut body = body;
+    for _ in 0..30 {
+        if body.contains("\"status\":\"exited\"") { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (_, b) = http_get(server.port, &path);
+        body = b;
+    }
+    assert_contains(&body, "\"status\":\"exited\"", "shell get status");
     assert_contains(&body, &format!("\"cwd\":\"{dir}\""), "shell get cwd stub");
 
     let output_path = format!("/api/shell/{id}/output");
     let (status, body) = http_get(server.port, &output_path);
     assert_eq!(status, 200, "GET {output_path} body: {body}");
-    assert_contains(&body, "\"output\":\"\"", "shell output stub text");
-    assert_contains(&body, "\"cursor\":0", "shell output cursor");
-    assert_contains(&body, "\"size\":0", "shell output size");
+    assert_contains(&body, "hi", "shell output contains command output");
     assert_contains(&body, "\"truncated\":false", "shell output truncated flag");
 
     let (status, body) = http_delete(server.port, &path);
