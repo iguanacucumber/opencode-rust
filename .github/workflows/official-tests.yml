@@ -1,0 +1,60 @@
+name: Official test suite
+
+# Runs the upstream-derived official suites (tests/official_*.rs) and keeps
+# the pass-rate section of README.md up to date. That section is the only
+# status surface this workflow maintains.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: official-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  official:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run official suites and update README pass rate
+        id: run
+        continue-on-error: true
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          chmod +x scripts/official-pass-rate.sh
+          ./scripts/official-pass-rate.sh
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Commit updated pass rate to README
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.run.outputs.exit_code != ''
+        run: |
+          if git diff --quiet -- README.md; then
+            echo "README pass rate unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "docs: update official test suite pass rate [skip ci]"
+          git push
+
+      - name: Fail if any official test failed
+        if: steps.run.outputs.exit_code != '0'
+        run: |
+          echo "Official test suites failed (see log above). README pass rate was still updated when on main."
+          exit 1

@@ -316,40 +316,108 @@ fn skill_body(text: &str) -> String {
     text.to_string()
 }
 
-/// Scan one skills directory for `*/SKILL.md` entries, sorted by path.
-/// `id` is the skill directory name; `name`/`description` come from
-/// frontmatter (`name` falls back to `id`), `path` is the `SKILL.md` file,
-/// and `content` is the markdown body after the frontmatter.
-fn scan_skill_files(dir: &Path) -> Vec<Value> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// Directory names never descended into while scanning a skills root,
+/// matching upstream `FSUtil.ignoredDirectories` (dot-directories are
+/// skipped as well).
+const IGNORED_SKILL_DIRS: &[&str] = &["node_modules", ".git", ".venv", "venv", "__pycache__"];
+
+/// `$HOME` when set and non-empty.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// Build one skill entry from its markdown `file` under scan `root`.
+/// A loose `*.md` file directly in `root` takes the file stem as its id;
+/// otherwise the id is the skill directory name (so `root/SKILL.md` takes
+/// the root's own name). `name`/`description` come from frontmatter
+/// (`name` falls back to `id`), `path` is the file, and `content` is the
+/// markdown body after the frontmatter.
+fn skill_value(root: &Path, file: &Path) -> Option<Value> {
+    let file_name = file.file_name()?.to_str()?;
+    let parent = file.parent()?;
+    let id = if file_name != "SKILL.md" && parent == root {
+        file.file_stem()?.to_str()?.to_string()
+    } else {
+        parent.file_name()?.to_str()?.to_string()
     };
-    let mut skill_dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
-    skill_dirs.sort();
-    skill_dirs
-        .iter()
-        .filter_map(|skill_dir| {
-            let id = skill_dir.file_name()?.to_str()?.to_string();
-            if id.is_empty() {
-                return None;
+    if id.is_empty() {
+        return None;
+    }
+    let text = std::fs::read_to_string(file).ok()?;
+    let fm = parse_frontmatter(&text);
+    let name = frontmatter_value(&fm, "name")
+        .filter(|name| !name.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| id.clone());
+    let description = frontmatter_value(&fm, "description").unwrap_or_default().to_string();
+    Some(json!({
+        "id": id,
+        "name": name,
+        "description": description,
+        "path": file.display().to_string(),
+        "content": skill_body(&text)
+    }))
+}
+
+/// Scan one skills root, sorted by path, following upstream `SkillScan`:
+/// breadth-first to depth 6, dot-entries and ignored directories skipped,
+/// a directory containing `SKILL.md` is a skill and is not descended into,
+/// and loose `*.md` files directly in the root are skills too.
+fn scan_skill_files(dir: &Path) -> Vec<Value> {
+    const MAX_DEPTH: usize = 6;
+    let mut out: Vec<Value> = Vec::new();
+    let mut queue: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut head = 0;
+    while head < queue.len() {
+        let (current, depth) = queue[head].clone();
+        head += 1;
+        let Ok(entries) = std::fs::read_dir(current) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| !name.starts_with('.'))
+            })
+            .collect();
+        children.sort();
+        let manifest = children
+            .iter()
+            .find(|path| path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") && path.is_file());
+        if let Some(manifest) = manifest {
+            out.extend(skill_value(dir, manifest));
+            continue;
+        }
+        if depth == 0 {
+            for child in &children {
+                let is_md = child
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".md"));
+                if is_md && child.is_file() {
+                    if let Some(skill) = skill_value(dir, child) {
+                        out.push(skill);
+                    }
+                }
             }
-            let file = skill_dir.join("SKILL.md");
-            let text = std::fs::read_to_string(&file).ok()?;
-            let fm = parse_frontmatter(&text);
-            let name = frontmatter_value(&fm, "name")
-                .filter(|name| !name.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| id.clone());
-            let description = frontmatter_value(&fm, "description").unwrap_or_default().to_string();
-            Some(json!({
-                "id": id,
-                "name": name,
-                "description": description,
-                "path": file.display().to_string(),
-                "content": skill_body(&text)
-            }))
-        })
-        .collect()
+        }
+        if depth < MAX_DEPTH {
+            for child in children {
+                let ignored = child
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| IGNORED_SKILL_DIRS.contains(&name));
+                if !ignored && child.is_dir() {
+                    queue.push((child, depth + 1));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.get("path").and_then(Value::as_str).cmp(&b.get("path").and_then(Value::as_str)));
+    out
 }
 
 fn upsert_skill(skills: &mut Vec<Value>, skill: Value) {
@@ -376,15 +444,205 @@ fn discover_skills_in(roots: &[PathBuf]) -> Vec<Value> {
     skills
 }
 
-/// Discover skills from `$XDG_CONFIG_HOME/opencode/skills/*/SKILL.md`
-/// (usually `~/.config/opencode/skills/*/SKILL.md`) and then
-/// `<directory>/.opencode/skills/*/SKILL.md` (same-id entries replace
-/// earlier ones).
+/// `skills` entries from the merged config: a string or a list of strings.
+/// `http(s)://` URL entries are skipped (upstream downloads a skill index
+/// for those; not implemented here).
+fn config_skill_entries(directory: &str) -> Vec<String> {
+    let entries = match load(directory).raw.get("skills") {
+        Some(Value::String(entry)) => vec![entry.clone()],
+        Some(Value::Array(entries)) => entries.iter().filter_map(Value::as_str).map(ToString::to_string).collect(),
+        _ => Vec::new(),
+    };
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let lower = entry.to_ascii_lowercase();
+            !lower.starts_with("http://") && !lower.starts_with("https://")
+        })
+        .collect()
+}
+
+/// Resolve a `skills` entry: `~/...` under `$HOME`, absolute as-is,
+/// otherwise relative to `directory`.
+fn resolve_skill_entry(directory: &str, entry: &str) -> PathBuf {
+    if entry == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = entry.strip_prefix("~/") {
+        if let Some(home) = home_dir() {
+            return home.join(rest);
+        }
+    }
+    let path = Path::new(entry);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(directory).join(path)
+    }
+}
+
+/// Scan one resolved `skills` entry target into `skills` (later targets
+/// replace same-id entries): a loose `*.md`/`SKILL.md` file is one skill,
+/// a directory holding `SKILL.md` is one skill, and any other directory
+/// is a skills root scanned by [`scan_skill_files`].
+fn scan_skill_target(target: &Path, skills: &mut Vec<Value>) {
+    if target.is_file() {
+        let is_md = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".md"));
+        if is_md {
+            if let Some(skill) = target.parent().and_then(|parent| skill_value(parent, target)) {
+                upsert_skill(skills, skill);
+            }
+        }
+    } else if target.is_dir() {
+        let manifest = target.join("SKILL.md");
+        if manifest.is_file() {
+            if let Some(skill) = skill_value(target, &manifest) {
+                upsert_skill(skills, skill);
+            }
+        } else {
+            for skill in scan_skill_files(target) {
+                upsert_skill(skills, skill);
+            }
+        }
+    }
+}
+
+/// Scan one `skills` config entry (path or `*`/`?` glob, relative entries
+/// resolved against `directory`; `~/` expanded) into `skills`.
+fn scan_config_skill_entry(directory: &str, entry: &str, skills: &mut Vec<Value>) {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return;
+    }
+    if entry.contains('*') || entry.contains('?') {
+        let mut targets = match (entry.strip_prefix("~/"), home_dir()) {
+            (Some(rest), Some(home)) => {
+                let absolute = home.join(rest).to_string_lossy().into_owned();
+                expand_glob_any(Path::new("/"), &absolute)
+            }
+            _ => expand_glob_any(Path::new(directory), entry),
+        };
+        targets.dedup();
+        for target in targets {
+            scan_skill_target(&target, skills);
+        }
+    } else {
+        scan_skill_target(&resolve_skill_entry(directory, entry), skills);
+    }
+}
+
+/// Discover skills, in ascending precedence (same-id entries replace
+/// earlier ones, matching upstream source order):
+/// `$XDG_CONFIG_HOME/opencode/{skill,skills}` (usually
+/// `~/.config/opencode/...`), then `<directory>/.opencode/{skill,skills}`,
+/// then each `skills` entry from the merged config at `directory`
+/// (paths/globs, relative to `directory` unless absolute or `~/...`).
 pub fn discover_skills(directory: &str) -> Vec<Value> {
-    discover_skills_in(&[
-        config_home().join("opencode").join("skills"),
-        Path::new(directory).join(".opencode").join("skills"),
-    ])
+    let mut skills = Vec::new();
+    let global = config_home().join("opencode");
+    let project = Path::new(directory).join(".opencode");
+    for root in [
+        global.join("skill"),
+        global.join("skills"),
+        project.join("skill"),
+        project.join("skills"),
+    ] {
+        for skill in scan_skill_files(&root) {
+            upsert_skill(&mut skills, skill);
+        }
+    }
+    for entry in config_skill_entries(directory) {
+        scan_config_skill_entry(directory, &entry, &mut skills);
+    }
+    skills
+}
+
+/// One path segment is safe for a skill id or a skill-relative file path
+/// when it is non-empty, not `.`/`..`, and carries no separators
+/// (upstream `isSafeSegment`).
+fn is_safe_skill_segment(segment: &str) -> bool {
+    !segment.is_empty() && segment != "." && segment != ".." && !segment.contains('/') && !segment.contains('\\') && !segment.contains('\0')
+}
+
+/// Percent-decode one path segment (`%XX` bytes; `+` stays literal).
+/// `None` on malformed escapes or non-UTF-8 results.
+fn percent_decode_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = segment.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Validate and decode a skill-relative path into segments, rejecting
+/// absolute paths, empty/`.`/`..` segments, separators smuggled through
+/// percent-encoding, backslashes, `?`/`#`, and malformed escapes
+/// (upstream `isSafeRelativePath`).
+fn safe_skill_segments(rel: &str) -> Option<Vec<String>> {
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') || rel.contains('?') || rel.contains('#') || rel.starts_with('/') {
+        return None;
+    }
+    let mut out = Vec::new();
+    for raw in rel.split('/') {
+        let decoded = percent_decode_segment(raw)?;
+        if !is_safe_skill_segment(&decoded) || decoded.contains('?') || decoded.contains('#') {
+            return None;
+        }
+        out.push(decoded);
+    }
+    Some(out)
+}
+
+/// Read one file of skill `id` discovered under `directory` (see
+/// [`discover_skills`]). `rel` is the path relative to the skill's own
+/// directory, still percent-encoded or already decoded (each segment is
+/// decoded once here). `SKILL.md` returns the markdown body without
+/// frontmatter; any other file returns its raw bytes. Returns the
+/// resolved file path and its bytes, or `None` when the id is unsafe or
+/// unknown, `rel` is unsafe, or the file is missing or escapes the skill
+/// directory (canonicalized, so symlinked escapes are refused).
+/// Callers distinguishing an unknown skill from a missing file should
+/// check `id` against [`discover_skills`] first (and validate `rel`
+/// decoding before that, mirroring upstream handler order).
+pub fn skill_file(directory: &str, id: &str, rel: &str) -> Option<(PathBuf, Vec<u8>)> {
+    let id = percent_decode_segment(id)?;
+    if !is_safe_skill_segment(&id) {
+        return None;
+    }
+    let segments = safe_skill_segments(rel)?;
+    let skill = discover_skills(directory)
+        .into_iter()
+        .find(|existing| existing.get("id").and_then(Value::as_str) == Some(id.as_str()))?;
+    let skill_path = PathBuf::from(skill.get("path")?.as_str()?);
+    if segments.len() == 1 && segments[0] == "SKILL.md" {
+        let content = skill.get("content")?.as_str()?;
+        return Some((skill_path, content.as_bytes().to_vec()));
+    }
+    let skill_dir = skill_path.parent()?.to_path_buf();
+    let mut target = skill_dir.clone();
+    for segment in &segments {
+        target.push(segment);
+    }
+    let canon_dir = std::fs::canonicalize(&skill_dir).ok()?;
+    let canon_target = std::fs::canonicalize(&target).ok()?;
+    if !canon_target.starts_with(&canon_dir) || !canon_target.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(&canon_target).ok()?;
+    Some((canon_target, bytes))
 }
 
 /// Ancestors of `directory`, from the root down to `directory` itself.
@@ -475,6 +733,14 @@ fn collect_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Expand a simple glob pattern (`*`, `?` per segment, `**` for any depth)
 /// against existing files, relative to `base` unless the pattern is absolute.
 fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
+    let mut paths = expand_glob_any(base, pattern);
+    paths.retain(|path| path.is_file());
+    paths
+}
+
+/// Like [`expand_glob`], but keeps matching directories as well as files
+/// (literal segments are kept even when they do not exist yet).
+fn expand_glob_any(base: &Path, pattern: &str) -> Vec<PathBuf> {
     let (mut current, rest) = match pattern.strip_prefix('/') {
         Some(stripped) => (vec![PathBuf::from("/")], stripped),
         None => (vec![base.to_path_buf()], pattern),
@@ -511,7 +777,6 @@ fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
             break;
         }
     }
-    current.retain(|path| path.is_file());
     current
 }
 
@@ -646,6 +911,130 @@ mod tests {
         assert_eq!(skills[0]["description"], json!("project"));
         assert_eq!(skills[0]["content"], json!("project body\n"));
         assert!(discover_skills_in(&[global.join("missing")]).is_empty());
+    }
+
+    fn write_at(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn skill_by_id<'a>(skills: &'a [Value], id: &str) -> Option<&'a Value> {
+        skills.iter().find(|skill| skill["id"] == json!(id))
+    }
+
+    #[test]
+    fn discover_skills_reads_absolute_config_entries() {
+        // Mirrors upstream skill.test.ts: opencode.json `skills: [<abs dir>]`
+        // whose root holds `demo/SKILL.md`.
+        let project = temp_skills_root("cfgabs-project");
+        let root = temp_skills_root("cfgabs-root");
+        write_skill(&root, "demo", "---\nname: demo\ndescription: Demo skill\n---\nbody\n");
+        let config = json!({ "skills": [root.display().to_string()] }).to_string();
+        write_at(&project.join("opencode.json"), &config);
+        let skills = discover_skills(&project.display().to_string());
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&root);
+        let demo = skill_by_id(&skills, "demo").unwrap_or_else(|| panic!("skills: {skills:?}"));
+        assert_eq!(demo["name"], json!("demo"));
+        assert_eq!(demo["description"], json!("Demo skill"));
+        assert_eq!(demo["content"], json!("body\n"));
+    }
+
+    #[test]
+    fn discover_skills_reads_relative_glob_and_file_config_entries() {
+        let project = temp_skills_root("cfgrel");
+        write_skill(
+            &project.join("extra"),
+            "demo",
+            "---\nname: Config Demo\ndescription: demo\n---\ndemo body\n",
+        );
+        write_skill(
+            &project.join("vendor"),
+            "alpha",
+            "---\nname: alpha\ndescription: a\n---\nalpha body\n",
+        );
+        write_at(&project.join("vendor/beta.md"), "---\nname: beta\ndescription: b\n---\nbeta body\n");
+        write_skill(
+            &project.join("deep/nested"),
+            "nestedskill",
+            "---\nname: nested\ndescription: n\n---\nnested body\n",
+        );
+        write_skill(&project, "single", "---\nname: single\ndescription: s\n---\nsingle body\n");
+        write_at(
+            &project.join("direct/gamma.md"),
+            "---\nname: gamma\ndescription: g\n---\ngamma body\n",
+        );
+        write_at(
+            &project.join("opencode.json"),
+            r#"{"skills":["extra","vendor/*","deep","single","direct/gamma.md","https://example.test/skills","missing"]}"#,
+        );
+        let skills = discover_skills(&project.display().to_string());
+        let _ = std::fs::remove_dir_all(&project);
+        let demo = skill_by_id(&skills, "demo").unwrap_or_else(|| panic!("skills: {skills:?}"));
+        assert_eq!(demo["name"], json!("Config Demo"));
+        assert!(skill_by_id(&skills, "alpha").is_some(), "skills: {skills:?}");
+        assert!(skill_by_id(&skills, "beta").is_some(), "skills: {skills:?}");
+        assert!(skill_by_id(&skills, "nestedskill").is_some(), "skills: {skills:?}");
+        assert!(skill_by_id(&skills, "single").is_some(), "skills: {skills:?}");
+        assert!(skill_by_id(&skills, "gamma").is_some(), "skills: {skills:?}");
+    }
+
+    #[test]
+    fn discover_skills_finds_loose_md_and_nested_skills_in_root_scan() {
+        let root = temp_skills_root("scan");
+        write_at(&root.join("loose.md"), "---\nname: loose\ndescription: l\n---\nloose body\n");
+        write_skill(&root.join("group"), "deep", "---\nname: deep\ndescription: d\n---\ndeep body\n");
+        write_skill(
+            &root.join("group/deep"),
+            "inner",
+            "---\nname: inner\ndescription: i\n---\ninner body\n",
+        );
+        let skills = discover_skills_in(&[root.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(skill_by_id(&skills, "loose").is_some(), "skills: {skills:?}");
+        assert!(skill_by_id(&skills, "deep").is_some(), "skills: {skills:?}");
+        // A directory holding SKILL.md is not descended into.
+        assert!(skill_by_id(&skills, "inner").is_none(), "skills: {skills:?}");
+    }
+
+    #[test]
+    fn skill_file_serves_manifest_body_and_confined_files() {
+        let project = temp_skills_root("file");
+        let demo = project.join(".opencode/skills/demo");
+        write_at(&demo.join("SKILL.md"), "---\nname: demo\ndescription: Demo skill\n---\nbody\n");
+        write_at(&demo.join("references/guide.md"), "guide bytes\n");
+        write_at(&project.join("secret.txt"), "secret\n");
+        let directory = project.display().to_string();
+
+        let (path, bytes) = skill_file(&directory, "demo", "SKILL.md").expect("SKILL.md");
+        assert!(path.to_string_lossy().ends_with("demo/SKILL.md"), "path: {path:?}");
+        assert_eq!(bytes, b"body\n");
+
+        let (path, bytes) = skill_file(&directory, "demo", "references/guide.md").expect("guide");
+        assert!(path.to_string_lossy().ends_with("references/guide.md"), "path: {path:?}");
+        assert_eq!(bytes, b"guide bytes\n");
+        // Percent-encoded segment decodes to the same confined file.
+        assert_eq!(
+            skill_file(&directory, "demo", "references/g%75ide.md").map(|(_, bytes)| bytes),
+            Some(b"guide bytes\n".to_vec())
+        );
+
+        for rel in [
+            "other.md",
+            "..%2Fsecret.txt",
+            "../secret.txt",
+            "references/../../secret.txt",
+            "%ZZ",
+            "",
+            "/etc/passwd",
+            "references/%2e%2e/secret.txt",
+            "references\\guide.md",
+        ] {
+            assert!(skill_file(&directory, "demo", rel).is_none(), "rel: {rel}");
+        }
+        assert!(skill_file(&directory, "missing", "SKILL.md").is_none());
+        assert!(skill_file(&directory, "../demo", "SKILL.md").is_none());
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]

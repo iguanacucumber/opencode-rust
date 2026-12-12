@@ -129,6 +129,308 @@ pub fn normalize_model_types(values: &[String]) -> Vec<String> {
     out
 }
 
+/// Zero-valued `UsageLimits.Meter` (`percent`/`limited`/`resetsAt`).
+fn zero_meter() -> Value {
+    serde_json::json!({"percent": 0, "limited": false, "resetsAt": 0})
+}
+
+/// Minimal valid `UsageLimits.Info` with no usage data: an empty
+/// workspace and no Console budgets, and no `go` meters (the schema
+/// requires only `workspace` + `budgets`; `go` is optional). Used when
+/// the Go usage payload is absent or malformed.
+#[must_use]
+pub fn empty_usage_limits() -> Value {
+    serde_json::json!({
+        "workspace": {"id": "", "usageURL": ""},
+        "budgets": []
+    })
+}
+
+/// Number value without a trailing `.0` for whole values, so a Go
+/// `percent: 42` round-trips as `42`, not `42.0`.
+fn json_number(value: f64) -> Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+        serde_json::json!(value as i64)
+    } else {
+        serde_json::json!(value)
+    }
+}
+
+fn parse_fixed(text: &str, range: std::ops::Range<usize>) -> Option<i64> {
+    text.get(range)?.parse().ok()
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parse an ISO-8601 timestamp (`YYYY-MM-DD[THH:MM[:SS[.frac]]][Z|±HH[:MM]]`,
+/// date-only = midnight UTC, missing zone = UTC) to epoch milliseconds.
+fn iso8601_to_epoch_ms(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year = parse_fixed(text, 0..4)?;
+    let month = parse_fixed(text, 5..7)?;
+    let day = parse_fixed(text, 8..10)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if bytes.len() == 10 {
+        return Some(days * 86_400_000);
+    }
+    if !matches!(bytes[10], b'T' | b't' | b' ') || bytes.len() < 16 || bytes[13] != b':' {
+        return None;
+    }
+    let hour = parse_fixed(text, 11..13)?;
+    let minute = parse_fixed(text, 14..16)?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    let mut pos = 16usize;
+    let mut second = 0i64;
+    let mut frac_ms = 0i64;
+    if bytes.get(pos) == Some(&b':') {
+        second = parse_fixed(text, 17..19)?;
+        if second > 60 {
+            return None;
+        }
+        pos = 19;
+        if matches!(bytes.get(pos), Some(b'.' | b',')) {
+            let start = pos + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end == start {
+                return None;
+            }
+            let frac = &text[start..end];
+            let millis = format!("{:0<3}", &frac[..frac.len().min(3)]);
+            frac_ms = millis.parse().ok()?;
+            pos = end;
+        }
+    }
+    let mut offset_secs = 0i64;
+    if pos < bytes.len() {
+        match bytes[pos] {
+            b'Z' | b'z' => {
+                if pos + 1 != bytes.len() {
+                    return None;
+                }
+            }
+            b'+' | b'-' => {
+                let sign = if bytes[pos] == b'-' { -1 } else { 1 };
+                let offset_hour = parse_fixed(text, pos + 1..pos + 3)?;
+                let mut idx = pos + 3;
+                let mut offset_minute = 0i64;
+                if bytes.get(idx) == Some(&b':') {
+                    idx += 1;
+                }
+                if idx < bytes.len() {
+                    offset_minute = parse_fixed(text, idx..idx + 2)?;
+                    idx += 2;
+                }
+                if idx != bytes.len() || offset_hour > 23 || offset_minute > 59 {
+                    return None;
+                }
+                offset_secs = sign * (offset_hour * 3_600 + offset_minute * 60);
+            }
+            _ => return None,
+        }
+    }
+    Some(((days * 86_400 + hour * 3_600 + minute * 60 + second - offset_secs) * 1_000) + frac_ms)
+}
+
+/// Epoch timestamp to epoch milliseconds: values below `1e10` are read
+/// as epoch seconds (2026 ≈ 1.8e9), larger ones as already-milliseconds
+/// (2026 ≈ 1.8e12). Non-positive/non-finite values become `0`.
+fn epoch_number_to_ms(value: f64) -> i64 {
+    if !value.is_finite() || value <= 0.0 {
+        0
+    } else if value < 10_000_000_000.0 {
+        (value * 1_000.0).round() as i64
+    } else {
+        value.round() as i64
+    }
+}
+
+fn resets_at_ms(value: &Value) -> i64 {
+    match value {
+        Value::Number(number) => number.as_f64().map_or(0, epoch_number_to_ms),
+        Value::String(text) => text
+            .trim()
+            .parse::<f64>()
+            .map_or_else(|_| iso8601_to_epoch_ms(text).unwrap_or(0), epoch_number_to_ms),
+        _ => 0,
+    }
+}
+
+fn meter_percent(meter: &Value) -> f64 {
+    for key in ["percent", "percentage", "usedPercent", "utilization"] {
+        let parsed = match meter.get(key) {
+            Some(Value::Number(number)) => number.as_f64(),
+            Some(Value::String(text)) => text.trim().parse().ok(),
+            _ => None,
+        };
+        if let Some(percent) = parsed.filter(|percent| percent.is_finite()) {
+            return percent.clamp(0.0, 100.0);
+        }
+    }
+    0.0
+}
+
+fn meter_limited(meter: &Value, percent: f64) -> bool {
+    if let Some(limited) = meter.get("limited").and_then(Value::as_bool) {
+        return limited;
+    }
+    if let Some(status) = meter.get("status").and_then(Value::as_str) {
+        let status = status.trim().to_ascii_lowercase();
+        if matches!(status.as_str(), "ok" | "available" | "active") {
+            return false;
+        }
+        if status.contains("limit") || matches!(status.as_str(), "exceeded" | "blocked" | "denied") {
+            return true;
+        }
+    }
+    percent >= 100.0
+}
+
+/// One Go window (`{status, percent, resetsAt}`) as a `UsageLimits.Meter`
+/// (`{percent, limited, resetsAt}`); missing/non-object windows are zero
+/// meters. `resetsAt` accepts the Go ISO-8601 string, an epoch-ms/seconds
+/// number, or a numeric string.
+fn meter_from_go(raw: Option<&Value>) -> Value {
+    let Some(meter) = raw.filter(|value| value.is_object()) else {
+        return zero_meter();
+    };
+    let percent = meter_percent(meter);
+    serde_json::json!({
+        "percent": json_number(percent),
+        "limited": meter_limited(meter, percent),
+        "resetsAt": meter.get("resetsAt").map_or(0, resets_at_ms)
+    })
+}
+
+fn workspace_from_go(top: &Value, usage: &Value) -> Value {
+    let mut id = String::new();
+    let mut name: Option<String> = None;
+    let mut usage_url = String::new();
+    for source in [top, usage] {
+        if id.is_empty() {
+            id = source
+                .get("workspace")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    source
+                        .get("workspace")
+                        .and_then(|workspace| workspace.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .or_else(|| {
+                    ["workspaceID", "workspaceId", "orgID", "orgId"].iter().find_map(|key| {
+                        source
+                            .get(*key)
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+                })
+                .unwrap_or_default();
+        }
+        if name.is_none() {
+            name = source
+                .get("workspace")
+                .and_then(|workspace| workspace.get("name"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        if usage_url.is_empty() {
+            usage_url = source
+                .get("workspace")
+                .and_then(|workspace| workspace.get("usageURL").or_else(|| workspace.get("usageUrl")))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_default();
+        }
+    }
+    let mut workspace = serde_json::Map::new();
+    workspace.insert("id".to_owned(), Value::String(id));
+    if let Some(name) = name {
+        workspace.insert("name".to_owned(), Value::String(name));
+    }
+    workspace.insert("usageURL".to_owned(), Value::String(usage_url));
+    Value::Object(workspace)
+}
+
+/// Map a Go `GET /v1/usage` response to upstream `UsageLimits.Info`.
+///
+/// Go shape (bearer-key endpoint): `{"usage": {"rolling": {...},
+/// "weekly": {...}, "monthly": {...}}}` where each window carries
+/// `status` (`"ok"`/`"rate-limited"`), `percent` (used, 0–100) and
+/// `resetsAt` (ISO-8601 string). The bare `{rolling, weekly, monthly}`
+/// object is also accepted. Mapping:
+///
+/// - `usage.<window>` → `go.<window>` `UsageLimits.Meter`: `percent`
+///   clamped to 0–100, `limited` from an explicit bool, else `status`
+///   (`"ok"` → false, any `*limit*`/`exceeded`/`blocked`/`denied` →
+///   true), else `percent >= 100`; `resetsAt` converted to epoch ms.
+///   Missing/non-object windows become zero meters (the schema
+///   requires all three).
+/// - `workspace`: preserved from a `workspace` object/`workspaceID`
+///   when present, else `{"id": "", "usageURL": ""}` — the bearer
+///   usage endpoint carries no Console workspace identity.
+/// - `budgets`: always `[]` — Console budgets need the signed-in
+///   Console workspace, which this payload does not carry.
+///
+/// Absent/malformed `usage` yields [`empty_usage_limits`].
+#[must_use]
+pub fn usage_limits_from_go(v: &Value) -> Value {
+    let windows = ["rolling", "weekly", "monthly"];
+    let usage = if let Some(usage) = v.get("usage").filter(|value| value.is_object()) {
+        Some(usage)
+    } else if let Some(usage) = v.get("data").and_then(|data| data.get("usage")).filter(|value| value.is_object()) {
+        Some(usage)
+    } else if windows.iter().any(|key| v.get(*key).is_some()) {
+        Some(v)
+    } else {
+        None
+    };
+    let Some(usage) = usage else {
+        return empty_usage_limits();
+    };
+    let meters = usage
+        .get("meters")
+        .filter(|value| value.is_object())
+        .filter(|value| windows.iter().any(|key| value.get(*key).is_some()))
+        .unwrap_or(usage);
+    serde_json::json!({
+        "workspace": workspace_from_go(v, usage),
+        "go": {
+            "rolling": meter_from_go(meters.get("rolling")),
+            "weekly": meter_from_go(meters.get("weekly")),
+            "monthly": meter_from_go(meters.get("monthly"))
+        },
+        "budgets": []
+    })
+}
+
 pub fn build_registry() -> Registry {
     let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
     // env-presence decides live providers; always register so /api/model lists them
@@ -379,5 +681,94 @@ mod tests {
 
         assert_eq!(registry.filtered_models(&[]).len(), registry.models.len());
         assert_eq!(registry.filtered_models(&[" ".into()]).len(), registry.models.len());
+    }
+
+    /// Production shape of `GET /v1/usage` (bearer Go key): wrappers
+    /// report `percent` used, `status` ok/rate-limited and an ISO-8601
+    /// `resetsAt` per window.
+    fn go_usage_fixture() -> Value {
+        json!({
+            "usage": {
+                "rolling": {"status": "ok", "percent": 42, "resetsAt": "2026-09-02T15:00:00Z"},
+                "weekly": {"status": "ok", "percent": 61, "resetsAt": "2026-09-07T00:00:00Z"},
+                "monthly": {"status": "rate-limited", "percent": 100, "resetsAt": "2026-09-30T00:00:00Z"}
+            }
+        })
+    }
+
+    #[test]
+    fn usage_limits_from_go_maps_go_windows_to_meters() {
+        // 2026-09-02T15:00:00Z / 09-07 / 09-30 as epoch ms.
+        assert_eq!(
+            usage_limits_from_go(&go_usage_fixture()),
+            json!({
+                "workspace": {"id": "", "usageURL": ""},
+                "go": {
+                    "rolling": {"percent": 42, "limited": false, "resetsAt": 1_788_361_200_000_i64},
+                    "weekly": {"percent": 61, "limited": false, "resetsAt": 1_788_739_200_000_i64},
+                    "monthly": {"percent": 100, "limited": true, "resetsAt": 1_790_726_400_000_i64}
+                },
+                "budgets": []
+            })
+        );
+    }
+
+    #[test]
+    fn empty_usage_limits_is_minimal_valid_info() {
+        assert_eq!(
+            empty_usage_limits(),
+            json!({"workspace": {"id": "", "usageURL": ""}, "budgets": []})
+        );
+        for malformed in [Value::Null, json!([]), json!({}), json!({"usage": null}), json!({"usage": "x"})] {
+            assert_eq!(usage_limits_from_go(&malformed), empty_usage_limits(), "input: {malformed}");
+        }
+    }
+
+    #[test]
+    fn usage_limits_from_go_fills_missing_windows_and_numeric_resets() {
+        let limits = usage_limits_from_go(&json!({
+            "usage": {
+                "rolling": {"percent": 9.5, "resetsAt": 1_788_361_200_000_i64},
+                "weekly": {"status": "ok", "percent": 12, "resetsAt": "2026-09-02T17:00:00.810+02:00"}
+                // monthly absent
+            }
+        }));
+        assert_eq!(
+            limits["go"]["rolling"],
+            json!({"percent": 9.5, "limited": false, "resetsAt": 1_788_361_200_000_i64})
+        );
+        // 17:00+02:00 == 15:00Z, plus 810ms fraction.
+        assert_eq!(
+            limits["go"]["weekly"],
+            json!({"percent": 12, "limited": false, "resetsAt": 1_788_361_200_810_i64})
+        );
+        assert_eq!(limits["go"]["monthly"], json!({"percent": 0, "limited": false, "resetsAt": 0}));
+
+        // Epoch-seconds resetsAt scales to ms; percent 100 with no
+        // status/bool means limited.
+        let limits = usage_limits_from_go(&json!({"usage": {"monthly": {"percent": 100, "resetsAt": 1_790_726_400}}}));
+        assert_eq!(
+            limits["go"]["monthly"],
+            json!({"percent": 100, "limited": true, "resetsAt": 1_790_726_400_000_i64})
+        );
+    }
+
+    #[test]
+    fn usage_limits_from_go_clamps_and_tolerates_odd_fields() {
+        let limits = usage_limits_from_go(&json!({
+            "workspace": {"id": "wrk_1", "name": "Team", "usageURL": "https://example.test/usage", "extra": 1},
+            "rolling": {"percent": "120", "resetsAt": "not-a-date"},
+            "weekly": {"percent": -5, "resetsAt": null},
+            "monthly": {"status": "rate-limited", "limited": false, "percent": 50}
+        }));
+        assert_eq!(
+            limits["workspace"],
+            json!({"id": "wrk_1", "name": "Team", "usageURL": "https://example.test/usage"})
+        );
+        assert_eq!(limits["go"]["rolling"], json!({"percent": 100, "limited": true, "resetsAt": 0}));
+        assert_eq!(limits["go"]["weekly"], json!({"percent": 0, "limited": false, "resetsAt": 0}));
+        // Explicit `limited` wins over `status`.
+        assert_eq!(limits["go"]["monthly"], json!({"percent": 50, "limited": false, "resetsAt": 0}));
+        assert_eq!(limits["budgets"], json!([]));
     }
 }

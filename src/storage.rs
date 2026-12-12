@@ -31,19 +31,427 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let created: i64 = row.get::<_, Option<i64>>(8)?.unwrap_or(0);
     let updated: i64 = row.get::<_, Option<i64>>(9)?.unwrap_or(0);
     let parent_id: Option<String> = row.get(10)?;
-    let parse = |i: usize| -> Option<Value> { row.get::<_, Option<String>>(i).ok().flatten().and_then(|m| serde_json::from_str::<Value>(&m).ok()) };
+    let parse = |i: usize| -> Option<Value> {
+        row.get::<_, Option<String>>(i)
+            .ok()
+            .flatten()
+            .and_then(|m| serde_json::from_str::<Value>(&m).ok())
+    };
     let time_archived: Option<i64> = row.get(14)?;
     let mut v = serde_json::json!({
-        "id": id, "projectID": project_id, "directory": directory, "agent": agent,
+        "id": id, "projectID": project_id.unwrap_or_else(|| "global".to_string()), "directory": directory, "agent": agent,
         "model": model, "title": title, "cost": cost, "tokens": tokens,
         "time": {"created": created, "updated": updated}
     });
-    if let Some(pid) = parent_id { v["parentID"] = Value::String(pid); }
-    if let Some(loc) = parse(11) { v["location"] = loc; }
-    if let Some(md) = parse(12) { v["metadata"] = md; }
-    if let Some(perms) = parse(13) { v["permissions"] = perms; }
-    if let Some(ta) = time_archived { v["time"]["archived"] = Value::from(ta); }
+    if let Some(pid) = parent_id {
+        v["parentID"] = Value::String(pid);
+    }
+    if let Some(loc) = parse(11) {
+        v["location"] = loc;
+    } else if let Some(dir) = directory.as_ref() {
+        // Upstream `Session.Info.location` is required; rows predating the
+        // location column still carry `directory`.
+        v["location"] = serde_json::json!({"directory": dir});
+    }
+    if let Some(md) = parse(12) {
+        v["metadata"] = md;
+    }
+    if let Some(perms) = parse(13) {
+        v["permissions"] = perms;
+    }
+    if let Some(ta) = time_archived {
+        v["time"]["archived"] = Value::from(ta);
+    }
     Ok(v)
+}
+
+/// Typed session-import failure. HTTP mapping (see docs/r3-import-notes.md):
+/// `Conflict`/`MessageConflict` -> 409 `ConflictError` with
+/// `resource = session_id` (the destination id), `ParentNotFound` -> 404
+/// `SessionNotFoundError` with `sessionID = parent_id`, `Invalid` -> 400
+/// `InvalidRequestError{kind: "Payload"}` (`message` carries a JSON pointer
+/// such as `["messages"][0]`), `Storage` -> 500.
+#[derive(Debug)]
+pub enum ImportError {
+    /// Destination `info.id` already exists (upstream `ImportConflictError`).
+    Conflict { session_id: String },
+    /// A settled message id repeats in the payload or is already stored
+    /// under any session (upstream `MessageConflictError`).
+    MessageConflict { session_id: String },
+    /// `info.parentID` (including the destination's own id) is not stored.
+    ParentNotFound { parent_id: String },
+    /// Payload failed validation before anything was written.
+    Invalid { message: String },
+    /// SQLite/DB failure while checking or writing.
+    Storage(String),
+}
+
+impl ImportError {
+    /// HTTP status the handler should return for this variant.
+    pub fn status_code(&self) -> u16 {
+        match self {
+            ImportError::Conflict { .. } | ImportError::MessageConflict { .. } => 409,
+            ImportError::ParentNotFound { .. } => 404,
+            ImportError::Invalid { .. } => 400,
+            ImportError::Storage(_) => 500,
+        }
+    }
+}
+
+impl std::fmt::Display for ImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImportError::Conflict { session_id } => write!(f, "Session already exists: {session_id}"),
+            ImportError::MessageConflict { session_id } => {
+                write!(f, "Session messages already exist: {session_id}")
+            }
+            ImportError::ParentNotFound { parent_id } => write!(f, "session not found: {parent_id}"),
+            ImportError::Invalid { message } => write!(f, "{message}"),
+            ImportError::Storage(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+fn invalid(message: String) -> ImportError {
+    ImportError::Invalid { message }
+}
+
+fn invalid_message(index: usize, reason: String) -> ImportError {
+    invalid(format!("[\"messages\"][{index}]: {reason}"))
+}
+
+fn storage_error(error: rusqlite::Error) -> ImportError {
+    ImportError::Storage(error.to_string())
+}
+
+/// Upstream `isSettled`: an assistant without `time.completed`, and a
+/// `shell`/`compaction` still `running`, are dropped by import and export.
+fn is_settled(message: &Value) -> bool {
+    match message.get("type").and_then(|v| v.as_str()) {
+        Some("assistant") => message.pointer("/time/completed").is_some(),
+        Some("shell") | Some("compaction") => message.get("status").and_then(|v| v.as_str()) != Some("running"),
+        _ => true,
+    }
+}
+
+fn rename_field(map: &mut serde_json::Map<String, Value>, from: &str, to: &str) {
+    if let Some(moved) = map.remove(from) {
+        if !map.contains_key(to) {
+            map.insert(to.to_string(), moved);
+        }
+    }
+}
+
+/// Port of upstream `SessionLegacy.messages` (pre-v2.1 transcripts):
+/// `providerState`/`state` -> `native`, a tool's `providerResultState`
+/// merged into `native`, compaction `recent` -> `metadata.recent`, and
+/// compaction `providerContext` -> `native.messages`. Current names win.
+fn upgrade_legacy_message(message: &Value) -> Value {
+    let Some(obj) = message.as_object() else {
+        return message.clone();
+    };
+    let mut obj = obj.clone();
+    match obj.get("type").and_then(|v| v.as_str()) {
+        Some("assistant") => {
+            rename_field(&mut obj, "providerState", "native");
+            if let Some(content) = obj.get_mut("content").and_then(|v| v.as_array_mut()) {
+                for part in content {
+                    upgrade_legacy_part(part);
+                }
+            }
+        }
+        Some("compaction") => {
+            rename_field(&mut obj, "providerState", "native");
+            legacy_recent(&mut obj);
+            legacy_provider_context(&mut obj);
+        }
+        _ => {}
+    }
+    Value::Object(obj)
+}
+
+fn upgrade_legacy_part(part: &mut Value) {
+    let Some(obj) = part.as_object_mut() else {
+        return;
+    };
+    match obj.get("type").and_then(|v| v.as_str()) {
+        Some("text") | Some("reasoning") => rename_field(obj, "state", "native"),
+        Some("tool") => {
+            rename_field(obj, "providerState", "native");
+            // A tool part's own `state` is its lifecycle status, not native
+            // data; the result data merges into the single `native`.
+            let Some(result) = obj.remove("providerResultState") else {
+                return;
+            };
+            if let Some(result) = result.as_object() {
+                let mut native = obj.get("native").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                for (key, value) in result {
+                    native.insert(key.clone(), value.clone());
+                }
+                obj.insert("native".to_string(), Value::Object(native));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn legacy_recent(obj: &mut serde_json::Map<String, Value>) {
+    let Some(text) = obj.remove("recent") else {
+        return;
+    };
+    if let Some(text) = text.as_str().filter(|text| !text.is_empty()) {
+        let mut metadata = obj.get("metadata").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+        // Upstream: `{recent: text, ...metadata}` — stored metadata wins.
+        if !metadata.contains_key("recent") {
+            metadata.insert("recent".to_string(), Value::String(text.to_string()));
+        }
+        obj.insert("metadata".to_string(), Value::Object(metadata));
+    }
+}
+
+fn legacy_provider_context(obj: &mut serde_json::Map<String, Value>) {
+    let Some(context) = obj.remove("providerContext") else {
+        return;
+    };
+    let Some(context) = context.as_object() else {
+        return;
+    };
+    let mut native = serde_json::Map::new();
+    if let Some(messages) = context.get("messages") {
+        let messages = match messages {
+            Value::Array(items) => Value::Array(items.iter().map(upgrade_legacy_media_message).collect()),
+            other => other.clone(),
+        };
+        native.insert("messages".to_string(), messages);
+    }
+    // The window replaces any stored `native` beside it.
+    obj.insert("native".to_string(), Value::Object(native));
+}
+
+fn upgrade_legacy_media_message(message: &Value) -> Value {
+    let Some(obj) = message.as_object() else {
+        return message.clone();
+    };
+    let mut obj = obj.clone();
+    if let Some(content) = obj.get_mut("content").and_then(|v| v.as_array_mut()) {
+        for part in content {
+            let Some(part_obj) = part.as_object() else {
+                continue;
+            };
+            let is_legacy_media = part_obj.get("type").and_then(|v| v.as_str()) == Some("media")
+                && !part_obj.contains_key("media")
+                && part_obj.get("data").is_some_and(|v| v.is_string());
+            if !is_legacy_media {
+                continue;
+            }
+            let data = part_obj.get("data").cloned().unwrap_or(Value::Null);
+            let media_type = part_obj.get("mediaType").cloned();
+            let mut upgraded = part_obj.clone();
+            upgraded.remove("mediaType");
+            upgraded.remove("data");
+            let mut source = serde_json::Map::new();
+            source.insert("type".to_string(), Value::String("base64".to_string()));
+            source.insert("data".to_string(), data);
+            if let Some(media_type) = media_type {
+                source.insert("mediaType".to_string(), media_type);
+            }
+            let mut media = serde_json::Map::new();
+            media.insert("source".to_string(), Value::Object(source));
+            upgraded.insert("media".to_string(), Value::Object(media));
+            *part = Value::Object(upgraded);
+        }
+    }
+    Value::Object(obj)
+}
+
+fn location_directory(value: &Value) -> Option<&str> {
+    value
+        .as_object()
+        .and_then(|obj| obj.get("directory"))
+        .and_then(|v| v.as_str())
+        .filter(|dir| !dir.is_empty())
+}
+
+fn check_string(obj: &serde_json::Map<String, Value>, field: &str, index: usize) -> Result<(), ImportError> {
+    if obj.get(field).is_some_and(|v| v.is_string()) {
+        Ok(())
+    } else {
+        Err(invalid_message(index, format!("missing string `{field}`")))
+    }
+}
+
+fn check_model(obj: &serde_json::Map<String, Value>, field: &str, index: usize) -> Result<(), ImportError> {
+    let Some(model) = obj.get(field).and_then(|v| v.as_object()) else {
+        return Err(invalid_message(index, format!("missing object `{field}`")));
+    };
+    if model.get("id").is_some_and(|v| v.is_string()) && model.get("providerID").is_some_and(|v| v.is_string()) {
+        Ok(())
+    } else {
+        Err(invalid_message(index, format!("`{field}` must carry string `id` and `providerID`")))
+    }
+}
+
+/// Validate one upgraded message against the required fields of its
+/// upstream `Session.Message.Info` variant. Content parts are checked one
+/// level deep; unknown extra fields are kept verbatim.
+fn validate_import_message(message: &Value, index: usize) -> Result<(), ImportError> {
+    let Some(obj) = message.as_object() else {
+        return Err(invalid_message(index, "message must be an object".to_string()));
+    };
+    let id = obj.get("id").and_then(|v| v.as_str()).filter(|id| !id.is_empty());
+    let Some(id) = id.filter(|id| id.starts_with("msg_")) else {
+        return Err(invalid_message(index, "missing `id` starting with `msg_`".to_string()));
+    };
+    let ty = obj.get("type").and_then(|v| v.as_str()).filter(|ty| !ty.is_empty());
+    let Some(ty) = ty else {
+        return Err(invalid_message(index, format!("message `{id}` missing string `type`")));
+    };
+    const TYPES: &[&str] = &[
+        "agent-switched",
+        "model-switched",
+        "location-switched",
+        "user",
+        "synthetic",
+        "system",
+        "skill",
+        "shell",
+        "assistant",
+        "compaction",
+        "idle",
+    ];
+    if !TYPES.contains(&ty) {
+        return Err(invalid_message(index, format!("unknown message type `{ty}`")));
+    }
+    let created = obj.get("time").and_then(|t| t.as_object()).and_then(|t| t.get("created"));
+    if !created.is_some_and(|v| v.is_number()) {
+        return Err(invalid_message(index, "missing numeric `time.created`".to_string()));
+    }
+    match ty {
+        "user" | "synthetic" | "system" => check_string(obj, "text", index),
+        "skill" => {
+            check_string(obj, "skill", index)?;
+            check_string(obj, "name", index)?;
+            check_string(obj, "text", index)
+        }
+        "agent-switched" => check_string(obj, "agent", index),
+        "model-switched" => check_model(obj, "model", index),
+        "location-switched" => {
+            if obj.get("location").is_some_and(location_directory_is_valid) {
+                Ok(())
+            } else {
+                Err(invalid_message(index, "missing `location.directory`".to_string()))
+            }
+        }
+        "shell" => {
+            check_string(obj, "shellID", index)?;
+            check_string(obj, "command", index)?;
+            check_string(obj, "status", index)
+        }
+        "assistant" => {
+            check_string(obj, "agent", index)?;
+            check_model(obj, "model", index)?;
+            let Some(content) = obj.get("content").and_then(|v| v.as_array()) else {
+                return Err(invalid_message(index, "missing array `content`".to_string()));
+            };
+            for (part_index, part) in content.iter().enumerate() {
+                validate_assistant_part(part, index, part_index)?;
+            }
+            Ok(())
+        }
+        "compaction" => {
+            let status = obj.get("status").and_then(|v| v.as_str());
+            if !matches!(status, Some("running" | "completed" | "failed")) {
+                return Err(invalid_message(index, "missing compaction `status`".to_string()));
+            }
+            let reason = obj.get("reason").and_then(|v| v.as_str());
+            if !matches!(reason, Some("auto" | "manual")) {
+                return Err(invalid_message(index, "missing compaction `reason`".to_string()));
+            }
+            check_string(obj, "summary", index)
+        }
+        "idle" => {
+            let outcome = obj.get("outcome").and_then(|v| v.as_str());
+            if matches!(outcome, Some("succeeded" | "failed" | "interrupted")) {
+                Ok(())
+            } else {
+                Err(invalid_message(index, "missing idle `outcome`".to_string()))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn location_directory_is_valid(value: &Value) -> bool {
+    location_directory(value).is_some()
+}
+
+fn validate_assistant_part(part: &Value, index: usize, part_index: usize) -> Result<(), ImportError> {
+    let reason = |detail: String| invalid_message(index, format!("content[{part_index}]: {detail}"));
+    let Some(obj) = part.as_object() else {
+        return Err(reason("part must be an object".to_string()));
+    };
+    match obj.get("type").and_then(|v| v.as_str()) {
+        Some("text" | "reasoning") => {
+            if obj.get("text").is_some_and(|v| v.is_string()) {
+                Ok(())
+            } else {
+                Err(reason("missing string `text`".to_string()))
+            }
+        }
+        Some("tool") => {
+            if !obj.get("id").is_some_and(|v| v.is_string()) || !obj.get("name").is_some_and(|v| v.is_string()) {
+                return Err(reason("tool part missing string `id`/`name`".to_string()));
+            }
+            let state_ok = obj
+                .get("state")
+                .and_then(|v| v.as_object())
+                .is_some_and(|state| state.get("status").is_some_and(|v| v.is_string()));
+            if !state_ok {
+                return Err(reason("tool part missing `state.status`".to_string()));
+            }
+            Ok(())
+        }
+        other => Err(reason(format!("unknown content part type `{}`", other.unwrap_or("")))),
+    }
+}
+
+fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+         ON CONFLICT(id) DO UPDATE SET agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived",
+        rusqlite::params![
+            s.get("id").and_then(|v| v.as_str()),
+            s.get("projectID").and_then(|v| v.as_str()),
+            s.get("directory").and_then(|v| v.as_str()),
+            s.get("agent").and_then(|v| v.as_str()),
+            s.get("model").map(|v| v.to_string()),
+            s.get("title").and_then(|v| v.as_str()),
+            s.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            s.get("tokens").map(|v| v.to_string()),
+            s.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0),
+            s.pointer("/time/updated").and_then(|v| v.as_i64()).unwrap_or(0),
+            s.get("parentID").and_then(|v| v.as_str()),
+            s.get("location").map(|v| v.to_string()),
+            s.get("metadata").map(|v| v.to_string()),
+            s.get("permissions").map(|v| v.to_string()),
+            s.pointer("/time/archived").and_then(|v| v.as_i64()),
+        ],
+    )
+}
+
+fn message_insert_on(conn: &Connection, session_id: &str, msg: &Value) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT OR REPLACE INTO messages(id,session_id,data_json,time_created) VALUES(?1,?2,?3,?4)",
+        rusqlite::params![
+            msg.get("id").and_then(|v| v.as_str()),
+            session_id,
+            msg.to_string(),
+            msg.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0)
+        ],
+    )
 }
 
 /// Own SQLite DB (not upstream's). Sessions/messages/events persistence.
@@ -72,7 +480,13 @@ impl Db {
         )?;
         // DBs created before `archived` existed: add the column (no-op if present).
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
-        for col in ["parent_id TEXT", "location_json TEXT", "metadata_json TEXT", "permissions_json TEXT", "time_archived INTEGER"] {
+        for col in [
+            "parent_id TEXT",
+            "location_json TEXT",
+            "metadata_json TEXT",
+            "permissions_json TEXT",
+            "time_archived INTEGER",
+        ] {
             let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
         }
         Ok(Self { conn: Mutex::new(conn) })
@@ -91,28 +505,7 @@ impl Db {
 
     pub fn upsert_session(&self, s: &Value) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
-        c.execute(
-            "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-             ON CONFLICT(id) DO UPDATE SET agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived",
-            rusqlite::params![
-                s.get("id").and_then(|v| v.as_str()),
-                s.get("projectID").and_then(|v| v.as_str()),
-                s.get("directory").and_then(|v| v.as_str()),
-                s.get("agent").and_then(|v| v.as_str()),
-                s.get("model").map(|v| v.to_string()),
-                s.get("title").and_then(|v| v.as_str()),
-                s.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                s.get("tokens").map(|v| v.to_string()),
-                s.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0),
-                s.pointer("/time/updated").and_then(|v| v.as_i64()).unwrap_or(0),
-                s.get("parentID").and_then(|v| v.as_str()),
-                s.get("location").map(|v| v.to_string()),
-                s.get("metadata").map(|v| v.to_string()),
-                s.get("permissions").map(|v| v.to_string()),
-                s.pointer("/time/archived").and_then(|v| v.as_i64()),
-            ],
-        )?;
+        session_upsert_on(&c, s)?;
         Ok(())
     }
 
@@ -142,72 +535,152 @@ impl Db {
         Ok(rows.next().transpose()?)
     }
 
-    /// Export a session as `{info, messages}`. `Ok(None)` when absent.
+    /// Export a session as `{info, messages}` (upstream `SessionTransfer.Data`):
+    /// `info` is the `Session.Info` shape from `session_from_row`, messages are
+    /// ASC settled messages only. `Ok(None)` when absent.
     pub fn export_session(&self, id: &str) -> anyhow::Result<Option<Value>> {
         let Some(info) = self.get_session(id)? else {
             return Ok(None);
         };
-        let messages = self.list_messages(id)?;
+        let mut messages = self.list_messages(id)?;
+        messages.retain(is_settled);
         Ok(Some(serde_json::json!({"info": info, "messages": messages})))
     }
 
     /// Import an exported session (`{info, messages}`), returning its id.
-    /// Idempotent by id: an existing `info.id` is returned unchanged, with
-    /// neither the session row nor its messages modified. The payload is
-    /// fully validated before anything is written, so a malformed import
-    /// (missing `info`/`id`, non-array `messages`, a message without a
-    /// string `id`, or a duplicated/already-stored message id) creates
-    /// nothing.
+    /// Legacy `anyhow` wrapper kept for existing callers: the error is the
+    /// [`ImportError`] itself, recoverable via `downcast_ref::<ImportError>()`.
+    /// Prefer [`Db::import_session_at`] (or `import_session_typed`) so the
+    /// handler can map 409/404/400 without downcasting.
     pub fn import_session(&self, data: &Value) -> anyhow::Result<String> {
-        let info = data
-            .get("info")
-            .filter(|info| info.is_object())
-            .context("import payload missing object `info`")?;
-        let id = info
+        self.import_session_at(data, None).map_err(anyhow::Error::from)
+    }
+
+    /// Typed form of [`Db::import_session`]: same payload, no location override.
+    pub fn import_session_typed(&self, data: &Value) -> Result<String, ImportError> {
+        self.import_session_at(data, None)
+    }
+
+    /// Import `{info, messages}` at `location`, mirroring upstream
+    /// `SessionTransfer.import` ordering:
+    ///
+    /// 1. Validate `info` and every message (after the pre-v2.1 legacy
+    ///    upgrade) — failure is [`ImportError::Invalid`] carrying a
+    ///    `["messages"][i]` / `["info"]` pointer. Nothing is written.
+    /// 2. Drop unsettled messages (assistant without `time.completed`,
+    ///    running shell/compaction); they neither store nor conflict.
+    /// 3. Destination id already stored -> [`ImportError::Conflict`];
+    ///    a settled message id repeated in the payload or already stored
+    ///    under any session -> [`ImportError::MessageConflict`].
+    /// 4. `info.parentID` not stored (a self-parent included, the
+    ///    destination does not exist yet) -> [`ImportError::ParentNotFound`].
+    /// 5. Write session + settled messages under one lock. The effective
+    ///    location is `location` when given, else `info.location`; it also
+    ///    sets the legacy `directory` field. `time.updated` is restamped
+    ///    to the import time; `time.created` and all other `info` fields
+    ///    are kept verbatim. A rejected import creates nothing.
+    pub fn import_session_at(&self, data: &Value, location: Option<&Value>) -> Result<String, ImportError> {
+        let Some(info_value) = data.get("info").filter(|info| info.is_object()) else {
+            return Err(invalid("[\"info\"]: import payload missing object `info`".to_string()));
+        };
+        let Some(id) = info_value
             .get("id")
             .and_then(|v| v.as_str())
             .filter(|id| !id.is_empty())
-            .context("import `info` missing non-empty string `id`")?
-            .to_owned();
-        if data.get("messages").is_some_and(|messages| !messages.is_array()) {
-            anyhow::bail!("import `messages` must be an array");
+            .map(|id| id.to_string())
+        else {
+            return Err(invalid(
+                "[\"info\"][\"id\"]: import `info` missing non-empty string `id`".to_string(),
+            ));
+        };
+        let parent_id = match info_value.get("parentID") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(parent)) if !parent.is_empty() => Some(parent.clone()),
+            Some(_) => {
+                return Err(invalid(
+                    "[\"info\"][\"parentID\"]: import `parentID` must be a non-empty string".to_string(),
+                ));
+            }
+        };
+        if let Some(info_location) = info_value.get("location") {
+            if location_directory(info_location).is_none() {
+                return Err(invalid(
+                    "[\"info\"][\"location\"]: import `location.directory` must be a string".to_string(),
+                ));
+            }
         }
-        let messages: Vec<Value> = data.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        for message in &messages {
-            let message_id = message
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|mid| !mid.is_empty())
-                .context("import message missing non-empty string `id`")?;
-            if !seen.insert(message_id.to_owned()) {
-                anyhow::bail!("import messages contain duplicate id `{message_id}`");
+        if let Some(location) = location {
+            if location_directory(location).is_none() {
+                return Err(invalid("[\"location\"]: import `location.directory` must be a string".to_string()));
+            }
+        }
+        let raw_messages: Vec<Value> = match data.get("messages") {
+            None => Vec::new(),
+            Some(Value::Array(messages)) => messages.clone(),
+            Some(_) => return Err(invalid("[\"messages\"]: import `messages` must be an array".to_string())),
+        };
+        let mut settled: Vec<Value> = Vec::new();
+        for (index, message) in raw_messages.iter().enumerate() {
+            let upgraded = upgrade_legacy_message(message);
+            validate_import_message(&upgraded, index)?;
+            if is_settled(&upgraded) {
+                settled.push(upgraded);
             }
         }
 
-        if self.get_session(&id)?.is_some() {
-            return Ok(id);
+        let mut info = info_value.clone();
+        if let Some(location) = location {
+            info["location"] = location.clone();
+            if let Some(directory) = location_directory(location) {
+                info["directory"] = Value::String(directory.to_string());
+            }
+        }
+        if let Some(time) = info.get_mut("time").and_then(|t| t.as_object_mut()) {
+            time.insert("updated".to_string(), Value::from(now_ms()));
         }
 
+        let conn = self.conn.lock().map_err(|_| ImportError::Storage("db lock poisoned".to_string()))?;
+        let existing: Option<String> = conn
+            .query_row("SELECT id FROM sessions WHERE id = ?1", [&id], |r| r.get(0))
+            .optional()
+            .map_err(storage_error)?;
+        if existing.is_some() {
+            return Err(ImportError::Conflict { session_id: id });
+        }
+        let mut seen = std::collections::HashSet::new();
+        for message in &settled {
+            let message_id = message.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            if !seen.insert(message_id.to_string()) {
+                return Err(ImportError::MessageConflict { session_id: id });
+            }
+        }
         // `messages.id` is the global primary key: ids already stored
         // under another session would be stolen by INSERT OR REPLACE.
-        if !seen.is_empty() {
-            let conn = self.conn.lock().unwrap();
-            for message_id in &seen {
-                let owner: Option<String> = conn
-                    .query_row("SELECT session_id FROM messages WHERE id = ?1", [message_id.as_str()], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .optional()?;
-                if owner.is_some() {
-                    anyhow::bail!("import message id `{message_id}` already exists");
-                }
+        for message_id in &seen {
+            let owner: Option<String> = conn
+                .query_row("SELECT session_id FROM messages WHERE id = ?1", [message_id.as_str()], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+                .map_err(storage_error)?;
+            if owner.is_some() {
+                return Err(ImportError::MessageConflict { session_id: id });
             }
         }
-
-        self.upsert_session(info)?;
-        for message in &messages {
-            self.insert_message(&id, message)?;
+        if let Some(parent_id) = &parent_id {
+            let parent: Option<String> = conn
+                .query_row("SELECT id FROM sessions WHERE id = ?1", [parent_id.as_str()], |r| r.get(0))
+                .optional()
+                .map_err(storage_error)?;
+            if parent.is_none() {
+                return Err(ImportError::ParentNotFound {
+                    parent_id: parent_id.clone(),
+                });
+            }
+        }
+        session_upsert_on(&conn, &info).map_err(storage_error)?;
+        for message in &settled {
+            message_insert_on(&conn, &id, message).map_err(storage_error)?;
         }
         Ok(id)
     }
@@ -230,15 +703,7 @@ impl Db {
 
     pub fn insert_message(&self, session_id: &str, msg: &Value) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
-        c.execute(
-            "INSERT OR REPLACE INTO messages(id,session_id,data_json,time_created) VALUES(?1,?2,?3,?4)",
-            rusqlite::params![
-                msg.get("id").and_then(|v| v.as_str()),
-                session_id,
-                msg.to_string(),
-                msg.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0)
-            ],
-        )?;
+        message_insert_on(&c, session_id, msg)?;
         Ok(())
     }
 
@@ -338,7 +803,7 @@ mod tests {
 
     fn sample_session(id: &str, created: i64) -> Value {
         serde_json::json!({
-            "id": id, "projectID": "global", "directory": "/tmp", "agent": "build",
+            "id": id, "projectID": "global", "directory": "/tmp", "location": {"directory": "/tmp"}, "agent": "build",
             "model": {"id": "m1", "providerID": "p1"}, "title": "hello", "cost": 0.5,
             "tokens": {"input": 1, "output": 2},
             "time": {"created": created, "updated": created + 10}
@@ -346,7 +811,7 @@ mod tests {
     }
 
     fn sample_message(id: &str, created: i64) -> Value {
-        serde_json::json!({"id": id, "time": {"created": created}})
+        serde_json::json!({"id": id, "type": "user", "text": "hi", "time": {"created": created}})
     }
 
     fn message_ids(msgs: &[Value]) -> Vec<&str> {
@@ -463,13 +928,20 @@ mod tests {
 
         let target = Db::in_memory().unwrap();
         assert_eq!(target.import_session(&exported).unwrap(), "ses_1");
-        assert_eq!(target.get_session("ses_1").unwrap(), source.get_session("ses_1").unwrap());
+        let imported_info = target.get_session("ses_1").unwrap().expect("imported session exists");
+        // Upstream restamps `time.updated` to the import time; everything
+        // else about `info` (including `time.created`) is preserved.
+        assert_eq!(imported_info["time"]["created"], 100);
+        assert!(imported_info["time"]["updated"].as_i64().unwrap_or_default() > 110);
+        assert_eq!(imported_info["location"], serde_json::json!({"directory": "/tmp"}));
         assert_eq!(target.list_messages("ses_1").unwrap(), source.list_messages("ses_1").unwrap());
-        assert_eq!(target.export_session("ses_1").unwrap(), Some(exported));
+        let reexported = target.export_session("ses_1").unwrap().expect("imported session exists");
+        assert_eq!(reexported["messages"], exported["messages"]);
+        assert_eq!(reexported["info"]["id"], exported["info"]["id"]);
     }
 
     #[test]
-    fn import_is_idempotent_by_id() {
+    fn import_rejects_existing_session_id() {
         let db = Db::in_memory().unwrap();
         let first = serde_json::json!({
             "info": sample_session("ses_1", 100),
@@ -477,14 +949,23 @@ mod tests {
         });
         assert_eq!(db.import_session(&first).unwrap(), "ses_1");
 
-        // Same id, different title/message: existing session wins, unchanged.
+        // Upstream `ImportConflictError` (409): not idempotent. The
+        // existing session is left unchanged either way.
         let mut changed_info = sample_session("ses_1", 100);
         changed_info["title"] = serde_json::json!("changed");
         let second = serde_json::json!({
             "info": changed_info,
             "messages": [sample_message("msg_2", 2)],
         });
-        assert_eq!(db.import_session(&second).unwrap(), "ses_1");
+        let error = db.import_session_typed(&second).unwrap_err();
+        assert!(
+            matches!(error, ImportError::Conflict { ref session_id } if session_id.as_str() == "ses_1"),
+            "{error:?}"
+        );
+        assert_eq!(error.status_code(), 409);
+        // The legacy anyhow signature preserves the typed error for downcast.
+        let legacy = db.import_session(&second).unwrap_err();
+        assert!(matches!(legacy.downcast_ref::<ImportError>(), Some(ImportError::Conflict { .. })));
 
         let got = db.get_session("ses_1").unwrap().expect("session exists");
         assert_eq!(got["title"], "hello");
@@ -528,8 +1009,179 @@ mod tests {
             "info": sample_session("ses_2", 100),
             "messages": [sample_message("msg_1", 1)],
         });
-        assert!(db.import_session(&clone).is_err());
+        let error = db.import_session_typed(&clone).unwrap_err();
+        assert!(
+            matches!(error, ImportError::MessageConflict { ref session_id } if session_id.as_str() == "ses_2"),
+            "{error:?}"
+        );
+        assert_eq!(error.status_code(), 409);
         assert!(db.get_session("ses_2").unwrap().is_none());
         assert_eq!(message_ids(&db.list_messages("ses_1").unwrap()), ["msg_1"]);
+    }
+
+    #[test]
+    fn import_rejects_repeated_message_ids() {
+        let db = Db::in_memory().unwrap();
+        let payload = serde_json::json!({
+            "info": sample_session("ses_dup", 100),
+            "messages": [sample_message("msg_dup", 1), sample_message("msg_dup", 1)],
+        });
+        let error = db.import_session_typed(&payload).unwrap_err();
+        assert!(
+            matches!(error, ImportError::MessageConflict { ref session_id } if session_id.as_str() == "ses_dup"),
+            "{error:?}"
+        );
+        assert_eq!(error.status_code(), 409);
+        assert!(db.get_session("ses_dup").unwrap().is_none());
+    }
+
+    #[test]
+    fn import_rejects_invalid_message_without_creating_session() {
+        let db = Db::in_memory().unwrap();
+        let payload = serde_json::json!({
+            "info": sample_session("ses_bad", 100),
+            "messages": [{"id": "msg_invalid", "type": "assistant"}],
+        });
+        let error = db.import_session_typed(&payload).unwrap_err();
+        match &error {
+            ImportError::Invalid { message } => {
+                assert!(message.contains("[\"messages\"][0]"), "pointer in {message}");
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        assert_eq!(error.status_code(), 400);
+        assert!(db.get_session("ses_bad").unwrap().is_none());
+    }
+
+    #[test]
+    fn import_rejects_missing_and_self_parent() {
+        let db = Db::in_memory().unwrap();
+        for (id, parent_id) in [("ses_child", "ses_missing"), ("ses_self", "ses_self")] {
+            let mut info = sample_session(id, 100);
+            info["parentID"] = serde_json::json!(parent_id);
+            let payload = serde_json::json!({"info": info, "messages": []});
+            let error = db.import_session_typed(&payload).unwrap_err();
+            match &error {
+                ImportError::ParentNotFound { parent_id: got } => assert_eq!(got, parent_id, "for {id}"),
+                other => panic!("expected ParentNotFound for {id}, got {other:?}"),
+            }
+            assert_eq!(error.status_code(), 404);
+            assert!(db.get_session(id).unwrap().is_none(), "{id} was created");
+        }
+    }
+
+    #[test]
+    fn import_preserves_existing_parent() {
+        let db = Db::in_memory().unwrap();
+        db.upsert_session(&sample_session("ses_parent", 100)).unwrap();
+        let mut info = sample_session("ses_child", 100);
+        info["parentID"] = serde_json::json!("ses_parent");
+        let payload = serde_json::json!({"info": info, "messages": []});
+        assert_eq!(db.import_session_typed(&payload).unwrap(), "ses_child");
+        let got = db.get_session("ses_child").unwrap().expect("child exists");
+        assert_eq!(got["parentID"], "ses_parent");
+    }
+
+    #[test]
+    fn import_upgrades_legacy_messages() {
+        let db = Db::in_memory().unwrap();
+        // Exact payload from upstream session-import.test.ts (pre-v2.1).
+        let payload = serde_json::json!({
+            "info": sample_session("ses_legacy", 100),
+            "messages": [
+                {
+                    "id": "msg_legacy", "type": "assistant", "agent": "build",
+                    "model": {"providerID": "anthropic", "id": "claude"},
+                    "providerState": {"finish": "kept"},
+                    "content": [
+                        {"type": "text", "text": "Answer", "state": {"signature": "text"}},
+                        {"type": "reasoning", "text": "Thinking", "state": {"signature": "reasoning"}},
+                        {
+                            "type": "tool", "id": "call", "name": "web_search", "executed": true,
+                            "providerState": {"call": "kept"}, "providerResultState": {"result": "kept"},
+                            "state": {"status": "completed", "input": {}, "content": [{"type": "text", "text": "Found"}]},
+                            "time": {"created": 1, "ran": 1, "completed": 2},
+                        },
+                    ],
+                    "time": {"created": 1, "completed": 2},
+                },
+                {
+                    "id": "msg_compaction", "type": "compaction", "status": "completed", "reason": "manual",
+                    "summary": "Summary", "recent": "[User]: kept",
+                    "providerState": {"compaction": "kept"}, "time": {"created": 3},
+                },
+                {"id": "msg_moved", "type": "location-switched", "location": {"directory": "/moved"}, "time": {"created": 4}},
+            ],
+        });
+        assert_eq!(db.import_session_typed(&payload).unwrap(), "ses_legacy");
+        let messages = db.list_messages("ses_legacy").unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["native"], serde_json::json!({"finish": "kept"}));
+        assert!(messages[0].get("providerState").is_none());
+        assert_eq!(messages[0]["content"][0]["native"], serde_json::json!({"signature": "text"}));
+        assert_eq!(messages[0]["content"][1]["native"], serde_json::json!({"signature": "reasoning"}));
+        assert_eq!(
+            messages[0]["content"][2]["native"],
+            serde_json::json!({"call": "kept", "result": "kept"})
+        );
+        assert!(messages[0]["content"][2].get("providerState").is_none());
+        assert!(messages[0]["content"][2].get("providerResultState").is_none());
+        assert_eq!(messages[0]["content"][2]["state"]["status"], "completed");
+        assert_eq!(messages[1]["native"], serde_json::json!({"compaction": "kept"}));
+        assert_eq!(messages[1]["metadata"], serde_json::json!({"recent": "[User]: kept"}));
+        assert!(messages[1].get("recent").is_none());
+        assert_eq!(messages[2]["location"], serde_json::json!({"directory": "/moved"}));
+    }
+
+    #[test]
+    fn import_drops_unsettled_and_conflicts_only_on_settled() {
+        let db = Db::in_memory().unwrap();
+        let first = serde_json::json!({
+            "info": sample_session("ses_a", 100),
+            "messages": [sample_message("msg_taken", 1)],
+        });
+        db.import_session_typed(&first).unwrap();
+
+        let pending = |id: &str| {
+            serde_json::json!({
+                "id": id, "type": "assistant", "agent": "build",
+                "model": {"id": "m1", "providerID": "p1"}, "content": [], "time": {"created": 1},
+            })
+        };
+        let done = serde_json::json!({
+            "id": "msg_done", "type": "assistant", "agent": "build",
+            "model": {"id": "m1", "providerID": "p1"},
+            "content": [{"type": "text", "text": "hi"}], "time": {"created": 2, "completed": 3},
+        });
+        // Unsettled copies of a taken id / a repeated own id are dropped
+        // before conflict checks, so they neither conflict nor store.
+        let second = serde_json::json!({
+            "info": sample_session("ses_b", 100),
+            "messages": [pending("msg_taken"), pending("msg_pending"), pending("msg_pending"), done],
+        });
+        assert_eq!(db.import_session_typed(&second).unwrap(), "ses_b");
+        assert_eq!(message_ids(&db.list_messages("ses_b").unwrap()), ["msg_done"]);
+        assert_eq!(message_ids(&db.list_messages("ses_a").unwrap()), ["msg_taken"]);
+
+        // Export applies the same settled filter to directly stored rows.
+        db.insert_message("ses_b", &pending("msg_live")).unwrap();
+        let exported = db.export_session("ses_b").unwrap().expect("session exists");
+        assert_eq!(message_ids(exported["messages"].as_array().unwrap()), ["msg_done"]);
+    }
+
+    #[test]
+    fn import_location_override() {
+        let db = Db::in_memory().unwrap();
+        let payload = serde_json::json!({"info": sample_session("ses_loc", 100), "messages": []});
+        db.import_session_at(&payload, Some(&serde_json::json!({"directory": "/moved"})))
+            .unwrap();
+        let got = db.get_session("ses_loc").unwrap().expect("session exists");
+        assert_eq!(got["location"], serde_json::json!({"directory": "/moved"}));
+        assert_eq!(got["directory"], "/moved");
+
+        let other = serde_json::json!({"info": sample_session("ses_loc2", 100), "messages": []});
+        let error = db.import_session_at(&other, Some(&serde_json::json!({"nope": 1}))).unwrap_err();
+        assert!(matches!(error, ImportError::Invalid { .. }), "{error:?}");
+        assert!(db.get_session("ses_loc2").unwrap().is_none());
     }
 }

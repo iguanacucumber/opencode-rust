@@ -2,6 +2,11 @@ use crate::types::ModelInfo;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
+/// Go `/v1/usage` → `UsageLimits.Info` mapping, canonical home in
+/// `providers` (next to `GoProvider::fetch_usage`); re-exported here
+/// for catalog-side callers. See `docs/r3-usage-notes.md`.
+pub use crate::providers::{empty_usage_limits, usage_limits_from_go};
+
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const GO_PACKAGE: &str = "@opencode/ai/providers/openai/responses";
 const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";

@@ -186,8 +186,31 @@ async fn list_commands(State(s): State<AppState>) -> Json<Value> {
     located(&s.directory, json!([{"name":"init","description":"guided AGENTS.md setup"}]))
 }
 
-async fn list_skills(State(s): State<AppState>) -> Json<Value> {
-    located(&s.directory, config::discover_skills(&s.directory))
+async fn list_skills(
+    State(s): State<AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Json<Value> {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = query_one(&pairs, "location[directory]").unwrap_or_else(|| s.directory.clone());
+    located(&dir, config::discover_skills(&dir))
+}
+
+async fn skill_file_route(
+    State(s): State<AppState>,
+    Path((skill_id, rel)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let known = config::discover_skills(&s.directory).iter().any(|sk| sk.get("id").and_then(|v| v.as_str()) == Some(skill_id.as_str()));
+    if !known {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SkillNotFoundError", "skill", &skill_id))).into_response();
+    }
+    match config::skill_file(&s.directory, &skill_id, &rel) {
+        Some((_path, bytes)) => axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/octet-stream")
+            .body(axum::body::Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => (StatusCode::NOT_FOUND, Json(crate::types::err_body("FileNotFoundError", &format!("file not found: {rel}"), vec![("path", json!(format!("/api/experimental/skill/{skill_id}/file/{rel}")))]))).into_response(),
+    }
 }
 
 // ---- sessions ----
@@ -327,8 +350,92 @@ async fn session_prompt(State(s): State<AppState>, Path(id): Path<String>, Json(
     .into_response()
 }
 
-async fn session_messages(State(s): State<AppState>, Path(id): Path<String>) -> Json<Value> {
-    Json(json!({"data": s.engine.messages(&id), "cursor": {"previous": null, "next": null}}))
+
+async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
+    let loc_owned;
+    let location: &Value = match body.get("location") {
+        Some(l) => l,
+        None => { loc_owned = json!({"directory": s.directory}); &loc_owned }
+    };
+    match s.engine.db.import_session_at(&body, Some(location)) {
+        Ok(id) => {
+            match s.engine.db.get_session(&id) {
+                Ok(Some(info)) => {
+                    let messages = s.engine.db.list_messages(&id).unwrap_or_default();
+                    s.engine.sessions.lock().unwrap().insert(id.clone(), session::SessionState { info: info.clone(), messages });
+                    Json(json!({"data": info})).into_response()
+                }
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::err_body("UnknownError", "imported session not readable", vec![]))).into_response(),
+            }
+        }
+        Err(storage::ImportError::Conflict { session_id }) => (
+            StatusCode::CONFLICT,
+            Json(crate::types::err_body("ConflictError", &format!("Session already exists: {session_id}"), vec![("resource", json!(session_id))])),
+        ).into_response(),
+        Err(storage::ImportError::MessageConflict { session_id }) => (
+            StatusCode::CONFLICT,
+            Json(crate::types::err_body("ConflictError", &format!("Session messages already exist: {session_id}"), vec![("resource", json!(session_id))])),
+        ).into_response(),
+        Err(storage::ImportError::ParentNotFound { parent_id }) => (
+            StatusCode::NOT_FOUND,
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &parent_id)),
+        ).into_response(),
+        Err(storage::ImportError::Invalid { message }) => (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body("InvalidRequestError", &message, vec![("kind", json!("Payload"))])),
+        ).into_response(),
+        Err(storage::ImportError::Storage(m)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(crate::types::err_body("UnknownError", &m, vec![])),
+        ).into_response(),
+    }
+}
+
+async fn session_export(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match s.engine.db.export_session(&id) {
+        Ok(Some(data)) => Json(json!({"data": data})).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::err_body("UnknownError", &e.to_string(), vec![]))).into_response(),
+    }
+}
+
+async fn session_messages(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> impl IntoResponse {
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let invalid = |message: String| (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&message)));
+    let limit = match query_one(&pairs, "limit") {
+        None => 50,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=200).contains(&n) => n,
+            _ => return invalid(format!("invalid limit: {v:?}")).into_response(),
+        },
+    };
+    let order = match query_one(&pairs, "order") {
+        None => None,
+        Some(v) => match session::MessageOrder::from_query(&v) {
+            Ok(o) => Some(o),
+            Err(session::MessageListError::InvalidOrder(_)) => return invalid(format!("invalid order: {v:?}")).into_response(),
+            Err(_) => return invalid(format!("invalid order: {v:?}")).into_response(),
+        },
+    };
+    let type_filter = query_one(&pairs, "type");
+    let cursor = query_one(&pairs, "cursor");
+    match s.engine.list_messages_page_ordered(&id, type_filter, limit, order, cursor) {
+        Err(session::MessageListError::InvalidCursor(m)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"_tag": "InvalidCursorError", "message": m})),
+        ).into_response(),
+        Err(session::MessageListError::InvalidType(t)) => invalid(format!("unknown message type: {t:?}")).into_response(),
+        Err(session::MessageListError::InvalidOrder(o)) => invalid(format!("unknown message order: {o:?}")).into_response(),
+        Ok((data, previous, next)) if !s.engine.exists(&id) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"_tag": "SessionNotFoundError", "sessionID": id})),
+        ).into_response(),
+        Ok((data, previous, next)) => Json(json!({"data": data, "cursor": {"previous": previous, "next": next}})).into_response(),
+    }
 }
 
 async fn session_interrupt(State(s): State<AppState>, Path(id): Path<String>) -> Json<Value> {
@@ -340,16 +447,28 @@ async fn active_sessions(State(s): State<AppState>) -> Json<Value> {
     Json(json!({"data": {}}))
 }
 
-async fn event_stream(State(s): State<AppState>) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
+async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
     use futures_util::StreamExt as _;
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let types = events::parse_event_types(&pairs);
     let mut rx = s.bus.subscribe();
-    let seed = s.bus.connected_envelope("default");
+    let seed = s.bus.connected_envelope(&events::stream_id());
     let seed_ev = Event::default().json_data(seed).unwrap_or_else(|_| Event::default().data("{}"));
-    let rest = futures_util::stream::unfold(rx, |mut rx| async move {
-        match rx.recv().await {
-            Ok(v) => Some((Ok(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), rx)),
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some((Ok(Event::default().data("{}")), rx)),
+    let rest = futures_util::stream::unfold((rx, types), |(mut rx, types)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(v) => {
+                    if let Some(allowed) = &types {
+                        let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        if !allowed.iter().any(|a| a == ty) { continue; }
+                    }
+                    return Some((Ok(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, types)));
+                }
+                // Lagged: terminate only this subscriber (upstream SubscriberOverflowError),
+                // encode failure also terminates rather than emitting placeholder frames.
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return None,
+            }
         }
     });
     let stream = futures_util::stream::once(async move { Ok(seed_ev) }).chain(rest);
@@ -419,6 +538,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/agent/{agentID}", get(get_agent))
         .route("/api/command", get(list_commands))
         .route("/api/skill", get(list_skills))
+        .route("/api/experimental/skill/{skillID}/file/{*path}", get(skill_file_route))
         .route("/api/session", get(list_sessions).post(create_session))
         .route("/api/session/active", get(active_sessions))
         .route(
@@ -426,6 +546,8 @@ async fn main() -> anyhow::Result<()> {
             get(get_session).delete(delete_session).patch(patch_session),
         )
         .route("/api/session/{sessionID}/message", get(session_messages))
+        .route("/api/experimental/session/import", post(session_import))
+        .route("/api/experimental/session/{sessionID}/export", get(session_export))
         .route("/api/session/{sessionID}/prompt", post(session_prompt))
         .route("/api/session/{sessionID}/shell", post(session_shell))
         .route("/api/session/{sessionID}/synthetic", post(session_synthetic))

@@ -160,3 +160,146 @@ pub fn gen_id(prefix: &str) -> String {
     s[0] = CHARS[(mix as usize) % 62];
     format!("{prefix}_{}", String::from_utf8_lossy(&s))
 }
+
+/// Bare upstream error body: `{_tag, message, ...extra}` (never wrapped in `{data}`).
+///
+/// Every `*ErrorEncoded` schema is `additionalProperties: false`, so `extra`
+/// must hold only keys allowed for `tag` (spec-matrix §4) — never `name`/
+/// `data` unless that schema allows them. `extra` entries named `_tag` or
+/// `message` are ignored: the parameters win. Exception: `WorktreeError`
+/// has no `message` field (`{_tag, name, data}`), so for that tag `message`
+/// is not emitted; put the text in `data.message` via `extra` instead.
+pub fn err_body(tag: &str, message: &str, extra: Vec<(&str, Value)>) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("_tag".into(), Value::String(tag.into()));
+    if tag != "WorktreeError" {
+        map.insert("message".into(), Value::String(message.into()));
+    }
+    for (key, value) in extra {
+        if key == "_tag" || key == "message" {
+            continue;
+        }
+        map.insert(key.into(), value);
+    }
+    Value::Object(map)
+}
+
+/// `400 InvalidRequestErrorEncoded`: exactly `{_tag, message}`. Optional
+/// `kind`/`field` are omitted (absent optionals are omitted, not `null`);
+/// for `kind: "Payload"` pass `("kind", json!("Payload"))` via `err_body`.
+pub fn invalid_request(message: &str) -> Value {
+    err_body("InvalidRequestError", message, Vec::new())
+}
+
+/// `409 ConflictErrorEncoded`: exactly `{_tag, message}`; the optional
+/// `resource` field is omitted (use `err_body` if one is ever required).
+pub fn conflict(message: &str) -> Value {
+    err_body("ConflictError", message, Vec::new())
+}
+
+/// Single-string-id `*NotFoundError` body `{_tag, <id_key>, message}`, with
+/// synthesized message `"<id_key> not found: <id>"`. Multi-id errors
+/// (`MessageNotFoundError`, `ModelNotFoundError`, `Integration*NotFoundError`)
+/// and `LocationNotFoundError` (`location` is an object) need `err_body`.
+/// Where an exact upstream message is asserted, use `err_body` with it.
+pub fn not_found(tag: &str, id_key: &str, id: &str) -> Value {
+    err_body(tag, &format!("{id_key} not found: {id}"), vec![(id_key, Value::String(id.into()))])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn keys(v: &Value) -> BTreeSet<&str> {
+        v.as_object().expect("error body is an object").keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn err_body_exact_keys() {
+        let v = err_body("SessionNotFoundError", "nope", vec![("sessionID", json!("ses_1"))]);
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "message", "sessionID"]));
+        assert_eq!(v["_tag"], "SessionNotFoundError");
+        assert_eq!(v["message"], "nope");
+        assert_eq!(v["sessionID"], "ses_1");
+    }
+
+    #[test]
+    fn err_body_extra_cannot_shadow_tag_or_message() {
+        let v = err_body(
+            "SessionNotFoundError",
+            "real",
+            vec![
+                ("_tag", json!("EvilError")),
+                ("message", json!("evil")),
+                ("sessionID", json!("ses_1")),
+            ],
+        );
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "message", "sessionID"]));
+        assert_eq!(v["_tag"], "SessionNotFoundError");
+        assert_eq!(v["message"], "real");
+    }
+
+    #[test]
+    fn err_body_multi_id() {
+        let v = err_body(
+            "MessageNotFoundError",
+            "nope",
+            vec![("sessionID", json!("ses_1")), ("messageID", json!("msg_1"))],
+        );
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "message", "messageID", "sessionID"]));
+    }
+
+    #[test]
+    fn err_body_worktree_error_has_no_message() {
+        let v = err_body(
+            "WorktreeError",
+            "boom",
+            vec![("name", json!("WorktreeError")), ("data", json!({"message": "boom"}))],
+        );
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "data", "name"]));
+        assert_eq!(v["_tag"], "WorktreeError");
+    }
+
+    #[test]
+    fn invalid_request_exact_keys_no_kind_or_field() {
+        let v = invalid_request("bad input");
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "message"]));
+        assert_eq!(v["_tag"], "InvalidRequestError");
+        assert_eq!(v["message"], "bad input");
+    }
+
+    #[test]
+    fn invalid_request_kind_payload_via_err_body() {
+        let v = err_body("InvalidRequestError", "bad payload", vec![("kind", json!("Payload"))]);
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "kind", "message"]));
+        assert_eq!(v["kind"], "Payload");
+    }
+
+    #[test]
+    fn conflict_exact_keys_no_resource() {
+        let v = conflict("already exists");
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "message"]));
+        assert_eq!(v["_tag"], "ConflictError");
+        assert_eq!(v["message"], "already exists");
+    }
+
+    #[test]
+    fn not_found_session_exact_keys() {
+        let v = not_found("SessionNotFoundError", "sessionID", "ses_123");
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "message", "sessionID"]));
+        assert_eq!(v["_tag"], "SessionNotFoundError");
+        assert_eq!(v["sessionID"], "ses_123");
+        assert_eq!(v["message"], "sessionID not found: ses_123");
+    }
+
+    #[test]
+    fn not_found_generic_id_key() {
+        let v = not_found("ShellNotFoundError", "id", "sh_1");
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "id", "message"]));
+        assert_eq!(v["_tag"], "ShellNotFoundError");
+        assert_eq!(v["id"], "sh_1");
+        assert_eq!(v["message"], "id not found: sh_1");
+    }
+}

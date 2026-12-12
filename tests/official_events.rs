@@ -10,6 +10,13 @@
 //! (real generation, media/blob stores, voice transports, internal
 //! EventFeed semantics). Bodies state the upstream expectation; reasons
 //! cite the upstream file. They must not be weakened into fake passes.
+//!
+//! Round 3 active error-shape slices (no `#[ignore]`, expected red until
+//! the `routes_misc.rs` handlers land — subagent #1; spec in
+//! `docs/r3-generate-notes.md`): generate no-model 503, unknown-model
+//! 404, duplicate-questions 400, media/blob/video-not-found 404s and
+//! blob/session 404s. These need no provider call or fake service, only
+//! pre-provider validation/lookup, unlike the Class C success paths.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -506,9 +513,13 @@ fn event_sse_delivers_to_multiple_subscribers() {
     let session_id = create_session(server.port);
 
     let mut frame_a = first.read_frame(Duration::from_secs(5));
-    while !frame_a.contains("session.created") { frame_a = first.read_frame(Duration::from_secs(5)); }
+    while !frame_a.contains("session.created") {
+        frame_a = first.read_frame(Duration::from_secs(5));
+    }
     let mut frame_b = second.read_frame(Duration::from_secs(5));
-    while !frame_b.contains("session.created") { frame_b = second.read_frame(Duration::from_secs(5)); }
+    while !frame_b.contains("session.created") {
+        frame_b = second.read_frame(Duration::from_secs(5));
+    }
     for frame in [&frame_a, &frame_b] {
         assert_contains(frame, "\"type\":\"session.created\"", "both subscribers get session.created");
         assert_eq!(field_str(frame, "\"sessionID\":\""), session_id);
@@ -654,11 +665,13 @@ fn generate_text_returns_data_text_envelope() {
     assert_contains(&resp.body, "\"text\"", "generate/text data.text");
 }
 
-/// Upstream real path (`packages/core/src/generate.ts` runText +
-/// `handlers/generate.ts` mapping): no model and no provider key ->
+/// ACTIVE Round 3 (expected red until routes_misc lands; see
+/// docs/r3-generate-notes.md G1). Upstream real path
+/// (`packages/core/src/generate.ts` runText + `handlers/generate.ts`
+/// mapping): no model and no provider key ->
 /// `Generate.UnavailableError` -> 503 `ServiceUnavailableError` `_tag`.
+/// Harness strips provider keys and uses an empty temp config dir.
 #[test]
-#[ignore = "pending: real text generation absent (routes_misc generate_stub); upstream generate.test.ts/generate.ts"]
 fn generate_text_no_model_no_key_503_service_unavailable() {
     let server = start_server();
     let resp = post_json(server.port, "/api/experimental/generate/text", r#"{"prompt":"hello"}"#);
@@ -666,10 +679,11 @@ fn generate_text_no_model_no_key_503_service_unavailable() {
     assert_contains(&resp.body, "\"_tag\":\"ServiceUnavailableError\"", "no-key error tag");
 }
 
-/// Upstream `generate.test.ts`: unknown image/decision models -> 404
-/// `{_tag: "ModelNotFoundError"}` (protocol errors.ts httpApiStatus 404).
+/// ACTIVE Round 3 (expected red until routes_misc lands; notes G2).
+/// Upstream `generate.test.ts` L102-109: unknown image/decision models
+/// -> 404 `{_tag: "ModelNotFoundError"}` (protocol errors.ts
+/// httpApiStatus 404; fields/message from core `missing()`).
 #[test]
-#[ignore = "pending: model resolution absent (routes_misc generate_stub returns 200); upstream generate.test.ts"]
 fn generate_unknown_image_and_decisions_models_404() {
     let server = start_server();
     let cases: [(&str, &str); 2] = [
@@ -686,13 +700,57 @@ fn generate_unknown_image_and_decisions_models_404() {
         let resp = post_json(server.port, path, body);
         assert_eq!(resp.status, 404, "{path} body: {}", resp.body);
         assert_contains(&resp.body, "\"_tag\":\"ModelNotFoundError\"", "unknown model tag");
+        assert_contains(&resp.body, "\"providerID\":\"nowhere\"", "unknown model providerID");
+        assert_contains(&resp.body, "\"modelID\":\"nothing\"", "unknown model modelID");
+        assert_contains(
+            &resp.body,
+            "\"message\":\"Model not found: nowhere/nothing\"",
+            "unknown model message",
+        );
     }
 }
 
-/// Upstream `generate.test.ts` + `handlers/generate.ts`: duplicate
-/// decision question names -> 400 before any model resolution.
+/// ACTIVE Round 3 (derived slice; notes G2). Same catalog-miss path as
+/// the upstream image/decisions case, via core `missing()` for text
+/// (generate.ts L149) and video (L266): text, its legacy alias, and
+/// video.create with an explicit unknown model -> 404 ModelNotFoundError.
 #[test]
-#[ignore = "pending: duplicate-question validation absent (routes_misc generate_stub); upstream generate.test.ts"]
+fn generate_unknown_text_and_video_models_404() {
+    let server = start_server();
+    let cases: [(&str, &str); 3] = [
+        (
+            "/api/experimental/generate/text",
+            r#"{"model":{"providerID":"nowhere","id":"nothing"},"prompt":"hello"}"#,
+        ),
+        (
+            "/api/experimental/generate",
+            r#"{"model":{"providerID":"nowhere","id":"nothing"},"prompt":"hello"}"#,
+        ),
+        (
+            "/api/experimental/generate/video",
+            r#"{"model":{"providerID":"nowhere","id":"nothing"},"prompt":"a cat"}"#,
+        ),
+    ];
+    for (path, body) in cases {
+        let resp = post_json(server.port, path, body);
+        assert_eq!(resp.status, 404, "{path} body: {}", resp.body);
+        assert_contains(&resp.body, "\"_tag\":\"ModelNotFoundError\"", "unknown model tag");
+        assert_contains(&resp.body, "\"providerID\":\"nowhere\"", "unknown model providerID");
+        assert_contains(&resp.body, "\"modelID\":\"nothing\"", "unknown model modelID");
+        assert_contains(
+            &resp.body,
+            "\"message\":\"Model not found: nowhere/nothing\"",
+            "unknown model message",
+        );
+    }
+}
+
+/// ACTIVE Round 3 (expected red until routes_misc lands; notes G4).
+/// Upstream `generate.test.ts` L110-112 + `handlers/generate.ts`
+/// L46-51: duplicate decision question names -> 400
+/// `InvalidRequestError{field:"questions"}` before model resolution
+/// (this request's model is also unknown, and 400 must win).
+#[test]
 fn generate_decisions_duplicate_question_names_400() {
     let server = start_server();
     let resp = post_json(
@@ -701,6 +759,36 @@ fn generate_decisions_duplicate_question_names_400() {
         r#"{"model":{"providerID":"nowhere","id":"nothing"},"input":[],"questions":[{"type":"predicate","name":"refund","instructions":"Is this a refund request?"},{"type":"predicate","name":"refund","instructions":"Is this a refund request?"}]}"#,
     );
     assert_eq!(resp.status, 400, "duplicate questions body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"InvalidRequestError\"", "duplicate questions tag");
+    assert_contains(&resp.body, "\"field\":\"questions\"", "duplicate questions field");
+    assert_contains(
+        &resp.body,
+        "\"message\":\"Decision question names must be unique\"",
+        "duplicate questions message",
+    );
+}
+
+/// ACTIVE Round 3 (expected red until routes_misc lands; notes V1/V2).
+/// Upstream `video-generate.test.ts` L57,L121: well-formed unknown video
+/// id -> 404 (tag/fields derived from protocol `VideoNotFoundError`
+/// handler mapping). Malformed id -> 400 by the `VideoID` pattern
+/// (spec 400 response; upstream test asserts no tag for it).
+#[test]
+fn video_unknown_job_404_video_not_found() {
+    let server = start_server();
+    let unknown = format!("video_{}{}", "0".repeat(12), "A".repeat(14));
+    let resp = http_request(server.port, "GET", &format!("/api/experimental/generate/video/{unknown}"), None);
+    assert_eq!(resp.status, 404, "unknown video job body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"VideoNotFoundError\"", "unknown video tag");
+    assert_contains(&resp.body, &format!("\"videoID\":\"{unknown}\""), "unknown video videoID");
+    assert_contains(
+        &resp.body,
+        &format!("\"message\":\"Video not found: {unknown}\""),
+        "unknown video message",
+    );
+
+    let malformed = http_request(server.port, "GET", "/api/experimental/generate/video/not-a-video", None);
+    assert_eq!(malformed.status, 400, "malformed video id body: {}", malformed.body);
 }
 
 /// Upstream `video-generate.test.ts` (condensed): background job
@@ -753,6 +841,35 @@ fn video_generate_lifecycle_and_blob_range() {
     assert_eq!(missing.status, 404, "unknown video job body: {}", missing.body);
 }
 
+/// ACTIVE Round 3 (expected red until routes_misc lands; notes B3).
+/// Upstream `video-generate.test.ts` L142-143: POST blob with an
+/// unknown `sessionID` -> 404 before storing (tag/fields derived from
+/// protocol `SessionNotFoundError` via handlers/session-error.ts).
+#[test]
+fn blob_create_unknown_session_404_session_not_found() {
+    let server = start_server();
+    let session_id = format!("ses_{}", "0".repeat(26));
+    let resp = http_request_with_headers(
+        server.port,
+        "POST",
+        &format!("/api/experimental/blob?sessionID={session_id}"),
+        Some("0123456789abcdefghij"),
+        &[("Content-Type", "application/octet-stream")],
+    );
+    assert_eq!(resp.status, 404, "blob for unknown session body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"SessionNotFoundError\"", "blob unknown-session tag");
+    assert_contains(
+        &resp.body,
+        &format!("\"sessionID\":\"{session_id}\""),
+        "blob unknown-session sessionID",
+    );
+    assert_contains(
+        &resp.body,
+        &format!("\"message\":\"Session not found: {session_id}\""),
+        "blob unknown-session message",
+    );
+}
+
 /// Upstream `video-generate.test.ts` blob upload/label/edit (condensed;
 /// body stands in for the 20-byte MP4 ftyp fixture).
 #[test]
@@ -792,21 +909,30 @@ fn blob_upload_label_and_metadata_edit() {
     assert_eq!(too_big.status, 400, "oversize metadata body: {}", too_big.body);
 }
 
-/// Upstream `media.test.ts`: valid-but-absent hash -> 404
-/// `{_tag: "FileNotFoundError"}` (`handlers/media.ts`).
+/// ACTIVE Round 3 (expected red until routes_misc lands; notes M1).
+/// Upstream `media.test.ts` L190-192: valid-but-absent hash -> 404
+/// `{_tag: "FileNotFoundError"}` (`handlers/media.ts` L16-18 derives
+/// `path`/`message`).
 #[test]
-#[ignore = "pending: no /api/experimental/media route (fallback HTML); upstream media.test.ts"]
 fn media_missing_blob_404_file_not_found() {
     let server = start_server();
-    let path = format!("/api/experimental/media/{}", "0".repeat(64));
+    let hash = "0".repeat(64);
+    let path = format!("/api/experimental/media/{hash}");
     let resp = http_request(server.port, "GET", &path, None);
     assert_eq!(resp.status, 404, "media missing body: {}", resp.body);
     assert_contains(&resp.body, "\"_tag\":\"FileNotFoundError\"", "media missing tag");
+    assert_contains(&resp.body, &format!("\"path\":\"{path}\""), "media missing path");
+    assert_contains(
+        &resp.body,
+        &format!("\"message\":\"Media blob not found: {hash}\""),
+        "media missing message",
+    );
 }
 
-/// Upstream `media.test.ts`: malformed hashes -> 400.
+/// ACTIVE Round 3 (expected red until routes_misc lands; notes M2).
+/// Upstream `media.test.ts` L186-189: malformed hashes -> 400
+/// (status only upstream; `^[0-9a-f]{64}$` pattern).
 #[test]
-#[ignore = "pending: no /api/experimental/media route (fallback HTML); upstream media.test.ts"]
 fn media_invalid_hash_400() {
     let server = start_server();
     for invalid in ["deadbeef".to_string(), "A".repeat(64), "g".repeat(64)] {
@@ -851,10 +977,11 @@ fn media_project_flag_serves_only_referenced_blobs() {
     todo!("pending: project experimental.media_blob flag; upstream media.test.ts")
 }
 
+/// ACTIVE Round 3 (expected red until routes_misc lands; notes B1).
 /// Upstream `video-generate.test.ts`/`handlers/blob.ts`: missing blob
-/// (metadata and content) -> 404 `{_tag: "BlobNotFoundError"}`.
+/// (metadata and content) -> 404 `{_tag: "BlobNotFoundError"}`
+/// (tag/fields/message derived from protocol + blob-store).
 #[test]
-#[ignore = "pending: no blob get/content routes (fallback HTML); upstream video-generate.test.ts"]
 fn blob_missing_get_and_content_404_blob_not_found() {
     let server = start_server();
     let id = format!("blob_{}", "0".repeat(26));
@@ -865,13 +992,15 @@ fn blob_missing_get_and_content_404_blob_not_found() {
         let resp = http_request(server.port, "GET", &path, None);
         assert_eq!(resp.status, 404, "{path} body: {}", resp.body);
         assert_contains(&resp.body, "\"_tag\":\"BlobNotFoundError\"", "blob missing tag");
+        assert_contains(&resp.body, &format!("\"blobID\":\"{id}\""), "blob missing blobID");
+        assert_contains(&resp.body, &format!("\"message\":\"Blob not found: {id}\""), "blob missing message");
     }
 }
 
-/// Upstream `video-generate.test.ts`: traversal-shaped blob ID -> 400,
-/// never reaching disk.
+/// ACTIVE Round 3 (expected red until routes_misc lands; notes B2).
+/// Upstream `video-generate.test.ts` L123: traversal-shaped blob ID ->
+/// 400 (status only), never reaching disk.
 #[test]
-#[ignore = "pending: no blob id validation route (fallback HTML); upstream video-generate.test.ts"]
 fn blob_malformed_id_400() {
     let server = start_server();
     let resp = http_request(server.port, "GET", "/api/experimental/blob/blob_..%2F..%2Fsecret", None);

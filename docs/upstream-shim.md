@@ -157,3 +157,46 @@ discards all options; the shared Rust server serves its startup directory/global
 
 Restart Rust with a fresh DB (command above), then the two `bun run ../core/script/test.ts …` commands above.
 Expected until Rust fixes land: session-create 0/2 (A), model 0/1 (B).
+
+## Round 3 A-class run — 2026-12-12 20:30 +04
+
+Script: `scripts/upstream-a.sh` (bash only, `nice -n 10`, sequential). Builds nothing by
+default (assumes `target/debug/opencode-rust` exists); `--build` optionally runs
+`CARGO_BUILD_JOBS=2 nice -n 10 cargo build` first. This run used the existing binary as-is
+(no `--build`): `/home/user/projects/opencode-rust/target/debug/opencode-rust`.
+
+How: starts the Rust server on `${RUST_TEST_PORT:-14301}` (14301 used) with a temp DB
+(`/tmp/tmp.fr6M0QbFGt/opencode-rust.db`), waits on `/api/info`, then from
+`/tmp/opencode/upstream/packages/server` runs each file as
+`RUST_TEST_URL=http://127.0.0.1:14301 nice -n 10 bun run ../core/script/test.ts test/<f>.test.ts`,
+parses the bun pass/fail summary per file, and kills the server via trap + `fuser -k 14301/tcp`
+(port verified free afterwards). Logs retained at `/tmp/tmp.fr6M0QbFGt/logs/` (+ `server.log`);
+full run log `/tmp/opencode/upstream-a-run.log`. Script exit code 1 (test failures present,
+no harness errors).
+
+| File | Pass | Fail | Result |
+|---|---:|---:|---|
+| automation.test.ts | 0 | 3 | FAIL |
+| config.test.ts | 0 | 9 | FAIL |
+| env-secret.test.ts | 0 | 1 | FAIL |
+| heap-dump.test.ts | 0 | 2 | FAIL |
+| mcp-route.test.ts | 0 | 2 | FAIL |
+| message.test.ts | 0 | 2 | FAIL |
+| permission-duplicate-id.test.ts | 1 | 0 | PASS |
+| permission-saved.test.ts | 1 | 0 | PASS |
+| push-routes.test.ts | 2 | 0 | PASS |
+| session-create.test.ts | 2 | 0 | PASS |
+| session-delete-interactions.test.ts | 0 | 1 | FAIL |
+| session-form.test.ts | 0 | 1 | FAIL |
+| session-import.test.ts | 0 | 7 | FAIL |
+| session-move-interactions.test.ts | 0 | 1 | FAIL |
+| session-unarchive.test.ts | 3 | 0 | PASS |
+| session-update.test.ts | 2 | 0 | PASS |
+| shell-machine-cwd.test.ts | 0 | 2 | FAIL |
+| skill.test.ts | 0 | 1 | FAIL |
+| model.test.ts | 1 | 0 | PASS |
+| **Total** | **12** | **32** | no harness errors |
+
+Totals: 19 files, 44 tests — **12 pass / 32 fail**, 0 ERR; 7/19 files fully pass,
+12/19 files have failures. Versus Round 2 above: `session-create` now 2/0 (was 0/2, class A)
+and `model` now 1/0 (was 0/1, class B).
