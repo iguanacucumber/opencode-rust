@@ -1320,3 +1320,217 @@ fn global_shell_pty_unavailable_host_503_pending() {
     assert_contains(&body, "ServiceUnavailableError", "pty unavailable tag");
     assert_contains(&body, "\"service\":\"pty\"", "pty unavailable service");
 }
+
+// ---------------------------------------------------------------------------
+// Active (round 5): session param routes wired by main from the round-5
+// session-engine methods (`Engine::fork_session`, `Engine::switch_agent`,
+// `Engine::switch_model` in src/session.rs, plus the compact/context/diff
+// methods). Paths, bodies and responses below are pinned to
+// docs/spec/openapi.json (extracted via python):
+//   POST /api/session/{sessionID}/fork    body {"before": msg_id|null}?
+//                                         -> 200 {data: Session.Info}
+//   POST /api/session/{sessionID}/agent   body {"agent": Agent.ID} (req)
+//                                         -> 204
+//   POST /api/session/{sessionID}/model   body {"model": Model.Ref} (req)
+//                                         -> 204
+//   POST /api/session/{sessionID}/compact body {"id"?, "delivery"?}?
+//                                         -> 200 {data: Session.Inbox.Compaction}
+//   GET  /api/session/{sessionID}/context -> 200 {data: Session.Message.Info[]}
+//   GET  /api/session/{sessionID}/diff    -> 200 {data: FileDiff.Info[]}
+// As of writing none of the six routes exists in src/main.rs /
+// src/routes_misc.rs (probed: POSTs answer 405, GETs fall through to the
+// HTML fallback), so all six tests are EXPECTED-RED until main wires the
+// routes; they are deliberately active (not #[ignore]) so the wiring
+// cannot land half-done without turning them green. The complementary
+// ignored range-validation / deleted-location skeletons above stay as-is.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_fork_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{\"title\":\"Fork source\"}");
+
+    // Seed one history message via the existing synthetic route so the
+    // fork has history to copy (omitted `before` copies the full history).
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/synthetic"),
+        "{\"text\":\"Fork history\",\"resume\":false}",
+    );
+    assert_eq!(status, 200, "POST synthetic seed body: {body}");
+
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/fork"), "{}");
+    assert_eq!(status, 200, "POST fork body: {body}");
+    assert_contains(&body, "\"data\":", "fork data envelope");
+    let fork_id = extract_id(&body);
+    assert_ne!(fork_id, session_id, "fork must mint a new session id: {body}");
+    assert!(fork_id.starts_with("ses_"), "fork id must be ses_*: {fork_id}");
+    // Session.Info per spec: a fork is a child of its source and records
+    // the fork provenance {sessionID, boundary}.
+    assert_contains(&body, &format!("\"parentID\":\"{session_id}\""), "fork parentID is source session");
+    assert_contains(&body, "\"fork\":{", "fork info carries fork object");
+    assert_contains(
+        &body,
+        &format!("\"sessionID\":\"{session_id}\""),
+        "fork.sessionID is source session",
+    );
+    assert_contains(&body, "\"boundary\":{", "fork.boundary object present");
+
+    // The fork is persisted under its new id, with the copied history.
+    let (status, body) = http_get(port, &format!("/api/session/{fork_id}"));
+    assert_eq!(status, 200, "GET forked session body: {body}");
+    assert_contains(&body, &fork_id, "GET forked session id");
+    let (status, body) = http_get(port, &format!("/api/session/{fork_id}/message"));
+    assert_eq!(status, 200, "GET forked messages body: {body}");
+    assert_contains(&body, "Fork history", "forked session copies source history");
+    // Source session is untouched.
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}"));
+    assert_eq!(status, 200, "GET source session after fork body: {body}");
+    assert_contains(&body, &session_id, "source session id after fork");
+
+    let missing = fake_id("ses");
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{missing}/fork"), "{}");
+    assert_eq!(status, 404, "POST fork missing session body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "fork missing session tag");
+    assert_contains(&body, &missing, "fork missing sessionID");
+}
+
+#[test]
+fn session_agent_switch_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, created) = create_session(port, "{}");
+    assert_contains(&created, "\"agent\":\"build\"", "new session default agent (precondition)");
+
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/agent"), "{\"agent\":\"plan\"}");
+    assert_eq!(status, 204, "POST agent switch body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}"));
+    assert_eq!(status, 200, "GET session after agent switch body: {body}");
+    assert_contains(&body, "\"agent\":\"plan\"", "session agent after switch");
+
+    // `agent` is required by the spec: {} is rejected (400 typed-error
+    // envelope, or 422 from an extractor-based handler).
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/agent"), "{}");
+    assert!(
+        status == 400 || status == 422,
+        "POST agent switch without agent must be 400/422, got {status}: {body}"
+    );
+
+    let missing = fake_id("ses");
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{missing}/agent"), "{\"agent\":\"plan\"}");
+    assert_eq!(status, 404, "POST agent switch missing session body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "agent switch missing session tag");
+    assert_contains(&body, &missing, "agent switch missing sessionID");
+}
+
+#[test]
+fn session_model_switch_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/model"),
+        "{\"model\":{\"id\":\"m-switched\",\"providerID\":\"openrouter\"}}",
+    );
+    assert_eq!(status, 204, "POST model switch body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}"));
+    assert_eq!(status, 200, "GET session after model switch body: {body}");
+    assert_contains(&body, "\"model\":{", "session model present after switch");
+    assert_contains(&body, "\"id\":\"m-switched\"", "session model id after switch");
+    assert_contains(&body, "\"providerID\":\"openrouter\"", "session model provider after switch");
+
+    // `model` (with Model.Ref id+providerID) is required by the spec.
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/model"), "{}");
+    assert!(
+        status == 400 || status == 422,
+        "POST model switch without model must be 400/422, got {status}: {body}"
+    );
+
+    let missing = fake_id("ses");
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{missing}/model"),
+        "{\"model\":{\"id\":\"m-switched\",\"providerID\":\"openrouter\"}}",
+    );
+    assert_eq!(status, 404, "POST model switch missing session body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "model switch missing session tag");
+    assert_contains(&body, &missing, "model switch missing sessionID");
+}
+
+#[test]
+fn session_compact_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Empty body is spec-valid (id/delivery optional); delivery defaults
+    // to "steer". Response is {data: Session.Inbox.Compaction}.
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/compact"), "{}");
+    assert_eq!(status, 200, "POST compact body: {body}");
+    assert_contains(&body, "\"data\":{", "compact data envelope");
+    let compaction_id = extract_id(&body);
+    assert!(compaction_id.starts_with("msg_"), "compaction id must be msg_*: {compaction_id}");
+    assert_contains(&body, &format!("\"sessionID\":\"{session_id}\""), "compaction sessionID");
+    assert_contains(&body, "\"type\":\"compaction\"", "compaction type");
+    assert_contains(&body, "\"payload\":", "compaction payload present");
+    assert_contains(&body, "\"delivery\":\"steer\"", "compaction delivery defaults to steer");
+
+    let missing = fake_id("ses");
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{missing}/compact"), "{}");
+    assert_eq!(status, 404, "POST compact missing session body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "compact missing session tag");
+    assert_contains(&body, &missing, "compact missing sessionID");
+}
+
+#[test]
+fn session_context_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Shape-tolerant per spec {data: Session.Message.Info[]}: envelope
+    // `data` array on an empty session first.
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/context"));
+    assert_eq!(status, 200, "GET context (empty) body: {body}");
+    assert_contains(&body, "\"data\":[", "context data array (empty session)");
+
+    // Seed a message; context is "all messages after the last compaction".
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/synthetic"),
+        "{\"text\":\"Context seed text\",\"resume\":false}",
+    );
+    assert_eq!(status, 200, "POST synthetic seed body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/context"));
+    assert_eq!(status, 200, "GET context (seeded) body: {body}");
+    assert_contains(&body, "\"data\":[", "context data array (seeded session)");
+    assert_contains(&body, "Context seed text", "context contains seeded message");
+
+    let missing = fake_id("ses");
+    let (status, body) = http_get(port, &format!("/api/session/{missing}/context"));
+    assert_eq!(status, 404, "GET context missing session body: {body}");
+    assert_contains(&body, "SessionNotFoundError", "context missing session tag");
+    assert_contains(&body, &missing, "context missing sessionID");
+}
+
+#[test]
+fn session_diff_active_route() {
+    let server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Spec {data: FileDiff.Info[]}: a session with no turns/files diffs empty.
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/diff"));
+    assert_eq!(status, 200, "GET diff body: {body}");
+    assert_contains(&body, "\"data\":[]", "diff data array empty for new session");
+
+    let missing = fake_id("ses");
+    let (status, body) = http_get(port, &format!("/api/session/{missing}/diff"));
+    assert_eq!(status, 404, "GET diff missing session body: {body}");
+}

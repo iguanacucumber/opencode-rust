@@ -294,6 +294,67 @@ impl EventBus {
     }
 }
 
+impl EventBus {
+    /// Build a `SessionStatusUpdated` event (`type: "session.status"` —
+    /// the literal has no `.updated` suffix) without publishing it.
+    ///
+    /// Schema (`SessionStatusUpdated.data`, `additionalProperties: false`):
+    /// exactly `sessionID` plus `status`, where `status` is a
+    /// `SessionStatus` object — `{type: "idle"}`, `{type: "busy"}`, or
+    /// `{type: "retry", attempt, message, next[, action]}`. The `&str`
+    /// argument therefore becomes `{"type": status}`: pass `"idle"` or
+    /// `"busy"` for a schema-valid value. A bare `"retry"` would lack
+    /// its required fields, so retry states must be built with
+    /// [`Self::envelope`] directly.
+    #[must_use]
+    pub fn status_updated(&self, session_id: &str, status: &str) -> Value {
+        self.envelope("session.status", Some(session_id), serde_json::json!({"status": {"type": status}}))
+    }
+
+    /// Build a `session.idle` event without publishing it, via
+    /// [`Self::envelope`]. Schema data is exactly `{sessionID}`
+    /// (`additionalProperties: false`); the explicit `session_id`
+    /// always wins over any `sessionID` already in `data`.
+    #[must_use]
+    pub fn session_idle(&self, session_id: &str, data: Value) -> Value {
+        self.envelope("session.idle", Some(session_id), data)
+    }
+
+    /// Alias for [`Self::connected_envelope`]: the initial
+    /// `server.connected` frame (`{id, type, data: {stream}}`, no
+    /// `created`), sent unfiltered as the first frame of every
+    /// `GET /api/event` stream with a fresh [`stream_id`] per call site.
+    #[must_use]
+    pub fn server_connected(&self, stream: &str) -> Value {
+        self.connected_envelope(stream)
+    }
+
+    /// Build a minimal `session.execution.started` event: `data` is
+    /// exactly `{sessionID}`. The schema also requires `durable`,
+    /// which the envelope deliberately omits (see module docs).
+    #[must_use]
+    pub fn execution_started(&self, session_id: &str) -> Value {
+        self.envelope("session.execution.started", Some(session_id), Value::Null)
+    }
+
+    /// Build a minimal `session.execution.succeeded` event: `data` is
+    /// exactly `{sessionID}` (schema `durable` omitted, as above).
+    #[must_use]
+    pub fn execution_succeeded(&self, session_id: &str) -> Value {
+        self.envelope("session.execution.succeeded", Some(session_id), Value::Null)
+    }
+
+    /// Build a minimal `session.execution.failed` event: `data` is
+    /// exactly `{sessionID}`. Note the schema additionally requires
+    /// `data.error` (`Session.StructuredError`: `type` + `message`)
+    /// and `durable`; callers that have an error should build this
+    /// event via [`Self::envelope`] with `{"error": {...}}` instead.
+    #[must_use]
+    pub fn execution_failed(&self, session_id: &str) -> Value {
+        self.envelope("session.execution.failed", Some(session_id), Value::Null)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +686,78 @@ mod tests {
     fn subscriber_capacity_matches_upstream() {
         // Upstream `SubscriberCapacity = 4_096` (event-feed.ts).
         assert_eq!(SUBSCRIBER_CAPACITY, 4096);
+    }
+
+    #[test]
+    fn status_updated_matches_session_status_updated_schema() {
+        let bus = EventBus::new();
+        let ev = bus.status_updated("ses_1", "busy");
+        // Schema SessionStatusUpdated: required id+created+type+data,
+        // type literal is "session.status" (no ".updated" suffix).
+        assert_eq!(sorted_keys(&ev), ["created", "data", "id", "type"]);
+        assert!(ev["id"].as_str().expect("id is a string").starts_with("evt_"));
+        assert!(ev["created"].is_number());
+        assert_eq!(ev["type"], "session.status");
+        // data is exactly {sessionID, status}; status is a SessionStatus
+        // object ({type:"idle"|"busy"|"retry",...}), not a bare string.
+        assert_eq!(sorted_keys(&ev["data"]), ["sessionID", "status"]);
+        assert_eq!(ev["data"]["sessionID"], "ses_1");
+        assert_eq!(ev["data"]["status"], serde_json::json!({"type": "busy"}));
+
+        let ev = bus.status_updated("ses_2", "idle");
+        assert_eq!(ev["data"]["status"], serde_json::json!({"type": "idle"}));
+        assert_eq!(ev["data"]["sessionID"], "ses_2");
+    }
+
+    #[test]
+    fn session_idle_via_envelope_merges_session_id() {
+        let bus = EventBus::new();
+        // Schema data is exactly {sessionID}.
+        let ev = bus.session_idle("ses_1", Value::Null);
+        assert_eq!(sorted_keys(&ev), ["created", "data", "id", "type"]);
+        assert_eq!(ev["type"], "session.idle");
+        assert_eq!(sorted_keys(&ev["data"]), ["sessionID"]);
+        assert_eq!(ev["data"]["sessionID"], "ses_1");
+
+        // Extra payload keys survive; the explicit session_id wins.
+        let ev = bus.session_idle("ses_new", serde_json::json!({"sessionID": "ses_old", "extra": 1}));
+        assert_eq!(ev["type"], "session.idle");
+        assert_eq!(sorted_keys(&ev["data"]), ["extra", "sessionID"]);
+        assert_eq!(ev["data"]["sessionID"], "ses_new");
+    }
+
+    #[test]
+    fn server_connected_alias_matches_connected_envelope() {
+        let bus = EventBus::new();
+        for ev in [bus.connected_envelope("stream-1"), bus.server_connected("stream-1")] {
+            // Exact upstream initial frame: id + type + data.stream, no created.
+            assert_eq!(sorted_keys(&ev), ["data", "id", "type"]);
+            assert!(!ev.as_object().expect("object").contains_key("created"));
+            assert!(ev["id"].as_str().expect("id is a string").starts_with("evt_"));
+            assert_eq!(ev["type"], "server.connected");
+            assert_eq!(sorted_keys(&ev["data"]), ["stream"]);
+            assert_eq!(ev["data"]["stream"], "stream-1");
+        }
+    }
+
+    #[test]
+    fn execution_helpers_emit_minimal_session_id_data() {
+        let bus = EventBus::new();
+        let cases = [
+            (bus.execution_started("ses_1"), "session.execution.started"),
+            (bus.execution_succeeded("ses_1"), "session.execution.succeeded"),
+            // Minimal per spec: data is {sessionID} only, although the
+            // schema also requires data.error + durable (envelope omits
+            // durable; see execution_failed docs).
+            (bus.execution_failed("ses_1"), "session.execution.failed"),
+        ];
+        for (ev, ty) in cases {
+            assert_eq!(sorted_keys(&ev), ["created", "data", "id", "type"], "{ty}");
+            assert!(ev["id"].as_str().expect("id is a string").starts_with("evt_"), "{ty}");
+            assert!(ev["created"].is_number(), "{ty}");
+            assert_eq!(ev["type"], ty);
+            assert_eq!(sorted_keys(&ev["data"]), ["sessionID"], "{ty}");
+            assert_eq!(ev["data"]["sessionID"], "ses_1", "{ty}");
+        }
     }
 }

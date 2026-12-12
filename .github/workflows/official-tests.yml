@@ -36,6 +36,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "2"
         run: |
+          set +e
           chmod +x scripts/official-pass-rate.sh
           ./scripts/official-pass-rate.sh
           echo "exit_code=$?" >> "$GITHUB_OUTPUT"

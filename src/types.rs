@@ -513,6 +513,157 @@ pub fn message_wire(msg: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Stamp `time.busy` / `time.idle` on a session-info object in place.
+///
+/// Upstream semantics (verified in `/tmp/opencode/upstream`):
+/// `Session.Info.time` (`packages/schema/src/session.ts:46-55`) — `busy` =
+/// start of most recent execution (previous `idle` kept while it runs),
+/// `idle` = end of most recent completed execution, `viewed` = optional
+/// monotone watermark. `packages/core/src/session/projector.ts`:
+/// `Execution.Started` sets `time_busy = event.created` and leaves
+/// `time_updated` untouched (1121-1125); terminal
+/// Succeeded/Failed/Interrupted (except shutdown-interrupted) go through
+/// `projectIdle`/`terminalSummary` (865-901) — `time_idle` = terminal time
+/// forced to advance past the previous idle (at least +1ms, so unread
+/// `idle > viewed` stays strict), and `time_busy` is *not* removed: it is
+/// clamped to `min(busy, terminal)` unless a newer start (`busy > idle`)
+/// is still running. Running is therefore derived as
+/// `busy.is_some() && (idle.is_none() || busy > idle)`
+/// (`session/compaction-subagents.ts:99`, `plugin/provider/opencode-watches.ts:162`);
+/// unread as `idle.is_some() && (viewed.is_none() || idle > viewed)`
+/// (tui `session-tabs.tsx`), with `viewed` only ever advancing via
+/// `Session.view` (projector 1054-1062). No terminal: `idle` = null and
+/// `busy` kept iff running.
+///
+/// This helper's contract deliberately differs in two ways: on idle it
+/// *removes* `busy` (absent == not running here, instead of upstream's
+/// retained start time) and stamps wall-clock `now_ms()` (instead of the
+/// terminal message time). While busy it preserves any previous `idle`
+/// (upstream), so `busy > idle` also holds. `time.updated` is never
+/// touched (upstream Started/terminal/Viewed all leave it unchanged);
+/// `session_info_wire` fills `created`/`updated` if absent.
+///
+/// `busy=true`: sets `time.busy = now`.
+/// `busy=false` (idle transition): removes `time.busy` and sets
+/// `time.idle = now` — but only if a busy stamp was present or no idle is
+/// recorded yet, so a repeated idle call does not bump `idle`. Missing or
+/// non-object `info`/`time` is (re)created as an object.
+pub fn touch_session_times(info: &mut Value, busy: bool) {
+    if !info.is_object() {
+        *info = Value::Object(serde_json::Map::new());
+    }
+    let obj = info.as_object_mut().expect("info just ensured object");
+    if !matches!(obj.get("time"), Some(Value::Object(_))) {
+        obj.insert("time".into(), Value::Object(serde_json::Map::new()));
+    }
+    let time = obj
+        .get_mut("time")
+        .and_then(Value::as_object_mut)
+        .expect("time just ensured object");
+    let now = now_ms();
+    if busy {
+        time.insert("busy".into(), Value::from(now));
+    } else {
+        let was_busy = matches!(time.get("busy"), Some(v) if !v.is_null());
+        time.remove("busy");
+        let has_idle = matches!(time.get("idle"), Some(v) if !v.is_null());
+        if was_busy || !has_idle {
+            time.insert("idle".into(), Value::from(now));
+        }
+    }
+}
+
+/// `Session.Message.Assistant.Text` (`AssistantContent` variant, openapi
+/// `Session.Message.Assistant.Text_1`): required `type`/`text`, no other
+/// keys emitted (`native` is optional upstream and omitted).
+pub fn text_part(text: &str) -> Value {
+    serde_json::json!({"type": "text", "text": text})
+}
+
+/// `Session.Message.Assistant.Reasoning` (openapi
+/// `Session.Message.Assistant.Reasoning_1`): required `type`/`text`;
+/// optional `native`/`time{created}` are omitted.
+pub fn reasoning_part(text: &str) -> Value {
+    serde_json::json!({"type": "reasoning", "text": text})
+}
+
+/// `Session.Message.Assistant.Tool` (openapi
+/// `Session.Message.Assistant.Tool_1`): required
+/// `type`/`id`/`name`/`state`/`time{created}`; `executed`/`native` omitted.
+/// There is no top-level `input` upstream — input lives in
+/// `state.input` (object, except `streaming` where it is a string).
+///
+/// `state` is a full ToolState object
+/// (`{status: "streaming"|"running"|"completed"|"error", ...}`) or a bare
+/// status string shorthand. Normalization: a missing/null `status`
+/// defaults to `"running"`; a missing/null `state.input` is filled from
+/// `input` (stringified for `streaming`, verbatim otherwise) while a
+/// present `state.input` wins over `input`; `running` gains `metadata: {}`
+/// if absent. `completed` (`content`/`metadata`) and `error` (`error`)
+/// fields are caller-supplied via `state` and are not fabricated.
+/// `time.created` is stamped with `now_ms()`.
+pub fn tool_part(id: &str, name: &str, input: Value, state: Value) -> Value {
+    fn streaming_input(v: Value) -> Value {
+        match v {
+            Value::String(_) => v,
+            other => Value::String(other.to_string()),
+        }
+    }
+    fn has_non_null(map: &serde_json::Map<String, Value>, key: &str) -> bool {
+        matches!(map.get(key), Some(v) if !v.is_null())
+    }
+    let fallback_input = input.clone();
+    let mut state_map = match state {
+        Value::Object(map) => map,
+        Value::String(status) => {
+            let mut map = serde_json::Map::new();
+            let effective_input = if status == "streaming" { streaming_input(input) } else { input };
+            map.insert("status".into(), Value::String(status.clone()));
+            map.insert("input".into(), effective_input);
+            if status == "running" {
+                map.insert("metadata".into(), Value::Object(serde_json::Map::new()));
+            }
+            map
+        }
+        _ => {
+            let mut map = serde_json::Map::new();
+            map.insert("status".into(), Value::String("running".into()));
+            map.insert(
+                "input".into(),
+                if input.is_object() {
+                    input
+                } else {
+                    Value::Object(serde_json::Map::new())
+                },
+            );
+            map.insert("metadata".into(), Value::Object(serde_json::Map::new()));
+            map
+        }
+    };
+    if !has_non_null(&state_map, "status") {
+        state_map.insert("status".into(), Value::String("running".into()));
+    }
+    let status = state_map.get("status").and_then(Value::as_str).unwrap_or("running").to_string();
+    if !has_non_null(&state_map, "input") {
+        let effective_input = if status == "streaming" {
+            streaming_input(fallback_input)
+        } else {
+            fallback_input
+        };
+        state_map.insert("input".into(), effective_input);
+    }
+    if status == "running" && !has_non_null(&state_map, "metadata") {
+        state_map.insert("metadata".into(), Value::Object(serde_json::Map::new()));
+    }
+    serde_json::json!({
+        "type": "tool",
+        "id": id,
+        "name": name,
+        "state": Value::Object(state_map),
+        "time": {"created": now_ms()},
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,5 +885,127 @@ mod tests {
         let v = message_wire(&json!({"role": "assistant", "sessionID": "ses_1", "content": []}));
         assert_eq!(keys(&v), BTreeSet::from(["content", "id", "time", "type"]));
         assert_eq!(v["type"], "assistant");
+    }
+
+    #[test]
+    fn text_and_reasoning_parts_exact() {
+        assert_eq!(text_part("hi"), json!({"type": "text", "text": "hi"}));
+        assert_eq!(keys(&text_part("")), BTreeSet::from(["text", "type"]));
+        assert_eq!(reasoning_part("thinking"), json!({"type": "reasoning", "text": "thinking"}));
+        assert_eq!(keys(&reasoning_part("")), BTreeSet::from(["text", "type"]));
+    }
+
+    #[test]
+    fn tool_part_upstream_shape_input_fills_state() {
+        let before = now_ms();
+        let v = tool_part("call_1", "web_search", json!({"q": "x"}), json!({"status": "running"}));
+        let after = now_ms();
+        assert_eq!(keys(&v), BTreeSet::from(["id", "name", "state", "time", "type"]));
+        assert_eq!(v["type"], "tool");
+        assert_eq!(v["id"], "call_1");
+        assert_eq!(v["name"], "web_search");
+        assert_eq!(keys(&v["state"]), BTreeSet::from(["input", "metadata", "status"]));
+        assert_eq!(v["state"]["status"], "running");
+        assert_eq!(v["state"]["input"], json!({"q": "x"}));
+        assert_eq!(v["state"]["metadata"], json!({}));
+        assert_eq!(keys(&v["time"]), BTreeSet::from(["created"]));
+        let created = v["time"]["created"].as_i64().expect("created is a number");
+        assert!((before..=after).contains(&created));
+    }
+
+    #[test]
+    fn tool_part_state_input_wins_and_status_shorthand() {
+        // Present `state.input` wins over the `input` argument.
+        let v = tool_part(
+            "c2",
+            "bash",
+            json!({"cmd": "ignored"}),
+            json!({"status": "running", "input": {"cmd": "ls"}, "metadata": {"k": 1}}),
+        );
+        assert_eq!(v["state"]["input"], json!({"cmd": "ls"}));
+        assert_eq!(v["state"]["metadata"], json!({"k": 1}));
+        // Bare status string shorthand builds the state object.
+        let v = tool_part("c3", "bash", json!({"cmd": "ls"}), json!("running"));
+        assert_eq!(v["state"], json!({"status": "running", "input": {"cmd": "ls"}, "metadata": {}}));
+        // Missing status defaults to running.
+        let v = tool_part("c4", "bash", json!({}), json!({}));
+        assert_eq!(v["state"]["status"], "running");
+        assert!(v["state"]["input"].is_object());
+    }
+
+    #[test]
+    fn tool_part_streaming_input_is_string() {
+        let v = tool_part("c5", "bash", json!("{\"cmd\":"), json!("streaming"));
+        assert_eq!(v["state"], json!({"status": "streaming", "input": "{\"cmd\":"}));
+        // Non-string streaming input is stringified (compact JSON).
+        let v = tool_part("c6", "bash", json!({"cmd": "ls"}), json!({"status": "streaming"}));
+        assert_eq!(v["state"]["input"], "{\"cmd\":\"ls\"}");
+    }
+
+    #[test]
+    fn tool_part_completed_state_passes_through() {
+        let state = json!({
+            "status": "completed", "input": {"cmd": "ls"},
+            "content": [{"type": "text", "text": "out"}], "metadata": {},
+        });
+        let v = tool_part("c7", "bash", json!({"cmd": "ignored"}), state.clone());
+        assert_eq!(v["state"], state);
+    }
+
+    #[test]
+    fn touch_session_times_busy_then_idle() {
+        let mut info = json!({
+            "id": "ses_1",
+            "time": {"created": 10, "updated": 20, "idle": 5, "viewed": 6},
+        });
+        let before = now_ms();
+        touch_session_times(&mut info, true);
+        let after = now_ms();
+        let busy = info["time"]["busy"].as_i64().expect("busy stamped");
+        assert!((before..=after).contains(&busy));
+        // Previous idle/viewed and created/updated preserved while busy.
+        assert_eq!(info["time"]["idle"], 5);
+        assert_eq!(info["time"]["viewed"], 6);
+        assert_eq!(info["time"]["created"], 10);
+        assert_eq!(info["time"]["updated"], 20);
+        assert_eq!(info["id"], "ses_1");
+
+        let before = now_ms();
+        touch_session_times(&mut info, false);
+        let after = now_ms();
+        assert!(info["time"].as_object().is_some_and(|t| !t.contains_key("busy")));
+        let idle = info["time"]["idle"].as_i64().expect("idle stamped");
+        assert!((before..=after).contains(&idle));
+        assert_eq!(info["time"]["created"], 10);
+        assert_eq!(info["time"]["updated"], 20);
+        assert_eq!(info["time"]["viewed"], 6);
+    }
+
+    #[test]
+    fn touch_session_times_idle_without_busy() {
+        // No busy and no idle yet: first idle is recorded.
+        let mut info = json!({});
+        touch_session_times(&mut info, false);
+        assert!(info["time"]["idle"].is_number());
+        assert!(info["time"].as_object().is_some_and(|t| !t.contains_key("busy")));
+        // Repeated idle call (already idle) does not bump `idle`.
+        let first = info["time"]["idle"].clone();
+        touch_session_times(&mut info, false);
+        assert_eq!(info["time"]["idle"], first);
+        // Already-idle with a pre-existing stamp is left alone.
+        let mut info = json!({"time": {"created": 1, "updated": 2, "idle": 42}});
+        touch_session_times(&mut info, false);
+        assert_eq!(info["time"]["idle"], 42);
+    }
+
+    #[test]
+    fn touch_session_times_creates_missing_objects() {
+        let mut info = json!(null);
+        touch_session_times(&mut info, true);
+        assert!(info["time"]["busy"].is_number());
+        let mut info = json!({"id": "ses_2", "time": "bogus"});
+        touch_session_times(&mut info, true);
+        assert!(info["time"]["busy"].is_number());
+        assert_eq!(info["id"], "ses_2");
     }
 }

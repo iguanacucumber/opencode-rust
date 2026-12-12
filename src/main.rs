@@ -42,7 +42,8 @@ pub struct AppState {
     pub directory: String,
     /// Serialized full model list (built once; avoids cloning the whole
     /// catalog per request).
-    pub models_json: std::sync::OnceLock<String>,
+    pub models_json: Arc<std::sync::RwLock<String>>,
+    pub pty_hub: Arc<pty_ws::PtyHub>,
 }
 
 fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
@@ -136,10 +137,8 @@ async fn list_models(State(s): State<AppState>, axum::extract::RawQuery(raw): ax
     let loc_dir = query_one(&pairs, "location[directory]");
     let dir = loc_dir.as_deref().unwrap_or(&s.directory);
     if types.is_empty() && dir == s.directory {
-        // Pre-serialized once: per-request cost is a memcpy of the body.
-        let body = s.models_json.get_or_init(|| {
-            serde_json::to_string(&json!({"location": {"directory": dir}, "data": s.registry.models})).unwrap_or_default()
-        });
+        // Pre-serialized cache: per-request cost is a memcpy of the body.
+        let body = s.models_json.read().map(|g| g.clone()).unwrap_or_default();
         return axum::response::Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/json")
@@ -147,7 +146,7 @@ async fn list_models(State(s): State<AppState>, axum::extract::RawQuery(raw): ax
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     let mut models = if dir == s.directory {
-        s.registry.models.clone()
+        s.registry.models_snapshot()
     } else {
         let base = catalog::fallback_models();
         let extra = catalog::config_models(&config::load(dir).raw);
@@ -165,7 +164,7 @@ async fn default_model(State(s): State<AppState>) -> Json<Value> {
     let (pid, mid) = s.engine.default_model();
     match s.registry.model(&pid, &mid) {
         Some(m) => located(&s.directory, m),
-        None => located(&s.directory, s.registry.models.first().cloned()),
+        None => located(&s.directory, s.registry.models_snapshot().first().cloned()),
     }
 }
 
@@ -541,6 +540,89 @@ async fn session_export(
     }
 }
 
+
+async fn session_fork(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let last_msg = s.engine.messages(&id).last().and_then(|m| m.get("id")).and_then(|v| v.as_str()).map(|x| x.to_string());
+    match s.engine.fork_session(&id) {
+        Ok(mut info) => {
+            let new_id = info.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            info["parentID"] = json!(id);
+            let boundary = match &last_msg {
+                Some(mid) => json!({"type": "through", "messageID": mid}),
+                None => json!({"type": "through", "messageID": crate::types::gen_id("msg")}),
+            };
+            info["fork"] = json!({"sessionID": id, "boundary": boundary});
+            if let Some(sess) = s.engine.sessions.lock().unwrap().get_mut(&new_id) {
+                sess.info = info.clone();
+            }
+            s.engine.db.upsert_session(&info).ok();
+            Json(json!({"data": crate::types::session_info_wire(&info)})).into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response(),
+    }
+}
+
+async fn session_switch_agent(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let Some(agent) = body.get("agent").and_then(|v| v.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("missing agent"))).into_response();
+    };
+    if !s.engine.exists(&id) {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
+    }
+    let _ = s.engine.switch_agent(&id, json!(agent));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_switch_model(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let Some(model) = body.get("model") else {
+        return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("missing model"))).into_response();
+    };
+    if !s.engine.exists(&id) {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
+    }
+    let _ = s.engine.switch_model(&id, model.clone());
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_compact(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match s.engine.compact(&id) {
+        Ok(msg) => {
+            let delivery = "steer";
+            Json(json!({"data": {
+                "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                "sessionID": id,
+                "time": {"created": msg.pointer("/time/created").cloned().unwrap_or(json!(crate::types::now_ms()))},
+                "type": "compaction",
+                "payload": {"summary": msg.get("summary").cloned().unwrap_or(json!(""))},
+                "delivery": delivery,
+            }})).into_response()
+        }
+        Err(session::SessionError::NotFound(mid)) => (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &mid))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
+    }
+}
+
+async fn session_context(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !s.engine.exists(&id) {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
+    }
+    Json(json!({"data": s.engine.context_messages(&id).iter().map(crate::types::message_wire).collect::<Vec<_>>()})).into_response()
+}
+
+async fn session_diff(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !s.engine.exists(&id) {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
+    }
+    Json(json!({"data": s.engine.diff_turns(&id)})).into_response()
+}
+
+async fn session_context_usage(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !s.engine.exists(&id) {
+        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
+    }
+    Json(json!({"data": s.engine.context_usage(&id)})).into_response()
+}
+
 async fn session_messages(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -758,21 +840,61 @@ async fn main() -> anyhow::Result<()> {
     let db = Arc::new(storage::Db::open(&db_path)?);
 
     let mut registry = providers::build_registry();
-    match tokio::time::timeout(std::time::Duration::from_secs(3), catalog::refresh(&registry.models)).await {
-        Ok(models) if !models.is_empty() => registry.models = models,
-        _ => {}
+    {
+        let cfg = config::load(&directory);
+        registry.merge_config(&cfg.raw);
+        // Policy gate: `provider.use` deny rules remove providers (and their
+        // models) entirely (upstream integration-policy semantics).
+        let denied_all = cfg.raw.get("policies").and_then(|v| v.as_array()).map(|rules| {
+            rules.iter().any(|r| r.get("action").and_then(|v| v.as_str()) == Some("provider.use")
+                && r.get("effect").and_then(|v| v.as_str()) == Some("deny")
+                && r.get("resource").and_then(|v| v.as_str()) == Some("*"))
+        }).unwrap_or(false);
+        if denied_all {
+            registry.infos.retain(|p| false);
+            if let Ok(mut g) = registry.models.write() { g.retain(|_| false); }
+        }
     }
-    registry.merge_config(&config::load(&directory).raw);
     let registry = Arc::new(registry);
     let bus = EventBus::new();
     let engine = Arc::new(session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
+    let models_json = Arc::new(std::sync::RwLock::new(
+        serde_json::to_string(&json!({"location": {"directory": directory}, "data": registry.models_snapshot()})).unwrap_or_default(),
+    ));
     let state = AppState {
         registry,
         engine,
         bus,
         directory,
-        models_json: std::sync::OnceLock::new(),
+        models_json,
+        pty_hub: Arc::new(pty_ws::PtyHub::default()),
     };
+
+    // Background catalog refresh: listener binds immediately with the fallback
+    // catalog; live models.dev data swaps in when ready (config merge reapplied).
+    {
+        let reg = state.registry.clone();
+        let cache = state.models_json.clone();
+        let dir = state.directory.clone();
+        tokio::spawn(async move {
+            let fallback = reg.models_snapshot();
+            let denied_all = config::load(&dir).raw.get("policies").and_then(|v| v.as_array()).map(|rules| {
+                rules.iter().any(|r| r.get("action").and_then(|v| v.as_str()) == Some("provider.use")
+                    && r.get("effect").and_then(|v| v.as_str()) == Some("deny")
+                    && r.get("resource").and_then(|v| v.as_str()) == Some("*"))
+            }).unwrap_or(false);
+            if denied_all { return; }
+            if let Ok(models) = tokio::time::timeout(std::time::Duration::from_secs(10), catalog::refresh(&fallback)).await {
+                if !models.is_empty() {
+                    let extra = catalog::config_models(&config::load(&dir).raw);
+                    let merged = catalog::merge_models(models, extra);
+                    reg.replace_models(merged);
+                    let body = serde_json::to_string(&json!({"location": {"directory": dir}, "data": reg.models_snapshot()})).unwrap_or_default();
+                    if let Ok(mut g) = cache.write() { *g = body; }
+                }
+            }
+        });
+    }
 
     let app = Router::new()
         .route("/api/info", get(info))
@@ -802,6 +924,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/session/{sessionID}/move", post(session_move))
         .route("/api/session/{sessionID}/synthetic", post(session_synthetic))
         .route("/api/session/{sessionID}/interrupt", post(session_interrupt))
+        .route("/api/session/{sessionID}/fork", post(session_fork))
+        .route("/api/session/{sessionID}/agent", post(session_switch_agent))
+        .route("/api/session/{sessionID}/model", post(session_switch_model))
+        .route("/api/session/{sessionID}/compact", post(session_compact))
+        .route("/api/session/{sessionID}/context", get(session_context))
+        .route("/api/session/{sessionID}/diff", get(session_diff))
+        .route("/api/experimental/session/{sessionID}/context/usage", get(session_context_usage))
         .route("/api/event", get(event_stream))
         .merge(routes_misc::router())
         .fallback(get(fallback_html))

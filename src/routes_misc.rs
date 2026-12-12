@@ -53,7 +53,13 @@ stub_get!(list_flats, json!([]));
 stub_get!(list_pty, json!([]));
 stub_get!(list_references, json!([]));
 stub_get!(list_worktrees, json!([]));
-stub_get!(list_flags_out, json!({}));
+async fn list_flags_out(State(s): State<crate::AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> Json<Value> {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::query_one(&pairs, "location[directory]")
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| s.directory.clone());
+    Json(located(&dir, crate::config::feature_flags(&dir)))
+}
 stub_get!(voice_models, json!([]));
 stub_get!(search_providers, json!([]));
 async fn usage_limits(State(s): State<crate::AppState>) -> Json<Value> {
@@ -396,7 +402,55 @@ async fn credential_list() -> Json<Value> {
     Json(json!({"data": data}))
 }
 
-async fn credential_create(Json(body): Json<Value>) -> impl IntoResponse {
+/// `provider.use` policy check against `config::load(directory).raw["policies"]`
+/// (rules: `{action, resource, effect}`). Specific resources beat `"*"`;
+/// at the same specificity a deny wins (so a generated allowlist —
+/// deny `*` plus allow-specific — still allows the listed providers).
+fn provider_use_denied(directory: &str, resource: &str) -> bool {
+    let cfg = crate::config::load(directory);
+    let Some(rules) = cfg.raw.get("policies").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let (mut specific_deny, mut specific_allow, mut wild_deny) = (false, false, false);
+    for rule in rules {
+        if rule.get("action").and_then(|v| v.as_str()) != Some("provider.use") {
+            continue;
+        }
+        let Some(rule_resource) = rule.get("resource").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let effect = rule.get("effect").and_then(|v| v.as_str());
+        if rule_resource == "*" {
+            if effect == Some("deny") {
+                wild_deny = true;
+            }
+        } else if rule_resource == resource || glob_match(rule_resource, resource) {
+            match effect {
+                Some("deny") => specific_deny = true,
+                Some("allow") => specific_allow = true,
+                _ => {}
+            }
+        }
+    }
+    specific_deny || (!specific_allow && wild_deny)
+}
+
+fn integration_policy_denied(directory: &str, integration_id: &str) -> Option<axum::response::Response> {
+    if provider_use_denied(directory, integration_id) {
+        Some(err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!("Policy denied provider.use for {integration_id}"),
+                vec![("kind", json!("integration_policy"))],
+            ),
+        ))
+    } else {
+        None
+    }
+}
+
+async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Value>) -> impl IntoResponse {
     let Some(integration_id) = body
         .get("integrationID")
         .or_else(|| body.get("integrationId"))
@@ -410,6 +464,9 @@ async fn credential_create(Json(body): Json<Value>) -> impl IntoResponse {
         )
         .into_response();
     };
+    if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
+        return resp.into_response();
+    }
     let Some(value_raw) = body.get("value") else {
         return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", "value is required".to_string()).into_response();
     };
@@ -476,6 +533,40 @@ async fn credential_activate(Path(id): Path<String>) -> StatusCode {
         }
     }
     StatusCode::NO_CONTENT
+}
+
+async fn integration_connect_key(
+    State(s): State<crate::AppState>,
+    Path(integration_id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
+        return resp.into_response();
+    }
+    let parsed = body_json(&body);
+    let Some(key) = parsed.get("key").and_then(|v| v.as_str()).filter(|k| !k.is_empty()) else {
+        return bad_request("key is required and must be a non-empty string").into_response();
+    };
+    let label = parsed.get("label").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let entry = json!({
+        "id": crate::types::gen_id("cred"),
+        "integrationID": integration_id.clone(),
+        "label": label,
+        "active": true,
+        "value": {"type": "key", "key": key},
+    });
+    {
+        let mut guard = lock_credentials();
+        for existing in guard.iter_mut() {
+            if existing.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()) {
+                if let Some(obj) = existing.as_object_mut() {
+                    obj.insert("active".to_string(), Value::Bool(false));
+                }
+            }
+        }
+        guard.push(entry);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 // --- filesystem (confined to AppState.directory) ---
@@ -2312,10 +2403,177 @@ fn automation_apply_advance(id: &str, snapshot: &Value, now: i64, manual: bool, 
     });
 }
 
-fn execute_code_action(s: &crate::AppState, entry: &Value, code: &str) -> (bool, String, Option<Value>, bool) {
+// --- bounded command execution (REVIEW2 blocking) ---
+// Thread+channel timeout pattern mirroring `tools.rs` `run_bash`: a waiter
+// thread polls `try_wait` and reports over mpsc; the caller waits with
+// `recv_timeout` and kills the child on timeout. Reader threads drain the
+// pipes fully (so the child never blocks on a full pipe) but retain at most
+// CAPTURE_CAP_BYTES per stream, bounding memory while a command runs.
+const CAPTURE_CAP_BYTES: usize = 100 * 1024;
+const DEFAULT_SHELL_TIMEOUT_MS: u64 = 120_000;
+const CODE_ACTION_TIMEOUT_MS: u64 = 30_000;
+
+fn cap_output_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n(truncated)", &s[..end])
+}
+
+struct CapturedCommand {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    code: Option<i32>,
+    timed_out: bool,
+    spawn_error: Option<String>,
+}
+
+fn spawn_capped_reader<R>(reader: Option<R>, cap: usize) -> (std::sync::Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>)
+where
+    R: std::io::Read + Send + 'static,
+{
+    let buf = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let thread_buf = std::sync::Arc::clone(&buf);
+    let handle = std::thread::spawn(move || {
+        let Some(mut reader) = reader else { return };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut b) = thread_buf.lock() {
+                        let room = cap.saturating_sub(b.len());
+                        if room > 0 {
+                            let take = room.min(n);
+                            b.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (buf, handle)
+}
+
+fn snapshot_buf(buf: &std::sync::Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
+    buf.lock().map(|b| b.clone()).unwrap_or_default()
+}
+
+/// Blocking bounded capture; call via `tokio::task::spawn_blocking`.
+/// `on_pid` fires right after spawn (shell_create stores it for delete-kill).
+fn run_command_capped_blocking(
+    program: &str,
+    args: &[String],
+    cwd: &std::path::Path,
+    timeout_ms: u64,
+    on_pid: impl FnOnce(u32),
+) -> CapturedCommand {
+    let mut child = match std::process::Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return CapturedCommand {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                code: None,
+                timed_out: false,
+                spawn_error: Some(e.to_string()),
+            };
+        }
+    };
+    on_pid(child.id());
+    let (stdout_buf, stdout_thread) = spawn_capped_reader(child.stdout.take(), CAPTURE_CAP_BYTES);
+    let (stderr_buf, stderr_thread) = spawn_capped_reader(child.stderr.take(), CAPTURE_CAP_BYTES);
+    let child = std::sync::Arc::new(Mutex::new(child));
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Option<i32>, std::io::Error>>();
+    let waiter_child = std::sync::Arc::clone(&child);
+    std::thread::spawn(move || {
+        let result = loop {
+            let status = match waiter_child.lock() {
+                Ok(mut guard) => guard.try_wait(),
+                Err(_) => Err(std::io::Error::new(std::io::ErrorKind::Other, "child lock poisoned")),
+            };
+            match status {
+                Ok(Some(status)) => break Ok(status.code()),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tx.send(result);
+    });
+    // `timeout_ms == 0` means wait until the command exits (tools.rs semantics);
+    // callers here always pass a positive deadline.
+    let outcome = if timeout_ms == 0 {
+        match rx.recv() {
+            Ok(v) => Ok(v),
+            Err(_) => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        }
+    } else {
+        rx.recv_timeout(std::time::Duration::from_millis(timeout_ms))
+    };
+    match outcome {
+        Ok(Ok(code)) => {
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            CapturedCommand {
+                stdout: snapshot_buf(&stdout_buf),
+                stderr: snapshot_buf(&stderr_buf),
+                code,
+                timed_out: false,
+                spawn_error: None,
+            }
+        }
+        Ok(Err(e)) => CapturedCommand {
+            stdout: snapshot_buf(&stdout_buf),
+            stderr: snapshot_buf(&stderr_buf),
+            code: None,
+            timed_out: false,
+            spawn_error: Some(e.to_string()),
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if let Ok(mut guard) = child.lock() {
+                let _ = guard.kill();
+                let _ = guard.wait();
+            }
+            // Do not join reader threads: grandchildren may keep pipes open.
+            CapturedCommand {
+                stdout: snapshot_buf(&stdout_buf),
+                stderr: snapshot_buf(&stderr_buf),
+                code: None,
+                timed_out: true,
+                spawn_error: None,
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => CapturedCommand {
+            stdout: snapshot_buf(&stdout_buf),
+            stderr: snapshot_buf(&stderr_buf),
+            code: None,
+            timed_out: false,
+            spawn_error: Some("command waiter disconnected".to_string()),
+        },
+    }
+}
+
+fn captured_combined_text(cap: &CapturedCommand) -> String {
+    let mut text = String::from_utf8_lossy(&cap.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&cap.stderr));
+    cap_output_bytes(&text, CAPTURE_CAP_BYTES)
+}
+
+async fn execute_code_action(s: &crate::AppState, entry: &Value, code: &str) -> (bool, String, Option<Value>, bool) {
     // Returns (ok, output, state, done). Runs `bun -e` with a minimal tools shim
     // (tools.opencode.models) mirroring upstream Code Mode input/output shape.
-    let total = s.registry.models.len();
+    let total = s.registry.models_snapshot().len();
     let state_json = entry.get("state").map(|v| v.to_string()).unwrap_or_else(|| "null".to_string());
     let args_json = entry
         .pointer("/action/args")
@@ -2333,38 +2591,48 @@ fn execute_code_action(s: &crate::AppState, entry: &Value, code: &str) -> (bool,
     script.push_str("(async () => { const __r = await (async () => {\n");
     script.push_str(code);
     script.push_str("\n})(); console.log('__AUTOMATION_RESULT__' + JSON.stringify(__r === undefined ? null : __r)); })().catch((e) => { console.error(e && e.stack ? e.stack : String(e)); process.exit(3); });\n");
-    let directory = entry.get("directory").and_then(|v| v.as_str()).unwrap_or(&s.directory);
-    let output = std::process::Command::new("bun")
-        .arg("-e")
-        .arg(&script)
-        .current_dir(directory)
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-            let mut result: Value = Value::Null;
-            let mut logs: Vec<String> = Vec::new();
-            for line in stdout.lines() {
-                if let Some(rest) = line.strip_prefix("__AUTOMATION_RESULT__") {
-                    result = serde_json::from_str(rest).unwrap_or(Value::Null);
-                } else {
-                    logs.push(line.to_string());
-                }
+    let directory = entry.get("directory").and_then(|v| v.as_str()).unwrap_or(&s.directory).to_owned();
+    let bun_args = vec!["-e".to_string(), script];
+    let joined = tokio::task::spawn_blocking(move || {
+        run_command_capped_blocking("bun", &bun_args, std::path::Path::new(&directory), CODE_ACTION_TIMEOUT_MS, |_| {})
+    })
+    .await;
+    let captured = match joined {
+        Ok(c) => c,
+        Err(e) => return (false, format!("failed to run code action: {e}"), None, false),
+    };
+    if let Some(e) = &captured.spawn_error {
+        return (false, format!("failed to run code action: {e}"), None, false);
+    }
+    if captured.timed_out {
+        let text = captured_combined_text(&captured);
+        let text = if text.is_empty() {
+            format!("(timeout after {CODE_ACTION_TIMEOUT_MS}ms, killed)")
+        } else {
+            format!("{text}\n(timeout after {CODE_ACTION_TIMEOUT_MS}ms, killed)")
+        };
+        return (false, text, None, false);
+    }
+    if captured.code == Some(0) {
+        let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
+        let mut result: Value = Value::Null;
+        let mut logs: Vec<String> = Vec::new();
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("__AUTOMATION_RESULT__") {
+                result = serde_json::from_str(rest).unwrap_or(Value::Null);
+            } else {
+                logs.push(line.to_string());
             }
-            let state = result.get("state").cloned();
-            let done = result.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
-            (true, logs.join("\n"), state, done)
         }
-        Ok(out) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-            (false, text.trim().to_string(), None, false)
-        }
-        Err(e) => (false, format!("failed to run code action: {e}"), None, false),
+        let state = result.get("state").cloned();
+        let done = result.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+        (true, logs.join("\n"), state, done)
+    } else {
+        (false, captured_combined_text(&captured).trim().to_string(), None, false)
     }
 }
 
-fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool) {
+async fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool) {
     let id = snapshot.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     if id.is_empty() {
         return;
@@ -2463,23 +2731,40 @@ fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool) {
                 .and_then(|v| v.as_str())
                 .unwrap_or(&s.directory)
                 .to_owned();
-            let out = std::process::Command::new("/bin/bash")
-                .arg("-c")
-                .arg(&command)
-                .current_dir(&directory)
-                .output();
-            let (text, ok) = match out {
-                Ok(o) => {
-                    let code = o.status.code();
-                    let mut t = String::from_utf8_lossy(&o.stdout).into_owned();
-                    t.push_str(&String::from_utf8_lossy(&o.stderr));
-                    (
-                        format!(
-                            "Exit code: {}\n{t}",
-                            code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
-                        ),
-                        code == Some(0),
-                    )
+            let shell_args = vec!["-c".to_string(), command];
+            let joined = tokio::task::spawn_blocking(move || {
+                run_command_capped_blocking(
+                    "/bin/bash",
+                    &shell_args,
+                    std::path::Path::new(&directory),
+                    DEFAULT_SHELL_TIMEOUT_MS,
+                    |_| {},
+                )
+            })
+            .await;
+            let (text, ok) = match joined {
+                Ok(cap) => {
+                    if let Some(e) = &cap.spawn_error {
+                        (format!("failed to run shell command: {e}"), false)
+                    } else if cap.timed_out {
+                        let t = captured_combined_text(&cap);
+                        let t = if t.is_empty() {
+                            format!("(timeout after {DEFAULT_SHELL_TIMEOUT_MS}ms, killed)")
+                        } else {
+                            format!("{t}\n(timeout after {DEFAULT_SHELL_TIMEOUT_MS}ms, killed)")
+                        };
+                        (format!("Exit code: unknown\n{t}"), false)
+                    } else {
+                        let code = cap.code;
+                        let t = captured_combined_text(&cap);
+                        (
+                            format!(
+                                "Exit code: {}\n{t}",
+                                code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
+                            ),
+                            code == Some(0),
+                        )
+                    }
                 }
                 Err(e) => (format!("failed to run shell command: {e}"), false),
             };
@@ -2506,7 +2791,7 @@ fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool) {
                 return;
             }
             let code = action.get("code").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-            let (ok, output, state, done) = execute_code_action(s, snapshot, &code);
+            let (ok, output, state, done) = execute_code_action(s, snapshot, &code).await;
             let bounded: String = output.chars().take(32 * 1024).collect();
             if ok {
                 let runs = snapshot.get("runCount").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
@@ -2538,7 +2823,7 @@ fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool) {
     }
 }
 
-fn tick_automations(s: &crate::AppState) {
+async fn tick_automations(s: &crate::AppState) {
     let now = crate::types::now_ms();
     let due: Vec<Value> = lock_automations()
         .iter()
@@ -2571,7 +2856,7 @@ fn tick_automations(s: &crate::AppState) {
             });
             continue;
         }
-        execute_automation(s, &entry, false);
+        execute_automation(s, &entry, false).await;
     }
 }
 
@@ -2907,7 +3192,7 @@ async fn automation_create(State(s): State<crate::AppState>, body: axum::body::B
 }
 
 async fn automation_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
-    tick_automations(&s);
+    tick_automations(&s).await;
     let session_filter = q.get("sessionID").cloned();
     let directory_filter = q.get("directory").cloned();
     if let Some(sid) = &session_filter {
@@ -2962,7 +3247,7 @@ async fn automation_list(State(s): State<crate::AppState>, Query(q): Query<HashM
 }
 
 async fn automation_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    tick_automations(&s);
+    tick_automations(&s).await;
     match automation_find_visible(&id) {
         Ok(entry) => Json(json!({"data": automation_info(&entry)})).into_response(),
         Err(resp) => resp.into_response(),
@@ -2992,7 +3277,7 @@ async fn automation_pause(Path(id): Path<String>) -> impl IntoResponse {
 }
 
 async fn automation_resume(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    tick_automations(&s);
+    tick_automations(&s).await;
     match automation_find_visible(&id) {
         Err(resp) => resp.into_response(),
         Ok(entry) => {
@@ -3067,7 +3352,7 @@ async fn automation_run(State(s): State<crate::AppState>, Path(id): Path<String>
             if entry.pointer("/trigger/type").and_then(|v| v.as_str()) == Some("event") {
                 return automation_invalid("An event automation runs only when its event arrives").into_response();
             }
-            execute_automation(&s, &entry, true);
+            execute_automation(&s, &entry, true).await;
             let updated = lock_automations()
                 .iter()
                 .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
@@ -3887,61 +4172,47 @@ async fn run_text_generation(
     model: &crate::types::ModelInfo,
     prompt: &str,
 ) -> Result<String, axum::response::Response> {
-    let Some(provider) = s.registry.get(&model.provider_id) else {
-        return Err(generate_unavailable("Generation credentials are unavailable"));
-    };
-    let messages = vec![crate::types::ChatMessage::text("user", prompt.to_string())];
-    let fut = provider.stream_chat(model, &messages, &[], "generate");
-    let stream = match tokio::time::timeout(std::time::Duration::from_secs(30), fut).await {
-        Ok(Ok(st)) => st,
-        Ok(Err(e)) => {
-            let text = e.to_string();
-            let reason =
-                if text.to_ascii_lowercase().contains("auth") || text.contains("401") || text.to_ascii_lowercase().contains("api key") {
-                    "authentication"
-                } else {
-                    "provider"
-                };
-            return Err(err_status(
-                StatusCode::BAD_GATEWAY,
-                crate::types::err_body(
-                    "ProviderRequestError",
-                    &text,
-                    vec![("providerID", json!(model.provider_id)), ("reason", json!(reason))],
-                ),
-            ));
+    // docs/r4-generate-notes.md §2: handler-side resolution (above) already
+    // pinned the chat model; delegate the provider call to
+    // `providers::generate_text` with a "provider/model" ref (first-`/`
+    // split there keeps slashes in model ids intact). Whole call bounded
+    // by one 30s deadline (create + collect).
+    let reference = format!("{}/{}", model.provider_id, model.model_id);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        crate::providers::generate_text(&s.registry, &reference, prompt, None),
+    )
+    .await;
+    match result {
+        Ok(Ok((text, _usage))) => Ok(text),
+        Ok(Err(crate::providers::GenerateError::NoModel)) => {
+            Err(generate_unavailable("No model specified and no supported model is available"))
         }
-        Err(_) => {
-            return Err(err_status(
-                StatusCode::BAD_GATEWAY,
-                crate::types::err_body(
-                    "ProviderRequestError",
-                    "provider request timed out",
-                    vec![("providerID", json!(model.provider_id)), ("reason", json!("provider"))],
-                ),
-            ));
-        }
-    };
-    use futures_util::StreamExt;
-    let mut stream = stream;
-    let mut text = String::new();
-    while let Some(event) = stream.next().await {
-        match event {
-            Ok(crate::types::StreamEvent::TextDelta(delta)) => text.push_str(&delta),
-            Ok(_) => {}
-            Err(e) => {
-                return Err(err_status(
-                    StatusCode::BAD_GATEWAY,
-                    crate::types::err_body(
-                        "ProviderRequestError",
-                        &e.to_string(),
-                        vec![("providerID", json!(model.provider_id)), ("reason", json!("provider"))],
-                    ),
-                ));
-            }
-        }
+        Ok(Err(crate::providers::GenerateError::ModelNotFound { providerID: p, modelID: m })) => Err(err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "ModelNotFoundError",
+                &format!("Model not found: {p}/{m}"),
+                vec![("providerID", json!(p)), ("modelID", json!(m))],
+            ),
+        )),
+        Ok(Err(crate::providers::GenerateError::Provider { providerID: p, message })) => Err(err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body(
+                "ProviderRequestError",
+                &message,
+                vec![("providerID", json!(p)), ("reason", json!("provider"))],
+            ),
+        )),
+        Err(_) => Err(err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body(
+                "ProviderRequestError",
+                "provider request timed out",
+                vec![("providerID", json!(model.provider_id)), ("reason", json!("provider"))],
+            ),
+        )),
     }
-    Ok(text)
 }
 
 async fn generate_text_handler(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
@@ -4594,6 +4865,16 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
         Err(e) => return shell_unavailable(&e).into_response(),
     };
     let id = crate::types::gen_id("sh");
+    // `timeout` is milliseconds (tools.rs bash semantics); absent/0 -> 120s default.
+    let timeout_ms = parsed
+        .get("timeout")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+                .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
+        })
+        .filter(|t| *t > 0)
+        .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS);
     let metadata = parsed.get("metadata").cloned().unwrap_or_else(|| json!({}));
     let entry = json!({
         "id": id.clone(),
@@ -4608,23 +4889,46 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
     });
     let response_info = shell_info(&entry);
     lock_shell_runs().push(entry);
-    // Spawn for real in a thread and capture combined output into the store.
+    // Spawn for real off the async worker (`spawn_blocking`, timed) and
+    // capture combined output (capped 100KB) into the store. The child pid
+    // is stored as soon as it spawns so `shell_delete` can kill it.
     let thread_id = id.clone();
-    std::thread::spawn(move || {
-        let output = std::process::Command::new("/bin/bash")
-            .arg("-c")
-            .arg(&command)
-            .current_dir(&cwd)
-            .output();
-        let (text, code, pid) = match &output {
-            Ok(out) => {
-                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                text.push_str(&String::from_utf8_lossy(&out.stderr));
-                (text, out.status.code(), None::<u32>)
+    let pid_id = id.clone();
+    let shell_args = vec!["-c".to_string(), command];
+    tokio::spawn(async move {
+        let joined = tokio::task::spawn_blocking(move || {
+            run_command_capped_blocking("/bin/bash", &shell_args, &cwd, timeout_ms, move |pid| {
+                let mut guard = lock_shell_runs();
+                if let Some(e) = guard
+                    .iter_mut()
+                    .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(pid_id.as_str()))
+                {
+                    if let Some(obj) = e.as_object_mut() {
+                        obj.insert("pid".to_string(), json!(pid));
+                        obj.insert("_pid".to_string(), json!(pid));
+                    }
+                }
+            })
+        })
+        .await;
+        let (text, code, timed_out) = match joined {
+            Ok(cap) => {
+                if let Some(e) = &cap.spawn_error {
+                    (format!("failed to spawn shell: {e}"), None, false)
+                } else if cap.timed_out {
+                    let t = captured_combined_text(&cap);
+                    let t = if t.is_empty() {
+                        format!("(timeout after {timeout_ms}ms, killed)")
+                    } else {
+                        format!("{t}\n(timeout after {timeout_ms}ms, killed)")
+                    };
+                    (t, None, true)
+                } else {
+                    (captured_combined_text(&cap), cap.code, false)
+                }
             }
-            Err(e) => (format!("failed to spawn shell: {e}"), None, None::<u32>),
+            Err(e) => (format!("failed to spawn shell: {e}"), None, false),
         };
-        let _ = pid;
         let mut guard = lock_shell_runs();
         if let Some(e) = guard
             .iter_mut()
@@ -4633,7 +4937,7 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
             let started = e.pointer("/time/started").cloned().unwrap_or_else(|| json!(crate::types::now_ms()));
             if let Some(obj) = e.as_object_mut() {
                 obj.insert("_output".to_string(), Value::String(text));
-                obj.insert("status".to_string(), json!("exited"));
+                obj.insert("status".to_string(), json!(if timed_out { "timeout" } else { "exited" }));
                 if let Some(code) = code {
                     obj.insert("exit".to_string(), json!(code));
                 }
@@ -4662,7 +4966,27 @@ async fn shell_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> 
 }
 
 async fn shell_delete(Path(id): Path<String>) -> StatusCode {
-    lock_shell_runs().retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+    // Kill a still-running child by pid (stored by shell_create at spawn);
+    // only while running, so a recycled pid of an exited command is never signalled.
+    let pid = {
+        let mut guard = lock_shell_runs();
+        let pid = guard
+            .iter()
+            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+            .filter(|e| e.get("status").and_then(|v| v.as_str()) == Some("running"))
+            .and_then(|e| {
+                e.get("_pid")
+                    .or_else(|| e.get("pid"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u32::try_from(p).ok())
+            })
+            .filter(|p| *p > 0);
+        guard.retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+        pid
+    };
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -5194,6 +5518,331 @@ async fn form_cancel(
     StatusCode::NO_CONTENT.into_response()
 }
 
+// --- experimental leftovers (docs/route-coverage.md, cheap shapes only) ---
+// Artifacts/machines have no store behind the existing list stubs, so item
+// routes answer the spec's absent-entity 404s. Push keeps a small in-memory
+// store so register/get/patch/session shapes stay coherent. Space sync/write
+// and machine file routes need real sync/ticket semantics: not registered.
+
+fn bad_request(message: &str) -> axum::response::Response {
+    err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message))
+}
+
+fn artifact_not_found(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "ArtifactNotFoundError",
+            &format!("Artifact not found: {id}"),
+            vec![("artifactID", json!(id))],
+        ),
+    )
+}
+
+async fn artifact_get(Path(id): Path<String>) -> impl IntoResponse {
+    artifact_not_found(&id)
+}
+
+async fn artifact_delete(Path(id): Path<String>) -> impl IntoResponse {
+    artifact_not_found(&id)
+}
+
+async fn artifact_patch(Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    if parsed.get("files").and_then(|v| v.as_object()).is_none() {
+        return bad_request("files is required and must be an object").into_response();
+    }
+    artifact_not_found(&id)
+}
+
+async fn artifact_view(Path((id, _path)): Path<(String, String)>) -> impl IntoResponse {
+    artifact_not_found(&id)
+}
+
+async fn browser_tunnel() -> Json<Value> {
+    Json(json!(false))
+}
+
+async fn job_cancel(Path(_id): Path<String>) -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+fn machine_not_found(name: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "MachineNotFoundError",
+            &format!("Machine not found: {name}"),
+            vec![("machine", json!(name))],
+        ),
+    )
+}
+
+async fn machine_remove(Path(name): Path<String>) -> impl IntoResponse {
+    machine_not_found(&name)
+}
+
+async fn machine_update(Path(name): Path<String>, _body: axum::body::Bytes) -> impl IntoResponse {
+    machine_not_found(&name)
+}
+
+static PUSH_DEVICES: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static PUSH_SESSION_BELLS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static PUSH_SETTINGS: Mutex<Value> = Mutex::new(Value::Null);
+lock_store!(lock_push_devices, PUSH_DEVICES);
+lock_store!(lock_push_sessions, PUSH_SESSION_BELLS);
+
+fn lock_push_settings() -> MutexGuard<'static, Value> {
+    PUSH_SETTINGS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn push_device_not_found(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "PushDeviceNotFoundError",
+            &format!("Push device not found: {id}"),
+            vec![("deviceID", json!(id))],
+        ),
+    )
+}
+
+fn parse_bell(parsed: &Value) -> Result<Value, axum::response::Response> {
+    let level = parsed.get("level").and_then(|v| v.as_str());
+    if !matches!(level, Some("all" | "attention" | "none")) {
+        return Err(bad_request("level is required and must be one of: all, attention, none"));
+    }
+    let mut bell = json!({"level": level.unwrap()});
+    if let Some(until) = parsed.get("until").filter(|v| !v.is_null()) {
+        let Some(until) = until.as_i64() else {
+            return Err(bad_request("until must be an integer"));
+        };
+        if let Some(obj) = bell.as_object_mut() {
+            obj.insert("until".to_string(), json!(until));
+        }
+    }
+    Ok(bell)
+}
+
+async fn push_get() -> impl IntoResponse {
+    let settings = {
+        let guard = lock_push_settings();
+        if guard.is_null() { json!({"paused": false}) } else { guard.clone() }
+    };
+    let devices = lock_push_devices().clone();
+    let mut sessions = serde_json::Map::new();
+    for entry in lock_push_sessions().iter() {
+        if let (Some(sid), Some(bell)) = (entry.get("sessionID").and_then(|v| v.as_str()), entry.get("bell")) {
+            sessions.insert(sid.to_owned(), bell.clone());
+        }
+    }
+    Json(json!({"data": {"settings": settings, "devices": devices, "sessions": Value::Object(sessions)}})).into_response()
+}
+
+async fn push_settings_set(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let Some(paused) = parsed.get("paused").and_then(|v| v.as_bool()) else {
+        return bad_request("paused is required and must be a boolean").into_response();
+    };
+    let mut settings = json!({"paused": paused});
+    if let Some(until) = parsed.get("until").filter(|v| !v.is_null()) {
+        let Some(until) = until.as_i64() else {
+            return bad_request("until must be an integer").into_response();
+        };
+        if let Some(obj) = settings.as_object_mut() {
+            obj.insert("until".to_string(), json!(until));
+        }
+    }
+    *lock_push_settings() = settings.clone();
+    Json(json!({"data": settings})).into_response()
+}
+
+async fn push_device_register(Path(device_id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let callback = parsed.get("callbackURL").and_then(|v| v.as_str());
+    let expires_at = parsed.get("expiresAt").and_then(|v| v.as_i64());
+    let public_key = parsed.get("publicKey").and_then(|v| v.as_str());
+    let platform = parsed.get("platform").and_then(|v| v.as_str());
+    let name = parsed.get("name").and_then(|v| v.as_str());
+    if callback.is_none() || expires_at.is_none() || public_key.is_none() || !matches!(platform, Some("android" | "ios")) || name.is_none()
+    {
+        return bad_request("callbackURL, expiresAt, publicKey, platform (android|ios) and name are required").into_response();
+    }
+    let settings = match parsed.get("settings").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let Some(default) = v
+                .get("default")
+                .and_then(|d| d.as_str())
+                .filter(|d| matches!(*d, "all" | "attention" | "none"))
+            else {
+                return bad_request("settings.default must be one of: all, attention, none").into_response();
+            };
+            json!({"default": default})
+        }
+        None => json!({"default": "all"}),
+    };
+    let public_key = public_key.unwrap().to_owned();
+    let device = json!({
+        "id": device_id.clone(),
+        "name": name.unwrap(),
+        "platform": platform.unwrap(),
+        "expiresAt": expires_at.unwrap(),
+        "settings": settings,
+        "paused": false,
+        "sessions": {},
+        "time": {"created": crate::types::now_ms(), "updated": crate::types::now_ms()},
+    });
+    {
+        let mut guard = lock_push_devices();
+        match guard
+            .iter_mut()
+            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(device_id.as_str()))
+        {
+            Some(existing) => {
+                let created = existing
+                    .pointer("/time/created")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(crate::types::now_ms);
+                let paused = existing.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
+                let sessions = existing.get("sessions").cloned().unwrap_or_else(|| json!({}));
+                let mut merged = device.clone();
+                if let Some(obj) = merged.as_object_mut() {
+                    obj.insert("paused".to_string(), json!(paused));
+                    obj.insert("sessions".to_string(), sessions);
+                    obj.insert("time".to_string(), json!({"created": created, "updated": crate::types::now_ms()}));
+                }
+                *existing = merged;
+            }
+            None => guard.push(device),
+        }
+    }
+    Json(json!({"data": {"publicKey": public_key}})).into_response()
+}
+
+async fn push_device_remove(Path(device_id): Path<String>) -> StatusCode {
+    lock_push_devices().retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(device_id.as_str()));
+    StatusCode::NO_CONTENT
+}
+
+async fn push_device_update(Path(device_id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let paused_patch = match parsed.get("paused") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return bad_request("paused must be a boolean").into_response(),
+    };
+    let settings_patch = match parsed.get("settings").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let Some(default) = v
+                .get("default")
+                .and_then(|d| d.as_str())
+                .filter(|d| matches!(*d, "all" | "attention" | "none"))
+            else {
+                return bad_request("settings.default must be one of: all, attention, none").into_response();
+            };
+            Some(json!({"default": default}))
+        }
+    };
+    let mut guard = lock_push_devices();
+    let Some(device) = guard
+        .iter_mut()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(device_id.as_str()))
+    else {
+        return push_device_not_found(&device_id).into_response();
+    };
+    let now = crate::types::now_ms();
+    let created = device.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(now);
+    if let Some(obj) = device.as_object_mut() {
+        if let Some(paused) = paused_patch {
+            obj.insert("paused".to_string(), Value::Bool(paused));
+        }
+        if let Some(settings) = settings_patch {
+            obj.insert("settings".to_string(), settings);
+        }
+        obj.insert("time".to_string(), json!({"created": created, "updated": now}));
+    }
+    Json(json!({"data": device.clone()})).into_response()
+}
+
+async fn push_device_session_set(Path((device_id, session_id)): Path<(String, String)>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let bell = match parse_bell(&parsed) {
+        Ok(b) => b,
+        Err(resp) => return resp.into_response(),
+    };
+    let mut guard = lock_push_devices();
+    let Some(device) = guard
+        .iter_mut()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(device_id.as_str()))
+    else {
+        return push_device_not_found(&device_id).into_response();
+    };
+    if let Some(obj) = device.as_object_mut() {
+        let sessions = obj.entry("sessions".to_string()).or_insert_with(|| json!({}));
+        if let Some(map) = sessions.as_object_mut() {
+            map.insert(session_id.clone(), bell.clone());
+        }
+    }
+    Json(json!({"data": bell})).into_response()
+}
+
+async fn push_device_session_remove(Path((device_id, session_id)): Path<(String, String)>) -> impl IntoResponse {
+    let mut guard = lock_push_devices();
+    let Some(device) = guard
+        .iter_mut()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(device_id.as_str()))
+    else {
+        return push_device_not_found(&device_id).into_response();
+    };
+    if let Some(sessions) = device.pointer_mut("/sessions").and_then(|v| v.as_object_mut()) {
+        sessions.remove(&session_id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn push_session_set(Path(session_id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let bell = match parse_bell(&parsed) {
+        Ok(b) => b,
+        Err(resp) => return resp.into_response(),
+    };
+    let mut guard = lock_push_sessions();
+    match guard
+        .iter_mut()
+        .find(|e| e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str()))
+    {
+        Some(existing) => {
+            if let Some(obj) = existing.as_object_mut() {
+                obj.insert("bell".to_string(), bell.clone());
+            }
+        }
+        None => guard.push(json!({"sessionID": session_id, "bell": bell.clone()})),
+    }
+    Json(json!({"data": bell})).into_response()
+}
+
+async fn push_session_remove(Path(session_id): Path<String>) -> StatusCode {
+    lock_push_sessions().retain(|e| e.get("sessionID").and_then(|v| v.as_str()) != Some(session_id.as_str()));
+    StatusCode::NO_CONTENT
+}
+
+async fn space_subscribe(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    if parsed.get("stream").and_then(|v| v.as_str()).is_none() || parsed.get("spaces").and_then(|v| v.as_array()).is_none() {
+        return bad_request("stream (string) and spaces (array) are required").into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn space_unsubscribe(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    if parsed.get("stream").and_then(|v| v.as_str()).is_none() || parsed.get("spaces").and_then(|v| v.as_array()).is_none() {
+        return bad_request("stream (string) and spaces (array) are required").into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 pub fn router() -> Router<crate::AppState> {
     Router::new()
         .route("/api/plugin", get(list_plugins))
@@ -5280,12 +5929,38 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/automation/{automationID}/run", post(automation_run))
         .route("/api/experimental/artifacts", get(accept_list).post(accept_empty))
         .route("/api/experimental/artifacts/providers", get(accept_list))
+        .route(
+            "/api/experimental/artifacts/{artifactID}",
+            get(artifact_get).patch(artifact_patch).delete(artifact_delete),
+        )
+        .route("/api/experimental/artifacts/{artifactID}/view/{*path}", get(artifact_view))
+        .route("/api/experimental/browser/tunnel", get(browser_tunnel))
         .route("/api/experimental/job", get(accept_list))
+        .route("/api/experimental/job/{id}/cancel", post(job_cancel))
         .route("/api/experimental/machine", get(accept_list).post(accept_empty))
         .route("/api/experimental/machine/link", get(accept_empty))
+        .route("/api/experimental/machine/{name}", delete(machine_remove))
+        .route("/api/experimental/machine/{name}/update", post(machine_update))
         .route("/api/experimental/secret", get(secret_list).put(secret_set).delete(secret_remove))
-        .route("/api/experimental/push/settings", put(accept_empty))
+        .route("/api/experimental/push", get(push_get))
+        .route(
+            "/api/experimental/push/device/{deviceID}",
+            put(push_device_register).patch(push_device_update).delete(push_device_remove),
+        )
+        .route(
+            "/api/experimental/push/device/{deviceID}/session/{sessionID}",
+            put(push_device_session_set).delete(push_device_session_remove),
+        )
+        .route(
+            "/api/experimental/push/session/{sessionID}",
+            put(push_session_set).delete(push_session_remove),
+        )
+        .route("/api/experimental/push/settings", put(push_settings_set))
+        .route("/api/experimental/space/reset", post(no_content))
+        .route("/api/experimental/space/subscribe", post(space_subscribe))
+        .route("/api/experimental/space/unsubscribe", post(space_unsubscribe))
         .route("/api/integration", get(accept_list))
+        .route("/api/integration/{integrationID}/connect/key", post(integration_connect_key))
         .route("/api/debug/location", get(debug_locations).delete(accept_empty))
         .route("/api/debug/heap-dump", post(heap_dump))
 }

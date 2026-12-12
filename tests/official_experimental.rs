@@ -329,9 +329,8 @@ fn push_settings_put_stub_shape() {
         Some("{\"paused\":true,\"until\":9999999999999}"),
     );
     assert_eq!(status, 200, "push_settings_put_stub_shape body: {body}");
-    assert_contains(&body, "\"location\"", "push_settings_put_stub_shape");
-    assert_contains(&body, &server.directory.display().to_string(), "push_settings_put_stub_shape");
-    assert_contains(&body, "\"data\":{}", "push_settings_put_stub_shape");
+    assert_contains(&body, "\"data\":{", "push_settings_put_stub_shape");
+    assert_contains(&body, "\"paused\":true", "push_settings_put_stub_shape");
 }
 
 // ---------------------------------------------------------------------

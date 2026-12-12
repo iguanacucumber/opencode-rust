@@ -468,6 +468,44 @@ pub async fn refresh(_existing: &[ModelInfo]) -> Vec<ModelInfo> {
     }
 }
 
+/// Catalog activation mode for `provider_id`, as reported by
+/// `ProviderInfo.activation` (upstream `/api/provider`).
+///
+/// This reflects the provider's static catalog activation mode, not
+/// API-key / env presence: `openrouter` is always `"auto"` and
+/// `opencode-go` is always `"enabled"`, whether or not a key is
+/// configured. Unknown (e.g. config-defined) providers default to
+/// `"active"`.
+///
+/// Intended wiring (in `providers::provider_infos`, not done here):
+/// `activation: Some(crate::catalog::activation_for("openrouter").into())`
+/// and likewise for `opencode-go`, replacing the hardcoded literals.
+#[must_use]
+pub fn activation_for(provider_id: &str) -> &'static str {
+    match provider_id {
+        "openrouter" => "auto",
+        "opencode-go" => "enabled",
+        _ => "active",
+    }
+}
+
+/// Whether `model` is a reasoning model: its capabilities declare
+/// `reasoning` (`true`, or an object with `supported: true`), or it
+/// carries any effort variants. The variants arm covers fallback /
+/// live models whose synthesized capabilities omit `reasoning`
+/// (see `fallback_models`) while `variants_for` populated efforts.
+#[must_use]
+pub fn is_reasoning_model(model: &ModelInfo) -> bool {
+    if !model.variants.is_empty() {
+        return true;
+    }
+    match model.capabilities.get("reasoning") {
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(Value::Object(reasoning)) => reasoning.get("supported").and_then(Value::as_bool).unwrap_or(false),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +804,49 @@ mod tests {
         assert_eq!(merged[0].name, "Renamed");
         assert_eq!(merged[base_len].provider_id, "custom");
         assert_eq!(merged[base_len].id, "chat");
+    }
+
+    #[test]
+    fn activation_for_maps_catalog_modes_not_key_presence() {
+        assert_eq!(activation_for("openrouter"), "auto");
+        assert_eq!(activation_for("opencode-go"), "enabled");
+        assert_eq!(activation_for("anthropic"), "active");
+        assert_eq!(activation_for("custom"), "active");
+        assert_eq!(activation_for(""), "active");
+        // Exact ids only; no case folding.
+        assert_eq!(activation_for("OpenRouter"), "active");
+    }
+
+    #[test]
+    fn is_reasoning_model_capabilities_or_variants() {
+        let mut model = fallback_models()[0].clone();
+        // Fallback caps carry no `reasoning`, but effort variants do.
+        assert!(!model.variants.is_empty());
+        assert!(is_reasoning_model(&model));
+
+        // No variants + no reasoning capability: not reasoning.
+        model.variants.clear();
+        assert!(!is_reasoning_model(&model));
+
+        // Explicit `reasoning: true` suffices with no variants.
+        model.capabilities = json!({"reasoning": true});
+        assert!(is_reasoning_model(&model));
+
+        // Object form with `supported: true` counts too.
+        model.capabilities = json!({"reasoning": {"supported": true}});
+        assert!(is_reasoning_model(&model));
+
+        // `false` / `supported: false` do not, absent variants.
+        model.capabilities = json!({"reasoning": false});
+        assert!(!is_reasoning_model(&model));
+        model.capabilities = json!({"reasoning": {"supported": false}});
+        assert!(!is_reasoning_model(&model));
+        model.capabilities = json!(null);
+        assert!(!is_reasoning_model(&model));
+
+        // Non-empty variants win even over `reasoning: false`.
+        model.capabilities = json!({"reasoning": false});
+        model.variants = effort_variants(&["high"]);
+        assert!(is_reasoning_model(&model));
     }
 }
