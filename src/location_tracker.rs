@@ -17,6 +17,7 @@
 //! a new one arrives at capacity.
 
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 /// Maximum number of directories retained; oldest evicted first.
@@ -65,6 +66,27 @@ impl LocationTracker {
     pub fn list(&self) -> Vec<Value> {
         self.lock_inner().iter().map(|d| json!({ "directory": d })).collect()
     }
+
+    /// Drop registered directories that no longer exist on disk as
+    /// directories (deleted, replaced by a file, or never created),
+    /// returning the removed entries in registration order.
+    ///
+    /// Takes `&self` (interior `Mutex`, like [`Self::register`]) rather
+    /// than `&mut self` so the process-wide `static` tracker in
+    /// [`global`] can be pruned without exclusive access.
+    pub fn prune_missing(&self) -> Vec<String> {
+        let mut dirs = self.lock_inner();
+        let mut removed = Vec::new();
+        dirs.retain(|dir| {
+            if location_exists_on_disk(Path::new(dir)) {
+                true
+            } else {
+                removed.push(dir.clone());
+                false
+            }
+        });
+        removed
+    }
 }
 
 impl Default for LocationTracker {
@@ -88,9 +110,31 @@ pub fn list() -> Vec<Value> {
     global().list()
 }
 
+/// True iff `path` currently exists on disk and is a directory.
+/// Re-stats on every call (no caching), following symlinks; any
+/// metadata error (missing, dangling symlink, inaccessible) is false.
+pub fn location_exists_on_disk(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// True iff `path` is not an existing directory on disk — the inverse
+/// of [`location_exists_on_disk`]. A path that exists but is not a
+/// directory (e.g. a regular file) therefore counts as missing, since
+/// it cannot serve as a loaded location.
+pub fn is_missing(path: &Path) -> bool {
+    !location_exists_on_disk(path)
+}
+
+/// Prune the process-wide tracker (see [`LocationTracker::prune_missing`]).
+pub fn prune_missing() -> Vec<String> {
+    global().prune_missing()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn empty_tracker_lists_bare_empty_array() {
@@ -104,7 +148,10 @@ mod tests {
         let tracker = LocationTracker::new();
         tracker.register("/tmp/a");
         tracker.register("/tmp/b");
-        assert_eq!(Value::Array(tracker.list()), json!([{ "directory": "/tmp/a" }, { "directory": "/tmp/b" }]));
+        assert_eq!(
+            Value::Array(tracker.list()),
+            json!([{ "directory": "/tmp/a" }, { "directory": "/tmp/b" }])
+        );
         assert_eq!(
             serde_json::to_string(&tracker.list()).unwrap(),
             r#"[{"directory":"/tmp/a"},{"directory":"/tmp/b"}]"#
@@ -117,7 +164,10 @@ mod tests {
         tracker.register("/tmp/a");
         tracker.register("/tmp/b");
         tracker.register("/tmp/a");
-        assert_eq!(Value::Array(tracker.list()), json!([{ "directory": "/tmp/a" }, { "directory": "/tmp/b" }]));
+        assert_eq!(
+            Value::Array(tracker.list()),
+            json!([{ "directory": "/tmp/a" }, { "directory": "/tmp/b" }])
+        );
     }
 
     #[test]
@@ -155,5 +205,91 @@ mod tests {
     #[test]
     fn global_is_a_single_static_instance() {
         assert!(std::ptr::eq(global(), global()));
+    }
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("opencode-location-tracker-{tag}-{}-{nanos}-{seq}", std::process::id()))
+    }
+
+    #[test]
+    fn exists_and_is_missing_track_create_then_remove() {
+        let dir = unique_temp_dir("lifecycle");
+        assert!(!location_exists_on_disk(&dir));
+        assert!(is_missing(&dir));
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exists, missing) = (location_exists_on_disk(&dir), is_missing(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (exists_after, missing_after) = (location_exists_on_disk(&dir), is_missing(&dir));
+
+        assert!(exists);
+        assert!(!missing);
+        assert!(!exists_after);
+        assert!(missing_after);
+    }
+
+    #[test]
+    fn regular_file_is_not_an_existing_location() {
+        let file = unique_temp_dir("a-file").with_extension("txt");
+        std::fs::write(&file, "not a dir").unwrap();
+        let (exists, missing) = (location_exists_on_disk(&file), is_missing(&file));
+        let _ = std::fs::remove_file(&file);
+
+        assert!(!exists);
+        assert!(missing);
+    }
+
+    #[test]
+    fn prune_missing_removes_deleted_and_keeps_existing_in_order() {
+        let keep_a = unique_temp_dir("keep-a");
+        let gone_b = unique_temp_dir("gone-b");
+        let keep_c = unique_temp_dir("keep-c");
+        let gone_d = unique_temp_dir("gone-d");
+        let never_made = unique_temp_dir("never-made");
+        for dir in [&keep_a, &gone_b, &keep_c, &gone_d] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let to_str = |p: &PathBuf| p.to_str().unwrap().to_string();
+        let tracker = LocationTracker::new();
+        for dir in [&keep_a, &gone_b, &keep_c, &gone_d, &never_made] {
+            tracker.register(&to_str(dir));
+        }
+
+        std::fs::remove_dir_all(&gone_b).unwrap();
+        std::fs::remove_dir_all(&gone_d).unwrap();
+        let removed = tracker.prune_missing();
+        let remaining = tracker.list();
+        let removed_again = tracker.prune_missing();
+        let _ = std::fs::remove_dir_all(&keep_a);
+        let _ = std::fs::remove_dir_all(&keep_c);
+
+        assert_eq!(removed, vec![to_str(&gone_b), to_str(&gone_d), to_str(&never_made)]);
+        assert_eq!(
+            Value::Array(remaining),
+            json!([{ "directory": to_str(&keep_a) }, { "directory": to_str(&keep_c) }])
+        );
+        assert_eq!(removed_again, Vec::<String>::new());
+    }
+
+    #[test]
+    fn prune_missing_is_noop_for_empty_and_all_existing() {
+        let dir = unique_temp_dir("all-existing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracker = LocationTracker::new();
+        let empty_removed = tracker.prune_missing();
+        tracker.register(dir.to_str().unwrap());
+        let removed = tracker.prune_missing();
+        let remaining = tracker.list();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(empty_removed, Vec::<String>::new());
+        assert_eq!(removed, Vec::<String>::new());
+        assert_eq!(Value::Array(remaining), json!([{ "directory": dir.to_str().unwrap() }]));
     }
 }

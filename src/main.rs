@@ -68,21 +68,41 @@ async fn pair_create(State(s): State<AppState>) -> Json<Value> {
     Json(s.pairing.create())
 }
 
-async fn pair_connect(State(s): State<AppState>, Path(code): Path<String>) -> impl IntoResponse {
+async fn pair_connect(
+    State(s): State<AppState>,
+    Path(code): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
     match s.pairing.redeem(&code) {
         Ok(session) => Json(session).into_response(),
-        Err(e) if e == pairing::ERR_ALREADY_REDEEMED => (
-            StatusCode::FORBIDDEN,
-            Json(crate::types::err_body("ForbiddenError", "pairing code already redeemed", vec![])),
-        ).into_response(),
-        Err(e) if e == pairing::ERR_EXPIRED_CODE => (
-            StatusCode::UNAUTHORIZED,
-            Json(crate::types::err_body("UnauthorizedError", "Authentication required", vec![])),
-        ).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(crate::types::err_body("InvalidRequestError", &e, vec![])),
-        ).into_response(),
+        // Upstream maps every failed redeem (unknown, expired, or already
+        // used) to 401; browser navigations (Accept: text/html) get the
+        // same status with a plain-text body instead of the JSON error.
+        Err(_) => {
+            let browser = headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|accept| accept.contains("text/html"));
+            if browser {
+                axum::response::Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header("content-type", "text/plain; charset=utf-8")
+                    .body(axum::body::Body::from(
+                        "This pairing link expired or was already used. Run `opencode pair` to get a new one.",
+                    ))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(crate::types::err_body(
+                        "UnauthorizedError",
+                        "Pairing link expired or already used",
+                        vec![],
+                    )),
+                )
+                    .into_response()
+            }
+        }
     }
 }
 
@@ -140,6 +160,7 @@ fn request_dir(s: &AppState, pairs: &[(String, String)], headers: &axum::http::H
 }
 
 fn loc_gate(dir: &str) -> Option<axum::response::Response> {
+    let _ = crate::location_tracker::prune_missing();
     config::location_error(dir).map(|v| (StatusCode::NOT_FOUND, Json(v)).into_response())
 }
 
@@ -334,7 +355,11 @@ async fn list_agents(
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
     let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
-    let dir = request_dir(&s, &pairs, &headers);
+    // Agent listing is pinned to the instance location: resolve an explicit
+    // directory for the data, but do not load/register it as a Location.
+    let dir = query_one(&pairs, "location[directory]")
+        .or_else(|| headers.get("x-opencode-directory").and_then(|v| v.to_str().ok()).map(|h| percent_decode_or_raw(h)))
+        .unwrap_or_else(|| s.directory.clone());
     if let Some(g) = loc_gate(&dir) { return g; }
     located(&dir, agents_for_dir(&s, &dir)).into_response()
 }
@@ -615,11 +640,39 @@ async fn session_synthetic(State(s): State<AppState>, Path(id): Path<String>, Js
     }
 }
 
-async fn session_inbox_list(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+async fn session_inbox_list(State(s): State<AppState>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> impl IntoResponse {
     if !s.engine.exists(&id) {
         return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
     }
-    Json(json!({"data": s.engine.list_inbox(&id)})).into_response()
+    let dir = s
+        .engine
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&id)
+        .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+        .unwrap_or_else(|| s.directory.clone());
+    let keep_refs = crate::routes_misc::wants_media_refs(&headers) && crate::config::experimental_media_blob(&dir);
+    let mut items = s.engine.list_inbox(&id);
+    if !keep_refs {
+        for item in items.iter_mut() {
+            if let Some(files) = item.pointer_mut("/payload/files").and_then(|v| v.as_array_mut()) {
+                for f in files.iter_mut() {
+                    let uri = f.get("uri").and_then(|v| v.as_str()).map(|x| x.to_string());
+                    if let Some(hash) = uri.and_then(|u| u.strip_prefix("media:").map(|x| x.to_string())) {
+                        if let Ok(Some((bytes, _))) = s.engine.db.get_blob(&hash) {
+                            if let Some(obj) = f.as_object_mut() {
+                                obj.remove("uri");
+                                obj.remove("bytes");
+                                obj.insert("data".to_string(), json!(crate::routes_misc::base64_encode(&bytes)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Json(json!({"data": items})).into_response()
 }
 
 async fn session_inbox_patch(State(s): State<AppState>, Path((id, inbox_id)): Path<(String, String)>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -670,24 +723,154 @@ async fn session_prompt(State(s): State<AppState>, Path(id): Path<String>, Json(
     // V2 semantics: enqueue inbox item first (its id becomes the stored
     // user message id), return it immediately; execution async.
     let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer");
+    let item_id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.to_string())
+        .unwrap_or_else(|| crate::types::gen_id("msg"));
     let mut payload = json!({"text": text.clone()});
-    if let Some(files) = body.get("files") { payload["files"] = files.clone(); }
-    let item = s.engine.enqueue(&id, "user", payload, delivery);
-    let wire = item.to_wire();
-    let engine = s.engine.clone();
-    let sid = id.clone();
-    let run_text = text.clone();
-    tokio::spawn(async move {
-        if let Err(e) = engine.run_prompt(&sid, run_text).await {
-            engine
-                .bus
-                .session_event("session.execution.failed", &sid, json!({"error": e.to_string()}));
+    if let Some(files) = body.get("files").and_then(|v| v.as_array()) {
+        // With media_blob on for this session's location, a `media:` ref
+        // to an unreferenced blob is rejected (upstream prompt steal guard).
+        let sess_dir = s
+            .engine
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+            .unwrap_or_else(|| s.directory.clone());
+        if crate::config::experimental_media_blob(&sess_dir) {
+            for f in files {
+                let Some(hash) = f
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .and_then(|u| u.strip_prefix("media:"))
+                    .filter(|h| h.len() == 64)
+                else {
+                    continue;
+                };
+                let referenced = matches!(s.engine.db.refs_for_blob(hash), Ok(r) if !r.is_empty())
+                    || s.engine.db.list_catalog().map(|rows| {
+                        rows.iter().any(|row| {
+                            row.get("hash").and_then(|v| v.as_str()) == Some(hash)
+                                && row.get("id").and_then(|v| v.as_str()).map(|cid| s.engine.db.refs_for_blob(cid).map(|r| !r.is_empty()).unwrap_or(false)).unwrap_or(false)
+                        })
+                    }).unwrap_or(false);
+                if !referenced {
+                    return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("media reference is not available"))).into_response();
+                }
+            }
         }
-    });
+        // Pending input keeps media as refs (upstream); run_prompt
+        // re-externalizes refs as pass-throughs into the stored message.
+        let refs = s.engine.externalize_attachments(&id, &item_id, files);
+        payload["files"] = json!(refs);
+    }
+    let item = s.engine.enqueue_with_id(&id, &item_id, "user", payload, delivery);
+    let wire = item.to_wire();
+    // resume:false enqueues pending input without waking execution
+    // (upstream SessionExecution.wake gate; media inbox cases rely on it).
+    let resume = body.get("resume").and_then(|v| v.as_bool()).unwrap_or(true);
+    if resume {
+        let engine = s.engine.clone();
+        let sid = id.clone();
+        let run_text = text.clone();
+        tokio::spawn(async move {
+            if let Err(e) = engine.run_prompt(&sid, run_text).await {
+                engine
+                    .bus
+                    .session_event("session.execution.failed", &sid, json!({"error": e.to_string()}));
+            }
+        });
+    }
     Json(json!({"data": wire})).into_response()
 }
 
+fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) {
+    if !crate::config::experimental_media_blob(dir) {
+        return;
+    }
+    let Some(info_id) = body.pointer("/info/id").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
+        return;
+    };
+    let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for msg in messages.iter_mut() {
+        let mid = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Some(files) = msg.get_mut("files").and_then(|v| v.as_array_mut()) {
+            for file in files.iter_mut() {
+                let Some(data) = file.get("data").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
+                    continue;
+                };
+                let Some(bytes) = crate::session::base64_decode(&data) else { continue };
+                let mime = file.get("mime").and_then(|v| v.as_str()).unwrap_or("application/octet-stream").to_string();
+                let hash = crate::storage::sha256_hex(&bytes);
+                if s.engine.db.put_blob(&hash, &bytes, &mime).is_err() {
+                    continue;
+                }
+                let _ = s.engine.db.add_ref(&hash, &info_id, &mid);
+                if let Some(obj) = file.as_object_mut() {
+                    obj.remove("data");
+                    obj.insert("uri".to_string(), json!(format!("media:{hash}")));
+                    obj.insert("bytes".to_string(), json!(bytes.len()));
+                }
+            }
+        }
+        let mut tool_items: Vec<(usize, String)> = Vec::new();
+        if let Some(content) = msg.get("content").and_then(|v| v.as_array()) {
+            for (ci, part) in content.iter().enumerate() {
+                if part.get("type").and_then(|v| v.as_str()) != Some("tool") {
+                    continue;
+                }
+                if let Some(items) = part.pointer("/state/content").and_then(|v| v.as_array()) {
+                    for (ii, item) in items.iter().enumerate() {
+                        if let Some(uri) = item.get("uri").and_then(|v| v.as_str()) {
+                            if let Some(payload) = uri.strip_prefix("data:").and_then(|u| u.split_once(',')).map(|(_, x)| x.to_string()) {
+                                tool_items.push((ci * 100000 + ii, payload));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if tool_items.is_empty() {
+            continue;
+        }
+        if let Some(content) = msg.get_mut("content").and_then(|v| v.as_array_mut()) {
+            for part in content.iter_mut() {
+                if part.get("type").and_then(|v| v.as_str()) != Some("tool") {
+                    continue;
+                }
+                if let Some(items) = part.pointer_mut("/state/content").and_then(|v| v.as_array_mut()) {
+                    for item in items.iter_mut() {
+                        let Some(uri) = item.get("uri").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
+                            continue;
+                        };
+                        let Some(payload) = uri.strip_prefix("data:").and_then(|u| u.split_once(',')).map(|(_, x)| x.to_string()) else {
+                            continue;
+                        };
+                        let Some(bytes) = crate::session::base64_decode(&payload) else { continue };
+                        let mime = item.get("mime").and_then(|v| v.as_str()).unwrap_or("application/octet-stream").to_string();
+                        let hash = crate::storage::sha256_hex(&bytes);
+                        if s.engine.db.put_blob(&hash, &bytes, &mime).is_err() {
+                            continue;
+                        }
+                        let _ = s.engine.db.add_ref(&hash, &info_id, &mid);
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("uri".to_string(), json!(format!("media:{hash}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
+    let mut body = body;
     let loc_owned;
     let location: &Value = match body.get("location") {
         Some(l) => l,
@@ -696,7 +879,12 @@ async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> i
             &loc_owned
         }
     };
-    match s.engine.db.import_session_at(&body, Some(location)) {
+    let location = location.clone();
+    {
+        let dir = location.get("directory").and_then(|v| v.as_str()).unwrap_or(&s.directory).to_string();
+        externalize_import_messages(&s, &mut body, &dir);
+    }
+    match s.engine.db.import_session_at(&body, Some(&location)) {
         Ok(id) => match s.engine.db.get_session(&id) {
             Ok(Some(info)) => {
                 let messages = s.engine.db.list_messages(&id).unwrap_or_default();
@@ -763,7 +951,14 @@ async fn session_export(
     let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
     let sanitize = query_one(&pairs, "sanitize").as_deref() == Some("true");
     match s.engine.db.export_session_sanitized(&id, sanitize) {
-        Ok(Some(data)) => Json(json!({"data": data})).into_response(),
+        Ok(Some(mut data)) => {
+            if let Some(messages) = data.get_mut("messages").and_then(|v| v.as_array_mut()) {
+                for m in messages.iter_mut() {
+                    crate::routes_misc::media_transform_message(&s, m, false);
+                }
+            }
+            Json(json!({"data": data})).into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
@@ -851,29 +1046,25 @@ async fn session_diff(
     Path(id): Path<String>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
 ) -> impl IntoResponse {
-    if !s.engine.exists(&id) {
-        return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
-    }
     let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
-    if let Some(from_id) = query_one(&pairs, "from") {
-        let msgs = s.engine.messages(&id);
-        match msgs.iter().find(|m| m.get("id").and_then(|v| v.as_str()) == Some(from_id.as_str())) {
-            Some(m) => {
-                let ty = m.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if ty != "user" {
-                    return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("diff `from` must be a user message"))).into_response();
-                }
+    let context = match query_one(&pairs, "context") {
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, Json(crate::types::err_body("InvalidRequestError", "context must be a non-negative integer", vec![("field", json!("context"))]))).into_response();
             }
-            None => {
-                return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("diff `from` message not found"))).into_response();
-            }
+        },
+        None => None,
+    };
+    let from = query_one(&pairs, "from");
+    let to = query_one(&pairs, "to");
+    match s.engine.session_turn_diff(&id, from.as_deref(), to.as_deref(), context) {
+        Ok(data) => Json(json!({"data": data})).into_response(),
+        Err(e) => {
+            let status = if e.http_status() == 404 { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+            (status, Json(e.to_wire())).into_response()
         }
     }
-    let data = match query_one(&pairs, "from") {
-        Some(from_id) => s.engine.diff_for_turn(&id, &from_id),
-        None => s.engine.diff_turns(&id),
-    };
-    Json(json!({"data": data})).into_response()
 }
 
 async fn session_context_usage(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
@@ -885,12 +1076,15 @@ async fn session_context_usage(State(s): State<AppState>, Path(id): Path<String>
 
 
 async fn session_view(State(s): State<AppState>, Path(id): Path<String>, body: Option<Json<Value>>) -> impl IntoResponse {
-    if let Some(b) = &body {
-        if let Some(idle) = b.get("idle") {
-            if !idle.is_boolean() {
-                return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("idle must be a boolean"))).into_response();
-            }
-        }
+    // Upstream payload is `{idle: DateTimeUtcFromMillis}` (required
+    // number): a missing body, missing `idle`, or a non-number `idle`
+    // (including a boolean) is a 400 before the session lookup.
+    let valid_body = body
+        .as_ref()
+        .and_then(|b| b.get("idle"))
+        .is_some_and(Value::is_number);
+    if !valid_body {
+        return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("idle is required and must be a number"))).into_response();
     }
     if !s.engine.exists(&id) {
         return (StatusCode::NOT_FOUND, Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id))).into_response();
@@ -910,6 +1104,7 @@ async fn session_messages(
     State(s): State<AppState>,
     Path(id): Path<String>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
     let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
     let invalid = |message: String| (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&message)));
@@ -941,7 +1136,26 @@ async fn session_messages(
             StatusCode::NOT_FOUND,
             Json(json!({"_tag": "SessionNotFoundError", "sessionID": id})),
         ).into_response(),
-        Ok((data, previous, next)) => Json(json!({"data": data.iter().map(crate::types::message_wire).collect::<Vec<_>>(), "cursor": {"previous": previous, "next": next}})).into_response(),
+        Ok((data, previous, next)) => {
+            let dir = s
+                .engine
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                .unwrap_or_else(|| s.directory.clone());
+            let keep_refs = crate::routes_misc::wants_media_refs(&headers) && crate::config::experimental_media_blob(&dir);
+            let data: Vec<Value> = data
+                .iter()
+                .map(|m| {
+                    let mut w = crate::types::message_wire(m);
+                    crate::routes_misc::media_transform_message(&s, &mut w, keep_refs);
+                    w
+                })
+                .collect();
+            Json(json!({"data": data, "cursor": {"previous": previous, "next": next}})).into_response()
+        }
     }
 }
 
@@ -1070,34 +1284,23 @@ fn is_allowed_request_origin(origin: &str, host: Option<&str>, extra: &[String])
 }
 
 
-fn b64_encode(data: &[u8]) -> String {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    out
-}
-
-
 fn b64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
             b'a'..=b'z' => Some((c - b'a' + 26) as u32),
             b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
             _ => None,
         }
     }
     let mut out = Vec::new();
     let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
+    // A leftover single base64 character cannot encode a whole byte.
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
     for chunk in bytes.chunks(4) {
         let mut n: u32 = 0;
         for (i, c) in chunk.iter().enumerate() {
@@ -1108,6 +1311,161 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
         if chunk.len() > 3 { out.push(n as u8); }
     }
     Some(out)
+}
+
+/// Decode a `Basic` credentials value the way upstream
+/// (`middleware/authorization.ts`: `/^Basic\s+(.+)$/i`, then base64,
+/// then split at the first `:`) does: the scheme match is
+/// case-insensitive and may be followed by any whitespace run, the
+/// base64 token may omit padding, and a missing colon is not a
+/// credential. Returns `(username, password)`.
+fn decode_basic_credential(value: &str) -> Option<(String, String)> {
+    let mut parts = value.splitn(2, |c: char| c.is_whitespace());
+    let scheme = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let token = parts.next()?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let raw = b64_decode(token)?;
+    let decoded = String::from_utf8(raw).ok()?;
+    let (username, password) = decoded.split_once(':')?;
+    Some((username.to_string(), password.to_string()))
+}
+
+/// Whether decoded basic credentials authorize: fixed `opencode`
+/// username (upstream `ServerAuth.authorized`) plus either the server
+/// password or a live pairing-store session token as the password.
+fn credential_authorized(
+    username: &str,
+    password: &str,
+    expected_password: &str,
+    pairing: &pairing::PairingStore,
+) -> bool {
+    username == "opencode" && (crate::pairing::tokens_match(password, expected_password) || pairing.validate_token(password))
+}
+
+/// Normalize a request path the way upstream `request-site.ts`
+/// `requestPathname` does: strip any `scheme://host` prefix, cut at
+/// the first `?`, `;`, or `#`, percent-decode (falling back to the raw
+/// path when a `%` escape is malformed), and collapse slash runs.
+/// Dot segments are deliberately not resolved here.
+fn request_pathname(raw: &str) -> String {
+    let without_origin: &str = if raw.starts_with('/') {
+        raw
+    } else if let Some(scheme_end) = raw.find("//") {
+        let after_host = &raw[scheme_end + 2..];
+        match after_host.find('/') {
+            Some(i) => &after_host[i..],
+            None => "/",
+        }
+    } else {
+        raw
+    };
+    let end = without_origin
+        .find(|c| c == '?' || c == ';' || c == '#')
+        .unwrap_or(without_origin.len());
+    let raw_path = &without_origin[..end];
+    let decoded = decode_uri(raw_path).unwrap_or_else(|| raw_path.to_string());
+    let mut out = String::with_capacity(decoded.len());
+    let mut prev_slash = false;
+    for c in decoded.chars() {
+        if c == '/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `decodeURI` subset: decode every well-formed `%XX` escape except
+/// those decoding to a URI-reserved character (`# $ & + , / : ; = ? @`
+/// and `%`), which `decodeURI` leaves escaped. Returns `None` on a
+/// malformed escape (the caller then keeps the raw path), mirroring
+/// the JS `try/catch`.
+fn decode_uri(raw: &str) -> Option<String> {
+    const RESERVED: &[u8] = b"#$&+,/:;=?@%";
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if RESERVED.contains(&byte) {
+                out.extend_from_slice(&bytes[i..i + 3]);
+            } else {
+                out.push(byte);
+            }
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether a request is a cross-site API call that upstream
+/// `RequestSite.rejected` refuses: `Sec-Fetch-Site` is `cross-site`
+/// or `same-site`, the normalized path is under `/api`, it is not an
+/// artifact view, and either it is a navigation (`Sec-Fetch-Mode:
+/// navigate`, any method) or it carries an `Origin` that is not
+/// allowed for this host. Clients sending no `Sec-Fetch-Site` header
+/// (CLI/TUI/SDK), same-origin/`none` fetches, and cross-site calls
+/// with no `Origin` (media elements) pass. The method is accepted
+/// for parity with the upstream call shape; rejection does not
+/// depend on it.
+fn is_cross_site_api_request(
+    headers: &axum::http::HeaderMap,
+    _method: &axum::http::Method,
+    raw_path: &str,
+    extra_origins: &[String],
+) -> bool {
+    let site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if site != "cross-site" && site != "same-site" {
+        return false;
+    }
+    let pathname = request_pathname(raw_path).to_lowercase();
+    if pathname != "/api" && !pathname.starts_with("/api/") {
+        return false;
+    }
+    // Artifact views: `/api/experimental/artifacts/{id}/view[/...]`
+    // are opened cross-site on purpose (sandboxed frames).
+    let artifact_view = pathname
+        .strip_prefix("/api/experimental/artifacts/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(id, tail)| {
+            !id.is_empty() && (tail == "view" || tail.starts_with("view/"))
+        });
+    if artifact_view {
+        return false;
+    }
+    let mode = headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if mode == "navigate" {
+        return true;
+    }
+    let host = headers.get("host").and_then(|v| v.to_str().ok());
+    headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|origin| !is_allowed_request_origin(origin, host, extra_origins))
 }
 
 async fn cors_and_site_middleware(
@@ -1122,52 +1480,83 @@ async fn cors_and_site_middleware(
     if let Some(pw) = &s.password {
         let path_now = req.uri().path();
         let is_preflight_now = req.method() == axum::http::Method::OPTIONS && req.headers().contains_key("access-control-request-method");
-        if (path_now == "/api" || path_now.starts_with("/api/")) && !path_now.starts_with("/auth/") && !is_preflight_now {
-            let expected = format!("Basic {}", b64_encode(format!("opencode:{pw}").as_bytes()));
-            let provided = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-            // Also accept a pairing session token as the Basic password.
-            let token_ok = provided.strip_prefix("Basic ").and_then(|b| b64_decode(b.trim()))
-                .and_then(|raw| String::from_utf8(raw).ok())
-                .and_then(|cred| cred.split_once(':').map(|(user, pass)| (user.to_string(), pass.to_string())))
-                .map(|(user, pass)| user == "opencode" && s.pairing.validate_token(&pass))
-                .unwrap_or(false);
-            if provided != expected && !token_ok {
-                return (StatusCode::UNAUTHORIZED, Json(json!({"_tag": "UnauthorizedError", "message": "Authentication required"}))).into_response();
+        let ticket_exempt = (path_now.contains("/pty/") && path_now.ends_with("/connect") || path_now.contains("client-mcp") || path_now.contains("/machine/file/"))
+            && req.uri().query().is_some_and(|q| parse_raw_query(q).iter().any(|(k, v)| k == "ticket" && !v.is_empty()));
+        if (path_now == "/api" || path_now.starts_with("/api/")) && !path_now.starts_with("/auth/") && !is_preflight_now && !ticket_exempt {
+            // Upstream credential source: an `auth_token` query value
+            // (itself the base64 credential) wins over the Basic header.
+            let query_token = req
+                .uri()
+                .query()
+                .map(parse_raw_query)
+                .and_then(|pairs| query_one(&pairs, "auth_token"))
+                .filter(|v| !v.is_empty());
+            let authorized = match &query_token {
+                Some(token) => b64_decode(token.trim())
+                    .and_then(|raw| String::from_utf8(raw).ok())
+                    .and_then(|decoded| decoded.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
+                    .is_some_and(|(u, p)| credential_authorized(&u, &p, pw, &s.pairing)),
+                None => req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(decode_basic_credential)
+                    .is_some_and(|(u, p)| credential_authorized(&u, &p, pw, &s.pairing)),
+            };
+            if !authorized {
+                let mut resp = (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"_tag": "UnauthorizedError", "message": "Authentication required"})),
+                )
+                    .into_response();
+                // Upstream only challenges non-browser clients and page
+                // navigations (a fetch from a browser page gets no prompt).
+                let mode = req.headers().get("sec-fetch-mode").and_then(|v| v.to_str().ok());
+                if mode.is_none() || mode == Some("navigate") {
+                    resp.headers_mut().insert(
+                        "www-authenticate",
+                        axum::http::HeaderValue::from_static("Basic realm=\"Secure Area\""),
+                    );
+                }
+                return resp;
             }
         }
     }
     let origin = req.headers().get("origin").and_then(|v| v.to_str().ok()).map(|x| x.to_string());
-    let host = req.headers().get("host").and_then(|v| v.to_str().ok()).map(|x| x.to_string());
-    let site = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let path = req.uri().path().to_lowercase();
-    let is_api = path == "/api" || path.starts_with("/api/");
-    let artifact_view = path.starts_with("/api/experimental/artifacts/") && (path.len() > "/api/experimental/artifacts/".len() + 1) && path["/api/experimental/artifacts/".len()..].split('/').count() >= 1 && path.ends_with("/view") || path.contains("/view/");
-    if (site == "cross-site" || site == "same-site") && is_api && !artifact_view {
-        let mode_navigate = req.headers().get("sec-fetch-mode").and_then(|v| v.to_str().ok()) == Some("navigate");
-        let reject = mode_navigate
-            || origin.as_deref().is_some_and(|o| !is_allowed_request_origin(o, host.as_deref(), &extra));
-        if reject {
-            return (StatusCode::FORBIDDEN, Json(json!({"_tag": "ForbiddenError", "message": "Cross-site requests to the API are not allowed"}))).into_response();
-        }
+    if is_cross_site_api_request(req.headers(), req.method(), req.uri().path(), &extra) {
+        return (StatusCode::FORBIDDEN, Json(json!({"_tag": "ForbiddenError", "message": "Cross-site requests to the API are not allowed"}))).into_response();
     }
     let is_preflight = req.method() == axum::http::Method::OPTIONS
         && origin.is_some()
         && req.headers().contains_key("access-control-request-method");
     if is_preflight {
+        // Upstream Effect CORS answers every preflight 204: ACAO only
+        // for allowed origins, allow-headers echoes the requested
+        // headers (also for disallowed origins).
         let o = origin.clone().unwrap();
+        let mut builder = axum::response::Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("access-control-allow-methods", "GET, HEAD, PUT, PATCH, POST, DELETE")
+            .header("access-control-max-age", "86400");
         if is_allowed_cors_origin(&o, &extra) {
             let acao = axum::http::HeaderValue::from_str(&o).unwrap_or_else(|_| axum::http::HeaderValue::from_static("*"));
-            return axum::response::Response::builder()
-                .status(StatusCode::NO_CONTENT)
-                .header("access-control-allow-origin", acao)
-                .header("access-control-allow-methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
-                .header("access-control-allow-headers", "Content-Type,Authorization,x-opencode-password,x-opencode-directory")
-                .header("access-control-max-age", "86400")
-                .header("vary", "Origin")
-                .body(axum::body::Body::empty())
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            builder = builder.header("access-control-allow-origin", acao);
         }
-        // disallowed preflight: fall through without ACAO (upstream cors middleware behavior)
+        let requested_headers = req
+            .headers()
+            .get("access-control-request-headers")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        builder = match requested_headers {
+            Some(h) => builder
+                .header("access-control-allow-headers", h)
+                .header("vary", "Origin, Access-Control-Request-Headers"),
+            None => builder.header("vary", "Origin"),
+        };
+        return builder
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     let mut resp = next.run(req).await;
     if let Some(o) = &origin {
@@ -1205,6 +1594,11 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|_| ".".into())
     });
 
+    if std::env::var("OPENCODE_RUST_REGISTER_CWD").is_ok_and(|v| v == "1") {
+        if let Ok(cwd) = std::env::current_dir() {
+            location_tracker::register(&cwd.display().to_string());
+        }
+    }
     let db_path = std::env::var("OPENCODE_RUST_DB").map(std::path::PathBuf::from).unwrap_or_else(|_| {
         let base = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
         std::path::PathBuf::from(base).join("opencode-rust/opencode-rust.db")
@@ -1319,4 +1713,192 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue, Method};
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        map.insert("host", HeaderValue::from_static("127.0.0.1:4096"));
+        for (k, v) in pairs {
+            map.insert(axum::http::HeaderName::try_from(*k).unwrap(), HeaderValue::try_from((*v).to_owned()).unwrap());
+        }
+        map
+    }
+
+    fn navigate(site: &str) -> HeaderMap {
+        headers(&[
+            ("sec-fetch-site", site),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ])
+    }
+
+    /// Upstream `request-site.test.ts:32-71` black-box matrix plus the
+    /// direct-call normalization table (`:75-92`).
+    #[test]
+    fn cross_site_matrix_matches_upstream() {
+        let read = "/api/fs/read/page.html";
+        let get = Method::GET;
+        let post = Method::POST;
+        let cors = |origin: &str| {
+            headers(&[
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "cors"),
+                ("origin", origin),
+            ])
+        };
+
+        // Native clients, same-origin pages and typed-in URLs pass.
+        assert!(!is_cross_site_api_request(&headers(&[]), &get, read, &[]));
+        assert!(!is_cross_site_api_request(&navigate("same-origin"), &get, read, &[]));
+        assert!(!is_cross_site_api_request(&navigate("none"), &get, read, &[]));
+        assert!(!is_cross_site_api_request(
+            &headers(&[("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors")]),
+            &get,
+            read,
+            &[]
+        ));
+
+        // Another site opening an API URL as a page is rejected, any method.
+        assert!(is_cross_site_api_request(&navigate("cross-site"), &get, read, &[]));
+        assert!(is_cross_site_api_request(&navigate("same-site"), &get, read, &[]));
+        assert!(is_cross_site_api_request(&navigate("cross-site"), &get, "/api/path", &[]));
+        assert!(is_cross_site_api_request(&navigate("cross-site"), &post, "/api/path", &[]));
+
+        // Cross-site calls need an allowed origin; media elements send none.
+        assert!(!is_cross_site_api_request(&cors("https://app.opencode.ai"), &get, read, &[]));
+        assert!(!is_cross_site_api_request(&cors("oc://renderer"), &get, read, &[]));
+        assert!(!is_cross_site_api_request(&cors("http://localhost:3000"), &get, read, &[]));
+        assert!(is_cross_site_api_request(&cors("https://example.com"), &get, read, &[]));
+        assert!(is_cross_site_api_request(&cors("null"), &post, "/api/path", &[]));
+        assert!(is_cross_site_api_request(
+            &headers(&[
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "no-cors"),
+                ("origin", "https://example.com"),
+            ]),
+            &post,
+            "/api/path",
+            &[]
+        ));
+        assert!(!is_cross_site_api_request(
+            &headers(&[
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "no-cors"),
+                ("sec-fetch-dest", "video"),
+            ]),
+            &get,
+            read,
+            &[]
+        ));
+
+        // Same-host origin passes via the host check; extra configured
+        // origins pass via the allowlist.
+        assert!(!is_cross_site_api_request(&cors("http://127.0.0.1:4096"), &get, read, &[]));
+        let extra = vec!["https://192.168.1.10:3001".to_string()];
+        assert!(!is_cross_site_api_request(
+            &cors("https://192.168.1.10:3001"),
+            &get,
+            read,
+            &extra
+        ));
+
+        // Pairing links and artifact views are exempt (not /api, or a view).
+        assert!(!is_cross_site_api_request(
+            &navigate("cross-site"),
+            &get,
+            "/auth/connect/expired",
+            &[]
+        ));
+        assert!(!is_cross_site_api_request(
+            &navigate("cross-site"),
+            &get,
+            "/api/experimental/artifacts/art_missing/view/",
+            &[]
+        ));
+    }
+
+    #[test]
+    fn cross_site_path_normalization_matches_upstream_unit_table() {
+        let nav = navigate("cross-site");
+        let get = Method::GET;
+        for path in [
+            "//api/experimental/machine/file/read",
+            "///api//path",
+            "/API/path",
+            "/%61pi/path",
+            "/api;foo=1",
+            "/api/fs/read/../../../api/experimental/artifacts/art_1/view/",
+        ] {
+            assert!(is_cross_site_api_request(&nav, &get, path, &[]), "{path}");
+        }
+        assert!(!is_cross_site_api_request(&nav, &get, "//a:b/api/info", &[]));
+        assert!(!is_cross_site_api_request(
+            &nav,
+            &get,
+            "/api/experimental/artifacts/art_1/view/",
+            &[]
+        ));
+        // Full origin-prefixed form reduces to its path.
+        assert!(is_cross_site_api_request(
+            &nav,
+            &get,
+            "http://127.0.0.1:4096/api/path?x=1",
+            &[]
+        ));
+    }
+
+    #[test]
+    fn basic_credential_decode_edges() {
+        // `opencode:secret`, canonical btoa form.
+        let known = "b3BlbmNvZGU6c2VjcmV0";
+        for value in [
+            format!("Basic {known}"),
+            format!("basic {known}"),
+            format!("BASIC {known}"),
+            format!("Basic    {known}"),
+            format!("Basic\t{known}"),
+            format!("Basic {known}  "),
+        ] {
+            assert_eq!(
+                decode_basic_credential(&value),
+                Some(("opencode".to_string(), "secret".to_string())),
+                "{value:?}"
+            );
+        }
+        // Passwords containing `:` (split at the first colon) and
+        // padding-free tokens: `user:pa:ss` -> base64 below.
+        assert_eq!(
+            decode_basic_credential("Basic dXNlcjpwYTpzcw="),
+            Some(("user".to_string(), "pa:ss".to_string()))
+        );
+        assert_eq!(
+            decode_basic_credential("Basic dXNlcjpwYTpzcw"),
+            Some(("user".to_string(), "pa:ss".to_string()))
+        );
+        // Garbage, wrong scheme, missing colon, empty token.
+        assert_eq!(decode_basic_credential("Basic !!!notb64!!!"), None);
+        assert_eq!(decode_basic_credential("Bearer b3BlbmNvZGU6c2VjcmV0"), None);
+        assert_eq!(decode_basic_credential("Basic b3BlbmNvZGU="), None);
+        assert_eq!(decode_basic_credential("Basic "), None);
+        assert_eq!(decode_basic_credential(""), None);
+    }
+
+    #[test]
+    fn basic_credential_authorization() {
+        let store = pairing::PairingStore::new();
+        assert!(credential_authorized("opencode", "secret", "secret", &store));
+        assert!(!credential_authorized("opencode", "wrong", "secret", &store));
+        assert!(!credential_authorized("bob", "secret", "secret", &store));
+
+        let code = store.create()["code"].as_str().unwrap().to_string();
+        let token = store.redeem(&code).unwrap()["token"].as_str().unwrap().to_string();
+        assert!(credential_authorized("opencode", &token, "secret", &store));
+        assert!(!credential_authorized("opencode", "not-issued", "secret", &store));
+        assert!(!credential_authorized("bob", &token, "secret", &store));
+    }
 }

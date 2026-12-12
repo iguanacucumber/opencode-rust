@@ -216,6 +216,82 @@ impl std::fmt::Display for MessageListError {
 
 impl std::error::Error for MessageListError {}
 
+/// Why a session turn diff could not be served (upstream
+/// `Session.diff` in `core/src/session/diff.ts`, mapped by
+/// `handlers/session.ts` `session.diff`). The HTTP layer maps
+/// `SessionNotFound` to `404 SessionNotFoundError`,
+/// `MessageNotFound` to `404 MessageNotFoundError`, and `TurnRange`
+/// to `400 InvalidRequestError{message, field}` — see
+/// [`SessionDiffError::to_wire`] for the exact bodies (the server
+/// test asserts `{_tag: "InvalidRequestError", field: "from"}` for a
+/// non-user `from`, and `{_tag: "MessageNotFoundError"}` for an
+/// unknown `from`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionDiffError {
+    /// Session id absent (memory and DB); checked before any
+    /// message resolution, matching upstream `Session.diff`
+    /// (`result.get(sessionID)` first).
+    SessionNotFound(String),
+    /// `from`/`to` message id absent from this session's durable
+    /// messages (ids are session-scoped upstream).
+    MessageNotFound { session_id: String, message_id: String },
+    /// Range rejected (`Session.TurnRangeError`): `field` is the
+    /// offending query parameter (`"from"`/`"to"`), `message` the
+    /// upstream text (`Message {id} is not a user message`,
+    /// `Message {last} precedes {anchor}`, or
+    /// `Turn range spans a location change`).
+    TurnRange { field: &'static str, message: String },
+}
+
+impl std::fmt::Display for SessionDiffError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionDiffError::SessionNotFound(id) => write!(f, "Session not found: {id}"),
+            SessionDiffError::MessageNotFound { message_id, .. } => write!(f, "Message not found: {message_id}"),
+            SessionDiffError::TurnRange { message, .. } => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionDiffError {}
+
+impl SessionDiffError {
+    /// HTTP status the route should answer with (upstream
+    /// `httpApiStatus` on the mapped wire errors).
+    pub fn http_status(&self) -> u16 {
+        match self {
+            SessionDiffError::SessionNotFound(_) | SessionDiffError::MessageNotFound { .. } => 404,
+            SessionDiffError::TurnRange { .. } => 400,
+        }
+    }
+
+    /// Exact wire body (`handlers/session.ts` + `session-error.ts`):
+    /// `SessionNotFoundError{sessionID, message}`, where the
+    /// `message` strings are upstream's verbatim
+    /// (`Session not found: {id}` / `Message not found: {id}` /
+    /// the `TurnRangeError` message).
+    pub fn to_wire(&self) -> Value {
+        match self {
+            SessionDiffError::SessionNotFound(id) => serde_json::json!({
+                "_tag": "SessionNotFoundError",
+                "sessionID": id,
+                "message": format!("Session not found: {id}"),
+            }),
+            SessionDiffError::MessageNotFound { session_id, message_id } => serde_json::json!({
+                "_tag": "MessageNotFoundError",
+                "sessionID": session_id,
+                "messageID": message_id,
+                "message": format!("Message not found: {message_id}"),
+            }),
+            SessionDiffError::TurnRange { field, message } => serde_json::json!({
+                "_tag": "InvalidRequestError",
+                "message": message,
+                "field": field,
+            }),
+        }
+    }
+}
+
 /// Creation inputs (wire-shaped values, as accepted by POST /api/session).
 #[derive(Default, Clone)]
 pub struct CreateSessionInput {
@@ -590,10 +666,21 @@ impl Engine {
     }
 
     pub fn messages(&self, id: &str) -> Vec<Value> {
-        if let Some(s) = self.sessions.lock().unwrap().get(id) {
-            return s.messages.clone();
+        let ram = { self.sessions.lock().unwrap().get(id).map(|s| s.messages.clone()) };
+        let db_msgs = self.db.list_messages(id).unwrap_or_default();
+        match ram {
+            None => db_msgs,
+            Some(mut m) => {
+                let known: std::collections::HashSet<String> = m
+                    .iter()
+                    .filter_map(|x| x.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                    .collect();
+                m.extend(db_msgs.into_iter().filter(|x| {
+                    x.get("id").and_then(|v| v.as_str()).map(|xid| !known.contains(xid)).unwrap_or(true)
+                }));
+                m
+            }
         }
-        self.db.list_messages(id).unwrap_or_default()
     }
 
     /// One page of a session's messages, newest first (upstream default
@@ -1085,10 +1172,15 @@ impl Engine {
                         None if name == "edit" => input.get("oldString").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         None => String::new(),
                     };
+                    // A file already known from `history` existed
+                    // before the window, so even a first-touch
+                    // `write` in the window modifies (not adds) it.
+                    let existed_before = known.contains_key(&file);
                     accs.insert(
                         file.clone(),
                         Acc {
                             before,
+                            modified: existed_before,
                             ..Default::default()
                         },
                     );
@@ -1158,10 +1250,11 @@ impl Engine {
     /// ever written, else `modified`; `deleted` is never produced,
     /// as no recorded tool deletes files). One entry per file, in
     /// first-touched order; `[]` when no file-changing tool call was
-    /// recorded. Backs `GET /api/session/{sessionID}/diff` (its
-    /// `from`/`to`/`context` query params are not honored here —
-    /// no per-turn snapshot range exists to honor them against; use
-    /// `diff_for_turn` / `diff_since` for per-range diffs).
+    /// recorded. Whole-session aggregation only — the
+    /// `GET /api/session/{sessionID}/diff` route uses
+    /// `session_turn_diff` for its `from`/`to`/`context` range
+    /// validation and slicing (see there); `diff_for_turn` /
+    /// `diff_since` remain the `{before, after}`-shaped helpers.
     pub fn diff_turns(&self, id: &str) -> Vec<Value> {
         let messages = self.durable_messages(id);
         Self::reconstruct_diffs(&[], &messages).iter().map(|d| d.to_spec_value()).collect()
@@ -1212,6 +1305,159 @@ impl Engine {
         let history: Vec<Value> = rows[..split].iter().map(|(_, m)| m.clone()).collect();
         let window: Vec<Value> = rows[split..].iter().map(|(_, m)| m.clone()).collect();
         Self::reconstruct_diffs(&history, &window).iter().map(|d| d.to_value()).collect()
+    }
+
+    /// Turn diff for `GET /api/session/{sessionID}/diff`, mirroring
+    /// upstream `SessionDiff.turn` (`core/src/session/diff.ts`)
+    /// range resolution over this engine's durable messages, with
+    /// per-file entries reconstructed from recorded `write`/`edit`
+    /// tool inputs (this engine stores no snapshot trees; see
+    /// `reconstruct_diffs`) in spec `FileDiff.Info` shape
+    /// (`file`, `patch`, `additions`, `deletions`, `status` — no
+    /// `before`/`after`, unlike `diff_for_turn`):
+    ///
+    /// * Unknown session: [`SessionDiffError::SessionNotFound`]
+    ///   (checked first, before resolving either message id).
+    /// * `from`/`to` resolve against this session's durable
+    ///   messages only: absent id =>
+    ///   [`SessionDiffError::MessageNotFound`]; present but not a
+    ///   user message (role via `role` or V2 `type`, see
+    ///   `message_role`) => `TurnRange{field, "Message {id} is not
+    ///   a user message"}` with `field` the offending parameter —
+    ///   so `?from=<assistantID>` yields `400
+    ///   {"_tag": "InvalidRequestError", "message": ..., "field":
+    ///   "from"}` and an unknown `from` yields `404
+    ///   {"_tag": "MessageNotFoundError", ...}`. Empty parameter
+    ///   values count as absent. `to` is resolved (and can fail)
+    ///   even when `from` is absent; with neither `from` nor any
+    ///   user message the result is `Ok([])` before `to` resolves,
+    ///   as upstream.
+    /// * Defaults/range: absent `from` anchors on the newest user
+    ///   message; absent `to` ends at `from`'s turn. `to` before
+    ///   the anchor => `TurnRange{field: "to", "Message {to}
+    ///   precedes {from}"}` (so a backward range is a 400, never
+    ///   an empty diff). A turn is the busy period containing the
+    ///   anchor: from the first user message after the previous
+    ///   `idle` marker, through the next `idle` marker after `to`
+    ///   (steered prompts in between belong to the same turn);
+    ///   with no `idle` markers at all the session predates them
+    ///   and a turn runs from its user message to just before the
+    ///   next user message. `to` extends the range through the
+    ///   turn containing it.
+    /// * A `location-switched` message strictly between the
+    ///   range's first and last assistant steps =>
+    ///   `TurnRange{field: "to", "Turn range spans a location
+    ///   change"}`, as upstream.
+    /// * No user message, no assistant step in range, or no
+    ///   recorded file-changing tool call in range => `Ok([])`
+    ///   (the HTTP layer answers `200 {"data": []}`).
+    ///
+    /// `context` (upstream: unchanged lines around each hunk,
+    /// omitted = full-file patches) is accepted for signature
+    /// parity but does not change the output: reconstruction emits
+    /// only changed lines and no `@@` hunks, so there are no
+    /// unchanged lines to trim or include. Syntax validation of
+    /// the query value (a non-negative integer) is the route's
+    /// job; pass the parsed value here.
+    pub fn session_turn_diff(
+        &self,
+        id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        context: Option<u64>,
+    ) -> Result<Vec<Value>, SessionDiffError> {
+        let _ = context;
+        if self.find_info(id).is_none() {
+            return Err(SessionDiffError::SessionNotFound(id.to_string()));
+        }
+        let messages = self.durable_messages(id);
+        let resolve = |field: &'static str, message_id: &str| -> Result<usize, SessionDiffError> {
+            match messages
+                .iter()
+                .position(|m| m.get("id").and_then(|v| v.as_str()) == Some(message_id))
+            {
+                Some(pos) if message_role(&messages[pos]) == "user" => Ok(pos),
+                Some(_) => Err(SessionDiffError::TurnRange {
+                    field,
+                    message: format!("Message {message_id} is not a user message"),
+                }),
+                None => Err(SessionDiffError::MessageNotFound {
+                    session_id: id.to_string(),
+                    message_id: message_id.to_string(),
+                }),
+            }
+        };
+        let anchor = match from.filter(|s| !s.is_empty()) {
+            Some(message_id) => resolve("from", message_id)?,
+            None => match messages.iter().rposition(|m| message_role(m) == "user") {
+                Some(pos) => pos,
+                None => return Ok(Vec::new()),
+            },
+        };
+        let last = match to.filter(|s| !s.is_empty()) {
+            Some(message_id) => resolve("to", message_id)?,
+            None => anchor,
+        };
+        if last < anchor {
+            let message_of = |pos: usize| messages[pos].get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            return Err(SessionDiffError::TurnRange {
+                field: "to",
+                message: format!("Message {} precedes {}", message_of(last), message_of(anchor)),
+            });
+        }
+        let users: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| message_role(m) == "user")
+            .map(|(pos, _)| pos)
+            .collect();
+        let markers: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| message_role(m) == "idle")
+            .map(|(pos, _)| pos)
+            .collect();
+        let legacy = markers.is_empty();
+        let opened = markers.iter().copied().filter(|pos| *pos < anchor).last();
+        let start = if legacy {
+            anchor
+        } else {
+            users
+                .iter()
+                .copied()
+                .find(|pos| match opened {
+                    Some(opened) => *pos > opened,
+                    None => true,
+                })
+                .unwrap_or(anchor)
+        };
+        let end = if legacy {
+            users.iter().copied().find(|pos| *pos > last).unwrap_or(messages.len())
+        } else {
+            markers.iter().copied().find(|pos| *pos > last).unwrap_or(messages.len())
+        };
+        let steps: Vec<usize> = (start + 1..end)
+            .filter(|pos| message_role(&messages[*pos]) == "assistant")
+            .collect();
+        if steps.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let (Some(first), Some(final_step)) = (steps.first(), steps.last()) {
+            let spans_location = messages
+                .iter()
+                .enumerate()
+                .any(|(pos, m)| pos > *first && pos < *final_step && message_role(m) == "location-switched");
+            if spans_location {
+                return Err(SessionDiffError::TurnRange {
+                    field: "to",
+                    message: "Turn range spans a location change".to_string(),
+                });
+            }
+        }
+        Ok(Self::reconstruct_diffs(&messages[..start], &messages[start + 1..end])
+            .iter()
+            .map(|d| d.to_spec_value())
+            .collect())
     }
 
     /// Compact a session: append a completed compaction message whose
@@ -1452,8 +1698,12 @@ impl Engine {
     /// [`Engine::exists`] first (the HTTP layer does). Emits
     /// `session.inbox.enqueued` (`{inboxID, item}`).
     pub fn enqueue(&self, id: &str, kind: &str, payload: Value, delivery: &str) -> InboxItem {
+        self.enqueue_with_id(id, &gen_id("msg"), kind, payload, delivery)
+    }
+
+    pub fn enqueue_with_id(&self, id: &str, item_id: &str, kind: &str, payload: Value, delivery: &str) -> InboxItem {
         let item = InboxItem {
-            id: gen_id("msg"),
+            id: item_id.to_string(),
             session_id: id.to_string(),
             kind: normalize_inbox_kind(kind),
             payload,
@@ -1674,6 +1924,7 @@ impl Engine {
                 }
             };
 
+            let _ = self.db.add_ref(&hash, session_id, message_id);
             let mut part = serde_json::json!({
                 "type": "file",
                 "media": hash,
@@ -2134,7 +2385,7 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 /// input decodes to empty bytes; a lone trailing char
 /// (`len % 4 == 1`), padding followed by payload, or any
 /// non-alphabet byte is rejected (`None`).
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut vals: Vec<u32> = Vec::with_capacity(input.len());
     let mut seen_pad = false;
     for &b in input.as_bytes() {
@@ -3769,6 +4020,254 @@ mod tests {
         assert_eq!(diffs[0]["after"], serde_json::json!("y y\n"));
         assert_eq!(diffs[0]["additions"], serde_json::json!(2));
         assert_eq!(diffs[0]["deletions"], serde_json::json!(1));
+    }
+
+    /// `session_turn_diff` validation mirrors upstream
+    /// `SessionDiff.turn` + the `session.diff` handler mapping:
+    /// session checked first (404 `SessionNotFoundError`), unknown
+    /// `from`/`to` 404 `MessageNotFoundError`, non-user `from`/`to`
+    /// 400 `InvalidRequestError{field}` (the server test asserts
+    /// `{_tag: "InvalidRequestError", field: "from"}` for an
+    /// assistant `from`), and a backward `to` 400 with `field:
+    /// "to"`.
+    #[test]
+    fn session_turn_diff_validation_and_error_wire_shapes() {
+        let (engine, id) = engine_with_two_turn_file_edits();
+
+        // Unknown session wins over message resolution.
+        let err = engine.session_turn_diff("ses_nope", Some("msg_nope"), None, None).unwrap_err();
+        assert_eq!(err, SessionDiffError::SessionNotFound("ses_nope".to_string()));
+        assert_eq!(err.http_status(), 404);
+        assert_eq!(
+            err.to_wire(),
+            serde_json::json!({"_tag": "SessionNotFoundError", "sessionID": "ses_nope", "message": "Session not found: ses_nope"})
+        );
+
+        // Unknown `from` (and `to`): 404 MessageNotFoundError.
+        let err = engine.session_turn_diff(&id, Some("msg_nope"), None, None).unwrap_err();
+        assert_eq!(
+            err,
+            SessionDiffError::MessageNotFound {
+                session_id: id.clone(),
+                message_id: "msg_nope".to_string(),
+            }
+        );
+        assert_eq!(err.http_status(), 404);
+        assert_eq!(
+            err.to_wire(),
+            serde_json::json!({"_tag": "MessageNotFoundError", "sessionID": id.clone(), "messageID": "msg_nope", "message": "Message not found: msg_nope"})
+        );
+        let err = engine.session_turn_diff(&id, Some("msg_u1"), Some("msg_nope"), None).unwrap_err();
+        assert!(
+            matches!(&err, SessionDiffError::MessageNotFound { message_id, .. } if message_id == "msg_nope"),
+            "err={err:?}"
+        );
+
+        // Assistant (non-user) `from`/`to`: 400 InvalidRequestError with `field`.
+        let err = engine.session_turn_diff(&id, Some("msg_aw"), None, None).unwrap_err();
+        assert_eq!(
+            err,
+            SessionDiffError::TurnRange {
+                field: "from",
+                message: "Message msg_aw is not a user message".to_string(),
+            }
+        );
+        assert_eq!(err.http_status(), 400);
+        assert_eq!(
+            err.to_wire(),
+            serde_json::json!({"_tag": "InvalidRequestError", "message": "Message msg_aw is not a user message", "field": "from"})
+        );
+        let err = engine.session_turn_diff(&id, Some("msg_u1"), Some("msg_aw"), None).unwrap_err();
+        assert!(matches!(&err, SessionDiffError::TurnRange { field: "to", .. }), "err={err:?}");
+        assert_eq!(err.to_wire()["field"], serde_json::json!("to"));
+
+        // Backward range (`to` precedes the `from` anchor): 400, field "to".
+        let err = engine.session_turn_diff(&id, Some("msg_u2"), Some("msg_u1"), None).unwrap_err();
+        assert_eq!(
+            err,
+            SessionDiffError::TurnRange {
+                field: "to",
+                message: "Message msg_u1 precedes msg_u2".to_string(),
+            }
+        );
+        assert_eq!(err.http_status(), 400);
+    }
+
+    /// `session_turn_diff` ranges tool edits by turn (legacy
+    /// next-user slicing when no `idle` markers exist, busy-period
+    /// slicing when they do), defaults to the newest user turn,
+    /// extends through `to`, and screens spec `FileDiff.Info` keys.
+    #[test]
+    fn session_turn_diff_ranges_tool_edits() {
+        let (engine, id) = engine_with_two_turn_file_edits();
+        let files = |diffs: &[Value]| {
+            diffs
+                .iter()
+                .map(|d| {
+                    (
+                        d["file"].as_str().unwrap().to_string(),
+                        d["additions"].as_u64().unwrap(),
+                        d["deletions"].as_u64().unwrap(),
+                        d["status"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // No `from`: newest user's turn only, exact FileDiff.Info keys.
+        let latest = engine.session_turn_diff(&id, None, None, None).unwrap();
+        assert_eq!(
+            files(&latest),
+            vec![
+                ("a.txt".to_string(), 3, 2, "modified".to_string()),
+                ("b.txt".to_string(), 1, 0, "added".to_string()),
+            ]
+        );
+        let mut keys: Vec<&str> = latest[0].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["additions", "deletions", "file", "patch", "status"]);
+
+        // `context` does not change the reconstructed changed-line patch.
+        assert_eq!(engine.session_turn_diff(&id, None, None, Some(3)).unwrap(), latest);
+
+        // First turn alone; its write creates `a.txt` (write+edit => modified).
+        let first = engine.session_turn_diff(&id, Some("msg_u1"), None, None).unwrap();
+        assert_eq!(files(&first), vec![("a.txt".to_string(), 3, 1, "modified".to_string())]);
+
+        // `to` extends through the later turn: both turns' edits summed.
+        let ranged = engine.session_turn_diff(&id, Some("msg_u1"), Some("msg_u2"), None).unwrap();
+        assert_eq!(
+            files(&ranged),
+            vec![
+                ("a.txt".to_string(), 6, 3, "modified".to_string()),
+                ("b.txt".to_string(), 1, 0, "added".to_string()),
+            ]
+        );
+        assert!(
+            ranged[0]["patch"].as_str().unwrap().contains("-one\n+uno\n"),
+            "patch={}",
+            ranged[0]["patch"]
+        );
+    }
+
+    /// A first-touch `write` overwriting a file known from before
+    /// the range is `modified`, not `added`; a turn with no
+    /// recorded file-changing call (prompt + text step, as in the
+    /// server test's non-git session) diffs to `[]`.
+    #[test]
+    fn session_turn_diff_write_status_and_empty() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u1","sessionID":id,"role":"user","type":"user","text":"create"}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_a1","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_1","name":"write","input":{"filePath":"a.txt","content":"one\n"}}]}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u2","sessionID":id,"role":"user","type":"user","text":"overwrite"}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_a2","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_2","name":"write","input":{"filePath":"a.txt","content":"two\n"}}]}),
+        );
+        let first = engine.session_turn_diff(&id, Some("msg_u1"), None, None).unwrap();
+        assert_eq!(first[0]["status"], serde_json::json!("added"));
+        let second = engine.session_turn_diff(&id, Some("msg_u2"), None, None).unwrap();
+        assert_eq!(second[0]["status"], serde_json::json!("modified"));
+
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        assert_eq!(engine.session_turn_diff(&id, None, None, None), Ok(Vec::<Value>::new()));
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_u1","sessionID":id,"role":"user","type":"user","text":"prompt"}),
+        );
+        push_stored(
+            &engine,
+            &id,
+            serde_json::json!({"id":"msg_a1","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"text","text":"answer"}]}),
+        );
+        assert_eq!(
+            engine.session_turn_diff(&id, Some("msg_u1"), None, Some(3)),
+            Ok(Vec::<Value>::new())
+        );
+        assert_eq!(engine.session_turn_diff(&id, None, None, None), Ok(Vec::<Value>::new()));
+    }
+
+    /// With `idle` markers a turn is the whole busy period (steered
+    /// prompts included); an earlier marker bounds a `from` range
+    /// to its own period, and a `location-switched` message
+    /// between the range's assistant steps is rejected.
+    #[test]
+    fn session_turn_diff_idle_busy_periods_and_location_span() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        for msg in [
+            serde_json::json!({"id":"msg_u1","sessionID":id,"role":"user","type":"user","text":"a"}),
+            serde_json::json!({"id":"msg_a1","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_1","name":"write","input":{"filePath":"a.txt","content":"1\n"}}]}),
+            serde_json::json!({"id":"msg_idle1","type":"idle","outcome":"succeeded","time":{"created":10}}),
+            serde_json::json!({"id":"msg_u2","sessionID":id,"role":"user","type":"user","text":"b"}),
+            serde_json::json!({"id":"msg_a2","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_2","name":"write","input":{"filePath":"b.txt","content":"2\n"}}]}),
+            serde_json::json!({"id":"msg_u3","sessionID":id,"role":"user","type":"user","text":"steer"}),
+            serde_json::json!({"id":"msg_a3","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_3","name":"edit","input":{"filePath":"b.txt","oldString":"2","newString":"two"}}]}),
+            serde_json::json!({"id":"msg_idle2","type":"idle","outcome":"failed","time":{"created":20}}),
+            serde_json::json!({"id":"msg_u4","sessionID":id,"role":"user","type":"user","text":"c"}),
+            serde_json::json!({"id":"msg_a4","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_4","name":"write","input":{"filePath":"c.txt","content":"3\n"}}]}),
+        ] {
+            push_stored(&engine, &id, msg);
+        }
+        let names = |diffs: &[Value]| diffs.iter().map(|d| d["file"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        // Steered `msg_u3` belongs to the busy period opened by `msg_u2`.
+        let busy = engine.session_turn_diff(&id, Some("msg_u3"), None, None).unwrap();
+        assert_eq!(names(&busy), vec!["b.txt".to_string()]);
+        assert_eq!(
+            (busy[0]["additions"].as_u64().unwrap(), busy[0]["deletions"].as_u64().unwrap()),
+            (2, 1)
+        );
+        // Default anchor is the newest user message (`msg_u4`).
+        assert_eq!(
+            names(&engine.session_turn_diff(&id, None, None, None).unwrap()),
+            vec!["c.txt".to_string()]
+        );
+        // First busy period stops at its idle marker.
+        assert_eq!(
+            names(&engine.session_turn_diff(&id, Some("msg_u1"), None, None).unwrap()),
+            vec!["a.txt".to_string()]
+        );
+        // `to` extends from the `msg_u2` period through `msg_u4`'s turn.
+        assert_eq!(
+            names(&engine.session_turn_diff(&id, Some("msg_u2"), Some("msg_u4"), None).unwrap()),
+            vec!["b.txt".to_string(), "c.txt".to_string()]
+        );
+
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        for msg in [
+            serde_json::json!({"id":"msg_u1","sessionID":id,"role":"user","type":"user","text":"x"}),
+            serde_json::json!({"id":"msg_a1","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_1","name":"write","input":{"filePath":"x.txt","content":"1\n"}}]}),
+            serde_json::json!({"id":"msg_loc","type":"location-switched","location":{"directory":"/elsewhere"},"time":{"created":10}}),
+            serde_json::json!({"id":"msg_a2","sessionID":id,"role":"assistant","type":"assistant","content":[{"type":"tool","id":"call_2","name":"edit","input":{"filePath":"x.txt","oldString":"1","newString":"2"}}]}),
+        ] {
+            push_stored(&engine, &id, msg);
+        }
+        let err = engine.session_turn_diff(&id, Some("msg_u1"), None, None).unwrap_err();
+        assert_eq!(
+            err,
+            SessionDiffError::TurnRange {
+                field: "to",
+                message: "Turn range spans a location change".to_string(),
+            }
+        );
     }
 
     /// Inbox enqueue/list/get/patch/cancel: wire shape is exactly

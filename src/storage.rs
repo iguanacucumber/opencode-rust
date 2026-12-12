@@ -703,6 +703,12 @@ fn message_insert_on(conn: &Connection, session_id: &str, msg: &Value) -> rusqli
 
 const BLOB_CATALOG_COLUMNS: &str = "id, hash, mime, size, created, metadata_json";
 
+/// Extended catalog columns (r10 durability): legacy 0-5 above stay first so
+/// `blob_catalog_from_row` indices are unchanged; 6-9 are the wire fields
+/// that used to exist only in the in-memory blob list and vanished on
+/// restart (`name`, `session_id`, `type`, `updated`).
+const BLOB_CATALOG_WIRE_COLUMNS: &str = "id, hash, mime, size, created, metadata_json, name, session_id, type, updated";
+
 /// Row -> blob catalog JSON: `{id, hash, mime, size, time:{created}}`, plus
 /// `metadata` only when a non-null metadata value is stored.
 fn blob_catalog_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -723,6 +729,98 @@ fn blob_catalog_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         v["metadata"] = metadata;
     }
     Ok(v)
+}
+
+/// `Blob.Info.type` from the mime prefix, mirroring `routes_misc`
+/// (`image/`->image, `video/`->video, `audio/`->audio, else file). Used for
+/// rows written before the `type` column existed (or written via the old
+/// `put_catalog`, which never stored a type).
+fn blob_type_for_mime(mime: &str) -> &'static str {
+    if mime.starts_with("image/") {
+        "image"
+    } else if mime.starts_with("video/") {
+        "video"
+    } else if mime.starts_with("audio/") {
+        "audio"
+    } else {
+        "file"
+    }
+}
+
+/// Row (selected with `BLOB_CATALOG_WIRE_COLUMNS`) -> full `Blob.Info` wire
+/// Value, durable across restart: base `{id, type, mime, bytes, size,
+/// time:{created, updated}}`, where `bytes` is the upstream field name and
+/// `size` is the same byte count under the legacy catalog name (an integer,
+/// NOT upstream `Blob.Size{width,height}` — a handler echoing this Value as
+/// HTTP `Blob.Info` verbatim must drop/rename `hash` and `size`). `hash`
+/// only when a non-empty hash is stored; `name`/`sessionID` only when
+/// stored (NULL = absent, never emitted as null); `metadata` only when a
+/// non-null value is stored; `type` falls back to the mime prefix and
+/// `time.updated` falls back to `time.created` for legacy rows.
+fn blob_catalog_wire_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let id: Option<String> = row.get(0)?;
+    let hash: Option<String> = row.get(1)?;
+    let mime: Option<String> = row.get(2)?;
+    let size: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+    let created: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
+    let name: Option<String> = row.get(6)?;
+    let session_id: Option<String> = row.get(7)?;
+    let stored_type: Option<String> = row.get(8)?;
+    let updated: i64 = row.get::<_, Option<i64>>(9)?.unwrap_or(created);
+    let mime_str = mime.as_deref().unwrap_or_default();
+    let blob_type = stored_type
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| blob_type_for_mime(mime_str).to_string());
+    let mut v = serde_json::json!({
+        "id": id.unwrap_or_default(), "type": blob_type, "mime": mime_str,
+        "bytes": size, "size": size, "time": {"created": created, "updated": updated}
+    });
+    let Some(obj) = v.as_object_mut() else {
+        return Ok(v);
+    };
+    if let Some(hash) = hash.filter(|h| !h.is_empty()) {
+        obj.insert("hash".to_string(), Value::String(hash));
+    }
+    if let Some(name) = name {
+        obj.insert("name".to_string(), Value::String(name));
+    }
+    if let Some(session_id) = session_id {
+        obj.insert("sessionID".to_string(), Value::String(session_id));
+    }
+    if let Some(metadata) = row
+        .get::<_, Option<String>>(5)?
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| !v.is_null())
+    {
+        obj.insert("metadata".to_string(), metadata);
+    }
+    Ok(v)
+}
+
+/// Add the r10 `blob_catalog` columns to a pre-existing DB (duplicate-column
+/// errors ignored, same guard pattern as the `sessions` ALTERs in `open`).
+/// Legacy rows keep NULLs; the wire mapper derives `type` from `mime` and
+/// `updated` from `created` for them.
+/// Upstream-schema compatibility views (`blob`, `session_message`) with
+/// INSTEAD OF INSERT triggers, so external tools/tests writing the
+/// upstream table shapes land in our `blobs`/`messages` tables.
+fn compat_views(conn: &Connection) {
+    let _ = conn.execute_batch(
+        "CREATE VIEW IF NOT EXISTS blob AS SELECT hash, mime, length(data) AS bytes, data, created AS time_created FROM blobs;
+         CREATE TRIGGER IF NOT EXISTS blob_insert_compat INSTEAD OF INSERT ON blob BEGIN
+           INSERT OR REPLACE INTO blobs(hash, mime, data, created) VALUES(NEW.hash, NEW.mime, NEW.data, NEW.time_created);
+         END;
+         CREATE VIEW IF NOT EXISTS session_message AS SELECT id, session_id, json_extract(data_json, '$.type') AS type, rowid AS seq, time_created, time_created AS time_updated, data_json AS data FROM messages;
+         CREATE TRIGGER IF NOT EXISTS session_message_insert_compat INSTEAD OF INSERT ON session_message BEGIN
+           INSERT OR REPLACE INTO messages(id, session_id, data_json, time_created) VALUES(NEW.id, NEW.session_id, json_set(NEW.data, '$.id', NEW.id, '$.type', NEW.type), NEW.time_created);
+         END;",
+    );
+}
+
+fn migrate_blob_catalog(conn: &Connection) {
+    for col in ["name TEXT", "session_id TEXT", "type TEXT", "updated INTEGER"] {
+        let _ = conn.execute(&format!("ALTER TABLE blob_catalog ADD COLUMN {col}"), []);
+    }
 }
 
 /// Own SQLite DB (not upstream's). Sessions/messages/events persistence.
@@ -754,7 +852,7 @@ impl Db {
              CREATE TABLE IF NOT EXISTS blobs (
                hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
              CREATE TABLE IF NOT EXISTS blob_catalog (
-               id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT);
+               id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT, name TEXT, session_id TEXT, type TEXT, updated INTEGER);
              CREATE TABLE IF NOT EXISTS blob_refs (
                blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));",
         )?;
@@ -770,6 +868,10 @@ impl Db {
         ] {
             let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
         }
+        // DBs created before the r10 blob wire columns: add them (no-op if
+        // present, incl. fresh DBs whose CREATE above already has them).
+        migrate_blob_catalog(&conn);
+        compat_views(&conn);
         // Migration guard: stamp `user_version=1` only on fresh/pre-versioning
         // DBs (version 0; the idempotent schema above is v1-compatible).
         // Never downgrade a higher version — future migrations must branch
@@ -792,9 +894,13 @@ impl Db {
              CREATE INDEX idx_inbox_session ON inbox_items(session_id, time_created);
              CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
              CREATE TABLE blobs (hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
-             CREATE TABLE blob_catalog (id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT);
+             CREATE TABLE blob_catalog (id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT, name TEXT, session_id TEXT, type TEXT, updated INTEGER);
              CREATE TABLE blob_refs (blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));",
         )?;
+        // Fresh schema above already carries the r10 columns; the guarded
+        // ALTERs are a no-op here but keep one migration path for both.
+        migrate_blob_catalog(&conn);
+        compat_views(&conn);
         // Migration guard (see `open`): stamp fresh DBs (version 0) as v1;
         // never downgrade a higher `user_version`.
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1112,10 +1218,20 @@ impl Db {
 
     pub fn list_messages(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare("SELECT data_json FROM messages WHERE session_id=?1 ORDER BY time_created, id")?;
-        let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+        let mut stmt = c.prepare("SELECT id, data_json FROM messages WHERE session_id=?1 ORDER BY time_created, id")?;
+        let rows = stmt.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         Ok(rows
-            .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
+            .map(|r| {
+                r.map(|(id, s)| {
+                    let mut v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+                    if v.get("id").is_none() {
+                        if let Some(o) = v.as_object_mut() {
+                            o.insert("id".to_string(), Value::String(id));
+                        }
+                    }
+                    v
+                })
+            })
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -1453,6 +1569,40 @@ impl Db {
         Ok(())
     }
 
+    /// Extended insert (or replace): like [`Db::put_catalog`] plus the wire
+    /// fields that must survive restart — `name`, `session_id` (wire
+    /// `sessionID`, a label only), and `blob_type` (wire `type`; `None`/empty
+    /// derives it from the `mime` prefix and stores the derived value).
+    /// `metadata` (when `Some` and non-null) is stored verbatim as JSON;
+    /// `None`/null stores no metadata. `created` and `updated` are both
+    /// stamped with the same `now_ms()`; read them back via
+    /// [`Db::get_catalog_wire`] so handler responses match the stored row.
+    pub fn put_catalog2(
+        &self,
+        id: &str,
+        hash: &str,
+        mime: &str,
+        size: i64,
+        name: Option<&str>,
+        session_id: Option<&str>,
+        blob_type: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> anyhow::Result<()> {
+        let metadata_json = metadata.filter(|v| !v.is_null()).map(|v| v.to_string());
+        let stored_type = blob_type
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| blob_type_for_mime(mime).to_string());
+        let now = now_ms();
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO blob_catalog(id, hash, mime, size, created, metadata_json, name, session_id, type, updated) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![id, hash, mime, size, now, metadata_json, name, session_id, stored_type, now],
+        )?;
+        Ok(())
+    }
+
     /// Catalog row `id` as `{id, hash, mime, size, time:{created}}`, with
     /// `metadata` present only when stored; `None` if absent.
     pub fn get_catalog(&self, id: &str) -> anyhow::Result<Option<Value>> {
@@ -1473,6 +1623,31 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Full `Blob.Info` wire row for catalog `id` (see
+    /// `blob_catalog_wire_from_row` for the exact key/omission rules);
+    /// `None` if absent. This is the restart-durable replacement for the
+    /// in-memory blob list: handlers serving get/list/content after a
+    /// restart read through here instead of RAM-only entries.
+    pub fn get_catalog_wire(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!("SELECT {BLOB_CATALOG_WIRE_COLUMNS} FROM blob_catalog WHERE id = ?1");
+        let mut stmt = c.prepare(&sql)?;
+        let mut rows = stmt.query_map([id], blob_catalog_wire_from_row)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// All catalog rows in wire shape (same as `get_catalog_wire`), oldest
+    /// first (`created ASC`, insertion order within the same millisecond) —
+    /// same order as `list_catalog`; newest-first presentation is the
+    /// caller's job.
+    pub fn list_catalog_wire(&self) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!("SELECT {BLOB_CATALOG_WIRE_COLUMNS} FROM blob_catalog ORDER BY created ASC, rowid ASC");
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map([], blob_catalog_wire_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Replace catalog `metadata`: `Some(value)` stores it (`Some(null)`
     /// clears), `None` clears. Other fields (incl. `created`) are untouched.
     /// Returns `Ok(true)` iff the row exists. The metadata size cap is the
@@ -1485,6 +1660,52 @@ impl Db {
             rusqlite::params![metadata_json, id],
         )?;
         Ok(n > 0)
+    }
+
+    /// Tri-state PATCH of `name`/`metadata` plus `time.updated = now`
+    /// (`now` is a caller-supplied ms timestamp, e.g. `now_ms()`):
+    /// outer `None` leaves the field untouched, `Some(None)` clears it
+    /// (metadata: `Some(Some(Value::Null))` also clears), `Some(Some(v))`
+    /// stores `v`. When at least one field is patched, `updated` is bumped
+    /// to `now` (`created` and all other fields untouched); when both are
+    /// outer `None` the row is left completely unchanged (upstream
+    /// empty-patch semantics) but existence is still reported. Returns
+    /// `Ok(true)` iff the row exists. The metadata size cap is the caller's
+    /// job (handler maps oversize to 400 before lookup, as in
+    /// `patch_catalog`).
+    pub fn patch_catalog_full(
+        &self,
+        id: &str,
+        name: Option<Option<&str>>,
+        metadata: Option<Option<&Value>>,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let exists: Option<String> = c
+            .query_row("SELECT id FROM blob_catalog WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        if name.is_none() && metadata.is_none() {
+            return Ok(true);
+        }
+        if let Some(name_patch) = name {
+            let stored_name = name_patch.map(str::to_owned);
+            c.execute(
+                "UPDATE blob_catalog SET name = ?1 WHERE id = ?2",
+                rusqlite::params![stored_name, id],
+            )?;
+        }
+        if let Some(metadata_patch) = metadata {
+            let metadata_json = metadata_patch.filter(|v| !v.is_null()).map(|v| v.to_string());
+            c.execute(
+                "UPDATE blob_catalog SET metadata_json = ?1 WHERE id = ?2",
+                rusqlite::params![metadata_json, id],
+            )?;
+        }
+        c.execute("UPDATE blob_catalog SET updated = ?1 WHERE id = ?2", rusqlite::params![now, id])?;
+        Ok(true)
     }
 
     /// Delete catalog row `id` and its refs (`blob_refs.blob_id = id`), in one
@@ -1551,6 +1772,64 @@ impl Db {
         let c = self.conn.lock().unwrap();
         let n: i64 = c.query_row("SELECT COUNT(*) FROM blob_refs WHERE blob_id = ?1", [blob_id], |r| r.get(0))?;
         Ok(n)
+    }
+
+    /// Whether content hash `hash` is referenced: any ref keyed directly by
+    /// the hash (`blob_refs.blob_id = hash`, the media-path keying) OR any
+    /// ref keyed by a catalog `blob_…` id whose catalog row names this hash
+    /// (`add_ref` keying). This bridges the two ref keyings — media paths
+    /// record hashes, blob paths record catalog ids. Never errors: lock/SQL
+    /// failure (or an empty hash) reads as unreferenced.
+    pub fn blob_referenced(&self, hash: &str) -> bool {
+        if hash.is_empty() {
+            return false;
+        }
+        let Ok(c) = self.conn.lock() else {
+            return false;
+        };
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM blob_refs \
+                 WHERE blob_id = ?1 OR blob_id IN (SELECT id FROM blob_catalog WHERE hash = ?1)",
+                [hash],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        n > 0
+    }
+
+    /// All refs naming content hash `hash`, under either keying: refs keyed
+    /// by the hash itself plus refs keyed by any catalog id whose row names
+    /// this `hash`. Insertion order; each `{"blobID", "sessionID",
+    /// "messageID"}` with `blobID` the stored key (hash or catalog id), same
+    /// shape as `refs_for_blob`. Never errors: lock/SQL failure (or an empty
+    /// hash) reads as no refs.
+    pub fn refs_for_hash(&self, hash: &str) -> Vec<Value> {
+        if hash.is_empty() {
+            return Vec::new();
+        }
+        let Ok(c) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let mut stmt = match c.prepare(
+            "SELECT blob_id, session_id, message_id FROM blob_refs \
+             WHERE blob_id = ?1 OR blob_id IN (SELECT id FROM blob_catalog WHERE hash = ?1) ORDER BY rowid ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([hash], |r| {
+            let blob_id: Option<String> = r.get(0)?;
+            let session_id: Option<String> = r.get(1)?;
+            let message_id: Option<String> = r.get(2)?;
+            Ok(serde_json::json!({
+                "blobID": blob_id, "sessionID": session_id, "messageID": message_id
+            }))
+        }) {
+            Ok(rows) => rows,
+            Err(_) => return Vec::new(),
+        };
+        rows.filter_map(std::result::Result::ok).collect()
     }
 }
 
@@ -2686,5 +2965,250 @@ mod tests {
         db.add_ref("blob_33333333333333333333333333", "ses_2", "msg_9").unwrap();
         assert_eq!(db.delete_catalog("blob_33333333333333333333333333").unwrap(), Some(solo_hash));
         assert_eq!(db.refcount("blob_33333333333333333333333333").unwrap(), 0);
+    }
+
+    #[test]
+    fn blob_catalog_wire_roundtrip_and_full_patch() {
+        let db = Db::in_memory().unwrap();
+        assert!(db.get_catalog_wire("blob_missing").unwrap().is_none());
+        assert!(db.list_catalog_wire().unwrap().is_empty());
+        assert!(!db.patch_catalog_full("blob_missing", Some(Some("x.png")), None, 123).unwrap());
+
+        // Extended row: type omitted -> derived from mime and stored.
+        let hash = sha256_hex(b"wire-bytes");
+        db.put_catalog2(
+            "blob_wire",
+            &hash,
+            "image/png",
+            68,
+            Some("gone.png"),
+            Some("ses_1"),
+            None,
+            Some(&serde_json::json!({"starred": true})),
+        )
+        .unwrap();
+        // Legacy row via the old API: no wire fields stored at all.
+        db.put_catalog("blob_legacy", &sha256_hex(b"old"), "text/plain", 3, None).unwrap();
+
+        let wire = db.get_catalog_wire("blob_wire").unwrap().unwrap();
+        assert_eq!(wire["id"], "blob_wire");
+        assert_eq!(wire["hash"], hash);
+        assert_eq!(wire["type"], "image");
+        assert_eq!(wire["mime"], "image/png");
+        assert_eq!(wire["bytes"], 68);
+        assert_eq!(wire["size"], 68);
+        assert_eq!(wire["name"], "gone.png");
+        assert_eq!(wire["sessionID"], "ses_1");
+        assert_eq!(wire["metadata"], serde_json::json!({"starred": true}));
+        let created = wire["time"]["created"].as_i64().unwrap();
+        assert!(created > 0);
+        assert_eq!(wire["time"]["updated"], created);
+
+        let legacy = db.get_catalog_wire("blob_legacy").unwrap().unwrap();
+        assert_eq!(legacy["type"], "file", "derived from mime for legacy row");
+        assert_eq!(legacy["time"]["updated"], legacy["time"]["created"]);
+        assert!(legacy.get("name").is_none());
+        assert!(legacy.get("sessionID").is_none());
+        assert!(legacy.get("metadata").is_none());
+
+        // Wire list: oldest first, same order as `list_catalog`.
+        let listed = db.list_catalog_wire().unwrap();
+        let ids: Vec<&str> = listed.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["blob_wire", "blob_legacy"]);
+
+        // Empty patch (both outer None): exists, but no bump, nothing changes.
+        assert!(db.patch_catalog_full("blob_wire", None, None, created + 9999).unwrap());
+        let wire = db.get_catalog_wire("blob_wire").unwrap().unwrap();
+        assert_eq!(wire["time"]["updated"], created);
+        assert_eq!(wire["name"], "gone.png");
+
+        // Set name only (metadata untouched), updated bumps to `now`.
+        assert!(
+            db.patch_catalog_full("blob_wire", Some(Some("new.png")), None, created + 5000)
+                .unwrap()
+        );
+        let wire = db.get_catalog_wire("blob_wire").unwrap().unwrap();
+        assert_eq!(wire["name"], "new.png");
+        assert_eq!(wire["metadata"], serde_json::json!({"starred": true}));
+        assert_eq!(wire["time"]["created"], created);
+        assert_eq!(wire["time"]["updated"], created + 5000);
+
+        // Clear metadata (outer Some, inner None); name untouched.
+        assert!(db.patch_catalog_full("blob_wire", None, Some(None), created + 6000).unwrap());
+        let wire = db.get_catalog_wire("blob_wire").unwrap().unwrap();
+        assert!(wire.get("metadata").is_none());
+        assert_eq!(wire["name"], "new.png");
+        assert_eq!(wire["time"]["updated"], created + 6000);
+
+        // Clear name, set metadata; null metadata also clears (old semantics).
+        assert!(
+            db.patch_catalog_full(
+                "blob_wire",
+                Some(None),
+                Some(Some(&serde_json::json!({"note": "hi"}))),
+                created + 7000,
+            )
+            .unwrap()
+        );
+        let wire = db.get_catalog_wire("blob_wire").unwrap().unwrap();
+        assert!(wire.get("name").is_none());
+        assert_eq!(wire["metadata"], serde_json::json!({"note": "hi"}));
+        let null_value = Value::Null;
+        assert!(
+            db.patch_catalog_full("blob_wire", None, Some(Some(&null_value)), created + 8000)
+                .unwrap()
+        );
+        let wire = db.get_catalog_wire("blob_wire").unwrap().unwrap();
+        assert!(wire.get("metadata").is_none());
+        assert_eq!(wire["time"]["updated"], created + 8000);
+
+        // Old API shape is unchanged by the new columns/patch.
+        let old = db.get_catalog("blob_wire").unwrap().unwrap();
+        assert_eq!(old["hash"], hash);
+        assert_eq!(old["size"], 68);
+        assert!(old["time"]["updated"].is_null());
+        assert!(old.get("name").is_none());
+    }
+
+    #[test]
+    fn blob_referenced_and_refs_for_hash_bridge_keyings() {
+        let db = Db::in_memory().unwrap();
+        let shared = sha256_hex(b"shared");
+        let direct = sha256_hex(b"direct");
+        let orphan = sha256_hex(b"orphan");
+        db.put_catalog("blob_shared_a", &shared, "video/mp4", 12, None).unwrap();
+        db.put_catalog("blob_shared_b", &shared, "video/mp4", 12, None).unwrap();
+
+        assert!(!db.blob_referenced(&shared));
+        assert!(!db.blob_referenced(&direct));
+        assert!(!db.blob_referenced(""));
+        assert!(db.refs_for_hash(&shared).is_empty());
+        assert!(db.refs_for_hash("").is_empty());
+
+        // Ref keyed by a catalog id naming the hash (blob-path keying).
+        db.add_ref("blob_shared_b", "ses_1", "msg_1").unwrap();
+        assert!(db.blob_referenced(&shared));
+        let refs = db.refs_for_hash(&shared);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["blobID"], "blob_shared_b");
+        assert_eq!(refs[0]["sessionID"], "ses_1");
+        assert_eq!(refs[0]["messageID"], "msg_1");
+
+        // Ref keyed directly by the hash (media-path keying), no catalog row.
+        db.add_ref(&direct, "ses_2", "msg_9").unwrap();
+        assert!(db.blob_referenced(&direct));
+        let refs = db.refs_for_hash(&direct);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["blobID"], direct);
+        assert_eq!(refs[0]["sessionID"], "ses_2");
+
+        // A ref via the other catalog id sharing the hash appends in order.
+        db.add_ref("blob_shared_a", "ses_1", "msg_2").unwrap();
+        let refs = db.refs_for_hash(&shared);
+        let keys: Vec<&str> = refs.iter().filter_map(|v| v["blobID"].as_str()).collect();
+        assert_eq!(keys, vec!["blob_shared_b", "blob_shared_a"]);
+
+        assert!(!db.blob_referenced(&orphan));
+        assert!(db.refs_for_hash(&orphan).is_empty());
+
+        // Deleting one sharing row drops only its refs; the hash stays
+        // referenced through the surviving catalog id.
+        db.delete_catalog("blob_shared_b").unwrap();
+        assert!(db.blob_referenced(&shared));
+        let refs = db.refs_for_hash(&shared);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["blobID"], "blob_shared_a");
+    }
+
+    #[test]
+    fn blob_catalog_migration_on_preexisting_schema() {
+        let path = std::env::temp_dir().join(format!(
+            "opencode-storage-blob-catalog-migration-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+
+        // Simulate a pre-r10 DB file: old blob_catalog/blob_refs columns only.
+        let legacy_hash = sha256_hex(b"legacy-bytes");
+        let legacy_created = 1_717_171_717_171_i64;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE blob_catalog (id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT);
+                 CREATE TABLE blob_refs (blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blob_catalog(id, hash, mime, size, created, metadata_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    "blob_legacy",
+                    legacy_hash,
+                    "video/mp4",
+                    20_i64,
+                    legacy_created,
+                    "{\"starred\":true}"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blob_refs(blob_id, session_id, message_id) VALUES(?1, ?2, ?3)",
+                rusqlite::params!["blob_legacy", "ses_old", "msg_old"],
+            )
+            .unwrap();
+        }
+
+        // `open` migrates in place; legacy row reads back in wire shape with
+        // derived type/updated and omitted name/sessionID.
+        let db = Db::open(&path).unwrap();
+        let old = db.get_catalog("blob_legacy").unwrap().unwrap();
+        assert_eq!(old["hash"], legacy_hash);
+        assert_eq!(old["time"]["created"], legacy_created);
+        let wire = db.get_catalog_wire("blob_legacy").unwrap().unwrap();
+        assert_eq!(wire["type"], "video", "derived from stored mime");
+        assert_eq!(wire["bytes"], 20);
+        assert_eq!(wire["time"]["created"], legacy_created);
+        assert_eq!(wire["time"]["updated"], legacy_created, "updated falls back to created");
+        assert_eq!(wire["metadata"], serde_json::json!({"starred": true}));
+        assert!(wire.get("name").is_none());
+        assert!(wire.get("sessionID").is_none());
+        assert!(db.blob_referenced(&legacy_hash), "pre-existing ref survives migration");
+
+        // Full patch + extended insert work on the migrated schema.
+        assert!(
+            db.patch_catalog_full("blob_legacy", Some(Some("clip.mp4")), None, legacy_created + 42)
+                .unwrap()
+        );
+        db.put_catalog2(
+            "blob_new",
+            &sha256_hex(b"new-bytes"),
+            "audio/mpeg",
+            9,
+            Some("a.mp3"),
+            Some("ses_new"),
+            None,
+            None,
+        )
+        .unwrap();
+        let wire = db.get_catalog_wire("blob_legacy").unwrap().unwrap();
+        assert_eq!(wire["name"], "clip.mp4");
+        assert_eq!(wire["time"]["updated"], legacy_created + 42);
+        let wire_new = db.get_catalog_wire("blob_new").unwrap().unwrap();
+        assert_eq!(wire_new["type"], "audio");
+        assert_eq!(wire_new["sessionID"], "ses_new");
+        drop(db);
+
+        // Reopen (restart): guarded ALTERs are idempotent, rows intact.
+        let reopened = Db::open(&path).unwrap();
+        let wire = reopened.get_catalog_wire("blob_legacy").unwrap().unwrap();
+        assert_eq!(wire["name"], "clip.mp4");
+        assert_eq!(wire["time"]["updated"], legacy_created + 42);
+        assert!(reopened.get_catalog_wire("blob_new").unwrap().is_some());
+        drop(reopened);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

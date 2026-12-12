@@ -242,6 +242,221 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+use std::time::Duration;
+
+/// Upstream OpenAI (`chatgpt-browser`) callback ports, in fallback
+/// order: `packages/core/src/plugin/provider/openai.ts:22-23`
+/// (`callbackPort` 1455, `callbackFallbackPort` 1457), asserted by
+/// `fetch.test.ts:446-487`.
+pub const OPENAI_CALLBACK_PORTS: [u16; 2] = [1455, 1457];
+
+/// Upstream OpenAI callback path (`openai.ts:75,107`):
+/// `/auth/callback` (any other path is `404` upstream).
+pub const OPENAI_CALLBACK_PATH: &str = "/auth/callback";
+
+/// Upstream OpenAI OAuth client id (`openai.ts:20`).
+pub const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+/// Upstream OpenAI authorize endpoint (`openai.ts:21,414`):
+/// `{issuer}/oauth/authorize` with issuer `https://auth.openai.com`.
+pub const OPENAI_AUTHORIZE_BASE: &str = "https://auth.openai.com/oauth/authorize";
+
+/// Upstream OpenAI browser-flow scope (`openai.ts:418`).
+pub const OPENAI_SCOPE: &str = "openid profile email offline_access";
+
+/// Loopback OAuth `redirect_uri` for `port`/`path`.
+///
+/// Thin reuse of [`callback_url`] (same normalization:
+/// `http://127.0.0.1:<port><path>`). Providers that require a
+/// literal `localhost` host (see [`openai_redirect_uri`]) must not
+/// use this helper for their `redirect_uri`.
+#[must_use]
+pub fn oauth_redirect_uri(port: u16, path: &str) -> String {
+    callback_url(port, path)
+}
+
+/// OpenAI (`chatgpt-browser`) `redirect_uri`:
+/// `http://localhost:<port>/auth/callback`.
+///
+/// Unlike [`oauth_redirect_uri`], the host is the literal
+/// `localhost`, matching upstream (`openai.ts:107`) and the exact
+/// assertion in `fetch.test.ts:455` (port 1455) / `:468` (port
+/// 1457). Use this for OpenAI authorize URLs; the listener itself
+/// still binds `127.0.0.1` (see [`start_callback_server`]).
+#[must_use]
+pub fn openai_redirect_uri(port: u16) -> String {
+    format!("http://localhost:{port}{OPENAI_CALLBACK_PATH}")
+}
+
+/// Extract `(code, state)` from a parsed callback.
+///
+/// Error precedence (mirrors upstream `openai.ts:79-92`, which
+/// checks the provider `error` before `code`/`state`):
+/// a non-empty `error` yields `Err("OAuth callback error: <error>")`
+/// even when `code` is present (upstream prefers
+/// `error_description`, which [`CallbackQuery`] does not capture).
+/// Missing or empty `code` yields
+/// `Err("Missing authorization code")`; missing or empty `state`
+/// yields `Err("Missing OAuth state")`. An empty `error` is
+/// ignored. Callers must still compare `state` against the value
+/// they generated — this helper only checks presence.
+pub fn parse_callback_query(query: &CallbackQuery) -> Result<(String, String), String> {
+    if let Some(error) = query.error.as_deref().filter(|error| !error.is_empty()) {
+        return Err(format!("OAuth callback error: {error}"));
+    }
+    let code = query
+        .code
+        .as_deref()
+        .filter(|code| !code.is_empty())
+        .ok_or_else(|| "Missing authorization code".to_owned())?;
+    let state = query
+        .state
+        .as_deref()
+        .filter(|state| !state.is_empty())
+        .ok_or_else(|| "Missing OAuth state".to_owned())?;
+    Ok((code.to_owned(), state.to_owned()))
+}
+
+/// Build an OAuth authorize URL:
+/// `{base}?response_type=code&client_id=…&redirect_uri=…&scope=…&state=…`
+/// (parameters in that order). If `base` already contains a query,
+/// parameters are appended with `&`; a trailing `?`/`&` on `base`
+/// is reused as-is. Keys and values are percent-encoded (see
+/// `percent_encode`). For the full upstream OpenAI parameter set
+/// (PKCE and extras), use [`openai_authorize_url`].
+#[must_use]
+pub fn authorize_url(base: &str, client_id: &str, redirect_uri: &str, state: &str, scope: &str) -> String {
+    build_query_url(
+        base,
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri),
+            ("scope", scope),
+            ("state", state),
+        ],
+    )
+}
+
+/// Build the upstream OpenAI (`chatgpt-browser`) authorize URL
+/// (`openai.ts:413-426`, `authorizeURL`): parameters in upstream
+/// insertion order — `response_type=code`, `client_id`, `redirect_uri`,
+/// `scope`, `code_challenge`, `code_challenge_method=S256`,
+/// `id_token_add_organizations=true`,
+/// `codex_cli_simplified_flow=true`, `state`, `originator=opencode` —
+/// on [`OPENAI_AUTHORIZE_BASE`]. Percent-encoding matches
+/// [`authorize_url`] (RFC 3986 unreserved set, space as `%20`;
+/// decoded parameters are identical to upstream's
+/// `URLSearchParams`, which encodes space as `+`).
+#[must_use]
+pub fn openai_authorize_url(redirect_uri: &str, code_challenge: &str, state: &str) -> String {
+    build_query_url(
+        OPENAI_AUTHORIZE_BASE,
+        &[
+            ("response_type", "code"),
+            ("client_id", OPENAI_CLIENT_ID),
+            ("redirect_uri", redirect_uri),
+            ("scope", OPENAI_SCOPE),
+            ("code_challenge", code_challenge),
+            ("code_challenge_method", "S256"),
+            ("id_token_add_organizations", "true"),
+            ("codex_cli_simplified_flow", "true"),
+            ("state", state),
+            ("originator", "opencode"),
+        ],
+    )
+}
+
+/// Bind `127.0.0.1:port`, wait up to `timeout` for the single
+/// browser callback, and return its [`CallbackQuery`]. On timeout
+/// the receiver is dropped (which ends the listener task and frees
+/// the port) and `Err("timed out waiting for OAuth callback after …")`
+/// is returned. Bind failures are returned as
+/// `Err("failed to bind OAuth callback port <port>: <io error>")`.
+pub async fn wait_for_callback(port: u16, timeout: Duration) -> Result<CallbackQuery, String> {
+    let (rx, handle) = start_callback_server(port)
+        .await
+        .map_err(|error| format!("failed to bind OAuth callback port {port}: {error}"))?;
+    wait_for_callback_receiver(rx, handle, timeout).await
+}
+
+/// Like [`wait_for_callback`], but on an already-bound `listener`
+/// (for an ephemeral `127.0.0.1:0` bind whose port the caller read
+/// first, or a port obtained through caller-controlled
+/// bind/retry/fallback logic).
+pub async fn wait_for_callback_on(listener: TcpListener, timeout: Duration) -> Result<CallbackQuery, String> {
+    let (rx, handle) = start_callback_server_on(listener);
+    wait_for_callback_receiver(rx, handle, timeout).await
+}
+
+async fn wait_for_callback_receiver(
+    rx: oneshot::Receiver<CallbackQuery>,
+    handle: JoinHandle<()>,
+    timeout: Duration,
+) -> Result<CallbackQuery, String> {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(query)) => {
+            let _ = handle.await;
+            Ok(query)
+        }
+        Ok(Err(_closed)) => {
+            // Sender was dropped without sending: the listener task
+            // is ending on its own; abort only guards against a hang.
+            handle.abort();
+            let _ = handle.await;
+            Err("OAuth callback listener closed before receiving a callback".to_owned())
+        }
+        Err(_elapsed) => {
+            // The timeout dropped the future and thus the receiver.
+            // Dropping the receiver makes the task exit via
+            // `Sender::closed()`; abort guarantees the port is freed
+            // promptly even if the task is mid-request.
+            handle.abort();
+            let _ = handle.await;
+            Err(format!("timed out waiting for OAuth callback after {timeout:?}"))
+        }
+    }
+}
+
+fn build_query_url(base: &str, params: &[(&str, &str)]) -> String {
+    if params.is_empty() {
+        return base.to_owned();
+    }
+    let separator = if base.ends_with('?') || base.ends_with('&') {
+        ""
+    } else if base.contains('?') {
+        "&"
+    } else {
+        "?"
+    };
+    let query = params
+        .iter()
+        .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{base}{separator}{query}")
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Percent-encode per RFC 3986: unreserved bytes
+/// (`A-Z a-z 0-9 - _ . ~`) pass through; every other byte becomes
+/// `%XX` (uppercase hex), so space is `%20`, never `+`.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            _ => {
+                out.push('%');
+                out.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+                out.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +581,137 @@ mod tests {
     async fn start_callback_server_binds_port_zero_and_aborts() {
         let (_rx, handle) = start_callback_server(0).await.expect("bind port 0");
         handle.abort();
+    }
+
+    fn callback_query(code: Option<&str>, state: Option<&str>, error: Option<&str>) -> CallbackQuery {
+        CallbackQuery {
+            code: code.map(str::to_owned),
+            state: state.map(str::to_owned),
+            error: error.map(str::to_owned),
+            path: OPENAI_CALLBACK_PATH.to_owned(),
+        }
+    }
+
+    #[test]
+    fn oauth_redirect_uri_reuses_callback_url_and_openai_constants_match_upstream() {
+        assert_eq!(oauth_redirect_uri(1455, "/auth/callback"), "http://127.0.0.1:1455/auth/callback");
+        assert_eq!(oauth_redirect_uri(8080, "cb"), callback_url(8080, "cb"));
+        assert_eq!(oauth_redirect_uri(8080, ""), callback_url(8080, ""));
+
+        // Upstream openai.ts:22-23,75,107; fetch.test.ts:455,468.
+        assert_eq!(OPENAI_CALLBACK_PORTS, [1455, 1457]);
+        assert_eq!(OPENAI_CALLBACK_PATH, "/auth/callback");
+        assert_eq!(openai_redirect_uri(1455), "http://localhost:1455/auth/callback");
+        assert_eq!(openai_redirect_uri(1457), "http://localhost:1457/auth/callback");
+    }
+
+    #[test]
+    fn parse_callback_query_returns_code_and_state() {
+        let query = callback_query(Some("code123"), Some("state456"), None);
+        assert_eq!(parse_callback_query(&query), Ok(("code123".to_owned(), "state456".to_owned())));
+
+        // An empty error parameter is not an error.
+        let query = callback_query(Some("code123"), Some("state456"), Some(""));
+        assert_eq!(parse_callback_query(&query), Ok(("code123".to_owned(), "state456".to_owned())));
+    }
+
+    #[test]
+    fn parse_callback_query_error_wins_and_missing_values_fail() {
+        let query = callback_query(Some("code123"), Some("state456"), Some("access_denied"));
+        assert_eq!(parse_callback_query(&query), Err("OAuth callback error: access_denied".to_owned()));
+
+        for query in [
+            callback_query(None, Some("state456"), None),
+            callback_query(Some(""), Some("state456"), None),
+        ] {
+            assert_eq!(parse_callback_query(&query), Err("Missing authorization code".to_owned()));
+        }
+
+        for query in [
+            callback_query(Some("code123"), None, None),
+            callback_query(Some("code123"), Some(""), None),
+        ] {
+            assert_eq!(parse_callback_query(&query), Err("Missing OAuth state".to_owned()));
+        }
+    }
+
+    #[test]
+    fn authorize_url_percent_encodes_values() {
+        let url = authorize_url(
+            "https://auth.example.com/oauth/authorize",
+            "client id&x",
+            "http://127.0.0.1:1455/auth/callback?next=/a b",
+            "state+/&=",
+            "openid profile",
+        );
+        assert_eq!(
+            url,
+            "https://auth.example.com/oauth/authorize?response_type=code&client_id=client%20id%26x&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback%3Fnext%3D%2Fa%20b&scope=openid%20profile&state=state%2B%2F%26%3D"
+        );
+
+        // RFC 3986 unreserved bytes pass through untouched.
+        let url = authorize_url("https://auth.example.com/oauth/authorize", "AZaz09-_.~", "r", "AZaz09-_.~", "s");
+        assert!(url.contains("client_id=AZaz09-_.~"), "url: {url}");
+        assert!(url.ends_with("state=AZaz09-_.~"), "url: {url}");
+
+        // A base that already has a query is extended with `&`.
+        let url = authorize_url("https://auth.example.com/oauth/authorize?existing=1", "c", "r", "s", "openid");
+        assert!(
+            url.starts_with("https://auth.example.com/oauth/authorize?existing=1&response_type=code&"),
+            "url: {url}"
+        );
+    }
+
+    #[test]
+    fn openai_authorize_url_matches_upstream_params() {
+        // Upstream openai.ts:413-426 insertion order and constants.
+        let url = openai_authorize_url("http://localhost:1455/auth/callback", "challenge-_.~", "state123");
+        assert_eq!(
+            url,
+            "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid%20profile%20email%20offline_access&code_challenge=challenge-_.~&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=state123&originator=opencode"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_on_timeout_drops_receiver_and_frees_port() {
+        let (listener, addr) = bound_ephemeral().await;
+        let error = wait_for_callback_on(listener, Duration::from_millis(50))
+            .await
+            .expect_err("callback wait should time out");
+        assert!(error.contains("timed out"), "error: {error}");
+
+        // Dropping the receiver on timeout ends the listener task,
+        // freeing the (ephemeral) port for a fresh bind.
+        let _rebound = TcpListener::bind(addr).await.expect("port freed after timeout drop");
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_times_out_and_frees_port() {
+        let (listener, addr) = bound_ephemeral().await;
+        drop(listener);
+
+        let error = wait_for_callback(addr.port(), Duration::from_millis(50))
+            .await
+            .expect_err("callback wait should time out");
+        assert!(error.contains("timed out"), "error: {error}");
+
+        let _rebound = TcpListener::bind(addr).await.expect("port freed after timeout drop");
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_on_resolves_with_parsed_query() {
+        let (listener, addr) = bound_ephemeral().await;
+        let waiting = tokio::spawn(wait_for_callback_on(listener, Duration::from_secs(5)));
+
+        let response = exchange(
+            addr,
+            "GET /auth/callback?code=code123&state=state456 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "response: {response:?}");
+
+        let query = waiting.await.expect("wait task").expect("callback query");
+        assert_eq!(query.path, "/auth/callback");
+        assert_eq!(parse_callback_query(&query), Ok(("code123".to_owned(), "state456".to_owned())));
     }
 }

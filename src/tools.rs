@@ -137,6 +137,20 @@ fn resource_name(cwd: &Path, resolved: &Path, given: &str) -> String {
     given.to_string()
 }
 
+/// Error string for a failed `read` of `path`: `NotFound` (missing file,
+/// missing/deleted directory, or a directory deleted between the
+/// `is_dir` check and `read_dir`) is `File not found: {resource}`;
+/// any other failure is the generic `Unable to read {given}` used by
+/// the file branch. Extracted so the directory branch shares the
+/// deleted-dir message instead of silently returning an empty listing.
+fn read_path_error_message(e: &std::io::Error, resource: &str, given: &str) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        format!("File not found: {resource}")
+    } else {
+        format!("Unable to read {given}")
+    }
+}
+
 /// One-char-to-one-char typography folding used by upstream edit's
 /// second matching tier (`plugin/edit.ts:43-48`): curly quotes, dash
 /// variants, and Unicode spaces fold to ASCII. Char-level folding keeps
@@ -1093,15 +1107,225 @@ fn strip_html(input: &str) -> String {
         .join("\n")
 }
 
+// --- Pure HTTP helpers: Range header + response Content-Type ---
+//
+// Wiring points (audit, Round10-14):
+// * `read` tool: its `offset`/`limit` are signed *line* numbers
+//   (`i64_arg(args, "offset")` in `execute`), not bytes, and its tool
+//   schema has no Range argument, so `parse_range_header` is NOT wired
+//   there. Byte ranges belong to HTTP file serving, which already has
+//   a private size-aware parser (`routes_misc::parse_byte_range`,
+//   `ByteRange`); those callers can reuse `parse_range_header` /
+//   [`resolve_range_header`] here instead of duplicating the grammar.
+// * `webfetch` tool: `run_webfetch` below uses `content_type_kind` /
+//   [`unsupported_content_type_error`] via `convert_webfetch_body`.
+//   `text/html` is deliberately NOT rejected there: `format=text` /
+//   `markdown` strip it and `format=html` returns it raw (existing
+//   behaviour/tests). Only `Binary` kinds get the typed
+//   `UnsupportedContentType: …` error. `Html` rejection belongs to
+//   callers that cannot render markup (e.g. a media route), which can
+//   match on `ContentKind::Html` themselves.
+
+/// Coarse classification of a response media type. Parameters
+/// (`; charset=…`) and case are ignored; see [`content_type_kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKind {
+    Text,
+    Json,
+    Html,
+    Binary,
+}
+
+impl ContentKind {
+    /// `Text`/`Json`/`Html` carry readable text; `Binary` does not.
+    pub const fn is_textual(self) -> bool {
+        matches!(self, ContentKind::Text | ContentKind::Json | ContentKind::Html)
+    }
+}
+
+fn media_type_of(ct: &str) -> String {
+    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+/// Classify a `Content-Type` header value into a [`ContentKind`].
+/// `text/html` and `application/xhtml+xml` are `Html`;
+/// `application/json`, `text/json`, and any `…+json` subtype are
+/// `Json`; other `text/*`, `application/xml`, and `…+xml` subtypes
+/// are `Text`. Everything else — including empty or malformed values
+/// with no `/` — is `Binary` (never assume unknown bytes are text).
+pub fn content_type_kind(ct: &str) -> ContentKind {
+    let media = media_type_of(ct);
+    match media.as_str() {
+        "text/html" | "application/xhtml+xml" => ContentKind::Html,
+        "application/json" | "text/json" => ContentKind::Json,
+        _ if media.contains('/') && media.ends_with("+json") => ContentKind::Json,
+        _ if media.starts_with("text/") => ContentKind::Text,
+        "application/xml" => ContentKind::Text,
+        _ if media.contains('/') && media.ends_with("+xml") => ContentKind::Text,
+        "application/javascript" | "application/x-javascript" | "application/ecmascript" => ContentKind::Text,
+        _ => ContentKind::Binary,
+    }
+}
+
+/// Typed error for a media type that cannot be read as text:
+/// `Some("UnsupportedContentType: {media-type}")` for [`ContentKind::Binary`]
+/// (`<missing>` when no media type is present), else `None`. In
+/// particular `text/html` yields `None` here — see the module note
+/// above on why `webfetch` must not reject it.
+pub fn unsupported_content_type_error(ct: &str) -> Option<String> {
+    if content_type_kind(ct) == ContentKind::Binary {
+        let media = ct.split(';').next().unwrap_or("").trim();
+        let shown = if media.is_empty() { "<missing>" } else { media };
+        Some(format!("UnsupportedContentType: {shown}"))
+    } else {
+        None
+    }
+}
+
+fn parse_range_digits(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn strip_bytes_unit(t: &str) -> Option<&str> {
+    if t.len() >= 6 && t[..6].eq_ignore_ascii_case("bytes=") {
+        Some(&t[6..])
+    } else {
+        None
+    }
+}
+
+/// Parse a single RFC 7233 `Range` byte-range header value into
+/// `(start, end)` with an inclusive end: `bytes=0-499` gives
+/// `Some((0, Some(499)))`, `bytes=500-` gives `Some((500, None))`.
+/// The unit is case-insensitive and optional whitespace around
+/// `=`/`-` is tolerated. Returns `None` for anything else: other
+/// units, multi-ranges (`bytes=0-1,3-4`, single-range only here),
+/// `end < start`, overflow, non-digits, and suffix ranges
+/// (`bytes=-500`) — a suffix's start depends on the resource length,
+/// which this signature lacks; use [`resolve_range_header`] (which
+/// takes the length) for those.
+pub fn parse_range_header(h: &str) -> Option<(u64, Option<u64>)> {
+    if !h.is_ascii() {
+        return None;
+    }
+    let rest = strip_bytes_unit(h.trim())?.trim();
+    if rest.contains(',') {
+        return None;
+    }
+    let (a, b) = rest.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        // Suffix range (or `-` alone): unrepresentable without a length.
+        return None;
+    }
+    let start = parse_range_digits(a)?;
+    let end = if b.is_empty() {
+        None
+    } else {
+        let end = parse_range_digits(b)?;
+        if end < start {
+            return None;
+        }
+        Some(end)
+    };
+    Some((start, end))
+}
+
+/// Resolve a single RFC 7233 byte-range against a resource of
+/// `size` bytes, returning inclusive `(start, end)` clamped to the
+/// resource. Handles suffix ranges (`bytes=-500` = last 500 bytes).
+/// `None` when the header is invalid (see [`parse_range_header`]),
+/// unsatisfiable for `size` (start at/past EOF, zero suffix, or an
+/// empty resource) — callers needing a 416-vs-ignore distinction
+/// should keep a tri-state parser like `routes_misc::ByteRange`.
+pub fn resolve_range_header(h: &str, size: u64) -> Option<(u64, u64)> {
+    if size == 0 {
+        return None;
+    }
+    if let Some((start, end)) = parse_range_header(h) {
+        if start >= size {
+            return None;
+        }
+        return Some((start, end.unwrap_or(size - 1).min(size - 1)));
+    }
+    // Suffix form: `bytes=-N` (last N bytes).
+    if !h.is_ascii() {
+        return None;
+    }
+    let rest = strip_bytes_unit(h.trim())?.trim();
+    let n_str = rest.strip_prefix('-')?.trim();
+    let n = parse_range_digits(n_str)?;
+    if n == 0 {
+        return None;
+    }
+    Some((size.saturating_sub(n), size - 1))
+}
+
+/// Marker prefix for the Content-Type trailer `run_webfetch` asks
+/// curl to append (`-w`): a sentinel line is used instead of a bare
+/// trailing newline so a missing trailer is unambiguous and a body
+/// is never mistaken for the header value.
+const WEBFETCH_CT_MARKER: &str = "__opencode_rust_content_type__:";
+
+/// Split a `run_webfetch` stdout payload into `(body, content_type)`;
+/// the content type is `None` when the trailer marker is absent
+/// (older curl / failed write-out), never a guessed body line.
+fn split_webfetch_content_type(raw: &str) -> (&str, Option<&str>) {
+    let needle = format!("\n{WEBFETCH_CT_MARKER}");
+    match raw.rfind(&needle) {
+        Some(idx) => {
+            let ct_start = idx + needle.len();
+            (&raw[..idx], Some(raw[ct_start..].trim()))
+        }
+        None => (raw, None),
+    }
+}
+
+/// Convert a fetched body for `webfetch`, or return the typed
+/// `UnsupportedContentType: …` error for non-textual media types.
+/// With a present `Content-Type`: `Html` is stripped unless
+/// `format == "html"` (raw), `Text`/`Json` pass through untouched
+/// (no tag/entity stripping of non-HTML), `Binary` is rejected.
+/// With no header (empty `content_type`), keep the legacy behaviour
+/// for header-less servers: strip unless `format == "html"`.
+fn convert_webfetch_body(body: &str, format: &str, content_type: &str) -> Result<String, String> {
+    if content_type.trim().is_empty() {
+        return Ok(if format == "html" { body.to_string() } else { strip_html(body) });
+    }
+    if let Some(err) = unsupported_content_type_error(content_type) {
+        return Err(err);
+    }
+    Ok(match content_type_kind(content_type) {
+        ContentKind::Html => {
+            if format == "html" {
+                body.to_string()
+            } else {
+                strip_html(body)
+            }
+        }
+        ContentKind::Text | ContentKind::Json => body.to_string(),
+        ContentKind::Binary => unreachable!("rejected by unsupported_content_type_error above"),
+    })
+}
+
 fn run_webfetch(url: &str, format: &str, timeout_ms: u64) -> String {
     // `timeout` is milliseconds upstream; curl's `--max-time` is seconds
     // (fractional values accepted). A timeout of 0 falls back to the default.
     let effective_ms = if timeout_ms == 0 { DEFAULT_WEBFETCH_TIMEOUT_MS } else { timeout_ms };
     let secs = format!("{}", effective_ms as f64 / 1000.0);
+    // `-w` appends the final response's Content-Type behind a
+    // sentinel marker (see `split_webfetch_content_type`); curl
+    // reports the last redirect's type.
+    let trailer = format!("\n{WEBFETCH_CT_MARKER}%{{content_type}}");
     let output = Command::new("curl")
         .arg("-fsSL")
         .arg("--max-time")
         .arg(&secs)
+        .arg("-w")
+        .arg(&trailer)
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1111,8 +1335,14 @@ fn run_webfetch(url: &str, format: &str, timeout_ms: u64) -> String {
         Err(e) => format!("Error: {e}"),
         Ok(o) if o.status.success() => {
             let raw = lossy(&o.stdout);
-            let converted = if format == "html" { raw } else { strip_html(&raw) };
-            cap_bytes(&converted, MAX_OUTPUT_BYTES)
+            let (body, content_type) = split_webfetch_content_type(&raw);
+            // Binary media (pdf, images, …) is rejected with the typed
+            // `UnsupportedContentType: …` string instead of lossy
+            // tag-stripping token soup; html/text/json are accepted.
+            match convert_webfetch_body(body, format, content_type.unwrap_or("")) {
+                Ok(converted) => cap_bytes(&converted, MAX_OUTPUT_BYTES),
+                Err(e) => format!("Error: {e}"),
+            }
         }
         Ok(o) => {
             let err = lossy(&o.stderr);
@@ -1341,11 +1571,16 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
                 }
                 let start = if requested == 0 { 1 } else { requested as usize };
                 let mut entries: Vec<(String, bool)> = Vec::new();
-                if let Ok(rd) = std::fs::read_dir(&path) {
-                    for entry in rd.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        entries.push((name, entry.path().is_dir()));
-                    }
+                // A directory deleted between the `is_dir` check above
+                // and here (or otherwise unreadable) is an error, not
+                // an empty listing: NotFound -> "File not found: …".
+                let rd = match std::fs::read_dir(&path) {
+                    Ok(rd) => rd,
+                    Err(e) => return read_path_error_message(&e, &resource, file_path),
+                };
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    entries.push((name, entry.path().is_dir()));
                 }
                 entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 let total = entries.len();
@@ -1451,10 +1686,7 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
                     }
                     out
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    format!("File not found: {resource}")
-                }
-                Err(_) => format!("Unable to read {file_path}"),
+                Err(e) => read_path_error_message(&e, &resource, file_path),
             }
         }
         "write" => {
@@ -3212,6 +3444,185 @@ mod snapshot_restore_wrapper_tests {
         assert_eq!(empty_hash, "cbf29ce484222325");
         assert_eq!(snapshot_for_content(&dir, b""), Some(empty_hash));
 
+        cleanup(&dir);
+    }
+}
+
+#[cfg(test)]
+mod range_content_type_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("opencode-tools-r10range-{}-{name}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_range_header_single_rfc7233_forms() {
+        assert_eq!(parse_range_header("bytes=0-499"), Some((0, Some(499))));
+        assert_eq!(parse_range_header("bytes=500-"), Some((500, None)));
+        assert_eq!(parse_range_header("bytes=0-0"), Some((0, Some(0))));
+        // Unit is case-insensitive; optional whitespace is tolerated.
+        assert_eq!(parse_range_header("BYTES=10-20"), Some((10, Some(20))));
+        assert_eq!(parse_range_header("  bytes= 10 - 20  "), Some((10, Some(20))));
+    }
+
+    #[test]
+    fn parse_range_header_rejects_invalid_multi_and_suffix() {
+        // Suffix needs the resource length: None here, handled by
+        // `resolve_range_header` instead.
+        assert_eq!(parse_range_header("bytes=-500"), None);
+        assert_eq!(parse_range_header("bytes=-"), None);
+        // Single-range only.
+        assert_eq!(parse_range_header("bytes=0-100,200-399"), None);
+        // end < start, missing dash, wrong unit, non-digits, overflow,
+        // a leading `+` (Rust's u64 parser would accept it; RFC DIGIT
+        // does not), and non-ASCII digits.
+        assert_eq!(parse_range_header("bytes=100-99"), None);
+        assert_eq!(parse_range_header("bytes=500"), None);
+        assert_eq!(parse_range_header("items=0-10"), None);
+        assert_eq!(parse_range_header("bytes=abc-def"), None);
+        assert_eq!(parse_range_header("bytes=0-99999999999999999999999"), None);
+        assert_eq!(parse_range_header("bytes=+5-10"), None);
+        assert_eq!(parse_range_header("bytes=0-١٠"), None);
+        assert_eq!(parse_range_header(""), None);
+        assert_eq!(parse_range_header("bytes="), None);
+    }
+
+    #[test]
+    fn resolve_range_header_clamps_suffix_and_unsatisfiable() {
+        assert_eq!(resolve_range_header("bytes=0-999", 10), Some((0, 9)));
+        assert_eq!(resolve_range_header("bytes=5-", 10), Some((5, 9)));
+        assert_eq!(resolve_range_header("bytes=-3", 10), Some((7, 9)));
+        assert_eq!(resolve_range_header("bytes=-99", 10), Some((0, 9)));
+        // Unsatisfiable for the size, and empty resources.
+        assert_eq!(resolve_range_header("bytes=10-", 10), None);
+        assert_eq!(resolve_range_header("bytes=10-20", 10), None);
+        assert_eq!(resolve_range_header("bytes=-0", 10), None);
+        assert_eq!(resolve_range_header("bytes=0-1", 0), None);
+        assert_eq!(resolve_range_header("bytes=-1", 0), None);
+        assert_eq!(resolve_range_header("nonsense", 10), None);
+    }
+
+    #[test]
+    fn content_type_kind_classifies_media_types() {
+        assert_eq!(content_type_kind("text/html"), ContentKind::Html);
+        assert_eq!(content_type_kind("text/html; charset=utf-8"), ContentKind::Html);
+        assert_eq!(content_type_kind("TEXT/HTML"), ContentKind::Html);
+        assert_eq!(content_type_kind("application/xhtml+xml"), ContentKind::Html);
+        assert_eq!(content_type_kind("application/json"), ContentKind::Json);
+        assert_eq!(content_type_kind("application/json; charset=utf-8"), ContentKind::Json);
+        assert_eq!(content_type_kind("application/vnd.api+json"), ContentKind::Json);
+        assert_eq!(content_type_kind("text/json"), ContentKind::Json);
+        assert_eq!(content_type_kind("text/plain; charset=utf-8"), ContentKind::Text);
+        assert_eq!(content_type_kind("text/markdown"), ContentKind::Text);
+        assert_eq!(content_type_kind("application/xml"), ContentKind::Text);
+        assert_eq!(content_type_kind("application/atom+xml"), ContentKind::Text);
+        assert_eq!(content_type_kind("application/pdf"), ContentKind::Binary);
+        assert_eq!(content_type_kind("application/octet-stream"), ContentKind::Binary);
+        assert_eq!(content_type_kind("image/png"), ContentKind::Binary);
+        // Empty / malformed (no `/`) media types are never assumed textual.
+        assert_eq!(content_type_kind(""), ContentKind::Binary);
+        assert_eq!(content_type_kind("garbage"), ContentKind::Binary);
+        assert_eq!(content_type_kind("text"), ContentKind::Binary);
+
+        assert!(ContentKind::Text.is_textual());
+        assert!(ContentKind::Json.is_textual());
+        assert!(ContentKind::Html.is_textual());
+        assert!(!ContentKind::Binary.is_textual());
+    }
+
+    #[test]
+    fn unsupported_content_type_error_is_typed_and_spares_html() {
+        assert_eq!(
+            unsupported_content_type_error("application/pdf"),
+            Some("UnsupportedContentType: application/pdf".to_string())
+        );
+        assert_eq!(
+            unsupported_content_type_error("image/png; foo=bar"),
+            Some("UnsupportedContentType: image/png".to_string())
+        );
+        assert_eq!(
+            unsupported_content_type_error(""),
+            Some("UnsupportedContentType: <missing>".to_string())
+        );
+        // webfetch accepts html (strips it or returns it raw by format).
+        assert_eq!(unsupported_content_type_error("text/html; charset=utf-8"), None);
+        assert_eq!(unsupported_content_type_error("text/plain"), None);
+        assert_eq!(unsupported_content_type_error("application/json"), None);
+    }
+
+    #[test]
+    fn convert_webfetch_body_dispatches_on_content_type() {
+        let html = "<p>Hello &amp; welcome</p>";
+        assert_eq!(
+            convert_webfetch_body(html, "text", "text/html; charset=utf-8"),
+            Ok("Hello & welcome".to_string())
+        );
+        assert_eq!(convert_webfetch_body(html, "html", "text/html"), Ok(html.to_string()));
+        // Non-HTML textual bodies pass through untouched: no tag
+        // stripping, entity decoding, or blank-line dropping.
+        let json = "{\"a\": \"<tag> &amp;\"}\n";
+        assert_eq!(convert_webfetch_body(json, "markdown", "application/json"), Ok(json.to_string()));
+        assert_eq!(convert_webfetch_body("a < b\n", "text", "text/plain"), Ok("a < b\n".to_string()));
+        // Binary is rejected with the typed error string.
+        assert_eq!(
+            convert_webfetch_body("\u{0}bytes", "text", "application/pdf"),
+            Err("UnsupportedContentType: application/pdf".to_string())
+        );
+        // No header: legacy behaviour for header-less servers.
+        assert_eq!(convert_webfetch_body(html, "text", ""), Ok("Hello & welcome".to_string()));
+        assert_eq!(convert_webfetch_body(html, "html", ""), Ok(html.to_string()));
+    }
+
+    #[test]
+    fn split_webfetch_content_type_reads_trailer_only() {
+        let raw = format!("line1\nline2\n{WEBFETCH_CT_MARKER}text/html; charset=utf-8");
+        let (body, ct) = split_webfetch_content_type(&raw);
+        assert_eq!(body, "line1\nline2");
+        assert_eq!(ct, Some("text/html; charset=utf-8"));
+
+        // No trailer: the whole payload is the body, nothing is chopped.
+        let (body, ct) = split_webfetch_content_type("just a body\nwith lines\n");
+        assert_eq!(body, "just a body\nwith lines\n");
+        assert_eq!(ct, None);
+
+        // Empty content type (curl reports none) splits cleanly too.
+        let raw = format!("body\n{WEBFETCH_CT_MARKER}");
+        let (body, ct) = split_webfetch_content_type(&raw);
+        assert_eq!(body, "body");
+        assert_eq!(ct, Some(""));
+    }
+
+    #[test]
+    fn read_error_message_maps_not_found_to_file_not_found() {
+        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(read_path_error_message(&not_found, "src", "src"), "File not found: src");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(read_path_error_message(&denied, "src", "src"), "Unable to read src");
+    }
+
+    #[test]
+    fn read_deleted_dir_reports_file_not_found() {
+        let dir = temp_root("read-deleted-dir");
+        std::fs::create_dir_all(dir.join("gone")).expect("create dir");
+        std::fs::remove_dir_all(dir.join("gone")).expect("delete dir");
+        assert_eq!(execute("read", &json!({"filePath": "gone"}), &dir), "File not found: gone");
+        // A path under a never-existing directory reads the same way.
+        assert_eq!(
+            execute("read", &json!({"filePath": "nope/inner.txt"}), &dir),
+            "File not found: nope/inner.txt"
+        );
         cleanup(&dir);
     }
 }

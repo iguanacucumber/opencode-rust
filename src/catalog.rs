@@ -1539,3 +1539,252 @@ mod config_variants_tests {
         assert_eq!(merged[0].name, "By Model ID");
     }
 }
+
+/// Drop a trailing `#variant` suffix (`provider/model#high`, the config
+/// short-ref form) so the base model can be resolved; a leading `#`
+/// (empty base) is left untouched and simply resolves to nothing.
+fn strip_model_variant(model_ref: &str) -> &str {
+    match model_ref.split_once('#') {
+        Some((base, _variant)) if !base.trim().is_empty() => base,
+        _ => model_ref,
+    }
+}
+
+fn find_catalog_model(models: &[ModelInfo], provider_id: Option<&str>, model_id: &str) -> Option<ModelInfo> {
+    models
+        .iter()
+        .find(|m| provider_id.is_none_or(|provider| m.provider_id == provider) && (m.id == model_id || m.model_id == model_id))
+        .cloned()
+}
+
+/// Resolve a model reference against `models` (the catalog is a plain
+/// `Vec<ModelInfo>`, e.g. `Registry::models_snapshot()` — there is no
+/// catalog struct to adapt to).
+///
+/// Accepted forms, in priority order:
+///
+/// - `provider/model`: split on the **first** `/` (so slash-carrying model
+///   ids survive: `openrouter/meta/muse-ember-1.1:free` → provider
+///   `openrouter`, model `meta/muse-ember-1.1:free`), matched on
+///   `provider_id` plus `id`/`model_id`. A trailing `#variant` is ignored.
+/// - a bare model id (`deepseek-v4.1-flash`, or a slash-carrying id like
+///   `meta/muse-ember-1.1:free` when the `provider/model` split matched no
+///   provider): matched on `id`/`model_id` under any provider.
+///
+/// This is a pure lookup in slice order — it does not consult `enabled`
+/// (mirroring `Registry::model`) and does no I/O. Empty/blank references
+/// and unknown refs yield `None`.
+#[must_use]
+pub fn model_from_ref(models: &[ModelInfo], model_ref: &str) -> Option<ModelInfo> {
+    let model_ref = strip_model_variant(model_ref.trim());
+    if model_ref.is_empty() {
+        return None;
+    }
+    if let Some((provider_id, model_id)) = model_ref.split_once('/') {
+        let (provider_id, model_id) = (provider_id.trim(), model_id.trim());
+        if !provider_id.is_empty() && !model_id.is_empty() {
+            if let Some(model) = find_catalog_model(models, Some(provider_id), model_id) {
+                return Some(model);
+            }
+        }
+    }
+    find_catalog_model(models, None, model_ref)
+}
+
+/// The `config.model` selection of a merged config value, resolved against
+/// `models`. Handles every shape the codebase produces: a short-ref string
+/// (`provider/model`, `provider/model#variant`, or a bare model id — see
+/// [`model_from_ref`]), a wire `Model.Ref` object
+/// (`{"providerID": ..., "id": ...}`), and the native config selection
+/// object (`{"providerID": ..., "model": ...}`, see
+/// `config::model_selection_value`). Anything else yields `None`.
+fn model_from_config_value(models: &[ModelInfo], value: &Value) -> Option<ModelInfo> {
+    match value {
+        Value::String(raw) => model_from_ref(models, raw),
+        Value::Object(map) => {
+            let string_field = |keys: &[&str]| {
+                keys.iter()
+                    .find_map(|key| map.get(*key).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            let provider_id = string_field(&["providerID", "providerId", "provider_id", "provider"]);
+            let model_id = string_field(&["id", "modelID", "modelId", "model_id", "model"]);
+            match (provider_id, model_id) {
+                (Some(provider_id), Some(model_id)) => find_catalog_model(models, Some(provider_id), strip_model_variant(model_id))
+                    .or_else(|| model_from_ref(models, model_id)),
+                (None, Some(model_id)) => model_from_ref(models, model_id),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Pick the default model from `models` for the merged config `config`
+/// (e.g. `config::load(directory).raw` for the server's base directory).
+///
+/// Resolution order:
+///
+/// 1. `config.model`, when present and resolvable (see
+///    [`model_from_config_value`]). An explicitly configured model is
+///    authoritative — it is returned even when `enabled` is `false`,
+///    mirroring `Registry::model`; the `enabled` gate below applies only
+///    to the fallback.
+/// 2. The first `enabled` model in slice order.
+///
+/// Returns `None` only when no explicit model resolves and no model is
+/// enabled (including an empty `models`). There is deliberately **no**
+/// chat-type filter: callers that need a chat model (e.g. the generate
+/// route) must still check [`is_chat_model`] on the result.
+///
+/// This function is pure: it reads only the `config` value it is given —
+/// no filesystem, environment, or `process.cwd()` access — so passing the
+/// base-directory config resolves the same model regardless of the server
+/// process's working directory. The caller owns loading `config` for the
+/// intended directory.
+#[must_use]
+pub fn default_model(models: &[ModelInfo], config: &Value) -> Option<ModelInfo> {
+    config
+        .get("model")
+        .filter(|value| !value.is_null())
+        .and_then(|value| model_from_config_value(models, value))
+        .or_else(|| models.iter().find(|model| model.enabled).cloned())
+}
+
+/// Alias of [`default_model`] under the name the generate route wires
+/// against: resolve the default model for `config` from the catalog
+/// `models` (`Registry::models_snapshot()`), without depending on the
+/// process working directory.
+#[must_use]
+pub fn resolve_default_model(models: &[ModelInfo], config: &Value) -> Option<ModelInfo> {
+    default_model(models, config)
+}
+
+#[cfg(test)]
+mod default_model_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn provider_and_id(model: Option<ModelInfo>) -> Option<(String, String)> {
+        model.map(|m| (m.provider_id, m.id))
+    }
+
+    #[test]
+    fn model_from_ref_resolves_provider_model_bare_and_slash_ids() {
+        let models = fallback_models();
+
+        // provider/model, split on the first slash only.
+        assert_eq!(
+            provider_and_id(model_from_ref(&models, "openrouter/meta/muse-ember-1.1:free")),
+            Some(("openrouter".into(), "meta/muse-ember-1.1:free".into()))
+        );
+        assert_eq!(
+            provider_and_id(model_from_ref(&models, "opencode-go/deepseek-v4.1-flash")),
+            Some(("opencode-go".into(), "deepseek-v4.1-flash".into()))
+        );
+        // Bare model id, any provider.
+        assert_eq!(
+            provider_and_id(model_from_ref(&models, "deepseek-v4.1-flash")),
+            Some(("opencode-go".into(), "deepseek-v4.1-flash".into()))
+        );
+        // Slash-carrying bare id: the `meta/...` split matches no provider,
+        // so the whole string is tried as a model id.
+        assert_eq!(
+            provider_and_id(model_from_ref(&models, "meta/muse-ember-1.1:free")),
+            Some(("openrouter".into(), "meta/muse-ember-1.1:free".into()))
+        );
+        // `#variant` suffix is ignored; surrounding whitespace is trimmed.
+        assert_eq!(
+            provider_and_id(model_from_ref(&models, " opencode-go/deepseek-v4.1-flash#high ")),
+            Some(("opencode-go".into(), "deepseek-v4.1-flash".into()))
+        );
+        // Unknown, malformed, and empty refs resolve to nothing.
+        assert_eq!(model_from_ref(&models, "nowhere/nothing"), None);
+        assert_eq!(model_from_ref(&models, "no-such-model"), None);
+        assert_eq!(model_from_ref(&models, ""), None);
+        assert_eq!(model_from_ref(&models, "  "), None);
+        assert_eq!(model_from_ref(&models, "/deepseek-v4.1-flash"), None);
+        assert_eq!(model_from_ref(&[], "opencode-go/deepseek-v4.1-flash"), None);
+    }
+
+    #[test]
+    fn default_model_reads_config_model_without_cwd_or_fs() {
+        // The config is an in-memory value: resolution needs no directory,
+        // no filesystem, and no process.cwd(), so the same value resolves
+        // identically wherever the test (or server) process runs from.
+        let models = fallback_models();
+
+        let provider_model = json!({"model": "openrouter/meta/muse-ember-1.1:free"});
+        assert_eq!(
+            provider_and_id(default_model(&models, &provider_model)),
+            Some(("openrouter".into(), "meta/muse-ember-1.1:free".into()))
+        );
+        assert_eq!(
+            provider_and_id(resolve_default_model(&models, &provider_model)),
+            provider_and_id(default_model(&models, &provider_model))
+        );
+
+        let bare_id = json!({"model": "deepseek-v4.1-flash"});
+        assert_eq!(
+            provider_and_id(default_model(&models, &bare_id)),
+            Some(("opencode-go".into(), "deepseek-v4.1-flash".into()))
+        );
+
+        // Wire Model.Ref object form.
+        let wire_ref = json!({"model": {"providerID": "openrouter", "id": "meta/muse-ember-1.1:free"}});
+        assert_eq!(
+            provider_and_id(default_model(&models, &wire_ref)),
+            Some(("openrouter".into(), "meta/muse-ember-1.1:free".into()))
+        );
+
+        // Native config selection object form (`providerID` + `model`).
+        let native_ref = json!({"model": {"providerID": "opencode-go", "model": "deepseek-v4.1-flash"}});
+        assert_eq!(
+            provider_and_id(default_model(&models, &native_ref)),
+            Some(("opencode-go".into(), "deepseek-v4.1-flash".into()))
+        );
+    }
+
+    #[test]
+    fn default_model_falls_back_to_first_enabled() {
+        let mut models = fallback_models();
+        models[0].enabled = false;
+
+        // No (usable) config.model: first enabled model wins.
+        for config in [
+            json!({}),
+            json!(null),
+            json!({"model": null}),
+            json!({"model": ""}),
+            json!({"model": 42}),
+            json!({"model": "nowhere/nothing"}),
+            json!({"model": {"providerID": "nowhere", "id": "nothing"}}),
+        ] {
+            assert_eq!(
+                provider_and_id(default_model(&models, &config)),
+                Some(("opencode-go".into(), "deepseek-v4.1-flash".into())),
+                "config {config}"
+            );
+            assert_eq!(
+                provider_and_id(resolve_default_model(&models, &config)),
+                Some(("opencode-go".into(), "deepseek-v4.1-flash".into())),
+                "config {config}"
+            );
+        }
+
+        // An explicitly configured model is authoritative even when the
+        // catalog marks it disabled; `enabled` gates only the fallback.
+        let explicit_disabled = json!({"model": "opencode-go/muse-ember-1.1-free"});
+        let resolved = default_model(&models, &explicit_disabled).expect("explicit model resolves");
+        assert_eq!(resolved.id, "muse-ember-1.1-free");
+        assert!(!resolved.enabled);
+
+        // No enabled model and no explicit hit: nothing resolves.
+        for model in &mut models {
+            model.enabled = false;
+        }
+        assert_eq!(default_model(&models, &json!({})), None);
+        assert!(default_model(&[], &json!({"model": "opencode-go/deepseek-v4.1-flash"})).is_none());
+    }
+}
