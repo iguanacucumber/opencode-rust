@@ -13,6 +13,21 @@ const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 const OPENROUTER_PACKAGE: &str = "@opencode/ai/providers/openrouter";
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
+/// Effort set synthesized for reasoning models carrying no explicit
+/// effort data (see `variants_for`).
+const DEFAULT_REASONING_EFFORTS: &[&str] = &["low", "medium", "high"];
+/// Live models.dev `reasoning_options` values for the fallback muse models.
+const MUSE_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+/// Live models.dev `reasoning_options` values for the fallback deepseek model.
+const DEEPSEEK_EFFORTS: &[&str] = &["low", "high", "max"];
+
+fn effort_variants(efforts: &[&str]) -> Vec<Value> {
+    efforts
+        .iter()
+        .map(|effort| json!({"id": effort, "settings": {"reasoning": {"effort": effort}}}))
+        .collect()
+}
+
 /// Curated fallback catalog (filtered to the two supported providers).
 /// Live refresh from models.dev / provider /models appends to this — see refresh().
 pub fn fallback_models() -> Vec<ModelInfo> {
@@ -29,7 +44,7 @@ pub fn fallback_models() -> Vec<ModelInfo> {
             settings: serde_json::json!({"baseURL":"https://opencode.ai/inference/go/openai/v1"}),
             headers: BTreeMap::new(),
             capabilities: caps.clone(),
-            variants: vec![],
+            variants: effort_variants(MUSE_EFFORTS),
             cost: None,
             limit: None,
             enabled: true,
@@ -46,7 +61,7 @@ pub fn fallback_models() -> Vec<ModelInfo> {
             settings: serde_json::json!({"baseURL":"https://opencode.ai/inference/go/openai/v1"}),
             headers: BTreeMap::new(),
             capabilities: caps.clone(),
-            variants: vec![],
+            variants: effort_variants(DEEPSEEK_EFFORTS),
             cost: None,
             limit: None,
             enabled: true,
@@ -66,7 +81,7 @@ pub fn fallback_models() -> Vec<ModelInfo> {
                 ("X-Title".into(), "opencode".into()),
             ]),
             capabilities: caps,
-            variants: vec![],
+            variants: effort_variants(MUSE_EFFORTS),
             cost: None,
             limit: None,
             enabled: true,
@@ -139,6 +154,93 @@ fn capabilities_for(raw: &Value) -> Value {
     }
 }
 
+fn string_values(value: Option<&Value>) -> Vec<String> {
+    let mut values = Vec::new();
+    if let Some(items) = value.and_then(Value::as_array) {
+        for item in items {
+            if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                if !values.iter().any(|v| v == s) {
+                    values.push(s.to_owned());
+                }
+            }
+        }
+    }
+    values
+}
+
+/// Explicit reasoning efforts carried by a raw model, in declared order:
+/// `reasoning_options[{type:"effort", values:[...]}]` (the live models.dev
+/// shape; `efforts` accepted as the plural spelling, entry `type` may be
+/// absent), else a config-shaped `reasoning: {effort:[...]}` object, else a
+/// top-level `efforts:[...]` array.
+fn explicit_efforts(raw: &Value) -> Vec<String> {
+    for key in ["reasoning_options", "reasoningOptions"] {
+        if let Some(options) = raw.get(key).and_then(Value::as_array) {
+            for option in options {
+                let is_effort = option.get("type").and_then(Value::as_str).is_none_or(|t| t == "effort");
+                if is_effort && option.get("values").is_some() {
+                    return string_values(option.get("values"));
+                }
+                if is_effort && option.get("efforts").is_some() {
+                    return string_values(option.get("efforts"));
+                }
+            }
+        }
+    }
+    if let Some(reasoning) = raw.get("reasoning").filter(|v| v.is_object()) {
+        let efforts = string_values(reasoning.get("effort").or_else(|| reasoning.get("efforts")));
+        if !efforts.is_empty() {
+            return efforts;
+        }
+    }
+    string_values(raw.get("efforts"))
+}
+
+fn has_reasoning_options(raw: &Value) -> bool {
+    ["reasoning_options", "reasoningOptions"]
+        .iter()
+        .any(|key| raw.get(*key).and_then(Value::as_array).is_some_and(|o| !o.is_empty()))
+}
+
+fn is_reasoning(raw: &Value) -> bool {
+    match raw.get("reasoning") {
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(Value::Object(reasoning)) => reasoning.get("supported").and_then(Value::as_bool).unwrap_or(false),
+        _ => raw
+            .get("capabilities")
+            .and_then(|c| c.get("reasoning"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+/// Variants for a live model, upstream `/api/model` shape
+/// (`{id, settings:{reasoning:{effort}}}` per variant). Priority:
+/// explicit `variants` array as-is; else one variant per explicit effort
+/// (see `explicit_efforts`); else `[]` when non-effort `reasoning_options`
+/// are declared (`toggle`/`budget_tokens` — no effort values to derive and
+/// none invented); else the default effort set for reasoning models, and
+/// `[]` for non-reasoning models.
+fn variants_for(raw: &Value) -> Vec<Value> {
+    if let Some(variants) = raw.get("variants").and_then(Value::as_array).filter(|v| !v.is_empty()) {
+        let variants: Vec<Value> = variants.iter().filter(|v| v.is_object()).cloned().collect();
+        if !variants.is_empty() {
+            return variants;
+        }
+    }
+    let efforts = explicit_efforts(raw);
+    if !efforts.is_empty() {
+        return effort_variants(&efforts.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    if has_reasoning_options(raw) {
+        return Vec::new();
+    }
+    if is_reasoning(raw) {
+        return effort_variants(DEFAULT_REASONING_EFFORTS);
+    }
+    Vec::new()
+}
+
 fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &Value) -> Option<ModelInfo> {
     raw.as_object()?;
     let id = raw
@@ -172,7 +274,7 @@ fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &Value) -> 
         settings: json!({"baseURL": provider.base_url}),
         headers: provider.headers.clone(),
         capabilities: capabilities_for(raw),
-        variants: vec![],
+        variants: variants_for(raw),
         cost: raw.get("cost").filter(|v| !v.is_null()).cloned(),
         limit: raw.get("limit").filter(|v| !v.is_null()).cloned(),
         enabled: true,
@@ -469,6 +571,90 @@ mod tests {
         assert_eq!(model_b.cost, None);
         assert_eq!(model_b.limit, None);
         assert_eq!(model_b.capabilities, default_capabilities());
+    }
+
+    #[test]
+    fn parse_models_dev_populates_variants_from_reasoning_options() {
+        // Live models.dev shapes (2026-12 capture): muse/deepseek effort
+        // values, empty options on a reasoning model, toggle-only control.
+        let v = json!({
+            "opencode-go": {"models": {
+                "muse-ember-1.1-free": {
+                    "id": "muse-ember-1.1-free", "reasoning": true,
+                    "reasoning_options": [{"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh", "max"]}]
+                },
+                "deepseek-v4.1-flash": {
+                    "id": "deepseek-v4.1-flash", "reasoning": true,
+                    "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]
+                },
+                "explicit": {
+                    "id": "explicit", "reasoning": true,
+                    "reasoning_options": [{"type": "effort", "values": ["low"]}],
+                    "variants": [{"id": "custom", "settings": {"reasoning": {"effort": "high"}}}]
+                },
+                "empty-options": {"id": "empty-options", "reasoning": true, "reasoning_options": []},
+                "toggle-only": {
+                    "id": "toggle-only", "reasoning": true,
+                    "reasoning_options": [{"type": "toggle"}, {"type": "budget_tokens", "max": 262144}]
+                },
+                "plain": {"id": "plain", "reasoning": false}
+            }},
+            "openrouter": {"models": {
+                "meta/muse-ember-1.1:free": {
+                    "id": "meta/muse-ember-1.1:free", "reasoning": true,
+                    "reasoning_options": [{"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh", "max"]}]
+                },
+                "cfg-effort": {"id": "cfg-effort", "reasoning": {"supported": true, "effort": ["low", "high"]}},
+                "no-reasoning-field": {"id": "no-reasoning-field"}
+            }}
+        });
+        let models = parse_models_dev(&v);
+        let ids = |id: &str| {
+            find(&models, id)
+                .variants
+                .iter()
+                .map(|v| v["id"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // Explicit effort values keep declared order and upstream shape.
+        let muse = find(&models, "muse-ember-1.1-free");
+        assert_eq!(muse.variants, effort_variants(MUSE_EFFORTS));
+        assert_eq!(
+            muse.variants[0],
+            json!({"id": "minimal", "settings": {"reasoning": {"effort": "minimal"}}})
+        );
+        assert_eq!(muse.variants[5]["settings"]["reasoning"]["effort"], "max");
+        assert_eq!(ids("deepseek-v4.1-flash"), ["low", "high", "max"]);
+        assert_eq!(find(&models, "deepseek-v4.1-flash").variants, effort_variants(DEEPSEEK_EFFORTS));
+        assert_eq!(
+            ids("meta/muse-ember-1.1:free"),
+            ["minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+
+        // Explicit variants array wins over reasoning_options.
+        assert_eq!(
+            find(&models, "explicit").variants,
+            vec![json!({"id": "custom", "settings": {"reasoning": {"effort": "high"}}})]
+        );
+
+        // No explicit efforts: default set for reasoning models, but not
+        // invented for toggle/budget-only controls or non-reasoning models.
+        assert_eq!(find(&models, "empty-options").variants, effort_variants(DEFAULT_REASONING_EFFORTS));
+        assert!(find(&models, "toggle-only").variants.is_empty());
+        assert!(find(&models, "plain").variants.is_empty());
+        assert!(find(&models, "no-reasoning-field").variants.is_empty());
+
+        // Config-shaped reasoning object contributes its effort array.
+        assert_eq!(ids("cfg-effort"), ["low", "high"]);
+    }
+
+    #[test]
+    fn fallback_models_carry_reasoning_variants() {
+        let models = fallback_models();
+        assert_eq!(find(&models, "muse-ember-1.1-free").variants, effort_variants(MUSE_EFFORTS));
+        assert_eq!(find(&models, "deepseek-v4.1-flash").variants, effort_variants(DEEPSEEK_EFFORTS));
+        assert_eq!(find(&models, "meta/muse-ember-1.1:free").variants, effort_variants(MUSE_EFFORTS));
     }
 
     #[test]

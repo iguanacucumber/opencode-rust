@@ -310,7 +310,7 @@ fn config_document_listing_and_merging() {
     assert_contains(&body, "\"resource\":\"git status\"", "config_document_listing_and_merging");
     assert_contains(&body, "\"effect\":\"allow\"", "config_document_listing_and_merging");
     assert_contains(&body, "\"url\":\"https://example.com/mcp\"", "config_document_listing_and_merging");
-    assert_contains(&body, "\"model\":\"provider/project\"", "config_document_listing_and_merging");
+    assert_contains(&body, "\"model\":{\"model\":\"project\",\"providerID\":\"provider\"}", "config_document_listing_and_merging normalized model");
     assert_contains(&body, "\"subagent_depth\":2", "config_document_listing_and_merging parent merge");
     assert_not_contains(&body, "provider/parent", "config_document_listing_and_merging override");
     assert_not_contains(&body, "\"headers\"", "config_document_listing_and_merging no injected defaults");
@@ -899,6 +899,93 @@ fn skill_listing_from_project_skills() {
         "skill_listing_from_project_skills content strips frontmatter",
     );
     assert_contains(&body, "\"id\":\"beta\"", "skill_listing_from_project_skills second skill");
+}
+
+// Upstream skill.test.ts "lists configured skills and reads their files":
+// the fixture is NOT `.opencode/skills` (covered above) but an
+// `opencode.json` at the server directory (`OPENCODE_RUST_DIRECTORY` via
+// `spawn_server`) with `skills: [<abs dir>]` pointing at a skills root
+// holding `demo/SKILL.md`, plus a relative entry for the same mechanism.
+// `config::discover_skills` resolves both entry forms; the file endpoint
+// then reads through the discovered skill. Upstream's `%ZZ` case (router
+// rejecting invalid percent-encoding before the handler) is not asserted:
+// axum's Path rejection status is router behaviour, not skill semantics.
+#[test]
+fn skill_listing_from_config_skills_entries() {
+    let root = temp_root("skillcfg");
+    write_file(
+        &root.join("skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\nbody\n",
+    );
+    write_file(
+        &root.join("extra/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: Alpha skill\n---\nalpha body\n",
+    );
+    let skills_abs = root.join("skills").display().to_string();
+    write_file(&root.join("opencode.json"), &format!("{{\"skills\":[\"{skills_abs}\",\"extra\"]}}"));
+    let server = spawn_server(root.clone(), root.clone());
+
+    // Upstream passes the directory as ?location[directory]=... (URL-encoded
+    // by URLSearchParams); the fixture directory is also the server
+    // directory (OPENCODE_RUST_DIRECTORY), so both agree.
+    let (status, body) = http_get(server.port, &format!("/api/skill?location%5Bdirectory%5D={}", root.display()));
+    assert_eq!(status, 200, "GET /api/skill (config entries) body: {body}");
+    assert_contains(&body, "\"data\":[", "skill_listing_from_config_skills_entries data list");
+    assert_contains(&body, "\"id\":\"demo\"", "skill_listing_from_config_skills_entries abs entry id");
+    assert_contains(
+        &body,
+        "\"name\":\"demo\"",
+        "skill_listing_from_config_skills_entries abs entry name",
+    );
+    assert_contains(
+        &body,
+        "\"description\":\"Demo skill\"",
+        "skill_listing_from_config_skills_entries description",
+    );
+    assert_contains(
+        &body,
+        "skills/demo/SKILL.md",
+        "skill_listing_from_config_skills_entries abs entry path",
+    );
+    assert_contains(
+        &body,
+        "\"id\":\"alpha\"",
+        "skill_listing_from_config_skills_entries relative entry id",
+    );
+    assert_contains(
+        &body,
+        "\"name\":\"alpha\"",
+        "skill_listing_from_config_skills_entries relative entry name",
+    );
+
+    // Reads their files: SKILL.md returns the body without frontmatter.
+    let (status, body) = http_get(server.port, "/api/experimental/skill/demo/file/SKILL.md");
+    assert_eq!(status, 200, "GET skill file SKILL.md body: {body}");
+    assert_eq!(body, "body\n", "skill file content strips frontmatter");
+
+    let (status, body) = http_get(server.port, "/api/experimental/skill/demo/file/other.md");
+    assert_eq!(status, 404, "GET skill missing file body: {body}");
+    assert_contains(
+        &body,
+        "FileNotFoundError",
+        "skill_listing_from_config_skills_entries missing file tag",
+    );
+
+    let (status, body) = http_get(server.port, "/api/experimental/skill/demo/file/..%2Fsecret");
+    assert_eq!(status, 404, "GET skill unsafe file body: {body}");
+    assert_contains(
+        &body,
+        "FileNotFoundError",
+        "skill_listing_from_config_skills_entries unsafe file tag",
+    );
+
+    let (status, body) = http_get(server.port, "/api/experimental/skill/missing/file/SKILL.md");
+    assert_eq!(status, 404, "GET missing skill file body: {body}");
+    assert_contains(
+        &body,
+        "SkillNotFoundError",
+        "skill_listing_from_config_skills_entries missing skill tag",
+    );
 }
 
 // Upstream flag.test.ts: `{location, data}` envelope. Current stub returns

@@ -200,3 +200,84 @@ no harness errors).
 Totals: 19 files, 44 tests — **12 pass / 32 fail**, 0 ERR; 7/19 files fully pass,
 12/19 files have failures. Versus Round 2 above: `session-create` now 2/0 (was 0/2, class A)
 and `model` now 1/0 (was 0/1, class B).
+
+## Round 4 shim v2 — per-config-directory dedicated Rust processes — 2026-12-12
+
+Upstream-only patches (repo `src/` untouched, no cargo build; existing
+`target/debug/opencode-rust` used as-is). On top of the v1 shim, 2 files changed:
+`packages/server/src/fetch.ts` and `packages/server/test/fixture/routes.ts`
+(`fixture/server.ts` unchanged from v1). Runs: shared Rust on 14301 (temp DB) for
+fallback/no-config paths, `nice -n 10`, sequential, via `/tmp/opencode/r4-run.sh`;
+logs `/tmp/opencode/r4-before.log`, `/tmp/opencode/r4-after.log`, `/tmp/opencode/r4-fallback.log`.
+
+### Mechanism
+
+- `fetch.ts` exports `spawnDedicatedRust(directory)`: spawns
+  `$RUST_BIN ?? /home/user/projects/opencode-rust/target/debug/opencode-rust` with
+  `OPENCODE_RUST_DIRECTORY=<directory>`, `OPENCODE_RUST_DB=<mkdtemp opencode-rust-shim-*/opencode-rust.db>`,
+  `OPENCODE_RUST_PORT=<probed free port, rotating hint 14601..15600 + in-process reserved set>`,
+  `OPENCODE_RUST_HOST=127.0.0.1`; stdout/stderr drained; readiness = poll `GET /api/info`
+  every 50ms up to 10s. `stop()` = SIGTERM (3s) → SIGKILL (1s), then temp DB dir removed.
+  Node builtins are dynamically imported so workerd embedders never load `node:child_process`.
+- Trigger is exactly `options.config?.directory` (per brief). `makeWithContext` (hence `make`)
+  spawns via `Effect.promise` and registers `stop` with `Effect.addFinalizer`;
+  `serveRoutes` (which imports the shared helper from `src/fetch.ts`, so both paths share one
+  port registry) acquires via `Effect.acquireRelease`. Both register on the caller's Scope.
+  Guard deviation: if no `Scope` is in context, the dedicated process is stopped immediately
+  and the shared server is used (preserves shim v1 unscoped tolerance instead of failing).
+- Any spawn failure (binary missing, no free port, early exit, readiness timeout) silently
+  falls back to shared `RUST_TEST_URL` (one diagnostic line with `RUST_SHIM_DEBUG=1`).
+  No-`config.directory` callers keep v1 behavior byte-for-byte — including `config.content`-only
+  callers, which is why move/delete below are unchanged (see discrepancy note).
+
+### Before / after (same binary, same shared-server setup)
+
+| File | Before | After | Note |
+|---|---:|---:|---|
+| skill.test.ts | 0/1 | **1/0** | was 404 at `skill.test.ts:44` (file route, shared dir); dedicated dir serves `body\n`, other/missing/traversal cases all pass (11 expects) |
+| session-move-interactions.test.ts | 0/1 | 0/1 | unchanged: 5s `TimeoutError` in `waitForAskPermission` — never reaches move (see below) |
+| session-delete-interactions.test.ts | 0/1 | 0/1 | unchanged: same 5s timeout before delete |
+| config.test.ts | 2/7 | 2/7 | unchanged; first test still fails at `:44` (`document` undefined) — see below |
+| model.test.ts (extra regression) | 1/0 (Round 3) | 1/0 | `serveRoutes` directory path still passes with dedicated spawn |
+| session-create.test.ts (extra regression) | 2/0 (Round 3) | 2/0 | `make` without `config.directory` → shared path unchanged |
+
+Totals for the 4 brief files: before **2 pass / 10 fail** → after **3 pass / 9 fail**.
+
+### Discrepancies / remaining blockers (measured, not assumed)
+
+- **Move/delete never reach the move/delete routes.** Their fixture `options`
+  (`test/fixture/interactions.ts`) sets `config.content` (shell-ask permission), not
+  `config.directory`, so shim v2 does not spawn for them — identical to before by design.
+  Failure is `waitForAskPermission` ← `GET /api/agent`: Rust's builtin `build` agent has only
+  `{"*","*","allow"}` (verified by direct probe), so the shell-ask rule never appears → 5s timeout.
+  Direct probe of the move route on a dedicated instance: `POST /api/session/{id}/move` → **405**
+  (no such route), confirming the brief's expectation for *after* the permission blocker is fixed
+  (Rust-side: honor config permissions in `discover_agents`, or shim-side decision to materialize
+  `config.content` — both out of this brief's stated trigger).
+- **config.test.ts shows no progress — by scope, not regression.** It uses `startServer`
+  (`fixture/server.ts`, untouched per brief), which still points at the shared server whose
+  directory is the runner temp dir. First test fails identically before/after at `:44`
+  (no document entry with `path == <project>/opencode.json`): Rust `get_config` ignores
+  `location[directory]` and returns one path-less document for its startup directory.
+  (Round 3 recorded config 0/9 on an older binary; this run measured 2/7 both before and after.)
+- **Fallback proven:** `RUST_BIN=/nonexistent/opencode-rust` + skill → debug line
+  `binary not found … falling back to http://127.0.0.1:14301`, then the exact baseline
+  failure (404 at `:44`, 0/1).
+- **make(directory) spot-check:** `fetch.test.ts` after-only (no before count taken):
+  3 pass / 11 fail in 11.12s, no hang; its first two tests use `make({config:{directory}})`.
+  Failures are Rust parity assertions (e.g. `LocationNotFoundError` semantics), not spawn errors.
+- **Leaks/cost:** no listeners on 146xx after any run (`ss` checked; Scope-close kill works).
+  Dedicated spawn adds ~0.8s startup per server (skill file: 1244ms vs 104ms baseline);
+  readiness timeout is 10s, inside the 30s runner test timeout. Direct-manual-probe of a
+  dedicated instance also matched test expectations: skill file 200 `body\n`, missing file
+  404 `FileNotFoundError`, missing skill 404 `SkillNotFoundError`, `%ZZ` 404, `..%2Fsecret` 404.
+
+## Round 4 final A-class run (2026-12-12, fresh DB per file, dedicated per-make servers)
+
+`scripts/upstream-a.sh` against rebuilt binary: **42 pass / 2 fail of 44 tests (19 files), 17/19 files fully pass.**
+
+Remaining failures are shim-structural, not Rust HTTP parity:
+- `automation.test.ts` test 3: seeds automations via shim (Rust in-memory), then boots two real TS `ServerProcess` servers sharing a sqlite file and expects them to see the automation. TS servers never see Rust state.
+- `heap-dump.test.ts` test 2: pre-request `fs.rm(log)` throws ENOENT because the TS Global layer that would create the log dir in-process is discarded by the shim.
+
+Everything else passes, including session-move/delete-interactions (per-make dedicated servers + config.content materialization + config permission overlay) and message pagination (fresh DB per make).

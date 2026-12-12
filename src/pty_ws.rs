@@ -1,0 +1,640 @@
+//! Stdio-shell PTY WebSocket transport (B-class slice, not a real PTY).
+//!
+//! Two pieces:
+//!
+//! - [`PtyHub`] / [`PtyHandle`]: control-plane bookkeeping. `create` spawns
+//!   the command with piped stdin (held open in the handle) and null
+//!   stdout/stderr, records `id`/`pid`/`cmd`/`cwd` and the last recorded
+//!   terminal size, and `kill` removes the entry and kills the child.
+//! - [`ws_handler`]: data-plane transport. It spawns a fresh child per
+//!   connection (`/bin/bash` when `cmd` is empty, otherwise
+//!   `cmd[0]` + `cmd[1..]` as argv) in `cwd` with piped
+//!   stdin/stdout/stderr. Dedicated std threads drain stdout/stderr into a
+//!   tokio mpsc channel and feed stdin from another tokio mpsc channel;
+//!   the async loop forwards output chunks as WebSocket text frames
+//!   (valid UTF-8) or binary frames, and forwards text/binary input
+//!   frames to the child's stdin. WebSocket close, a receive error, an
+//!   output EOF (child exit), or a failed stdin write all end the loop,
+//!   after which the child is killed and reaped.
+//!
+//! ## Limitations vs upstream PTY
+//!
+//! Upstream drives a real pseudo-terminal (`@opencode/pty`): termios line
+//! discipline with echo and editing, job control, `isatty() == true`,
+//! a single merged byte stream, replay on (re)connect, a cursor frame,
+//! persistent sessions detached from any one socket, exit codes
+//! `4404`/`1012`, and ticket-gated attach. This module is a stdio shell
+//! reached through pipes, so none of that holds:
+//!
+//! - No PTY ioctl: there is no `TIOCSWINSZ`, so cols/rows cannot resize
+//!   anything. Resize *messages* (HTTP `pty.update` handled by the future
+//!   route layer through [`PtyHub::resize`], or a JSON text frame such as
+//!   `{"cols":120,"rows":40}` arriving here) are only **recorded** as a
+//!   [`TerminalSize`] on the handle / in `ws_handler`; programs never see
+//!   a window-size change.
+//! - No line discipline: the shell is non-interactive. No prompt, no
+//!   echo of typed input by the kernel, no line editing, and control
+//!   bytes are literal input — `0x03` (Ctrl-C) does not raise SIGINT and
+//!   `0x1a` (Ctrl-Z) does not suspend. Programs also see
+//!   `isatty() == false`, so many buffer their output or disable colour
+//!   and paging.
+//! - stdout and stderr are merged into one mpsc stream in arrival order.
+//!   Frame boundaries follow the reader threads' chunk boundaries, not
+//!   lines, and a multi-byte UTF-8 sequence split across chunks is sent
+//!   as binary frames for the affected chunks.
+//! - One WebSocket connection owns one fresh child: no replay buffer, no
+//!   cursor frame, no reconnect-to-same-process attach, and no
+//!   persistence across disconnects. Hub sessions are control-plane
+//!   records only (their output goes to null); merging the two planes so
+//!   `POST /api/pty` + `connect` share one process with replay is future
+//!   work, as are the connect-ticket store and the `4404`/`1012` codes.
+//! - Kill is `Child::kill` (SIGKILL) on the direct child only. There is
+//!   no process-group kill, so grandchildren that outlive a shell (for
+//!   example `bash -c sleep 30` without `exec`) can survive as orphans.
+//! - Output queued after the socket closes is dropped: the loop breaks
+//!   on the first failed WebSocket send and kills the child.
+//!
+//! Wiring (module declaration, `AppState` field, route registration, and
+//! the connect-token check) is specified in `docs/r4-pty-notes.md`; this
+//! file intentionally does not touch `main.rs` or `routes_misc.rs`.
+
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::mpsc;
+
+/// Shell spawned when the caller passes an empty `cmd`.
+pub const DEFAULT_SHELL: &str = "/bin/bash";
+
+/// Capacity of the output channel feeding [`ws_handler`] (one slot per
+/// read chunk from each of the stdout/stderr threads).
+pub const OUTPUT_CHANNEL_CAPACITY: usize = 256;
+
+/// Capacity of the input channel feeding the child's stdin thread.
+pub const INPUT_CHANNEL_CAPACITY: usize = 64;
+
+/// Read size of the stdout/stderr drain threads.
+const READ_CHUNK_BYTES: usize = 8192;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Recorded terminal size. With a stdio shell this is bookkeeping only:
+/// nothing performs the PTY window-size ioctl, so the child never
+/// observes a resize (see the module-level limitations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerminalSize {
+    /// Columns (`cols` / `columns` in resize messages).
+    pub cols: u16,
+    /// Rows (`rows` / `lines` in resize messages).
+    pub rows: u16,
+}
+
+impl TerminalSize {
+    /// Build a size from explicit cols/rows.
+    #[must_use]
+    pub const fn new(cols: u16, rows: u16) -> Self {
+        Self { cols, rows }
+    }
+}
+
+impl Default for TerminalSize {
+    fn default() -> Self {
+        Self { cols: 80, rows: 24 }
+    }
+}
+
+fn json_dim(value: &serde_json::Value) -> Option<u16> {
+    let n = value.as_u64()?;
+    u16::try_from(n).ok().filter(|dim| *dim > 0)
+}
+
+/// Recognise a JSON resize text frame and return its recorded size.
+///
+/// Accepted shapes (top-level object only):
+/// `{"cols":120,"rows":40}`, `{"columns":120,"lines":40}`, and the same
+/// with `"type":"resize"` added. Any other object — including one with
+/// more than three keys and no `type:"resize"` — returns `None`, so it
+/// is treated as ordinary shell input. A recognised frame is *not*
+/// written to the child's stdin; the size is recorded only.
+#[must_use]
+pub fn parse_resize(text: &str) -> Option<TerminalSize> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = value.as_object()?;
+    let cols_value = obj.get("cols").or_else(|| obj.get("columns"))?;
+    let rows_value = obj.get("rows").or_else(|| obj.get("lines"))?;
+    let resize_typed = obj.get("type").and_then(serde_json::Value::as_str) == Some("resize");
+    if !resize_typed && obj.len() > 3 {
+        return None;
+    }
+    Some(TerminalSize {
+        cols: json_dim(cols_value)?,
+        rows: json_dim(rows_value)?,
+    })
+}
+
+/// Split a caller command into program + argv. An empty command means
+/// an interactive-style [`DEFAULT_SHELL`] with no arguments.
+fn command_parts(cmd: &[String]) -> (String, Vec<String>) {
+    match cmd.split_first() {
+        Some((program, rest)) => (program.clone(), rest.to_vec()),
+        None => (DEFAULT_SHELL.to_owned(), Vec::new()),
+    }
+}
+
+fn spawn_child(cmd: &[String], cwd: &Path, capture_output: bool) -> io::Result<Child> {
+    let (program, args) = command_parts(cmd);
+    let mut command = Command::new(&program);
+    command.args(&args).current_dir(cwd).stdin(Stdio::piped());
+    if capture_output {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    } else {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    command.spawn()
+}
+
+fn kill_and_wait(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Handle for one hub-spawned child. Clones share the same child, stdin
+/// and recorded size (all behind `Arc<Mutex<..>>`), so a handle obtained
+/// from [`PtyHub::get`] stays meaningful after the hub entry is removed.
+#[derive(Clone)]
+pub struct PtyHandle {
+    /// Session id (`pty_...` when generated by [`PtyHub::create`]).
+    pub id: String,
+    /// OS pid of the direct child.
+    pub pid: u32,
+    /// Command exactly as passed to `create` (empty means `/bin/bash`).
+    pub cmd: Vec<String>,
+    /// Working directory the child was spawned in.
+    pub cwd: PathBuf,
+    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    size: Arc<Mutex<TerminalSize>>,
+}
+
+impl PtyHandle {
+    pub(crate) fn new(id: String, cmd: Vec<String>, cwd: PathBuf, mut child: Child) -> Self {
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        Self {
+            id,
+            pid,
+            cmd,
+            cwd,
+            child: Arc::new(Mutex::new(child)),
+            stdin: Arc::new(Mutex::new(stdin)),
+            size: Arc::new(Mutex::new(TerminalSize::default())),
+        }
+    }
+
+    /// Last recorded terminal size (default 80x24; resize is record-only).
+    #[must_use]
+    pub fn size(&self) -> TerminalSize {
+        *lock(&self.size)
+    }
+
+    /// Record a new terminal size and return the previous one. No ioctl
+    /// is performed: a stdio shell has no window size to change.
+    pub fn set_size(&self, size: TerminalSize) -> TerminalSize {
+        std::mem::replace(&mut *lock(&self.size), size)
+    }
+
+    /// `true` while the direct child has not exited.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        matches!(lock(&self.child).try_wait(), Ok(None))
+    }
+
+    /// `"running"` while alive, otherwise `"exited"` (including when the
+    /// exit status can no longer be polled).
+    #[must_use]
+    pub fn status(&self) -> &'static str {
+        if self.is_alive() { "running" } else { "exited" }
+    }
+
+    /// Write raw bytes to the child's stdin. Fails with `BrokenPipe`
+    /// once the handle has been killed (stdin is closed first).
+    pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut stdin = lock(&self.stdin);
+        let stdin = stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "pty stdin closed"))?;
+        stdin.write_all(bytes)?;
+        stdin.flush()
+    }
+
+    /// Close stdin, then SIGKILL the direct child and reap it.
+    /// Idempotent: killing an already-exited child succeeds. Only the
+    /// direct child is signalled (no process-group kill).
+    pub fn kill(&self) -> io::Result<()> {
+        {
+            let mut stdin = lock(&self.stdin);
+            *stdin = None;
+        }
+        let mut child = lock(&self.child);
+        match child.try_wait()? {
+            Some(_) => Ok(()),
+            None => {
+                child.kill()?;
+                child.wait().map(|_| ())
+            }
+        }
+    }
+}
+
+/// Registry of live [`PtyHandle`]s, keyed by session id.
+///
+/// `create` spawns the child immediately (control plane); output of
+/// hub-spawned children goes to null because the data plane is owned by
+/// [`ws_handler`]'s per-connection spawn. See the module limitations.
+pub struct PtyHub {
+    /// Live sessions by id.
+    pub sessions: Mutex<HashMap<String, PtyHandle>>,
+}
+
+impl Default for PtyHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtyHub {
+    /// An empty hub.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Spawn `cmd` in `cwd` under a fresh `pty_...` id and return it.
+    /// An empty `cmd` spawns [`DEFAULT_SHELL`]. On spawn failure nothing
+    /// is inserted.
+    pub fn create(&self, cmd: Vec<String>, cwd: PathBuf) -> io::Result<String> {
+        loop {
+            let id = crate::types::gen_id("pty");
+            match self.create_with_id(id, cmd.clone(), cwd.clone()) {
+                Ok(id) => return Ok(id),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Spawn `cmd` in `cwd` under a caller-chosen `id`.
+    ///
+    /// Fails with `InvalidInput` for an empty id and `AlreadyExists` for
+    /// a duplicate id (checked before spawning, so no child leaks).
+    pub fn create_with_id(&self, id: String, cmd: Vec<String>, cwd: PathBuf) -> io::Result<String> {
+        if id.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "pty id must not be empty"));
+        }
+        // Hold the lock across spawn+insert so two concurrent creates
+        // with the same id cannot both spawn and leak one child.
+        let mut sessions = lock(&self.sessions);
+        if sessions.contains_key(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("pty session already exists: {id}"),
+            ));
+        }
+        let child = spawn_child(&cmd, &cwd, false)?;
+        let handle = PtyHandle::new(id.clone(), cmd, cwd, child);
+        sessions.insert(id.clone(), handle);
+        Ok(id)
+    }
+
+    /// Look up a session. The returned handle shares the child with the
+    /// registered one, so it stays usable after the entry is removed.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<PtyHandle> {
+        lock(&self.sessions).get(id).cloned()
+    }
+
+    /// Remove a session and kill its child. Returns `false` when the id
+    /// is unknown. The entry is removed before killing so lookups never
+    /// block behind the reaping of the child.
+    pub fn kill(&self, id: &str) -> bool {
+        let handle = lock(&self.sessions).remove(id);
+        match handle {
+            Some(handle) => {
+                let _ = handle.kill();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Record a terminal size for a session (record-only, no ioctl).
+    /// Returns `false` when the id is unknown.
+    pub fn resize(&self, id: &str, size: TerminalSize) -> bool {
+        match self.get(id) {
+            Some(handle) => {
+                handle.set_size(size);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// All registered handles, sorted by id for deterministic listings.
+    #[must_use]
+    pub fn list(&self) -> Vec<PtyHandle> {
+        let mut handles: Vec<PtyHandle> = lock(&self.sessions).values().cloned().collect();
+        handles.sort_by(|a, b| a.id.cmp(&b.id));
+        handles
+    }
+
+    /// Number of registered sessions.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        lock(&self.sessions).len()
+    }
+
+    /// Whether no sessions are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn spawn_reader<R>(mut reader: R, tx: mpsc::Sender<Vec<u8>>)
+where
+    R: Read + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; READ_CHUNK_BYTES];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.blocking_send(buffer[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn spawn_stdin_writer(mut stdin: ChildStdin, mut input_rx: mpsc::Receiver<Vec<u8>>) {
+    std::thread::spawn(move || {
+        while let Some(bytes) = input_rx.blocking_recv() {
+            if stdin.write_all(&bytes).is_err() {
+                break;
+            }
+            if stdin.flush().is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// Encode one output chunk: text frame when valid UTF-8, binary frame
+/// otherwise. Chunk (not line) boundaries are preserved.
+fn output_frame(bytes: &[u8]) -> Message {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Message::Text(text.to_owned().into()),
+        Err(_) => Message::Binary(bytes.to_vec().into()),
+    }
+}
+
+/// Run one stdio shell over an established WebSocket until either side
+/// ends.
+///
+/// Spawns `cmd` (empty = [`DEFAULT_SHELL`]) in `cwd` with piped
+/// stdin/stdout/stderr. Text and binary input frames are written to the
+/// child's stdin in arrival order — except a JSON resize frame
+/// recognised by [`parse_resize`], which is only recorded. stdout and
+/// stderr chunks are forwarded as text/binary frames. On WebSocket
+/// close/error, output EOF (child exit), or a broken stdin pipe, the
+/// loop ends, a close frame is attempted, and the child is killed and
+/// reaped. If the spawn itself fails, a diagnostic text frame and a
+/// close frame are sent instead (the socket is already upgraded, so no
+/// HTTP status is possible at this point).
+pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
+    let mut child = match spawn_child(&cmd, &cwd, true) {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!("pty_ws: failed to spawn {cmd:?} in {}: {err}", cwd.display());
+            let _ = ws
+                .send(Message::Text(format!("pty_ws: failed to spawn shell: {err}\n").into()))
+                .await;
+            let _ = ws.send(Message::Close(None)).await;
+            return;
+        }
+    };
+
+    let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+        let _ = ws.send(Message::Close(None)).await;
+        kill_and_wait(&mut child);
+        return;
+    };
+
+    let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(OUTPUT_CHANNEL_CAPACITY);
+    spawn_reader(stdout, output_tx.clone());
+    spawn_reader(stderr, output_tx);
+    // Each reader thread owns a sender clone: output_rx reaches EOF
+    // only once both threads have finished (child exited / pipes closed).
+    let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(INPUT_CHANNEL_CAPACITY);
+    spawn_stdin_writer(stdin, input_rx);
+
+    let mut last_size = TerminalSize::default();
+    loop {
+        tokio::select! {
+            biased;
+            message = ws.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        let text = text.to_string();
+                        if let Some(size) = parse_resize(&text) {
+                            last_size = size;
+                            tracing::debug!(
+                                "pty_ws: recorded resize cols={} rows={} (no ioctl; stdio shell)",
+                                size.cols,
+                                size.rows
+                            );
+                            continue;
+                        }
+                        if input_tx.send(text.into_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if input_tx.send(bytes.to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(err)) => {
+                        tracing::debug!("pty_ws: websocket receive ended: {err}");
+                        break;
+                    }
+                }
+            }
+            output = output_rx.recv() => {
+                match output {
+                    Some(bytes) => {
+                        if ws.send(output_frame(&bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    tracing::debug!("pty_ws: closing stdio shell cols={} rows={}", last_size.cols, last_size.rows);
+    let _ = ws.send(Message::Close(None)).await;
+    drop(input_tx);
+    // Kill + reap off the async runtime: wait() blocks until the child
+    // is reaped (prompt after SIGKILL, barring an uninterruptible sleep).
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut child = child;
+        kill_and_wait(&mut child);
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sleep_cmd() -> Vec<String> {
+        // `exec` so the killed process is the sleep itself, not a bash
+        // parent that orphans it.
+        vec!["/bin/bash".to_owned(), "-c".to_owned(), "exec sleep 30".to_owned()]
+    }
+
+    fn cwd() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    #[test]
+    fn create_get_and_kill_bookkeeping() {
+        let hub = PtyHub::new();
+        assert!(hub.is_empty());
+        assert_eq!(hub.len(), 0);
+        assert!(hub.get("pty_missing").is_none());
+
+        let id = hub.create(sleep_cmd(), cwd()).expect("create sleep session");
+        assert!(id.starts_with("pty_"), "generated id prefix: {id}");
+        assert_eq!(hub.len(), 1);
+
+        let handle = hub.get(&id).expect("session registered");
+        assert_eq!(handle.id, id);
+        assert!(handle.pid > 0, "real child pid recorded: {}", handle.pid);
+        assert_eq!(handle.cmd, sleep_cmd());
+        assert_eq!(handle.cwd, cwd());
+        assert_eq!(handle.status(), "running");
+        assert!(handle.is_alive());
+
+        assert!(hub.kill(&id), "kill reports the removed session");
+        assert_eq!(handle.status(), "exited", "clone observes the kill");
+        assert!(!handle.is_alive());
+        assert!(hub.get(&id).is_none());
+        assert!(hub.is_empty());
+    }
+
+    #[test]
+    fn create_with_id_rejects_empty_and_duplicate_without_spawning() {
+        let hub = PtyHub::default();
+        assert_eq!(hub.len(), 0);
+
+        let empty = hub.create_with_id(String::new(), sleep_cmd(), cwd());
+        assert_eq!(empty.expect_err("empty id rejected").kind(), io::ErrorKind::InvalidInput);
+
+        let id = hub
+            .create_with_id("pty_fixed".to_owned(), sleep_cmd(), cwd())
+            .expect("first create_with_id");
+        assert_eq!(id, "pty_fixed");
+
+        let duplicate = hub.create_with_id("pty_fixed".to_owned(), sleep_cmd(), cwd());
+        assert_eq!(duplicate.expect_err("duplicate id rejected").kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(hub.len(), 1, "duplicate attempt inserted nothing");
+
+        assert!(hub.kill("pty_fixed"));
+    }
+
+    #[test]
+    fn kill_unknown_id_is_false_and_kill_is_not_repeated() {
+        let hub = PtyHub::new();
+        assert!(!hub.kill("pty_never_existed"));
+
+        let id = hub.create(sleep_cmd(), cwd()).expect("create");
+        assert!(hub.kill(&id));
+        assert!(!hub.kill(&id), "second kill finds no session");
+        assert!(hub.is_empty());
+    }
+
+    #[test]
+    fn spawn_failure_inserts_nothing() {
+        let hub = PtyHub::new();
+        let err = hub
+            .create(vec!["/nonexistent/pty-ws-no-such-program".to_owned()], cwd())
+            .expect_err("missing program must fail to spawn");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(hub.is_empty(), "failed spawn leaves no session behind");
+    }
+
+    #[test]
+    fn resize_is_recorded_per_handle() {
+        let hub = PtyHub::new();
+        let id = hub.create(sleep_cmd(), cwd()).expect("create");
+
+        let handle = hub.get(&id).expect("registered");
+        assert_eq!(handle.size(), TerminalSize::default(), "80x24 default");
+
+        assert!(!hub.resize("pty_missing", TerminalSize::new(120, 40)));
+        assert!(hub.resize(&id, TerminalSize::new(120, 40)));
+
+        let resized = hub.get(&id).expect("still registered");
+        assert_eq!(resized.size(), TerminalSize::new(120, 40));
+        assert_eq!(handle.size(), TerminalSize::new(120, 40), "clones share size");
+
+        let previous = handle.set_size(TerminalSize::new(81, 25));
+        assert_eq!(previous, TerminalSize::new(120, 40));
+
+        assert!(hub.kill(&id));
+    }
+
+    #[test]
+    fn create_with_empty_cmd_spawns_default_shell() {
+        let hub = PtyHub::new();
+        let id = hub.create(Vec::new(), cwd()).expect("create default shell");
+        let handle = hub.get(&id).expect("registered");
+        assert!(handle.cmd.is_empty(), "cmd stored exactly as passed");
+        assert!(handle.pid > 0);
+        assert_eq!(handle.status(), "running", "bash waits on its piped stdin");
+        assert!(hub.kill(&id));
+    }
+
+    #[test]
+    fn list_is_sorted_and_len_tracks_registrations() {
+        let hub = PtyHub::new();
+        hub.create_with_id("pty_bbb".to_owned(), sleep_cmd(), cwd()).expect("create bbb");
+        hub.create_with_id("pty_aaa".to_owned(), sleep_cmd(), cwd()).expect("create aaa");
+        assert_eq!(hub.len(), 2);
+
+        let ids: Vec<String> = hub.list().into_iter().map(|h| h.id).collect();
+        assert_eq!(ids, vec!["pty_aaa".to_owned(), "pty_bbb".to_owned()]);
+
+        assert!(hub.kill("pty_aaa"));
+        assert!(hub.kill("pty_bbb"));
+        assert!(hub.is_empty());
+    }
+}
