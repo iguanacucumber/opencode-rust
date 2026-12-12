@@ -2,6 +2,7 @@
 name = "opencode-rust"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Fast low-memory Rust rewrite of OpenCode server (unofficial)"
 license = "MIT"
 
@@ -21,6 +22,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 anyhow = "1"
 bytes = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
 
 [profile.release]
 opt-level = 3
