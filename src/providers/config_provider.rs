@@ -1447,17 +1447,26 @@ fn non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
             for (index, call) in tool_calls.iter().enumerate() {
                 let function = call.get("function");
                 events.push(Ok(StreamEvent::ToolCallDelta {
-                    index: call.get("index").and_then(Value::as_u64).map_or(index, |index| index as usize),
+                    index: call
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|index| usize::try_from(index).ok())
+                        .unwrap_or(index),
                     id: call.get("id").and_then(Value::as_str).map(ToOwned::to_owned),
                     name: function
                         .and_then(|function| function.get("name"))
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
-                    args_delta: function
-                        .and_then(|function| function.get("arguments"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
+                    args_delta: function.and_then(|function| function.get("arguments")).map_or_else(
+                        String::new,
+                        |arguments| match arguments {
+                            // Compatible servers occasionally send the
+                            // non-streaming arguments as a JSON object
+                            // instead of the OpenAI string form.
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        },
+                    ),
                 }));
             }
         }
@@ -1728,10 +1737,131 @@ where
     ))
 }
 
+/// One tool call being stitched from chat-completions `delta.tool_calls[]`
+/// (or Anthropic `content_block_start` + `input_json_delta`) events.
+#[derive(Default)]
+struct PendingToolCall {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+/// Finish assembled tool calls: validate each call's arguments and emit one
+/// fully-assembled [`StreamEvent::ToolCallDelta`] per index, in index order,
+/// followed by a single coalesced `Done`. The chat-completions finish reason
+/// (`tool_calls`) is preserved; when the server only sent `[DONE]` but did
+/// produce calls, `tool_calls` is synthesized. Malformed argument JSON
+/// becomes an `Err` event instead of a call with unusable input.
+fn finish_tool_calls(calls: BTreeMap<usize, PendingToolCall>, done: Vec<Option<String>>) -> Vec<anyhow::Result<StreamEvent>> {
+    let saw_done = !done.is_empty();
+    let has_tool_calls = !calls.is_empty();
+    let mut events: Vec<anyhow::Result<StreamEvent>> = Vec::with_capacity(calls.len() + 1);
+    let mut errors: Vec<anyhow::Result<StreamEvent>> = Vec::new();
+    for (index, call) in calls {
+        let arguments = if call.arguments.trim().is_empty() {
+            "{}".to_owned()
+        } else {
+            call.arguments
+        };
+        match serde_json::from_str::<Value>(&arguments) {
+            Ok(_) => events.push(Ok(StreamEvent::ToolCallDelta {
+                index,
+                id: call.id,
+                name: call.name,
+                args_delta: arguments,
+            })),
+            Err(error) => {
+                // Still emit the assembled call with its raw arguments: the
+                // session engine settles truncated calls itself (e.g.
+                // tool.input-incomplete on a `length` finish). The Err
+                // follows Done for consumers that surface it directly.
+                events.push(Ok(StreamEvent::ToolCallDelta {
+                    index,
+                    id: call.id,
+                    name: call.name,
+                    args_delta: arguments.clone(),
+                }));
+                errors.push(Err(anyhow::anyhow!(
+                    "config provider tool call {index} arguments are not valid JSON: {error}: {}",
+                    truncate_body(&arguments, 512)
+                )));
+            }
+        }
+    }
+    let finish_reason = done
+        .into_iter()
+        .flatten()
+        .next()
+        .or_else(|| has_tool_calls.then(|| "tool_calls".to_owned()));
+    if saw_done || finish_reason.is_some() {
+        events.push(Ok(StreamEvent::Done { finish_reason }));
+    }
+    // Malformed-argument errors follow Done so a `length` finish is not lost:
+    // consumers break on the first Err, and the session engine needs the
+    // finish reason to settle truncated calls as input-incomplete.
+    events.extend(errors);
+    events
+}
+
+/// Accumulate `ToolCallDelta` fragments by `index` and emit the assembled
+/// calls after the inner stream finishes (other events pass through as they
+/// arrive). Tool-call arguments are validated at the end so a JSON object
+/// split across any number of chunks — including empty fragments — becomes
+/// exactly one call per index. `Done` is held back and coalesced so the
+/// finish reason follows the assembled calls.
+fn assemble_tool_calls(stream: BoxStream) -> BoxStream {
+    use futures_util::StreamExt;
+    type AssemblyState = (
+        BoxStream,
+        BTreeMap<usize, PendingToolCall>,
+        Vec<Option<String>>,
+        std::collections::VecDeque<anyhow::Result<StreamEvent>>,
+        bool,
+    );
+    let init: AssemblyState = (stream, BTreeMap::new(), Vec::new(), std::collections::VecDeque::new(), false);
+    Box::pin(futures_util::stream::unfold(
+        init,
+        |(mut stream, mut calls, mut done, mut pending, mut exhausted)| async move {
+            loop {
+                if let Some(event) = pending.pop_front() {
+                    return Some((event, (stream, calls, done, pending, exhausted)));
+                }
+                if exhausted {
+                    return None;
+                }
+                match stream.next().await {
+                    Some(Ok(StreamEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        args_delta,
+                    })) => {
+                        let call = calls.entry(index).or_default();
+                        if let Some(id) = id.filter(|id| !id.is_empty()) {
+                            call.id = Some(id);
+                        }
+                        if let Some(name) = name.filter(|name| !name.is_empty()) {
+                            call.name = Some(name);
+                        }
+                        call.arguments.push_str(&args_delta);
+                    }
+                    Some(Ok(StreamEvent::Done { finish_reason })) => done.push(finish_reason),
+                    Some(event) => return Some((event, (stream, calls, done, pending, exhausted))),
+                    None => {
+                        exhausted = true;
+                        pending = finish_tool_calls(std::mem::take(&mut calls), std::mem::take(&mut done)).into();
+                    }
+                }
+            }
+        },
+    ))
+}
+
 /// Stream the provider reply for `transport`: `text/event-stream` bodies go
 /// through the matching SSE reader; any other body is buffered and
 /// translated (or handed to the SSE line parser when a server sent SSE lines
-/// under a JSON content type).
+/// under a JSON content type). Chat-completions and Anthropic events are then
+/// run through [`assemble_tool_calls`] so tool calls arrive fully assembled.
 async fn response_stream(response: reqwest::Response, transport: Transport) -> BoxStream {
     let is_sse = response
         .headers()
@@ -1740,8 +1870,10 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
     if is_sse {
         return match transport {
-            Transport::ChatCompletions | Transport::AzureChatCompletions => crate::providers::sse_openai_stream(response.bytes_stream()),
-            Transport::AnthropicMessages => sse_anthropic_stream(response.bytes_stream()),
+            Transport::ChatCompletions | Transport::AzureChatCompletions => {
+                assemble_tool_calls(crate::providers::sse_openai_stream(response.bytes_stream()))
+            }
+            Transport::AnthropicMessages => assemble_tool_calls(sse_anthropic_stream(response.bytes_stream())),
             Transport::GoogleGenerateContent => sse_google_stream(response.bytes_stream()),
         };
     }
@@ -1760,7 +1892,11 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
                     Transport::GoogleGenerateContent => google_non_stream_events(&text),
                 }
             };
-            Box::pin(futures_util::stream::iter(events))
+            let stream = Box::pin(futures_util::stream::iter(events));
+            match transport {
+                Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::AnthropicMessages => assemble_tool_calls(stream),
+                Transport::GoogleGenerateContent => stream,
+            }
         }
         Err(error) => Box::pin(futures_util::stream::iter(vec![Err(error.into())])),
     }
@@ -2846,14 +2982,49 @@ mod tests {
         .join("\n")
     }
 
-    async fn collect(stream: BoxStream) -> Vec<StreamEvent> {
+    async fn collect_results(stream: BoxStream) -> Vec<anyhow::Result<StreamEvent>> {
         use futures_util::StreamExt;
         let mut stream = stream;
         let mut events = Vec::new();
         while let Some(event) = stream.next().await {
-            events.push(event.expect("stream event"));
+            events.push(event);
         }
         events
+    }
+
+    async fn collect(stream: BoxStream) -> Vec<StreamEvent> {
+        collect_results(stream)
+            .await
+            .into_iter()
+            .map(|event| event.expect("stream event"))
+            .collect()
+    }
+
+    /// Every [`StreamEvent::ToolCallDelta`] as `(index, id, name, args)`.
+    fn assembled_tool_calls(events: &[StreamEvent]) -> Vec<(usize, Option<String>, Option<String>, String)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    args_delta,
+                } => Some((*index, id.clone(), name.clone(), args_delta.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn has_finish_reason(events: &[StreamEvent], reason: &str) -> bool {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                StreamEvent::Done {
+                    finish_reason: Some(actual)
+                } if actual == reason
+            )
+        })
     }
 
     #[tokio::test]
@@ -2984,6 +3155,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_chat_anthropic_assembles_tool_use_input_json_deltas() {
+        let body = [
+            "event: message_start",
+            r#"data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],"model":"mock-1","usage":{"input_tokens":3,"output_tokens":1}}}"#,
+            "",
+            "event: content_block_start",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}}"#,
+            "",
+            "event: content_block_delta",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":"}}"#,
+            "",
+            "event: content_block_delta",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}"#,
+            "",
+            "event: content_block_delta",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"x\"}"}}"#,
+            "",
+            "event: content_block_stop",
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            "",
+            "event: message_delta",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#,
+            "",
+            "event: message_stop",
+            r#"data: {"type":"message_stop"}"#,
+            "",
+        ]
+        .join("\n");
+        let server = spawn_fake_server(200, "OK", "text/event-stream", body);
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), None, BTreeMap::new())
+            .with_transport(Transport::AnthropicMessages)
+            .with_retry_policy(no_retry());
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "look it up")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("stream_chat succeeds");
+        let events = collect(stream).await;
+
+        let calls = assembled_tool_calls(&events);
+        assert_eq!(calls.len(), 1, "content_block_start + input_json_delta assemble once: {events:?}");
+        assert_eq!(calls[0].0, 0);
+        assert_eq!(calls[0].1.as_deref(), Some("toolu_1"));
+        assert_eq!(calls[0].2.as_deref(), Some("lookup"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].3).expect("anthropic arguments"),
+            json!({"q": "x"})
+        );
+        assert!(has_finish_reason(&events, "tool_calls"), "tool_use finish reason: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_anthropic_non_stream_tool_use_assembles_input() {
+        let body = json!({
+            "content": [
+                {"type": "text", "text": "calling"},
+                {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}}
+            ],
+            "usage": {"input_tokens": 3, "output_tokens": 2},
+            "stop_reason": "tool_use"
+        })
+        .to_string();
+        let server = spawn_fake_server(200, "OK", "application/json", body);
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), None, BTreeMap::new())
+            .with_transport(Transport::AnthropicMessages)
+            .with_retry_policy(no_retry());
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "look it up")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("stream_chat succeeds");
+        let events = collect(stream).await;
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::TextDelta(text) if text == "calling"))
+        );
+        let calls = assembled_tool_calls(&events);
+        assert_eq!(calls.len(), 1, "non-stream tool_use parsed: {events:?}");
+        assert_eq!(calls[0].0, 1);
+        assert_eq!(calls[0].1.as_deref(), Some("toolu_1"));
+        assert_eq!(calls[0].2.as_deref(), Some("lookup"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].3).expect("anthropic input"),
+            json!({"q": "x"})
+        );
+        assert!(has_finish_reason(&events, "tool_calls"), "tool_use finish reason: {events:?}");
+    }
+
+    #[tokio::test]
     async fn stream_chat_anthropic_maps_error_status() {
         let server = spawn_fake_server(
             500,
@@ -3049,6 +3315,208 @@ mod tests {
         let events = collect(stream).await;
         assert!(matches!(&events[1], StreamEvent::TextDelta(text) if text == "ok"));
         assert!(matches!(&events[2], StreamEvent::Done { finish_reason: Some(reason) } if reason == "stop"));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_assembles_tool_arguments_split_across_three_chunks() {
+        let body = [
+            r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}"#,
+            "",
+            r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}"#,
+            "",
+            r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"San "}}]}}]}"#,
+            "",
+            r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"Francisco\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "",
+            r#"data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":3}}"#,
+            "",
+            "data: [DONE]",
+            "",
+        ]
+        .join("\n");
+        let server = spawn_fake_server(200, "OK", "text/event-stream", body);
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), None, BTreeMap::new()).with_retry_policy(no_retry());
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "weather?")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("stream_chat succeeds");
+        let events = collect(stream).await;
+
+        let calls = assembled_tool_calls(&events);
+        assert_eq!(calls.len(), 1, "one fully-assembled call, fragments suppressed: {events:?}");
+        assert_eq!(calls[0].0, 0);
+        assert_eq!(calls[0].1.as_deref(), Some("call_1"));
+        assert_eq!(calls[0].2.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].3).expect("assembled arguments are JSON"),
+            json!({"city": "San Francisco"})
+        );
+        assert!(has_finish_reason(&events, "tool_calls"), "finish_reason preserved: {events:?}");
+
+        let call_position = events
+            .iter()
+            .position(|event| matches!(event, StreamEvent::ToolCallDelta { .. }))
+            .expect("tool call event");
+        let done_position = events
+            .iter()
+            .position(|event| matches!(event, StreamEvent::Done { finish_reason: Some(reason) } if reason == "tool_calls"))
+            .expect("done event");
+        assert!(call_position < done_position, "assembled call precedes Done: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_assembles_two_parallel_tool_calls_by_index_order() {
+        let body = [
+            r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"lookup","arguments":""}},{"index":1,"id":"call_b","type":"function","function":{"name":"fetch","arguments":""}}]}}]}"#,
+            "",
+            r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"url\":"}},{"index":0,"function":{"arguments":"{\"q\":"}}]}}]}"#,
+            "",
+            r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"one\"}"}},{"index":1,"function":{"arguments":"\"https://example.test\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "",
+            "data: [DONE]",
+            "",
+        ]
+        .join("\n");
+        let server = spawn_fake_server(200, "OK", "text/event-stream", body);
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), None, BTreeMap::new()).with_retry_policy(no_retry());
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "two calls")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("stream_chat succeeds");
+        let events = collect(stream).await;
+
+        let calls = assembled_tool_calls(&events);
+        assert_eq!(calls.len(), 2, "one event per parallel call: {events:?}");
+        assert_eq!(calls[0].0, 0);
+        assert_eq!(calls[0].1.as_deref(), Some("call_a"));
+        assert_eq!(calls[0].2.as_deref(), Some("lookup"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].3).expect("first arguments"),
+            json!({"q": "one"})
+        );
+        assert_eq!(calls[1].0, 1);
+        assert_eq!(calls[1].1.as_deref(), Some("call_b"));
+        assert_eq!(calls[1].2.as_deref(), Some("fetch"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[1].3).expect("second arguments"),
+            json!({"url": "https://example.test"})
+        );
+        assert!(has_finish_reason(&events, "tool_calls"), "finish_reason preserved: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_non_stream_fallback_assembles_message_tool_calls() {
+        let body = json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}},
+                        {"id": "call_2", "type": "function", "function": {"name": "fetch", "arguments": {"url": "https://example.test"}}}
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3}
+        })
+        .to_string();
+        let server = spawn_fake_server(200, "OK", "application/json", body);
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), None, BTreeMap::new()).with_retry_policy(no_retry());
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "two calls")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("stream_chat succeeds");
+        let events = collect(stream).await;
+
+        let calls = assembled_tool_calls(&events);
+        assert_eq!(calls.len(), 2, "non-stream tool_calls parsed: {events:?}");
+        assert_eq!(calls[0].0, 0);
+        assert_eq!(calls[0].1.as_deref(), Some("call_1"));
+        assert_eq!(calls[0].2.as_deref(), Some("lookup"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].3).expect("string arguments"),
+            json!({"q": "x"})
+        );
+        assert_eq!(calls[1].0, 1);
+        assert_eq!(calls[1].1.as_deref(), Some("call_2"));
+        assert_eq!(calls[1].2.as_deref(), Some("fetch"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[1].3).expect("object arguments"),
+            json!({"url": "https://example.test"})
+        );
+        assert!(has_finish_reason(&events, "tool_calls"), "finish_reason preserved: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_malformed_tool_arguments_emit_error_instead_of_call() {
+        let body = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_bad","type":"function","function":{"name":"lookup","arguments":"{\"q\":"}}]}}]}"#,
+            "",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"oops"}}]},"finish_reason":"tool_calls"}]}"#,
+            "",
+            "data: [DONE]",
+            "",
+        ]
+        .join("\n");
+        let server = spawn_fake_server(200, "OK", "text/event-stream", body);
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), None, BTreeMap::new()).with_retry_policy(no_retry());
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "bad args")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("stream_chat succeeds");
+        let results = collect_results(stream).await;
+
+        let errors: Vec<String> = results
+            .iter()
+            .filter_map(|event| event.as_ref().err().map(ToString::to_string))
+            .collect();
+        assert_eq!(errors.len(), 1, "one malformed-arguments error: {results:?}");
+        assert!(errors[0].contains("tool call 0"), "{errors:?}");
+        assert!(errors[0].contains("not valid JSON"), "{errors:?}");
+        let events: Vec<&StreamEvent> = results.iter().filter_map(|event| event.as_ref().ok()).collect();
+        // The assembled call is still emitted with its raw arguments: the
+        // session engine settles it (parse error / input-incomplete) and
+        // never executes it — covered end-to-end by
+        // tests/official_session_stream.rs. The provider surfaces the
+        // validation Err after Done for direct consumers.
+        let calls: Vec<&&StreamEvent> = events
+            .iter()
+            .filter(|event| matches!(event, StreamEvent::ToolCallDelta { .. }))
+            .collect();
+        assert_eq!(calls.len(), 1, "malformed call emitted for session settling: {events:?}");
+        assert!(
+            matches!(calls[0], StreamEvent::ToolCallDelta { args_delta, .. } if args_delta == "{\"q\":oops"),
+            "raw malformed arguments preserved: {calls:?}"
+        );
+        let done_pos = results
+            .iter()
+            .position(|event| matches!(event, Ok(StreamEvent::Done { .. })))
+            .expect("Done present");
+        let err_pos = results.iter().position(|event| event.is_err()).expect("Err present");
+        assert!(done_pos < err_pos, "Done precedes the malformed-arguments Err: {results:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                StreamEvent::Done {
+                    finish_reason: Some(reason)
+                } if reason == "tool_calls"
+            )),
+            "finish_reason preserved after the error: {events:?}"
+        );
     }
 
     #[tokio::test]

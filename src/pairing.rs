@@ -133,6 +133,14 @@ fn gen_token(seed_ms: i64) -> String {
 /// Browser-cookie lifetime cap (RFC 6265bis), seconds.
 pub const SESSION_COOKIE_SECONDS: i64 = 400 * 24 * 60 * 60;
 
+/// Browser body for a failed `/auth/connect/{code}` navigation (upstream
+/// `HttpServerResponse.text(..., { status: 401 })`).
+pub const BROWSER_CONNECT_FAILED_MESSAGE: &str = "This pairing link expired or was already used. Run `opencode pair` to get a new one.";
+
+/// API body message for a failed `/auth/connect/{code}` redeem (upstream
+/// `UnauthorizedError`).
+pub const API_CONNECT_FAILED_MESSAGE: &str = "Pairing link expired or already used";
+
 /// Signature-domain separation label (upstream `SESSION_KEY`).
 const SESSION_KEY: &[u8] = b"opencode-session-v1";
 
@@ -226,6 +234,24 @@ pub fn session_cookie_authorized(cookie_header: Option<&str>, host: Option<&str>
         }
     }
     verify_session(token, password)
+}
+
+/// Upstream browser detection for `/auth/connect/{code}`: the handler
+/// treats any `Accept` value containing `text/html` as a navigation.
+#[must_use]
+pub fn is_browser_navigation(accept: Option<&str>) -> bool {
+    accept.is_some_and(|value| value.contains("text/html"))
+}
+
+/// `Set-Cookie` value for a paired browser session. Attribute order is
+/// upstream `Cookies.serializeCookie` order for the handler's options:
+/// `Max-Age`, `Path`, `HttpOnly`, `SameSite`.
+#[must_use]
+pub fn session_set_cookie(host: Option<&str>, token: &str) -> String {
+    format!(
+        "{}={token}; Max-Age={SESSION_COOKIE_SECONDS}; Path=/; HttpOnly; SameSite=Lax",
+        session_cookie_name(host)
+    )
 }
 
 /// One pairing code and its redemption state.
@@ -1041,5 +1067,95 @@ mod pair_policy_tests {
             "secret"
         ));
         assert!(!session_cookie_authorized(Some(&cookie), Some("127.0.0.1:4096"), None, "rotated"));
+    }
+
+    #[test]
+    fn browser_navigation_detection() {
+        assert!(is_browser_navigation(Some("text/html")));
+        assert!(is_browser_navigation(Some(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        )));
+        assert!(!is_browser_navigation(Some("application/json")));
+        assert!(!is_browser_navigation(Some("*/*")));
+        assert!(!is_browser_navigation(None));
+        // Upstream `accept.includes("text/html")` is exact-case.
+        assert!(!is_browser_navigation(Some("TEXT/HTML")));
+    }
+
+    #[test]
+    fn browser_set_cookie_matches_upstream_serialization() {
+        let token = issue_session("secret", 1_700_000_000_000);
+        let cookie = session_set_cookie(Some("127.0.0.1:4096"), &token);
+        assert_eq!(
+            cookie,
+            format!("opencode_session_4096={token}; Max-Age=34560000; Path=/; HttpOnly; SameSite=Lax")
+        );
+        // Upstream `serializeCookie` order: Max-Age, Path, HttpOnly, SameSite.
+        let tail = cookie.split_once(';').unwrap().1;
+        assert_eq!(tail, " Max-Age=34560000; Path=/; HttpOnly; SameSite=Lax");
+        // No port in the host -> bare upstream cookie name.
+        assert!(session_set_cookie(Some("localhost"), &token).starts_with("opencode_session="));
+        assert!(session_set_cookie(None, &token).starts_with("opencode_session="));
+        // IPv6 bracket host keeps its port.
+        assert!(session_set_cookie(Some("[::1]:1455"), &token).starts_with("opencode_session_1455="));
+        assert_eq!(SESSION_COOKIE_SECONDS, 34_560_000);
+    }
+
+    #[test]
+    fn browser_cookie_authenticates_after_issue() {
+        let token = issue_session("secret", 1_700_000_000_000);
+        let cookie_header = session_set_cookie(Some("127.0.0.1:4096"), &token)
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            session_cookie_token(Some(&cookie_header), Some("127.0.0.1:4096")),
+            Some(token.as_str())
+        );
+        assert!(session_cookie_authorized(
+            Some(&cookie_header),
+            Some("127.0.0.1:4096"),
+            Some("http://127.0.0.1:4096"),
+            "secret"
+        ));
+        // Same-origin with a trailing path still matches on host:port.
+        assert!(session_cookie_authorized(
+            Some(&cookie_header),
+            Some("127.0.0.1:4096"),
+            Some("http://127.0.0.1:4096/session/abc"),
+            "secret"
+        ));
+        // Another origin on the same host (different port) is refused.
+        assert!(!session_cookie_authorized(
+            Some(&cookie_header),
+            Some("127.0.0.1:4096"),
+            Some("http://127.0.0.1:4097"),
+            "secret"
+        ));
+        // Tampered tokens fail the HMAC check.
+        let (stamp, mac) = token.split_once('.').unwrap();
+        let tampered = format!("{stamp}.{mac}x");
+        assert!(!session_cookie_authorized(
+            Some(&format!("opencode_session_4096={tampered}")),
+            Some("127.0.0.1:4096"),
+            None,
+            "secret"
+        ));
+        assert!(!session_cookie_authorized(
+            Some(&format!("opencode_session_4096={}", issue_session("rotated", 1_700_000_000_000))),
+            Some("127.0.0.1:4096"),
+            None,
+            "secret"
+        ));
+    }
+
+    #[test]
+    fn connect_failure_messages_match_upstream() {
+        assert_eq!(
+            BROWSER_CONNECT_FAILED_MESSAGE,
+            "This pairing link expired or was already used. Run `opencode pair` to get a new one."
+        );
+        assert_eq!(API_CONNECT_FAILED_MESSAGE, "Pairing link expired or already used");
     }
 }

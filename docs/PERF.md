@@ -474,3 +474,18 @@ Caveats:
 - RSS is `ps` instantaneous resident set; no peak-RSS or leak check.
 - No source files were modified for this round; this section is the
   only change.
+
+## Round 19 catalog memory fix (2026-12-13)
+
+Streaming typed parse of the models.dev payload (`IgnoredAny` for
+non-target providers) replaces the full `serde_json::Value` tree; see
+`docs/r19-memory.md`. Measured steady idle with the 415-model cache
+(post-refresh, flat over 24 s):
+
+| Build | Before | After |
+|---|---|---|
+| debug | 118.4 MiB | 44.4 MiB (44,388 KiB) |
+| release | 109.3 MiB | 32.7 MiB (32,732 KiB) |
+
+`/api/model` still serves 415 models; equivalence tests pin streaming
+vs value parse output.

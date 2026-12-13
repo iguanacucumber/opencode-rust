@@ -4,6 +4,10 @@ Round 19, subagent 9/12. **Docs only; this file is the only file owned or change
 No repo `src/` edits, no shim code, no test runs. Every command below is an
 acceptance check for the integrator, not something executed for this document.
 
+**Status (2026-12-13): restored.** The checkout was re-cloned at `v2.5.1`
+(`d98c6c1`), `bun install` completed, and shim v15 applied. The full matrix
+was re-verified: A 44/44, B 42/42, C 23/23 (C now 9 files). See §4.16 and §6.
+
 ## 0. What this is and what survives
 
 The upstream checkout and every shim patch lived only under `/tmp/opencode/upstream`
@@ -27,7 +31,7 @@ runner scripts, and the acceptance commands are what decide whether a layer is b
 
 Two ledgers must never be merged:
 
-- **Runner green** (operational): A 19 files / 44 tests, B 13 / 42, C 8 / 20.
+- **Runner green** (operational): A 19 files / 44 tests, B 13 / 42, C 9 / 23.
 - **Strict Rust evidence**: 69 upstream files = A 18 / B 2 / C 49; C is
   4 Yes / 8 Partial / 37 No. Bun-answered intercepts (OAuth, UsageLimits, Job,
   artifact/voice) are operational only; they do not move the strict tally.
@@ -283,7 +287,7 @@ Debug lines to expect with `RUST_SHIM_DEBUG=1`: `spawning <bin> for <dir> on
 http://127.0.0.1:146xx (db /tmp/opencode-rust-shim-db-*/opencode-rust.db)` for the
 seed and both boots; no `falling back to` line when the binary exists.
 
-## 4. Step 4 — `packages/server/src/fetch.ts`, layers v1–v14
+## 4. Step 4 — `packages/server/src/fetch.ts`, layers v1–v15
 
 One file, append-only in dependency order. `RUST_SHIM=0` must restore the upstream
 `makeWithContext`/`make` implementation byte-for-byte (useful A/B check). All
@@ -295,8 +299,9 @@ Dependency order: v1 → v2 → v3 → v4 → v5 form the transport/spawn core; 
 assume v5; v8a/v8b/v9 assume v6a's override-extraction helper; v10 assumes the
 fixture `sdkPluginsVcs` wrapper (step 2.2); v11a/v11c assume v10's plugin runner;
 v11b needs the 9th `spawnDedicatedRust` argument; v12 assumes v6a's closed-layer
-builder; v13 assumes the process bypass (step 3.3); v14 is independent. Do not
-implement an intercept before its detection helper exists.
+builder; v13 assumes the process bypass (step 3.3); v14 is independent; v15 adds
+the trusted peer/host seam on top of v13 and is otherwise a revision marker for
+v1–v14. Do not implement an intercept before its detection helper exists.
 
 **Label warning.** Historical numbers drifted: r12 used "v9" for the
 `ServerProcess` gate, r13 used "v9" for video, r14 used "v9" for VCS/worktree, and
@@ -325,6 +330,7 @@ on.
 | v12 | Job service mock extraction (`deps:[Database.node]`) | `job` 1/0 |
 | v13 | `createRoutes`/`createEmbeddedRoutes` HttpRouter forwarder + `src/routes.ts` patch | `integration-policy` 1/0, `codemode-api` 1/0 |
 | v14 | SSE proxy with destroy-on-close (space) | `space` 2/0 → B 42/42 |
+| v15 | restored-harness revision: v1–v14 + trusted peer/host forwarder | `remote-access` 3/0; C 9 files / 23 |
 
 ### 4.1 v1 — forwarder core
 
@@ -563,6 +569,7 @@ scripts/upstream-b.sh integration-policy                    # v13: 1/0
 scripts/upstream-c.sh codemode-api                          # v13: 1/0
 scripts/upstream-b.sh space                                 # v14: 2/0
 scripts/upstream-b.sh fs                                    # fd-hold: 5/0
+scripts/upstream-c.sh remote-access                         # v15: 3/0
 ```
 
 Negative checks:
@@ -571,6 +578,42 @@ Negative checks:
 RUST_SHIM=0 scripts/upstream-a.sh skill        # upstream TS path still reachable
 RUST_SHIM_OAUTH=0 scripts/upstream-b.sh fetch  # tests 6-8 fail, others unchanged
 RUST_SHIM_CHANNEL=dev scripts/upstream-b.sh flag  # dev-channel flag defaults only here
+```
+
+### 4.16 v15 — restored revision: trusted peer/host forwarding
+
+v15 is the label the rebuilt harness reports for v1–v14 plus the
+remote-access seam. It adds no runner beyond moving `remote-access` into C.
+
+- **Peer/host forwarder (`test/fixture/routes.ts`, `src/routes.ts`).** When
+  `RUST_SHIM_TRUST_PEER=1`, the `createRoutes` HttpRouter reads
+  `HttpServerRequest.remoteAddress` and sets `x-opencode-test-peer`; it also
+  copies the original `Host` to `x-opencode-test-host` before forwarding.
+  Both headers are test-only.
+- **Child trust gate (`src/fetch.ts`).** `spawnDedicatedRust` sets
+  `OPENCODE_RUST_TRUST_PEER_HEADER=1` on the child only when
+  `RUST_SHIM_TRUST_PEER=1`. Rust ignores the two headers unless that env is
+  set (`request_peer_remote` / `effective_host` in `src/main.rs`).
+- **Native Rust auth.** Rust implements upstream
+  `ServerAuth.issueSession`/`verifySession`: HMAC
+  `<future-seconds>.<base64url-mac>`, the 400-day cookie cap, the
+  port-scoped cookie name, and the same-origin check. The remote-access
+  policy returns 403 `ForbiddenError` for non-loopback peers and paired
+  sessions when `experimental.server.pair` is denied; password auth still
+  wins over a stale pairing cookie.
+- **Bundled earlier layers required by the C list.** v6b OAuth stub, v9
+  video, v10 VCS/worktree descriptor capture, v11a artifact, v11b
+  session-shell, v11c voice, v12 Job, v13 `createRoutes`.
+- **Runner nuance.** `scripts/upstream-c.sh` exports `RUST_SHIM_TRUST_PEER=1`
+  and leaves `RUST_SHIM_PROCESS` unset. `remote-access` test 3 therefore
+  reports the policy from the upstream `ServerProcess.start`; tests 1–2 are
+  Rust-served HTTP.
+
+Acceptance:
+
+```sh
+scripts/upstream-c.sh remote-access        # 3/0
+grep -q 'export RUST_SHIM_TRUST_PEER=1' scripts/upstream-c.sh
 ```
 
 ## 5. Step 5 — runner scripts / env contract
@@ -588,6 +631,7 @@ lost; the expected env surface is:
 | `UPSTREAM_SERVER_DIR` | `$UPSTREAM_DIR/packages/server` override | same | same | runner cwd |
 | `RUST_SHIM_PROCESS` | default **1** | **cleared** | **cleared** | `process.ts` gate |
 | `RUST_SHIM_OAUTH` | unset | default **1** | **not defaulted** (inherited only) | v6b OAuth stub |
+| `RUST_SHIM_TRUST_PEER` | unset | unset | **1** | v15 peer/host forwarder; child gets `OPENCODE_RUST_TRUST_PEER_HEADER=1` |
 | `RUST_SHIM_CHANNEL` | passthrough | passthrough | passthrough | v3 dev-channel gate |
 | `OPENCODE_FLAGS` | passthrough | passthrough | passthrough | v5 flags / Rust config |
 | `RUST_SHIM` | unset | unset | unset | `0` restores upstream fetch |
@@ -606,6 +650,8 @@ Script rules:
 - B defaults `RUST_SHIM_OAUTH=1` (fetch tests 6–8); C does **not** default it (the
   C files do not need the OAuth stub), but an inherited value still passes through;
   A does not set it.
+- C exports `RUST_SHIM_TRUST_PEER=1` (remote-access peer/host forwarding); A and B
+  leave it unset.
 - All three export `RUST_TEST_URL="$BASE"` once, before the loop; the bun run
   inherits it instead of re-assigning per file. `RUST_BIN` is likewise exported once.
 - Start one shared Rust fallback per run; before each file kill it, remove the DB
@@ -634,7 +680,7 @@ grep -q 'RUST_SHIM_OAUTH="${RUST_SHIM_OAUTH:-1}"' scripts/upstream-b.sh
 # Shared URL exported once; UPSTREAM_DIR honoured
 grep -q 'export RUST_TEST_URL="$BASE"' scripts/upstream-a.sh
 UPSTREAM_DIR=/tmp/opencode/upstream scripts/official-full.sh --check  # exit 0, 69 rows
-scripts/official-full.sh | grep -E '\| C \| NOT-RUN' | wc -l          # 30
+scripts/official-full.sh | grep -E '\| C \| NOT-RUN' | wc -l          # 29
 scripts/upstream-a.sh --help >/dev/null                # exit 2 per convention
 scripts/upstream-a.sh no-such-file                      # exit 2, unknown-file
 RUST_TEST_PORT=abc scripts/upstream-a.sh                # exit 2, numeric check
@@ -652,12 +698,12 @@ port and the shim assumes per-run isolation.
 |---|---:|---:|---|---:|
 | `scripts/upstream-a.sh` | 19 | 44 | **44 pass / 0 fail** | 0 |
 | `scripts/upstream-b.sh` | 13 | 42 | **42 pass / 0 fail** | 0 |
-| `scripts/upstream-c.sh` | 8 | 20 | **20 pass / 0 fail** | 0 |
-| **Total** | 40 (39 distinct) | **106** | **106 / 0** | 0 |
+| `scripts/upstream-c.sh` | 9 | 23 | **23 pass / 0 fail** | 0 |
+| **Total** | 41 (40 distinct) | **109** | **109 / 0** | 0 |
 
-`model` runs in both A and B (so 106 is the runner-test sum and 105 the distinct
+`model` runs in both A and B (so 109 is the runner-test sum and 108 the distinct
 test count); the C list is disjoint. Distinct C files in runners:
-B 11 + C 8 = 19; remaining C NOT-RUN = 49 − 19 = **30**.
+B 11 + C 9 = 20; remaining C NOT-RUN = 49 − 20 = **29**.
 
 ### 6.2 Per-file expected (fail = 0 for every row)
 
@@ -692,20 +738,21 @@ Sum: 44.
 
 Sum: 42.
 
-**C — 8 files, 20 tests**
+**C — 9 files, 23 tests**
 
 | File | Pass | Why green |
 |---|---:|---|
 | artifact | 1 | v11a plugin/local-store intercept + fake context |
 | codemode-api | 1 | v13 createRoutes forwarder |
 | job | 1 | v12 Job mock |
+| remote-access | 3 | v15 peer/host forward; Rust HMAC session/auth policy (test 3 upstream process leg) |
 | session-shell | 2 | v11b env gate, Rust 503 |
 | vcs | 6 | v10 SdkPlugins/VCS capture + Rust git |
 | video-generate | 2 | v9 video lifecycle |
 | voice | 1 | v11c voice intercept |
 | worktree | 6 | Rust builtin + v10 plugin strategies |
 
-Sum: 20.
+Sum: 23.
 
 ### 6.3 Matrix acceptance
 
@@ -717,7 +764,7 @@ scripts/upstream-c.sh > /tmp/opencode/r19-c.log 2>&1; echo "C=$?"
 grep -E '^\| \*\*Total\*\*' /tmp/opencode/r19-{a,b,c}.log
 # A: | **Total** | **44** | **0** | no harness errors |
 # B: | **Total** | **42** | **0** | no harness errors |
-# C: | **Total** | **20** | **0** | no harness errors |
+# C: | **Total** | **23** | **0** | no harness errors |
 ```
 
 Leak check after every run:
@@ -747,6 +794,7 @@ pgrep -af 'opencode-rust' || echo processes-clean
 | `job` timeout | v12 Deferred/fake Job build |
 | `integration-policy` 0/1, `codemode-api` 0/1 | v13 `src/routes.ts` forwarder or bypass recursion |
 | `space` 1/1 closed-stream race | v14 abort/destroy-on-close |
+| `remote-access` 2/1 or 0/3 | v15 peer/host seam absent, or `RUST_SHIM_TRUST_PEER` / child `OPENCODE_RUST_TRUST_PEER_HEADER` unset |
 | `fs` 3/2 at `:405` | step 2.1 fd-hold proxy |
 | `heap-dump` 1/1 ENOENT before request | Rust `<root>/log` startup heuristic in `main.rs`, not a shim layer |
 | `automation` 3/0 fails at boot | step 3 process gate / shared DB / temp-DB rule |
@@ -759,13 +807,13 @@ pgrep -af 'opencode-rust' || echo processes-clean
 scripts/official-full.sh | grep -c '| A |'                       # 18
 scripts/official-full.sh | grep -c '| B |'                       # 2
 scripts/official-full.sh | grep -c '| C |'                       # 49
-# C runner file list: 8 entries
+# C runner file list: 9 entries
 sed -n '/^FILES=(/,/^)/p' scripts/upstream-c.sh | grep -cE '^[[:space:]]+[a-z]'
 # A/B/C totals
 grep -E '^\| \*\*Total\*\*' /tmp/opencode/r19-{a,b,c}.log
 ```
 
-Do **not** report 106/106 as parity evidence for Rust: several layers are bun-served
+Do **not** report 109/109 as parity evidence for Rust: several layers are bun-served
 (v6a, v6b, v8a, v8b, v9, v11a, v11c, v12) and the strict C tally stays
 4 Yes / 8 Partial / 37 No. The honest headline is "all runner files green at this
 shim revision", with the per-layer ownership table above.
@@ -778,7 +826,8 @@ shim revision", with the per-layer ownership table above.
    errors before the fetch exports exist.
 4. Process gate (step 3). Acceptance: automation 3/0, push-routes 2/0.
 5. fetch v1–v5, then run A. Acceptance: A 44/0, B partial.
-6. fetch v6–v14, running each targeted file as listed. Do not run the full matrix
+6. fetch v6–v14, running each targeted file as listed; then v15 for
+   `remote-access`. Do not run the full matrix
    until the last layer.
 7. Runner env (step 5) is a verification pass, not a code change; the scripts in the
    repo already encode the contract.

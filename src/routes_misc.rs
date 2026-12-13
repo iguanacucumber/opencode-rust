@@ -5,7 +5,9 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get, patch, post, put},
 };
+use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Component, PathBuf},
@@ -10828,8 +10830,6 @@ struct MachineRecord {
 }
 
 static MACHINES: Mutex<Vec<MachineRecord>> = Mutex::new(Vec::new());
-static MACHINE_FILE_TICKETS: std::sync::LazyLock<Mutex<HashMap<String, (String, i64)>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn lock_machines() -> MutexGuard<'static, Vec<MachineRecord>> {
     MACHINES.lock().unwrap_or_else(|e| e.into_inner())
@@ -11318,19 +11318,63 @@ fn machine_resolve(
     Ok((prefix_name, target))
 }
 
-fn machine_ticket_valid(ticket: &str, path: &str) -> bool {
-    let mut guard = MACHINE_FILE_TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.get(ticket).cloned() {
-        Some((bound_path, expires)) => {
-            if expires <= crate::types::now_ms() {
-                guard.remove(ticket);
-                false
-            } else {
-                bound_path == path
-            }
-        }
-        None => false,
+/// Upstream `FILE_TICKET_TTL_SECONDS` (server/src/auth.ts).
+const MACHINE_FILE_TICKET_TTL_SECONDS: i64 = 3600;
+
+/// Signature-domain separation label (upstream `FILE_TICKET_KEY`).
+const MACHINE_FILE_TICKET_KEY: &[u8] = b"opencode-machine-file-v1";
+
+fn machine_file_hmac(key: &[u8], payload: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(payload);
+    mac.finalize().into_bytes().into()
+}
+
+/// Upstream `ServerAuth.sign`: `HMAC(key = HMAC(password, label), payload)`,
+/// base64url without padding.
+fn machine_file_sign(password: &str, expires: &str, path: &str) -> String {
+    let key = machine_file_hmac(password.as_bytes(), MACHINE_FILE_TICKET_KEY);
+    let payload = format!("{expires}\n{path}");
+    base64url(&machine_file_hmac(&key, payload.as_bytes()))
+}
+
+/// Constant-time byte comparison (length is not secret: both HMAC outputs are
+/// fixed-size base64url text).
+fn machine_file_ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
+    a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+/// Stateless upstream ticket `<expires-seconds>.<mac>` plus the expiry in
+/// milliseconds for the response body (`expires * 1000`).
+fn machine_file_ticket_mint(password: &str, path: &str, now_ms: i64) -> (String, i64) {
+    let expires = now_ms / 1000 + MACHINE_FILE_TICKET_TTL_SECONDS;
+    let stamp = expires.to_string();
+    let ticket = format!("{stamp}.{}", machine_file_sign(password, &stamp, path));
+    (ticket, expires * 1000)
+}
+
+/// Upstream `verifyFileTicket`: exactly two dot parts, digit-only expiry,
+/// constant-time signature, `expiry * 1000 > now`, and the HMAC binds the
+/// exact path text. Password rotation revokes every outstanding ticket.
+fn machine_ticket_valid(ticket: &str, path: &str, password: &str, now_ms: i64) -> bool {
+    let mut parts = ticket.split('.');
+    let (Some(stamp), Some(mac), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if stamp.is_empty() || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let expected = machine_file_sign(password, stamp, path);
+    if !machine_file_ct_eq(mac.as_bytes(), expected.as_bytes()) {
+        return false;
+    }
+    let Ok(expires) = stamp.parse::<i64>() else {
+        return false;
+    };
+    expires.saturating_mul(1000) > now_ms
 }
 
 fn machine_serve_error(machine: &str, text: &str, e: &std::io::Error) -> axum::response::Response {
@@ -11374,15 +11418,8 @@ async fn machine_file_ticket(
         return resp;
     }
     let mut url = format!("/api/experimental/machine/file/read?path={}", percent_encode_component(&text));
-    if server_password().is_some() {
-        let expires = crate::types::now_ms() + 3_600_000;
-        let ticket = crate::types::gen_id("ticket");
-        {
-            let mut guard = MACHINE_FILE_TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-            let now = crate::types::now_ms();
-            guard.retain(|_, (_, exp)| *exp > now);
-            guard.insert(ticket.clone(), (text.clone(), expires));
-        }
+    if let Some(password) = server_password() {
+        let (ticket, expires) = machine_file_ticket_mint(&password, &text, crate::types::now_ms());
         url.push_str(&format!("&ticket={ticket}"));
         return Json(json!({"data": {"url": url, "expires": expires}})).into_response();
     }
@@ -11400,7 +11437,7 @@ async fn machine_file_read(
     // Ticket/auth first (upstream order), then flag gate and parse.
     if let Some(password) = server_password() {
         if let Some(ticket) = q.get("ticket") {
-            if !machine_ticket_valid(ticket, &text) {
+            if !machine_ticket_valid(ticket, &text, &password, crate::types::now_ms()) {
                 return err_status(
                     StatusCode::UNAUTHORIZED,
                     crate::types::err_body(
@@ -13598,5 +13635,96 @@ mod video_generation_tests {
                 .all(|job| job.get("prompt").and_then(Value::as_str) != Some("no-credits-prompt")),
             "submit failure must not create a job"
         );
+    }
+}
+
+#[cfg(test)]
+mod machine_file_ticket_tests {
+    use super::*;
+
+    const PASSWORD: &str = "test-secret";
+    const PATH: &str = "gpu:/work/a.png";
+    const NOW_MS: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn mint_matches_upstream_node_vector() {
+        // Node:
+        //   const key = crypto.createHmac("sha256", "test-secret")
+        //     .update("opencode-machine-file-v1").digest()
+        //   crypto.createHmac("sha256", key)
+        //     .update("1700003600\ngpu:/work/a.png").digest("base64url")
+        // => ticket "1700003600.3KG4njCY8E63ZxZ1hHBf3cwtZcYZQMT6deMAVHQCSqg",
+        //    expires 1700003600 * 1000.
+        let (ticket, expires) = machine_file_ticket_mint(PASSWORD, PATH, NOW_MS);
+        assert_eq!(ticket, "1700003600.3KG4njCY8E63ZxZ1hHBf3cwtZcYZQMT6deMAVHQCSqg");
+        assert_eq!(expires, 1_700_003_600_000);
+        assert_eq!(ticket.split('.').count(), 2, "ticket is <expires>.<mac>");
+        assert!(machine_ticket_valid(&ticket, PATH, PASSWORD, NOW_MS));
+    }
+
+    #[test]
+    fn roundtrip_is_valid_until_expiry() {
+        let (ticket, expires) = machine_file_ticket_mint(PASSWORD, PATH, NOW_MS);
+        assert!(machine_ticket_valid(&ticket, PATH, PASSWORD, NOW_MS));
+        assert!(machine_ticket_valid(&ticket, PATH, PASSWORD, expires - 1));
+        // Verification is `expiry * 1000 > now`, so the instant is exclusive.
+        assert!(!machine_ticket_valid(&ticket, PATH, PASSWORD, expires));
+        assert!(!machine_ticket_valid(&ticket, PATH, PASSWORD, expires + 1));
+    }
+
+    #[test]
+    fn wrong_path_is_rejected() {
+        let (ticket, _) = machine_file_ticket_mint(PASSWORD, PATH, NOW_MS);
+        assert!(!machine_ticket_valid(&ticket, "gpu:/work/b.png", PASSWORD, NOW_MS));
+        assert!(!machine_ticket_valid(&ticket, "gpu:/work/a.png ", PASSWORD, NOW_MS));
+        assert!(!machine_ticket_valid(&ticket, "", PASSWORD, NOW_MS));
+    }
+
+    #[test]
+    fn expired_ticket_is_rejected() {
+        let (ticket, expires) = machine_file_ticket_mint(PASSWORD, PATH, NOW_MS);
+        assert!(!machine_ticket_valid(&ticket, PATH, PASSWORD, expires));
+        assert!(!machine_ticket_valid(&ticket, PATH, PASSWORD, NOW_MS + 86_400_000));
+    }
+
+    #[test]
+    fn tampered_ticket_is_rejected() {
+        let (ticket, _) = machine_file_ticket_mint(PASSWORD, PATH, NOW_MS);
+        let (stamp, mac) = ticket.split_once('.').expect("minted ticket has two parts");
+
+        let mut bad_mac = mac.to_string();
+        bad_mac.pop();
+        bad_mac.push(if mac.ends_with('g') { 'h' } else { 'g' });
+        assert!(!machine_ticket_valid(&format!("{stamp}.{bad_mac}"), PATH, PASSWORD, NOW_MS));
+
+        let bumped = stamp.parse::<i64>().expect("numeric stamp") + 1;
+        assert!(!machine_ticket_valid(&format!("{bumped}.{mac}"), PATH, PASSWORD, NOW_MS));
+
+        // Password rotation revokes every outstanding ticket.
+        assert!(!machine_ticket_valid(&ticket, PATH, "rotated-secret", NOW_MS));
+    }
+
+    #[test]
+    fn malformed_ticket_is_rejected() {
+        let (ticket, _) = machine_file_ticket_mint(PASSWORD, PATH, NOW_MS);
+        let (stamp, mac) = ticket.split_once('.').expect("minted ticket has two parts");
+        let malformed = [
+            String::new(),
+            stamp.to_string(),
+            format!(".{mac}"),
+            format!("{stamp}."),
+            format!("{ticket}.extra"),
+            format!("-{stamp}.{mac}"),
+            format!(" {stamp}.{mac}"),
+            format!("1e9.{mac}"),
+            format!("{stamp}.{mac}="),
+            format!("999999999999999999999999999.{mac}"),
+        ];
+        for candidate in malformed {
+            assert!(
+                !machine_ticket_valid(&candidate, PATH, PASSWORD, NOW_MS),
+                "malformed ticket must fail: {candidate:?}"
+            );
+        }
     }
 }
