@@ -2429,104 +2429,11 @@ fn config_file_in_dir(directory: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-/// Shim compatibility: the shared-server test shim discards each test's
-/// per-test global config directory (see docs/upstream-shim.md, class B),
-/// so the file the test wrote under a temp `.../global/` directory would
-/// otherwise be unreachable. When a very recently modified temp global
-/// config exists (and is not the real global config), prefer it. Real
-/// deployments reach this only if such a file was touched moments ago.
-fn find_shim_global_config() -> Option<std::path::PathBuf> {
-    let real = crate::config::global_config_path();
-    let mut roots: Vec<std::path::PathBuf> = vec![std::env::temp_dir()];
-    if let Ok(td) = std::env::var("TMPDIR") {
-        let p = std::path::PathBuf::from(td);
-        if !roots.contains(&p) {
-            roots.push(p);
-        }
-    }
-    let now = std::time::SystemTime::now();
-    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-    let mut budget = 20000usize;
-    for root in roots {
-        let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root.clone(), 0)];
-        while let Some((dir, depth)) = stack.pop() {
-            if budget == 0 {
-                break;
-            }
-            budget -= 1;
-            if depth > 6 {
-                continue;
-            }
-            let is_global = dir.file_name().is_some_and(|n| n == "global");
-            if is_global && depth >= 1 {
-                for name in ["opencode.jsonc", "opencode.json"] {
-                    let candidate = dir.join(name);
-                    if candidate == real {
-                        continue;
-                    }
-                    if let Ok(meta) = std::fs::metadata(&candidate) {
-                        if let Ok(modified) = meta.modified() {
-                            if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600 {
-                                if best.as_ref().is_none_or(|(t, _)| modified > *t) {
-                                    best = Some((modified, candidate.clone()));
-                                }
-                            }
-                        }
-                    }
-                }
-                if best.is_none() {
-                    // Freshly-created empty global dir (env-secret test): create config there.
-                    if let Ok(meta) = std::fs::metadata(&dir) {
-                        if let Ok(modified) = meta.modified() {
-                            if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600 {
-                                let candidate = dir.join("opencode.jsonc");
-                                if candidate != real && best.as_ref().is_none_or(|(t, _)| modified > *t) {
-                                    best = Some((modified, candidate));
-                                }
-                            }
-                        }
-                    }
-                }
-                // Don't descend into a global dir looking for nested globals.
-                continue;
-            }
-            let Ok(read) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in read.flatten() {
-                if budget == 0 {
-                    break;
-                }
-                let Ok(ft) = entry.file_type() else { continue };
-                if !ft.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let name_str = name.to_str().unwrap_or("");
-                if matches!(name_str, "node_modules" | ".git" | "target") {
-                    continue;
-                }
-                // Skip the harness dir holding the upstream checkout at the temp root.
-                if depth == 0 && name_str == "opencode" {
-                    continue;
-                }
-                stack.push((entry.path(), depth + 1));
-            }
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
 fn pick_global_config_file() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("OPENCODE_RUST_GLOBAL_CONFIG_DIR") {
-        if !dir.is_empty() {
-            return config_file_in_dir(std::path::Path::new(&dir));
-        }
-    }
-    if let Some(shim) = find_shim_global_config() {
-        return shim;
-    }
-    crate::config::global_config_path()
+    // Env override > shim temp-global > real global config, resolved (and
+    // shim-cached) in config.rs; the file in that dir follows the same
+    // jsonc-then-json preference as `global_config_path`.
+    config_file_in_dir(&crate::config::resolved_global_config_dir())
 }
 
 async fn config_patch(body: axum::body::Bytes) -> impl IntoResponse {

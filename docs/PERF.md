@@ -610,3 +610,138 @@ XDG cache copy, identical method): steady idle **21,940 KiB
 (~21.4 MiB)**, flat ready -> +10 s, 415 models. Progression:
 109.3 MiB (full Value parse) -> 32.7 MiB (streaming parse) ->
 21.9 MiB (Arc interning).
+
+## `/api/info` latency re-run — 2026-12-13 16:56 UTC (release, sha `d7733553…`)
+
+Scope: refresh only the `/api/info`, n=100 sequential `curl` figure
+quoted in `README.md` (was "~4 ms avg"). Canonical harness;
+release binary rebuilt (existing binary was stale vs `src/`):
+
+```
+BENCH_PORT=15431 flock -w 1800 /tmp/opencode/cargo-bench.lock \
+  env CARGO_BUILD_JOBS=2 nice -n 10 scripts/bench-release.sh
+# Finished release profile in 1m 34s; then repeated with --skip-build
+```
+
+Host: AMD Ryzen 7 7840HS, 16 logical CPUs; load average
+2.01 / 3.98 / 4.74 at start, 3.09 / 3.57 / 4.50 before run 1,
+2.84 / 3.51 / 4.47 after run 2 — machine not quiet (Brave, other
+OpenCode servers). Warm catalog cache present (314,139 B).
+
+Raw TSV, both runs (identical binary):
+
+```tsv
+idle_rss_kb	startup_ms	model_n	model_avg_ms	model_p95_ms	model_min_ms	model_max_ms	info_n	info_avg_ms	info_p95_ms	info_min_ms	info_max_ms	binary_size_bytes	binary_sha256	binary	port	build_jobs	skip_build
+16644	63.935	100	5.904	6.994	4.912	10.069	100	5.521	6.545	4.679	7.137	11725688	d77335536745406618221392615c75e26723eca50c20d6953d6af34c3fbecba2	/home/user/projects/opencode-rust/target/release/opencode-rust	15431	2	0
+16636	63.043	100	5.970	6.897	4.916	7.664	100	5.559	6.463	4.258	7.308	11725688	d77335536745406618221392615c75e26723eca50c20d6953d6af34c3fbecba2	/home/user/projects/opencode-rust/target/release/opencode-rust	15431	2	1
+```
+
+| `/api/info`, n=100 sequential curl | Run 1 | Run 2 |
+|---|---:|---:|
+| avg | **5.521 ms** | **5.559 ms** |
+| p95 | 6.545 ms | 6.463 ms |
+| min / max | 4.679 / 7.137 ms | 4.258 / 7.308 ms |
+
+Runs agree within 0.7% on avg. Model/startup/RSS columns above are
+provenance only (pre-refresh RSS sample; not re-quoted in README).
+
+Settled-server probe (same binary, own port `15432`, throwaway
+DB/dir, killed after; port verified free): immediate n=100 curl
+avg **5.772 ms** (p95 6.769, min 4.600, max 7.371), and after +3 s
+settle avg **5.694 ms** (p95 6.456, min 4.714, max 7.352) —
+curl `%{time_connect}` avg 0.045–0.047 ms vs
+`%{time_starttransfer}` avg 5.675–5.752 ms, so the time is
+server/TTFB-side, not connect. Python `http.client` keep-alive
+n=100 after settle: avg **4.409 ms** (p95 6.076, min 3.267,
+max 6.627). `curl --version` fork proxy: 1.633 ms/run. So the
+~5.5 ms figure is not a startup-phase or curl-spawn artifact on
+this host at this time.
+
+Caveats:
+
+- **Load-contaminated absolutes.** Load average ~3 (5-min 3.5–4.7)
+  during measurement. Quiet-machine rounds recorded 0.15 ms
+  (round 4 release) and 0.561 ms (round 19-6) for the same
+  endpoint/method; the same-day README measurement recorded
+  ~4 ms Rust vs 0.62 ms authenticated TypeScript. This re-run
+  supersedes the Rust figure only (~5.5 ms); no regression claim
+  either way from load-differing runs.
+- Latencies are sequential curl `time_total` on loopback, new
+  connection + curl process per request, n=100 per run.
+- Binary sha256 `d7733553…` (11,725,688 B) rebuilt from the clean
+  tree at HEAD `a8a8651`; this section + README are the only
+  changes.
+
+Root cause (follow-up, 2026-12-13 16:59 UTC) — **not load, and not
+the `/api/info` handler** (trivial, `src/main.rs:146`; `/api/model`
+and the 404/SPA fallback measured the same ~6 ms through the same
+middleware). Same binary, same host, load average 1.6–2.2:
+
+| Condition | `/api/info` curl avg, n=100 |
+|---|---:|
+| Real global config, `TMPDIR` unset | 5.938 ms |
+| Real global config, `TMPDIR`=empty dir | **0.147 ms** |
+| `OPENCODE_RUST_GLOBAL_CONFIG_DIR=~/.config/opencode`, `TMPDIR` unset | **0.146 ms** |
+| Empty global config (earlier probe) | 0.108 ms (keep-alive 0.059 ms) |
+
+TypeScript `opencode serve` on the same host at the same time:
+0.287 ms avg (unauthenticated 401). Per-request path:
+`cors_and_site_middleware` (`src/main.rs:2256`) calls
+`config::cors_origins` on **every** request →
+`config_documents` → `resolved_global_config_dir` →
+`find_shim_global_dir` (`src/config.rs:170`), which recursively
+walks `temp_dir()` (depth ≤6, budget 20,000 dirs, skipping
+`node_modules`/`.git`/`target`) hunting the most-recently-touched
+`.../global/` shim dir. `/tmp` held 5,945 dirs at depth ≤6
+(13,078 top-level entries; `/tmp/opencode` alone 8,523) from
+parallel test/bench temp dirs. Shim search landed in `0b4e6c5`
+(round-4, 2026-12-12), wired per-request in `ac26806` (round-9);
+its cost grows with `/tmp` debris — explaining 0.15 ms (round-4)
+→ 0.561 ms (round-19-6) → ~4 ms (README) → 5.52 ms now.
+Fix direction (not applied, shim freshness is documented debt —
+`docs/r3-config-notes.md`): cache the resolution
+(`OnceLock`/TTL) or memoize `cors_origins` in `AppState`.
+`scripts/bench-release.sh` sets neither `TMPDIR` nor
+`OPENCODE_RUST_GLOBAL_CONFIG_DIR`, so the quoted 5.5 ms is a
+dirty-`/tmp` measurement.
+
+Fix applied (2026-12-13 17:06 UTC) — shim resolution cached in
+`src/config.rs` (`SHIM_GLOBAL_CACHE`, `Mutex<Option<…>>`):
+
+- Only the *walk* is cached (`find_shim_global_dir_uncached` is the
+  former body verbatim); `cors_origins` values are **not** memoized —
+  config files are still re-read per request, as before.
+- A hit requires: unchanged roots + real-global path (env inputs),
+  unchanged mtime on every temp root, and age < 1 s TTL. Upstream
+  tests create/dispose `<mkdtemp>/global` directly under a temp root,
+  which updates the root mtime, so the next test's discovery rescans
+  immediately; root mtimes are sampled before the scan so mid-scan
+  changes also rescan next call. The scan runs under the lock (one
+  walk shared by concurrent first requests).
+- `routes_misc::find_shim_global_config` (duplicate walk, config-PATCH
+  only) deleted; `pick_global_config_file` now delegates to
+  `config::resolved_global_config_dir` + `config_file_in_dir`
+  (identical jsonc-then-json preference).
+
+Verification (same dirty `/tmp`, `TMPDIR` unset throughout):
+
+| Probe | Before | After |
+|---|---|---|
+| Release `/api/info`, n=100 seq. curl (repro, pre-fix binary) | 6.428 ms (empty-`TMPDIR` control: 0.168 ms) | — |
+| Release `scripts/bench-release.sh` (canonical) | 5.521 / 5.559 ms | **0.147 ms avg** (p95 0.232, min 0.094, max 0.317); `/api/model` 0.301 ms avg (p95 0.461) |
+| Debug `/api/info`, n=100 | — | 0.476 ms (empty-`TMPDIR` control: 0.532 ms) |
+| Release keep-alive, n=300 `http.client` | 3.0 ms (earlier sha) | **0.092 ms avg** (p95 0.102; max 8.017 = first-request scan) |
+
+Release binary: 11,723,512 B, sha256 `d165efdc…`, startup 63.549 ms
+(bench poll), pre-refresh idle RSS 16,736 KiB.
+
+Freshness (live probe, debug server started *before* the shim dir
+existed): creating `/tmp/shimcase-15442/global/opencode.json` with
+`experimental.env_secrets:true` + `cors:["https://shim.example"]`
+made the very next `GET /api/experimental/flag` report
+`env_secrets:true` and `GET /api/info` with that `Origin` return the
+matching `Access-Control-Allow-Origin`; removing the dir restored
+`env_secrets:false` on the next request. Tests: new `shim_global`
+unit tests (cache-hit predicate + uncached scan), `config::` 70,
+`official_config` 18, upstream runners `config` 9/9 + `env-secret`
+1/1 (upstream-a), `flag` 5/5 (upstream-b) — all green.
