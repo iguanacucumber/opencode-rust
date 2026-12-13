@@ -2251,11 +2251,10 @@ async fn cors_and_site_middleware(
     }
     let is_preflight =
         req.method() == axum::http::Method::OPTIONS && origin.is_some() && req.headers().contains_key("access-control-request-method");
-    if is_preflight {
+    if is_preflight && let Some(o) = origin.clone() {
         // Upstream Effect CORS answers every preflight 204: ACAO only
         // for allowed origins, allow-headers echoes the requested
         // headers (also for disallowed origins).
-        let o = origin.clone().unwrap();
         let mut builder = axum::response::Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header("access-control-allow-methods", "GET, HEAD, PUT, PATCH, POST, DELETE")
@@ -2335,6 +2334,229 @@ async fn cors_and_site_middleware(
         }
     }
     resp
+}
+
+/// Query keys whose values are credentials and must never reach a log
+/// line (upstream `defect-response.test.ts` leg 3: `ticket`/`auth_token`
+/// in the captured route log become `REDACTED`).
+const DEFECT_SENSITIVE_QUERY_KEYS: [&str; 11] = [
+    "ticket",
+    "auth_token",
+    "authorization",
+    "token",
+    "access_token",
+    "refresh_token",
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "signature",
+];
+
+/// `"<METHOD> <path>?<query>"` for defect logging: sensitive query
+/// values replaced with `REDACTED`, everything else verbatim, capped
+/// at 512 chars on a char boundary. The concrete path (session ids
+/// etc.) is kept: those ids are already log annotations everywhere;
+/// the upstream leak class is credential query values, not ids.
+fn defect_redacted_route(method: &axum::http::Method, uri: &axum::http::Uri) -> String {
+    let target = raw_target_text(uri);
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let mut out = format!("{method} {path}");
+    if let Some(q) = query {
+        out.push('?');
+        for (i, pair) in q.split('&').enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            match pair.split_once('=') {
+                Some((k, _v)) if DEFECT_SENSITIVE_QUERY_KEYS.contains(&k.to_ascii_lowercase().as_str()) => {
+                    out.push_str(k);
+                    out.push_str("=REDACTED");
+                }
+                Some((k, v)) => {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(v);
+                }
+                None => out.push_str(pair),
+            }
+        }
+    }
+    if out.chars().count() > 512 {
+        out = out.chars().take(512).collect();
+        out.push_str("...");
+    }
+    out
+}
+
+/// Generic upstream defect body (`middleware/defect-response.ts`):
+/// exactly `{_tag:"UnknownError", message:<generic>, ref}`.
+fn defect_unknown_error_response(ref_id: &str) -> axum::response::Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(crate::types::err_body(
+            "UnknownError",
+            "Server failed to handle the request. Check server logs for details.",
+            vec![("ref", json!(ref_id))],
+        )),
+    )
+        .into_response()
+}
+
+/// Poll `fut` under `catch_unwind`, returning the minted `err_` ref on
+/// panic. The panic payload is deliberately dropped unlogged: it can
+/// embed request data, and upstream's contract is a redacted cause.
+/// NOTE: release builds set `panic = "abort"` (`Cargo.toml`), where a
+/// panic aborts the process before this can catch it; the guard is
+/// effective in dev/test (unwind) builds only. See `docs/r33-defect.md`.
+async fn catch_defect<F>(fut: F) -> Result<axum::response::Response, String>
+where
+    F: std::future::Future<Output = axum::response::Response>,
+{
+    use futures_util::FutureExt as _;
+    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(resp) => Ok(resp),
+        Err(_) => Err(crate::types::error_ref()),
+    }
+}
+
+/// Replace upstream's target case — Effect's empty 500 body — with the
+/// generic `UnknownError` defect shape. Candidates: `content-length: 0`
+/// or no content-length header (the bare
+/// `StatusCode::INTERNAL_SERVER_ERROR.into_response()` /
+/// `(500, Vec::new())` fallbacks; mapped JSON 500s are buffered and
+/// reconstructed byte-identical when non-empty). 500s advertising a
+/// non-zero length and all non-500s pass through untouched.
+/// Effective in release too.
+async fn rewrite_empty_500(resp: axum::response::Response, route: &str) -> axum::response::Response {
+    if resp.status() != StatusCode::INTERNAL_SERVER_ERROR {
+        return resp;
+    }
+    let len0 = resp.headers().get(axum::http::header::CONTENT_LENGTH).is_some_and(|v| v == "0");
+    // axum stamps no content-length at middleware stage, so unknown
+    // length covers the bare builder-failure 500s (and mapped JSON
+    // 500s, buffered below and reconstructed when non-empty).
+    let unknown_len = !resp.headers().contains_key(axum::http::header::CONTENT_LENGTH);
+    if !len0 && !unknown_len {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    match axum::body::to_bytes(body, 1024 * 1024).await {
+        Ok(bytes) if bytes.is_empty() => {
+            let ref_id = crate::types::error_ref();
+            tracing::error!("ref" = %ref_id, route = %route, "request failed");
+            defect_unknown_error_response(&ref_id)
+        }
+        Ok(bytes) => axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
+        Err(_) => {
+            // >1MiB body with no advertised length: no in-tree
+            // handler produces one; fail closed to the defect shape
+            // rather than forward a partial/streamed 500.
+            let ref_id = crate::types::error_ref();
+            tracing::error!("ref" = %ref_id, route = %route, "request failed");
+            defect_unknown_error_response(&ref_id)
+        }
+    }
+}
+
+/// Outermost defect layer (upstream `middleware/defect-response.ts`
+/// analogue), registered after `cors_and_site_middleware` so it wraps
+/// it and every handler: caught panics and empty 500s become the
+/// generic `UnknownError` body, logged as `request failed` with the
+/// `ref` plus the redacted route — never the panic payload, request
+/// body, or query credentials. Handlers' own mapped errors are
+/// already systematic and pass through untouched.
+async fn defect_response_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let route = defect_redacted_route(req.method(), req.uri());
+    let resp = match catch_defect(next.run(req)).await {
+        Ok(resp) => resp,
+        Err(ref_id) => {
+            tracing::error!("ref" = %ref_id, route = %route, "request failed");
+            return defect_unknown_error_response(&ref_id);
+        }
+    };
+    rewrite_empty_500(resp, &route).await
+}
+
+#[cfg(test)]
+mod defect_middleware_tests {
+    use super::*;
+
+    fn ref_shape_ok(r: &str) -> bool {
+        r.strip_prefix("err_")
+            .is_some_and(|h| h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    }
+
+    #[test]
+    fn redacted_route_scrubs_credential_query_values() {
+        let uri: axum::http::Uri = "/api/session/ses_1?ticket=s3cret-t&auth_token=abc&foo=bar&TOKEN=q&bare"
+            .parse()
+            .unwrap();
+        let out = defect_redacted_route(&axum::http::Method::GET, &uri);
+        assert_eq!(
+            out,
+            "GET /api/session/ses_1?ticket=REDACTED&auth_token=REDACTED&foo=bar&TOKEN=REDACTED&bare"
+        );
+        let bare_uri: axum::http::Uri = "/api/info".parse().unwrap();
+        assert_eq!(defect_redacted_route(&axum::http::Method::GET, &bare_uri), "GET /api/info");
+    }
+
+    #[tokio::test]
+    async fn caught_panic_becomes_generic_unknown_error() {
+        async fn boom() -> axum::response::Response {
+            panic!("hunter2-secret-payload");
+        }
+        let ref_id = catch_defect(boom()).await.expect_err("panic must be caught");
+        assert!(ref_shape_ok(&ref_id), "ref shape: {ref_id}");
+        assert!(!ref_id.contains("hunter2"));
+        let resp = defect_unknown_error_response(&ref_id);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["_tag"], "UnknownError");
+        assert_eq!(
+            body["message"],
+            "Server failed to handle the request. Check server logs for details."
+        );
+        assert_eq!(body["ref"], ref_id);
+        assert!(!String::from_utf8_lossy(&bytes).contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn empty_500_rewritten_mapped_500_and_ok_preserved() {
+        // Bare empty 500 via (status, empty vec): content-length 0.
+        let resp = rewrite_empty_500((StatusCode::INTERNAL_SERVER_ERROR, Vec::<u8>::new()).into_response(), "GET /x").await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["_tag"], "UnknownError");
+        assert!(ref_shape_ok(body["ref"].as_str().unwrap()), "ref: {body}");
+
+        // Bare 500 via StatusCode alone: no length/content-type headers.
+        let resp = rewrite_empty_500(StatusCode::INTERNAL_SERVER_ERROR.into_response(), "GET /x").await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["_tag"], "UnknownError");
+
+        // Mapped storage 500 keeps its body byte-for-byte semantically.
+        let mapped = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(crate::types::db_error_body("database or disk is full")),
+        )
+            .into_response();
+        let resp = rewrite_empty_500(mapped, "GET /x").await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["message"], "Storage is full");
+
+        // Non-500 untouched.
+        let ok = (StatusCode::OK, Json(json!({"a": 1}))).into_response();
+        let resp = rewrite_empty_500(ok, "GET /x").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
 }
 
 #[tokio::main]
@@ -2564,7 +2786,8 @@ async fn main() -> anyhow::Result<()> {
         .merge(routes_misc::router())
         .fallback(fallback)
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, cors_and_site_middleware));
+        .layer(axum::middleware::from_fn_with_state(state, cors_and_site_middleware))
+        .layer(axum::middleware::from_fn(defect_response_middleware));
 
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
     tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());

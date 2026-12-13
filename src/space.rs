@@ -44,6 +44,13 @@ pub const MAX_CHANGES_PER_WRITE: usize = 1024;
 pub const MAX_SPACES_PER_REQUEST: usize = 100;
 /// Shared row budget for one sync request / subscribe catch-up batch.
 pub const SYNC_ROW_BUDGET: usize = 500;
+/// Tombstones a space keeps once its purge check runs (upstream
+/// `SpaceRows.TombstoneLimit`).
+pub const TOMBSTONE_LIMIT: usize = 10_000;
+/// Tombstone-creating deletes in a space between two purge checks
+/// (upstream `SpaceStore.PurgeInterval`); a space with no check yet
+/// this process is checked on its next tombstone-creating delete.
+pub const PURGE_INTERVAL: usize = 64;
 /// Error string for subscribe/unsubscribe on an unknown stream.
 pub const STREAM_NOT_FOUND: &str = "stream_not_found";
 
@@ -158,6 +165,15 @@ struct SpaceState {
     dead: BTreeMap<String, u64>,
     /// Keys in first-appearance order for this space.
     order: Vec<String>,
+    /// Highest purged tombstone revision (upstream `SpaceRows.floor`):
+    /// a delta needs a cursor at or above it. Persisted; 0 before any
+    /// purge.
+    floor: u64,
+    /// Tombstone-creating deletes since this space's last purge
+    /// check; `None` until the first check this process, so a
+    /// restarted store checks on its next tombstone-creating delete
+    /// (upstream's per-process deletes map). Never persisted.
+    deletes_since_check: Option<usize>,
 }
 
 struct Attached {
@@ -449,6 +465,24 @@ impl SpaceStore {
             }
         }
 
+        // Purge checks (upstream `tombstoned`), after the commit and
+        // before delivery: group this batch's tombstone-creating
+        // writes per space, so a purge that raises a floor is in
+        // effect before any reader observes this batch.
+        let mut tombstone_counts: HashMap<String, usize> = HashMap::new();
+        for w in &written {
+            if w.value.is_none() {
+                *tombstone_counts.entry(w.space.clone()).or_default() += 1;
+            }
+        }
+        for space in &space_order {
+            if let Some(count) = tombstone_counts.get(space) {
+                if let Some(st) = inner.spaces.get_mut(space) {
+                    tombstone_check(st, *count);
+                }
+            }
+        }
+
         let spaces: Vec<Value> = space_order
             .iter()
             .map(|s| {
@@ -532,7 +566,8 @@ impl SpaceStore {
     /// each space's coalesced catch-up since its cursor as
     /// `experimental.space.updated`/`deleted` frames, or one
     /// `experimental.space.resync` frame when the cursor is unusable
-    /// or the row does not fit the shared 500-row budget. Sets each
+    /// or below the space's floor, or the row does not fit the
+    /// shared 500-row budget. Sets each
     /// space's covered revision so later writes stream live.
     /// Re-subscribing a space replaces its covered revision. A
     /// stream whose receiver was dropped (client gone) fails with
@@ -567,8 +602,9 @@ impl SpaceStore {
         for req in spaces {
             let state = inner.spaces.get(&req.space);
             let head_now = state.map_or(0, |s| s.head);
+            let floor_now = state.map_or(0, |s| s.floor);
             let since = match parse_cursor(&req.cursor, &epoch) {
-                Some(Parsed::Delta(since)) if since <= head_now => Some(since),
+                Some(Parsed::Delta(since)) if since <= head_now && since >= floor_now => Some(since),
                 _ => None,
             };
             match since {
@@ -675,7 +711,7 @@ fn persist_inner(inner: &Inner) {
         let dead = serde_json::Value::Object(st.dead.iter().map(|(k, r)| (k.clone(), json!(r))).collect());
         spaces.insert(
             name.clone(),
-            json!({"head": st.head, "live": live, "dead": dead, "order": st.order}),
+            json!({"head": st.head, "live": live, "dead": dead, "order": st.order, "floor": st.floor}),
         );
     }
     let doc = json!({"version": 1, "epoch": inner.epoch, "spaces": spaces});
@@ -711,6 +747,9 @@ fn load_persisted(path: &Path) -> Option<(String, BTreeMap<String, SpaceState>)>
             live: BTreeMap::new(),
             dead: BTreeMap::new(),
             order: Vec::new(),
+            // Sidecars written before floors existed load as 0.
+            floor: sv["floor"].as_u64().unwrap_or(0),
+            deletes_since_check: None,
         };
         for (key, ev) in sv["live"].as_object()? {
             st.live
@@ -964,6 +1003,38 @@ fn delta_page(epoch: &str, space: &str, state: &SpaceState, since: u64, limit: u
     }
 }
 
+/// Purge the space's oldest tombstones past [`TOMBSTONE_LIMIT`] and
+/// raise its floor to the highest one purged (upstream
+/// `SpaceRows.purge`). The newest tombstones stay, so the space's
+/// highest revision does not move.
+fn purge_tombstones(state: &mut SpaceState) {
+    let stored = state.dead.len();
+    if stored <= TOMBSTONE_LIMIT {
+        return;
+    }
+    let mut revisions: Vec<u64> = state.dead.values().copied().collect();
+    revisions.sort_unstable();
+    let purged = revisions[stored - TOMBSTONE_LIMIT - 1];
+    state.dead.retain(|_, rev| *rev > purged);
+    state.floor = state.floor.max(purged);
+}
+
+/// One purge check for `count` tombstone-creating deletes in a
+/// space (upstream `tombstoned`): the first check this process
+/// runs on the next such delete, then one per [`PURGE_INTERVAL`].
+fn tombstone_check(state: &mut SpaceState, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let since = state.deletes_since_check.unwrap_or(PURGE_INTERVAL - 1) + count;
+    if since < PURGE_INTERVAL {
+        state.deletes_since_check = Some(since);
+        return;
+    }
+    purge_tombstones(state);
+    state.deletes_since_check = Some(0);
+}
+
 fn build_page(epoch: &str, space: &str, state: Option<&SpaceState>, cursor: Option<&str>, limit: usize) -> SpacePage {
     let empty = SpaceState::default();
     let state = state.unwrap_or(&empty);
@@ -972,7 +1043,10 @@ fn build_page(epoch: &str, space: &str, state: Option<&SpaceState>, cursor: Opti
         Some(Parsed::Continuation { since, head }) if since <= head && since <= head_now => {
             snapshot_page(epoch, space, state, since, head.min(head_now), head_now, limit, true)
         }
-        Some(Parsed::Delta(since)) if since <= head_now => delta_page(epoch, space, state, since, limit),
+        // A delta cursor below the floor can no longer report every
+        // deletion after it (the oldest were purged), so it falls
+        // through to the snapshot arm like any unusable cursor.
+        Some(Parsed::Delta(since)) if since <= head_now && since >= state.floor => delta_page(epoch, space, state, since, limit),
         _ => snapshot_page(epoch, space, state, 0, head_now, head_now, limit, false),
     }
 }

@@ -210,7 +210,7 @@ Rust ported suites at `fce2b00`: **244 active tests pass / 14 pending**
 (100.0%), routes 212/212 (`docs/route-coverage.md`). Round 19 adds three
 active auth regressions in `tests/official_experimental.rs` (machine
 file-ticket mint auth, session-cookie HMAC auth, credential activation
-scope), taking the current total to **320 active / 10 pending**.
+scope), taking the current total to **322 active / 10 pending**.
 
 Key unlocks in this window: generic OpenAI-compatible config providers
 (`src/providers/config_provider.rs`), push device/bell validation,
@@ -264,7 +264,7 @@ Provenance: the persisted runner summaries
 classification is not recounted here: bun-assisted intercepts stay
 operational, not strict Rust evidence.
 
-Rust ported suites: **320 active / 10 pending**, up from 244 at
+Rust ported suites: **322 active / 10 pending**, up from 244 at
 `fce2b00`; the three additions are round-19 auth regressions in
 `tests/official_experimental.rs` (machine file-ticket mint auth,
 session-cookie HMAC auth, credential activation scope). Routes remain
@@ -273,7 +273,7 @@ session-cookie HMAC auth, credential activation scope). Routes remain
 ## Round 21-22 update (2026-12-13)
 
 C runner gains `provider` (shim §6 pending-plugin registry) and
-`rpc-handler-errors` (captured RPC registry): **28/28 across 12 files**. Ported suites reach **320 active /
+`rpc-handler-errors` (captured RPC registry): **28/28 across 12 files**. Ported suites reach **322 active /
 11 pending** (events 53, permissions 8, session-stream 7; flips:
 generate-text hermetic, voice invalid + WebRTC-fake-Go,
 voice grok mint via fake xAI, artifact disabled-leg, video

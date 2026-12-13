@@ -12241,16 +12241,74 @@ async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::bod
 
 async fn browser_tunnel(req: axum::extract::Request) -> impl IntoResponse {
     use axum::extract::FromRequestParts;
-    // Pre-upgrade ticket gate: upstream checks origin/WS/ticket and
-    // atomically consumes the attachment ticket before upgrading
-    // (handlers/experimental/browser-tunnel.ts:152-217). Rust has no
-    // browser plugin host, ticket issuer, or attachment registry, so
-    // no presented ticket can validate (upstream consume-miss = bare
-    // 403, `:191-193`) and the 101 echo stub below stays unreachable
-    // until a gateway lands. See `tunnel_ws::browser_tunnel_gate`.
+    // Pre-upgrade ticket gateway (docs/r23-browser-tunnel.md §6
+    // steps 4-5): upstream validates origin/WS/ticket shape and
+    // atomically consumes the attachment-bound ticket before
+    // upgrading (handlers/experimental/browser-tunnel.ts:152-217;
+    // gateway core/src/experimental/browser-tunnel.ts:80-133, 30s
+    // TTL). Rust has no browser plugin host, so tickets are minted
+    // only via the crate-internal `tunnel_ws::mint_browser_ticket`
+    // (future plugin RPC `tunnel.ticket` wiring; no HTTP mint route
+    // exists upstream either) — black-box presentations therefore
+    // still consume-miss to 403, while a minted ticket upgrades to
+    // the local StreamMux echo session (`tunnel_ws::browser_tunnel_ws`,
+    // no egress TCP connect until the §6.6 egress step). The
+    // origin check (`:153`) awaits the CORS config and stays
+    // unwired. Refusals keep the existing shapes: missing/empty
+    // ticket `401` without credentials (auth-middleware shape) /
+    // `403` with, unknown/expired/reused/binding-mismatched ticket
+    // `403`. A `?ticket=` presentation and a non-WS request never
+    // reach the store, so neither burns a ticket (upstream consumes
+    // only after the `:157-181` pre-checks).
     let has_credentials = header_str(req.headers(), "authorization").is_some();
     let ticket = header_str(req.headers(), "x-opencode-browser-ticket");
-    match crate::tunnel_ws::browser_tunnel_gate(ticket.as_deref(), has_credentials) {
+    let query_owned = req.uri().query().unwrap_or("").to_owned();
+    let pairs = crate::parse_raw_query(&query_owned);
+    let query_ticket = pairs.iter().any(|(key, _)| key == "ticket");
+    // Header values trim (upstream handler `:166,171-175`); the
+    // session/connection/protocol headers fall back to query params
+    // (`:171-176`) and `location[directory]` binds the location
+    // (`:183-190` against `sameLocation`, core `:49-51` — directory
+    // only here, no workspaceID in this slice).
+    let session_id = header_str(req.headers(), "x-opencode-browser-session")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| crate::query_one(&pairs, "sessionID").filter(|value| !value.is_empty()));
+    let connection_id = header_str(req.headers(), "x-opencode-browser-connection")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| crate::query_one(&pairs, "connectionID").filter(|value| !value.is_empty()));
+    let protocol = header_str(req.headers(), "x-opencode-browser-protocol")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or_else(|| crate::query_one(&pairs, "protocol").filter(|value| !value.is_empty()))
+        .and_then(|value| value.parse::<u32>().ok());
+    let location_directory = crate::query_one(&pairs, "location[directory]").filter(|value| !value.is_empty());
+    let is_ws_upgrade = req
+        .headers()
+        .get("connection")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case("upgrade")))
+        && req
+            .headers()
+            .get("upgrade")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("websocket"));
+    let ticket_valid = !query_ticket
+        && is_ws_upgrade
+        && crate::tunnel_ws::browser_ticket_present(ticket.as_deref())
+        && crate::tunnel_ws::browser_ticket_store()
+            .consume(
+                ticket.as_deref().unwrap_or("").trim(),
+                &crate::tunnel_ws::BrowserTicketConsume {
+                    session_id: session_id.as_deref(),
+                    connection_id: connection_id.as_deref(),
+                    location_directory: location_directory.as_deref(),
+                    protocol,
+                },
+            )
+            .is_some();
+    match crate::tunnel_ws::browser_tunnel_gate(ticket.as_deref(), has_credentials, ticket_valid) {
         crate::tunnel_ws::BrowserTunnelGate::Unauthorized => err_status(
             StatusCode::UNAUTHORIZED,
             crate::types::err_body("UnauthorizedError", "Authentication required", Vec::new()),
@@ -12262,7 +12320,6 @@ async fn browser_tunnel(req: axum::extract::Request) -> impl IntoResponse {
         )
         .into_response(),
         crate::tunnel_ws::BrowserTunnelGate::Upgrade => {
-            // Unreachable today; kept for the future gateway.
             let (mut parts, _body) = req.into_parts();
             match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
                 Ok(ws) => ws.on_upgrade(|socket| crate::tunnel_ws::browser_tunnel_ws(socket)).into_response(),

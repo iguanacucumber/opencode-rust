@@ -2398,9 +2398,11 @@ fn space_sync_all_pages(server: &Server, cursor: Option<&str>) -> Vec<ParsedSpac
 /// direct `SpaceRows.remove/purge/floor` on the raw DB,
 /// `recordedSql` statement-count assertions, `hold()`/`Deferred`
 /// gates straddling commit/delivery/subscribe, lock-ordering under
-/// Fiber concurrency, and purge-cadence raw tombstone counts —
-/// Rust `src/space.rs` has no floor/purge equivalent (tombstones
-/// are never purged). Per r24 §2 this flip replaces the old
+/// Fiber concurrency, and purge-cadence raw tombstone counts. The
+/// purge/floor wire outcome itself (below-floor sync snapshots,
+/// at/above-floor deltas) is covered by `space_purge_floor_wire_leg`
+/// below via the automatic `TombstoneLimit` purge on the write
+/// path. Per r24 §2 this flip replaces the old
 /// `space_store_ignored` LayerNode panic body with this active wire
 /// test (the `workerd_profile_ignored` pattern) and keeps that
 /// excluded-cases note here, rather than splitting off a renamed
@@ -2606,6 +2608,430 @@ fn space_store_paged_sync_wire_leg() {
             page.cursor
         );
     }
+}
+
+/// B: purge/floor wire leg — upstream `space-store.test.ts:281-317`
+/// ("a cursor below the space's floor gets a snapshot and one at or
+/// above it a delta, after a restart too"), `:319-355` ("a delta
+/// page whose deletions were purged meanwhile comes back as a
+/// snapshot"), and the `:914-973` cadence case's first-delete-after-
+/// restart outcome. Upstream stages these with raw
+/// `SpaceRows.remove`/`purge(db, space, 2)` on the database, which
+/// has no HTTP surface; the wire-reachable trigger is the same
+/// purge the store runs itself on the write path
+/// (`space-store.ts` `tombstoned`: `TombstoneLimit = 10_000`
+/// tombstones kept, checked on the first tombstone-creating delete
+/// after a start and then every `PurgeInterval = 64` such deletes;
+/// `core/space.ts` `purge` deletes the oldest excess tombstones
+/// and raises the space's floor to the highest purged revision).
+/// Staging is therefore scaled to that limit, in 1000-change write
+/// batches (each batch's deletes trip a check), and every expected
+/// revision below is derived from that arithmetic. Wire semantics
+/// under test: a delta cursor **below** the floor can no longer
+/// report every deletion after it, so sync returns a snapshot
+/// (live rows only, no `deleted`); a cursor **at or above** the
+/// floor still gets the delta, its `deleted` naming only the
+/// tombstones still retained after the cursor; subscribe below
+/// the floor gets `experimental.space.resync`
+/// (`space-store.test.ts:597-660`'s purged-space leg, minus its
+/// `recordedSql` counts). Deliberately excluded (stay STRUCTURAL):
+/// the raw `purge(db, space, 2)` staging itself, `recordedSql`
+/// statement counts, `hold()`/`Deferred` gates, and `:914-973`'s
+/// raw tombstone-count/floor reads (only the restart first-delete
+/// purge outcome is ported, as a floor advance).
+#[test]
+fn space_purge_floor_wire_leg() {
+    let mut server = start_server();
+
+    // --- Below/at/above the floor (`:281-317`, scaled) -------------
+    // `d` survives; `t0..t10999` are set (revisions 2..=11001) and
+    // then deleted in batches of 1000 (tombstone revisions
+    // 11002..=22001). Each delete batch trips a purge check;
+    // checks at 1000..=10000 tombstones purge nothing, and the
+    // eleventh batch (11000 tombstones) purges the oldest 1000
+    // (`t0..t999`, revisions 11002..=12001), raising the floor to
+    // 12001 and keeping the newest 10000 tombstones.
+    let body = space_write_ok(
+        &server,
+        "{\"changes\":[{\"space\":\"big\",\"key\":\"d\",\"value\":\"d\"}]}",
+        "space purge survivor write",
+    );
+    assert_eq!(json_i64_after(&body, "\"revision\":"), 1, "space purge survivor revision: {body}");
+    let seed_cursor = json_string_after(&body, "\"cursor\":\"");
+    let epoch = seed_cursor.rsplit_once('.').expect("seed cursor shape").0.to_string();
+    for start in (0..11_000).step_by(1000) {
+        let changes: Vec<String> = (start..start + 1000)
+            .map(|i| format!("{{\"space\":\"big\",\"key\":\"t{i}\",\"value\":\"{i}\"}}"))
+            .collect();
+        let body = space_write_ok(
+            &server,
+            &format!("{{\"changes\":[{}]}}", changes.join(",")),
+            "space purge seed write",
+        );
+        assert_eq!(
+            json_i64_after(&body, "\"revision\":"),
+            1 + start + 1000,
+            "space purge seed batch at {start}: {body}"
+        );
+    }
+    for start in (0..11_000).step_by(1000) {
+        let changes: Vec<String> = (start..start + 1000)
+            .map(|i| format!("{{\"space\":\"big\",\"key\":\"t{i}\",\"value\":null}}"))
+            .collect();
+        let body = space_write_ok(
+            &server,
+            &format!("{{\"changes\":[{}]}}", changes.join(",")),
+            "space purge delete write",
+        );
+        assert_eq!(
+            json_i64_after(&body, "\"revision\":"),
+            12_001 + start,
+            "space purge delete batch at {start}: {body}"
+        );
+    }
+    // Floor is now 12001, head 22001.
+    let floor = 12_001;
+
+    // Below the floor: a snapshot (upstream sync at `.4`).
+    let below_body = space_sync_raw(&server, Some(&format!("{epoch}.{}", floor - 1)));
+    let below = parse_space_page(&below_body);
+    assert_eq!(below.kind, "snapshot", "space purge below-floor kind");
+    assert_eq!(below.revision, 22_001, "space purge below-floor revision");
+    assert_eq!(below.cursor, format!("{epoch}.22001"), "space purge below-floor cursor");
+    assert_eq!(below.next, None, "space purge below-floor has no next");
+    assert_eq!(
+        below.entries,
+        vec![("d".to_string(), "d".to_string())],
+        "space purge below-floor entries (live rows only)"
+    );
+    assert!(below.deleted.is_empty(), "space purge below-floor deleted");
+    assert!(
+        !below_body.contains("\"deleted\""),
+        "space purge below-floor snapshot has no deleted field"
+    );
+    // A stale follower holding every key converges via the snapshot.
+    let mut stale = SpacePageFollower::new();
+    stale.state.insert("d".to_string(), "d".to_string());
+    stale.state.insert("stale".to_string(), "x".to_string());
+    for i in 0..11_000 {
+        stale.state.insert(format!("t{i}"), i.to_string());
+    }
+    stale.apply(&below);
+    assert_eq!(
+        stale.state,
+        std::collections::BTreeMap::from([("d".to_string(), "d".to_string())]),
+        "space purge below-floor snapshot drops held stale keys"
+    );
+
+    // At the floor: a delta naming only retained tombstones
+    // (upstream sync at `.5` -> `deleted:["b","c"]`).
+    let at_body = space_sync_raw(&server, Some(&format!("{epoch}.{floor}")));
+    let at = parse_space_page(&at_body);
+    assert_eq!(at.kind, "delta", "space purge at-floor kind");
+    assert_eq!(at.revision, floor + 500, "space purge at-floor revision");
+    assert_eq!(at.cursor, format!("{epoch}.{}", floor + 500), "space purge at-floor cursor");
+    assert_eq!(
+        at.next.as_deref(),
+        Some(format!("{epoch}.{}", floor + 500).as_str()),
+        "space purge at-floor next"
+    );
+    assert!(at.entries.is_empty(), "space purge at-floor entries");
+    let expected_at: Vec<String> = (1000..1500).map(|i| format!("t{i}")).collect();
+    assert_eq!(at.deleted, expected_at, "space purge at-floor deleted (retained tombstones)");
+
+    // Above the floor: same delta shape, shifted by one revision
+    // (upstream sync at `.6` -> `deleted:["c"]`).
+    let above = parse_space_page(&space_sync_raw(&server, Some(&format!("{epoch}.{}", floor + 1))));
+    assert_eq!(above.kind, "delta", "space purge above-floor kind");
+    assert_eq!(above.revision, floor + 501, "space purge above-floor revision");
+    let expected_above: Vec<String> = (1001..1501).map(|i| format!("t{i}")).collect();
+    assert_eq!(above.deleted, expected_above, "space purge above-floor deleted");
+
+    // --- After a restart too (`:281-317` boots again) --------------
+    server.restart();
+    let below = parse_space_page(&space_sync_raw(&server, Some(&format!("{epoch}.{}", floor - 1))));
+    assert_eq!(below.epoch, epoch, "space purge epoch survives restart");
+    assert_eq!(below.kind, "snapshot", "space purge below-floor kind after restart");
+    assert_eq!(below.revision, 22_001, "space purge below-floor revision after restart");
+    assert_eq!(
+        below.entries,
+        vec![("d".to_string(), "d".to_string())],
+        "space purge below-floor entries after restart"
+    );
+    let at = parse_space_page(&space_sync_raw(&server, Some(&format!("{epoch}.{floor}"))));
+    assert_eq!(at.kind, "delta", "space purge at-floor kind after restart");
+    assert_eq!(at.deleted, expected_at, "space purge at-floor deleted after restart");
+
+    // --- First delete after a restart purges again (`:914-973`) ----
+    // A restarted store checks on its first tombstone-creating
+    // delete: one more live key (`post`, revision 22002) deleted
+    // (22003) makes 10001 tombstones, so the oldest retained one
+    // (`t1000`, revision 12002) is purged and the floor advances
+    // to 12002.
+    let body = space_write_ok(
+        &server,
+        "{\"changes\":[{\"space\":\"big\",\"key\":\"post\",\"value\":\"p\"}]}",
+        "space purge post-restart set",
+    );
+    assert_eq!(
+        json_i64_after(&body, "\"revision\":"),
+        22_002,
+        "space purge post set revision: {body}"
+    );
+    let body = space_write_ok(
+        &server,
+        "{\"changes\":[{\"space\":\"big\",\"key\":\"post\",\"value\":null}]}",
+        "space purge post-restart delete",
+    );
+    assert_eq!(
+        json_i64_after(&body, "\"revision\":"),
+        22_003,
+        "space purge post delete revision: {body}"
+    );
+    let new_floor = floor + 1;
+    let below = parse_space_page(&space_sync_raw(&server, Some(&format!("{epoch}.{floor}"))));
+    assert_eq!(below.kind, "snapshot", "space purge old floor is below the new floor");
+    assert_eq!(below.revision, 22_003, "space purge new below-floor revision");
+    assert_eq!(
+        below.entries,
+        vec![("d".to_string(), "d".to_string())],
+        "space purge new below-floor entries"
+    );
+
+    // From the new floor, syncAll is 20 delta pages naming every
+    // retained tombstone in revision order, and a follower that
+    // held the state at the floor converges to the survivor. (Local
+    // follow-`next` loop: the shared `space_sync_all_pages` guard
+    // allows only 10 pages, and 10000 retained tombstones page at
+    // 500 rows each.)
+    let mut delta_pages = Vec::new();
+    let mut cursor = Some(format!("{epoch}.{new_floor}"));
+    loop {
+        let page = parse_space_page(&space_sync_raw(&server, cursor.as_deref()));
+        cursor = page.next.clone();
+        delta_pages.push(page);
+        assert!(delta_pages.len() <= 25, "space purge delta runaway cursor chain");
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(delta_pages.len(), 20, "space purge delta page count from floor");
+    assert!(
+        delta_pages.iter().all(|page| page.kind == "delta"),
+        "space purge delta pages from floor are all deltas"
+    );
+    assert!(
+        delta_pages.iter().all(|page| page.entries.is_empty()),
+        "space purge delta pages from floor have no entries"
+    );
+    let mut all_deleted: Vec<String> = Vec::new();
+    for page in &delta_pages {
+        all_deleted.extend(page.deleted.iter().cloned());
+    }
+    let expected_deleted: Vec<String> = (1001..11_000)
+        .map(|i| format!("t{i}"))
+        .chain(std::iter::once("post".to_string()))
+        .collect();
+    assert_eq!(all_deleted, expected_deleted, "space purge delta deletions from floor");
+    assert_eq!(delta_pages[19].revision, 22_003, "space purge last delta revision");
+    assert_eq!(delta_pages[19].next, None, "space purge last delta has no next");
+    let mut held = SpacePageFollower::new();
+    held.state.insert("d".to_string(), "d".to_string());
+    for i in 1001..11_000 {
+        held.state.insert(format!("t{i}"), i.to_string());
+    }
+    for page in &delta_pages {
+        held.apply(page);
+    }
+    assert_eq!(
+        held.state,
+        std::collections::BTreeMap::from([("d".to_string(), "d".to_string())]),
+        "space purge delta from floor converges to survivor"
+    );
+
+    // Subscribe below the floor resyncs instead of replaying the
+    // purged deletions (`:597-660` purged-space leg).
+    let mut reader = SseClient::connect(server.port, "/api/event?types=session.created", Some(AUTH));
+    assert_eq!(reader.status(), 200, "space purge subscribe SSE status");
+    let connected = reader.next_event();
+    let stream = json_string_after(&connected, "\"stream\":\"");
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/space/subscribe",
+        Some(&format!(
+            "{{\"stream\":\"{stream}\",\"spaces\":[{{\"space\":\"big\",\"cursor\":\"{epoch}.{floor}\"}}]}}"
+        )),
+        Some(AUTH),
+    );
+    assert_eq!(status, 204, "space purge subscribe below floor body: {body}");
+    let resync = reader.next_event();
+    assert_contains(
+        &resync,
+        "\"type\":\"experimental.space.resync\"",
+        "space purge subscribe resync type",
+    );
+    assert_contains(&resync, "\"space\":\"big\"", "space purge subscribe resync space");
+    drop(reader);
+
+    // --- Delta page purged meanwhile (`:319-355`, scaled) ----------
+    // On the fresh `app` space: the client holds `k0..k9` (revision
+    // 10), 500 new keys and two tombstones follow, and the first
+    // delta page from `.10` is the 500 new keys. Deleting `k2` and
+    // then creating+deleting 9998 filler keys trips the automatic
+    // purge on the last delete batch: 10001 tombstones purge the
+    // oldest one (`k0`, revision 511), so the floor becomes 511 —
+    // exactly upstream's raw-`purge(…, 2)` outcome — and following
+    // the delta page's `next` (`.510`, below the floor) comes back
+    // as snapshot pages instead of a delta.
+    let write_app = |payload: &str, context: &str, revision: i64| {
+        let body = space_write_ok(&server, payload, context);
+        assert_eq!(json_i64_after(&body, "\"revision\":"), revision, "{context} revision: {body}");
+    };
+    let ks: Vec<String> = (0..10)
+        .map(|i| format!("{{\"space\":\"app\",\"key\":\"k{i}\",\"value\":\"{i}\"}}"))
+        .collect();
+    write_app(&format!("{{\"changes\":[{}]}}", ks.join(",")), "space purge app seed k", 10);
+    let us: Vec<String> = (0..500)
+        .map(|i| format!("{{\"space\":\"app\",\"key\":\"u{i}\",\"value\":\"{i}\"}}"))
+        .collect();
+    write_app(&format!("{{\"changes\":[{}]}}", us.join(",")), "space purge app seed u", 510);
+    write_app(
+        "{\"changes\":[{\"space\":\"app\",\"key\":\"k0\",\"value\":null},{\"space\":\"app\",\"key\":\"k1\",\"value\":null}]}",
+        "space purge app delete k0 k1",
+        512,
+    );
+    let sync_app = |cursor: Option<&str>| -> ParsedSpacePage {
+        let payload = match cursor {
+            Some(cursor) => format!("{{\"spaces\":[{{\"space\":\"app\",\"cursor\":\"{cursor}\"}}]}}"),
+            None => "{\"spaces\":[{\"space\":\"app\"}]}".to_string(),
+        };
+        let (status, body) = http_request_auth("POST", server.port, "/api/experimental/space/sync", Some(&payload), Some(AUTH));
+        assert_eq!(status, 200, "space purge app sync body: {body}");
+        assert_eq!(
+            body.matches("\"space\":\"app\"").count(),
+            1,
+            "space purge app sync must return exactly one page: {body}"
+        );
+        parse_space_page(&body)
+    };
+    let first = sync_app(Some(&format!("{epoch}.10")));
+    assert_eq!(first.kind, "delta", "space purge app first kind");
+    assert_eq!(first.revision, 510, "space purge app first revision");
+    assert_eq!(first.cursor, format!("{epoch}.510"), "space purge app first cursor");
+    assert_eq!(
+        first.next.as_deref(),
+        Some(format!("{epoch}.510").as_str()),
+        "space purge app first next"
+    );
+    let expected_us: Vec<(String, String)> = (0..500).map(|i| (format!("u{i}"), i.to_string())).collect();
+    assert_eq!(first.entries, expected_us, "space purge app first entries");
+    assert!(first.deleted.is_empty(), "space purge app first deleted");
+
+    write_app(
+        "{\"changes\":[{\"space\":\"app\",\"key\":\"k2\",\"value\":null}]}",
+        "space purge app delete k2",
+        513,
+    );
+    for start in (0..9998).step_by(1000) {
+        let end = (start + 1000).min(9998);
+        let changes: Vec<String> = (start..end)
+            .map(|i| format!("{{\"space\":\"app\",\"key\":\"z{i}\",\"value\":\"{i}\"}}"))
+            .collect();
+        let body = space_write_ok(
+            &server,
+            &format!("{{\"changes\":[{}]}}", changes.join(",")),
+            "space purge app filler set",
+        );
+        assert_eq!(
+            json_i64_after(&body, "\"revision\":"),
+            513 + end,
+            "space purge app filler set batch at {start}: {body}"
+        );
+    }
+    for start in (0..9998).step_by(1000) {
+        let end = (start + 1000).min(9998);
+        let changes: Vec<String> = (start..end)
+            .map(|i| format!("{{\"space\":\"app\",\"key\":\"z{i}\",\"value\":null}}"))
+            .collect();
+        let body = space_write_ok(
+            &server,
+            &format!("{{\"changes\":[{}]}}", changes.join(",")),
+            "space purge app filler delete",
+        );
+        assert_eq!(
+            json_i64_after(&body, "\"revision\":"),
+            10_511 + end,
+            "space purge app filler delete batch at {start}: {body}"
+        );
+    }
+    // Head is now 20509 and `app`'s floor is 511 (`k0` purged).
+    let app_head = 20_509;
+
+    // Following the first page's `next` snapshots instead of
+    // continuing the delta: 500 then 7 entries, exactly upstream's
+    // page shapes (their head was 513; here the filler keys that
+    // reach the automatic limit put the head at 20509).
+    let mut held = SpacePageFollower::new();
+    for i in 0..10 {
+        held.state.insert(format!("k{i}"), i.to_string());
+    }
+    held.apply(&first);
+    let mut rest = Vec::new();
+    let mut cursor = first.next.clone();
+    loop {
+        let page = sync_app(cursor.as_deref());
+        cursor = page.next.clone();
+        rest.push(page);
+        assert!(rest.len() <= 5, "space purge app rest runaway cursor chain");
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(rest.len(), 2, "space purge app rest page count");
+    assert_eq!(rest[0].kind, "snapshot", "space purge app rest first kind");
+    assert_eq!(rest[0].revision, 503, "space purge app rest first revision");
+    assert_eq!(rest[0].cursor, format!("{epoch}.503"), "space purge app rest first cursor");
+    assert_eq!(
+        rest[0].next.as_deref(),
+        Some(format!("{epoch}.503.{app_head}").as_str()),
+        "space purge app rest first next"
+    );
+    let expected_rest_first: Vec<(String, String)> = (3..10)
+        .map(|i| (format!("k{i}"), i.to_string()))
+        .chain((0..493).map(|i| (format!("u{i}"), i.to_string())))
+        .collect();
+    assert_eq!(rest[0].entries, expected_rest_first, "space purge app rest first entries");
+    assert_eq!(rest[1].kind, "snapshot", "space purge app rest second kind");
+    assert_eq!(rest[1].revision, app_head, "space purge app rest second revision");
+    assert_eq!(rest[1].cursor, format!("{epoch}.{app_head}"), "space purge app rest second cursor");
+    assert_eq!(rest[1].next, None, "space purge app rest second has no next");
+    let expected_rest_second: Vec<(String, String)> = (493..500).map(|i| (format!("u{i}"), i.to_string())).collect();
+    assert_eq!(rest[1].entries, expected_rest_second, "space purge app rest second entries");
+    for page in &rest {
+        held.apply(page);
+    }
+    assert!(!held.state.contains_key("k0"), "space purge app held drops k0");
+    assert!(!held.state.contains_key("k2"), "space purge app held drops k2");
+
+    // And the result is the current state (upstream `current`).
+    let mut current_pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = sync_app(cursor.as_deref());
+        cursor = page.next.clone();
+        current_pages.push(page);
+        assert!(current_pages.len() <= 5, "space purge app current runaway cursor chain");
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut current = SpacePageFollower::new();
+    for page in &current_pages {
+        current.apply(page);
+    }
+    assert_eq!(current.state.len(), 507, "space purge app current entry count");
+    assert_eq!(held.state, current.state, "space purge app delta-then-snapshot reaches current");
 }
 
 /// C: workerd profile — `workerd.test.ts:42-69`
