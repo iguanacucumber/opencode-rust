@@ -760,3 +760,19 @@ alacritty_terminal VT emulator alone measured +152,128 B isolated
 pre-r42 tree: A 57/57 · B 42/42 · C 36/36 (docs/r42-matrix.md);
 spot re-runs post-r42 (persistent-pty, browser-tunnel, config,
 env-secret, flag, space) all PASS.
+
+## Round 43 addendum — 2026-12-13 18:12 UTC (release, sha `fd00aea1…`)
+
+Open decisions implemented: worker spawn leg (S1–S5minus drain),
+Iroh transport adopted (MSRV 1.89→1.91, `panic="unwind"`),
+permanent-code defect propagation. Canonical bench
+(`scripts/bench-release.sh`, BENCH_PORT=15461, dirty `/tmp`):
+startup 58.310 ms, pre-refresh idle RSS 27,900 KiB, `/api/model`
+0.283 ms avg (p95 0.458, n=100), `/api/info` **0.176 ms avg**
+(p95 0.287, n=100). Binary 23,586,976 B, sha256
+`fd00aea1b856f66d6eda7672c439c59604ceb278a8d047d71dff3d83cc4800f4`.
+Growth vs 12,590,152 B pre-r43 is dominated by Iroh (+~8 MB
+isolated, docs/r42-iroh.md) plus unwind tables and all r43
+features. Unit suite 1112 pass; official_experimental 50,
+official_pty 72, socket 13, security 31, config 18 — 0 fail.
+Upstream spots config 9/9, env-secret 1/1, flag 5/5 PASS.

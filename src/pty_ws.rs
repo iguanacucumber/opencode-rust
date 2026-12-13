@@ -5067,7 +5067,7 @@ pub fn ensure_persistent_daemon() -> Option<Arc<PersistentDaemon>> {
 // Detachment without unsafe: the crate forbids `unsafe_code`, so
 // `pre_exec(setsid)` is unavailable. Instead the spawner uses
 // `CommandExt::process_group(0)` (safe, stable since Rust 1.64; this
-// crate's MSRV is 1.89 — verified by compilation), null stdio, and a
+// crate's MSRV is 1.91 — verified by compilation), null stdio, and a
 // `/bin/sh -c 'trap "" HUP; exec "$@"'` wrapper so SIGHUP is *ignored*
 // (ignored dispositions survive exec) in the exec'd daemon. The
 // daemon joins no controlling terminal in harness/shim spawns and is
