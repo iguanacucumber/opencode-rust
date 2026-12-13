@@ -881,10 +881,32 @@ impl BrowserAttachment {
     /// close `4001 "superseded"` (upstream `onUpgrade` previous-mux
     /// close, `connection.ts:379-383`).
     pub(crate) fn attach_mux(&self) -> (u64, watch::Receiver<Option<MuxCloseSignal>>) {
+        let token = self.next_mux_token();
+        let receiver = self
+            .attach_mux_with_token(token)
+            .expect("freshly minted token always wins the slot");
+        (token, receiver)
+    }
+
+    /// Mint the next mux token. Callers assign this at HTTP handler
+    /// entry (before upgrade), so token order matches upgrade order
+    /// even when post-upgrade handler tasks are scheduled out of
+    /// order — the supersede decision is then deterministic.
+    pub(crate) fn next_mux_token(&self) -> u64 {
+        self.next_mux_token.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Claim the live-mux slot for a pre-assigned `token`. Returns
+    /// `None` when a NEWER mux is already live (this socket is the
+    /// stale one and must self-supersede with 4001); otherwise takes
+    /// the slot and supersedes any prior live mux.
+    pub(crate) fn attach_mux_with_token(&self, token: u64) -> Option<watch::Receiver<Option<MuxCloseSignal>>> {
         let receiver = self.close_tx.subscribe();
-        let token = self.next_mux_token.fetch_add(1, Ordering::SeqCst) + 1;
         let prior = {
             let mut guard = self.current_mux.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some_and(|live| live > token) {
+                return None;
+            }
             let prior = *guard;
             *guard = Some(token);
             prior
@@ -892,7 +914,7 @@ impl BrowserAttachment {
         if prior.is_some_and(|prior| prior != token) {
             self.signal_close(prior.unwrap(), CLOSE_ATTACHMENT_CLOSED, "superseded");
         }
-        (token, receiver)
+        Some(receiver)
     }
 
     /// Token of the live mux session, if any.
@@ -2620,9 +2642,19 @@ impl StreamMuxEgressSession {
 /// GOAWAY(ATTACHMENT_CLOSED) first, `stream-mux.ts:687-703`).
 /// Natural ends unregister the attachment (ticket revocation);
 /// signalled ends only clear this mux's slot.
-pub async fn browser_tunnel_ws_egress(ws: WebSocket, attachment: Arc<BrowserAttachment>) {
-    let (token, mut close_rx) = attachment.attach_mux();
+pub async fn browser_tunnel_ws_egress(ws: WebSocket, attachment: Arc<BrowserAttachment>, token: u64) {
     let mut ws = ws;
+    let Some(mut close_rx) = attachment.attach_mux_with_token(token) else {
+        // A newer mux won the slot before this handler ran: this
+        // socket is the stale one and supersedes itself.
+        let _ = ws
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: CLOSE_ATTACHMENT_CLOSED,
+                reason: "superseded".into(),
+            })))
+            .await;
+        return;
+    };
     let mut session = StreamMuxEgressSession::new();
     let (tx, mut rx) = mpsc::channel::<EgressInternal>(16);
     let mut signalled_close = false;
@@ -4716,7 +4748,9 @@ mod tests {
         let Some(attachment) = registry.lookup_for_binding(&binding) else {
             return axum::http::StatusCode::FORBIDDEN.into_response();
         };
-        ws.on_upgrade(|socket| browser_tunnel_ws_egress(socket, attachment)).into_response()
+        let token = attachment.next_mux_token();
+        ws.on_upgrade(move |socket| browser_tunnel_ws_egress(socket, attachment, token))
+            .into_response()
     }
 
     async fn spawn_tunnel_harness(registry: Arc<BrowserAttachmentRegistry>) -> u16 {

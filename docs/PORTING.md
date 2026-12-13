@@ -264,54 +264,86 @@ What these numbers do **not** mean:
 ### Honest limitations
 
 1. **No JS plugin runtime.** Plugin routes and config shapes exist, but no
-   plugin package is executed: `ctx.experimental.artifact.transform`/S3
-   providers, `Plugin.define` hooks, plugin tools and `ctx.rpc.register` are
-   absent. Plugin-backed artifact ports and the RPC-registry ported tests
+   JS plugin package is executed: `ctx.experimental.artifact.transform`/S3
+   providers, `Plugin.define` hooks, plugin tools and arbitrary
+   `ctx.rpc.register` closures are absent. Plugin-backed artifact ports
+   and the 3 `official_mcp` RPC-registry ports (`broken/handler|schema|nope`)
    remain structural in Rust alone. Upstream `provider` (upstream-c 1/1)
    and `rpc-handler-errors` (upstream-c 2/2) now pass via the shim's
    pending-plugin registry / captured `rpc.register` executor — shim
    evidence, not Rust plugin execution (see `scripts/official-full.sh`,
-   `docs/r23-ledger.md`); upstream `browser-tunnel` remains NOT-RUN /
-   structural (`docs/r23-browser-tunnel.md`).
+   `docs/r23-ledger.md`). The built-in Rust browser surface has landed
+   since the r23 assessment: `experimental.browser`
+   (`attach`/`state`/`command`/`result`/`tunnel.*`) in
+   `routes_misc::rpc_call`, the 30 s single-use ticket gateway
+   (`BrowserTicketStore`), attachment registry and StreamMux egress in
+   `src/tunnel_ws.rs` (r34–r37, `00d09f0`/`075696e`/`b1e3d27`). Upstream
+   `browser-tunnel` remains NOT-RUN because its SUT is the JS
+   `opencode.browser` plugin attach (`docs/r36-final-assessment.md` §1
+   row 2; `docs/r23-browser-tunnel.md` for the original protocol map).
 2. **workerd deferred.** There is no `src/workerd.rs`, Durable-Object storage
    or replacement service graph. A password-gated `/api/info` can satisfy the
    first profile assertion, but there is no workerd runtime behind it; the
    machine-link `WebSocketPair` port is still `#[ignore]`d.
-3. **Iroh deferred.** No `iroh` dependency, endpoint lifecycle, persistent
-   Ed25519 home identity, Noise XX, Frames, Link hello/refusal or machine
-   driver. `MachineStore` is invite/ticket bookkeeping only. `docs/r17-iroh.md`
-   recommends implementing the dependency-free 2-byte carrier first; even then
-   `machine-iroh.test.ts` does not go green, so do not claim machine-Iroh
-   parity.
-4. **27 upstream C files are NOT-RUN** (42 unique runnable of 69 files in
-   `scripts/official-full.sh`). They need in-process TS/`createRoutes`
+3. **Iroh deferred (transport only).** Landed: the dependency-free
+   2-byte carrier codec (`src/machine_carrier.rs`, per `docs/r17-iroh.md`),
+   Noise XX handshake + Ed25519 home identity (`src/machine_noise.rs`;
+   persistent home seed in `src/machine.rs`), streammux
+   (`src/tunnel_mux.rs`), and Frames/Link hello/refusal/rekey over the
+   WebSocket carrier (`src/tunnel_ws.rs`, black-box interop in
+   `official_experimental`). Absent: no `iroh` dependency, endpoint
+   lifecycle, QUIC dial/relay, or machine driver over Iroh.
+   `MachineStore` is invite/ticket bookkeeping only, so
+   `machine-iroh.test.ts` does not go green — do not claim machine-Iroh
+   parity (`docs/r36-final-assessment.md` §1 row 8, §4.3).
+4. **22 upstream files are NOT-RUN** (47 unique runnable of 69 files in
+   `scripts/official-full.sh`; per-file classes in
+   `docs/r36-final-assessment.md` §1). They need in-process TS/`createRoutes`
    graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh,
    native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host.
    `scripts/official-full.sh` lists the per-file reason; this is separate from
    the 10 pending ported Rust tests.
 5. **10 structural pending ported tests.** Breakdown (anchored `#[ignore]`
-   grep at HEAD): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
-   TS-internal injections, 1 live-xAI voice entitlement), 3 in
+   grep at HEAD `b1e3d27`, static count — 342 `#[test]`/`#[tokio::test]`
+   attrs − 10 pending = 332 active; recompute on next CI/r38 run if tests
+   land): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
+   TS-internal injections, 1 live-xAI voice entitlement), 2 in
    `tests/official_experimental.rs` (Iroh, workerd machine link;
-   space-store wire leg active, LayerNode remainder documented there), 3 in `tests/official_mcp.rs` (plugin RPC registry
+   space-store wire leg active, LayerNode remainder documented there),
+   3 in `tests/official_mcp.rs` (plugin RPC registry
    defects; upstream `rpc-handler-errors` is shim-covered).
    Several bodies are placeholders; removing an `#[ignore]` is only a flip
    when the body asserts Rust-served behavior.
 6. **Subsystem fidelity gaps.** Persistent-PTY routes run on live `PtyHub`
-   children with pre-attach replay-ring capture (r23, see PTY above), but
-   resize still has no ioctl/`TIOCSWINSZ` and `PersistentPtyHub` itself
-   spawns nothing (bookkeeping only); machine routes still use a static
-   duplicate store; space has no upstream DB/offline layer; automation has no
-   background scheduler; artifact has only the local provider; config
-   providers dispatch by package to OpenAI-compatible chat, Anthropic
-   Messages, Google GenerateContent, or Azure chat completions
-   (Bedrock/`google-vertex` unclaimed; see Provider stack). Sync tools/DB
-   still block the async prompt loop.
+   children with pre-attach replay-ring capture (r23, see PTY above);
+   `PersistentPtyHub` itself spawns nothing (bookkeeping only). Winsize
+   is real — initial and post-spawn `TIOCSWINSZ` + `SIGWINCH` — on the
+   master-backed `portable-pty` path (`src/pty_ws.rs`); resize stays
+   record-only on the `script` fallback (initial size only, via `stty`)
+   and with no winsize on the stdio fallback. Snapshot/`resized`
+   `checkpoint` is a `base64(snapshot_text)` approximation
+   (`src/pty_ws.rs::snapshot_checkpoint_base64`,
+   `tests/official_pty_socket.rs`), not serialized ghostty VT state.
+   The defect layer has landed bounded (r33/r37: outermost middleware
+   rewrites empty 500s to generic `UnknownError` with redacted-route
+   logging + malformed-JSON → `InvalidRequestError{kind:"Payload"}`,
+   `src/main.rs::defect_response_middleware`, `docs/r33-defect.md`,
+   `docs/r37-defect-legs.md`): panic catching stays inert in release
+   (`panic = "abort"`), only `SQLITE_FULL` maps to its upstream message,
+   and upstream `defect-response.test.ts` remains NOT-RUN. Machine
+   routes still use a static duplicate store; space has no upstream
+   DB/offline layer; automation has no background scheduler (lazy tick);
+   artifact has only the local provider; config providers dispatch by
+   package to OpenAI-compatible chat, Anthropic Messages, Google
+   GenerateContent, or Azure chat completions (Bedrock/`google-vertex`
+   unclaimed; see Provider stack). Sync tools/DB still block the async
+   prompt loop.
 7. **Key-gated provider paths.** Go/OpenRouter live smokes and live
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 332-test figure is hermetic and excludes these.
+   `docs/r17-video.md`). The 332-test figure (HEAD `b1e3d27` static count;
+   pending recompute next CI/r38) is hermetic and excludes these.
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
    cache, `ps` instantaneous RSS; no peak/leak measurement. Current
    post-refresh steady idle is 21,940 KiB release (Arc interning, 415

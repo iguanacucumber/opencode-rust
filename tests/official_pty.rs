@@ -3267,6 +3267,18 @@ fn browser_rpc_second_ticket_mints_and_second_upgrade_supersedes_first_4001() {
     let headers = ticket_headers(&first_ticket);
     let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
     let (mut ws, _status_line) = ws_connect(server.port, &path, &header_refs);
+    // Sync point: PING->PONG proves the first socket's handler has
+    // claimed the live-mux slot (attach_mux runs before the frame
+    // loop), so the second upgrade deterministically supersedes it.
+    ws_send_binary(&mut ws, &mux_frame(7, 0, &[9u8; 8]));
+    let pong_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_opcode, payload) = ws_recv_frame_bytes(&mut ws, Duration::from_secs(5)).expect("first mux PONG");
+        if payload.get(1) == Some(&8) {
+            break;
+        }
+        assert!(Instant::now() < pong_deadline, "first mux never answered PING");
+    }
 
     // Upstream `tunnel.ticket` only mints for the live attachment
     // (`connection.ts:357-410`) — r37: no re-registration. A
