@@ -3341,6 +3341,14 @@ fn browser_rpc_ticket_emits_attached_control_event() {
         "\"capabilities\":[\"tunnel.ws.v1\"]",
         "attached capabilities (stream enabled)",
     );
+    // TS `V2Event.rpc` decode requires top-level
+    // `location:{directory}` (r41 R1); the ticket-fallback binding
+    // falls back to the server directory.
+    assert_contains(
+        &received,
+        &format!("\"location\":{{\"directory\":\"{}\"}}", server.directory.display()),
+        "attached control envelope location.directory",
+    );
 }
 
 #[test]
@@ -3417,6 +3425,19 @@ fn browser_rpc_legacy_open_read_write_close_roundtrip() {
     assert_eq!(status, 400, "legacy open protected port body: {body}");
     assert_contains(&body, "\"type\":\"unavailable\"", "legacy protected type");
     assert_contains(&body, "blocked", "legacy protected message contains blocked");
+
+    // Own listen port is reserved at boot (r41 R3): legacy open to
+    // the server's own port hits the protected-local-port denial.
+    let own_target = format!("{{\"host\":\"127.0.0.1\",\"port\":{}}}", server.port);
+    let (status, body) = browser_rpc(
+        server.port,
+        "tunnel.open",
+        &format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"target\":{own_target}}}"),
+    );
+    assert_eq!(status, 400, "legacy open own listen port body: {body}");
+    assert_contains(&body, "\"type\":\"unavailable\"", "legacy own-port type");
+    assert_contains(&body, "blocked", "legacy own-port message contains blocked");
+    assert_contains(&body, "protected local port", "legacy own-port protected local port message");
 
     let (status, body) = browser_rpc(server.port, "tunnel.close", &format!("{tunnel}}}"));
     assert_eq!(status, 200, "tunnel.close body: {body}");
@@ -3583,9 +3604,35 @@ fn browser_rpc_attach_ticket_ws_command_result_and_replacement() {
         "\"capabilities\":[\"tunnel.ws.v1\"]",
         "attached capabilities (stream enabled default)",
     );
+    // `V2Event.rpc` requires envelope `location:{directory}` (r41
+    // R1): the attach binding's location is the query directory.
+    assert_contains(
+        &received,
+        &format!("\"location\":{{\"directory\":\"{dir}\"}}"),
+        "attached control envelope location.directory (attach)",
+    );
     // The pre-attach command is delivered (control emitted) on attach.
     browser_sse_until(&mut sse, &mut received, "\"type\":\"command\"");
     assert_contains(&received, "\"requestID\":\"req-early\"", "command control requestID");
+    // The command frame may share a read with the attached frame, so
+    // isolate it by offset: from its `data:` SSE line start to the
+    // envelope `type` marker following `data.type:"command"`
+    // (top-level `location` sorts between `data` and `type`).
+    let command_type_at = received
+        .rfind("\"type\":\"command\"")
+        .expect("command control frame present in SSE buffer");
+    let command_frame_start = received[..command_type_at]
+        .rfind("data:")
+        .expect("command control SSE data line present");
+    let command_frame_end = received[command_type_at..]
+        .find("\"type\":\"rpc.experimental.browser.control\"")
+        .expect("command control envelope type present")
+        + command_type_at;
+    assert_contains(
+        &received[command_frame_start..command_frame_end],
+        &format!("\"location\":{{\"directory\":\"{dir}\"}}"),
+        "command control envelope location.directory",
+    );
 
     // state publish: attached pair accepted, unknown pair unavailable.
     let (status, body) = browser_rpc(

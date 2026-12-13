@@ -10504,14 +10504,40 @@ fn browser_rpc_request_id(input: &Value) -> Result<String, String> {
         .ok_or_else(|| "Invalid RPC input: requestID is required and must be a non-empty string.".to_owned())
 }
 
+/// Location directory for a browser control envelope: the
+/// attachment binding's location, falling back to the server
+/// directory when the binding carries none (ticket-bindings minted
+/// in-crate/test seams may leave it `None`).
+fn browser_attachment_location<'a>(s: &'a crate::AppState, attachment: &'a crate::tunnel_ws::BrowserAttachment) -> &'a str {
+    attachment
+        .binding()
+        .location_directory
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&s.directory)
+}
+
+/// Build a `rpc.experimental.browser.control` envelope carrying the
+/// top-level `location:{directory}` the TS `V2Event.rpc` schema
+/// requires (`protocol/groups/event.ts:13-20`; upstream emit
+/// `core/src/rpc.ts:286`). `bus.envelope` has no location parameter,
+/// so insert it post-envelope at the publish sites.
+fn browser_control_envelope(s: &crate::AppState, location_directory: &str, data: Value) -> Value {
+    let mut envelope = s.bus.envelope(crate::tunnel_ws::BROWSER_CONTROL_EVENT_TYPE, None, data);
+    if let Some(object) = envelope.as_object_mut() {
+        object.insert("location".to_string(), json!({"directory": location_directory}));
+    }
+    envelope
+}
+
 /// Publish a browser `command` control (`Control` union member,
 /// `rpc.ts:740-744`): the desktop fetches the parked command via
 /// the `command` RPC. Emission lives here (bus owner), next to
 /// `publish_browser_attached_control`'s pattern.
-fn publish_browser_command_control(s: &crate::AppState, connection_id: &str, request_id: &str) {
-    s.bus.publish(s.bus.envelope(
-        crate::tunnel_ws::BROWSER_CONTROL_EVENT_TYPE,
-        None,
+fn publish_browser_command_control(s: &crate::AppState, connection_id: &str, request_id: &str, location_directory: &str) {
+    s.bus.publish(browser_control_envelope(
+        s,
+        location_directory,
         json!({"type": "command", "connectionID": connection_id, "requestID": request_id}),
     ));
 }
@@ -10530,7 +10556,7 @@ fn deliver_parked_browser_commands(
     let drained = crate::tunnel_ws::browser_attachment_registry().drain_parked_commands(session_id, connection_id);
     for (request_id, command) in drained {
         if attachment.park_command(&request_id, command) {
-            publish_browser_command_control(s, connection_id, &request_id);
+            publish_browser_command_control(s, connection_id, &request_id, browser_attachment_location(s, attachment));
         }
     }
 }
@@ -10769,7 +10795,7 @@ async fn rpc_call(
                         if !attachment.park_command(&request_id, command.clone()) {
                             return rpc_declared_unavailable("Browser request is no longer available.");
                         }
-                        publish_browser_command_control(&s, &connection_id, &request_id);
+                        publish_browser_command_control(&s, &connection_id, &request_id, browser_attachment_location(&s, &attachment));
                         Json(json!({})).into_response()
                     }
                     None => {
@@ -12866,9 +12892,9 @@ fn publish_browser_attached_control(s: &crate::AppState, attachment: &crate::tun
     if !attachment.take_attached_emission() {
         return;
     }
-    s.bus.publish(s.bus.envelope(
-        crate::tunnel_ws::BROWSER_CONTROL_EVENT_TYPE,
-        None,
+    s.bus.publish(browser_control_envelope(
+        s,
+        browser_attachment_location(s, attachment),
         crate::tunnel_ws::browser_control_attached_data(connection_id, attachment.stream_enabled()),
     ));
 }

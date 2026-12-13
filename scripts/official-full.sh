@@ -28,9 +28,9 @@
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; cors, integration-policy =
 #      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
-#   remaining C -> NOT-RUN       (21 files, structural reason per row)
+#   remaining C -> NOT-RUN       (20 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 70 for 69 files (48 unique runnable + 21 NOT-RUN; 21+13+15+21).
+# runner mentions total 70 for 69 files (49 unique runnable + 20 NOT-RUN; 22+13+15+20).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -69,7 +69,7 @@ ROWS=(
 	"artifact.test.ts|C|upstream-c|C-partial: JS artifact plugin host + s3 registration shimmed; upstream-c 1/1 verified r16/r17 (was r10 No)"
 	"auth.test.ts|C|NOT-RUN|Direct ServerAuth unit import; no HTTP surface mints or forges tokens (r10 No)"
 	"automation.test.ts|A|upstream-a|Black-box HTTP via ServerFetch/startServer/ServerProcess; no injection (official A)"
-	"browser-tunnel.test.ts|C|NOT-RUN|Browser plugin RPC + WS StreamWire frames; unshimmed ServerProcess.start (r10 No)"
+	"browser-tunnel.test.ts|C|upstream-a|ServerProcess shim + Rust plugin list/attach RPC/gateway/egress; process-shim config materialization (r42 gated 2/2)"
 	"client-mcp.test.ts|C|upstream-c|Shim WS frame bridge + fake Mcp/Tool/LocationLifecycle services; Rust client-direction handshake/tools (r26 6/6, 1 leg TS-boot without process gate)"
 	"codemode-api.test.ts|C|upstream-c|Shim createRoutes HttpRouter forwards to dedicated Rust (codemode-api 1/1); Rust /api/codemode/fetch transport parity"
 	"config.test.ts|A|upstream-a|Real HTTP via startServer; opencode.json on disk; schema decode assertion-side only"
