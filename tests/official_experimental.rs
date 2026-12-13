@@ -1389,6 +1389,7 @@ fn machine_iroh_ignored() {
 #[test]
 fn machine_link_ignored() {
     let server = start_server();
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
     let status = ws_upgrade_status(server.port, "/api/experimental/machine/link");
     assert_eq!(
         status, 101,
@@ -3685,13 +3686,16 @@ fn machine_routes_http_crud_leg() {
 /// (same shape as `ws_upgrade_status` above, kept local to this
 /// leg): with the password gate engaged an authenticated upgrade
 /// is 101 `Switching Protocols`; a non-upgrade GET is not an
-/// upgrade at all — Axum's `WebSocketUpgrade` extractor answers
-/// 400 with `Authorization` present, and 401 without it (verified
-/// by probe against the binary; the upgrade exemption does not
-/// extend to plain GETs).
+/// upgrade at all — upstream `makeMachineLink` answers it 404
+/// (unknown route) with `Authorization` present, and the auth
+/// middleware answers 401 without it (the upgrade exemption does
+/// not extend to plain GETs). Only an upgrade-shaped request with
+/// no valid WebSocket handshake still gets the WS layer's 400
+/// (machine-link.test.ts:502/:528, r40-4).
 #[test]
 fn machine_link_upgrade_101_leg() {
     let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
     let port = server.port;
 
     // Minimal raw HTTP exchange: send `path` headers, return the
@@ -3738,8 +3742,8 @@ fn machine_link_upgrade_101_leg() {
     let plain_authed = format!("Connection: close\r\nAuthorization: {AUTH}\r\n");
     let status = raw_status("/api/experimental/machine/link", &plain_authed);
     assert_eq!(
-        status, 400,
-        "machine link non-upgrade authed GET must be 400 (no upgrade), got {status}"
+        status, 404,
+        "machine link non-upgrade authed GET must be 404 (unknown route, machine-link.test.ts:502), got {status}"
     );
     assert_ne!(status, 101, "machine link non-upgrade must not upgrade");
 
@@ -3748,6 +3752,423 @@ fn machine_link_upgrade_101_leg() {
         status, 401,
         "machine link non-upgrade unauthenticated GET must be 401, got {status}"
     );
+}
+
+/// Raw machine-link upgrade: Some((stream, leftover-bytes)) only on a
+/// 101 response head; the caller owns the upgraded socket.
+fn machine_link_try_upgrade(port: u16) -> Option<(TcpStream, Vec<u8>)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    let request = format!(
+        "GET /api/experimental/machine/link HTTP/1.1\r\nHost: {HOST}:{port}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut buffered: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some((pos, len)) = find_header_end(&buffered) {
+            let head = String::from_utf8_lossy(&buffered[..pos + len]).into_owned();
+            if !head.lines().next().is_some_and(|line| line.contains(" 101")) {
+                return None;
+            }
+            buffered.drain(..pos + len);
+            return Some((stream, buffered));
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => buffered.extend_from_slice(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// One raw HTTP exchange with no client `Connection: close`: returns
+/// the response head text and whether the server closed the socket
+/// (EOF) on its own within the read timeout.
+fn machine_link_raw_exchange(port: u16, method: &str, path: &str, headers: &str) -> (String, bool) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect exchange");
+    stream.set_read_timeout(Some(Duration::from_secs(3))).expect("set read timeout");
+    stream.set_write_timeout(Some(Duration::from_secs(3))).expect("set write timeout");
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\n{headers}\r\n");
+    stream.write_all(request.as_bytes()).expect("send exchange");
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut eof = false;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(err) => panic!("exchange read failed: {err}"),
+        }
+    }
+    (String::from_utf8_lossy(&raw).into_owned(), eof)
+}
+
+/// Read one server WebSocket frame (unmasked) from the buffered
+/// stream; `None` on clean EOF/timeout with nothing complete buffered.
+fn machine_link_read_server_frame(stream: &mut TcpStream, buffered: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    loop {
+        if buffered.len() >= 2 {
+            let rest = buffered[1] & 0x7f;
+            let header = if rest < 126 {
+                2
+            } else if rest == 126 {
+                4
+            } else {
+                10
+            };
+            if buffered.len() >= header {
+                let len = match rest {
+                    126 => usize::from(u16::from_be_bytes([buffered[2], buffered[3]])),
+                    127 => usize::try_from(u64::from_be_bytes(buffered[2..10].try_into().unwrap())).unwrap_or(usize::MAX),
+                    n => usize::from(n),
+                };
+                if buffered.len() >= header + len {
+                    let opcode = buffered[0] & 0x0f;
+                    let payload = buffered[header..header + len].to_vec();
+                    buffered.drain(..header + len);
+                    return Some((opcode, payload));
+                }
+            }
+        }
+        let mut buf = [0u8; 4096];
+        match stream.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => buffered.extend_from_slice(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Upstream registers no GET on `/api/experimental/machine/{name}`
+/// (DELETE + POST update only): a WS upgrade to a non-link name is a
+/// bare 404, not axum's template 405.
+#[test]
+fn machine_name_get_upgrade_is_404_not_405() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect other-name probe");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("set timeout");
+    stream
+        .write_all(format!("GET /api/experimental/machine/other HTTP/1.1\r\nHost: {HOST}:{}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Basic b3BlbmNvZGU6c2VjcmV0\r\n\r\n", server.port).as_bytes())
+        .expect("send other-name upgrade");
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && !raw.is_empty() => break,
+            Err(err) => panic!("other-name read failed: {err}"),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let status: u16 = text.split_whitespace().nth(1).and_then(|t| t.parse().ok()).expect("status line");
+    assert_eq!(status, 404, "GET /machine/other upgrade must be 404, got {status}: {text}");
+}
+
+const MACHINE_LINK_WS_HEADERS: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+     Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+/// Round39-1 T4 (:498) — an upgrade-shaped request refused with 401
+/// ends the socket: upstream `exchange()` reads until close, and a
+/// keep-alive 401 hung it (middleware emitted 401 with no
+/// `connection: close`). Neighbour path, trailing-slash link path,
+/// and a non-GET link request (exemption is GET-only upstream) all
+/// get the same 401 + close; auth itself is unchanged.
+#[test]
+fn machine_link_upgrade_shaped_401_closes() {
+    let server = start_server_with_password("secret");
+    let port = server.port;
+    for (label, method, path) in [
+        ("job neighbour", "GET", "/api/experimental/job"),
+        ("link trailing slash", "GET", "/api/experimental/machine/link/"),
+        ("link POST", "POST", "/api/experimental/machine/link"),
+    ] {
+        let (head, eof) = machine_link_raw_exchange(port, method, path, MACHINE_LINK_WS_HEADERS);
+        let status_line = head.lines().next().unwrap_or_default();
+        assert_eq!(status_line, "HTTP/1.1 401 Unauthorized", "{label}: {head}");
+        assert!(
+            head.to_lowercase().contains("connection: close"),
+            "{label}: refusal must carry connection: close: {head}"
+        );
+        assert!(eof, "{label}: server must close the socket after the 401");
+    }
+}
+
+/// Round39-1 T6 (:582) — 32 dial-only peers hold every handshake
+/// place; the 33rd upgrade is refused pre-upgrade as 503 (empty
+/// body, socket closes) and never becomes a WebSocket. Closing the
+/// holders frees places again.
+#[test]
+fn machine_link_handshake_cap_503_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let port = server.port;
+    let mut holders: Vec<TcpStream> = Vec::new();
+    for i in 0..32 {
+        let (stream, _leftover) = machine_link_try_upgrade(port).unwrap_or_else(|| panic!("holder {i}: expected 101 upgrade"));
+        holders.push(stream);
+    }
+    let (head, eof) = machine_link_raw_exchange(port, "GET", "/api/experimental/machine/link", MACHINE_LINK_WS_HEADERS);
+    assert_eq!(
+        head.lines().next().unwrap_or_default(),
+        "HTTP/1.1 503 Service Unavailable",
+        "33rd handshake must be pre-upgrade 503: {head}"
+    );
+    assert!(eof, "503 refusal must close the socket");
+    drop(holders);
+    let mut reopened = false;
+    for _ in 0..30 {
+        if let Some((_stream, _leftover)) = machine_link_try_upgrade(port) {
+            reopened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(reopened, "closing holders must free handshake places");
+}
+
+/// Round39-1 T17 (:944) — SIGTERM to the server child closes a live
+/// link socket gracefully: bare 1008 close frame (not the 1006 TCP
+/// drop of a killed process), then the child exits on its own.
+#[test]
+fn machine_link_sigterm_closes_1008() {
+    let mut server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let port = server.port;
+    let (mut stream, mut buffered) = machine_link_try_upgrade(port).expect("link upgrade must be 101 before SIGTERM");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("set read timeout");
+    let pid = server.child.id();
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .expect("spawn kill -TERM");
+    assert!(status.success(), "kill -TERM {pid} failed: {status}");
+    let frame = machine_link_read_server_frame(&mut stream, &mut buffered).expect("SIGTERM must deliver a close frame, not a TCP drop");
+    assert_eq!(frame.0, 8, "expected a close frame on shutdown, got opcode {}", frame.0);
+    assert!(frame.1.len() >= 2, "close frame must carry a code");
+    assert_eq!(u16::from_be_bytes([frame.1[0], frame.1[1]]), 1008, "shutdown close is bare 1008");
+    assert_eq!(frame.1.len(), 2, "shutdown close carries no reason");
+    // The child exits by itself after the graceful drain.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match server.child.try_wait().expect("poll child after SIGTERM") {
+            Some(_) => break,
+            None => assert!(Instant::now() < deadline, "server child did not exit after SIGTERM"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Round40-4 T4 (:502 decision, r38 §6d) — upstream shape matrix for
+/// the link path with machines ON (`makeMachineLink` gate,
+/// `handlers/machine.ts:341-347`): a non-upgrade GET with credentials
+/// is empty 404 (:502, :531), never the axum extractor's 400; the
+/// unauthenticated Upgrade-only shape is 401 (:526, auth middleware);
+/// an upgrade-shaped request with no valid WebSocket handshake
+/// (no `Sec-WebSocket-*`) is the WS layer's 400 (:528); POST/HEAD
+/// impostors with credentials are 404 (method is part of
+/// `isWebSocketUpgrade`).
+#[test]
+fn machine_link_nonupgrade_404_shape_matrix() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let port = server.port;
+    let raw_status_line = |method: &str, path: &str, headers: &str| -> String {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect shape matrix");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("set read timeout");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).expect("set write timeout");
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\n{headers}\r\n");
+        stream.write_all(request.as_bytes()).expect("send shape matrix request");
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            if find_header_end(&raw).is_some() {
+                break;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && !raw.is_empty() => break,
+                Err(err) => panic!("shape matrix read failed: {err}"),
+            }
+        }
+        String::from_utf8_lossy(&raw).lines().next().unwrap_or_default().to_owned()
+    };
+    let link = "/api/experimental/machine/link";
+    // :502 — authed plain GET (no upgrade) is the unknown-route 404.
+    assert_eq!(
+        raw_status_line("GET", link, &format!("Connection: close\r\nAuthorization: {AUTH}\r\n")),
+        "HTTP/1.1 404 Not Found",
+        "authed plain GET must be 404"
+    );
+    // :502 body is empty (upstream `HttpServerResponse.empty({status:404})`).
+    let (head, eof) = machine_link_raw_exchange(port, "GET", link, &format!("Connection: close\r\nAuthorization: {AUTH}\r\n"));
+    assert_eq!(
+        head.lines().next().unwrap_or_default(),
+        "HTTP/1.1 404 Not Found",
+        ":502 head: {head}"
+    );
+    assert!(eof, ":502 exchange must close (Connection: close was sent)");
+    assert_eq!(head.split("\r\n\r\n").nth(1), Some(""), ":502 body must be empty: {head:?}");
+    // :531 — Upgrade header alone (Connection: close) with credentials.
+    assert_eq!(
+        raw_status_line(
+            "GET",
+            link,
+            &format!("Connection: close\r\nUpgrade: websocket\r\nAuthorization: {AUTH}\r\n")
+        ),
+        "HTTP/1.1 404 Not Found",
+        "authed Upgrade-only must be 404"
+    );
+    // :526 — the same shape without credentials is the middleware 401.
+    assert_eq!(
+        raw_status_line("GET", link, "Connection: close\r\nUpgrade: websocket\r\n"),
+        "HTTP/1.1 401 Unauthorized",
+        "unauth Upgrade-only must be 401"
+    );
+    // :528 — upgrade-shaped but no Sec-WebSocket-* handshake: WS layer 400.
+    let incomplete = "Connection: Upgrade\r\nUpgrade: websocket\r\n";
+    assert_eq!(
+        raw_status_line("GET", link, incomplete),
+        "HTTP/1.1 400 Bad Request",
+        "incomplete WS handshake (unauth, exemption shape) must be 400"
+    );
+    assert_eq!(
+        raw_status_line("GET", link, &format!("{incomplete}Authorization: {AUTH}\r\n")),
+        "HTTP/1.1 400 Bad Request",
+        "incomplete WS handshake (authed) must be 400"
+    );
+    // Impostors (:466-467) with credentials: method is part of the shape.
+    assert_eq!(
+        raw_status_line("POST", link, &format!("{MACHINE_LINK_WS_HEADERS}Authorization: {AUTH}\r\n")),
+        "HTTP/1.1 404 Not Found",
+        "authed POST impostor must be 404"
+    );
+    assert_eq!(
+        raw_status_line(
+            "HEAD",
+            link,
+            &format!("Connection: close\r\nUpgrade: websocket\r\nAuthorization: {AUTH}\r\n")
+        ),
+        "HTTP/1.1 404 Not Found",
+        "authed HEAD impostor must be 404"
+    );
+}
+
+/// Round40-4 (r38 §6e) — with `experimental.machines` off the link
+/// upgrade is refused as an unknown route: empty 404 for every shape
+/// that reaches the handler (`makeMachineLink`'s `!enabled` branch,
+/// machines-off test :603-613), NOT `machines_gate`'s 403 (that is
+/// the `machine.*` HTTP routes) and NOT 101. The gate precedes the
+/// WS layer, so even an incomplete handshake is 404 while off.
+/// Flipping the flag on re-enables 101 (config is re-read per request).
+#[test]
+fn machine_link_machines_off_refused_404() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":false}}");
+    let port = server.port;
+    let raw_status_line = |method: &str, path: &str, headers: &str| -> String {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect machines-off");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("set read timeout");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).expect("set write timeout");
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\n{headers}\r\n");
+        stream.write_all(request.as_bytes()).expect("send machines-off request");
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            if find_header_end(&raw).is_some() {
+                break;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && !raw.is_empty() => break,
+                Err(err) => panic!("machines-off read failed: {err}"),
+            }
+        }
+        String::from_utf8_lossy(&raw).lines().next().unwrap_or_default().to_owned()
+    };
+    let link = "/api/experimental/machine/link";
+    assert_eq!(
+        raw_status_line("GET", link, MACHINE_LINK_WS_HEADERS),
+        "HTTP/1.1 404 Not Found",
+        "machines-off full upgrade (unauth exemption shape) must be 404, not 101"
+    );
+    assert_eq!(
+        raw_status_line("GET", link, &format!("{MACHINE_LINK_WS_HEADERS}Authorization: {AUTH}\r\n")),
+        "HTTP/1.1 404 Not Found",
+        "machines-off full upgrade (authed) must be 404"
+    );
+    assert_eq!(
+        raw_status_line("GET", link, "Connection: Upgrade\r\nUpgrade: websocket\r\n"),
+        "HTTP/1.1 404 Not Found",
+        "machines-off incomplete handshake must be 404 (gate precedes WS layer), not 400"
+    );
+    assert_eq!(
+        raw_status_line("GET", link, &format!("Connection: close\r\nAuthorization: {AUTH}\r\n")),
+        "HTTP/1.1 404 Not Found",
+        "machines-off plain authed GET must be 404"
+    );
+    // Control: the flag really is off — management routes take the
+    // `machines_gate` 403, the link route takes the handler 404.
+    let (status, body) = http_request_auth("GET", port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 403, "machines-off management route must be machines_gate 403: {body}");
+    assert_contains(&body, "\"ForbiddenError\"", "machines-off management tag");
+    // Flag on: the same upgrade is 101 again.
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    assert!(
+        machine_link_try_upgrade(port).is_some(),
+        "machines-on full upgrade must be 101 after flag flip"
+    );
+}
+
+/// Round40-4 (r40 §3.5) — SIGTERM with zero live link sockets exits
+/// without the 1s STOPPING grace (nothing was signalled to flush);
+/// exit status stays success (0). With a live link the grace still
+/// applies and 1008 is delivered first (`machine_link_sigterm_closes_1008`).
+#[test]
+fn machine_link_sigterm_no_links_exits_without_grace_sleep() {
+    let mut server = start_server_with_password("secret");
+    let pid = server.child.id();
+    let started = Instant::now();
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .expect("spawn kill -TERM");
+    assert!(status.success(), "kill -TERM {pid} failed: {status}");
+    let deadline = started + Duration::from_millis(900);
+    let exit_status = loop {
+        if let Some(status) = server.child.try_wait().expect("poll child after SIGTERM") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no-link SIGTERM must exit without the 1s grace sleep (took {:?})",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(exit_status.success(), "SIGTERM exit must be 0, got {exit_status}");
 }
 
 /// Round 32-2 — machine link garbage frames close 1008 (black-box leg
@@ -3763,6 +4184,7 @@ fn machine_link_upgrade_101_leg() {
 #[test]
 fn machine_link_garbage_frames_close_1008() {
     let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
     let port = server.port;
 
     // Masked client WebSocket frame (single FIN frame, opcode given).

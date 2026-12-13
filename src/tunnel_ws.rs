@@ -58,7 +58,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2735,6 +2735,105 @@ pub async fn browser_tunnel_ws_egress(ws: WebSocket, attachment: Arc<BrowserAtta
 /// `CLOSE = 1008n` for the Iroh carrier.
 pub const LINK_CLOSE_CODE: u16 = 1008;
 
+/// Concurrent link handshakes the home admits (upstream
+/// `handlers/machine.ts` `MAX_HANDSHAKES`: "Handshakes in progress
+/// across the server: what strangers can hold open at once, each for
+/// at most ten seconds"). A place is taken before the upgrade and
+/// given back when the handshake settles (hello accepted) or the
+/// socket ends, whichever comes first; with none free the upgrade is
+/// answered pre-upgrade as HTTP 503 (`makeMachineLink`'s
+/// `withPermitsIfAvailable` none branch).
+pub const LINK_MAX_HANDSHAKES: usize = 32;
+
+static LINK_HANDSHAKES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// One held handshake place ([`LINK_MAX_HANDSHAKES`]). RAII: dropping
+/// (socket end, refusal, timeout) gives the place back; [`release`]
+/// gives it back at handshake settle (hello accepted) while the
+/// established socket keeps running permit-free, matching upstream's
+/// semaphore, which wraps `Link.serve` returning at hello-open
+/// (`machines.connect` then runs outside it).
+pub struct LinkHandshakePermit {
+    released: bool,
+}
+
+impl LinkHandshakePermit {
+    /// Give the place back now; the socket may keep running. Idempotent.
+    pub fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            LINK_HANDSHAKES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for LinkHandshakePermit {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Take a handshake place if one is free.
+#[must_use]
+pub fn try_acquire_link_handshake() -> Option<LinkHandshakePermit> {
+    let mut current = LINK_HANDSHAKES_IN_FLIGHT.load(Ordering::SeqCst);
+    loop {
+        if current >= LINK_MAX_HANDSHAKES {
+            return None;
+        }
+        match LINK_HANDSHAKES_IN_FLIGHT.compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(LinkHandshakePermit { released: false }),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Handshake places currently held, pre-hello (tests).
+#[must_use]
+#[allow(dead_code)]
+pub fn link_handshakes_in_flight() -> usize {
+    LINK_HANDSHAKES_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+static LINK_SOCKETS: std::sync::LazyLock<Mutex<HashMap<u64, mpsc::UnboundedSender<u16>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static LINK_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn register_link_socket(sender: mpsc::UnboundedSender<u16>) -> u64 {
+    let id = LINK_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+    LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, sender);
+    id
+}
+
+fn unregister_link_socket(id: u64) {
+    LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+}
+
+/// Number of live machine-link sockets (tests).
+#[must_use]
+#[allow(dead_code)]
+pub fn machine_link_socket_count() -> usize {
+    LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// Signal every live machine-link socket to close with `code` and
+/// return how many were signalled (mirrors
+/// `pty_ws::close_all_client_mcp`): non-blocking unbounded sends; the
+/// owning socket task sends the actual bare `Close` frame. Server
+/// shutdown calls this with [`LINK_CLOSE_CODE`] (1008) before
+/// graceful-draining, upstream's routes-scope release closing every
+/// client with `CLOSE`.
+pub fn close_all_machine_links(code: u16) -> usize {
+    let senders: Vec<mpsc::UnboundedSender<u16>> = LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    let mut signalled = 0usize;
+    for sender in &senders {
+        if sender.send(code).is_ok() {
+            signalled += 1;
+        }
+    }
+    signalled
+}
+
 /// Wire protocol range this home speaks (`wire.ts` `PROTOCOL_MIN` /
 /// `PROTOCOL_MAX`): 3 is Frames-v3, 4 is mux-v1 (not served by this
 /// slice — see [`MachineLinkResponder`]).
@@ -3532,7 +3631,28 @@ async fn close_machine_link(ws: &mut WebSocket) {
 /// the link with a bare 1008 close and no reason; a protocol-mismatch
 /// hello first receives the encrypted `hello-refused` hint.
 pub async fn machine_link_ws_with_config(ws: WebSocket, config: MachineLinkConfig) {
+    machine_link_ws_with_permit(ws, config, None).await;
+}
+
+/// [`machine_link_ws_with_config`] carrying the caller's handshake
+/// place ([`try_acquire_link_handshake`], taken pre-upgrade by the
+/// route so a full house is a pre-upgrade 503): released when the
+/// hello is accepted or when the socket task ends, whichever first.
+pub async fn machine_link_ws_with_permit(ws: WebSocket, config: MachineLinkConfig, permit: Option<LinkHandshakePermit>) {
+    let (close_tx, close_rx) = mpsc::unbounded_channel::<u16>();
+    let socket_id = register_link_socket(close_tx);
+    machine_link_ws_run(ws, config, permit, close_rx).await;
+    unregister_link_socket(socket_id);
+}
+
+async fn machine_link_ws_run(
+    ws: WebSocket,
+    config: MachineLinkConfig,
+    mut permit: Option<LinkHandshakePermit>,
+    mut close_rx: mpsc::UnboundedReceiver<u16>,
+) {
     let mut ws = ws;
+    let shutdown_code = Arc::new(AtomicU64::new(u64::MAX));
     let mut session = match MachineLinkResponder::new(config, crate::types::now_ms()) {
         Ok(session) => session,
         Err(_) => {
@@ -3551,16 +3671,69 @@ pub async fn machine_link_ws_with_config(ws: WebSocket, config: MachineLinkConfi
     let mut queue: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
     loop {
         if queue.is_empty() {
-            let next = if session.is_open() {
-                ws.next().await
+            // Wait for the next socket message, the per-read handshake
+            // deadline (pre-hello only), or a shutdown close signal
+            // (`close_all_machine_links`): biased to the signal so a
+            // stopping server's close is not stuck behind a quiet peer.
+            let waited = if session.is_open() {
+                let signalled = shutdown_code.clone();
+                tokio::select! {
+                    biased;
+                    code = close_rx.recv() => {
+                        if let Some(code) = code {
+                            signalled.store(u64::from(code), Ordering::Relaxed);
+                        }
+                        None
+                    }
+                    next = ws.next() => Some(next),
+                }
             } else {
-                match tokio::time::timeout(std::time::Duration::from_secs(LINK_HANDSHAKE_TIMEOUT_SECS), ws.next()).await {
-                    Ok(next) => next,
+                let signalled = shutdown_code.clone();
+                match tokio::time::timeout(std::time::Duration::from_secs(LINK_HANDSHAKE_TIMEOUT_SECS), async {
+                    tokio::select! {
+                        biased;
+                        code = close_rx.recv() => {
+                            if let Some(code) = code {
+                                signalled.store(u64::from(code), Ordering::Relaxed);
+                            }
+                            None
+                        }
+                        next = ws.next() => Some(next),
+                    }
+                })
+                .await
+                {
+                    Ok(waited) => waited,
                     Err(_) => {
                         close_machine_link(&mut ws).await;
                         return;
                     }
                 }
+            };
+            let Some(next) = waited else {
+                // Shutdown signalled: bare close with the signalled
+                // code (1008 on server stop), no reason.
+                let code = shutdown_code.load(Ordering::Relaxed);
+                if code != u64::MAX {
+                    let _ = ws
+                        .send(Message::Close(Some(CloseFrame {
+                            code: u16::try_from(code).unwrap_or(LINK_CLOSE_CODE),
+                            reason: String::new().into(),
+                        })))
+                        .await;
+                    // Brief drain for the peer's close reply so the
+                    // eventual drop is a FIN after our frame, not a
+                    // reset racing it (client_mcp pattern).
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                        while let Some(Ok(message)) = ws.next().await {
+                            if matches!(message, Message::Close(_)) {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                }
+                return;
             };
             let Some(Ok(message)) = next else {
                 return;
@@ -3626,6 +3799,13 @@ pub async fn machine_link_ws_with_config(ws: WebSocket, config: MachineLinkConfi
                 if reply.close_after {
                     close_machine_link(&mut ws).await;
                     return;
+                }
+                // Handshake settled (hello accepted): the place goes
+                // back while the open socket runs on permit-free.
+                if session.is_open()
+                    && let Some(permit) = permit.as_mut()
+                {
+                    permit.release();
                 }
             }
             Err(_) => {
@@ -4999,6 +5179,45 @@ mod tests {
             }],
             paired: Vec::new(),
         }
+    }
+
+    #[test]
+    fn link_handshake_cap_32_refuses_33rd() {
+        assert_eq!(LINK_MAX_HANDSHAKES, 32, "upstream MAX_HANDSHAKES");
+        let baseline = link_handshakes_in_flight();
+        let mut permits = Vec::new();
+        for _ in 0..(LINK_MAX_HANDSHAKES - baseline) {
+            permits.push(try_acquire_link_handshake().expect("place free below cap"));
+        }
+        assert_eq!(link_handshakes_in_flight(), LINK_MAX_HANDSHAKES);
+        assert!(
+            try_acquire_link_handshake().is_none(),
+            "33rd concurrent handshake refused (route answers 503)"
+        );
+        // Settle frees a place without the socket ending.
+        permits[0].release();
+        permits[0].release();
+        assert_eq!(link_handshakes_in_flight(), LINK_MAX_HANDSHAKES - 1, "double release is a no-op");
+        permits.push(try_acquire_link_handshake().expect("settled place reusable"));
+        drop(permits);
+        assert_eq!(link_handshakes_in_flight(), baseline, "RAII drop returns every place");
+    }
+
+    #[test]
+    fn link_socket_registry_close_all_signals_1008() {
+        let before = machine_link_socket_count();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<u16>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<u16>();
+        let id1 = register_link_socket(tx1);
+        let id2 = register_link_socket(tx2);
+        assert_eq!(machine_link_socket_count(), before + 2);
+        assert_eq!(close_all_machine_links(LINK_CLOSE_CODE), before + 2);
+        assert_eq!(rx1.try_recv(), Ok(LINK_CLOSE_CODE));
+        assert_eq!(rx2.try_recv(), Ok(LINK_CLOSE_CODE));
+        assert_eq!(LINK_CLOSE_CODE, 1008);
+        unregister_link_socket(id1);
+        unregister_link_socket(id2);
+        assert_eq!(machine_link_socket_count(), before);
     }
 
     fn link_hello_json(protocol: i64) -> Vec<u8> {

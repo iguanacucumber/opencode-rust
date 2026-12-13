@@ -110,6 +110,7 @@ fn start_server_inner_opts(password: Option<&str>, capture_log: bool) -> Server 
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env_remove("OPENCODE_RUST_MAX_PAGE_COUNT")
         .stdin(Stdio::null());
     if let Some(path) = &log_path {
         let file = std::fs::File::create(path).expect("create server log capture file");
@@ -165,6 +166,38 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Restart this server on the same DB/directory with
+    /// `OPENCODE_RUST_MAX_PAGE_COUNT` set from the DB main-file size
+    /// (`file_size / 4096`, floor 1; page size is SQLite's default
+    /// 4096). The main file is the measure on purpose: uncheckpointed
+    /// WAL frames are not in it after the kill, but SQLite never
+    /// lowers the limit below the logical current size (upstream
+    /// `defect-response.test.ts:53-55`), so any positive cap at or
+    /// below the current size still makes the next growth write fail
+    /// with `SQLITE_FULL`. Keeps the same `Server` (serial guard,
+    /// paths, drop cleanup); the capped child drops the env on any
+    /// later plain spawn because normal spawns remove it.
+    fn restart_capped_at_current_size(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let main_len = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
+        let pages = (main_len / 4096).max(1);
+        let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+            .env("OPENCODE_RUST_PORT", self.port.to_string())
+            .env("OPENCODE_RUST_HOST", HOST)
+            .env("OPENCODE_RUST_DB", &self.db_path)
+            .env("OPENCODE_RUST_DIRECTORY", &self.directory)
+            .env("OPENCODE_RUST_MAX_PAGE_COUNT", pages.to_string())
+            .env_remove("OPENCODE_RUST_PASSWORD")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn capped opencode-rust binary");
+        self.child = child;
+        self.wait_until_ready(false);
     }
 
     /// Current captured stdout+stderr (empty for non-capturing spawns).
@@ -1597,5 +1630,150 @@ fn raw_target_guard_no_password_server() {
         spa.body.starts_with("<!doctype"),
         "clean unknown path keeps the SPA fallback, got: {}",
         &spa.body.chars().take(80).collect::<String>()
+    );
+}
+
+// --- defect storage-full legs (r38-3; OPENCODE_RUST_MAX_PAGE_COUNT seam) ---
+//
+// Upstream leg 1 (`defect-response.test.ts:49-65`) seeds
+// `PRAGMA max_page_count = 1` on the server's own connection, which a
+// spawned black-box server cannot receive (per-connection pragma;
+// r37 blocked list §2). `Db::open` now honours the test-support env
+// `OPENCODE_RUST_MAX_PAGE_COUNT` (positive integer only, file DBs,
+// after migrations; unset = no-op), so a seeded DB restarted via
+// `restart_capped_at_current_size` fails growth writes with real
+// `SQLITE_FULL` over the wire. Upstream legs 2/3 (TEMP shadow,
+// in-process log capture) stay at their r37 status — only the
+// storage-full legs are ported here.
+
+/// Exact upstream storage-full defect body: status 500 and bare
+/// `{"_tag":"UnknownError","message":"Storage is full","ref":"err_<8hex>"}`
+/// — exact key set/order (serde_json BTree map order coincides with
+/// insertion order here), no `data` envelope.
+fn assert_storage_full_500(resp: &Resp, context: &str) {
+    assert_eq!(resp.status, 500, "{context}: expected 500, body: {}", resp.body);
+    assert_err_ref_shape(&resp.body, context);
+    let reference = extract_string_field(&resp.body, "ref");
+    let expected = format!("{{\"_tag\":\"UnknownError\",\"message\":\"Storage is full\",\"ref\":\"{reference}\"}}");
+    assert_eq!(resp.body.trim(), expected, "{context}: exact storage-full body");
+}
+
+/// `{"data":{...}}` object substring (std-only info capture for import).
+fn data_object(body: &str) -> String {
+    let marker = "\"data\":";
+    let start = body
+        .find(marker)
+        .unwrap_or_else(|| panic!("expected a {marker:?} field in body: {body}"))
+        + marker.len();
+    let end = body
+        .rfind('}')
+        .unwrap_or_else(|| panic!("unterminated data object in body: {body}"));
+    body[start..end].to_string()
+}
+
+/// Seed a DB (session + one pending inbox item), capture the session
+/// info JSON, then restart capped at the current DB size.
+fn capped_seed() -> (Server, String, String) {
+    let mut server = start_server();
+    let port = server.port;
+    let session = create_session(port);
+    let seed_prompt = post(
+        port,
+        &format!("/api/session/{session}/prompt"),
+        "{\"text\":\"seed\",\"resume\":false}",
+    );
+    assert_eq!(seed_prompt.status, 200, "seed prompt body: {}", seed_prompt.body);
+    let read = get(port, &format!("/api/session/{session}"));
+    assert_eq!(read.status, 200, "seed session read body: {}", read.body);
+    let info_json = data_object(&read.body);
+    server.restart_capped_at_current_size();
+    (server, session, info_json)
+}
+
+/// Storage-full leg 1: session create with a huge title fails its
+/// synchronous DB upsert -> 500 `UnknownError` "Storage is full",
+/// and no session row is created.
+#[test]
+fn defect_storage_full_session_create_500() {
+    let (server, _session, _info) = capped_seed();
+    let title = format!("storagefullcreate{}", "x".repeat(60_000));
+    let resp = post(server.port, "/api/session", &format!("{{\"title\":\"{title}\"}}"));
+    assert_storage_full_500(&resp, "storage-full session create");
+
+    let list = get(server.port, "/api/session");
+    assert_eq!(list.status, 200, "session list after failed create body: {}", list.body);
+    assert!(
+        !list.body.contains("storagefullcreate"),
+        "failed create must not leave a session row: {}",
+        list.body
+    );
+}
+
+/// Upstream leg 1 verbatim (`defect-response.test.ts:57-63`): prompt
+/// with 60k text -> 500 exactly `{UnknownError, "Storage is full",
+/// ref:/^err_[0-9a-f]{8}$/}`, nothing queued.
+///
+/// Divergence from the r28 async path, probed against the capped
+/// binary: the HTTP prompt handler's checked enqueue
+/// (`enqueue_with_id_checked`) persists the inbox item first and
+/// propagates `SQLITE_FULL` synchronously, so the async
+/// `push_message` annotation (`error.message: "Storage is full"` on
+/// the RAM copy, pinned in-crate by
+/// `session::storage_full_push_message_annotates_async_copy`) never
+/// runs for a large prompt — matching upstream's synchronous 500.
+/// (A moderate prompt whose inbox row fits but whose stored
+/// user-message row does not would annotate the RAM copy, but the
+/// user-message wire projection drops `error`, so that annotation
+/// has no stable black-box assertion; the in-crate pin stands.)
+#[test]
+fn defect_storage_full_prompt_large_500() {
+    let (server, session, _info) = capped_seed();
+    // Post-restart the prompt handler's RAM-only session check would
+    // 404 a DB-only session; PATCH {} loads it into memory via
+    // `load_or_get` (its same-size upsert reuses the existing page,
+    // so it still succeeds under the cap).
+    let patch = patch(server.port, &format!("/api/session/{session}"), "{}");
+    assert_eq!(patch.status, 204, "loader patch body: {}", patch.body);
+
+    let large = "x".repeat(60_000);
+    let resp = post(
+        server.port,
+        &format!("/api/session/{session}/prompt"),
+        &format!("{{\"text\":\"{large}\"}}"),
+    );
+    assert_storage_full_500(&resp, "storage-full prompt (upstream leg 1)");
+
+    // Nothing queued for the failed prompt (only the seed item stays).
+    let inbox = get(server.port, &format!("/api/session/{session}/inbox"));
+    assert_eq!(inbox.status, 200, "inbox after failed prompt body: {}", inbox.body);
+    assert!(!inbox.body.contains(&large), "failed prompt must not be queued: {}", inbox.body);
+
+    let info = get(server.port, "/api/info");
+    assert_eq!(info.status, 200, "server must survive storage-full prompt: {}", info.body);
+}
+
+/// Storage-full leg 3: session import whose settled user message
+/// needs new pages fails its transaction -> 500 `UnknownError`
+/// "Storage is full", and neither the session nor the message is
+/// created.
+#[test]
+fn defect_storage_full_import_500() {
+    let (server, session, info_json) = capped_seed();
+    let import_id = "ses_storagefullimport1";
+    let info = info_json.replacen(&format!("\"id\":\"{session}\""), &format!("\"id\":\"{import_id}\""), 1);
+    assert!(info.contains(import_id), "import info id must be replaced: {info}");
+    let huge = "z".repeat(60_000);
+    let payload = format!(
+        "{{\"info\":{info},\"messages\":[{{\"id\":\"msg_storagefullimport\",\"type\":\"user\",\"text\":\"{huge}\",\"time\":{{\"created\":1}}}}]}}"
+    );
+    let resp = post(server.port, "/api/experimental/session/import", &payload);
+    assert_storage_full_500(&resp, "storage-full import");
+
+    let list = get(server.port, "/api/session");
+    assert_eq!(list.status, 200, "session list after failed import body: {}", list.body);
+    assert!(
+        !list.body.contains(import_id),
+        "failed import must not leave a session row: {}",
+        list.body
     );
 }

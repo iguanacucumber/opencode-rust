@@ -13,7 +13,7 @@ Source: anomalyco/opencode @ v2.5.1 (TypeScript/Effect). Target: standalone Rust
 | Storage (drizzle-sqlite upstream) | src/storage.rs (own rusqlite schema; interchange pending) |
 | Events (107-variant V2Event) | src/events.rs envelope {id,created,type,data} |
 | Config/agents/skills discovery | src/config.rs |
-| PTY WebSocket transport | src/pty_ws.rs (`PtyHub`/`PtyHandle`, WS handler; `pty_hub` in AppState in src/main.rs) — caveat: `ws_handler` spawns via `spawn_terminal`, a real PTY through util-linux `script(1)` when present on PATH (initial winsize via an `stty cols/rows; exec …` prefix; 80x24 for `ws_handler`) with stdio-pipe fallback when `script` is absent/fails; post-spawn resize is still recorded without ioctl (no live pty-slave fd; see the "Real-PTY child spawn" section in src/pty_ws.rs) |
+| PTY WebSocket transport | src/pty_ws.rs (`PtyHub`/`PtyHandle`, WS handler; `pty_hub` in AppState in src/main.rs) — caveat: `ws_handler` spawns via `spawn_terminal`, a real PTY through util-linux `script(1)` when present on PATH (initial winsize via an `stty cols/rows; exec …` prefix; 80x24 for `ws_handler`) with stdio-pipe fallback when `script` is absent/fails; post-spawn resize is real `TIOCSWINSZ` on master-backed (`portable-pty`) terminals, record-only on script/stdio fallbacks (see src/pty_ws.rs) |
 | Persistent PTY + connect tickets | src/pty_ws.rs `PersistentPtyHub` + `TicketStore` (both held in AppState as `pty_persistent`/`pty_tickets` in src/main.rs; `TicketStore::mint`/`consume` wired in the persistent-pty handlers in src/routes_misc.rs) — caveat: those handlers are backed by `PtyHub` live children + static `PERSISTENT_PTYS` metadata (round 23: hub children drain stdout/stderr into a bounded 2 MiB replay ring from spawn, and Info `output` offsets, snapshot/read text and connect replay read the live handle directly — `PERSISTENT_REPLAY_CAPACITY_BYTES` in src/pty_ws.rs, persistent handlers in src/routes_misc.rs); `PersistentPtyHub` is bookkeeping only (spawns nothing, no process-global bridge in its `snapshot`) and is not the route backing store |
 | Experimental space sync | src/space.rs `SpaceStore` (in-memory MVS; `space_store` in AppState, handlers in src/routes_misc.rs) — caveat: in-memory only, no persistence/offline store |
 | Experimental blob/media | `blobs`/`blob_catalog`/`blob_refs` tables + `Db::put_blob`/`put_catalog` et al. in src/storage.rs; handlers (`blob_*`/`media_get`) in src/routes_misc.rs, prompt-path externalize in src/session.rs `Engine::externalize_attachments` — caveats: catalog handlers' wire source is still the in-memory `BLOBS` entries (DB catalog shape cannot carry name/sessionID/type/updated, per `blob_create`); `media_get` serves stored bytes from `Db::get_blob` without the upstream referenced-only (`blob_refs`) check (documented deviation in `media_get`); real `media.test.ts` still 0/2 (see Round 9 verification) |
@@ -58,7 +58,7 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
 - Real upstream against real TS servers (shim; final round-9 `scripts/upstream-a.sh` + `scripts/upstream-b.sh` runs): A-class 42/44 pass (the 2 failures remain shim-structural, not Rust HTTP parity — `automation.test.ts` "starts one child for a due automation when two servers share a database" and `heap-dump.test.ts` "reports a failed write without blocking later snapshots"; see the round 4/5 bullet above and docs/upstream-shim.md). B-class: 23/42 pass / 19 fail / 0 harness errors (`results.json` summary `{"pass":23,"fail":19,"errors":0,"files":13}` in the final run dir `/tmp/tmp.flBgw1LWCd`; up from 20/42 at round 8 — the flips vs the pre-final 20/42 B run are flag +1 and fetch +2). B files fully passing: `flag` 5/5, `pty-transport` 2/2, `cors` 2/2, `model` 1/1.
 - Shim env (docs/upstream-shim.md, "Round 9 shim v5"): `Flag.Overrides` is now read from the Effect context and forwarded as `OPENCODE_FLAGS` on dedicated spawns, so `flag.test.ts` passes real 5/5 (was 4/1 — the sole round-8 failure, "lets OPENCODE_FLAGS override config", now passes both `full_codemode` and `-full_codemode` subcases). Password forwarding (`options.password` → `OPENCODE_RUST_PASSWORD`) plus an authenticated readiness probe (bare 401 counts as ready) un-breaks the password spawns: the fetch Basic-auth test is no longer in the final B run's fail list. `options.cors` is materialized into the dedicated config on the content-materialize branch; the round-9 commit also records shim `app.version` → env translation. Remaining shim-structural items are in Follow-ups.
 - Media/blob DB: `src/storage.rs` now carries `blobs` (content-addressed bytes) + `blob_catalog` + `blob_refs` tables and the `Db::put_blob`/`put_catalog`/`get_blob`/… API. `blob_create` writes bytes to the DB under their SHA-256 (skipping the write when the hash is already present, upstream `save()` do-nothing-on-conflict semantics) and mirrors a catalog row via `Db::put_catalog`, but the catalog handlers' wire source remains the in-memory `BLOBS` entries (the DB catalog shape cannot carry name/sessionID/type/updated — comment in `blob_create` in src/routes_misc.rs). `media_get` now serves stored bytes from `Db::get_blob` (with a documented deviation: no referenced-only `blob_refs` check yet). The prompt path externalizes inline attachments via `Engine::externalize_attachments` (src/session.rs): bytes stored with `Db::put_blob`, `media:<sha256>` ref parts returned and stored on the message. Caveat: real `media.test.ts` still passes 0/2 — first failure `:108` (opted-in `message.list` receives inline `{data,mime}` vs expected `{uri:"media:…",bytes}`), then `:315` (inbox files) — DB backing landed, real media-ref projection/inbox parity has not (see Follow-ups).
-- Real PTY via `script(1)`: `spawn_terminal` in src/pty_ws.rs prefers util-linux `script -qec <inner> /dev/null`, which allocates a real pty slave for the command (`isatty() == true`, line discipline; ONLCR applies), with the initial winsize set inside the pty by an `stty cols <cols> rows <rows>; exec …` prefix before exec (`script_command`); when `script` is absent from PATH or its spawn fails it falls back to stdio pipes and reports `is_real_pty == false`. It is wired into `ws_handler` for the ordinary PTY WebSocket (spawn size 80x24); src/pty_ws.rs unit tests cover the echo/ONLCR (`hello\r\n`), winsize (`stty size` → `37 123` for 123x37), and empty-cmd default-shell cases, and tests/official_pty.rs adds a real WebSocket client asserting the 101 upgrade + echo round-trip (official_pty: 26 active, was 24 at round 8). Caveats unchanged: post-spawn resize is recorded only (no TIOCSWINSZ on a live slave — needs `openpty`/`forkpty`; see src/pty_ws.rs), and the persistent-PTY routes are still backed by `PtyHub` + static `PERSISTENT_PTYS` metadata, so snapshot/read still report honest empties.
+- Real PTY via `script(1)`: `spawn_terminal` in src/pty_ws.rs prefers util-linux `script -qec <inner> /dev/null`, which allocates a real pty slave for the command (`isatty() == true`, line discipline; ONLCR applies), with the initial winsize set inside the pty by an `stty cols <cols> rows <rows>; exec …` prefix before exec (`script_command`); when `script` is absent from PATH or its spawn fails it falls back to stdio pipes and reports `is_real_pty == false`. It is wired into `ws_handler` for the ordinary PTY WebSocket (spawn size 80x24); src/pty_ws.rs unit tests cover the echo/ONLCR (`hello\r\n`), winsize (`stty size` → `37 123` for 123x37), and empty-cmd default-shell cases, and tests/official_pty.rs adds a real WebSocket client asserting the 101 upgrade + echo round-trip (official_pty: 26 active, was 24 at round 8). Caveats: post-spawn resize is real on master-backed terminals (`portable-pty`, r30) and record-only on script/stdio fallbacks; persistent-PTY snapshot/read come from the live `PtyHub` replay ring (r23).
 
 ## Intended divergences / quirks kept
 
@@ -69,7 +69,7 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
 
 ## Follow-ups
 
-- Plugin JS runtime, voice, machine/push: routes exist, implementations pending (see official-classification.md). Space sync landed as in-memory `SpaceStore` in src/space.rs (no persistence). PTY WS transport landed in src/pty_ws.rs with a real PTY via `script(1)` for the ordinary spawn (round 9; initial winsize via `stty`), but post-spawn resize/ioctl fidelity is still pending (resize recorded only, no TIOCSWINSZ on a live slave — needs `openpty`/`forkpty`), and persistent-PTY snapshot/read now read the `PtyHub` handle's pre-attach replay ring (2 MiB cap, wired round 23; `PersistentPtyHub` spawns nothing and is not the route backing store).
+- Plugin JS runtime, voice, machine/push: routes exist, implementations pending (see official-classification.md). Space sync landed as in-memory `SpaceStore` in src/space.rs (no persistence). PTY WS transport landed in src/pty_ws.rs with a real PTY via `script(1)` for the ordinary spawn (round 9; initial winsize via `stty`), post-spawn resize is real on master-backed terminals (r30 `portable-pty`), record-only on fallbacks, and persistent-PTY snapshot/read now read the `PtyHub` handle's pre-attach replay ring (2 MiB cap, wired round 23; `PersistentPtyHub` spawns nothing and is not the route backing store).
 - B-class residuals (round-10 list; 19/42 B-class tests still fail against real TS servers in the final round-9 B run — 23/42 pass, up from 20/42 at round 8 and 13/42 at round 6; behavioral-parity gaps behind routes that are now all registered (212/212), so registration alone does not close these). Per file, first failing assert in the final-run logs (categories carried from docs/r8-b-analysis.md where the locus is unchanged):
   - `fetch.test.ts` (7/14 fail): missing-folder loop now fails at `/api/session/global/form` 200 vs expected 404 (`:56`; earlier endpoints in that loop now pass); custom-CORS test at `:301` (preflight status/allow-headers parity — Rust now receives the dedicated config, so this is Rust-side); OpenAI OAuth occupy-port tests ×3 at `:453`/`:466`/`:479` (class C, wontfix upstream-b); session-view test at `:516`; pending-session routing test at `:588`. Flipped to pass in round 9: session-interrupt 404 test and the Basic-auth (`password`) test.
   - `fs.test.ts` (3/5 fail): test 1 MCP-reuse 5 s timeout (no assert frame; MCP spawn-on-location-load still missing, or mark wontfix-C); test 2 Range/conditional at `:216` (If-Modified-Since → 304 vs 200); test 4 HEAD/abort fd-count at `:405` (class C — fds of the bun process). Watch and downloads tests now pass.
@@ -115,7 +115,7 @@ there is still no JS runtime in the process.
 | Tools | `src/tools.rs` | Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `list`, `webfetch`, `websearch`; snapshots/diffs for write/edit |
 | PTY | `src/pty_ws.rs`, PTY routes in `src/routes_misc.rs` | `PtyHub`/`PtyHandle`, `PersistentPtyHub`, `TicketStore`; ordinary WS spawns a real PTY via util-linux `script(1)` when available; hub/persistent children drain output into a 2 MiB replay ring from spawn (r23) |
 | Space | `src/space.rs` `SpaceStore` | Spec `Space.*` sync/store, bus-backed subscribe, optional JSON sidecar persistence |
-| Machine | `src/machine.rs` `MachineStore`, `src/machine_workspace.rs`, `src/tunnel_ws.rs` | Invite/ticket store, local machine routes, workspace registry and WS upgrade/echo; no link transport |
+| Machine | `src/machine.rs` `MachineStore`, `src/machine_workspace.rs`, `src/tunnel_ws.rs` | Invite/ticket store, local machine routes, workspace registry, Noise XX Link over WS (Frames echo, r32) |
 | Artifact | Artifact routes + local store in `src/routes_misc.rs` | `experimental.artifacts` gate, local on-disk provider under `<directory>/.opencode/artifacts/<id>/` |
 | Automation | Automation routes in `src/routes_misc.rs` | Experimental CRUD/pause/resume/runNow; persisted in SQLite, due runs executed lazily |
 
@@ -203,9 +203,9 @@ stores (see Limitations).
 - **Machine.** `MachineStore` is a process-local invite/file-ticket store
   (`ocjoin_` payloads, URL-only reach); the HTTP machine routes use a separate
   static `MACHINES` subset, so there are still two stores and two join shapes.
-  Machine workspaces are registered from config and the tunnel/link WebSockets
-  upgrade and echo. There is no Noise/Link/Frames/Identity stack, no machine
-  driver and no Iroh endpoint.
+  Machine workspaces are registered from config; tunnel/link WebSockets
+  speak Noise XX + Frames (r32) with persisted home identity (r32-7).
+  There is no Iroh endpoint/dial and no machine driver.
 - **Artifact.** Artifacts are gated by `experimental.artifacts`, persisted per
   directory as `meta.json` + `files/<relpath>` snapshots, with a process-local
   id→directory index and the spec error shapes. The `local` provider is the
@@ -220,7 +220,7 @@ stores (see Limitations).
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **332/332 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **332 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 10 `#[ignore]` anchors; CI pass-rate block recomputes next run |
+| Rust ported official suites | **342/342 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **342 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 10 `#[ignore]` anchors; CI pass-rate block recomputes next run |
 | Upstream A | **51/51 pass, 0 fail** | re-verified result JSON for 20 files (`automation`, `config`, `heap-dump`, `session-*`, …) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
 | Upstream C-partial | **34/34 pass, 0 fail** | 12 files: `artifact` 1, `codemode-api` 1, `job` 1, `provider` 1, `remote-access` 3, `machine-workspace-routes` 2, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 28 cases, not 28 C files |
@@ -304,8 +304,8 @@ What these numbers do **not** mean:
    `scripts/official-full.sh` lists the per-file reason; this is separate from
    the 10 pending ported Rust tests.
 5. **10 structural pending ported tests.** Breakdown (anchored `#[ignore]`
-   grep at HEAD `b1e3d27`, static count — 342 `#[test]`/`#[tokio::test]`
-   attrs − 10 pending = 332 active; recompute on next CI/r38 run if tests
+   grep at HEAD `b1e3d27`, static count — 348 `#[test]`/`#[tokio::test]`
+   attrs − 10 pending = 342 active; recompute on next CI/r38 run if tests
    land): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
    TS-internal injections, 1 live-xAI voice entitlement), 2 in
    `tests/official_experimental.rs` (Iroh, workerd machine link;
@@ -342,7 +342,7 @@ What these numbers do **not** mean:
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 332-test figure (HEAD `b1e3d27` static count;
+   `docs/r17-video.md`). The 342-test figure (HEAD `b1e3d27` static count;
    pending recompute next CI/r38) is hermetic and excludes these.
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
    cache, `ps` instantaneous RSS; no peak/leak measurement. Current
@@ -366,10 +366,10 @@ What these numbers do **not** mean:
 - Route count from `docs/route-coverage.md` (212 registered / 0 missing; 176
   `.route` registrations, 231 method bindings, 18 extra routes).
 - Pending count re-checked at HEAD with the anchored attribute grep:
-  10 = 5 events + 2 experimental + 3 mcp (298 `#[test]`/`#[tokio::test]`
-  attrs in `tests/official_*.rs` minus 11 anchored `#[ignore]`s). The
+  10 = 5 events + 2 experimental + 3 mcp (348 `#[test]`/`#[tokio::test]`
+  attrs in `tests/official_*.rs` minus 10 anchored `#[ignore]`s). The
   three round-19 auth regressions are active, so the ported suite is
-  332 active / 0 fail.
+  342 active / 0 fail.
 - A/B/C sums from the cached result JSONs: A 51/51 across 20 files, B 42/42
   across 13 files, C 36/36 across 15 files. Harness provenance and limits as in
   `docs/UPSTREAM-TESTS.md` "Round 19 re-verification".
@@ -385,7 +385,7 @@ What these numbers do **not** mean:
   21,940 KiB release, 415 models).
 - Cross-checks: `docs/r17-remaining.md` (dated r17 audit: 18 pending
   capability buckets at that time; superseded by the anchored HEAD count
-  above, 11), `docs/r17-iroh.md` (defer Iroh, carrier first),
+  above, 10), `docs/r17-iroh.md` (defer Iroh, carrier first),
   `docs/r18-createroutes.md` (dated r18 audit: 30 NOT-RUN C files at that
   time and createRoutes ceiling; 27 NOT-RUN at HEAD per
   `scripts/official-full.sh`).

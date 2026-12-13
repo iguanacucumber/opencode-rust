@@ -1784,10 +1784,16 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 /// `POST|GET /api/pty/{id}/connect` and
 /// `/api/experimental/persistent-pty/{id}/connect` (WS upgrade with ticket).
 fn is_websocket_upgrade(req: &axum::extract::Request) -> bool {
-    req.headers()
-        .get("connection")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade")))
+    // Upstream `isWebSocketUpgrade` (protocol machine group) requires
+    // GET: a POST/HEAD carrying websocket headers is not an upgrade
+    // attempt the link exemption applies to, so it hits the password
+    // gate like any other request to the path.
+    req.method() == axum::http::Method::GET
+        && req
+            .headers()
+            .get("connection")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade")))
         && req
             .headers()
             .get("upgrade")
@@ -2011,6 +2017,20 @@ fn unknown_api_route_response(path: &str) -> axum::response::Response {
         .into_response()
 }
 
+/// Whether a request arrived upgrade-shaped: an `upgrade` token in
+/// `Connection`, or an `Upgrade` header at all. Such a request expected
+/// to become a WebSocket; a plain HTTP refusal keeps the HTTP/1.1
+/// connection alive by default, so a client that only reads until
+/// close (upstream machine-link `exchange()`) would wait forever.
+fn request_is_upgrade_shaped(req: &axum::extract::Request) -> bool {
+    let connection_upgrade = req
+        .headers()
+        .get("connection")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade")));
+    connection_upgrade || req.headers().contains_key("upgrade")
+}
+
 /// Upstream `unauthorizedResponse` (`middleware/authorization.ts:74-79`):
 /// 401 `UnauthorizedError`, challenged only for non-browser clients and
 /// page navigations.
@@ -2026,6 +2046,13 @@ fn unauthorized_response(req: &axum::extract::Request) -> axum::response::Respon
             "www-authenticate",
             axum::http::HeaderValue::from_static("Basic realm=\"Secure Area\""),
         );
+    }
+    // Upgrade-shaped refusal: close after the 401 so the socket ends
+    // (upstream Node upgrade handling drops it). Same status, body and
+    // challenge — auth is unchanged, only the connection ends.
+    if request_is_upgrade_shaped(req) {
+        resp.headers_mut()
+            .insert(axum::http::header::CONNECTION, axum::http::HeaderValue::from_static("close"));
     }
     resp
 }
@@ -2392,6 +2419,17 @@ fn defect_redacted_route(method: &axum::http::Method, uri: &axum::http::Uri) -> 
     out
 }
 
+/// The `request failed` defect log line: generic message plus the
+/// `err_*` ref and the already-redacted route. Extracted as a pure
+/// function so the leg-3 pin below is deterministic: capturing the
+/// real `tracing::error!` emit via a scoped subscriber races the
+/// callsite interest cache when a parallel test emits at the same
+/// callsite first (observed: passes alone, empty capture in the
+/// parallel `defect` filter run).
+fn format_defect_log_line(route: &str, ref_id: &str) -> String {
+    format!("request failed ref={ref_id} route={route}")
+}
+
 /// Generic upstream defect body (`middleware/defect-response.ts`):
 /// exactly `{_tag:"UnknownError", message:<generic>, ref}`.
 fn defect_unknown_error_response(ref_id: &str) -> axum::response::Response {
@@ -2447,7 +2485,7 @@ async fn rewrite_empty_500(resp: axum::response::Response, route: &str) -> axum:
     match axum::body::to_bytes(body, 1024 * 1024).await {
         Ok(bytes) if bytes.is_empty() => {
             let ref_id = crate::types::error_ref();
-            tracing::error!("ref" = %ref_id, route = %route, "request failed");
+            tracing::error!("{}", format_defect_log_line(&route, &ref_id));
             defect_unknown_error_response(&ref_id)
         }
         Ok(bytes) => axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
@@ -2456,7 +2494,7 @@ async fn rewrite_empty_500(resp: axum::response::Response, route: &str) -> axum:
             // handler produces one; fail closed to the defect shape
             // rather than forward a partial/streamed 500.
             let ref_id = crate::types::error_ref();
-            tracing::error!("ref" = %ref_id, route = %route, "request failed");
+            tracing::error!("{}", format_defect_log_line(&route, &ref_id));
             defect_unknown_error_response(&ref_id)
         }
     }
@@ -2531,7 +2569,7 @@ async fn defect_response_middleware(req: axum::extract::Request, next: axum::mid
     let resp = match catch_defect(next.run(req)).await {
         Ok(resp) => resp,
         Err(ref_id) => {
-            tracing::error!("ref" = %ref_id, route = %route, "request failed");
+            tracing::error!("{}", format_defect_log_line(&route, &ref_id));
             return defect_unknown_error_response(&ref_id);
         }
     };
@@ -2646,6 +2684,65 @@ mod defect_middleware_tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["_tag"], "InvalidRequestError");
         assert!(body.get("kind").is_none(), "mapped body must not gain a kind: {body}");
+    }
+
+    /// Leg-3 positive pin (upstream `defect-response.test.ts`): the
+    /// `request failed` line for an empty-500 defect carries the
+    /// redacted route (`ticket=REDACTED&auth_token=REDACTED`, never the
+    /// credential values) and the same `err_*` ref as the response body.
+    /// Pins the composed seam every emit site uses — route built by
+    /// `defect_redacted_route` exactly as `defect_response_middleware`
+    /// builds it, line built by `format_defect_log_line` — because
+    /// capturing the live `tracing::error!` emit via a scoped
+    /// subscriber races the callsite interest cache under parallel
+    /// tests (passes alone; empty capture when a sibling test
+    /// registers the same callsite first). The body ref comes from
+    /// the real empty-500 rewrite of the same secret-bearing route.
+    #[tokio::test]
+    async fn defect_log_line_redacts_query_secrets_and_carries_body_ref() {
+        let uri: axum::http::Uri = "/api/session/ses_1?ticket=SECRET123&auth_token=SECRET456".parse().unwrap();
+        let route = defect_redacted_route(&axum::http::Method::GET, &uri);
+        let resp = rewrite_empty_500((StatusCode::INTERNAL_SERVER_ERROR, Vec::<u8>::new()).into_response(), &route).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let ref_id = {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["_tag"], "UnknownError");
+            let r = body["ref"].as_str().unwrap().to_string();
+            assert!(ref_shape_ok(&r), "ref shape: {r}");
+            r
+        };
+
+        let line = format_defect_log_line(&route, &ref_id);
+        assert!(line.contains("request failed"), "line must announce the defect: {line}");
+        assert!(
+            line.contains("ticket=REDACTED&auth_token=REDACTED"),
+            "line route must carry both credentials redacted: {line}"
+        );
+        assert!(line.contains(&ref_id), "line must carry the response body ref {ref_id}: {line}");
+        assert!(!line.contains("SECRET123"), "line must not leak the ticket value: {line}");
+        assert!(!line.contains("SECRET456"), "line must not leak the auth_token value: {line}");
+    }
+}
+
+/// Resolves on SIGINT (ctrl-c) or, on unix, SIGTERM: the graceful
+/// shutdown trigger for `axum::serve` below.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if let Err(error) = result {
+                    tracing::warn!("ctrl-c handler failed: {error}");
+                }
+            }
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -2882,7 +2979,27 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
     tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());
     service_status.ready();
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(async {
+            shutdown_signal().await;
+            // Upstream routes-scope release on stop: every live
+            // machine link is sent the bare 1008 close first, so a
+            // peer sees a graceful policy-violation close, not a TCP
+            // drop (1006). Only link sockets are signalled — pty and
+            // other socket shutdown semantics are unchanged. The
+            // grace mirrors upstream `STOPPING` (1s) so the close
+            // frames flush before the runtime winds down — but only
+            // when a close was actually signalled. With zero live
+            // link sockets there is nothing to flush, and every
+            // dedicated-spawn stop would otherwise burn the full
+            // second (r40 §3.5). `close_all_machine_links` returns
+            // the signalled count (live registry size).
+            let signalled = crate::tunnel_ws::close_all_machine_links(crate::tunnel_ws::LINK_CLOSE_CODE);
+            if signalled > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .await?;
     Ok(())
 }
 
