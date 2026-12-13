@@ -1496,7 +1496,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
     });
     let stream = futures_util::stream::once(async move { Ok(seed_ev) }).chain(rest);
     Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("ping"))
+        .keep_alive(KeepAlive::new())
         .into_response()
 }
 

@@ -47,8 +47,11 @@
 //! Round 13 live-provider slices (still `#[ignore]` for CI hermeticity):
 //! `generate_text_returns_data_text_envelope` runs a real OpenRouter
 //! free-model call via per-test env passthrough (default harness stays
-//! key-stripped); `voice_session_transports_and_errors` probes the Go key
-//! against the `accept_empty` stub (no broker, no 403 decision);
+//! key-stripped); `voice_session_transports_and_errors` probes the
+//! provider-backed `gpt-live-1` webrtc leg with the Go key (upstream 403
+//! workspace entitlement -> 503; org header does not unlock and the id is
+//! absent from the live catalog — see `docs/r17-voice.md`), while the grok
+//! websocket and fake `"unavailable"` legs still miss upstream;
 //! `video_generate_lifecycle_and_blob_range` seeds its blob leg via
 //! `blob_create` while the job-lifecycle leg stays blocked.
 //!
@@ -2498,18 +2501,22 @@ fn voice_models_exact_catalog_shape() {
 /// Upstream `voice.test.ts` session transports + error mapping
 /// (`handlers/voice.ts`: InvalidRequest 400, Unavailable 503).
 ///
-/// Round 13 check with the OpenCode Go key: this test now spawns with
-/// `OPENCODE_GO_API_KEY` passed through from the parent env, but the route
-/// is still `post(accept_empty)` (`routes_misc.rs`) — it ignores model,
-/// transport, and credentials entirely and returns 200 located `{data:{}}`
-/// for every body (probe-verified with the Go key in the child env: the
-/// webrtc, websocket, invalid, and unavailable bodies all answered 200
-/// `{data:{}}`, and `voice/models` answered `data:[]`; no 403 model-access
-/// decision is reachable because no broker/provider call exists). Keep
-/// the upstream assertions unweakened; un-ignore only when a real SDP/WS
-/// voice broker backs this route.
+/// Round 17 check with the OpenCode Go key: the route is no longer the
+/// r13 `accept_empty` stub — it is provider-backed (`voice_session_handler`,
+/// `routes_misc.rs`). The gpt-live-1/webrtc leg reaches
+/// `GoProvider::voice_session_for` -> `POST /live/sessions`, which answers
+/// 403 `permission_error` ("Model access is disabled for gpt-live-1 in this
+/// workspace"), mapped to 503 `ServiceUnavailableError`; the org header does
+/// not unlock it and `gpt-live-1` is absent from the live catalog (only
+/// `gpt-live-1.1`; docs/r17-voice.md). The grok-voice-3.0 websocket leg is
+/// 503 `"voice transport unavailable"` (no xAI credentials), not the
+/// upstream wss URL. The `invalid` model is 400 as expected, but the fake
+/// `"unavailable"` model is 400 `"unknown voice model"` (not upstream's
+/// fake-service 503), so that leg cannot be extracted as an active test.
+/// Keep the upstream assertions unweakened; un-ignore only when a real
+/// SDP/WS broker and gpt-live entitlement exist.
 #[test]
-#[ignore = "needs-live-provider: voice transport broker absent (accept_empty stub ignores credentials incl. Go key); upstream voice.test.ts"]
+#[ignore = "needs-live-provider: gpt-live-1 403 workspace entitlement, org header no-op and id absent from live catalog (docs/r17-voice.md); grok WS + fake unavailable 503 absent"]
 fn voice_session_transports_and_errors() {
     let server = start_server_with_passthrough(&["OPENCODE_GO_API_KEY"]);
     let rtc = post_json(

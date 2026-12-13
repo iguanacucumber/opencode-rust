@@ -656,9 +656,122 @@ fn artifact_disabled_list_and_providers_403() {
     assert_eq!(status, 403, "disabled artifacts providers body: {body}");
 }
 
+/// A-class file, partially ported: built-in `local` provider store —
+/// `artifact.test.ts:110-115,120-163,181-193,220-226` (providers list
+/// carries the built-in `local` provider; create a local artifact,
+/// list it, get its inlined text snapshot, serve the entry through
+/// `/view/`, patch the files at the same id/url, delete then 404).
+/// Upstream enables the flag through the served directory's
+/// `opencode.json`; this port writes the same file (re-read per
+/// request by `config::artifacts_enabled`, the pattern already used by
+/// `automation_create_run`) with no `plugins` entry.
+/// Deliberately excluded (still class C): the plugin-registered `s3`
+/// provider legs (`:110-115,195-218`) and the
+/// `Context.get(LocationServiceMap)` provider-removal leg
+/// (`:231-259`) — see `artifact_plugin_provider_leg_ignored`. This
+/// port creates the sessionless artifact shape (upstream's
+/// "Standalone report" case, `:154-163`), so the session-linked
+/// `sessionID` echo is not asserted. Header-level `/view` assertions
+/// (`location`, `content-type`, `content-security-policy`) are
+/// excluded because this raw HTTP helper returns status+body only; the
+/// redirect status itself is asserted below.
 #[test]
-#[ignore = "C: JS plugin artifact provider (serveRoutes/pluginsLoaded, ctx.experimental.artifact.transform s3); disabled leg 403 + enabled local store landed (r13), plugin s3 leg structural"]
-fn artifact_plugin_backed_ignored() {
+fn artifact_local_store_lifecycle() {
+    let server = start_server();
+    write_dir_config(&server, "{\"experimental\":{\"artifacts\":true}}");
+
+    // Providers: the built-in local provider is the only one, default.
+    let (status, body) = http_request("GET", server.port, "/api/experimental/artifacts/providers", None);
+    assert_eq!(status, 200, "artifact providers body: {body}");
+    assert_contains(&body, "\"data\":[{", "artifact providers data");
+    assert_contains(&body, "\"id\":\"local\"", "artifact providers local id");
+    assert_contains(&body, "\"name\":\"Local\"", "artifact providers local name");
+    assert_contains(&body, "\"default\":true", "artifact providers local default");
+    assert_eq!(
+        body.matches("\"id\":\"").count(),
+        1,
+        "artifact providers has exactly one provider (no plugin s3): {body}"
+    );
+
+    // Create a local artifact; the view URL embeds the generated id.
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        "/api/experimental/artifacts",
+        Some("{\"title\":\"hi\",\"files\":{\"index.html\":\"<h1>hi</h1>\"}}"),
+    );
+    assert_eq!(status, 200, "artifact create body: {body}");
+    let id = json_id_with_prefix(&body, "art_");
+    assert_contains(&body, "\"provider\":\"local\"", "artifact create provider");
+    assert_contains(&body, "\"title\":\"hi\"", "artifact create title");
+    assert_contains(&body, "\"entry\":\"index.html\"", "artifact create entry");
+    assert_contains(
+        &body,
+        &format!("\"url\":\"/api/experimental/artifacts/{id}/view/\""),
+        "artifact create view url",
+    );
+
+    // List contains the created id.
+    let (status, body) = http_request("GET", server.port, "/api/experimental/artifacts", None);
+    assert_eq!(status, 200, "artifact list body: {body}");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "artifact list contains created id");
+
+    // Get inlines the text snapshot from the local store.
+    let (status, body) = http_request("GET", server.port, &format!("/api/experimental/artifacts/{id}"), None);
+    assert_eq!(status, 200, "artifact get body: {body}");
+    assert_contains(&body, "\"files\":{\"index.html\":\"<h1>hi</h1>\"}", "artifact get inlined files");
+
+    // Bare /view redirects to /view/ so relative asset URLs resolve.
+    let (status, body) = http_request("GET", server.port, &format!("/api/experimental/artifacts/{id}/view"), None);
+    assert_eq!(status, 308, "artifact bare view redirect body: {body}");
+
+    // /view/ serves the entry HTML bytes.
+    let (status, body) = http_request("GET", server.port, &format!("/api/experimental/artifacts/{id}/view/"), None);
+    assert_eq!(status, 200, "artifact view body: {body}");
+    assert_eq!(body, "<h1>hi</h1>", "artifact view serves the entry file");
+
+    // Patch replaces files at the same id; /view/ serves the new bytes.
+    let (status, body) = http_request(
+        "PATCH",
+        server.port,
+        &format!("/api/experimental/artifacts/{id}"),
+        Some("{\"files\":{\"index.html\":\"<h1>v2</h1>\"}}"),
+    );
+    assert_eq!(status, 200, "artifact patch body: {body}");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "artifact patch keeps the id");
+    let (status, body) = http_request("GET", server.port, &format!("/api/experimental/artifacts/{id}/view/"), None);
+    assert_eq!(status, 200, "artifact patched view body: {body}");
+    assert_eq!(body, "<h1>v2</h1>", "artifact view serves the patched entry file");
+
+    // Delete removes the record; get is 404 thereafter.
+    let (status, body) = http_request("DELETE", server.port, &format!("/api/experimental/artifacts/{id}"), None);
+    assert_eq!(status, 204, "artifact delete body: {body}");
+    let (status, body) = http_request("GET", server.port, &format!("/api/experimental/artifacts/{id}"), None);
+    assert_eq!(status, 404, "artifact get deleted body: {body}");
+    assert_contains(&body, "\"ArtifactNotFoundError\"", "artifact get deleted tag");
+}
+
+/// C: plugin-backed artifacts — `artifact.test.ts:29-118,195-218`
+/// writes a custom plugin (`ctx.experimental.artifact.transform`),
+/// waits `pluginsLoaded`, expects local + plugin `s3` providers, then
+/// creates/reads/lists with `provider:"s3"`.
+/// Update (round 17b): the disabled leg below passes against the
+/// existing binary — with no config the list is 403 `ForbiddenError`
+/// (`artifact.test.ts:106-108`); the enabled built-in `local` store now
+/// has its own active port (`artifact_local_store_lifecycle` above).
+/// Kept ignored for the plugin leg alone: the standalone binary has no
+/// JS plugin runtime (`serveRoutes`/`pluginsLoaded`,
+/// `ctx.experimental.artifact.transform`), so `artifact_providers`
+/// echoes `local` only and a `provider:"s3"` create answers 404
+/// `ProviderNotFoundError{providerID:"s3"}` (verified). Upstream passes
+/// this file under shim v11, which executes the plugin inside the JS
+/// test process and intercepts the artifact routes — a harness-side
+/// capability, not a Rust route surface. Fix: a JS plugin provider
+/// registry feeding `artifact_providers` / `artifact_create` in
+/// `src/routes_misc.rs`.
+#[test]
+#[ignore = "C: JS plugin artifact provider (serveRoutes/pluginsLoaded, ctx.experimental.artifact.transform s3); disabled leg 403 passes, local store active port exists, plugin s3 leg structural (upstream green via shim v11)"]
+fn artifact_plugin_provider_leg_ignored() {
     let server = start_server();
     let (status, body) = http_request("GET", server.port, "/api/experimental/artifacts", None);
     assert_eq!(
@@ -1646,47 +1759,201 @@ fn push_device_crud() {
 /// `NativeSpan` parentage assertions; second test `:52-87` asserts
 /// handler spans nest under the request span, not
 /// `ServerProcess.start`).
-/// First unreachable assertion: request spans carry distinct
-/// trace ids with no parent, and a `traceparent` header continues
-/// the inbound context (`request-tracing.test.ts:44-50`). No HTTP
-/// surface exists to observe spans, and the Rust server has no
-/// tracer/`traceparent` handling at all (no matches in
-/// `src/main.rs` / `src/routes_misc.rs`).
-/// Update (round 15): the wire-feasible subset landed as a helper
-/// only — `providers::traceparent_headers` in `src/providers/mod.rs`
-/// (echoes inbound `traceparent`/`tracestate`, unit-tested there).
-/// Verified vs the existing binary (sequential probe, port 14419):
-/// `GET /api/info` and `POST /api/session` with
-/// `traceparent: 00-111…-222…-01` + `tracestate` return 200 with no
-/// trace headers echoed, so flipping this test (unconditional panic)
-/// still fails without src wiring. Precise remaining wiring (main):
-/// 1. thread the incoming `HeaderMap` (or its
-///    `traceparent_headers(&headers)` pairs) from the generating
-///    handler through `Provider::stream_chat`
-///    (`src/types.rs:59-65` — no header param today; add a param or
-///    a defaulted `stream_chat_with_trace_headers` override so fake
-///    providers keep compiling);
-/// 2. `src/providers/go.rs`: append the pairs in
-///    `GoProvider::build_headers` (`:796-807`) via `push_header` (so a
-///    `model.headers` traceparent loses the dedup) —
-///    `build_native_headers` (`:817-822`) inherits them, and the free
-///    `build_headers` (`:609-620`) stays trace-agnostic;
-/// 3. `src/providers/openrouter.rs`: add `.header(name, value)` per
-///    pair on the builder at `:594-604` (reqwest appends, so skip any
-///    name already carried by `model.headers`);
-/// 4. only then replace this panic with an in-crate span/header
-///    unit test — an HTTP integration port still cannot observe
-///    Effect `NativeSpan`s. Fix: in-crate unit tests against a new
-///    tracing shim (span creation + header parsing in the request
-///    path), not an integration port.
+/// Wire-feasible subset: the generate handler forwards inbound
+/// `traceparent`/`tracestate` (`generate_text_handler` →
+/// `generate_text_traced` → `Provider::stream_chat`) and the
+/// OpenAI-compatible providers echo them on the outbound request.
+/// This test observes that end to end: a std `TcpListener` mock
+/// provider captures request headers, and three
+/// `POST /api/experimental/generate/text` calls pin (1) the first
+/// inbound pair reaches the provider unchanged, (2) a different
+/// inbound `traceparent` replaces it, (3) a call without trace
+/// headers sends none. Effect `NativeSpan` parentage stays
+/// unobservable over HTTP.
+/// Existing binary (sequential probe, port 14419): the handler
+/// answers 502 `provider not registered: mockprov` and the mock sees
+/// zero requests, because `Registry::get` (`src/providers/mod.rs`)
+/// carries only `openrouter`/`opencode-go`; config-defined providers
+/// are catalog-only. The same probe with `OPENROUTER_BASE_URL`
+/// pointed at the mock returns 200 and captures the expected
+/// traceparent/tracestate, so the blocker is config-provider
+/// dispatch, not trace wiring. ACTIVE since round 18: the generic
+/// OpenAI-compatible config provider (`src/providers/config_provider.rs`)
+/// registers `providers.*` entries for dispatch, so the mock provider
+/// works black-box.
 #[test]
-#[ignore = "C: Effect Tracer/NativeSpan internals; first unreachable assertion: distinct trace ids, no parent (request-tracing.test.ts:44-50); traceparent_headers helper landed in providers/mod.rs, stream_chat threading + go/openrouter call sites pending (main)"]
-fn request_tracing_ignored() {
-    panic!(
-        "port pending: no tracer/traceparent handling in Rust (src/main.rs, src/routes_misc.rs; \
-         providers::traceparent_headers helper landed but unwired); \
-         first assertion request-tracing.test.ts:44-50 unreachable over HTTP"
+fn request_tracing_propagates_traceparent_active() {
+    let (mock_base_url, captured) = start_mock_provider();
+    let config = format!(
+        r#"{{"providers":{{"mockprov":{{"name":"Mock Provider","package":"aisdk:@ai-sdk/openai-compatible","settings":{{"apiKey":"secret","baseURL":"{mock_base_url}"}},"models":{{"mock-1":{{}}}}}}}}}}"#
     );
+    let server = start_server_with_config(&config);
+
+    let first_traceparent = "00-11111111111111111111111111111111-2222222222222222-01";
+    let second_traceparent = "00-33333333333333333333333333333333-4444444444444444-01";
+
+    let (status, body) = post_generate_text(server.port, Some(first_traceparent), Some("c=1"));
+    assert_eq!(
+        status, 200,
+        "generate/text with trace headers must reach the mock provider, got {status} body {body} \
+         (config-provider dispatch missing)"
+    );
+    let (status, body) = post_generate_text(server.port, Some(second_traceparent), Some("c=2"));
+    assert_eq!(status, 200, "second generate/text call body: {body}");
+    let (status, body) = post_generate_text(server.port, None, None);
+    assert_eq!(status, 200, "third generate/text call body: {body}");
+
+    let captured = captured.lock().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(captured.len(), 3, "mock provider saw one request per generate call");
+    assert_eq!(
+        captured_header(&captured[0], "traceparent"),
+        Some(first_traceparent),
+        "first provider request traceparent"
+    );
+    assert_eq!(
+        captured_header(&captured[0], "tracestate"),
+        Some("c=1"),
+        "first provider request tracestate"
+    );
+    assert_eq!(
+        captured_header(&captured[1], "traceparent"),
+        Some(second_traceparent),
+        "second provider request traceparent"
+    );
+    assert_ne!(
+        captured_header(&captured[1], "traceparent"),
+        captured_header(&captured[0], "traceparent"),
+        "second traceparent differs from first"
+    );
+    assert_eq!(
+        captured_header(&captured[1], "tracestate"),
+        Some("c=2"),
+        "second provider request tracestate"
+    );
+    assert_eq!(
+        captured_header(&captured[2], "traceparent"),
+        None,
+        "third provider request has no traceparent"
+    );
+    assert_eq!(
+        captured_header(&captured[2], "tracestate"),
+        None,
+        "third provider request has no tracestate"
+    );
+}
+
+/// Variant spawn helper mirroring `start_server_with_config` in
+/// tests/official_session2.rs: `config::load` reads
+/// `<directory>/opencode.json`, so the fixture must be written before
+/// `spawn_server_child`; `start_server_inner` creates an empty
+/// directory and spawns immediately.
+fn start_server_with_config(opencode_json: &str) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-experimental-config-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for config server");
+    std::fs::write(directory.join("opencode.json"), opencode_json).expect("write fixture opencode.json");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-experimental-config-{suffix}.db"));
+
+    let child = spawn_server_child(&directory, &db_path, None);
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+/// Mock OpenAI-compatible provider: captures the lowercased headers of
+/// every request and answers a chat-completion JSON body. Returns its
+/// base URL (for `providers.<id>.settings.baseURL`) and the captures.
+fn start_mock_provider() -> (String, std::sync::Arc<Mutex<Vec<Vec<(String, String)>>>>) {
+    let listener = std::net::TcpListener::bind((HOST, 0)).expect("bind mock provider listener");
+    let port = listener.local_addr().expect("mock provider address").port();
+    let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            };
+            let Some(header_end) = header_end else { continue };
+            let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let mut headers = Vec::new();
+            let mut length = 0usize;
+            for line in head.split("\r\n").skip(1) {
+                let Some((name, value)) = line.split_once(':') else { continue };
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim().to_owned();
+                if name == "content-length" {
+                    length = value.parse().unwrap_or(0);
+                }
+                headers.push((name, value));
+            }
+            let mut remaining = length.saturating_sub(raw.len() - header_end);
+            while remaining > 0 {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => remaining = remaining.saturating_sub(n),
+                }
+            }
+            sink.lock().unwrap_or_else(|err| err.into_inner()).push(headers);
+            let payload = r#"{"id":"x","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://{HOST}:{port}"), captured)
+}
+
+fn captured_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn post_generate_text(port: u16, traceparent: Option<&str>, tracestate: Option<&str>) -> (u16, String) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect generate server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set generate read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set generate write timeout");
+
+    let payload = r#"{"prompt":"hi","model":{"providerID":"mockprov","id":"mock-1"}}"#;
+    let mut request = format!(
+        "POST /api/experimental/generate/text HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    for (name, value) in [("traceparent", traceparent), ("tracestate", tracestate)] {
+        if let Some(value) = value {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+
+    stream.write_all(request.as_bytes()).expect("write generate request");
+    let raw = read_response(&mut stream).expect("read generate response");
+    parse_response(&raw).expect("parse generate response")
 }
 
 /// B: SSE transport + space store — `space.test.ts:21-47` opens
@@ -1919,26 +2186,38 @@ fn space_store_ignored() {
     );
 }
 
-/// C: workerd profile — `workerd.test.ts:36-49`
-/// (`ServerWorkerd.create` over Durable Object storage fixture,
-/// replacement graph over core machine/pty/vcs/workspace services).
-/// First failing assertion (verified probe shape): unauthenticated
-/// `GET /api/info` must be 401 and the authenticated request must
-/// echo the injected `version: "workerd-test"`
-/// (`workerd.test.ts:41-59`). There is no workerd module in Rust
-/// (no `src/workerd.rs`); the binary's `/api/info` handler in
-/// `src/main.rs` has no password gate or version injection and
-/// answers 200 unauthenticated. Fix: a workerd-profile entry point (new module)
-/// wiring Durable-Object-backed storage into the same routes.
+/// C: workerd profile — `workerd.test.ts:42-69`
+/// (`ServerWorkerd.create` over the Durable Object storage fixture,
+/// `app.version` injection, and a no-op `alarm()`).
+/// Wire-equivalent port, verified vs the existing binary: the profile's
+/// request-level password gate is already the binary's shared
+/// Basic-auth middleware (`cors_and_site_middleware` in `src/main.rs`),
+/// so a `OPENCODE_RUST_PASSWORD=secret` spawn answers unauthenticated
+/// `GET /api/info` 401 `UnauthorizedError` and the authenticated
+/// request 200 (`workerd.test.ts:51-61`).
+/// Deliberately excluded (no standalone-binary surface): the injected
+/// `version:"workerd-test"` body echo (`:63-64`; the binary reports its
+/// own build version), the Durable Object storage boot and `alarm()`
+/// no-op (`:44-49,67`; no workerd module/DO storage exists), and the
+/// bare-workerd-location 503 `ServiceUnavailableError` legs
+/// (`:71-112`; the standalone fs/pty routes serve the real host —
+/// verified `GET /api/fs/list?location[directory]=/` and
+/// `POST /api/pty` answer 200 instead). Fix for those: a workerd
+/// profile entry point (new module) with replacement-graph
+/// execution-plane gating.
 #[test]
-#[ignore = "C: ServerWorkerd Durable Object profile; first failure: unauthenticated /api/info 200 != 401, no workerd module (workerd.test.ts:41-59)"]
 fn workerd_profile_ignored() {
-    let server = start_server();
+    let server = start_server_with_password("secret");
     let (status, body) = http_request("GET", server.port, "/api/info", None);
     assert_eq!(
         status, 401,
-        "workerd profile /api/info without auth must be 401 (workerd.test.ts:41-59), got {status} with body {body} \
-         (no workerd module; src/main.rs info handler has no password gate)"
+        "workerd profile /api/info without auth must be 401 (workerd.test.ts:51-52), got {status} with body {body}"
+    );
+    assert_contains(&body, "\"UnauthorizedError\"", "workerd profile unauthenticated tag");
+    let (status, body) = http_request_auth("GET", server.port, "/api/info", None, Some(AUTH));
+    assert_eq!(
+        status, 200,
+        "workerd profile authenticated /api/info must be 200 (workerd.test.ts:54-61), got {status} with body {body}"
     );
 }
 

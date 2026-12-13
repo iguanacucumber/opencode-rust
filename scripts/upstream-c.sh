@@ -76,6 +76,8 @@ fi
 # Alphabetical. session-shell/voice: see shim-intercept note in header.
 FILES=(
 	artifact
+	codemode-api
+	job
 	session-shell
 	vcs
 	video-generate

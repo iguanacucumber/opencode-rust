@@ -8,18 +8,21 @@
 # Classification per docs/official-classification.md (A=18, B=2, C=49)
 # refreshed by docs/r10-cclass.md (C Yes/Partial/No post-shim runnability)
 # and docs/r11-structural.md (media Partial->Yes*, usage Partial*).
+# artifact/session-shell/voice moved to C-partial upstream-c after r16/r17
+# verified passes (1/1, 2/2, 1/1).
 #
 # Runner assignment (actual delegate FILES lists, not class alone):
 #   A files -> upstream-a        (18 A; upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
-#   C-partial trio -> upstream-c (vcs, worktree, video-generate)
+#   C-partial six -> upstream-c  (artifact, session-shell, vcs,
+#                                 video-generate, voice, worktree)
 #   other runnable C in upstream-b.sh FILES -> upstream-b
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; cors, integration-policy =
 #      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
-#   remaining C -> NOT-RUN       (35 files, structural reason per row)
+#   remaining C -> NOT-RUN       (30 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 70 for 69 files (34 unique runnable + 35 NOT-RUN).
+# runner mentions total 70 for 69 files (39 unique runnable + 30 NOT-RUN).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -55,12 +58,12 @@ UPSTREAM_DIR="${UPSTREAM_DIR:-/tmp/opencode/upstream}"
 # Reason = short structural/blocker note (docs/official-classification.md
 # harness column, refined by docs/r10-cclass.md / r11-structural.md for C).
 ROWS=(
-	"artifact.test.ts|C|NOT-RUN|JS artifact plugin execution is SUT; plugin-registered s3 provider; Context.get LocationServiceMap (r10 No)"
+	"artifact.test.ts|C|upstream-c|C-partial: JS artifact plugin host + s3 registration shimmed; upstream-c 1/1 verified r16/r17 (was r10 No)"
 	"auth.test.ts|C|NOT-RUN|Direct ServerAuth unit import; no HTTP surface mints or forges tokens (r10 No)"
 	"automation.test.ts|A|upstream-a|Black-box HTTP via ServerFetch/startServer/ServerProcess; no injection (official A)"
 	"browser-tunnel.test.ts|C|NOT-RUN|Browser plugin RPC + WS StreamWire frames; unshimmed ServerProcess.start (r10 No)"
 	"client-mcp.test.ts|C|NOT-RUN|Layer.build createRoutes service graph; recording MCP-over-WS host (r10 No)"
-	"codemode-api.test.ts|C|NOT-RUN|Layer.build createRoutes; core CodeModeApi in-process dispatch (r10 No)"
+	"codemode-api.test.ts|C|upstream-c|Shim createRoutes HttpRouter forwards to dedicated Rust (codemode-api 1/1); Rust /api/codemode/fetch transport parity"
 	"config.test.ts|A|upstream-a|Real HTTP via startServer; opencode.json on disk; schema decode assertion-side only"
 	"cors.test.ts|C|upstream-b|Direct isAllowedCorsOrigin unit (r10 No); in upstream-b.sh FILES but vacuous TS evidence, Rust not under test"
 	"defect-response.test.ts|C|NOT-RUN|serveRoutes context Database access + PRAGMA sqlite seeding to force SQLITE_FULL (r10 No)"
@@ -75,7 +78,7 @@ ROWS=(
 	"handler-policy.test.ts|C|NOT-RUN|Direct failedMessageDecode/missingSession unit from handlers/session-error (r10 No)"
 	"heap-dump.test.ts|A|upstream-a|POST /api/debug/heap-dump via ServerFetch.make; Global replace is tmp-root plumbing only"
 	"integration-policy.test.ts|C|upstream-b|Layer.build createRoutes (r10 No); in upstream-b.sh FILES but TS server is SUT, vacuous for Rust"
-	"job.test.ts|C|NOT-RUN|Fake Job service injected via makeGlobalNode overrides; fake creates entities under test (r10 No)"
+	"job.test.ts|C|upstream-c|Shim v12 Job-service intercept (job.test.ts 1/1, deps [Database.node] built from closed layer)"
 	"machine-iroh.test.ts|C|NOT-RUN|Native Iroh binding; core Machines/Link services; makeWorker fixture (r10 No)"
 	"machine-link.test.ts|C|NOT-RUN|Direct handlers/machine imports; TestClock; makeWorker dials Link over WS (r10 No)"
 	"machine-routes.test.ts|C|NOT-RUN|ServerProcess.start unshimmed; Iroh.Testing provideService offline binding (r10 No)"
@@ -109,7 +112,7 @@ ROWS=(
 	"session-import.test.ts|A|upstream-a|Raw handler POST/GET import; Session.Info decode assertion-side"
 	"session-instances.test.ts|C|NOT-RUN|createEmbeddedRoutes + 13 core imports; TestAI and aiClient.replace substitution (r10 No)"
 	"session-move-interactions.test.ts|A|upstream-a|HTTP via fixture/interactions polling helper"
-	"session-shell.test.ts|C|NOT-RUN|Unavailable spawner/host overrides manufacture the asserted 503s (r10 No)"
+	"session-shell.test.ts|C|upstream-c|C-partial: NO_EXECUTION_PLANE shim manufactures the asserted 503s; upstream-c 2/2 verified r16/r17 (was r10 No)"
 	"session-unarchive.test.ts|A|upstream-a|HTTP via ServerFetch handler/client"
 	"session-update.test.ts|A|upstream-a|HTTP via ServerFetch handler/client"
 	"shell-machine-cwd.test.ts|A|upstream-a|serveRoutes with no overrides; polls shell HTTP endpoints"
@@ -120,7 +123,7 @@ ROWS=(
 	"usage.test.ts|C|upstream-b|ServerFetch.make; fake UsageLimits override voided/intercepted by shim; signed-out test genuine (r10 Partial, r11 Partial-star)"
 	"vcs.test.ts|C|upstream-c|HTTP-shaped git/hg tests via serveRoutes/startServer/ServerFetch; fake VCS provider registration leg remains (r10 Partial)"
 	"video-generate.test.ts|C|upstream-c|Blob CRUD test pure HTTP; fake Generate.video node.replace leg voided (r10 Partial)"
-	"voice.test.ts|C|NOT-RUN|Fake Voice service override supplies catalog + SDP/WS token under assert (r10 No)"
+	"voice.test.ts|C|upstream-c|C-partial: fake Voice catalog + SDP/WS token intercept; upstream-c 1/1 verified r16/r17 (was r10 No)"
 	"workerd-machine-link.test.ts|C|NOT-RUN|ServerWorkerd + WorkerdMachineLink over WebSocketPair; makeWorker Link.connect (r10 No)"
 	"workerd.test.ts|C|NOT-RUN|ServerWorkerd DurableObject storage; ~24-service replacement graph; TestClock alarms (r10 No)"
 	"worktree.test.ts|C|upstream-c|Non-plugin tests HTTP via startServer with external git fixtures; JS worktree plugin legs are SUT (r10 Partial)"
@@ -137,8 +140,9 @@ usage() {
 	printf '  --check        verify embedded list matches upstream test dir if present\n'
 	printf '  -h, --help     this help (exit 0; delegate --help via --run-a/--run-b/--run-c exits 2 per delegate convention)\n'
 	printf 'env: UPSTREAM_DIR (default /tmp/opencode/upstream) for --check; delegate env inherited unchanged\n'
-	printf 'mapping: A -> upstream-a, B -> upstream-b, C-partial vcs/worktree/video-generate -> upstream-c,\n'
-	printf '         other runnable C in upstream-b.sh FILES -> upstream-b, remaining C -> NOT-RUN structural\n'
+	printf 'mapping: A -> upstream-a, B -> upstream-b, C-partial six (artifact, session-shell, vcs,\n'
+	printf '         video-generate, voice, worktree) -> upstream-c, other runnable C in upstream-b.sh\n'
+	printf '         FILES -> upstream-b, remaining C -> NOT-RUN structural\n'
 	printf 'exit: 0 ok, 1 --check mismatch, 2 usage/setup; --run-* exit codes are the delegate'\''s (via exec)\n'
 }
 
@@ -212,7 +216,8 @@ print_table() {
 	local runnable=$((total - n_notrun))
 
 	printf 'official-full: upstream server tests (embedded list, no tests run)\n'
-	printf 'sources: docs/official-classification.md + docs/r10-cclass.md (+ r11-structural.md)\n'
+	printf 'sources: docs/official-classification.md + docs/r10-cclass.md (+ r11-structural.md;\n'
+	printf '         artifact/session-shell/voice reclassified by r16/r17 upstream-c passes)\n'
 	printf 'list: derived from /tmp/opencode/upstream/packages/server/test/*.test.ts at script-author time (%s embedded)\n' "$total"
 	printf '\n'
 	printf '## Counts\n'
@@ -228,7 +233,8 @@ print_table() {
 	printf 'Runner mentions: upstream-a %s files, upstream-b %s files, upstream-c %s files, NOT-RUN %s files.\n' \
 		"$n_arun" "$n_brun" "$n_crun" "$n_notrun"
 	printf 'Note: model.test.ts is in both upstream-a.sh and upstream-b.sh FILES (counted in both mentions);\n'
-	printf '      C-partial trio vcs/worktree/video-generate -> upstream-c; remaining C -> NOT-RUN.\n'
+	printf '      C-partial six artifact/session-shell/vcs/video-generate/voice/worktree -> upstream-c;\n'
+	printf '      remaining C -> NOT-RUN.\n'
 	printf '\n'
 	printf '## Per-file classification (%s)\n' "$total"
 	printf '\n'

@@ -1926,14 +1926,79 @@ fn pty_transport_preserves_replay_text_binary_resize_reconnect_and_exit() {
 }
 
 /// Upstream: pty-transport.test.ts:131 — location reload closes the socket
-/// with 1012, the shell dies, and the terminal is gone. Structural: no
-/// location-reload trigger reaches a live PTY connection and
-/// `pty_ws::ws_handler` only ever sends a bare `Close(None)` — there
-/// is no 1012 close path to assert.
+/// with 1012, and the shell dies with the old location. Round-17 real body:
+/// `POST /api/location/reload` drives the live-socket registry
+/// (`close_all_pty_sockets(PTY_CLOSE_LOCATION_RELOAD)`), the handler sends
+/// the 1012 close frame, then exits and kills its child. Divergences: the
+/// ordinary `/api/pty` read/status routes are stubs (`pid: 0`, always
+/// "exited"), so upstream's pid-death and terminal-gone assertions are not
+/// wire-visible; the socket ending after the close frame is the observable
+/// proof the handler (and its shell) shut down.
 #[test]
-#[ignore = "no location-reload trigger or 1012 close in pty_ws (Close(None) only) (pty-transport.test.ts:131)"]
 fn pty_transport_closes_1012_when_location_reloads() {
-    panic!("no location-reload trigger or 1012 close in pty_ws (Close(None) only) (pty-transport.test.ts:131)");
+    fn recv_close_code(stream: &mut TcpStream, timeout: Duration) -> Option<u16> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            stream.set_read_timeout(Some(deadline - Instant::now())).ok()?;
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head).ok()?;
+            let opcode = head[0] & 0x0f;
+            let masked = head[1] & 0x80 != 0;
+            let len = match head[1] & 0x7f {
+                126 => {
+                    let mut ext = [0u8; 2];
+                    stream.read_exact(&mut ext).ok()?;
+                    u16::from_be_bytes(ext) as u64
+                }
+                127 => {
+                    let mut ext = [0u8; 8];
+                    stream.read_exact(&mut ext).ok()?;
+                    u64::from_be_bytes(ext)
+                }
+                low => low as u64,
+            };
+            let mut mask = [0u8; 4];
+            if masked {
+                stream.read_exact(&mut mask).ok()?;
+            }
+            let mut payload = vec![0u8; len as usize];
+            stream.read_exact(&mut payload).ok()?;
+            if masked {
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[i % 4];
+                }
+            }
+            if opcode == 8 {
+                return Some(u16::from_be_bytes([*payload.first()?, *payload.get(1)?]));
+            }
+        }
+        None
+    }
+
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_interactive_ordinary_pty(server.port, &dir);
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, status_line) = ws_connect(server.port, &path, &[]);
+    assert!(status_line.contains("101"), "ws connect status line is 101: {status_line}");
+
+    // Round-trip proves the handler is registered in the live-socket
+    // registry before the reload races it.
+    ws_send_text(&mut stream, "echo reload-marker\n");
+    let received = ws_recv_until(&mut stream, "reload-marker", Duration::from_secs(5));
+    assert!(received.contains("reload-marker"), "shell alive before reload: {received:?}");
+
+    let (status, body) = http_post(server.port, "/api/location/reload", "{}");
+    assert_eq!(status, 204, "POST /api/location/reload body: {body}");
+
+    let code = recv_close_code(&mut stream, Duration::from_secs(5));
+    assert_eq!(code, Some(1012), "location reload closes the PTY socket with 1012");
+    let after = ws_recv_frame(&mut stream, Duration::from_secs(5));
+    assert!(
+        after.is_none(),
+        "socket ends after the 1012 close (handler exits, shell killed): {after:?}"
+    );
 }
 
 /// Upstream: fetch.test.ts:275 — PTY ticket guard: invalid ticket -> 403,
@@ -2605,15 +2670,68 @@ fn handoff_leaves_slow_daemon_uncapped_when_no_scripts_prepared() {
     assert_contains(&body, "\"savedScripts\":[]", "info saved scripts still empty");
 }
 
-/// Upstream: persistent-pty-handoff.test.ts:157 — default cap applies once
-/// Code Mode prepared scripts. Kept ignored: the env delay/cap above
-/// simulate an explicit timeout, but triggering the *default* cap needs
-/// a prepared-scripts signal (`scripts > 0`) from a CodeMode store,
-/// which does not exist here (`savedScripts` is always empty).
+/// Upstream: persistent-pty-handoff.test.ts:157 — the default cap applies
+/// once Code Mode prepared scripts. Round-17 real body: `prepare` is
+/// simulated with `OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS=1` (nonzero =
+/// scripts saved) and the hanging daemon with a 5 s prepare delay; with no
+/// explicit `OPENCODE_RUST_HANDOFF_TIMEOUT_MS`, the handler applies
+/// upstream's 1 s `PTY_TIMEOUT` default, so the run fails 503 with the
+/// pinned message and clears the signal via the failure-path reset.
 #[test]
-#[ignore = "no CodeMode prepare hook reporting scripts>0 to trigger the default cap (savedScripts always [] here); env explicit cap does not simulate the default-budget leg (persistent-pty-handoff.test.ts:157)"]
 fn handoff_caps_by_default_when_code_mode_prepared_scripts() {
-    panic!("no CodeMode prepare step or default budget in null handoff stub (persistent-pty-handoff.test.ts:157)");
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for official-pty server");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}.db"));
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS", "5000")
+        .env("OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS", "1")
+        .env_remove("OPENCODE_RUST_HANDOFF_TIMEOUT_MS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        keep_db: false,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let started = Instant::now();
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    let elapsed = started.elapsed();
+    assert_eq!(status, 503, "POST {handoff_path} (default cap) body: {body}");
+    assert_contains(&body, "\"_tag\":\"ServiceUnavailableError\"", "default-cap timeout error _tag");
+    assert_contains(
+        &body,
+        "\"message\":\"handoff preparation timed out\"",
+        "default-cap timeout message (upstream :157)",
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "1s default cap must cut the 5s simulated hang short, elapsed {elapsed:?}, body: {body}"
+    );
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after default-cap timeout body: {body}");
+    assert_contains(&body, "\"handoffInFlight\":false", "signal cleared on default-cap timeout");
+    assert_contains(&body, "\"handoffDiscards\":1", "failure-path reset discarded once");
+    assert_contains(&body, "\"handoffRuns\":1", "default-capped run counted once");
+    assert_contains(&body, "\"savedScripts\":[]", "saved scripts empty after reset");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:170 — concurrent requests are
