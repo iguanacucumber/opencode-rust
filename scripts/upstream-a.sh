@@ -79,6 +79,7 @@ fi
 
 FILES=(
 	automation
+	browser-tunnel
 	config
 	env-secret
 	heap-dump

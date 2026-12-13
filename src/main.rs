@@ -3052,6 +3052,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(defect_response_middleware));
 
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
+    crate::tunnel_ws::add_reserved_local_port(port);
     tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());
     service_status.ready();
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())

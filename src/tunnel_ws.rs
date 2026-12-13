@@ -1329,9 +1329,7 @@ fn reserved_ports_lock() -> std::sync::MutexGuard<'static, HashSet<u16>> {
 /// (upstream gateway `addReservedLocalPort`,
 /// `core/.../browser-tunnel.ts:139-142`: integer ports 1..=65535;
 /// boot registers its own listen port, `process.ts:232-236` —
-/// that boot wiring is remaining work, this is the registry it
-/// will call).
-#[allow(dead_code)] // boot wiring (own-listen-port reservation) is remaining work
+/// wired at the `main.rs` bind site).
 pub(crate) fn add_reserved_local_port(port: u16) {
     if port != 0 {
         reserved_ports_lock().insert(port);
