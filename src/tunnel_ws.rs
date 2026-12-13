@@ -2793,18 +2793,195 @@ pub fn link_handshakes_in_flight() -> usize {
     LINK_HANDSHAKES_IN_FLIGHT.load(Ordering::SeqCst)
 }
 
-static LINK_SOCKETS: std::sync::LazyLock<Mutex<HashMap<u64, mpsc::UnboundedSender<u16>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// One live machine-link socket's close signal plus the machine it
+/// proved at hello (`None` until then): the claim key for
+/// same-machine replacement (see [`claim_link_socket_machine`]).
+/// `out_tx` queues application JSON for the socket task to encrypt
+/// and send (the home→worker injection the machine driver uses).
+/// The per-machine `req` counter and pending-RPC map live in
+/// `crate::machine_driver` (keyed by machine, surviving socket
+/// replacement), not here.
+struct LinkSocketEntry {
+    close_tx: mpsc::UnboundedSender<u16>,
+    machine: Option<String>,
+    hello: Option<LinkHello>,
+    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+static LINK_SOCKETS: std::sync::LazyLock<Mutex<HashMap<u64, LinkSocketEntry>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static LINK_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn register_link_socket(sender: mpsc::UnboundedSender<u16>) -> u64 {
+fn register_link_socket(sender: mpsc::UnboundedSender<u16>, out_sender: mpsc::UnboundedSender<Vec<u8>>) -> u64 {
     let id = LINK_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
-    LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, sender);
+    LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        id,
+        LinkSocketEntry {
+            close_tx: sender,
+            machine: None,
+            hello: None,
+            out_tx: out_sender,
+        },
+    );
     id
 }
 
+/// Claim `machine` for socket `id` at hello-accept and supersede
+/// every other live socket already serving that machine: signal
+/// each to close with [`LINK_CLOSE_CODE`] (bare 1008, no reason),
+/// upstream's served-connection replacement made wire-visible
+/// (`Machines.connect` per machine, `machines.ts:560-572`; the
+/// previous link is lost and its scope release closes the socket
+/// with `CLOSE`, `driver.ts:427-437` + `machine.ts:210-218` — the
+/// T13 "second connection in place of its first" leg). No mux
+/// GOAWAY precedes it: the protocol-3 carrier has no mux frames,
+/// and upstream's close is the bare WS close. The same-instance
+/// pending-RPC drain (`driver.ts` `DRAIN_GRACE`) has no counterpart
+/// yet (S4): pending fs/update waiters carry over to the new link in
+/// the per-machine driver (`crate::machine_driver`), whose replies
+/// may arrive on either socket. Returns how many prior sockets were
+/// signalled.
+fn claim_link_socket_machine(id: u64, machine: &str, hello: LinkHello) -> usize {
+    let (priors, out_tx): (Vec<mpsc::UnboundedSender<u16>>, mpsc::UnboundedSender<Vec<u8>>) = {
+        let mut guard = LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(&id) else {
+            return 0;
+        };
+        entry.machine = Some(machine.to_owned());
+        entry.hello = Some(hello);
+        let out_tx = entry.out_tx.clone();
+        // Superseded priors lose their claim as they are signalled,
+        // so a repeated claim cannot signal them twice.
+        let mut priors = Vec::new();
+        for (other_id, other) in guard.iter_mut() {
+            if *other_id != id && other.machine.as_deref() == Some(machine) {
+                other.machine = None;
+                other.hello = None;
+                priors.push(other.close_tx.clone());
+            }
+        }
+        (priors, out_tx)
+    };
+    // Bind the per-machine driver to this link (hello-accept):
+    // fs/update calls now ride this socket's outbound channel.
+    crate::machine_driver::register_conn(machine, id, out_tx);
+    priors.iter().filter(|sender| sender.send(LINK_CLOSE_CODE).is_ok()).count()
+}
+
 fn unregister_link_socket(id: u64) {
-    LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    // The socket ended: when it is still the machine's current link,
+    // its pending driver waiters fail `Lost`/`Unknown` (upstream
+    // `lose`, `driver.ts`); a superseded socket's exit is a no-op
+    // for its successor's calls (`machine_driver::conn_lost`).
+    let machine = {
+        let mut guard = LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&id).and_then(|entry| entry.machine)
+    };
+    if let Some(machine) = machine {
+        crate::machine_driver::conn_lost(&machine, id);
+    }
+}
+
+/// Machine the socket `id` currently serves (`None` until its hello
+/// was accepted, after supersession, or once unregistered).
+fn link_socket_machine(id: u64) -> Option<String> {
+    LINK_SOCKETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .and_then(|entry| entry.machine.clone())
+}
+
+/// The hello of the socket currently serving `machine`, if any
+/// (claimed at hello-accept; see [`claim_link_socket_machine`]).
+#[must_use]
+pub fn live_machine_hello(machine: &str) -> Option<LinkHello> {
+    LINK_SOCKETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .find(|entry| entry.machine.as_deref() == Some(machine))
+        .and_then(|entry| entry.hello.clone())
+}
+
+/// Signal the socket currently serving `machine` (if any) to close
+/// with [`LINK_CLOSE_CODE`] (bare 1008, no reason) and return how
+/// many sockets were signalled. Used by machine removal (upstream
+/// `Machines.remove` ends the machine and its live link at once).
+#[must_use]
+pub fn close_live_machine_socket(machine: &str) -> usize {
+    let senders: Vec<mpsc::UnboundedSender<u16>> = LINK_SOCKETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|entry| entry.machine.as_deref() == Some(machine))
+        .map(|entry| entry.close_tx.clone())
+        .collect();
+    senders.iter().filter(|sender| sender.send(LINK_CLOSE_CODE).is_ok()).count()
+}
+
+/// How long an update waits for the worker's first answer
+/// (`driver.ts` `UPDATE_DEADLINE = "30 seconds"`).
+pub const LINK_UPDATE_DEADLINE_SECS: u64 = 30;
+
+/// Why a machine update request could not settle over the link:
+/// the connection was lost before the worker answered (upstream
+/// `Unknown`), or the deadline passed (`UpdateTimeout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineUpdateError {
+    Lost,
+    Timeout,
+}
+
+/// Deliver one reassembled worker→home application message to the
+/// serving machine's pending RPC waiters in the per-machine driver
+/// (`crate::machine_driver`): `fs` and `update` replies whose `req`
+/// matches settle that waiter (upstream `deliverPending`); every
+/// other message — unmatched, req-less progress, or a non-RPC type —
+/// matches nothing here and is dropped (the responder's echo
+/// stand-in owns the rest; `fs`/`update` traffic is never echoed).
+/// Returns whether a waiter settled.
+fn deliver_machine_app(socket_id: u64, app: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(app) else {
+        return false;
+    };
+    if !matches!(crate::machine_wire::message_type(&value), Some("fs" | "update")) {
+        return false;
+    }
+    let Some(machine) = link_socket_machine(socket_id) else {
+        return false;
+    };
+    crate::machine_driver::driver_for(&machine).deliver_value(&value)
+}
+
+/// Ask the worker currently serving `machine` to update to
+/// `version` (`mode` as given) and wait for its first answer: the
+/// minimal update leg (`driver.ts` `update` over `sendRequest`;
+/// the full worker driver is deferred). Sends
+/// `{type:"update", req, version, mode}` over the live link and
+/// resolves with the worker's reply JSON (`{ok, state?, …}`).
+///
+/// # Errors
+/// [`MachineUpdateError::Lost`] when no socket serves the machine,
+/// the send fails, or the link dies before the answer;
+/// [`MachineUpdateError::Timeout`] after
+/// [`LINK_UPDATE_DEADLINE_SECS`].
+pub async fn request_machine_update(machine: &str, version: &str, mode: &str) -> Result<Value, MachineUpdateError> {
+    // The per-machine driver owns the req counter and pending map
+    // (shared with fs); this is a thin deadline/mapping shim so the
+    // route's pinned success/refusal shapes are unchanged.
+    let Some(driver) = crate::machine_driver::live_driver(machine) else {
+        return Err(MachineUpdateError::Lost);
+    };
+    match driver
+        .call_update(version, mode, Duration::from_secs(LINK_UPDATE_DEADLINE_SECS))
+        .await
+    {
+        Ok(value) => Ok(value),
+        Err(crate::machine_driver::DriverCallError::Timeout) => Err(MachineUpdateError::Timeout),
+        Err(crate::machine_driver::DriverCallError::Offline | crate::machine_driver::DriverCallError::Lost) => {
+            Err(MachineUpdateError::Lost)
+        }
+    }
 }
 
 /// Number of live machine-link sockets (tests).
@@ -2822,7 +2999,12 @@ pub fn machine_link_socket_count() -> usize {
 /// graceful-draining, upstream's routes-scope release closing every
 /// client with `CLOSE`.
 pub fn close_all_machine_links(code: u16) -> usize {
-    let senders: Vec<mpsc::UnboundedSender<u16>> = LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    let senders: Vec<mpsc::UnboundedSender<u16>> = LINK_SOCKETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .map(|entry| entry.close_tx.clone())
+        .collect();
     let mut signalled = 0usize;
     for sender in &senders {
         if sender.send(code).is_ok() {
@@ -2833,11 +3015,11 @@ pub fn close_all_machine_links(code: u16) -> usize {
 }
 
 /// Wire protocol range this home speaks (`wire.ts` `PROTOCOL_MIN` /
-/// `PROTOCOL_MAX`): 3 is Frames-v3, 4 is mux-v1 (not served by this
-/// slice — see [`MachineLinkResponder`]).
+/// `PROTOCOL_MAX`): upstream's `PROTOCOL` is the single literal 3,
+/// so the `hello-refused` hint advertises min=max=3.
 pub const LINK_PROTOCOL_MIN: i64 = 3;
 /// See [`LINK_PROTOCOL_MIN`].
-pub const LINK_PROTOCOL_MAX: i64 = 4;
+pub const LINK_PROTOCOL_MAX: i64 = 3;
 /// Worker version recommended in a `hello-refused` hint to a worker
 /// older than [`LINK_PROTOCOL_MIN`] (`wire.ts` `WORKER_VERSION`).
 pub const LINK_WORKER_VERSION: &str = "0.2.0";
@@ -2845,6 +3027,82 @@ pub const LINK_WORKER_VERSION: &str = "0.2.0";
 /// (upstream `Link.serve` bounds handshake + hello at 10 seconds:
 /// `link.ts` `DEADLINE`). Applied per carrier read in this slice.
 pub const LINK_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+/// How often a served link is pinged (`handlers/machine.ts` `PING =
+/// "30 seconds"`, `:62-63`): the WS-route keepalive sends a protocol
+/// ping every interval and drops the socket (terminate, no close
+/// frame) once a whole interval passes with nothing heard from the
+/// peer (`keepalive`, `:278-294`; forked per admitted link at
+/// `:377`). The Iroh route has no such ping — its QUIC keep-alive /
+/// idle timeout take its place (`core/src/machine/iroh.ts:13-14`) —
+/// so this applies to the WebSocket carrier served here only.
+pub const LINK_PING_INTERVAL_SECS: u64 = 30;
+
+/// One keepalive tick verdict: send a protocol ping, or drop the
+/// socket without a close frame (upstream `transport.terminate()`,
+/// which the peer observes as an abnormal closure, code 1006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKeepaliveAction {
+    Ping,
+    Terminate,
+}
+
+/// Upstream's served-link keepalive as a pure state machine
+/// (`handlers/machine.ts` `keepalive`, `:278-294`): a peer heard
+/// from (pong, ping or any message) since the last ping earns the
+/// next one; a whole interval with nothing heard — and reading
+/// paused at neither end of it, since nothing sent while paused
+/// can be seen — terminates. `heard` starts true, so the first
+/// ping goes out immediately when the link opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkKeepalive {
+    heard: bool,
+    paused_at_interval_start: bool,
+    terminated: bool,
+}
+
+impl Default for LinkKeepalive {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinkKeepalive {
+    /// Fresh keepalive for a newly opened link (upstream's
+    /// `interval = { heard: true, paused: false }`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            heard: true,
+            paused_at_interval_start: false,
+            terminated: false,
+        }
+    }
+
+    /// Anything arrived from the peer (pong, ping, or a message).
+    pub fn hear(&mut self) {
+        self.heard = true;
+    }
+
+    /// Whether the socket has been terminated by a silent interval.
+    #[must_use]
+    pub fn terminated(&self) -> bool {
+        self.terminated
+    }
+
+    /// Advance one interval: `is_paused` is whether reading is
+    /// paused at this end of the interval. Mirrors upstream's loop
+    /// condition `while (heard || paused || transport.isPaused)`
+    /// evaluated at each iteration head.
+    pub fn tick(&mut self, is_paused: bool) -> LinkKeepaliveAction {
+        if self.terminated || (!self.heard && !self.paused_at_interval_start && !is_paused) {
+            self.terminated = true;
+            return LinkKeepaliveAction::Terminate;
+        }
+        self.heard = false;
+        self.paused_at_interval_start = is_paused;
+        LinkKeepaliveAction::Ping
+    }
+}
 
 /// One pending invite secret snapshot handed to the link layer: the
 /// machine name it was minted for, the raw 32-byte secret, and its
@@ -2988,7 +3246,7 @@ pub struct LinkHello {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LinkHelloParse {
     Accepted(LinkHello),
-    /// Decodable `{type:"hello", protocol}` outside [3, 4].
+    /// Decodable `{type:"hello", protocol}` outside [3, 3].
     ProtocolMismatch {
         worker: f64,
     },
@@ -3103,6 +3361,16 @@ const LINK_FRAME_PIECE: usize = crate::machine_carrier::MAX_FRAMES_PIECE_LEN;
 /// `frames.ts` `MAX_MESSAGE` (160 MiB).
 const LINK_MAX_MESSAGE: usize = 160 * 1024 * 1024;
 
+/// Why a proven worker's hello was refused (upstream
+/// `Machine.Refusal`, `schema/machine.ts:42-47`): the worker speaks
+/// another protocol (`worker` as sent, `server` is this home's
+/// [`LINK_PROTOCOL_MIN`]), or its first message could not be read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkHelloRefusal {
+    ProtocolMismatch { worker: f64 },
+    ProtocolError,
+}
+
 /// Server-side machine `Link` session over one carrier message
 /// stream (upstream `Link.accept` + `Link.serve`, minus mux-4).
 /// Rekeying is wired through the transport (see
@@ -3135,15 +3403,19 @@ const LINK_MAX_MESSAGE: usize = 160 * 1024 * 1024;
 ///    require a hello (see [`parse_link_hello`]); a protocol
 ///    mismatch gets a best-effort `hello-refused` Frames message
 ///    then close, other hello failures close silently;
-/// 6. Frames echo loop (this slice's stand-in for the machine
-///    driver): every further reassembled application payload that
-///    is not a second hello is echoed back as one Frames message.
+/// 6. Frames loop (this slice's stand-in for the machine driver):
+///    every further reassembled application payload that is not a
+///    second hello is echoed back as one Frames message, except
+///    `update` and `fs` replies, which are captured for the pending
+///    delivery in the run loop ([`MachineLinkResponder::take_open_app`],
+///    `crate::machine_driver`) and never echoed (upstream settles the
+///    request with the first answer and logs later progress).
 ///
 /// Rekeying at 2^20 messages per direction and snapshot/resume
 /// (library-level, live-transport) are wired here; mux
 /// (protocol 4) and the `Machines.connect` driver are not done
-/// here: protocol-4 hellos are accepted by the parser but this
-/// session then refuses, exactly as a bad frame would close.
+/// here: a protocol-4 hello is a mismatch like any other
+/// non-3 protocol (hint, then close).
 pub struct MachineLinkResponder {
     config: MachineLinkConfig,
     now_ms: i64,
@@ -3155,6 +3427,10 @@ pub struct MachineLinkResponder {
     machine: Option<String>,
     worker_key: Option<[u8; 32]>,
     hello: Option<LinkHello>,
+    hello_refusal: Option<LinkHelloRefusal>,
+    /// Last reassembled open-phase application message, captured
+    /// for the run loop's pending delivery (`update` replies).
+    open_app: Option<Vec<u8>>,
     reassembly: Vec<u8>,
     rekey_interval: u64,
 }
@@ -3228,6 +3504,8 @@ impl MachineLinkResponder {
             machine: None,
             worker_key: None,
             hello: None,
+            hello_refusal: None,
+            open_app: None,
             reassembly: Vec::new(),
             rekey_interval,
         })
@@ -3251,6 +3529,21 @@ impl MachineLinkResponder {
     #[must_use]
     pub fn hello(&self) -> Option<&LinkHello> {
         self.hello.as_ref()
+    }
+
+    /// Why the worker's hello was refused, once [`Self::handle_hello`]
+    /// rejected a proven worker's first Frames message (upstream
+    /// records the refusal on the machine, `machines.ts:306`).
+    #[must_use]
+    pub fn hello_refusal(&self) -> Option<&LinkHelloRefusal> {
+        self.hello_refusal.as_ref()
+    }
+
+    /// Take the last reassembled open-phase application message
+    /// (see the `open_app` field); `None` at a message boundary the
+    /// run loop has not been handed yet.
+    pub fn take_open_app(&mut self) -> Option<Vec<u8>> {
+        self.open_app.take()
     }
 
     /// Whether a protocol-3 hello was accepted and the Frames echo
@@ -3387,6 +3680,8 @@ impl MachineLinkResponder {
             machine: Some(snapshot.machine),
             worker_key: snapshot.worker_key,
             hello: Some(snapshot.hello),
+            hello_refusal: None,
+            open_app: None,
             reassembly: Vec::new(),
             rekey_interval: snapshot.rekey_interval,
         })
@@ -3415,6 +3710,17 @@ impl MachineLinkResponder {
             }
             offset = end;
         }
+    }
+
+    /// Queue one application message for the worker: encrypt it as
+    /// Frames pieces (the run loop sends the carrier messages).
+    /// Home-initiated injection (the update leg); requires the
+    /// transport (hello accepted).
+    pub fn push_app(&mut self, message: &[u8]) -> Result<Vec<Vec<u8>>, MachineLinkRefused> {
+        if self.phase != LINK_PHASE_OPEN {
+            return self.refuse();
+        }
+        self.encrypt_frames(message)
     }
 
     /// Feed one carrier message (one Noise handshake/transport
@@ -3559,13 +3865,25 @@ impl MachineLinkResponder {
         }
         // Open: a second hello is refused by the worker codec
         // upstream; anything else is echoed by this slice's driver
-        // stand-in.
-        let is_hello = serde_json::from_slice::<Value>(&app)
-            .ok()
-            .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned))
-            == Some("hello".to_owned());
-        if is_hello {
+        // stand-in, except `update` and `fs` replies — captured for
+        // the run loop's pending delivery to the machine driver and
+        // never echoed (echoing would also burn a send nonce the
+        // worker never reads). Unrecognized types (including the
+        // spawn leg's `started`/`output`/`exit`/... until S lands)
+        // keep the echo verbatim.
+        let parsed = serde_json::from_slice::<Value>(&app).ok();
+        let msg_type = parsed
+            .as_ref()
+            .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned));
+        if msg_type.as_deref() == Some("hello") {
             return self.refuse();
+        }
+        self.open_app = Some(app.clone());
+        if matches!(msg_type.as_deref(), Some("update" | "fs")) {
+            return Ok(MachineLinkReply {
+                send: Vec::new(),
+                close_after: false,
+            });
         }
         let send = self.encrypt_frames(&app)?;
         Ok(MachineLinkReply { send, close_after: false })
@@ -3575,10 +3893,6 @@ impl MachineLinkResponder {
     fn handle_hello(&mut self, app: &[u8]) -> Result<MachineLinkReply, MachineLinkRefused> {
         match parse_link_hello(app) {
             LinkHelloParse::Accepted(hello) => {
-                if hello.protocol == 4 {
-                    // Mux-v1 links are not served by this slice.
-                    return self.refuse();
-                }
                 self.hello = Some(hello);
                 self.phase = LINK_PHASE_OPEN;
                 Ok(MachineLinkReply {
@@ -3587,6 +3901,7 @@ impl MachineLinkResponder {
                 })
             }
             LinkHelloParse::ProtocolMismatch { worker } => {
+                self.hello_refusal = Some(LinkHelloRefusal::ProtocolMismatch { worker });
                 let mut hint = json!({
                     "type": "hello-refused",
                     "reason": "protocol-mismatch",
@@ -3602,7 +3917,10 @@ impl MachineLinkResponder {
                 self.phase = LINK_PHASE_CLOSED;
                 Ok(MachineLinkReply { send, close_after: true })
             }
-            LinkHelloParse::ProtocolError => self.refuse(),
+            LinkHelloParse::ProtocolError => {
+                self.hello_refusal = Some(LinkHelloRefusal::ProtocolError);
+                self.refuse()
+            }
         }
     }
 }
@@ -3636,11 +3954,32 @@ pub async fn machine_link_ws_with_config(ws: WebSocket, config: MachineLinkConfi
 /// place ([`try_acquire_link_handshake`], taken pre-upgrade by the
 /// route so a full house is a pre-upgrade 503): released when the
 /// hello is accepted or when the socket task ends, whichever first.
+/// The keepalive runs at [`LINK_PING_INTERVAL_SECS`].
 pub async fn machine_link_ws_with_permit(ws: WebSocket, config: MachineLinkConfig, permit: Option<LinkHandshakePermit>) {
+    machine_link_ws_with_ping_interval(ws, config, permit, Duration::from_secs(LINK_PING_INTERVAL_SECS)).await;
+}
+
+/// [`machine_link_ws_with_permit`] with an explicit keepalive
+/// interval (production callers pass [`LINK_PING_INTERVAL_SECS`];
+/// tests shorten it exactly as upstream's TestClock legs shorten
+/// 30 seconds).
+pub async fn machine_link_ws_with_ping_interval(
+    ws: WebSocket,
+    config: MachineLinkConfig,
+    permit: Option<LinkHandshakePermit>,
+    ping_interval: Duration,
+) {
     let (close_tx, close_rx) = mpsc::unbounded_channel::<u16>();
-    let socket_id = register_link_socket(close_tx);
-    machine_link_ws_run(ws, config, permit, close_rx).await;
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let socket_id = register_link_socket(close_tx, out_tx);
+    machine_link_ws_run(ws, config, permit, close_rx, out_rx, socket_id, ping_interval).await;
+    let claimed = link_socket_machine(socket_id);
     unregister_link_socket(socket_id);
+    if let Some(machine) = claimed {
+        // Socket ended: the machine's HTTP status falls back to
+        // offline (paired) — see `routes_misc::machine_link_dropped`.
+        crate::routes_misc::machine_link_dropped(socket_id, &machine);
+    }
 }
 
 async fn machine_link_ws_run(
@@ -3648,6 +3987,9 @@ async fn machine_link_ws_run(
     config: MachineLinkConfig,
     mut permit: Option<LinkHandshakePermit>,
     mut close_rx: mpsc::UnboundedReceiver<u16>,
+    mut out_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    socket_id: u64,
+    ping_interval: Duration,
 ) {
     let mut ws = ws;
     let shutdown_code = Arc::new(AtomicU64::new(u64::MAX));
@@ -3667,6 +4009,24 @@ async fn machine_link_ws_run(
     let mut mode = Mode::Unknown;
     let mut decoder = crate::machine_carrier::FrameDecoder::new();
     let mut queue: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    // Served-link keepalive (upstream forks it once the link is
+    // admitted, `machine.ts:377`): created at hello-accept below,
+    // pinging on `ping_interval` cadence until a silent interval
+    // terminates the socket. A zero interval falls back to the
+    // production constant rather than busy-pinging.
+    let ping_interval = if ping_interval.is_zero() {
+        Duration::from_secs(LINK_PING_INTERVAL_SECS)
+    } else {
+        ping_interval
+    };
+    let mut keepalive: Option<LinkKeepalive> = None;
+    let mut next_ping_at: Option<tokio::time::Instant> = None;
+    enum Waited {
+        Message(Option<Result<Message, axum::Error>>),
+        Tick,
+        Signal,
+        Outbound(Vec<u8>),
+    }
     loop {
         if queue.is_empty() {
             // Wait for the next socket message, the per-read handshake
@@ -3675,15 +4035,28 @@ async fn machine_link_ws_run(
             // stopping server's close is not stuck behind a quiet peer.
             let waited = if session.is_open() {
                 let signalled = shutdown_code.clone();
+                let tick = async move {
+                    match next_ping_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     biased;
                     code = close_rx.recv() => {
                         if let Some(code) = code {
                             signalled.store(u64::from(code), Ordering::Relaxed);
                         }
-                        None
+                        Waited::Signal
                     }
-                    next = ws.next() => Some(next),
+                    app = out_rx.recv() => match app {
+                        Some(app) => Waited::Outbound(app),
+                        // Every sender gone (registry entry dropped
+                        // while this loop still runs): park forever.
+                        None => Waited::Outbound(std::future::pending::<Vec<u8>>().await),
+                    },
+                    next = ws.next() => Waited::Message(next),
+                    () = tick => Waited::Tick,
                 }
             } else {
                 let signalled = shutdown_code.clone();
@@ -3694,9 +4067,9 @@ async fn machine_link_ws_run(
                             if let Some(code) = code {
                                 signalled.store(u64::from(code), Ordering::Relaxed);
                             }
-                            None
+                            Waited::Signal
                         }
-                        next = ws.next() => Some(next),
+                        next = ws.next() => Waited::Message(next),
                     }
                 })
                 .await
@@ -3708,7 +4081,65 @@ async fn machine_link_ws_run(
                     }
                 }
             };
-            let Some(next) = waited else {
+            if matches!(waited, Waited::Tick) {
+                // Keepalive interval elapsed while reading (this
+                // wait), so the peer is not paused at this end.
+                // Terminate drops the socket with no close frame —
+                // upstream `transport.terminate()` — and the peer
+                // observes an abnormal closure.
+                if let Some(keepalive) = keepalive.as_mut() {
+                    match keepalive.tick(false) {
+                        LinkKeepaliveAction::Ping => {
+                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        LinkKeepaliveAction::Terminate => return,
+                    }
+                }
+                next_ping_at = Some(tokio::time::Instant::now() + ping_interval);
+                continue;
+            }
+            if let Waited::Outbound(app) = &waited {
+                // Home-initiated application message (the update
+                // leg): encrypt and send it on the carrier. An
+                // empty payload is the closed-channel park above.
+                if app.is_empty() {
+                    continue;
+                }
+                match session.push_app(app.as_slice()) {
+                    Ok(carriers) => {
+                        let mut failed = false;
+                        for out in carriers {
+                            let wire = if mode == Mode::Framed {
+                                match crate::machine_carrier::encode(&out) {
+                                    Ok(wire) => wire,
+                                    Err(_) => {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                out
+                            };
+                            if ws.send(Message::Binary(wire.into())).await.is_err() {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
+                            close_machine_link(&mut ws).await;
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        close_machine_link(&mut ws).await;
+                        return;
+                    }
+                }
+                continue;
+            }
+            let Waited::Message(next) = waited else {
                 // Shutdown signalled: bare close with the signalled
                 // code (1008 on server stop), no reason.
                 let code = shutdown_code.load(Ordering::Relaxed);
@@ -3738,6 +4169,11 @@ async fn machine_link_ws_run(
             };
             match message {
                 Message::Binary(bytes) => {
+                    // Any message from the peer answers the keepalive
+                    // ping (upstream listens on "message" too).
+                    if let Some(keepalive) = keepalive.as_mut() {
+                        keepalive.hear();
+                    }
                     if mode == Mode::Raw {
                         queue.push_back(bytes.to_vec());
                     } else if mode == Mode::Framed {
@@ -3768,7 +4204,23 @@ async fn machine_link_ws_run(
                     close_machine_link(&mut ws).await;
                     return;
                 }
-                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Ping(payload) => {
+                    if let Some(keepalive) = keepalive.as_mut() {
+                        keepalive.hear();
+                    }
+                    // RFC 6455 §5.5.2: a ping is answered with a pong
+                    // carrying the same payload (the `ws` library does
+                    // this under upstream's transport, whose keepalive
+                    // also counts the ping itself as the peer heard).
+                    if ws.send(Message::Pong(payload)).await.is_err() {
+                        return;
+                    }
+                }
+                Message::Pong(_) => {
+                    if let Some(keepalive) = keepalive.as_mut() {
+                        keepalive.hear();
+                    }
+                }
                 Message::Close(_) => return,
             }
             continue;
@@ -3794,7 +4246,24 @@ async fn machine_link_ws_run(
                         return;
                     }
                 }
+                if let Some(app) = session.take_open_app() {
+                    // Worker→home application message: settle a
+                    // pending fs/update waiter in the machine driver
+                    // when this is its reply (everything else keeps
+                    // the echo stand-in; fs traffic never echoes).
+                    deliver_machine_app(socket_id, &app);
+                }
                 if reply.close_after {
+                    // Hello refused (protocol mismatch): record the
+                    // refusal on the machine's HTTP store before
+                    // the bare close goes out.
+                    if let (Some(machine), Some(key), Some(refusal)) = (
+                        session.machine().map(str::to_owned),
+                        session.worker_key(),
+                        session.hello_refusal().cloned(),
+                    ) {
+                        crate::routes_misc::machine_link_refused(socket_id, &machine, key, refusal);
+                    }
                     close_machine_link(&mut ws).await;
                     return;
                 }
@@ -3805,8 +4274,40 @@ async fn machine_link_ws_run(
                 {
                     permit.release();
                 }
+                // First open transition: this connection is now the
+                // machine's served connection, so any prior socket
+                // for the same machine is superseded (bare 1008 —
+                // see `claim_link_socket_machine`), and the
+                // keepalive starts with its immediate first ping.
+                if session.is_open() && keepalive.is_none() {
+                    if let (Some(machine), Some(hello), Some(key)) =
+                        (session.machine().map(str::to_owned), session.hello().cloned(), session.worker_key())
+                    {
+                        claim_link_socket_machine(socket_id, &machine, hello.clone());
+                        // Bind the HTTP machine store to this link:
+                        // paired key persisted, invite spent on a
+                        // fresh join, hello overlay live.
+                        crate::routes_misc::machine_link_accepted(socket_id, &machine, &hello, key);
+                    }
+                    let mut fresh = LinkKeepalive::new();
+                    // `heard` starts true, so this first tick pings.
+                    if fresh.tick(false) == LinkKeepaliveAction::Ping && ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        return;
+                    }
+                    keepalive = Some(fresh);
+                    next_ping_at = Some(tokio::time::Instant::now() + ping_interval);
+                }
             }
             Err(_) => {
+                // A refused hello that carries no hint (protocol
+                // error) still records its refusal on the store.
+                if let (Some(machine), Some(key), Some(refusal)) = (
+                    session.machine().map(str::to_owned),
+                    session.worker_key(),
+                    session.hello_refusal().cloned(),
+                ) {
+                    crate::routes_misc::machine_link_refused(socket_id, &machine, key, refusal);
+                }
                 close_machine_link(&mut ws).await;
                 return;
             }
@@ -4860,9 +5361,14 @@ mod tests {
 
     /// Raw WS handshake; `Err(status)` for a non-101 reply.
     async fn raw_ws_handshake(port: u16, headers: &[String]) -> Result<RawWsClient, u16> {
+        raw_ws_handshake_at(port, "/api/experimental/browser/tunnel", headers).await
+    }
+
+    /// [`raw_ws_handshake`] at an explicit path (machine-link tests).
+    async fn raw_ws_handshake_at(port: u16, path: &str, headers: &[String]) -> Result<RawWsClient, u16> {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("raw ws connect");
         let mut request = format!(
-            "GET /api/experimental/browser/tunnel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
         );
         for header in headers {
             request.push_str(header);
@@ -5167,6 +5673,11 @@ mod tests {
 
     const LINK_TEST_NOW: i64 = 1_700_000_000_000;
 
+    /// Serializes tests that touch the process-wide link socket
+    /// registry (claim / close-all / duplex sockets), whose
+    /// relative-count assertions would otherwise race each other.
+    static LINK_REGISTRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn link_test_config() -> MachineLinkConfig {
         MachineLinkConfig {
             home_seed: [9u8; 32],
@@ -5201,13 +5712,14 @@ mod tests {
         assert_eq!(link_handshakes_in_flight(), baseline, "RAII drop returns every place");
     }
 
-    #[test]
-    fn link_socket_registry_close_all_signals_1008() {
+    #[tokio::test]
+    async fn link_socket_registry_close_all_signals_1008() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
         let before = machine_link_socket_count();
         let (tx1, mut rx1) = mpsc::unbounded_channel::<u16>();
         let (tx2, mut rx2) = mpsc::unbounded_channel::<u16>();
-        let id1 = register_link_socket(tx1);
-        let id2 = register_link_socket(tx2);
+        let id1 = register_link_socket(tx1, mpsc::unbounded_channel::<Vec<u8>>().0);
+        let id2 = register_link_socket(tx2, mpsc::unbounded_channel::<Vec<u8>>().0);
         assert_eq!(machine_link_socket_count(), before + 2);
         assert_eq!(close_all_machine_links(LINK_CLOSE_CODE), before + 2);
         assert_eq!(rx1.try_recv(), Ok(LINK_CLOSE_CODE));
@@ -5425,8 +5937,8 @@ mod tests {
         let hint: Value = serde_json::from_slice(&frames_decrypt(&mut transport, &reply.send[0])).unwrap();
         assert_eq!(hint["type"], "hello-refused");
         assert_eq!(hint["reason"], "protocol-mismatch");
-        assert_eq!(hint["minProtocol"], LINK_PROTOCOL_MIN);
-        assert_eq!(hint["maxProtocol"], LINK_PROTOCOL_MAX);
+        assert_eq!(hint["minProtocol"], 3);
+        assert_eq!(hint["maxProtocol"], 3);
         assert_eq!(hint["recommendedVersion"], LINK_WORKER_VERSION);
         assert!(responder.is_closed());
     }
@@ -5625,5 +6137,312 @@ mod tests {
             MachineLinkResponder::resume(link_test_config(), bad, live2).map(|_| ()),
             Err(MachineLinkRefused)
         );
+    }
+
+    // ---- machine link keepalive (upstream `keepalive`) + replacement ----
+
+    #[test]
+    fn link_keepalive_pings_each_interval_and_terminates_after_silent_one() {
+        // Mirrors upstream's controlled-transport leg
+        // (`machine-link.test.ts:1271-1306`) step for step, with the
+        // 30s TestClock adjustments as explicit ticks.
+        assert_eq!(LINK_PING_INTERVAL_SECS, 30, "upstream PING = \"30 seconds\"");
+        fn tick(keepalive: &mut LinkKeepalive, paused: bool, pings: &mut usize) -> LinkKeepaliveAction {
+            let action = keepalive.tick(paused);
+            if action == LinkKeepaliveAction::Ping {
+                *pings += 1;
+            }
+            action
+        }
+        let mut keepalive = LinkKeepalive::new();
+        let mut pings = 0usize;
+        assert_eq!(
+            tick(&mut keepalive, false, &mut pings),
+            LinkKeepaliveAction::Ping,
+            "first ping is immediate"
+        );
+        keepalive.hear(); // pong answers it
+        assert_eq!(tick(&mut keepalive, false, &mut pings), LinkKeepaliveAction::Ping);
+        // Anything else from the peer counts as its answer does.
+        for _ in 0..2 {
+            keepalive.hear(); // a message, then a ping
+            assert_eq!(tick(&mut keepalive, false, &mut pings), LinkKeepaliveAction::Ping);
+        }
+        assert_eq!((pings, keepalive.terminated()), (4, false));
+        // An interval ending paused is not held against the peer…
+        assert_eq!(tick(&mut keepalive, true, &mut pings), LinkKeepaliveAction::Ping);
+        // …nor is one that began paused (reading resumes just before
+        // this tick, too late for the answer to have been read).
+        assert_eq!(tick(&mut keepalive, false, &mut pings), LinkKeepaliveAction::Ping);
+        assert_eq!((pings, keepalive.terminated()), (6, false));
+        // The next interval is read start-to-end and silent: terminate.
+        assert_eq!(tick(&mut keepalive, false, &mut pings), LinkKeepaliveAction::Terminate);
+        assert_eq!((pings, keepalive.terminated()), (6, true));
+        assert_eq!(
+            tick(&mut keepalive, false, &mut pings),
+            LinkKeepaliveAction::Terminate,
+            "terminate is sticky"
+        );
+    }
+
+    #[tokio::test]
+    async fn link_socket_claim_supersedes_prior_same_machine_only() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let before = machine_link_socket_count();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<u16>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<u16>();
+        let (tx3, mut rx3) = mpsc::unbounded_channel::<u16>();
+        let id1 = register_link_socket(tx1, mpsc::unbounded_channel::<Vec<u8>>().0);
+        let id2 = register_link_socket(tx2, mpsc::unbounded_channel::<Vec<u8>>().0);
+        let id3 = register_link_socket(tx3, mpsc::unbounded_channel::<Vec<u8>>().0);
+        let hello = || LinkHello {
+            protocol: 3,
+            os: "linux".to_owned(),
+            arch: "x64".to_owned(),
+            home: "/home/worker".to_owned(),
+            instance: "inst-1".to_owned(),
+            version: Some("0.2.0".to_owned()),
+        };
+        assert_eq!(machine_link_socket_count(), before + 3);
+        assert_eq!(
+            claim_link_socket_machine(id1, "tape-one", hello()),
+            0,
+            "first claim supersedes nobody"
+        );
+        assert_eq!(
+            claim_link_socket_machine(id3, "tape-two", hello()),
+            0,
+            "a different machine supersedes nobody"
+        );
+        assert_eq!(
+            claim_link_socket_machine(id2, "tape-one", hello()),
+            1,
+            "same machine: prior socket superseded"
+        );
+        assert_eq!(rx1.try_recv(), Ok(LINK_CLOSE_CODE), "prior socket signalled bare 1008");
+        assert_eq!(rx2.try_recv(), Err(mpsc::error::TryRecvError::Empty), "claimant is not signalled");
+        assert_eq!(
+            rx3.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "other machine is not signalled"
+        );
+        assert_eq!(
+            claim_link_socket_machine(id2, "tape-one", hello()),
+            0,
+            "re-claim never supersedes itself"
+        );
+        assert_eq!(
+            rx1.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "no second signal to the prior socket"
+        );
+        unregister_link_socket(id1);
+        unregister_link_socket(id2);
+        unregister_link_socket(id3);
+        assert_eq!(machine_link_socket_count(), before);
+    }
+
+    /// Axum harness serving the raw machine link at `ping_interval`.
+    async fn spawn_link_harness(config: MachineLinkConfig, ping_interval: Duration) -> u16 {
+        use axum::response::IntoResponse;
+        async fn handler(
+            axum::extract::State(state): axum::extract::State<(MachineLinkConfig, Duration)>,
+            ws: axum::extract::ws::WebSocketUpgrade,
+        ) -> impl axum::response::IntoResponse {
+            let (config, ping_interval) = state;
+            ws.on_upgrade(move |socket| machine_link_ws_with_ping_interval(socket, config, None, ping_interval))
+                .into_response()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("link harness bind");
+        let port = listener.local_addr().expect("link harness addr").port();
+        let app = axum::Router::new()
+            .route("/api/experimental/machine/link", axum::routing::get(handler))
+            .with_state((config, ping_interval));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    /// Raw-socket link client mid-handshake: Noise initiator over
+    /// binary frames (raw carrier shape), pong only when told to.
+    struct LinkRawClient {
+        ws: RawWsClient,
+        transport: Transport,
+    }
+
+    impl LinkRawClient {
+        async fn next_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+            tokio::time::timeout(Duration::from_secs(5), self.ws.recv_frame())
+                .await
+                .expect("link frame timed out")
+        }
+
+        /// Next binary payload, answering server pings with pongs.
+        async fn next_binary(&mut self) -> Vec<u8> {
+            loop {
+                let (opcode, payload) = self.next_frame().await.expect("ws closed awaiting binary");
+                match opcode {
+                    2 => return payload,
+                    9 => self.ws.send_frame(10, &payload).await,
+                    other => panic!("unexpected ws opcode {other} awaiting binary: {payload:?}"),
+                }
+            }
+        }
+
+        /// Next server ping payload (`autoPong` off, as upstream's
+        /// keepalive legs dial: `machine-link.test.ts:1002,1037`).
+        async fn next_ping(&mut self) -> Vec<u8> {
+            loop {
+                let (opcode, payload) = self.next_frame().await.expect("ws closed awaiting ping");
+                match opcode {
+                    9 => return payload,
+                    2 => {}
+                    other => panic!("unexpected ws opcode {other} awaiting ping: {payload:?}"),
+                }
+            }
+        }
+    }
+
+    /// Drive message 1/3 + hello over a raw socket, mirroring
+    /// `Link.dial` + the worker's hello send.
+    async fn link_raw_open(port: u16, config: &MachineLinkConfig, identity: &Identity, flag: u8, secret: [u8; 32]) -> LinkRawClient {
+        let home_pub = config.home_public_key();
+        let worker_static = crate::machine_noise::generate_key_pair().unwrap();
+        let mut initiator = Handshake::new_initiator(&worker_static.private_key).unwrap();
+        let mut ws = raw_ws_handshake_at(port, "/api/experimental/machine/link", &[])
+            .await
+            .unwrap_or_else(|status| panic!("link upgrade must succeed, got {status}"));
+        async fn next_binary(ws: &mut RawWsClient) -> Vec<u8> {
+            loop {
+                let (opcode, payload) = tokio::time::timeout(Duration::from_secs(5), ws.recv_frame())
+                    .await
+                    .expect("link binary timed out")
+                    .expect("ws closed awaiting binary");
+                match opcode {
+                    2 => return payload,
+                    9 => ws.send_frame(10, &payload).await,
+                    other => panic!("unexpected ws opcode {other} awaiting binary: {payload:?}"),
+                }
+            }
+        }
+        let first = initiator.write_message(b"").unwrap();
+        assert_eq!(first.len(), crate::machine_noise::LINK_FIRST_LEN);
+        ws.send_frame(2, &first).await;
+        let second = next_binary(&mut ws).await;
+        assert_eq!(second.len(), crate::machine_noise::LINK_SECOND_LEN);
+        let h1 = initiator.handshake_hash();
+        let payload = initiator.read_message(&second).unwrap();
+        assert_eq!(payload[..32], home_pub);
+        let mut signed = Vec::new();
+        signed.extend_from_slice(crate::machine_noise::HOME_PREFIX);
+        signed.extend_from_slice(&initiator.remote_static().unwrap());
+        signed.extend_from_slice(&h1);
+        assert!(Identity::verify(&home_pub, &signed, &payload[32..]), "home proof must verify");
+        let mut third_payload = identity.public_key().to_vec();
+        signed.clear();
+        signed.extend_from_slice(crate::machine_noise::MACHINE_PREFIX);
+        signed.extend_from_slice(&worker_static.public_key);
+        signed.extend_from_slice(&initiator.handshake_hash());
+        third_payload.extend_from_slice(&identity.sign(&signed));
+        third_payload.push(flag);
+        third_payload.extend_from_slice(&secret);
+        let third = initiator.write_message(&third_payload).unwrap();
+        ws.send_frame(2, &third).await;
+        let welcome = next_binary(&mut ws).await;
+        let mut transport = initiator
+            .into_transport_with_rekey_interval(crate::machine_noise::REKEY_INTERVAL)
+            .unwrap();
+        assert!(!transport.decrypt(&welcome).unwrap().is_empty(), "welcome names the machine");
+        let hello = frames_encrypt(&mut transport, &link_hello_json(3));
+        ws.send_frame(2, &hello).await;
+        LinkRawClient { ws, transport }
+    }
+
+    /// Wait until every socket a duplex test opened has unregistered
+    /// (server tasks unregister asynchronously on exit), so the
+    /// next registry test's relative baseline is exact.
+    async fn wait_link_sockets_drained(before: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while machine_link_socket_count() != before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "link sockets did not drain to {before}: {} left",
+                machine_link_socket_count()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn link_keepalive_pings_and_drops_silent_peer_on_wire() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let sockets_before = machine_link_socket_count();
+        let worker_pub = Identity::from_seed_array([7u8; 32]).public_key();
+        let mut config = link_test_config();
+        config.paired = vec![(worker_pub, "ws1".to_owned())];
+        config.invites.clear();
+        let port = spawn_link_harness(config.clone(), Duration::from_millis(200)).await;
+        let identity = Identity::from_seed_array([7u8; 32]);
+        let mut client = link_raw_open(port, &config, &identity, 0, [0u8; 32]).await;
+
+        // First ping arrives with the opened link; answering it (and
+        // the next) keeps the link up across further intervals.
+        let ping = client.next_ping().await;
+        assert!(ping.is_empty(), "keepalive ping carries no payload");
+        client.ws.send_frame(10, &ping).await;
+        let ping = client.next_ping().await;
+        client.ws.send_frame(10, &ping).await;
+        let _third = client.next_ping().await;
+
+        // Silence from here: the socket is dropped with no close
+        // frame and no further ping (peer observes 1006 upstream).
+        loop {
+            match client.next_frame().await {
+                None => break,
+                Some((9, _)) => panic!("pinged again after a silent interval"),
+                Some((8, payload)) => panic!("close frame {payload:?} sent instead of a drop"),
+                Some((2, _)) => {}
+                Some((opcode, payload)) => panic!("unexpected ws opcode {opcode} while silent: {payload:?}"),
+            }
+        }
+        wait_link_sockets_drained(sockets_before).await;
+    }
+
+    #[tokio::test]
+    async fn link_second_connection_replaces_first_same_machine_on_wire() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let sockets_before = machine_link_socket_count();
+        let worker_pub = Identity::from_seed_array([7u8; 32]).public_key();
+        let mut config = link_test_config();
+        config.paired = vec![(worker_pub, "ws1".to_owned())];
+        config.invites.clear();
+        let port = spawn_link_harness(config.clone(), Duration::from_secs(30)).await;
+        let identity = Identity::from_seed_array([7u8; 32]);
+        let mut first = link_raw_open(port, &config, &identity, 0, [0u8; 32]).await;
+        let mut second = link_raw_open(port, &config, &identity, 0, [0u8; 32]).await;
+
+        // The first socket is closed bare 1008, no reason, nothing
+        // before it (upstream T13 `CLOSED = { code: 1008, reason: "" }`).
+        loop {
+            match first.next_frame().await.expect("first socket closed without a close frame") {
+                (9, payload) => first.ws.send_frame(10, &payload).await,
+                (8, payload) => {
+                    assert_eq!(&payload[..2], &LINK_CLOSE_CODE.to_be_bytes(), "replaced close code");
+                    assert_eq!(&payload[2..], b"", "replaced close carries no reason");
+                    first.ws.send_frame(8, &payload).await;
+                    break;
+                }
+                (opcode, payload) => panic!("unexpected ws opcode {opcode} before replaced close: {payload:?}"),
+            }
+        }
+
+        // The second connection is the served one: frames still echo.
+        let sealed = frames_encrypt(&mut second.transport, br#"{"type":"ping"}"#);
+        second.ws.send_frame(2, &sealed).await;
+        let reply = second.next_binary().await;
+        assert_eq!(frames_decrypt(&mut second.transport, &reply), br#"{"type":"ping"}"#);
+        second.ws.close().await;
+        wait_link_sockets_drained(sockets_before).await;
     }
 }

@@ -4703,3 +4703,981 @@ fn machine_link_black_box_interop() {
     let (mut ws2, _initiator2) = machine_link_bb_dial(server.port, &expected_home, [8u8; 32], 1, wrong_secret, "wrong-secret");
     ws2.expect_silent_close_1008("wrong-secret");
 }
+
+// ---------------------------------------------------------------------------
+// Round42 — machine-routes HTTP transition pins (docs/r36-final-assessment.md
+// row 10). Legs of upstream `machine-routes.test.ts` not already covered by
+// `machine_routes_http_crud_leg` (unpaired CRUD), `machine_routes_ignored`
+// (401 gate) and the WS dial leg in `machine_link_black_box_interop` above:
+// paired/online/offline/incompatible list transitions, paired-add
+// conflict/replace, update success and worker-refusal mapping, DELETE with
+// a live socket, and list/join overlay fields. The dial/hello legs reuse
+// the black-box Noise helpers above (`machine_link_bb_dial`).
+//
+// Round42: the HTTP machine store (`src/routes_misc.rs` `MACHINES`) now
+// binds link sessions (hello-accept / refusal / drop from
+// `tunnel_ws`), paired re-add conflicts 409 without rotating the
+// invite, `machine_update` dispatches over the live socket (minimal
+// req/reply leg; the full worker driver is deferred per
+// docs/r42-worker-protocol.md), and `machine_remove` ends the live
+// socket. The pins below assert the upstream shapes directly.
+//
+// Skipped structural (class (a), r36 row 8 residual): the upstream
+// harness's `Iroh.Testing` `provideService` offline binding
+// (`machine-routes.test.ts:45`) and its consequence — the bound home Iroh
+// endpoint appending `{type: "iroh"}` to invite reach (`:136-138`) —
+// cannot cross into the spawned Rust child (no Iroh transport). The
+// join/reach pin in `machine_routes_list_overlay_and_join_fields`
+// asserts the unappended echo instead.
+// ---------------------------------------------------------------------------
+
+const MACHINE_ROUTES_HELLO_V2: &[u8] = br#"{"type":"hello","protocol":3,"os":"linux","arch":"x64","home":"/home/worker","instance":"11111111-2222-4333-8444-555555555555","processes":[],"version":"0.2.0"}"#;
+const MACHINE_ROUTES_HELLO_LEGACY: &[u8] =
+    br#"{"type":"hello","protocol":3,"os":"linux","arch":"x64","home":"/home/worker","instance":"11111111-2222-4333-8444-555555555555","processes":[]}"#;
+
+/// Authenticated machine add; returns (join, home, invite secret, raw body,
+/// decoded join JSON). `reach` is the raw JSON array literal.
+fn machine_routes_add(server: &Server, name: &str, reach: &str) -> (String, [u8; 32], [u8; 32], String, String) {
+    let body = format!("{{\"name\":\"{name}\",\"reach\":{reach}}}");
+    let (status, resp) = http_request_auth("POST", server.port, "/api/experimental/machine", Some(&body), Some(AUTH));
+    assert_eq!(status, 200, "machine_routes add {name} body: {resp}");
+    let join = json_string_after(&resp, "\"join\":\"");
+    let join_b64 = join
+        .strip_prefix("ocjoin_")
+        .unwrap_or_else(|| panic!("machine_routes add {name}: join must start with ocjoin_: {join}"));
+    let join_json = String::from_utf8(machine_link_bb_b64url_decode(join_b64))
+        .unwrap_or_else(|err| panic!("machine_routes add {name}: join payload utf8: {err}"));
+    let home_bytes = machine_link_bb_b64url_decode(&json_string_after(&join_json, "\"home\":\""));
+    let secret_bytes = machine_link_bb_b64url_decode(&json_string_after(&join_json, "\"secret\":\""));
+    let home: [u8; 32] = home_bytes
+        .try_into()
+        .unwrap_or_else(|bytes: Vec<u8>| panic!("machine_routes add {name}: join home must be 32 bytes, got {}", bytes.len()));
+    let secret: [u8; 32] = secret_bytes
+        .try_into()
+        .unwrap_or_else(|bytes: Vec<u8>| panic!("machine_routes add {name}: invite secret must be 32 bytes, got {}", bytes.len()));
+    (join, home, secret, resp, join_json)
+}
+
+fn machine_routes_list(server: &Server) -> String {
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 200, "machine_routes list body: {body}");
+    body
+}
+
+/// Drive the Noise XX handshake + welcome for `name` over a fresh link
+/// socket (invite-secret path, flag 1); returns the socket and the split
+/// transport, positioned before the hello Frames message.
+fn machine_routes_handshake(
+    port: u16,
+    home: &[u8; 32],
+    secret: [u8; 32],
+    seed: [u8; 32],
+    name: &str,
+    label: &str,
+) -> (MachineLinkBbWs, snow::TransportState) {
+    let (mut ws, initiator) = machine_link_bb_dial(port, home, seed, 1, secret, label);
+    let mut transport = initiator
+        .into_transport_mode()
+        .unwrap_or_else(|err| panic!("machine_routes {label}: initiator transport split: {err}"));
+    let welcome_sealed = ws.recv_binary(&format!("{label} welcome"));
+    let mut welcome = vec![0u8; 65_535];
+    let wn = transport
+        .read_message(&welcome_sealed, &mut welcome)
+        .unwrap_or_else(|err| panic!("machine_routes {label}: decrypt welcome: {err}"));
+    welcome.truncate(wn);
+    assert_eq!(
+        welcome,
+        name.as_bytes(),
+        "machine_routes {label}: welcome must carry the admitted machine name {}",
+        String::from_utf8_lossy(&welcome)
+    );
+    (ws, transport)
+}
+
+/// Send one reassembled Frames application message (tag 0 + payload),
+/// encrypted under the transport.
+fn machine_routes_send_frames(ws: &mut MachineLinkBbWs, transport: &mut snow::TransportState, payload: &[u8]) {
+    let mut frame = Vec::with_capacity(payload.len() + 1);
+    frame.push(0);
+    frame.extend_from_slice(payload);
+    let mut sealed = vec![0u8; frame.len() + 16];
+    let n = transport
+        .write_message(&frame, &mut sealed)
+        .expect("machine_routes: encrypt frames");
+    sealed.truncate(n);
+    ws.send_binary(&sealed);
+}
+
+/// Receive one reassembled Frames application message (one final piece).
+fn machine_routes_recv_frames(ws: &mut MachineLinkBbWs, transport: &mut snow::TransportState, label: &str) -> Vec<u8> {
+    let sealed = ws.recv_binary(label);
+    let mut plain = vec![0u8; 65_535];
+    let n = transport
+        .read_message(&sealed, &mut plain)
+        .unwrap_or_else(|err| panic!("machine_routes {label}: decrypt frames: {err}"));
+    plain.truncate(n);
+    assert!(
+        !plain.is_empty() && plain[0] == 0,
+        "machine_routes {label}: expected one final Frames piece (tag 0), got tag {:?}",
+        plain.first()
+    );
+    plain[1..].to_vec()
+}
+
+/// Open-phase proof: a non-hello Frames message echoes verbatim, which
+/// the responder only does after accepting the hello.
+fn machine_routes_ping_echo(ws: &mut MachineLinkBbWs, transport: &mut snow::TransportState, label: &str) {
+    let ping = br#"{"type":"ping"}"#;
+    machine_routes_send_frames(ws, transport, ping);
+    let echo = machine_routes_recv_frames(ws, transport, &format!("{label} ping echo"));
+    assert_eq!(
+        echo, ping,
+        "machine_routes {label}: ping echo must round-trip verbatim (hello accepted)"
+    );
+}
+
+/// Assert the worker socket receives no frame within ~400ms (used to pin
+/// the up-to-date short-circuit: no update frame is sent at all).
+fn machine_routes_no_frame(ws: &mut MachineLinkBbWs, label: &str) {
+    ws.stream
+        .set_read_timeout(Some(Duration::from_millis(400)))
+        .expect("machine_routes: set probe timeout");
+    let got = ws.recv_frame();
+    ws.stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("machine_routes: restore read timeout");
+    assert!(got.is_none(), "machine_routes {label}: expected no frame, got {got:?}");
+}
+
+/// Fire a machine update over HTTP on a background thread (the test
+/// thread then plays the worker: receive the update frame, reply,
+/// and join to read the HTTP result).
+fn machine_routes_update_async(port: u16, name: &str, body: &str) -> std::thread::JoinHandle<(u16, String)> {
+    let path = format!("/api/experimental/machine/{name}/update");
+    let body = body.to_owned();
+    std::thread::spawn(move || http_request_auth("POST", port, &path, Some(&body), Some(AUTH)))
+}
+
+/// Receive the home's `update` request frame and return its raw JSON
+/// text (the test answers it as the worker would, driver.ts style).
+fn machine_routes_recv_update_req(ws: &mut MachineLinkBbWs, transport: &mut snow::TransportState, label: &str) -> String {
+    let frame = machine_routes_recv_frames(ws, transport, label);
+    let text = String::from_utf8_lossy(&frame).into_owned();
+    assert_contains(&text, "\"type\":\"update\"", "machine_routes update request type");
+    text
+}
+
+/// Answer the pending update request with `extra_fields` appended
+/// after the echoed `req` (e.g. `,"ok":true,"state":"downloading"`).
+fn machine_routes_answer_update(
+    ws: &mut MachineLinkBbWs,
+    transport: &mut snow::TransportState,
+    request_text: &str,
+    extra_fields: &str,
+    label: &str,
+) {
+    let req = json_i64_after(request_text, "\"req\":");
+    let reply = format!("{{\"type\":\"update\",\"req\":{req}{extra_fields}}}");
+    machine_routes_send_frames(ws, transport, reply.as_bytes());
+    let _ = label;
+}
+
+/// Poll the machine list until it contains `needle` (socket-drop
+/// binding is asynchronous server-side), up to ~5s.
+fn machine_routes_list_until(server: &Server, needle: &str, label: &str) -> String {
+    for _ in 0..50 {
+        let list = machine_routes_list(server);
+        if list.contains(needle) {
+            return list;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("machine_routes {label}: list never contained {needle}");
+}
+
+/// Status transitions via the HTTP-visible store — upstream
+/// `machine-routes.test.ts`: freshly added lists `unpaired` (`:139-141`);
+/// after the protocol-3 hello the same list entry turns `online` with the
+/// hello overlay `{os, arch, version, connection:{type:"websocket"}}`
+/// (`:166-176`, `:299-305`; schema `Machine.Status`, `machines.ts:296-306`);
+/// after the socket drops it reads `offline` (joined, no connection:
+/// `machines.ts:307`, `keys.has(id)`), and an update then maps to the
+/// offline 503 (`:357-360`).
+/// The Rust store binds the link session at hello-accept and
+/// unbinds on drop, so all three transitions are HTTP-visible.
+#[test]
+fn machine_routes_status_transitions_http_visible() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_join, home, secret, _body, _join_json) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+
+    // Freshly added: unpaired (upstream :139-141; matches Rust).
+    let list = machine_routes_list(&server);
+    assert_contains(
+        &list,
+        "\"id\":\"gpu\",\"status\":{\"type\":\"unpaired\"}",
+        "machine_routes fresh list unpaired",
+    );
+
+    // Pair over the real WebSocket link with a versioned hello.
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [7u8; 32], "gpu", "status-transitions");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "status-transitions");
+
+    // Online with the hello overlay (upstream :166-176).
+    let list = machine_routes_list(&server);
+    assert_contains(
+        &list,
+        "\"id\":\"gpu\",\"status\":{\"arch\":\"x64\",\"connection\":{\"type\":\"websocket\"},\"os\":\"linux\",\"type\":\"online\",\"version\":\"0.2.0\"}",
+        "machine_routes online status",
+    );
+
+    // Socket drops: paired but disconnected reads `offline`.
+    drop(ws);
+    drop(transport);
+    let list = machine_routes_list_until(&server, "\"id\":\"gpu\",\"status\":{\"type\":\"offline\"}", "offline after drop");
+    assert_contains(
+        &list,
+        "\"id\":\"gpu\",\"status\":{\"type\":\"offline\"}",
+        "machine_routes offline status",
+    );
+
+    // Offline update: 503 ServiceUnavailableError naming the machine as
+    // offline (upstream :357-360; matches Rust).
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/gpu/update",
+        Some("{\"version\":\"0.3.0\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 503, "machine_routes offline update body: {body}");
+    assert_contains(&body, "\"ServiceUnavailableError\"", "machine_routes offline update tag");
+    assert_contains(&body, "\"service\":\"gpu\"", "machine_routes offline update service");
+    assert_contains(&body, "gpu is offline", "machine_routes offline update message");
+}
+
+/// Incompatible transition — upstream: a worker whose hello speaks a
+/// protocol other than the server's is refused (`Refusal
+/// {type:"protocol-mismatch", worker, server}`, schema machine.ts:42-47);
+/// the server sends the `hello-refused` hint then closes (link.ts:237-259,
+/// pinned at wire level in machine-link.test.ts:893-900), and the list
+/// entry reads `{type:"incompatible", reason:{...}}` until the worker
+/// next connects (machines.ts:306, schema machine.ts:79-80).
+/// Rust binds the refusal (`LINK_PROTOCOL_MAX` is the single
+/// literal 3, hint min=max=3; the list entry reads `incompatible`
+/// with the protocol-mismatch reason).
+#[test]
+fn machine_routes_incompatible_hello_status() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_join, home, secret, _body, _join_json) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [8u8; 32], "gpu", "incompatible");
+
+    // Incompatible hello: protocol 2 (< server minimum), minimal shape —
+    // parseHello reports the mismatch before required-field decoding.
+    machine_routes_send_frames(&mut ws, &mut transport, br#"{"type":"hello","protocol":2}"#);
+    let hint = machine_routes_recv_frames(&mut ws, &mut transport, "incompatible hello-refused hint");
+    let hint = String::from_utf8_lossy(&hint).into_owned();
+    assert_contains(&hint, "\"type\":\"hello-refused\"", "machine_routes incompatible hint type");
+    assert_contains(&hint, "\"reason\":\"protocol-mismatch\"", "machine_routes incompatible hint reason");
+    assert_contains(&hint, "\"minProtocol\":3", "machine_routes incompatible hint minProtocol");
+    assert_contains(
+        &hint,
+        "\"recommendedVersion\":\"0.2.0\"",
+        "machine_routes incompatible hint recommendedVersion",
+    );
+    assert_contains(&hint, "\"maxProtocol\":3", "machine_routes incompatible hint maxProtocol");
+
+    // Then the bare 1008 close, no reason.
+    let close = ws
+        .recv_frame()
+        .expect("machine_routes incompatible: expected a close frame after the hint");
+    assert_eq!(close, (8, vec![0x03, 0xF0]), "machine_routes incompatible close must be bare 1008");
+
+    // The refusal is bound: incompatible with the mismatch reason.
+    let list = machine_routes_list(&server);
+    assert_contains(
+        &list,
+        "\"id\":\"gpu\",\"status\":{\"reason\":{\"server\":3,\"type\":\"protocol-mismatch\",\"worker\":2},\"type\":\"incompatible\"}",
+        "machine_routes incompatible status",
+    );
+}
+
+/// Paired-add conflict and replace — upstream `machine-routes.test.ts`:
+/// re-adding an UNPAIRED machine mints a fresh join (`:143-146`); once
+/// paired, add without `replace` is 409 ConflictError{resource} with the
+/// "already paired" message (`:180-188`; machines.ts AlreadyPaired), and
+/// `replace: true` issues a new invite (`:190-194`).
+/// Rust answers the paired re-add without replace with the 409
+/// (no secret rotation: the live socket is untouched); the
+/// unpaired fresh-join and replace:true fresh-join shapes match.
+#[test]
+fn machine_routes_paired_add_conflict_and_replace() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let reach = "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]";
+
+    let (first_join, _home, _secret, _b, _j) = machine_routes_add(&server, "gpu", reach);
+    // Unpaired re-add: fresh join string (upstream :143-146; matches Rust).
+    let (second_join, home, secret, _b, _j) = machine_routes_add(&server, "gpu", reach);
+    assert_ne!(second_join, first_join, "machine_routes unpaired re-add must mint a fresh join");
+
+    // Pair with the latest invite, prove the hello landed via ping echo.
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [9u8; 32], "gpu", "paired-conflict");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "paired-conflict");
+
+    // Paired re-add without replace: 409 ConflictError{resource:"gpu"}
+    // "\"gpu\" is already paired. Use replace to pair it again." — and
+    // no fresh join is issued (the invite is not rotated).
+    let conflict_body = format!("{{\"name\":\"gpu\",\"reach\":{reach}}}");
+    let (status, body3) = http_request_auth("POST", server.port, "/api/experimental/machine", Some(&conflict_body), Some(AUTH));
+    assert_eq!(status, 409, "machine_routes paired re-add conflict body: {body3}");
+    assert_contains(&body3, "\"ConflictError\"", "machine_routes paired re-add conflict tag");
+    assert_contains(&body3, "\"resource\":\"gpu\"", "machine_routes paired re-add conflict resource");
+    assert_contains(
+        &body3,
+        "is already paired. Use replace to pair it again.",
+        "machine_routes paired re-add conflict message",
+    );
+    assert!(
+        !body3.contains("\"join\""),
+        "machine_routes paired re-add must not mint a join: {body3}"
+    );
+    // The live socket is untouched by the refused re-add (echo answers).
+    machine_routes_ping_echo(&mut ws, &mut transport, "paired-conflict after re-add");
+
+    // replace:true issues another fresh invite (upstream :190-194; shape
+    // matches Rust — a decodable join with 32-byte home/secret).
+    let replace_body = format!("{{\"name\":\"gpu\",\"reach\":{reach},\"replace\":true}}");
+    let (status, body) = http_request_auth("POST", server.port, "/api/experimental/machine", Some(&replace_body), Some(AUTH));
+    assert_eq!(status, 200, "machine_routes replace add body: {body}");
+    let replaced_join = json_string_after(&body, "\"join\":\"");
+    assert_ne!(replaced_join, second_join, "machine_routes replace must mint a new join");
+    assert!(
+        replaced_join.starts_with("ocjoin_"),
+        "machine_routes replace join shape: {replaced_join}"
+    );
+
+    // The replace invite is pending only: the current pairing stays
+    // live (online) until a new worker actually joins with it.
+    // Still exactly one list entry for gpu.
+    let list = machine_routes_list(&server);
+    assert_contains(
+        &list,
+        "\"id\":\"gpu\",\"status\":{\"arch\":\"x64\",\"connection\":{\"type\":\"websocket\"},\"os\":\"linux\",\"type\":\"online\",\"version\":\"0.2.0\"}",
+        "machine_routes replace keeps current pairing online",
+    );
+    assert_eq!(
+        list.matches("\"id\":\"gpu\"").count(),
+        1,
+        "machine_routes replace keeps one entry: {list}"
+    );
+}
+
+/// Update success over a live link — upstream `machine-routes.test.ts`:
+/// updating a connected 0.2.0 worker to 0.3.0 sends `{type:"update",...}`
+/// to the worker and returns its first answer mapped to
+/// `{machine, version:"0.3.0", state:"downloading", runningProcesses:1,
+/// activeForwards:0}` (`:307-309`; driver.ts:963-1008); a bare
+/// `{mode:"force"}` update of an already-current worker short-circuits
+/// to `{machine, version:WORKER_VERSION ("0.2.0"), state:"up-to-date"}`
+/// without asking the worker (`:310-316`, driver.ts:978-979); an invalid
+/// version is 400 `invalid_version`/`version` (`:343-345`).
+/// Rust dispatches the update over the live link and maps the
+/// worker's first answer; the bare-force leg short-circuits
+/// without a frame. The invalid-version 400 matches upstream.
+#[test]
+fn machine_routes_update_success_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_join, home, secret, _b, _j) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [10u8; 32], "gpu", "update-success");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "update-success");
+
+    // Version update: the home sends {type:"update", req, version,
+    // mode} over the link; the worker's first answer maps to 200
+    // {machine, version, state:"downloading", runningProcesses,
+    // activeForwards} (upstream :307-309).
+    let pending = machine_routes_update_async(server.port, "gpu", "{\"version\":\"0.3.0\"}");
+    let request = machine_routes_recv_update_req(&mut ws, &mut transport, "update-success request");
+    assert_contains(&request, "\"version\":\"0.3.0\"", "machine_routes update request version");
+    assert_contains(&request, "\"mode\":\"drain\"", "machine_routes update request default mode");
+    machine_routes_answer_update(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":true,\"state\":\"downloading\",\"runningProcesses\":1,\"activeForwards\":0",
+        "update-success answer",
+    );
+    let (status, body) = pending.join().expect("machine_routes update-success thread");
+    assert_eq!(status, 200, "machine_routes update-success body: {body}");
+    assert_contains(&body, "\"machine\":\"gpu\"", "machine_routes update-success machine");
+    assert_contains(&body, "\"version\":\"0.3.0\"", "machine_routes update-success version");
+    assert_contains(&body, "\"state\":\"downloading\"", "machine_routes update-success state");
+    assert_contains(&body, "\"runningProcesses\":1", "machine_routes update-success runningProcesses");
+    assert_contains(&body, "\"activeForwards\":0", "machine_routes update-success activeForwards");
+
+    // Force update with no version on an already-current worker:
+    // 200 up-to-date at once, without asking the worker (no frame).
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/gpu/update",
+        Some("{\"mode\":\"force\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "machine_routes update-force body: {body}");
+    assert_contains(&body, "\"machine\":\"gpu\"", "machine_routes update-force machine");
+    assert_contains(&body, "\"version\":\"0.2.0\"", "machine_routes update-force version");
+    assert_contains(&body, "\"state\":\"up-to-date\"", "machine_routes update-force state");
+    assert!(
+        !body.contains("runningProcesses"),
+        "machine_routes update-force short-circuit carries no counts: {body}"
+    );
+    machine_routes_no_frame(&mut ws, "update-force: short-circuit sends no frame");
+
+    // Explicit version equal to current with force still asks the
+    // worker (upstream :317-326): its up-to-date answer with counts
+    // maps through verbatim.
+    let pending = machine_routes_update_async(server.port, "gpu", "{\"version\":\"0.2.0\",\"mode\":\"force\"}");
+    let request = machine_routes_recv_update_req(&mut ws, &mut transport, "update-current request");
+    assert_contains(&request, "\"version\":\"0.2.0\"", "machine_routes update-current request version");
+    assert_contains(&request, "\"mode\":\"force\"", "machine_routes update-current request mode");
+    machine_routes_answer_update(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":true,\"state\":\"up-to-date\",\"runningProcesses\":1,\"activeForwards\":0",
+        "update-current answer",
+    );
+    let (status, body) = pending.join().expect("machine_routes update-current thread");
+    assert_eq!(status, 200, "machine_routes update-current body: {body}");
+    assert_contains(&body, "\"version\":\"0.2.0\"", "machine_routes update-current version");
+    assert_contains(&body, "\"state\":\"up-to-date\"", "machine_routes update-current state");
+    assert_contains(&body, "\"runningProcesses\":1", "machine_routes update-current runningProcesses");
+    assert_contains(&body, "\"activeForwards\":0", "machine_routes update-current activeForwards");
+
+    // Invalid version: 400 InvalidRequestError{kind:"invalid_version",
+    // field:"version"} (upstream :343-345; matches Rust).
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/gpu/update",
+        Some("{\"version\":\"latest\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "machine_routes update invalid version body: {body}");
+    assert_contains(&body, "\"InvalidRequestError\"", "machine_routes update invalid version tag");
+    assert_contains(&body, "\"kind\":\"invalid_version\"", "machine_routes update invalid version kind");
+    assert_contains(&body, "\"field\":\"version\"", "machine_routes update invalid version field");
+}
+
+/// Worker-refusal and failure mapping — upstream
+/// `machine-routes.test.ts`: a worker answering its update with
+/// `{ok:false, reason:"not-found", message:"no release 9.9.9"}` maps to
+/// 409 ConflictError{resource:"gpu", message:"gpu's worker did not
+/// update: no release 9.9.9"} (`:329-331`, driver.ts:990-997); a pre-0.2.0
+/// worker (hello without `version`) fails 409 with "worker predates
+/// remote updates" WITHOUT dropping its link (`:333-341`,
+/// driver.ts:970-977); an unknown name is 404 MachineNotFoundError and a
+/// never-joined machine is the offline 503 (`:357-364`).
+/// Rust dispatches over the link: the worker refusal maps to the
+/// 409, the legacy worker to the predates 409 (link kept, still
+/// `online` in the list). The unknown-name 404 and never-joined
+/// 503 match upstream.
+#[test]
+fn machine_routes_update_worker_refusal_legs() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let reach = "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]";
+
+    let (_j, gpu_home, gpu_secret, _b, _jj) = machine_routes_add(&server, "gpu", reach);
+    let (_j, legacy_home, legacy_secret, _b, _jj) = machine_routes_add(&server, "legacy", reach);
+    // Added and never joined, so it has no connection (upstream :221-222).
+    let _laptop = machine_routes_add(&server, "laptop", reach);
+
+    let (mut gpu_ws, mut gpu_transport) =
+        machine_routes_handshake(server.port, &gpu_home, gpu_secret, [11u8; 32], "gpu", "worker-refusal gpu");
+    machine_routes_send_frames(&mut gpu_ws, &mut gpu_transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut gpu_ws, &mut gpu_transport, "worker-refusal gpu");
+    let (mut legacy_ws, mut legacy_transport) = machine_routes_handshake(
+        server.port,
+        &legacy_home,
+        legacy_secret,
+        [12u8; 32],
+        "legacy",
+        "worker-refusal legacy",
+    );
+    machine_routes_send_frames(&mut legacy_ws, &mut legacy_transport, MACHINE_ROUTES_HELLO_LEGACY);
+    machine_routes_ping_echo(&mut legacy_ws, &mut legacy_transport, "worker-refusal legacy");
+
+    // Worker refusal (9.9.9): the home sends the update frame; the
+    // worker answers {ok:false, reason:"not-found", message:"no
+    // release 9.9.9"} -> 409 ConflictError{resource:"gpu", message:
+    // "gpu's worker did not update: no release 9.9.9"} (:329-331).
+    let pending = machine_routes_update_async(server.port, "gpu", "{\"version\":\"9.9.9\"}");
+    let request = machine_routes_recv_update_req(&mut gpu_ws, &mut gpu_transport, "worker-refusal request");
+    assert_contains(&request, "\"version\":\"9.9.9\"", "machine_routes worker-refusal request version");
+    machine_routes_answer_update(
+        &mut gpu_ws,
+        &mut gpu_transport,
+        &request,
+        ",\"ok\":false,\"reason\":\"not-found\",\"message\":\"no release 9.9.9\"",
+        "worker-refusal answer",
+    );
+    let (status, body) = pending.join().expect("machine_routes worker-refusal thread");
+    assert_eq!(status, 409, "machine_routes worker-refusal body: {body}");
+    assert_contains(&body, "\"ConflictError\"", "machine_routes worker-refusal tag");
+    assert_contains(&body, "\"resource\":\"gpu\"", "machine_routes worker-refusal resource");
+    assert_contains(
+        &body,
+        "gpu's worker did not update: no release 9.9.9",
+        "machine_routes worker-refusal message",
+    );
+
+    // Legacy worker (no hello version): 409 "worker predates remote
+    // updates" without sending anything, and the link is kept.
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/legacy/update",
+        Some("{}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 409, "machine_routes legacy-update body: {body}");
+    assert_contains(&body, "\"ConflictError\"", "machine_routes legacy-update tag");
+    assert_contains(&body, "\"resource\":\"legacy\"", "machine_routes legacy-update resource");
+    assert_contains(&body, "worker predates remote updates", "machine_routes legacy-update message");
+    machine_routes_no_frame(&mut legacy_ws, "legacy-update: predates refusal sends no frame");
+    // The refusal must not drop the legacy link: ping still echoes,
+    // and the list still reads `online` (no version overlay).
+    machine_routes_ping_echo(&mut legacy_ws, &mut legacy_transport, "worker-refusal legacy after update");
+    let list = machine_routes_list(&server);
+    assert_contains(
+        &list,
+        "\"id\":\"legacy\",\"status\":{\"arch\":\"x64\",\"connection\":{\"type\":\"websocket\"},\"os\":\"linux\",\"type\":\"online\"}",
+        "machine_routes legacy online status",
+    );
+
+    // Never-joined machine: offline 503 (upstream :357-360; matches Rust).
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/laptop/update",
+        Some("{\"version\":\"0.3.0\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 503, "machine_routes laptop offline update body: {body}");
+    assert_contains(&body, "\"service\":\"laptop\"", "machine_routes laptop offline update service");
+    assert_contains(&body, "laptop is offline", "machine_routes laptop offline update message");
+
+    // Unknown machine: 404 MachineNotFoundError (upstream :362-364; matches).
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/unknown/update",
+        Some("{}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 404, "machine_routes unknown update body: {body}");
+    assert_contains(&body, "\"MachineNotFoundError\"", "machine_routes unknown update tag");
+    assert_contains(&body, "\"machine\":\"unknown\"", "machine_routes unknown update machine field");
+}
+
+/// DELETE with a live socket — upstream `machine-routes.test.ts` removes
+/// the machine (`:196-207`): list excludes it, a second remove (or any
+/// unknown name) is 404 MachineNotFoundError{machine}. Removal also ends
+/// the machine and its live link at once (core `Machines.remove`:
+/// "Forgets the machine and ends it", machines.ts:125-128; the socket
+/// close is pinned in machine-link.test.ts T12), and the spent invite no
+/// longer admits a fresh dial.
+/// Rust ends the admitted socket with the removal (bare 1008);
+/// the 204/list-exclusion, second-remove 404, and refused re-dial
+/// with the deleted invite all match upstream.
+#[test]
+fn machine_routes_delete_with_live_socket() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_join, home, secret, _b, _j) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [13u8; 32], "gpu", "delete-live");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "delete-live");
+
+    // Remove answers 204 and the list excludes the machine (upstream match).
+    let (status, body) = http_request_auth("DELETE", server.port, "/api/experimental/machine/gpu", None, Some(AUTH));
+    assert_eq!(status, 204, "machine_routes delete-live remove body: {body}");
+    let list = machine_routes_list(&server);
+    assert!(
+        !list.contains("\"id\":\"gpu\""),
+        "machine_routes delete-live list must exclude gpu: {list}"
+    );
+
+    // The live socket is ended by the removal: bare 1008 close, no
+    // reason (upstream T12), and no further traffic.
+    let close = ws
+        .recv_frame()
+        .expect("machine_routes delete-live: expected a close frame after DELETE");
+    assert_eq!(close, (8, vec![0x03, 0xF0]), "machine_routes delete-live close must be bare 1008");
+    assert!(
+        ws.recv_frame().is_none(),
+        "machine_routes delete-live: socket must stay ended (no more echo)"
+    );
+
+    // Second remove: 404 naming the machine (upstream :199-207; matches).
+    let (status, body) = http_request_auth("DELETE", server.port, "/api/experimental/machine/gpu", None, Some(AUTH));
+    assert_eq!(status, 404, "machine_routes delete-live second remove body: {body}");
+    assert_contains(&body, "\"MachineNotFoundError\"", "machine_routes delete-live second remove tag");
+    assert_contains(
+        &body,
+        "\"machine\":\"gpu\"",
+        "machine_routes delete-live second remove machine field",
+    );
+
+    // Re-dial with the deleted machine's invite secret: refused with the
+    // bare 1008 close and no application frame (matches upstream — the
+    // invite snapshot is taken from the live store at upgrade time).
+    let (mut ws2, _initiator2) = machine_link_bb_dial(server.port, &home, [14u8; 32], 1, secret, "delete-live redial");
+    ws2.expect_silent_close_1008("delete-live redial after remove");
+}
+
+/// List overlay fields and join payload — upstream
+/// `machine-routes.test.ts`: invalid name `local` is 400
+/// InvalidRequestError{kind:"invalid_name", field:"name"} creating
+/// nothing (`:111-119`); a reach URL pushing the join past Join.MAX_LENGTH
+/// (4096) is 400 {kind:"join_too_long", field:"reach"} creating nothing
+/// (`:121-129`); a valid add returns `{name, join, expires, reach}` whose
+/// `expires` equals the decoded join's and whose reach is the supplied
+/// URLs plus the bound endpoint's entry (`:131-138`); the freshly added
+/// machine lists exactly `{id, status:{type:"unpaired"}}` (`:139-141`).
+/// PINNED DIVERGENCE (structural): no `{type:"iroh"}` reach append — the
+/// home Iroh endpoint binding is the (a)-structural `Iroh.Testing`
+/// sub-leg (see section header); Rust echoes the supplied reach verbatim
+/// in both the invite and the decoded join. The error kinds, expiry
+/// agreement, join wire (`v`/`home`/`secret`/`expires`/`reach`, join.ts)
+/// and the exact unpaired list entry all match upstream.
+#[test]
+fn machine_routes_list_overlay_and_join_fields() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let reach = "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"},{\"type\":\"url\",\"url\":\"ws://127.0.0.1:4096\"}]";
+
+    // Invalid name: 400 invalid_name/name, nothing created (upstream match).
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine",
+        Some(&format!("{{\"name\":\"local\",\"reach\":{reach}}}")),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "machine_routes invalid name body: {body}");
+    assert_contains(&body, "\"InvalidRequestError\"", "machine_routes invalid name tag");
+    assert_contains(&body, "\"kind\":\"invalid_name\"", "machine_routes invalid name kind");
+    assert_contains(&body, "\"field\":\"name\"", "machine_routes invalid name field");
+    let list = machine_routes_list(&server);
+    assert_contains(&list, "\"data\":[]", "machine_routes invalid name created nothing");
+
+    // Oversized reach: 400 join_too_long/reach, nothing created (upstream match).
+    let long_url = format!("wss://example.com/{}", "a".repeat(4_000));
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine",
+        Some(&format!(
+            "{{\"name\":\"toolong1\",\"reach\":[{{\"type\":\"url\",\"url\":\"{long_url}\"}}]}}"
+        )),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "machine_routes join too long body: {body}");
+    assert_contains(&body, "\"InvalidRequestError\"", "machine_routes join too long tag");
+    assert_contains(&body, "\"kind\":\"join_too_long\"", "machine_routes join too long kind");
+    assert_contains(&body, "\"field\":\"reach\"", "machine_routes join too long field");
+    let list = machine_routes_list(&server);
+    assert!(!list.contains("toolong1"), "machine_routes join too long created nothing: {list}");
+
+    // Valid add: name/expires/reach in the invite, expires agrees with
+    // the decoded join, and the join wire carries v/home/secret/expires.
+    let (join, _home, _secret, body, join_json) = machine_routes_add(&server, "gpu", reach);
+    assert_eq!(
+        json_string_after(&body, "\"name\":\""),
+        "gpu",
+        "machine_routes join fields name: {body}"
+    );
+    assert_eq!(
+        json_i64_after(&body, "\"expires\":"),
+        json_i64_after(&join_json, "\"expires\":"),
+        "machine_routes join fields: invite expires must equal decoded join expires"
+    );
+    assert_contains(&join_json, "\"v\":1", "machine_routes join wire version");
+    assert!(join.starts_with("ocjoin_"), "machine_routes join prefix: {join}");
+    // Reach echo: supplied URLs verbatim, no appended entry (structural
+    // Iroh caveat in the doc comment). The exact-token check is safe: the
+    // base64url join/secret alphabet contains no quotes.
+    assert_contains(
+        &body,
+        "\"url\":\"wss://example.com/api/experimental/machine/link\"",
+        "machine_routes invite reach url 1",
+    );
+    assert_contains(&body, "\"url\":\"ws://127.0.0.1:4096\"", "machine_routes invite reach url 2");
+    assert!(
+        !body.contains("\"type\":\"iroh\""),
+        "machine_routes invite reach has no appended iroh entry (structural): {body}"
+    );
+    assert!(
+        !join_json.contains("\"type\":\"iroh\""),
+        "machine_routes decoded join reach has no appended iroh entry (structural): {join_json}"
+    );
+
+    // Fresh list entry: exactly the unpaired status, no overlay fields
+    // (os/arch/version/connection) before any hello (upstream :139-141).
+    let list = machine_routes_list(&server);
+    assert_contains(
+        &list,
+        "\"data\":[{\"id\":\"gpu\",\"status\":{\"type\":\"unpaired\"}}]",
+        "machine_routes fresh list entry exact",
+    );
+    assert!(
+        !list.contains("\"connection\""),
+        "machine_routes fresh list has no connection overlay: {list}"
+    );
+    assert!(!list.contains("\"os\":"), "machine_routes fresh list has no os overlay: {list}");
+}
+
+// ---------------------------------------------------------------------------
+// Round42 F-leg black-box pins (docs/r42-worker-protocol.md §4.5.2):
+// the fake worker (snow initiator, same helpers as the update legs
+// above) answers home-initiated `fs` requests over the live link, and
+// the existing ticket-gated HTTP file read/list routes serve worker
+// bytes/listings with the §1.5 error mapping. Offline/unbound keep
+// the local-alias behavior (pinned by route CRUD legs elsewhere).
+// ---------------------------------------------------------------------------
+
+/// Fire a machine file GET on a background thread (the test thread
+/// then plays the worker: receive the `fs` frame, reply, join).
+fn machine_routes_file_async(port: u16, path: &str) -> std::thread::JoinHandle<(u16, String)> {
+    let path = path.to_owned();
+    std::thread::spawn(move || http_request_auth("GET", port, &path, None, Some(AUTH)))
+}
+
+/// Receive the home's `fs` request frame and return its raw JSON text.
+fn machine_routes_recv_fs_req(ws: &mut MachineLinkBbWs, transport: &mut snow::TransportState, label: &str, call: &str) -> String {
+    let frame = machine_routes_recv_frames(ws, transport, label);
+    let text = String::from_utf8_lossy(&frame).into_owned();
+    assert_contains(&text, "\"type\":\"fs\"", "machine_routes fs request type");
+    assert_contains(&text, &format!("\"call\":\"{call}\""), "machine_routes fs request call");
+    text
+}
+
+/// Answer the pending `fs` request: `extra_fields` carries the rest
+/// of the reply envelope after `req` (e.g. `,"ok":true,"result":...`).
+fn machine_routes_answer_fs(ws: &mut MachineLinkBbWs, transport: &mut snow::TransportState, request_text: &str, extra_fields: &str) {
+    let req = json_i64_after(request_text, "\"req\":");
+    let reply = format!("{{\"type\":\"fs\",\"req\":{req}{extra_fields}}}");
+    machine_routes_send_frames(ws, transport, reply.as_bytes());
+}
+
+/// Worker-served file read/list end to end: the home sends
+/// `{type:"fs", req, call:"read"|"list", path}` over the link, the
+/// worker's reply serves the HTTP response, and §1.5 errors map to
+/// the existing HTTP shapes (404 FileNotFoundError for
+/// not_found/wrong_kind refusals, 403 for permission causes, 409
+/// otherwise). `fs` replies are never echoed; an unrecognized
+/// post-hello type (`started`, spawn-leg remainder) still echoes
+/// verbatim.
+#[test]
+fn machine_routes_file_via_worker_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_j, home, secret, _b, _jj) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [21u8; 32], "gpu", "file-via-worker");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "file-via-worker");
+
+    // Spawn-leg remainder: an unrecognized type still echoes (§4.5
+    // non-goal: no spawn processing yet).
+    let started = br#"{"type":"started","id":"p1","pid":1000}"#;
+    machine_routes_send_frames(&mut ws, &mut transport, started);
+    let echo = machine_routes_recv_frames(&mut ws, &mut transport, "file-via-worker started echo");
+    assert_eq!(echo, started, "machine_routes file leg: started still echoes (Sleg remainder)");
+
+    // --- read: worker bytes served over HTTP ---
+    let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/read?path=gpu:/note");
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file read request", "read");
+    assert_contains(&request, "\"path\":\"/note\"", "machine_routes file read path");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":true,\"result\":{\"info\":{\"type\":\"file\",\"size\":5,\"mtimeMs\":1700000000000},\"bytes\":\"aGVsbG8=\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes file read thread");
+    assert_eq!(status, 200, "machine_routes file read via worker body: {body}");
+    assert_eq!(body, "hello", "machine_routes file read serves worker bytes verbatim");
+    // The fs reply itself is consumed by the driver, never echoed.
+    machine_routes_no_frame(&mut ws, "file read: fs reply not echoed");
+
+    // --- list: worker entries, dirs first, symlinks dropped ---
+    let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/list?path=gpu:/dir");
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file list request", "list");
+    assert_contains(&request, "\"path\":\"/dir\"", "machine_routes file list path");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":true,\"result\":[{\"name\":\"b.txt\",\"type\":\"file\"},{\"name\":\"sub\",\"type\":\"directory\"},{\"name\":\"link\",\"type\":\"symlink\"}]",
+    );
+    let (status, body) = pending.join().expect("machine_routes file list thread");
+    assert_eq!(status, 200, "machine_routes file list via worker body: {body}");
+    assert_contains(&body, "\"path\":\"gpu:/dir/sub\"", "machine_routes file list dir path");
+    assert_contains(&body, "\"path\":\"gpu:/dir/b.txt\"", "machine_routes file list file path");
+    assert!(
+        !body.contains("gpu:/dir/link"),
+        "machine_routes file list drops symlink entries: {body}"
+    );
+    let dir_at = body.find("gpu:/dir/sub").expect("dir entry present");
+    let file_at = body.find("gpu:/dir/b.txt").expect("file entry present");
+    assert!(dir_at < file_at, "machine_routes file list sorts directories first: {body}");
+
+    // --- error mapping legs (one round trip each) ---
+    // read not_found -> 404 FileNotFoundError "File not found: {text}".
+    let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/read?path=gpu:/missing");
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file read not_found request", "read");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":false,\"error\":{\"kind\":\"not_found\",\"message\":\"no such file\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes file read not_found thread");
+    assert_eq!(status, 404, "machine_routes file read not_found body: {body}");
+    assert_contains(&body, "\"FileNotFoundError\"", "machine_routes file read not_found tag");
+    assert_contains(&body, "File not found: gpu:/missing", "machine_routes file read not_found message");
+
+    // read wrong_kind -> 404 too (allowsRefusal for read).
+    let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/read?path=gpu:/dir");
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file read wrong_kind request", "read");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":false,\"error\":{\"kind\":\"wrong_kind\",\"message\":\"is a directory\",\"actual\":\"directory\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes file read wrong_kind thread");
+    assert_eq!(status, 404, "machine_routes file read wrong_kind body: {body}");
+    assert_contains(&body, "\"FileNotFoundError\"", "machine_routes file read wrong_kind tag");
+
+    // read failed+EACCES -> 403 ForbiddenError "{machine} could not serve {text}: {cause}".
+    let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/read?path=gpu:/secret");
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file read eacces request", "read");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":false,\"error\":{\"kind\":\"failed\",\"message\":\"EACCES: permission denied\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes file read eacces thread");
+    assert_eq!(status, 403, "machine_routes file read eacces body: {body}");
+    assert_contains(&body, "\"ForbiddenError\"", "machine_routes file read eacces tag");
+    assert_contains(
+        &body,
+        "gpu could not serve gpu:/secret: EACCES: permission denied",
+        "machine_routes file read eacces message",
+    );
+
+    // read failed (other) -> 409 ConflictError{resource:text}.
+    let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/read?path=gpu:/weird");
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file read failed request", "read");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":false,\"error\":{\"kind\":\"failed\",\"message\":\"disk exploded\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes file read failed thread");
+    assert_eq!(status, 409, "machine_routes file read failed body: {body}");
+    assert_contains(&body, "\"ConflictError\"", "machine_routes file read failed tag");
+    assert_contains(&body, "\"resource\":\"gpu:/weird\"", "machine_routes file read failed resource");
+
+    // list not_found -> 404 "Directory not found: {text}".
+    let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/list?path=gpu:/missing");
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file list not_found request", "list");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":false,\"error\":{\"kind\":\"not_found\",\"message\":\"no such directory\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes file list not_found thread");
+    assert_eq!(status, 404, "machine_routes file list not_found body: {body}");
+    assert_contains(&body, "\"FileNotFoundError\"", "machine_routes file list not_found tag");
+    assert_contains(
+        &body,
+        "Directory not found: gpu:/missing",
+        "machine_routes file list not_found message",
+    );
+}
+
+/// Worker disconnects mid-call: the in-flight HTTP read fails with
+/// the transient/offline mapping (503 `ServiceUnavailableError`)
+/// instead of hanging (driver `lose` -> `Unknown` -> transient).
+/// Bounded wait: the test fails if no response lands within 10 s.
+#[test]
+fn machine_routes_file_read_worker_disconnect_mid_call() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_j, home, secret, _b, _jj) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [22u8; 32], "gpu", "file-disconnect");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "file-disconnect");
+
+    let (tx, rx) = std::sync::mpsc::channel::<(u16, String)>();
+    let port = server.port;
+    std::thread::spawn(move || {
+        let result = http_request_auth("GET", port, "/api/experimental/machine/file/read?path=gpu:/note", None, Some(AUTH));
+        let _ = tx.send(result);
+    });
+
+    // The fs request is in flight at the worker when the link dies.
+    let _request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file disconnect request", "read");
+    drop(ws);
+    drop(transport);
+
+    let (status, body) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|err| panic!("machine_routes file disconnect: HTTP read hung past 10s ({err})"));
+    assert_eq!(status, 503, "machine_routes file disconnect body: {body}");
+    assert_contains(&body, "\"ServiceUnavailableError\"", "machine_routes file disconnect tag");
+    assert_contains(&body, "machine gpu is offline", "machine_routes file disconnect message");
+}

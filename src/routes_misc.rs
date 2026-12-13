@@ -7185,10 +7185,22 @@ async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<St
             .as_ref()
             .and_then(|v| v.get("checkpoint").and_then(|t| t.as_str()).map(str::to_owned))
             .unwrap_or_default();
-        // No stored screen checkpoint: the snapshot text stands in
-        // (non-empty whenever the screen has content).
+        // No stored screen checkpoint: a live hub handle answers
+        // with its real VT checkpoint (`PtyHandle::checkpoint_base64`,
+        // round42 VT leg); only the hub-less fallback stands the
+        // snapshot text in (non-empty whenever the screen has content).
         let checkpoint = if checkpoint.is_empty() && !text.is_empty() {
-            crate::pty_ws::base64_encode(text.as_bytes())
+            match &hub_handle {
+                Some(h) => {
+                    let from_vt = h.checkpoint_base64();
+                    if from_vt.is_empty() {
+                        crate::pty_ws::base64_encode(text.as_bytes())
+                    } else {
+                        from_vt
+                    }
+                }
+                None => crate::pty_ws::base64_encode(text.as_bytes()),
+            }
         } else {
             checkpoint
         };
@@ -12989,15 +13001,17 @@ async fn machine_link_upgrade(State(s): State<crate::AppState>, req: axum::extra
         Ok(ws) => ws,
         Err(e) => return e.into_response(),
     };
-    // Snapshot the pending invite secrets for the Noise XX link
-    // handshake (`tunnel_ws::MachineLinkResponder`): an unknown
-    // worker key is admitted only with a live invite secret byte-equal
-    // to one whose invite has not expired; paired-key reconnects are
-    // not persisted by this store yet (see `MachineLinkConfig`).
-    // Secrets are copied out of `lock_machines` before the upgrade so
-    // no store lock is held across the socket's life.
+    // Snapshot the pending invite secrets and paired worker keys
+    // for the Noise XX link handshake
+    // (`tunnel_ws::MachineLinkResponder`): an unknown worker key is
+    // admitted only with a live invite secret byte-equal to one
+    // whose invite has not expired; a paired key reconnects
+    // whatever secret it carries (`identify` first). Both are
+    // copied out of `lock_machines` before the upgrade so no store
+    // lock is held across the socket's life.
     let config = {
-        let invites = lock_machines()
+        let guard = lock_machines();
+        let invites = guard
             .iter()
             .filter_map(|rec| {
                 let secret = crate::tunnel_ws::decode_link_secret_b64url(&rec.invite_secret)?;
@@ -13008,10 +13022,17 @@ async fn machine_link_upgrade(State(s): State<crate::AppState>, req: axum::extra
                 })
             })
             .collect::<Vec<_>>();
+        let paired = guard
+            .iter()
+            .filter_map(|rec| {
+                let key = crate::tunnel_ws::decode_link_secret_b64url(rec.worker_key.as_deref()?)?;
+                Some((key, rec.name.clone()))
+            })
+            .collect::<Vec<_>>();
         crate::tunnel_ws::MachineLinkConfig {
             home_seed: crate::tunnel_ws::process_machine_link_seed(),
             invites,
-            paired: Vec::new(),
+            paired,
         }
     };
     ws.on_upgrade(move |socket| crate::tunnel_ws::machine_link_ws_with_permit(socket, config, Some(permit)))
@@ -13037,8 +13058,11 @@ async fn job_cancel(Path(_id): Path<String>) -> StatusCode {
 // --- machines: local subset (docs/r6-machine-notes.md §4) ---
 // No `src/machine.rs` and no AppState machine field exist, so the store is a
 // process-local static here (deviation from a shared `MachineStore`).
-// Registered names alias this server's directory for confined file reads;
-// machine.link stays stubbed (needs-remote-transport).
+// Registered names alias this server's directory for confined file reads.
+// Link sessions bind into this store at hello-accept / refusal / drop
+// (`machine_link_accepted`/`_refused`/`_dropped` from `tunnel_ws`), and
+// the update leg dispatches over the live socket; the full worker
+// driver (files/spawn) is deferred (docs/r42-worker-protocol.md §3).
 
 #[allow(dead_code)]
 struct MachineRecord {
@@ -13047,6 +13071,21 @@ struct MachineRecord {
     invite_secret: String,
     invite_expires: i64,
     invite_replace: bool,
+    /// Proven worker Ed25519 key (base64url), persisted when a
+    /// handshake joins (or re-pairs) this machine: `Some` = paired
+    /// (upstream `keys.has(id)`, driving `offline` after a drop and
+    /// the already-paired add conflict). `None` = never joined.
+    worker_key: Option<String>,
+    /// Socket id currently serving this machine's link, claimed at
+    /// hello-accept (`tunnel_ws::claim_link_socket_machine`).
+    live_socket: Option<u64>,
+    /// Prebuilt `online` status overlay from the live hello
+    /// (`{os, arch, version?, connection}`); cleared on drop.
+    online_status: Option<Value>,
+    /// Last hello refusal reason (`protocol-mismatch` /
+    /// `protocol-error` JSON), cleared on the next accepted hello;
+    /// drives the `incompatible` status while no link is live.
+    refusal: Option<Value>,
 }
 
 static MACHINES: Mutex<Vec<MachineRecord>> = Mutex::new(Vec::new());
@@ -13057,6 +13096,96 @@ fn lock_machines() -> MutexGuard<'static, Vec<MachineRecord>> {
 
 fn machine_registered(name: &str) -> bool {
     lock_machines().iter().any(|m| m.name == name)
+}
+
+/// Persist a proven worker key on `rec`, spending the pending
+/// invite when this proof is a fresh join (or a replace re-pair
+/// under a new key): upstream `Machines.join` writes the key and
+/// removes the invite on the try. A reconnect under the already
+/// stored key is a paired reconnect (`identify` first) and leaves
+/// any pending invite untouched.
+fn record_proven_worker_key(rec: &mut MachineRecord, key_b64: &str) {
+    if rec.worker_key.as_deref() != Some(key_b64) {
+        rec.invite_secret.clear();
+        rec.worker_key = Some(key_b64.to_owned());
+    }
+}
+
+/// Bind a hello-accepted link socket into the HTTP store: the
+/// machine is paired under the proven key, any refusal clears,
+/// and the hello overlay (os/arch/version/websocket connection)
+/// goes live until the socket drops. Called from the link run
+/// loop at hello-accept (`tunnel_ws::machine_link_ws_run`).
+pub(crate) fn machine_link_accepted(socket_id: u64, machine: &str, hello: &crate::tunnel_ws::LinkHello, worker_key: [u8; 32]) {
+    let mut status = json!({
+        "type": "online",
+        "os": hello.os,
+        "arch": hello.arch,
+    });
+    if let (Some(version), Some(map)) = (&hello.version, status.as_object_mut()) {
+        map.insert("version".to_owned(), json!(version));
+    }
+    if let Some(map) = status.as_object_mut() {
+        map.insert("connection".to_owned(), json!({"type": "websocket"}));
+    }
+    let key_b64 = base64url(&worker_key);
+    let mut guard = lock_machines();
+    let Some(rec) = guard.iter_mut().find(|m| m.name == machine) else {
+        return;
+    };
+    record_proven_worker_key(rec, &key_b64);
+    rec.refusal = None;
+    rec.online_status = Some(status);
+    rec.live_socket = Some(socket_id);
+}
+
+/// Record a refused hello (protocol mismatch / unreadable first
+/// message) from a proven worker key: the key is paired (the join
+/// spent its invite during the handshake), and — unless another
+/// socket is live serving this machine (upstream `refuse` only
+/// fires off-`Connected`) — the machine reads `incompatible`
+/// until its next accepted hello.
+pub(crate) fn machine_link_refused(_socket_id: u64, machine: &str, worker_key: [u8; 32], refusal: crate::tunnel_ws::LinkHelloRefusal) {
+    let reason = match &refusal {
+        crate::tunnel_ws::LinkHelloRefusal::ProtocolMismatch { worker } => {
+            let worker_json = if worker.fract() == 0.0 && worker.is_finite() {
+                json!(*worker as i64)
+            } else {
+                json!(*worker)
+            };
+            json!({
+                "type": "protocol-mismatch",
+                "worker": worker_json,
+                "server": crate::tunnel_ws::LINK_PROTOCOL_MIN,
+            })
+        }
+        crate::tunnel_ws::LinkHelloRefusal::ProtocolError => json!({"type": "protocol-error"}),
+    };
+    let key_b64 = base64url(&worker_key);
+    let mut guard = lock_machines();
+    let Some(rec) = guard.iter_mut().find(|m| m.name == machine) else {
+        return;
+    };
+    record_proven_worker_key(rec, &key_b64);
+    if rec.live_socket.is_none() {
+        rec.refusal = Some(reason);
+        rec.online_status = None;
+    }
+}
+
+/// Unbind a dropped link socket: the hello overlay ends (the
+/// machine falls back to `offline` when paired, upstream
+/// `keys.has(id)`), but a superseded socket must not clear its
+/// replacement's claim.
+pub(crate) fn machine_link_dropped(socket_id: u64, machine: &str) {
+    let mut guard = lock_machines();
+    let Some(rec) = guard.iter_mut().find(|m| m.name == machine) else {
+        return;
+    };
+    if rec.live_socket == Some(socket_id) {
+        rec.live_socket = None;
+        rec.online_status = None;
+    }
 }
 
 /// `experimental.machines` resolution (config.rs `resolve_feature_flags` is
@@ -13172,6 +13301,24 @@ fn valid_workspace_prefix(prefix: &str) -> bool {
         .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
 }
 
+/// Upstream driver `atLeast`: numeric `major.minor.patch`
+/// comparison; a version that does not parse as three safe
+/// integers is never at least the minimum.
+fn machine_version_at_least(version: &str, minimum: &str) -> bool {
+    fn parse3(v: &str) -> Option<(i64, i64, i64)> {
+        let mut parts = v.split('.');
+        let nums: Option<Vec<i64>> = (0..3).map(|_| parts.next().and_then(|p| p.parse::<i64>().ok())).collect();
+        match (nums, parts.next()) {
+            (Some(nums), None) => Some((nums[0], nums[1], nums[2])),
+            _ => None,
+        }
+    }
+    match (parse3(version), parse3(minimum)) {
+        (Some(left), Some(right)) => left >= right,
+        _ => false,
+    }
+}
+
 fn valid_machine_version(version: &str) -> bool {
     let parts: Vec<&str> = version.split('.').collect();
     parts.len() == 3
@@ -13224,14 +13371,26 @@ async fn machine_list(State(s): State<crate::AppState>, headers: HeaderMap) -> i
     if let Some(resp) = machines_gate(&s) {
         return resp;
     }
-    let mut names: Vec<String> = lock_machines().iter().map(|m| m.name.clone()).collect();
-    names.sort();
-    // Records here only ever hold a pending invite — no link session
-    // ever binds in this store — so every entry is known-but-never-
-    // paired, the spec `unpaired` variant (exactly `{"type": "unpaired"}`).
-    let data: Vec<Value> = names
+    let mut guard = lock_machines();
+    guard.sort_by(|a, b| a.name.cmp(&b.name));
+    // Upstream `machines.ts` `status`: a live hello reads `online`
+    // with its overlay; a refused last hello reads `incompatible`;
+    // a paired machine with no connection reads `offline`; a known
+    // name no worker has joined reads `unpaired`.
+    let data: Vec<Value> = guard
         .iter()
-        .map(|name| json!({"id": name, "status": {"type": "unpaired"}}))
+        .map(|rec| {
+            let status = if let Some(online) = &rec.online_status {
+                online.clone()
+            } else if let Some(reason) = &rec.refusal {
+                json!({"type": "incompatible", "reason": reason})
+            } else if rec.worker_key.is_some() {
+                json!({"type": "offline"})
+            } else {
+                json!({"type": "unpaired"})
+            };
+            json!({"id": rec.name, "status": status})
+        })
         .collect();
     Json(json!({"data": data})).into_response()
 }
@@ -13287,6 +13446,20 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
             ),
         );
     }
+    // Already paired (upstream `Machines.invite`): a second invite
+    // for a joined machine conflicts unless `replace` re-pairs it —
+    // no fresh secret is stored, so the live pairing is untouched.
+    if !replace && lock_machines().iter().any(|m| m.name == name && m.worker_key.is_some()) {
+        return err_status(
+            StatusCode::CONFLICT,
+            crate::types::err_body(
+                "ConflictError",
+                &format!("\"{name}\" is already paired. Use replace to pair it again."),
+                vec![("resource", json!(name))],
+            ),
+        )
+        .into_response();
+    }
     let expires = crate::types::now_ms() + 300_000;
     let secret = base64url(&random_bytes(32));
     // Home identity is the server's one persistent seed (shared with
@@ -13319,6 +13492,10 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
                 invite_secret: secret,
                 invite_expires: expires,
                 invite_replace: replace,
+                worker_key: None,
+                live_socket: None,
+                online_status: None,
+                refusal: None,
             });
         }
     }
@@ -13346,6 +13523,9 @@ async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<Strin
         guard.len() != before
     };
     if existed {
+        // Removal ends the machine and its live link at once
+        // (upstream `Machines.remove`): bare 1008 close.
+        crate::tunnel_ws::close_live_machine_socket(&name);
         StatusCode::NO_CONTENT.into_response()
     } else {
         machine_not_found(&name)
@@ -13403,14 +13583,114 @@ async fn machine_update(
             );
         }
     }
-    err_status(
-        StatusCode::SERVICE_UNAVAILABLE,
-        crate::types::err_body(
-            "ServiceUnavailableError",
-            &format!("{name} is offline; its worker updates once it reconnects and is asked again."),
-            vec![("service", json!(name))],
-        ),
-    )
+    // No live link: the offline 503 (`NotSent`), worded by why
+    // there is no connection (upstream handler + `describeRefusal`).
+    let Some(hello) = crate::tunnel_ws::live_machine_hello(&name) else {
+        let refusal = lock_machines().iter().find(|m| m.name == name).and_then(|m| m.refusal.clone());
+        let message = match refusal {
+            Some(reason) if reason.get("type").and_then(Value::as_str) == Some("protocol-mismatch") => {
+                let worker = reason.pointer("/worker").map(Value::to_string).unwrap_or_default();
+                #[allow(clippy::cast_possible_truncation)] // protocol ints are small
+                let worker_num = reason.pointer("/worker").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+                let hint = if worker_num < crate::tunnel_ws::LINK_PROTOCOL_MIN {
+                    "update opencode-worker on that machine"
+                } else {
+                    "update OpenCode on this server"
+                };
+                format!(
+                    "{name} is offline: worker speaks protocol {worker}, this server needs {}; {hint}",
+                    crate::tunnel_ws::LINK_PROTOCOL_MIN
+                )
+            }
+            Some(_) => {
+                format!("{name} is offline: worker sent a first message this server can't read; update opencode-worker on that machine")
+            }
+            None => format!("{name} is offline; its worker updates once it reconnects and is asked again."),
+        };
+        return err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body("ServiceUnavailableError", &message, vec![("service", json!(name))]),
+        )
+        .into_response();
+    };
+    // Live link without a hello version predates remote updates
+    // (driver `update`): 409 without sending anything, link kept.
+    let Some(hello_version) = hello.version.clone() else {
+        return err_status(
+            StatusCode::CONFLICT,
+            crate::types::err_body(
+                "ConflictError",
+                &format!(
+                    "{name}'s worker did not update: worker predates remote updates; update opencode-worker on that machine manually once"
+                ),
+                vec![("resource", json!(name))],
+            ),
+        )
+        .into_response();
+    };
+    let requested = parsed.get("version").and_then(Value::as_str).map(str::to_owned);
+    // No version asked and already current: `up-to-date` at once,
+    // without asking the worker (driver `update`).
+    if requested.is_none() && machine_version_at_least(&hello_version, crate::tunnel_ws::LINK_WORKER_VERSION) {
+        return Json(json!({"data": {"machine": name, "version": hello_version, "state": "up-to-date"}})).into_response();
+    }
+    let version = requested.unwrap_or_else(|| crate::tunnel_ws::LINK_WORKER_VERSION.to_owned());
+    let mode = parsed.get("mode").and_then(Value::as_str).unwrap_or("drain");
+    match crate::tunnel_ws::request_machine_update(&name, &version, mode).await {
+        Ok(answer) => {
+            if answer.get("ok").and_then(Value::as_bool) != Some(true) {
+                let detail = answer
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| answer.get("reason").and_then(Value::as_str))
+                    .unwrap_or("refused");
+                return err_status(
+                    StatusCode::CONFLICT,
+                    crate::types::err_body(
+                        "ConflictError",
+                        &format!("{name}'s worker did not update: {detail}"),
+                        vec![("resource", json!(name))],
+                    ),
+                )
+                .into_response();
+            }
+            let mut data = json!({
+                "machine": name,
+                "version": version,
+                "state": answer.get("state").and_then(Value::as_str).unwrap_or("downloading"),
+            });
+            if let Some(map) = data.as_object_mut() {
+                if let Some(n) = answer.get("runningProcesses").and_then(Value::as_u64) {
+                    map.insert("runningProcesses".to_owned(), json!(n));
+                }
+                if let Some(n) = answer.get("activeForwards").and_then(Value::as_u64) {
+                    map.insert("activeForwards".to_owned(), json!(n));
+                }
+            }
+            Json(json!({"data": data})).into_response()
+        }
+        Err(crate::tunnel_ws::MachineUpdateError::Lost) => err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                &format!("Lost connection to {name}; the update may or may not have started."),
+                vec![("service", json!(name))],
+            ),
+        )
+        .into_response(),
+        Err(crate::tunnel_ws::MachineUpdateError::Timeout) => err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                &format!(
+                    "{name}'s worker did not answer the update within {} seconds.",
+                    crate::tunnel_ws::LINK_UPDATE_DEADLINE_SECS
+                ),
+                vec![("service", json!(name))],
+            ),
+        )
+        .into_response(),
+    }
 }
 
 // --- machine workspaces (disk registry in `src/machine_workspace.rs`) ---
@@ -13675,6 +13955,186 @@ async fn machine_file_ticket(
     Json(json!({"data": {"url": url}})).into_response()
 }
 
+/// The worker-side absolute path for a `<machine>:<rest>` file path
+/// (round42 F3): `~`/`~/...` expand against the live hello's `home`
+/// (`driver.ts:1051`); absolute rests pass through verbatim. `None`
+/// when no live hello is known (caller keeps the local alias path).
+fn machine_worker_path(name: &str, rest: &str) -> Option<String> {
+    let home = crate::tunnel_ws::live_machine_hello(name)?.home;
+    if rest == "~" {
+        Some(home)
+    } else if let Some(joined) = rest.strip_prefix("~/") {
+        let home = home.trim_end_matches('/');
+        Some(format!("{home}/{joined}"))
+    } else if rest.starts_with('/') {
+        Some(rest.to_owned())
+    } else {
+        None
+    }
+}
+
+/// §1.5 HTTP translation of a worker `FileError`
+/// (`handlers/machine.ts:517-547` `fileErrors`): NotFound/WrongKind →
+/// 404 `FileNotFoundError` (`{kind} not found: {text}`); transient
+/// `Failed` → 503 offline; other `Failed` → 403 `ForbiddenError` when
+/// the cause matches `/EACCES|EPERM|permission denied|access is denied/i`,
+/// else 409 `ConflictError{resource:text}` — the same bodies the local
+/// handlers emit (`file_not_found`, `machine_serve_error` shapes).
+fn machine_worker_error(name: &str, text: &str, kind: &str, error: crate::machine_driver::FileError) -> axum::response::Response {
+    use crate::machine_driver::FileError;
+    match error {
+        FileError::NotFound { .. } | FileError::WrongKind { .. } => err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "FileNotFoundError",
+                &format!("{kind} not found: {text}"),
+                vec![("path", json!(text))],
+            ),
+        ),
+        FileError::Failed { transient: true, .. } => err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                &format!("machine {name} is offline"),
+                vec![("service", json!(name))],
+            ),
+        )
+        .into_response(),
+        FileError::Failed { cause, .. } => {
+            let message = format!("{name} could not serve {text}: {cause}");
+            let lower = cause.to_ascii_lowercase();
+            if lower.contains("eacces")
+                || lower.contains("eperm")
+                || lower.contains("permission denied")
+                || lower.contains("access is denied")
+            {
+                err_status(
+                    StatusCode::FORBIDDEN,
+                    crate::types::err_body("ForbiddenError", &message, Vec::new()),
+                )
+            } else {
+                err_status(
+                    StatusCode::CONFLICT,
+                    crate::types::err_body("ConflictError", &message, vec![("resource", json!(text))]),
+                )
+            }
+            .into_response()
+        }
+    }
+}
+
+/// F3 reroute gate: the driver for `kind`'s machine when the prefix
+/// is a machine name (not a workspace) with a live link.
+fn machine_worker_driver(kind: &MachinePrefix) -> Option<(String, std::sync::Arc<crate::machine_driver::MachineDriver>)> {
+    let MachinePrefix::Machine(name) = kind else {
+        return None;
+    };
+    crate::machine_driver::live_driver(name).map(|driver| (name.clone(), driver))
+}
+
+/// Serve one whole-file worker `read` via the driver (first leg:
+/// no ranged streaming; HTTP `Range` therefore gets the full 200
+/// body — upstream probes+ranges, `handlers/machine.ts:572-604`).
+/// Validators mirror `serve_file`'s weak etag from the worker's
+/// `info` (`size`/`mtimeMs`).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+async fn machine_worker_file_read(
+    driver: &std::sync::Arc<crate::machine_driver::MachineDriver>,
+    name: &str,
+    rest: &str,
+    text: &str,
+    headers: &HeaderMap,
+) -> axum::response::Response {
+    use crate::machine_driver::FsOutcome;
+    let Some(path) = machine_worker_path(name, rest) else {
+        return file_not_found(text);
+    };
+    let outcome = driver.fs_call(crate::machine_wire::FileCall::Read { path, range: None }).await;
+    let (info, bytes) = match outcome {
+        Ok(FsOutcome::Read { info, bytes }) => (info, bytes),
+        Ok(_) => return file_not_found(text),
+        Err(e) => return machine_worker_error(name, text, "File", e),
+    };
+    let mtime_ms = info.mtime_ms.max(0.0) as i64;
+    let etag = format!("W/\"{:x}-{:x}\"", info.size, mtime_ms);
+    let mut hs: Vec<(String, String)> = vec![
+        ("cache-control".to_string(), "private, no-cache, no-transform".to_string()),
+        ("etag".to_string(), etag.clone()),
+    ];
+    if mtime_ms > 0 {
+        hs.push(("last-modified".to_string(), format_http_date(mtime_ms)));
+    }
+    let not_modified = match header_str(headers, "if-none-match") {
+        Some(inm) => inm.split(',').any(|tag| tag.trim() == "*" || strip_weak(tag) == strip_weak(&etag)),
+        None => match header_str(headers, "if-modified-since") {
+            Some(ims) => mtime_ms > 0 && parse_http_date(&ims).is_some_and(|t| t >= mtime_ms),
+            None => false,
+        },
+    };
+    hs.extend(download_headers(text));
+    if not_modified {
+        return bytes_response(StatusCode::NOT_MODIFIED, hs, Vec::new());
+    }
+    hs.push(("content-length".to_string(), bytes.len().to_string()));
+    bytes_response(StatusCode::OK, hs, bytes)
+}
+
+/// Serve one worker `list` via the driver (first leg: symlink
+/// entries are dropped rather than probe-read to their target type,
+/// upstream `handlers/machine.ts:613-634`; `other` drops likewise).
+async fn machine_worker_file_list(
+    driver: &std::sync::Arc<crate::machine_driver::MachineDriver>,
+    name: &str,
+    rest: &str,
+    text: &str,
+) -> axum::response::Response {
+    use crate::machine_driver::FsOutcome;
+    use crate::machine_wire::FileType;
+    let Some(path) = machine_worker_path(name, rest) else {
+        return err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "FileNotFoundError",
+                &format!("Directory not found: {text}"),
+                vec![("path", json!(text))],
+            ),
+        );
+    };
+    let outcome = driver.fs_call(crate::machine_wire::FileCall::List { path: path.clone() }).await;
+    let entries = match outcome {
+        Ok(FsOutcome::List(entries)) => entries,
+        Ok(_) => Vec::new(),
+        Err(e) => return machine_worker_error(name, text, "Directory", e),
+    };
+    let base = path.trim_end_matches('/');
+    let mut items: Vec<Value> = Vec::new();
+    for entry in entries {
+        let entry_type = match entry.file_type {
+            FileType::File => "file",
+            FileType::Directory => "directory",
+            FileType::Symlink | FileType::Other => continue,
+        };
+        items.push(json!({
+            "path": format!("{name}:{base}/{}", entry.name),
+            "type": entry_type,
+            "_dir": entry.file_type == FileType::Directory,
+        }));
+    }
+    items.sort_by(|a, b| {
+        let a_dir = a.get("_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+        let b_dir = b.get("_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+        let a_path = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let b_path = b.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        (!a_dir).cmp(&(!b_dir)).then_with(|| a_path.cmp(b_path))
+    });
+    for entry in &mut items {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("_dir");
+        }
+    }
+    Json(json!({"data": items})).into_response()
+}
+
 async fn machine_file_read(
     State(s): State<crate::AppState>,
     Query(q): Query<HashMap<String, String>>,
@@ -13710,6 +14170,12 @@ async fn machine_file_read(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    // F3: a bound+online machine's file is served by its worker over
+    // the driver (ticket gate above already applied, exactly as
+    // before); offline/unbound keeps the local-alias behavior below.
+    if let Some((name, driver)) = machine_worker_driver(&kind) {
+        return machine_worker_file_read(&driver, &name, &rest, &text, &headers).await;
+    }
     let (machine, target) = match machine_resolve(&s, &kind, &rest, &text) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -13746,6 +14212,11 @@ async fn machine_file_list(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    // F3: live worker serves the listing over the driver; offline /
+    // unbound keeps the local-alias behavior below.
+    if let Some((name, driver)) = machine_worker_driver(&kind) {
+        return machine_worker_file_list(&driver, &name, &rest, &text).await;
+    }
     let (machine, target) = match machine_resolve(&s, &kind, &rest, &text) {
         Ok(v) => v,
         Err(resp) => return resp,

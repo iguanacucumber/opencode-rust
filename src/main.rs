@@ -6,7 +6,9 @@ mod events;
 mod location_tracker;
 mod machine;
 mod machine_carrier;
+mod machine_driver;
 mod machine_noise;
+mod machine_wire;
 mod machine_workspace;
 mod mcp_runtime;
 mod oauth_callback;
@@ -856,11 +858,7 @@ async fn session_inbox_list(State(s): State<AppState>, Path(id): Path<String>, h
         )
             .into_response();
     }
-    let dir = s
-        .engine
-        .sessions
-        .lock()
-        .unwrap()
+    let dir = crate::session::lock_unpoisoned(&s.engine.sessions)
         .get(&id)
         .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
         .unwrap_or_else(|| s.directory.clone());
@@ -956,7 +954,7 @@ async fn session_prompt(
         return (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response();
     }
     if let Some(m) = body.get("model") {
-        if let Some(sess) = s.engine.sessions.lock().unwrap().get_mut(&id) {
+        if let Some(sess) = crate::session::lock_unpoisoned(&s.engine.sessions).get_mut(&id) {
             sess.info["model"] = m.clone();
         }
     }
@@ -974,11 +972,7 @@ async fn session_prompt(
     if let Some(files) = body.get("files").and_then(|v| v.as_array()) {
         // With media_blob on for this session's location, a `media:` ref
         // to an unreferenced blob is rejected (upstream prompt steal guard).
-        let sess_dir = s
-            .engine
-            .sessions
-            .lock()
-            .unwrap()
+        let sess_dir = crate::session::lock_unpoisoned(&s.engine.sessions)
             .get(&id)
             .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
             .unwrap_or_else(|| s.directory.clone());
@@ -1233,7 +1227,7 @@ async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> i
         Ok(id) => match s.engine.db.get_session(&id) {
             Ok(Some(info)) => {
                 let messages = s.engine.db.list_messages(&id).unwrap_or_default();
-                s.engine.sessions.lock().unwrap().insert(
+                crate::session::lock_unpoisoned(&s.engine.sessions).insert(
                     id.clone(),
                     session::SessionState {
                         info: info.clone(),
@@ -1326,7 +1320,7 @@ async fn session_fork(State(s): State<AppState>, Path(id): Path<String>) -> impl
                 None => json!({"type": "through", "messageID": crate::types::gen_id("msg")}),
             };
             info["fork"] = json!({"sessionID": id, "boundary": boundary});
-            if let Some(sess) = s.engine.sessions.lock().unwrap().get_mut(&new_id) {
+            if let Some(sess) = crate::session::lock_unpoisoned(&s.engine.sessions).get_mut(&new_id) {
                 sess.info = info.clone();
             }
             s.engine.db.upsert_session(&info).ok();
@@ -1487,7 +1481,7 @@ async fn session_view(State(s): State<AppState>, Path(id): Path<String>, body: O
             .into_response();
     }
     let now = crate::types::now_ms();
-    if let Some(sess) = s.engine.sessions.lock().unwrap().get_mut(&id) {
+    if let Some(sess) = crate::session::lock_unpoisoned(&s.engine.sessions).get_mut(&id) {
         sess.info["time"]["viewed"] = json!(now);
     }
     if let Ok(Some(mut info)) = s.engine.db.get_session(&id) {
@@ -1534,11 +1528,7 @@ async fn session_messages(
         )
             .into_response(),
         Ok((data, previous, next)) => {
-            let dir = s
-                .engine
-                .sessions
-                .lock()
-                .unwrap()
+            let dir = crate::session::lock_unpoisoned(&s.engine.sessions)
                 .get(&id)
                 .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
                 .unwrap_or_else(|| s.directory.clone());
@@ -1564,7 +1554,7 @@ async fn session_interrupt(State(s): State<AppState>, Path(id): Path<String>) ->
         )
             .into_response();
     }
-    s.engine.cancelled.lock().unwrap().insert(id.clone());
+    crate::session::lock_unpoisoned(&s.engine.cancelled).insert(id.clone());
     Json(json!({"cancelled": true})).into_response()
 }
 
