@@ -196,6 +196,42 @@ pub fn err_body(tag: &str, message: &str, extra: Vec<(&str, Value)>) -> Value {
     Value::Object(map)
 }
 
+/// Upstream error reference: `err_` + 8 lowercase hex digits
+/// (`^err_[0-9a-f]{8}$`), minted by `failedMessageDecode`
+/// (`handlers/session-error.ts`). Randomness mirrors [`gen_id`]
+/// (`/dev/urandom` bytes mixed with time + a process counter); only the
+/// low 32 bits are rendered. Additive helper only: [`err_body`]'s
+/// auto-`ref` for `UnknownError` is unchanged.
+pub fn error_ref() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let c = CTR.fetch_add(1, Ordering::Relaxed);
+    let mut buf = [0u8; 4];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut buf);
+    }
+    let mix = buf.iter().fold(now_ms() as u64 ^ c.wrapping_mul(0x9e3779b97f4a7c15), |a, b| {
+        a.wrapping_mul(1099511628211) ^ (*b as u64)
+    });
+    format!("err_{:08x}", (mix & 0xffff_ffff) as u32)
+}
+
+/// `failedMessageDecode` response body (upstream
+/// `handlers/session-error.ts`): exactly
+/// `{_tag: "UnknownError", message, ref}`. `session_id`/`message_id` are
+/// NOT wire fields — upstream carries them only in the log annotation
+/// (`session::log_message_decode_failure`) — so they are accepted for
+/// call-site context (same values logged) and deliberately not emitted.
+/// `ref_id` should come from [`error_ref`] and match the logged `ref`.
+pub fn message_decode_error_body(ref_id: &str, _session_id: &str, _message_id: &str) -> Value {
+    err_body(
+        "UnknownError",
+        "Unexpected server error. Check server logs for details.",
+        vec![("ref", Value::String(ref_id.into()))],
+    )
+}
+
 /// `400 InvalidRequestErrorEncoded`: exactly `{_tag, message}`. Optional
 /// `kind`/`field` are omitted (absent optionals are omitted, not `null`);
 /// for `kind: "Payload"` pass `("kind", json!("Payload"))` via `err_body`.
@@ -1118,6 +1154,31 @@ mod tests {
         );
         assert_eq!(keys(&v), BTreeSet::from(["_tag", "data", "name"]));
         assert_eq!(v["_tag"], "WorktreeError");
+    }
+
+    #[test]
+    fn error_ref_matches_upstream_shape() {
+        for _ in 0..64 {
+            let r = error_ref();
+            assert_eq!(r.len(), 12, "{r}");
+            assert!(r.starts_with("err_"), "{r}");
+            assert!(
+                r[4..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "expected 8 lowercase hex after err_: {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_decode_error_body_exact_keys_and_message() {
+        let v = message_decode_error_body("err_0123abcd", "ses_1", "msg_1");
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "message", "ref"]));
+        assert_eq!(v["_tag"], "UnknownError");
+        assert_eq!(v["message"], "Unexpected server error. Check server logs for details.");
+        assert_eq!(v["ref"], "err_0123abcd");
+        // session/message ids travel in the log annotation, never the body.
+        assert!(v.get("sessionID").is_none());
+        assert!(v.get("messageID").is_none());
     }
 
     #[test]

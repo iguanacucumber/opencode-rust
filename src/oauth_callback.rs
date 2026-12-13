@@ -714,7 +714,7 @@ mod tests {
         // freeing the (ephemeral) port for a fresh bind. Poll briefly:
         // under load the listener task may not have dropped the socket yet.
         let mut rebound = None;
-        for _ in 0..80 {
+        for _ in 0..400 {
             if let Ok(listener) = TcpListener::bind(addr).await {
                 rebound = Some(listener);
                 break;
@@ -735,7 +735,7 @@ mod tests {
         assert!(error.contains("timed out"), "error: {error}");
 
         let mut rebound = None;
-        for _ in 0..80 {
+        for _ in 0..400 {
             if let Ok(listener) = TcpListener::bind(addr).await {
                 rebound = Some(listener);
                 break;

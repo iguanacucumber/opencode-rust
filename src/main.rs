@@ -2039,6 +2039,19 @@ async fn cors_and_site_middleware(
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli_args: Vec<String> = std::env::args().collect();
+    // Hidden detached PTY daemon mode (spawned by the server itself
+    // in `OPENCODE_RUST_PTY_ROOT` mode): owns terminals on the
+    // protocol-9 socket, outlives the server. Beside the client-mode
+    // check so it never boots the HTTP server.
+    if pty_ws::is_pty_daemon_mode(&cli_args) {
+        match pty_ws::pty_daemon_root(&cli_args) {
+            Some(root) => std::process::exit(pty_ws::run_pty_daemon(root)),
+            None => {
+                eprintln!("opencode-rust: __pty-daemon requires a <root> argument");
+                std::process::exit(2);
+            }
+        }
+    }
     if cli_client::is_client_mode(&cli_args) {
         let code = cli_client::run(&cli_args).await;
         std::process::exit(code);
