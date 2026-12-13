@@ -210,7 +210,7 @@ Rust ported suites at `fce2b00`: **244 active tests pass / 14 pending**
 (100.0%), routes 212/212 (`docs/route-coverage.md`). Round 19 adds three
 active auth regressions in `tests/official_experimental.rs` (machine
 file-ticket mint auth, session-cookie HMAC auth, credential activation
-scope), taking the current total to **252 active / 14 pending**.
+scope), taking the current total to **266 active / 12 pending**.
 
 Key unlocks in this window: generic OpenAI-compatible config providers
 (`src/providers/config_provider.rs`), push device/bell validation,
@@ -264,7 +264,7 @@ Provenance: the persisted runner summaries
 classification is not recounted here: bun-assisted intercepts stay
 operational, not strict Rust evidence.
 
-Rust ported suites: **252 active / 14 pending**, up from 244 at
+Rust ported suites: **266 active / 12 pending**, up from 244 at
 `fce2b00`; the three additions are round-19 auth regressions in
 `tests/official_experimental.rs` (machine file-ticket mint auth,
 session-cookie HMAC auth, credential activation scope). Routes remain

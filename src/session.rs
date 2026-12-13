@@ -23,8 +23,10 @@ pub struct SessionState {
 /// [`Engine::run_prompt`]). `kind` is one of `user` / `synthetic` /
 /// `compaction` / `move` ([`INBOX_KINDS`]); `delivery` is `steer` or
 /// `queue` ([`INBOX_DELIVERIES`], default `steer`). Storage is the
-/// in-memory `Engine::inbox` map for now — no trait, no persistence;
-/// a durable store can replace it behind these same methods.
+/// in-memory `Engine::inbox` map, written through to the `inbox_items`
+/// table (`Db::insert_inbox` / `delete_inbox` / `set_inbox_delivery` /
+/// `mark_inbox_consumed`) on every mutation and hydrated back from it
+/// on load, so pending items survive a restart.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InboxItem {
     pub id: String,
@@ -47,6 +49,36 @@ impl InboxItem {
             "type": self.kind,
             "payload": self.payload,
             "delivery": self.delivery,
+        })
+    }
+
+    /// Parse the wire shape ([`InboxItem::to_wire`], as returned by
+    /// `Db::list_inbox`) back into an item; `None` without a usable
+    /// `id`/`sessionID`. Kind/delivery are normalized like
+    /// [`Engine::enqueue`]; a missing payload/`time.created` defaults
+    /// to null/0.
+    pub fn from_wire(wire: &Value) -> Option<Self> {
+        let id = wire.get("id")?.as_str().filter(|s| !s.is_empty())?;
+        let session_id = wire
+            .get("sessionID")
+            .or_else(|| wire.get("session_id"))?
+            .as_str()
+            .filter(|s| !s.is_empty())?;
+        let kind = wire.get("type").or_else(|| wire.get("kind")).and_then(|v| v.as_str()).unwrap_or("");
+        let delivery = wire.get("delivery").and_then(|v| v.as_str()).unwrap_or("");
+        let time_created = wire
+            .pointer("/time/created")
+            .and_then(|v| v.as_i64())
+            .or_else(|| wire.get("time_created").and_then(|v| v.as_i64()))
+            .or_else(|| wire.get("created").and_then(|v| v.as_i64()))
+            .unwrap_or(0);
+        Some(Self {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            kind: normalize_inbox_kind(kind),
+            payload: wire.get("payload").cloned().unwrap_or(Value::Null),
+            delivery: normalize_inbox_delivery(delivery),
+            time_created,
         })
     }
 }
@@ -695,7 +727,9 @@ impl Engine {
         if let Some(permissions) = permissions {
             info["permissions"] = permissions;
         }
-        self.db.upsert_session(&info).ok();
+        if let Err(e) = self.db.upsert_session(&info) {
+            tracing::error!("failed to persist session {id}: {e}");
+        }
         self.sessions.lock().unwrap().insert(
             id.clone(),
             SessionState {
@@ -729,6 +763,7 @@ impl Engine {
             info: info.clone(),
             messages,
         });
+        self.ensure_inbox_loaded(id);
     }
 
     pub fn get(&self, id: &str) -> Option<Value> {
@@ -795,7 +830,9 @@ impl Engine {
         if !existed {
             return false;
         }
-        self.db.delete_session(id).ok();
+        if let Err(e) = self.db.delete_session(id) {
+            tracing::error!("failed to delete session {id} from db: {e}");
+        }
         self.sessions.lock().unwrap().remove(id);
         self.cancelled.lock().unwrap().remove(id);
         self.running.lock().unwrap().remove(id);
@@ -929,7 +966,7 @@ impl Engine {
     /// transcripts whose timestamps/ids are non-monotonic vs insertion.
     /// The `messages` table is rowid-backed and `rowid` increases with
     /// insertion, so it serves as the sequence. Messages only in memory
-    /// (DB inserts are swallowed with `.ok()` in `push_message`) are
+    /// (their DB insert failed and was logged in `push_message`) are
     /// appended in memory order.
     fn durable_messages(&self, session_id: &str) -> Vec<Value> {
         self.durable_messages_with_rowids(session_id).into_iter().map(|(_, m)| m).collect()
@@ -1013,6 +1050,7 @@ impl Engine {
                 messages: messages.clone(),
             },
         );
+        self.ensure_inbox_loaded(id);
         Ok((info, messages))
     }
 
@@ -1048,7 +1086,7 @@ impl Engine {
             .collect();
         self.db.upsert_session(&info).context("persist forked session")?;
         for m in &copied {
-            self.db.insert_message(&new_id, m).ok();
+            self.db.insert_message(&new_id, m).context("persist forked message")?;
         }
         self.sessions.lock().unwrap().insert(
             new_id.clone(),
@@ -1738,7 +1776,9 @@ impl Engine {
             })
             .map_err(|_| SessionError::NotFound(id.to_string()))?;
         if let Some(want) = patch.get("archived").and_then(|v| v.as_bool()) {
-            self.db.set_archived(id, want).ok();
+            if let Err(e) = self.db.set_archived(id, want) {
+                tracing::error!("failed to persist archived={want} for session {id}: {e}");
+            }
         }
         Ok(info)
     }
@@ -1818,6 +1858,9 @@ impl Engine {
         // path, so their stores drain too. A failed move never reaches
         // here, so its pending items survive.
         self.inbox.lock().unwrap().remove(id);
+        if let Err(e) = self.db.delete_inbox_for_session(id) {
+            tracing::error!("failed to clear persisted inbox for moved session {id}: {e}");
+        }
         crate::routes_misc::purge_session_interactions(id);
         for child in children {
             if let Err(e) = self.move_session_inner(&child, dest_str.clone(), visited) {
@@ -1843,6 +1886,38 @@ impl Engine {
         Ok(msg)
     }
 
+    /// Merge this session's persisted pending inbox items
+    /// (`Db::list_inbox`) into memory: rows not yet in memory are
+    /// appended, rows already present refresh their stored fields, and
+    /// the queue is restored to oldest-first order. Rows deleted or
+    /// consumed in the DB (cancel/delivered/move) simply do not come
+    /// back; items only in memory (their write-through failed and was
+    /// logged) stay queued. Called on session load and at the entry of
+    /// every inbox operation, so a fresh engine over an existing DB
+    /// sees the pending items without any other load first.
+    fn ensure_inbox_loaded(&self, id: &str) {
+        let rows = match self.db.list_inbox(id) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!("failed to load persisted inbox for session {id}: {e}");
+                return;
+            }
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let mut guard = self.inbox.lock().unwrap();
+        let items = guard.entry(id.to_string()).or_default();
+        for row in &rows {
+            let Some(item) = InboxItem::from_wire(row) else { continue };
+            match items.iter_mut().find(|i| i.id == item.id) {
+                Some(existing) => *existing = item,
+                None => items.push(item),
+            }
+        }
+        items.sort_by_key(|i| i.time_created);
+    }
+
     /// Enqueue a pending inbox item for session `id` and return it.
     /// `kind` is normalized via [`INBOX_KINDS`] (unknown → `user`),
     /// `delivery` via [`INBOX_DELIVERIES`] (anything but `queue` →
@@ -1857,6 +1932,7 @@ impl Engine {
     }
 
     pub fn enqueue_with_id(&self, id: &str, item_id: &str, kind: &str, payload: Value, delivery: &str) -> InboxItem {
+        self.ensure_inbox_loaded(id);
         let item = InboxItem {
             id: item_id.to_string(),
             session_id: id.to_string(),
@@ -1866,6 +1942,9 @@ impl Engine {
             time_created: now_ms(),
         };
         self.inbox.lock().unwrap().entry(id.to_string()).or_default().push(item.clone());
+        if let Err(e) = self.db.insert_inbox(&item.to_wire()) {
+            tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
+        }
         let data = serde_json::json!({"inboxID": item.id, "item": item.to_wire()});
         self.bus.session_event("session.inbox.enqueued", id, data.clone());
         self.record_event(id, "session.inbox.enqueued", &data);
@@ -1876,6 +1955,7 @@ impl Engine {
     /// shape ([`InboxItem::to_wire`]). Empty for unknown sessions or
     /// an empty queue. Backs `GET /api/session/{sessionID}/inbox`.
     pub fn list_inbox(&self, id: &str) -> Vec<Value> {
+        self.ensure_inbox_loaded(id);
         self.inbox
             .lock()
             .unwrap()
@@ -1887,6 +1967,7 @@ impl Engine {
     /// One pending inbox item by id, if it is still queued for
     /// session `id` (delivered/cancelled items are gone).
     pub fn get_inbox(&self, id: &str, inbox_id: &str) -> Option<InboxItem> {
+        self.ensure_inbox_loaded(id);
         self.inbox
             .lock()
             .unwrap()
@@ -1900,6 +1981,7 @@ impl Engine {
     /// the HTTP layer still answers 204). Emits
     /// `session.inbox.cancelled` (`{inboxID}`) on success.
     pub fn cancel_inbox(&self, id: &str, inbox_id: &str) -> bool {
+        self.ensure_inbox_loaded(id);
         let removed = {
             let mut guard = self.inbox.lock().unwrap();
             match guard.get_mut(id) {
@@ -1914,6 +1996,9 @@ impl Engine {
             }
         };
         if removed {
+            if let Err(e) = self.db.delete_inbox(inbox_id) {
+                tracing::error!("failed to delete persisted inbox item {inbox_id} for session {id}: {e}");
+            }
             let data = serde_json::json!({"inboxID": inbox_id});
             self.bus.session_event("session.inbox.cancelled", id, data.clone());
             self.record_event(id, "session.inbox.cancelled", &data);
@@ -1929,6 +2014,7 @@ impl Engine {
     /// caller's job (the HTTP layer spawns `run_prompt`); this engine
     /// method only mutates the queued item.
     pub fn patch_inbox(&self, id: &str, inbox_id: &str, delivery: &str) -> bool {
+        self.ensure_inbox_loaded(id);
         let delivery = normalize_inbox_delivery(delivery);
         let found = {
             let mut guard = self.inbox.lock().unwrap();
@@ -1941,6 +2027,9 @@ impl Engine {
                 .is_some()
         };
         if found {
+            if let Err(e) = self.db.set_inbox_delivery(inbox_id, &delivery) {
+                tracing::error!("failed to persist delivery={delivery} for inbox item {inbox_id} in session {id}: {e}");
+            }
             let data = serde_json::json!({"inboxID": inbox_id, "delivery": delivery});
             self.bus.session_event("session.inbox.delivery.changed", id, data.clone());
             self.record_event(id, "session.inbox.delivery.changed", &data);
@@ -1952,10 +2041,19 @@ impl Engine {
     /// (other kinds stay queued, in order). `None` when no user item
     /// is pending.
     fn take_next_user_inbox(&self, id: &str) -> Option<InboxItem> {
-        let mut guard = self.inbox.lock().unwrap();
-        let items = guard.get_mut(id)?;
-        let pos = items.iter().position(|i| i.kind == "user")?;
-        Some(items.remove(pos))
+        self.ensure_inbox_loaded(id);
+        let popped = {
+            let mut guard = self.inbox.lock().unwrap();
+            let items = guard.get_mut(id)?;
+            let pos = items.iter().position(|i| i.kind == "user")?;
+            Some(items.remove(pos))
+        };
+        if let Some(item) = &popped {
+            if let Err(e) = self.db.mark_inbox_consumed(&item.id) {
+                tracing::error!("failed to mark inbox item {} consumed for session {id}: {e}", item.id);
+            }
+        }
+        popped
     }
 
     /// Resolve the `(message id, text, files)` for the user message
@@ -2117,11 +2215,16 @@ impl Engine {
     }
 
     fn record_event(&self, session_id: &str, ty: &str, data: &Value) {
-        self.db.insert_event(Some(session_id), ty, data).ok();
+        if let Err(e) = self.db.insert_event(Some(session_id), ty, data) {
+            tracing::error!("failed to persist event {ty} for session {session_id}: {e}");
+        }
     }
 
     fn push_message(&self, session_id: &str, msg: Value) {
-        self.db.insert_message(session_id, &msg).ok();
+        if let Err(e) = self.db.insert_message(session_id, &msg) {
+            let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            tracing::error!("failed to persist message {msg_id} for session {session_id}: {e}");
+        }
         if let Some(s) = self.sessions.lock().unwrap().get_mut(session_id) {
             s.messages.push(msg);
         }
@@ -2495,15 +2598,17 @@ impl Engine {
             if let Some(e) = stream_err {
                 let e = e.context(format!("provider stream failed at step {} for session {session_id}", step + 1));
                 let text = format!("{e:#}");
-                // A provider-side argument validation error means the args
-                // were cut off (e.g. finish=length with truncated JSON): the
-                // stream still settles so the continuation logic below can
-                // persist the incomplete tool part and continue. Fall
-                // through with finish_raw="length" instead of aborting the
-                // turn; other transport errors return Err as before.
-                let cut_off_by_length =
-                    text.contains("arguments are not valid JSON") && finish_raw.as_deref() == Some("length") && !calls.is_empty();
-                if !cut_off_by_length {
+                // A provider-side argument validation error (config
+                // providers emit it after `Done` for malformed assembled
+                // args, at any finish reason) must settle, not abort: fall
+                // through so the per-call branches below route it —
+                // `length` first (`tool.input-incomplete`),
+                // content-filter/unknown next (`provider_error`), then
+                // `tool.input-json` for the parse error on executable
+                // finishes (`tool-calls`/`stop`). Transport errors (no
+                // marker, or no calls to settle) return Err as before.
+                let malformed_args = text.contains(crate::providers::MALFORMED_ARGS_MARKER) && !calls.is_empty();
+                if !malformed_args {
                     let mut tool_parts = Vec::new();
                     for call in ordered_tool_calls(&mut calls) {
                         tool_parts.push(tool_error_part(
@@ -2538,10 +2643,11 @@ impl Engine {
                     self.record_event(session_id, "session.execution.failed", &assistant);
                     return Err(e);
                 }
-                // Cut off by length: fall through. Canonical finish resolves
-                // to "length" and the length branch below settles the
-                // truncated calls as tool.input-incomplete errors plus a
-                // synthetic continuation.
+                // Malformed args: fall through without an assistant error.
+                // The canonical finish routes each call below (`length` →
+                // tool.input-incomplete plus synthetic continuation,
+                // content-filter/unknown → provider_error, otherwise the
+                // parse error → tool.input-json on the next step).
             }
 
             // (id, name, input, parse_error) — malformed args are surfaced to the
@@ -2601,6 +2707,55 @@ impl Engine {
                 } else {
                     serde_json::json!({})
                 };
+                // Managed-policy enforcement (upstream
+                // `ManagedPolicy.toolPolicy`/`saveDenied` as consumed by
+                // `Permission.evaluateInput`): a `tool.use` deny blocks the
+                // call with a tool part error and the tool never executes;
+                // an `experimental.tool.auto` deny makes the call an `ask`
+                // — Rust has no waiter a permission reply could wake (the
+                // reply route only mutates its request store), so the ask
+                // publishes the `permission.asked` request on the event bus
+                // and settles the call as an unattended denial, upstream's
+                // "nobody is present to give it" outcome. When
+                // `experimental.permission.save` denies saving, the asked
+                // request carries no save candidates, so no approval can be
+                // persisted for it. Only calls that would otherwise execute
+                // are checked; length/filter/parse/abort settlements keep
+                // their existing precedence.
+                let mut permission_block: Option<(String, String)> = None;
+                if execute_tools
+                    && call.parse_error.is_none()
+                    && !call.name.is_empty()
+                    && !cancelled_during_tools
+                    && !self.cancelled.lock().unwrap().contains(session_id)
+                {
+                    let request = tools::tool_permission_request(&call.name, &call.input, &cwd);
+                    match tools::decide_tool_policy(&self.directory, &request) {
+                        tools::ToolPolicyDecision::Deny { message, .. } => {
+                            permission_block = Some(("permission.rejected".to_string(), message));
+                        }
+                        tools::ToolPolicyDecision::Ask { save_denied } => {
+                            let save = if save_denied { Vec::new() } else { request.save.clone() };
+                            let wire = permission_request_wire(
+                                &gen_id("per"),
+                                session_id,
+                                &request.action,
+                                serde_json::json!(request.resources),
+                                serde_json::json!(save),
+                                serde_json::json!({}),
+                                Some(serde_json::json!({"type": "tool", "messageID": assistant_id, "id": call.id})),
+                                None,
+                            );
+                            self.bus.session_event("permission.asked", session_id, wire.clone());
+                            self.record_event(session_id, "permission.asked", &wire);
+                            permission_block = Some((
+                                "permission.rejected".to_string(),
+                                format!("Permission {} needs approval, and nobody is present to give it", request.action),
+                            ));
+                        }
+                        tools::ToolPolicyDecision::Allow { .. } => {}
+                    }
+                }
                 let part = if finish == "length" {
                     tool_error_part(
                         &call.id,
@@ -2668,6 +2823,8 @@ impl Engine {
                         now_ms(),
                         false,
                     )
+                } else if let Some((error_type, message)) = &permission_block {
+                    tool_error_part(&call.id, &call.name, input, error_type, message, started, now_ms(), false)
                 } else {
                     let result = tools::execute(&call.name, &call.input, &cwd);
                     successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), result.clone()));
@@ -3513,7 +3670,9 @@ impl Engine {
                 }
             })
             .map_err(|_| SessionError::NotFound(id.to_string()))?;
-        self.db.set_revert(id, revert).ok();
+        if let Err(e) = self.db.set_revert(id, revert) {
+            tracing::error!("failed to persist revert state for session {id}: {e}");
+        }
         Ok(info)
     }
 
@@ -3523,8 +3682,9 @@ impl Engine {
     /// prefer the boundary row's `rowid` (`DELETE ... AND rowid > ?`,
     /// which also drops id-less rows after it); when the boundary
     /// message exists only in memory, fall back to deleting the
-    /// dropped ids one by one. Failures are swallowed (`.ok()`),
-    /// matching `push_message`'s best-effort DB writes.
+    /// dropped ids one by one. Delete failures are logged (the
+    /// boundary `rowid` lookup itself stays best-effort: a missing
+    /// row is the expected memory-only case, not an error).
     fn truncate_messages_after(&self, id: &str, durable: &[Value], boundary: usize) {
         if boundary + 1 >= durable.len() {
             return;
@@ -3544,21 +3704,21 @@ impl Engine {
             .ok();
         match seq {
             Some(seq) => {
-                let _ = conn
-                    .execute(
-                        "DELETE FROM messages WHERE session_id = ?1 AND rowid > ?2",
-                        rusqlite::params![id, seq],
-                    )
-                    .ok();
+                if let Err(e) = conn.execute(
+                    "DELETE FROM messages WHERE session_id = ?1 AND rowid > ?2",
+                    rusqlite::params![id, seq],
+                ) {
+                    tracing::error!("failed to truncate messages after rowid {seq} for session {id}: {e}");
+                }
             }
             None => {
                 for dropped in &dropped_ids {
-                    let _ = conn
-                        .execute(
-                            "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
-                            rusqlite::params![id, dropped.as_str()],
-                        )
-                        .ok();
+                    if let Err(e) = conn.execute(
+                        "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
+                        rusqlite::params![id, dropped.as_str()],
+                    ) {
+                        tracing::error!("failed to truncate message {dropped} for session {id}: {e}");
+                    }
                 }
             }
         }
@@ -5274,6 +5434,77 @@ mod tests {
         // Deleting the session drops its pending inbox items.
         assert!(engine.delete(&id));
         assert!(engine.list_inbox(&id).is_empty());
+    }
+
+    /// Pending inbox items are written through to the DB: a fresh
+    /// engine over a reopened file DB sees them (hydrated on first
+    /// inbox access, no session load needed), with delivery patches
+    /// applied, cancelled items gone, and delivered (consumed) items
+    /// not resurrected by a second restart.
+    #[test]
+    fn inbox_survives_engine_restart() {
+        fn engine_on(db: Db) -> Engine {
+            Engine::new(
+                Arc::new(Registry {
+                    providers: Vec::new(),
+                    infos: Vec::new(),
+                    models: std::sync::RwLock::new(Vec::new()),
+                }),
+                EventBus::new(),
+                Arc::new(db),
+                ".".to_string(),
+            )
+        }
+
+        let path = std::env::temp_dir().join(format!("opencode-session-inbox-restart-{}-{}.db", std::process::id(), now_ms()));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+
+        let (id, first_id, second_id) = {
+            let engine = engine_on(Db::open(&path).unwrap());
+            let id = created_id(&engine);
+            let first = engine.enqueue(&id, "user", serde_json::json!({"text": "survive restart"}), "queue");
+            let doomed = engine.enqueue(&id, "synthetic", serde_json::json!({"text": "cancel me"}), "steer");
+            let second = engine.enqueue(&id, "user", serde_json::json!({"text": "second user"}), "steer");
+            assert!(engine.patch_inbox(&id, &first.id, "steer"));
+            assert!(engine.cancel_inbox(&id, &doomed.id));
+            (id, first.id, second.id)
+        };
+
+        {
+            // Fresh engine + fresh Db on the same file: pending items
+            // hydrate straight from `inbox_items`.
+            let engine = engine_on(Db::open(&path).unwrap());
+            let wire = engine.list_inbox(&id);
+            let ids: Vec<&str> = wire.iter().map(|w| w["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, [first_id.as_str(), second_id.as_str()]);
+            assert_eq!(wire[0]["delivery"], serde_json::json!("steer"), "patched delivery persisted");
+            assert_eq!(wire[0]["payload"], serde_json::json!({"text": "survive restart"}));
+            assert_eq!(engine.get_inbox(&id, &first_id).unwrap().delivery, "steer");
+
+            // Delivering the oldest user item consumes it durably.
+            let (message_id, text, _) = engine.next_user_message(&id, "fallback".to_string());
+            assert_eq!(message_id, first_id);
+            assert_eq!(text, "survive restart");
+            let wire = engine.list_inbox(&id);
+            assert_eq!(wire.len(), 1);
+            assert_eq!(wire[0]["id"], serde_json::json!(second_id));
+        }
+
+        {
+            // Second restart: the consumed item stays gone, the
+            // still-pending one survives again.
+            let engine = engine_on(Db::open(&path).unwrap());
+            let wire = engine.list_inbox(&id);
+            assert_eq!(wire.len(), 1);
+            assert_eq!(wire[0]["id"], serde_json::json!(second_id));
+            assert_eq!(engine.get_inbox(&id, &first_id), None);
+        }
+
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     /// The `run_prompt` delivery step (`next_user_message`): a

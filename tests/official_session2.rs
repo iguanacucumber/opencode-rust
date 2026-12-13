@@ -1925,3 +1925,80 @@ fn session_background_active_route() {
     assert_contains(&body, "SessionNotFoundError", "background missing session tag");
     assert_contains(&body, &missing, "background missing sessionID");
 }
+
+/// R20 G1: pending inbox items are persisted (`inbox_items`), so they
+/// survive a server restart on the same DB file — including delivery
+/// patches — while cancelled items stay gone. Before the fix the
+/// inbox was memory-only and `GET …/inbox` returned `[]` after restart.
+#[test]
+fn inbox_survives_server_restart_active() {
+    let mut server = start_server();
+    let port = server.port;
+    let (session_id, _) = create_session(port, "{}");
+
+    // Enqueue a synthetic inbox item (resume:false keeps it pending).
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/synthetic"),
+        "{\"text\":\"durable inbox item\",\"resume\":false}",
+    );
+    assert_eq!(status, 200, "POST synthetic body: {body}");
+    let item_id = extract_id(&body);
+    assert!(item_id.starts_with("msg_"), "inbox item id must be msg_*: {item_id}");
+
+    // A second item that we cancel before the restart.
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{session_id}/synthetic"),
+        "{\"text\":\"cancel me\",\"resume\":false}",
+    );
+    assert_eq!(status, 200, "POST synthetic second body: {body}");
+    let cancelled_id = extract_id(&body);
+
+    // Patch delivery on the surviving item, cancel the other.
+    let (status, body) = http_request(
+        "PATCH",
+        port,
+        &format!("/api/session/{session_id}/inbox/{item_id}"),
+        Some("{\"delivery\":\"queue\"}"),
+    );
+    assert_eq!(status, 200, "PATCH inbox body: {body}");
+    assert_contains(&body, "\"delivery\":\"queue\"", "patched delivery");
+    let (status, body) = http_request("DELETE", port, &format!("/api/session/{session_id}/inbox/{cancelled_id}"), None);
+    assert_eq!(status, 204, "DELETE inbox body: {body}");
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/inbox"));
+    assert_eq!(status, 200, "GET inbox before restart body: {body}");
+    assert_contains(&body, &item_id, "inbox item before restart");
+    assert!(
+        !body.contains(&cancelled_id),
+        "cancelled item must be absent before restart: {body}"
+    );
+
+    // Restart the server process on the identical DB file/directory.
+    server.child.kill().expect("kill first server");
+    server.child.wait().expect("reap first server");
+    server.child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", port.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &server.db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &server.directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn restarted opencode-rust binary");
+    server.wait_until_ready();
+
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/inbox"));
+    assert_eq!(status, 200, "GET inbox after restart body: {body}");
+    assert_contains(&body, &item_id, "inbox item survives restart");
+    assert_contains(
+        &body,
+        &format!("\"sessionID\":\"{session_id}\""),
+        "inbox item sessionID after restart",
+    );
+    assert_contains(&body, "\"delivery\":\"queue\"", "patched delivery survives restart");
+    assert_contains(&body, "\"type\":\"synthetic\"", "inbox item kind survives restart");
+    assert!(!body.contains(&cancelled_id), "cancelled item must stay gone after restart: {body}");
+}

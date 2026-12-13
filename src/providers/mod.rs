@@ -811,7 +811,8 @@ impl Registry {
     pub fn models_snapshot(&self) -> Vec<ModelInfo> {
         self.models.read().map(|g| g.clone()).unwrap_or_default()
     }
-    pub fn replace_models(&self, models: Vec<ModelInfo>) {
+    pub fn replace_models(&self, mut models: Vec<ModelInfo>) {
+        crate::catalog::intern_models(&mut models);
         if let Ok(mut g) = self.models.write() {
             *g = models;
         }
@@ -897,6 +898,14 @@ impl std::fmt::Display for GenerateError {
 
 impl std::error::Error for GenerateError {}
 
+/// Marker substring in the config-provider validation error emitted after
+/// `Done` for a tool call whose assembled arguments are not valid JSON
+/// (`config_provider::finish_tool_calls`). Consumers that must distinguish
+/// that settle-don't-abort signal from transport errors match on this const
+/// instead of duplicating the literal; the producer's message text is
+/// unchanged.
+pub(crate) const MALFORMED_ARGS_MARKER: &str = "arguments are not valid JSON";
+
 /// One-shot text generation against `registry`: parse `model_ref`
 /// (`provider/model`, split on the first `/` so model ids may contain
 /// slashes, as OpenRouter ids do), resolve it, run `stream_chat` with an
@@ -908,7 +917,11 @@ impl std::error::Error for GenerateError {}
 /// at the first `Done`: OpenAI-compatible providers emit the finish
 /// chunk before the final usage chunk. A stream-creation or stream-item
 /// error becomes [`GenerateError::Provider`]; a catalog model whose
-/// provider has no registered [`Provider`] impl does the same.
+/// provider has no registered [`Provider`] impl does the same. One
+/// exception: a trailing tool-argument validation error
+/// ([`MALFORMED_ARGS_MARKER`]) arriving after `Done` is tolerated — tool
+/// deltas are ignored here, so the already-collected text is returned
+/// instead of being discarded. Without a preceding `Done` it propagates.
 pub async fn generate_text(
     registry: &Registry,
     model_ref: &str,
@@ -963,12 +976,25 @@ pub async fn generate_text_traced(
     use futures_util::StreamExt;
     let mut text = String::new();
     let mut usage = Value::Null;
+    let mut seen_done = false;
     while let Some(event) = stream.next().await {
         match event {
             Ok(StreamEvent::TextDelta(delta)) => text.push_str(&delta),
             Ok(StreamEvent::Usage(u)) => usage = u,
+            Ok(StreamEvent::Done { .. }) => seen_done = true,
             Ok(_) => {}
-            Err(e) => return Err(provider_error(e.to_string())),
+            Err(e) => {
+                let message = e.to_string();
+                // Config providers emit argument-validation errors after
+                // `Done` (see `finish_tool_calls`): tool calls are ignored
+                // by this consumer, so a post-`Done` marker error must not
+                // discard the collected text. Keep draining (a later
+                // `Usage` may still follow); any other error, or a marker
+                // error before `Done`, propagates as before.
+                if !(seen_done && message.contains(MALFORMED_ARGS_MARKER)) {
+                    return Err(provider_error(message));
+                }
+            }
         }
     }
     Ok((text, usage))
@@ -1142,6 +1168,7 @@ mod tests {
     struct FakeProvider {
         events: Vec<StreamEvent>,
         stream_err: bool,
+        trailing_err: Option<String>,
         seen: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         seen_trace: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     }
@@ -1170,11 +1197,14 @@ mod tests {
                     ));
                 }
             }
-            let items: Vec<anyhow::Result<StreamEvent>> = if self.stream_err {
+            let mut items: Vec<anyhow::Result<StreamEvent>> = if self.stream_err {
                 vec![Err(anyhow::anyhow!("boom"))]
             } else {
                 self.events.iter().cloned().map(Ok).collect()
             };
+            if let Some(message) = &self.trailing_err {
+                items.push(Err(anyhow::anyhow!(message.clone())));
+            }
             Box::pin(async move {
                 use futures_util::StreamExt as _;
                 Ok(futures_util::stream::iter(items).boxed())
@@ -1191,10 +1221,10 @@ mod tests {
             family: None,
             name: "Fake Claude".into(),
             package: None,
-            settings: json!({}),
-            headers: BTreeMap::new(),
-            capabilities: json!({}),
-            variants: vec![],
+            settings: json!({}).into(),
+            headers: BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: Arc::from([]),
             cost: None,
             limit: None,
             enabled: true,
@@ -1210,11 +1240,28 @@ mod tests {
         Arc<std::sync::Mutex<Vec<(String, String)>>>,
         Arc<std::sync::Mutex<Vec<(String, String)>>>,
     ) {
+        fake_registry_inner(events, stream_err, None)
+    }
+
+    fn fake_registry_with_trailing_err(events: Vec<StreamEvent>, trailing_err: &str) -> Registry {
+        fake_registry_inner(events, false, Some(trailing_err.to_owned())).0
+    }
+
+    fn fake_registry_inner(
+        events: Vec<StreamEvent>,
+        stream_err: bool,
+        trailing_err: Option<String>,
+    ) -> (
+        Registry,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_trace = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = FakeProvider {
             events,
             stream_err,
+            trailing_err,
             seen: Arc::clone(&seen),
             seen_trace: Arc::clone(&seen_trace),
         };
@@ -1301,6 +1348,74 @@ mod tests {
         let err = generate_text(&registry, "fake/anthropic/claude-test", "hi", None)
             .await
             .expect_err("stream error surfaces");
+        assert_eq!(
+            err,
+            GenerateError::Provider {
+                providerID: "fake".into(),
+                message: "boom".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_text_tolerates_malformed_args_error_after_done() {
+        // Config providers emit the raw tool call, then `Done`, then the
+        // argument-validation `Err`. Tool deltas are ignored here, so the
+        // collected text (and the pre-`Done` usage) survives the `Err`.
+        let marker = format!("config provider tool call 0 {MALFORMED_ARGS_MARKER}: expected value: {{\"q\":oops}}");
+        let registry = fake_registry_with_trailing_err(
+            vec![
+                StreamEvent::TextDelta("Hel".into()),
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    name: Some("write".into()),
+                    args_delta: "{\"q\":oops}".into(),
+                },
+                StreamEvent::Done {
+                    finish_reason: Some("tool_calls".into()),
+                },
+                StreamEvent::Usage(json!({"promptTokens": 3, "completionTokens": 2})),
+            ],
+            &marker,
+        );
+        let (text, usage) = generate_text(&registry, "fake/anthropic/claude-test", "hi", None)
+            .await
+            .expect("post-Done validation error is tolerated");
+        assert_eq!(text, "Hel");
+        assert_eq!(usage, json!({"promptTokens": 3, "completionTokens": 2}));
+    }
+
+    #[tokio::test]
+    async fn generate_text_malformed_args_error_without_done_propagates() {
+        let marker = format!("config provider tool call 0 {MALFORMED_ARGS_MARKER}: expected value");
+        let registry = fake_registry_with_trailing_err(vec![StreamEvent::TextDelta("Hel".into())], &marker);
+        let err = generate_text(&registry, "fake/anthropic/claude-test", "hi", None)
+            .await
+            .expect_err("marker error without Done surfaces");
+        assert_eq!(
+            err,
+            GenerateError::Provider {
+                providerID: "fake".into(),
+                message: marker,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_text_other_error_after_done_propagates() {
+        let registry = fake_registry_with_trailing_err(
+            vec![
+                StreamEvent::TextDelta("Hel".into()),
+                StreamEvent::Done {
+                    finish_reason: Some("stop".into()),
+                },
+            ],
+            "boom",
+        );
+        let err = generate_text(&registry, "fake/anthropic/claude-test", "hi", None)
+            .await
+            .expect_err("non-marker error after Done surfaces");
         assert_eq!(
             err,
             GenerateError::Provider {
@@ -1539,19 +1654,21 @@ pub fn parse_openrouter_models(v: &Value) -> Vec<ModelInfo> {
             family: None,
             name,
             package: Some(OPENROUTER_PACKAGE.into()),
-            settings: serde_json::json!({"baseURL": OPENROUTER_BASE_URL}),
+            settings: serde_json::json!({"baseURL": OPENROUTER_BASE_URL}).into(),
             headers: BTreeMap::from([
                 ("HTTP-Referer".into(), "https://opencode.ai/".into()),
                 ("X-Title".into(), "opencode".into()),
-            ]),
-            capabilities: openrouter_capabilities(raw),
-            variants: vec![],
-            cost: openrouter_cost(raw),
-            limit: openrouter_context_length(raw.get("context_length")).map(|context| serde_json::json!({"context": context})),
+            ])
+            .into(),
+            capabilities: openrouter_capabilities(raw).into(),
+            variants: Arc::from([]),
+            cost: openrouter_cost(raw).map(Arc::from),
+            limit: openrouter_context_length(raw.get("context_length")).map(|context| Arc::from(serde_json::json!({"context": context}))),
             enabled: true,
             status: Some("active".into()),
         });
     }
+    crate::catalog::intern_models(&mut models);
     models
 }
 
@@ -1638,14 +1755,14 @@ mod openrouter_models_tests {
         assert_eq!(full.family, None);
         assert_eq!(full.name, "Claude Test");
         assert_eq!(full.package.as_deref(), Some("@opencode/ai/providers/openrouter"));
-        assert_eq!(full.settings, json!({"baseURL": "https://openrouter.ai/api/v1"}));
+        assert_eq!(*full.settings, json!({"baseURL": "https://openrouter.ai/api/v1"}));
         assert_eq!(full.headers.get("HTTP-Referer").map(String::as_str), Some("https://opencode.ai/"));
         assert_eq!(full.headers.get("X-Title").map(String::as_str), Some("opencode"));
         // Per-token strings -> per-million f64: 0.000003 * 1e6, 0.000015 * 1e6.
-        assert_eq!(full.cost, Some(json!({"input": 3.0, "output": 15.0})));
-        assert_eq!(full.limit, Some(json!({"context": 200000})));
+        assert_eq!(full.cost, Some(json!({"input": 3.0, "output": 15.0}).into()));
+        assert_eq!(full.limit, Some(json!({"context": 200000}).into()));
         assert_eq!(
-            full.capabilities,
+            *full.capabilities,
             json!({"tools": true, "input": ["text", "image"], "output": ["text"]})
         );
         assert!(full.variants.is_empty());
@@ -1660,10 +1777,10 @@ mod openrouter_models_tests {
         assert_eq!(minimal.provider_id, "openrouter");
         assert_eq!(minimal.name, "vendor/minimal-model");
         assert_eq!(minimal.package.as_deref(), Some("@opencode/ai/providers/openrouter"));
-        assert_eq!(minimal.settings, json!({"baseURL": "https://openrouter.ai/api/v1"}));
+        assert_eq!(*minimal.settings, json!({"baseURL": "https://openrouter.ai/api/v1"}));
         assert_eq!(minimal.cost, None);
         assert_eq!(minimal.limit, None);
-        assert_eq!(minimal.capabilities, json!({"tools": false}));
+        assert_eq!(*minimal.capabilities, json!({"tools": false}));
         assert!(minimal.enabled);
         assert_eq!(minimal.status.as_deref(), Some("active"));
     }
@@ -1692,15 +1809,15 @@ mod openrouter_models_tests {
         // context_length is accepted, and modalities fall back to the
         // array fields. No "tools" parameter means tools: false.
         let cache_priced = &models[0];
-        assert_eq!(cache_priced.cost, Some(json!({"input": 0.4})));
-        assert_eq!(cache_priced.limit, Some(json!({"context": 128000})));
+        assert_eq!(cache_priced.cost, Some(json!({"input": 0.4}).into()));
+        assert_eq!(cache_priced.limit, Some(json!({"context": 128000}).into()));
         assert_eq!(
-            cache_priced.capabilities,
+            *cache_priced.capabilities,
             json!({"tools": false, "input": ["text", "audio"], "output": ["text"]})
         );
 
         // JSON-number prices (not just decimal strings) convert the same way.
-        assert_eq!(models[1].cost, Some(json!({"input": 2.0, "output": 8.0})));
+        assert_eq!(models[1].cost, Some(json!({"input": 2.0, "output": 8.0}).into()));
     }
 
     #[test]
@@ -1738,7 +1855,7 @@ mod openrouter_models_tests {
         assert_eq!(ok.id, "vendor/ok");
         assert_eq!(ok.cost, None);
         assert_eq!(ok.limit, None);
-        assert_eq!(ok.capabilities, json!({"tools": false}));
+        assert_eq!(*ok.capabilities, json!({"tools": false}));
 
         // A bare top-level array (no `data` envelope) is also accepted.
         let bare = parse_openrouter_models(&json!([{"id": "a/b", "name": "Bare"}]));
@@ -1806,16 +1923,17 @@ pub fn parse_go_models(v: &Value) -> Vec<ModelInfo> {
             family: None,
             name,
             package: Some(GO_PACKAGE.into()),
-            settings: serde_json::json!({"baseURL": GO_BASE_URL}),
-            headers: BTreeMap::new(),
-            capabilities: serde_json::json!({}),
-            variants: vec![],
+            settings: serde_json::json!({"baseURL": GO_BASE_URL}).into(),
+            headers: BTreeMap::new().into(),
+            capabilities: serde_json::json!({}).into(),
+            variants: Arc::from([]),
             cost: None,
             limit: None,
             enabled: true,
             status: Some("active".into()),
         });
     }
+    crate::catalog::intern_models(&mut models);
     models
 }
 
@@ -1910,10 +2028,10 @@ mod go_models_tests {
         assert_eq!(full.family, None);
         assert_eq!(full.name, "Muse Ember 1.1 Free");
         assert_eq!(full.package.as_deref(), Some("@opencode/ai/providers/openai/responses"));
-        assert_eq!(full.settings, json!({"baseURL": "https://opencode.ai/inference/go/openai/v1"}));
+        assert_eq!(*full.settings, json!({"baseURL": "https://opencode.ai/inference/go/openai/v1"}));
         assert!(full.headers.is_empty());
         // Minimal mapping: nothing beyond id/name is carried over.
-        assert_eq!(full.capabilities, json!({}));
+        assert_eq!(*full.capabilities, json!({}));
         assert!(full.variants.is_empty());
         assert_eq!(full.cost, None);
         assert_eq!(full.limit, None);
@@ -1926,7 +2044,7 @@ mod go_models_tests {
         assert_eq!(minimal.provider_id, "opencode-go");
         assert_eq!(minimal.name, "gpt-5");
         assert_eq!(minimal.package.as_deref(), Some("@opencode/ai/providers/openai/responses"));
-        assert_eq!(minimal.settings, json!({"baseURL": "https://opencode.ai/inference/go/openai/v1"}));
+        assert_eq!(*minimal.settings, json!({"baseURL": "https://opencode.ai/inference/go/openai/v1"}));
         assert_eq!(minimal.cost, None);
         assert_eq!(minimal.limit, None);
         assert!(minimal.enabled);
@@ -2651,10 +2769,10 @@ mod decisions_tests {
             family: None,
             name: "Fake Claude".into(),
             package: None,
-            settings: json!({}),
-            headers: BTreeMap::new(),
-            capabilities: json!({}),
-            variants: vec![],
+            settings: json!({}).into(),
+            headers: BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: Arc::from([]),
             cost: None,
             limit: None,
             enabled: true,
@@ -3210,10 +3328,10 @@ mod smart_decisions_tests {
             family: None,
             name: id.into(),
             package: None,
-            settings: json!({}),
-            headers: BTreeMap::new(),
-            capabilities: json!({}),
-            variants: vec![],
+            settings: json!({}).into(),
+            headers: BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: Arc::from([]),
             cost: None,
             limit: None,
             enabled: true,

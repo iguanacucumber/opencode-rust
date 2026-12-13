@@ -563,7 +563,15 @@ pub(crate) fn policy_match_effect(directory: &str, action: &str, resource: &str)
                     continue;
                 };
                 if glob_match(rule_resource, resource) {
-                    found = rule.get("effect").and_then(|v| v.as_str()).map(str::to_owned);
+                    // Only a well-formed allow/deny effect decides (mirrors
+                    // `pairing.rs` skipping effectless statements): a rule
+                    // with a missing/non-string/invalid effect must not
+                    // erase an earlier deciding effect in this document.
+                    if let Some(effect) = rule.get("effect").and_then(Value::as_str) {
+                        if matches!(effect, "allow" | "deny") {
+                            found = Some(effect.to_owned());
+                        }
+                    }
                 }
             }
         }
@@ -572,6 +580,58 @@ pub(crate) fn policy_match_effect(directory: &str, action: &str, resource: &str)
         }
     }
     None
+}
+
+#[cfg(test)]
+mod policy_match_effect_tests {
+    use super::*;
+
+    fn effect_in_project(tag: &str, rules: &str) -> Option<String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let project = std::env::temp_dir().join(format!("opencode-rust-policy-effect-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("opencode.json"), format!(r#"{{"policies":[{rules}]}}"#)).unwrap();
+        let effect = policy_match_effect(&project.display().to_string(), "round20.policy.effectless", "*");
+        let _ = std::fs::remove_dir_all(&project);
+        effect
+    }
+
+    fn rule(effect: Option<&str>) -> String {
+        match effect {
+            Some(effect) => format!(r#"{{"action":"round20.policy.effectless","resource":"*","effect":"{effect}"}}"#),
+            None => r#"{"action":"round20.policy.effectless","resource":"*"}"#.to_string(),
+        }
+    }
+
+    #[test]
+    fn effectless_rule_does_not_erase_earlier_deny() {
+        // Missing effect after a deny: the deny still decides.
+        let rules = format!("{},{}", rule(Some("deny")), rule(None));
+        assert_eq!(effect_in_project("deny-effectless", &rules).as_deref(), Some("deny"));
+        // Non-string and invalid effects are equally effectless.
+        let rules = format!(
+            "{},{{\"action\":\"round20.policy.effectless\",\"resource\":\"*\",\"effect\":42}}",
+            rule(Some("deny"))
+        );
+        assert_eq!(effect_in_project("deny-nonstr", &rules).as_deref(), Some("deny"));
+        let rules = format!("{},{}", rule(Some("deny")), rule(Some("bogus")));
+        assert_eq!(effect_in_project("deny-bogus", &rules).as_deref(), Some("deny"));
+    }
+
+    #[test]
+    fn valid_effect_after_effectless_and_deny_then_allow() {
+        // Effectless first, then deny: the deny decides.
+        let rules = format!("{},{}", rule(None), rule(Some("deny")));
+        assert_eq!(effect_in_project("effectless-deny", &rules).as_deref(), Some("deny"));
+        // Last valid rule wins: deny then allow → allow.
+        let rules = format!("{},{}", rule(Some("deny")), rule(Some("allow")));
+        assert_eq!(effect_in_project("deny-allow", &rules).as_deref(), Some("allow"));
+        // Effectless alone never decides.
+        assert_eq!(effect_in_project("effectless-only", &rule(None)), None);
+    }
 }
 
 fn integration_policy_denied(directory: &str, integration_id: &str) -> Option<axum::response::Response> {
@@ -4808,10 +4868,10 @@ fn openrouter_video_model(model_id: &str) -> crate::types::ModelInfo {
         family: None,
         name: model_id.to_owned(),
         package: None,
-        settings: json!({}),
-        headers: BTreeMap::new(),
-        capabilities: json!({}),
-        variants: Vec::new(),
+        settings: json!({}).into(),
+        headers: BTreeMap::new().into(),
+        capabilities: json!({}).into(),
+        variants: Vec::new().into(),
         cost: None,
         limit: None,
         enabled: true,
@@ -13495,10 +13555,10 @@ mod video_generation_tests {
             family: None,
             name: "Gemini Omni".into(),
             package: None,
-            settings: json!({"baseURL": base_url}),
-            headers: BTreeMap::new(),
-            capabilities: json!({}),
-            variants: Vec::new(),
+            settings: json!({"baseURL": base_url}).into(),
+            headers: BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: Vec::new().into(),
             cost: None,
             limit: None,
             enabled: true,

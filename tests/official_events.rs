@@ -69,7 +69,7 @@
 //! 13.0s/15.3s/31.1s vs the 20 MB + 5200 baseline's 38.2s/41.0s/45.0s).
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,7 +119,16 @@ fn start_server() -> Server {
 /// (no-key expectations hold even when the parent env carries secrets), so
 /// only explicitly live `#[ignore]`d tests opt a key in.
 fn start_server_with_passthrough(passthrough: &[&str]) -> Server {
-    start_server_inner(None, passthrough)
+    start_server_inner(None, passthrough, &[])
+}
+
+/// Hermetic provider-mock variant: `overrides` are set verbatim on the
+/// child (after the strips/passthrough below), e.g. a dummy
+/// `OPENROUTER_API_KEY` plus `OPENROUTER_BASE_URL` pointing at an
+/// in-test mock server. Unlike passthrough this never reads the parent
+/// env, so the test stays green with no real key present.
+fn start_server_with_env(overrides: &[(&str, &str)]) -> Server {
+    start_server_inner(None, &[], overrides)
 }
 
 /// Round 15 served-dir config variant: writes `opencode_json` as
@@ -128,10 +137,10 @@ fn start_server_with_passthrough(passthrough: &[&str]) -> Server {
 /// follow the session location's anchored config chain) see it. Mirrors
 /// `spawn_with_config` in tests/official_session2.rs.
 fn start_server_with_config(opencode_json: Option<&str>) -> Server {
-    start_server_inner(opencode_json, &[])
+    start_server_inner(opencode_json, &[], &[])
 }
 
-fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str]) -> Server {
+fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str], env_overrides: &[(&str, &str)]) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-events-{suffix}"));
@@ -159,6 +168,10 @@ fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str]) -> Serv
         // parent test process env (`Command` inherits by default, but
         // `env_remove` guarantees the child never sees either key).
         .env_remove("OPENCODE_GO_API_KEY")
+        // Deterministic provider routing: a stray parent
+        // OPENROUTER_BASE_URL must not redirect key-stripped calls;
+        // hermetic mock tests re-add it via env_overrides below.
+        .env_remove("OPENROUTER_BASE_URL")
         // `experimental_media_blob` honors this env override above on-disk
         // config (`src/config.rs`); strip it so served-dir config fixtures
         // decide the flag deterministically (a listed passthrough could
@@ -172,6 +185,10 @@ fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str]) -> Serv
                 cmd.env(key, value);
             }
         }
+    }
+    // Explicit hermetic overrides last (win over strips/passthrough).
+    for (key, value) in env_overrides {
+        cmd.env(key, value);
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let child = cmd.spawn().expect("spawn opencode-rust binary");
@@ -2024,24 +2041,122 @@ fn video_unknown_job_404_video_not_found() {
     assert_eq!(malformed.status, 400, "malformed video id body: {}", malformed.body);
 }
 
+/// In-test OpenRouter video mock (concept mirrors `FakeVideoServer` in
+/// `src/routes_misc.rs` tests, Completed case): `POST /videos` ->
+/// `{id, polling_url}`, `GET /poll` -> completed +
+/// `unsigned_urls[0]`, `GET /content` -> the 20-byte fixture bytes.
+/// Serves exactly the 3 requests of one completed job, or stops at a
+/// 20s deadline so a wedged run cannot hang the suite.
+struct FakeVideoServer {
+    base_url: String,
+    requests: std::sync::Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeVideoServer {
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+}
+
+fn spawn_fake_video_server() -> FakeVideoServer {
+    const FIXTURE: &[u8] = b"0123456789abcdefghij";
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake video server");
+    listener.set_nonblocking(true).expect("nonblocking fake video server");
+    let port = listener.local_addr().expect("fake video server addr").port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let captured = std::sync::Arc::clone(&requests);
+    let base_for_thread = base_url.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut served = 0;
+        while served < 3 && Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => return,
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Some((header_end, sep_len)) = find_header_end(&request) {
+                    let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+                    let len: usize = header_value(&head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    if request.len() >= header_end + sep_len + len {
+                        break;
+                    }
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let first = text.lines().next().unwrap_or("").to_owned();
+            captured.lock().unwrap_or_else(|err| err.into_inner()).push(text);
+            let (status_line, content_type, body) = if first.starts_with("POST /videos") {
+                (
+                    "HTTP/1.1 200 OK",
+                    "application/json",
+                    format!("{{\"id\":\"or_job_1\",\"polling_url\":\"{base_for_thread}/poll\",\"status\":\"pending\"}}").into_bytes(),
+                )
+            } else if first.starts_with("GET /poll") {
+                (
+                    "HTTP/1.1 200 OK",
+                    "application/json",
+                    format!("{{\"id\":\"or_job_1\",\"status\":\"completed\",\"unsigned_urls\":[\"{base_for_thread}/content\"]}}")
+                        .into_bytes(),
+                )
+            } else if first.starts_with("GET /content") {
+                ("HTTP/1.1 200 OK", "video/mp4", FIXTURE.to_vec())
+            } else {
+                ("HTTP/1.1 404 Not Found", "text/plain", b"not found".to_vec())
+            };
+            let response = format!(
+                "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+            served += 1;
+        }
+    });
+    FakeVideoServer { base_url, requests }
+}
+
 /// Upstream `video-generate.test.ts` (condensed): background job
 /// lifecycle, blob Range/ETag serving, unknown video 404.
 ///
-/// Round 13 rewrite: the blob Range/ETag/content-type leg is now seeded
+/// Round 13 rewrite: the blob Range/ETag/content-type leg is seeded
 /// hermetically via `blob_create` (20-byte `clip.mp4` fixture, same bytes
-/// as `blob_upload_label_and_metadata_edit`) instead of depending on a
-/// generated video blob — `blob_content` Range/ETag serving is real. The
-/// lifecycle leg still needs a live/fake video provider: the upstream
-/// fake `test/video` provider does not exist in Rust (404
-/// `ModelNotFoundError`), the fallback catalog has no video model, and
-/// even with a live-catalog video model `generate_video_create`
-/// (`routes_misc.rs`) only pushes `{status:"running"}` — the job never
-/// completes and never attaches a blob. Keep `#[ignore]`; do not
-/// fake-complete the job to weaken the upstream lifecycle assertions.
+/// as `blob_upload_label_and_metadata_edit`) — `blob_content`
+/// Range/ETag serving is real.
+/// Round 20 hermetic lifecycle rewrite (flipped from `#[ignore]`; the
+/// Round-13 "job never completes" blocker is gone since the R19 video
+/// lifecycle landed in `src/routes_misc.rs` — `start_video_job` submits
+/// to OpenRouter `/videos` and spawns the poller, which downloads
+/// `unsigned_urls[0]` and stores the blob). The upstream fake
+/// `test/video` provider is mirrored by an in-test mock OpenRouter
+/// server (`spawn_fake_video_server` above: `POST /videos` ->
+/// `{id, polling_url}`, `GET /poll` -> completed + `unsigned_urls`,
+/// `GET /content` -> the same 20-byte fixture). Wiring is env-only, no
+/// `src/` change: server spawned with a dummy `OPENROUTER_API_KEY`
+/// (the credential gate in `generate_video_create` reads it via
+/// `OpenRouterProvider::from_env`, `openrouter_provider_for`) and
+/// `OPENROUTER_BASE_URL`=<mock base> (honored over the model's
+/// configured base URL); `resolve_video_model` auto-accepts any
+/// `openrouter` slug, so `openrouter/test/video` resolves without a
+/// catalogued video model. Poll deadline below is sized for the
+/// server's 2s `VIDEO_POLL_INTERVAL`.
 #[test]
-#[ignore = "needs-live-provider: video job lifecycle absent (create never completes/attaches blob; no fake test provider); blob Range leg seeded via blob_create"]
 fn video_generate_lifecycle_and_blob_range() {
-    let server = start_server();
+    let mock = spawn_fake_video_server();
+    let server = start_server_with_env(&[("OPENROUTER_BASE_URL", mock.base_url.as_str()), ("OPENROUTER_API_KEY", "test-key")]);
     let session_id = create_session(server.port);
 
     // Blob leg, seeded via blob_create: 20-byte mp4-claimed fixture ->
@@ -2086,23 +2201,28 @@ fn video_generate_lifecycle_and_blob_range() {
     );
     assert_eq!(seeded_slice.body, "2345", "seeded range slice bytes");
 
-    // Lifecycle leg (upstream-faithful; blocked as documented above).
+    // Lifecycle leg against the mock provider (upstream fake
+    // `test/video` shape, served by the mock OpenRouter endpoints).
     let started = post_json(
         server.port,
         "/api/experimental/generate/video",
-        r#"{"model":{"providerID":"test","id":"video"},"prompt":"a cat"}"#,
+        r#"{"model":{"providerID":"openrouter","id":"test/video"},"prompt":"a cat"}"#,
     );
     assert_eq!(started.status, 200, "video start body: {}", started.body);
     let job_id = field_str(&started.body, "\"id\":\"");
     assert!(job_id.starts_with("video_"), "job id prefix video_, got {job_id}");
     assert_contains(&started.body, "\"status\":\"running\"", "job starts running");
 
+    // Server poll interval is 2s; 100 x 200ms = 20s deadline.
     let job_path = format!("/api/experimental/generate/video/{job_id}");
     let mut completed_body = String::new();
-    for _ in 0..50 {
+    for _ in 0..100 {
         let resp = http_request(server.port, "GET", &job_path, None);
         completed_body = resp.body;
-        if completed_body.contains("\"completed\"") {
+        if completed_body.contains("\"status\":\"failed\"") {
+            panic!("video job failed instead of completing: {completed_body}");
+        }
+        if completed_body.contains("\"status\":\"completed\"") {
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -2118,6 +2238,7 @@ fn video_generate_lifecycle_and_blob_range() {
     let content_path = format!("/api/experimental/blob/{blob_id}/content");
     let full = http_request(server.port, "GET", &content_path, None);
     assert_eq!(full.status, 200, "blob content body: {}", full.body);
+    assert_eq!(full.body, "0123456789abcdefghij", "generated blob bytes round-trip");
     let ct = full.header("content-type").unwrap_or("");
     assert!(ct.contains("video/mp4"), "blob content-type video/mp4, got {ct:?}");
     assert_eq!(full.header("etag").unwrap_or(""), format!("\"{blob_id}\""), "blob etag");
@@ -2125,6 +2246,22 @@ fn video_generate_lifecycle_and_blob_range() {
     let slice = http_request_with_headers(server.port, "GET", &content_path, None, &[("Range", "bytes=2-5")]);
     assert_eq!(slice.status, 206, "range slice status");
     assert_contains(slice.header("content-range").unwrap_or(""), "bytes 2-5/20", "range content-range");
+    assert_eq!(slice.body, "2345", "range slice bytes");
+
+    // The mock saw exactly one submit -> poll -> download sequence,
+    // with the dummy credential and the resolved model/prompt.
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3, "mock request count: {requests:?}");
+    assert!(requests[0].starts_with("POST /videos"), "{}", requests[0]);
+    assert!(
+        requests[0].to_ascii_lowercase().contains("authorization: bearer test-key"),
+        "{}",
+        requests[0]
+    );
+    assert_contains(&requests[0], "\"model\":\"test/video\"", "mock submit model");
+    assert_contains(&requests[0], "\"prompt\":\"a cat\"", "mock submit prompt");
+    assert!(requests[1].starts_with("GET /poll"), "{}", requests[1]);
+    assert!(requests[2].starts_with("GET /content"), "{}", requests[2]);
 
     let unknown = format!("/api/experimental/generate/video/video_{}{}", "0".repeat(12), "A".repeat(14));
     let missing = http_request(server.port, "GET", &unknown, None);
@@ -2563,4 +2700,298 @@ fn voice_session_transports_and_errors() {
         r#"{"model":"unavailable","transport":{"type":"websocket"}}"#,
     );
     assert_eq!(unavailable.status, 503, "voice unavailable body: {}", unavailable.body);
+}
+
+// ================= Round 20 SSE parity (handlers/event.ts + event-feed.ts) =================
+
+/// Round 20 helper: `connect_sse` with a `Last-Event-ID` request header
+/// (the header a browser EventSource resends on reconnect). Pure
+/// addition mirroring `connect_sse`'s handshake; existing helper and
+/// assertions untouched.
+fn connect_sse_with_last_event_id(port: u16, path: &str, last_event_id: &str) -> SseConn {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("connect SSE");
+    stream.set_read_timeout(Some(Duration::from_millis(100))).expect("set read timeout");
+    stream.set_write_timeout(Some(Duration::from_secs(5))).expect("set write timeout");
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: text/event-stream\r\nLast-Event-ID: {last_event_id}\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("send SSE request");
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (header_end, sep_len) = loop {
+        if let Some(found) = find_header_end(&raw) {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for SSE headers for {path}");
+        match stream.read(&mut buf) {
+            Ok(0) => panic!("SSE connection closed before headers for {path}"),
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(err) => panic!("SSE header read failed: {err}"),
+        }
+    };
+    let headers_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut lines = headers_text.lines();
+    let status_line = lines.next().unwrap_or_default();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("malformed SSE status line: {status_line:?}"));
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .collect();
+    SseConn {
+        stream,
+        chunk_raw: raw[header_end + sep_len..].to_vec(),
+        decoded: Vec::new(),
+        frame_pos: 0,
+        status,
+        headers,
+    }
+}
+
+/// Round 20. Upstream `handlers/event.ts`: response headers are exactly
+/// `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`,
+/// `X-Content-Type-Options: nosniff` over `text/event-stream`, and the
+/// heartbeat is a `: heartbeat` SSE comment every 15s
+/// (`Stream.tick("15 seconds")`), merged into the stream. Probing the
+/// old binary showed axum defaults instead: `no-cache` only, no
+/// accel/nosniff headers, and an empty `:` comment at 15s.
+#[test]
+fn event_sse_headers_and_heartbeat_match_upstream() {
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event");
+    assert_eq!(conn.status, 200, "GET /api/event status");
+    let cc = conn.header("cache-control").unwrap_or("");
+    assert!(
+        cc.contains("no-cache") && cc.contains("no-transform"),
+        "cache-control must be `no-cache, no-transform`, got {cc:?}"
+    );
+    assert_eq!(conn.header("x-accel-buffering"), Some("no"), "x-accel-buffering header");
+    assert_eq!(
+        conn.header("x-content-type-options"),
+        Some("nosniff"),
+        "x-content-type-options header"
+    );
+
+    let seed = conn.read_frame(Duration::from_secs(3));
+    assert_contains(&seed, "\"type\":\"server.connected\"", "seed frame before heartbeat");
+
+    // Idle stream: the next frame must be the 15s `: heartbeat` comment.
+    let started = Instant::now();
+    let frame = conn
+        .try_read_frame(Duration::from_secs(20))
+        .expect("heartbeat comment frame within 20s");
+    let elapsed = started.elapsed();
+    assert_eq!(frame.trim(), ": heartbeat", "keepalive frame text (upstream `: heartbeat\\n\\n`)");
+    assert!(
+        elapsed >= Duration::from_secs(13) && elapsed <= Duration::from_secs(20),
+        "heartbeat cadence ~15s, got {elapsed:?}"
+    );
+}
+
+/// Round 20. Upstream `Event.ID.create()` is `evt_` + `ascending()`
+/// (`packages/schema/src/identifier.ts`): 12 lowercase hex chars encoding
+/// `timestamp_ms * 0x1000 + per-ms counter`, then 14 chars from
+/// `[0-9A-Za-z]` — 30 chars total, strictly lexicographically increasing
+/// in creation order. Frames carry no SSE `id:`/`event:` line (upstream
+/// `EventFeed.frame` emits only `data: {json}\n\n`). The old binary
+/// emitted 52-char all-hex ids (nanotime + counter).
+#[test]
+fn event_ids_match_upstream_ascending_format_and_order() {
+    fn check_id(id: &str) {
+        assert_eq!(id.len(), 30, "evt_ + 26 chars: {id}");
+        assert!(id.starts_with("evt_"), "evt_ prefix: {id}");
+        let hex = &id[4..16];
+        assert!(
+            hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "first 12 suffix chars are lowercase hex: {id}"
+        );
+        let suffix = &id[16..];
+        assert_eq!(suffix.len(), 14, "14-char random suffix: {id}");
+        assert!(suffix.chars().all(|c| c.is_ascii_alphanumeric()), "suffix is [0-9A-Za-z]: {id}");
+    }
+
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event");
+    let seed = conn.read_frame(Duration::from_secs(3));
+    assert!(seed.starts_with("data: "), "frame is a bare data: line, got: {seed}");
+    assert!(
+        !seed.contains("\nid:") && !seed.contains("\nevent:"),
+        "no SSE id:/event: lines: {seed}"
+    );
+    // Envelope id via the `evt_` marker: `data` payloads may carry
+    // their own nested `"id"` (e.g. session info) earlier in the frame.
+    let mut ids = vec![format!("evt_{}", field_str(&seed, "\"id\":\"evt_"))];
+    check_id(&ids[0]);
+
+    for _ in 0..2 {
+        let _ = create_session(server.port);
+        let mut frame = conn.read_frame(Duration::from_secs(5));
+        while !frame.contains("\"type\":\"session.created\"") {
+            frame = conn.read_frame(Duration::from_secs(5));
+        }
+        let id = format!("evt_{}", field_str(&frame, "\"id\":\"evt_"));
+        check_id(&id);
+        ids.push(id);
+    }
+    assert!(
+        ids.windows(2).all(|w| w[0] < w[1]),
+        "event ids strictly increase in creation order: {ids:?}"
+    );
+}
+
+/// Round 20. Upstream query schema (`protocol/src/groups/event.ts`):
+/// `types` is `ArrayEnsure<Union<102 ServerDefinitions literals, rpc.*>>`;
+/// values outside that set fail decode with 400 before subscribe
+/// (including `server.connected`, which is sent but never requestable,
+/// and the extension-only `experimental.space.*` types). The old binary
+/// accepted every value as a (never-matching) filter.
+#[test]
+fn event_types_outside_schema_400_and_rpc_accepted() {
+    let server = start_server();
+    for path in [
+        "/api/event?types=bogus.type",
+        "/api/event?types=server.connected",
+        "/api/event?types=experimental.space.updated",
+        "/api/event?types=session.created&types=bogus.type",
+        "/api/event?types=Session.Created",
+    ] {
+        let resp = http_request(server.port, "GET", path, None);
+        assert_eq!(resp.status, 400, "{path} must be 400, body: {}", resp.body);
+        assert_contains(&resp.body, "\"_tag\":\"InvalidRequestError\"", "400 error tag for {path}");
+    }
+    let bogus = http_request(server.port, "GET", "/api/event?types=bogus.type", None);
+    assert_contains(&bogus.body, "bogus.type", "400 message names the invalid value");
+
+    // `rpc.*` pattern values and repeated valid literals subscribe fine.
+    let mut rpc = connect_sse(server.port, "/api/event?types=rpc.custom");
+    assert_eq!(rpc.status, 200, "rpc.* types accepted");
+    let seed = rpc.read_frame(Duration::from_secs(3));
+    assert_contains(&seed, "\"type\":\"server.connected\"", "rpc-filtered stream still gets seed");
+    let mut multi = connect_sse(server.port, "/api/event?types=session.created&types=credential.switched");
+    assert_eq!(multi.status, 200, "repeated valid types accepted");
+    let seed = multi.read_frame(Duration::from_secs(3));
+    assert_contains(&seed, "\"type\":\"server.connected\"", "multi-filtered stream still gets seed");
+}
+
+/// Round 20. Upstream `EventFeed.publish` drops non-public events
+/// (`!isOpenCodeEvent(event)`, `event-feed.ts:73`) before delivery:
+/// only `server.connected`, ServerDefinitions types, and `rpc.*` reach
+/// subscribers. Local-only bus types (`session.updated` from PATCH,
+/// `session.compaction`) have no upstream V2 definition and must not
+/// leak onto the wire — while public events on the same stream still
+/// arrive (the stream itself stays open).
+#[test]
+fn event_non_public_bus_types_not_delivered() {
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event");
+    let _seed = conn.read_frame(Duration::from_secs(3));
+    let session_id = create_session(server.port);
+    let mut frame = conn.read_frame(Duration::from_secs(5));
+    while !frame.contains("\"type\":\"session.created\"") {
+        frame = conn.read_frame(Duration::from_secs(5));
+    }
+
+    // PATCH publishes the local-only `session.updated` bus event.
+    let patch = http_request(
+        server.port,
+        "PATCH",
+        &format!("/api/session/{session_id}"),
+        Some("{\"title\":\"Round20\"}"),
+    );
+    assert_eq!(patch.status, 204, "PATCH session body: {}", patch.body);
+    let deadline = Instant::now() + Duration::from_millis(700);
+    let mut seen = String::new();
+    while Instant::now() < deadline {
+        if let Some(f) = conn.try_read_frame(Duration::from_millis(100)) {
+            seen.push_str(&f);
+            seen.push('\n');
+        }
+    }
+    assert!(
+        !seen.contains("\"type\":\"session.updated\""),
+        "non-public session.updated must not reach SSE subscribers; frames: {seen}"
+    );
+
+    // Stream still alive: a public sentinel arrives.
+    let resp = post_json(
+        server.port,
+        "/api/credential",
+        r#"{"integrationID":"round20-gate","value":"sk-s","activate":true}"#,
+    );
+    assert_eq!(resp.status, 200, "gate sentinel credential body: {}", resp.body);
+    let frame = conn.read_frame(Duration::from_secs(5));
+    assert!(
+        frame.contains("\"type\":\"credential.switched\""),
+        "public credential.switched still delivered after gated event: {frame}"
+    );
+}
+
+/// Round 20. The upstream contract is volatile ("events during
+/// disconnection are missed", protocol `event.subscribe` description):
+/// there is no `Last-Event-ID` resume — frames carry no SSE `id:` field
+/// for a client to resume from, the handler ignores the header, and a
+/// reconnect starts fresh with a new `server.connected` seed + stream
+/// id. Events published while disconnected are not replayed.
+#[test]
+fn event_reconnect_with_last_event_id_gets_no_replay() {
+    let server = start_server();
+    let mut first = connect_sse(server.port, "/api/event");
+    let seed1 = first.read_frame(Duration::from_secs(3));
+    let last_id = field_str(&seed1, "\"id\":\"");
+    let stream1 = field_str(&seed1, "\"stream\":\"");
+    drop(first);
+
+    // Published while disconnected: missed by contract, never replayed.
+    let missed_session = create_session(server.port);
+
+    let mut second = connect_sse_with_last_event_id(server.port, "/api/event", &last_id);
+    assert_eq!(second.status, 200, "reconnect status");
+    let seed2 = second.read_frame(Duration::from_secs(3));
+    assert_contains(&seed2, "\"type\":\"server.connected\"", "reconnect starts with a fresh seed");
+    let stream2 = field_str(&seed2, "\"stream\":\"");
+    assert_ne!(stream2, stream1, "reconnect gets a fresh stream id");
+    assert_ne!(field_str(&seed2, "\"id\":\""), last_id, "reconnect seed has a fresh event id");
+
+    assert!(
+        second.try_read_frame(Duration::from_millis(600)).is_none(),
+        "no replay of events missed during disconnection (incl. session {missed_session})"
+    );
+
+    // Live events flow normally on the reconnected stream.
+    let live_session = create_session(server.port);
+    let mut frame = second.read_frame(Duration::from_secs(5));
+    while !frame.contains("\"type\":\"session.created\"") {
+        frame = second.read_frame(Duration::from_secs(5));
+    }
+    assert_contains(&frame, &format!("\"sessionID\":\"{live_session}\""), "live event after reconnect");
+}
+
+/// Round 20. Upstream's query schema has only `types`: events are
+/// streamed "across all server locations", and there is no
+/// directory/session filtering parameter. Unknown params (including a
+/// bogus `directory`/`sessionID`) are ignored rather than filtering
+/// the stream.
+#[test]
+fn event_ignores_directory_and_session_query_params() {
+    let server = start_server();
+    let mut conn = connect_sse(server.port, "/api/event?directory=/nonexistent-probe-dir&sessionID=ses_bogus");
+    assert_eq!(conn.status, 200, "unknown query params do not reject");
+    let seed = conn.read_frame(Duration::from_secs(3));
+    assert_contains(&seed, "\"type\":\"server.connected\"", "seed with ignored params");
+
+    let session_id = create_session(server.port);
+    let mut frame = conn.read_frame(Duration::from_secs(5));
+    while !frame.contains("\"type\":\"session.created\"") {
+        frame = conn.read_frame(Duration::from_secs(5));
+    }
+    assert_contains(
+        &frame,
+        &format!("\"sessionID\":\"{session_id}\""),
+        "event in another directory/session still delivered (params ignored)",
+    );
 }

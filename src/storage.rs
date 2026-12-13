@@ -1208,11 +1208,42 @@ impl Db {
         Ok(())
     }
 
-    pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
+    /// Set one inbox item's `delivery` in place (pending rows only in
+    /// practice: consumed rows are invisible to `list_inbox` either way).
+    /// Unknown ids are a no-op.
+    pub fn set_inbox_delivery(&self, id: &str, delivery: &str) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
-        c.execute("DELETE FROM sessions WHERE id=?1", [id])?;
-        c.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
-        c.execute("DELETE FROM inbox_items WHERE session_id=?1", [id])?;
+        c.execute(
+            "UPDATE inbox_items SET delivery = ?1 WHERE id = ?2",
+            rusqlite::params![delivery, id],
+        )?;
+        Ok(())
+    }
+
+    /// Delete every inbox item for `session_id` (pending and consumed).
+    pub fn delete_inbox_for_session(&self, session_id: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("DELETE FROM inbox_items WHERE session_id = ?1", [session_id])?;
+        Ok(())
+    }
+
+    /// Delete a session and its dependent rows in one transaction, so a
+    /// failure (or crash) mid-cascade leaves either all rows or none.
+    /// No foreign keys are declared anywhere in this schema (and
+    /// `PRAGMA foreign_keys` is never enabled), so this manual cascade is
+    /// the only cleanup: sessions, messages, inbox items, blob refs and
+    /// events for the session. Content-addressed `blobs` rows are
+    /// deliberately retained — they may be shared with other sessions,
+    /// and refcount-based release is a separate concern.
+    pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        tx.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
+        tx.execute("DELETE FROM inbox_items WHERE session_id=?1", [id])?;
+        tx.execute("DELETE FROM blob_refs WHERE session_id=?1", [id])?;
+        tx.execute("DELETE FROM events WHERE session_id=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2713,9 +2744,59 @@ mod tests {
         assert!(db.list_inbox("ses_1").unwrap().is_empty());
         assert_eq!(db.list_inbox("ses_2").unwrap().len(), 1);
 
+        // Delivery patch updates the stored row in place; unknown ids
+        // are a no-op. Per-session delete clears only that session.
+        db.insert_inbox(&serde_json::json!({
+            "id": "inbox_patch", "sessionID": "ses_1", "type": "user",
+            "payload": {"text": "patch me"}, "delivery": "queue", "time": {"created": 300},
+        }))
+        .unwrap();
+        db.set_inbox_delivery("inbox_patch", "steer").unwrap();
+        db.set_inbox_delivery("inbox_missing", "steer").unwrap();
+        let listed = db.list_inbox("ses_1").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["delivery"], "steer");
+        db.delete_inbox_for_session("ses_1").unwrap();
+        assert!(db.list_inbox("ses_1").unwrap().is_empty());
+        assert_eq!(db.list_inbox("ses_2").unwrap().len(), 1);
+
         // `id` and `sessionID` are required.
         assert!(db.insert_inbox(&serde_json::json!({"sessionID": "ses_1"})).is_err());
         assert!(db.insert_inbox(&serde_json::json!({"id": "inbox_x"})).is_err());
+    }
+
+    #[test]
+    fn delete_session_cascades_dependents() {
+        let db = Db::in_memory().unwrap();
+        db.upsert_session(&sample_session("ses_1", 100)).unwrap();
+        db.upsert_session(&sample_session("ses_2", 200)).unwrap();
+        for (ses, msg) in [("ses_1", "msg_1"), ("ses_2", "msg_2")] {
+            db.insert_message(ses, &serde_json::json!({"id": msg, "text": "hi", "time": {"created": 1}}))
+                .unwrap();
+            db.insert_inbox(&serde_json::json!({
+                "id": format!("inbox_{ses}"), "sessionID": ses, "type": "user",
+                "payload": {"text": "pending"}, "delivery": "steer", "time": {"created": 1},
+            }))
+            .unwrap();
+            db.insert_event(Some(ses), "session.created", &serde_json::json!({"a": 1})).unwrap();
+            db.add_ref("blob_shared", ses, msg).unwrap();
+        }
+
+        db.delete_session("ses_1").unwrap();
+
+        // Session row and every dependent row for ses_1 are gone...
+        assert!(db.get_session("ses_1").unwrap().is_none());
+        assert!(db.list_messages("ses_1").unwrap().is_empty());
+        assert!(db.list_inbox("ses_1").unwrap().is_empty());
+        assert!(db.list_events_for_session("ses_1", 10).unwrap().is_empty());
+        let refs = db.refs_for_blob("blob_shared").unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["sessionID"], "ses_2");
+        // ...while ses_2 is untouched.
+        assert!(db.get_session("ses_2").unwrap().is_some());
+        assert_eq!(db.list_messages("ses_2").unwrap().len(), 1);
+        assert_eq!(db.list_inbox("ses_2").unwrap().len(), 1);
+        assert_eq!(db.list_events_for_session("ses_2", 10).unwrap().len(), 1);
     }
 
     #[test]

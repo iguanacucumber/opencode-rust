@@ -172,6 +172,164 @@ pub fn validate_event_type_values(types: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Event types a `GET /api/event` subscriber may request via `?types=`:
+/// the 102 `ServerDefinitions` literals of upstream's query schema
+/// (`packages/protocol/src/groups/event.ts`, snapshot enum in
+/// `docs/spec/openapi.json` `paths./api/event.parameters[0]`), plus the
+/// `rpc.*` pattern alternative handled by [`is_subscribe_event_type`].
+/// `server.connected` is deliberately absent (always sent, never
+/// requestable) and the `experimental.space.*` extension types are
+/// absent too (extension frames bypass the filter; they are not
+/// queryable). Source snapshot: upstream v2.5.1 shim checkout.
+pub const SUBSCRIBE_EVENT_TYPES: &[&str] = &[
+    "location.shutdown",
+    "models-dev.refreshed",
+    "credential.updated",
+    "credential.switched",
+    "integration.updated",
+    "provider.updated",
+    "model.updated",
+    "agent.updated",
+    "session.created",
+    "session.agent.selected",
+    "session.model.selected",
+    "session.moved",
+    "session.renamed",
+    "session.metadata.updated",
+    "session.permissions",
+    "session.viewed",
+    "session.archived",
+    "session.unarchived",
+    "session.usage.updated",
+    "session.deleted",
+    "session.forked",
+    "session.inbox.delivered",
+    "session.inbox.enqueued",
+    "session.inbox.cancelled",
+    "session.inbox.delivery.changed",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
+    "session.instructions.updated",
+    "session.synthetic",
+    "session.skill.activated",
+    "session.shell.started",
+    "session.shell.ended",
+    "session.step.started",
+    "session.step.first-token",
+    "session.step.streamed",
+    "session.step.ended",
+    "session.step.failed",
+    "session.text.started",
+    "session.text.delta",
+    "session.text.ended",
+    "session.reasoning.started",
+    "session.reasoning.delta",
+    "session.reasoning.ended",
+    "session.tool.input.started",
+    "session.tool.input.delta",
+    "session.tool.input.ended",
+    "session.tool.called",
+    "session.tool.durable",
+    "session.tool.progress",
+    "session.tool.success",
+    "session.tool.failed",
+    "session.retry.scheduled",
+    "session.compaction.started",
+    "session.compaction.delta",
+    "session.compaction.ended",
+    "session.compaction.failed",
+    "session.revert.staged",
+    "session.revert.cleared",
+    "session.revert.committed",
+    "filesystem.changed",
+    "reference.updated",
+    "permission.asked",
+    "permission.replied",
+    "plugin.updated",
+    "project.updated",
+    "worktree.updated",
+    "worktree.resolved",
+    "command.updated",
+    "config.updated",
+    "skill.updated",
+    "pty.created",
+    "pty.updated",
+    "pty.exited",
+    "pty.deleted",
+    "persistent-pty.added",
+    "persistent-pty.removed",
+    "persistent-pty.updated",
+    "shell.created",
+    "shell.exited",
+    "shell.deleted",
+    "experimental.job.updated",
+    "form.created",
+    "form.replied",
+    "form.cancelled",
+    "websearch.updated",
+    "experimental.push.updated",
+    "artifact.updated",
+    "env_secret.updated",
+    "session.status",
+    "session.idle",
+    "tui.prompt.append",
+    "tui.command.execute",
+    "tui.toast.show",
+    "tui.session.select",
+    "installation.updated",
+    "installation.update-available",
+    "vcs.branch.updated",
+    "mcp.status.changed",
+    "mcp.resources.changed",
+    "experimental.mcp.event",
+];
+
+/// Whether `ty` is a valid `?types=` value upstream: one of the 102
+/// [`SUBSCRIBE_EVENT_TYPES`] literals, or matching the query schema's
+/// `rpc.*` alternative (pattern `^rpc\.[\s\S]*?$` — any suffix,
+/// including empty). Exact and case-sensitive, like the schema.
+#[must_use]
+pub fn is_subscribe_event_type(ty: &str) -> bool {
+    SUBSCRIBE_EVENT_TYPES.contains(&ty) || ty.starts_with("rpc.")
+}
+
+/// Schema-level validation of parsed `?types=` values, mirroring
+/// upstream's Effect query decode (`protocol/src/groups/event.ts`
+/// `query()` schema): a value outside the 102 literals + `rpc.*`
+/// fails request decoding with a `400` before the handler subscribes.
+/// The handler maps the `Err` message to its `400 InvalidRequestError`
+/// body. Complements (does not replace) the structural hygiene of
+/// [`validate_event_type_values`]; an empty slice is `Ok` (unfiltered).
+pub fn validate_subscribe_event_types(types: &[String]) -> Result<(), String> {
+    for ty in types {
+        if !is_subscribe_event_type(ty) {
+            return Err(format!("invalid event type {ty:?} in \"types\" query parameter"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a bus `event` is public — deliverable on `GET /api/event`:
+/// upstream `EventFeed.publish` forwards only `isOpenCodeEvent(event)`
+/// (`event-feed.ts:73`; `protocol/src/groups/event.ts`:
+/// `server.connected`, a `ServerDefinitions` type, or `rpc.*`) and
+/// drops everything else before queueing. Local-only bus types with
+/// no upstream V2 definition (e.g. `session.updated`,
+/// `session.compaction`) therefore never reach SSE subscribers, and
+/// `experimental.space.*` frames are not public on this channel either
+/// (they travel only as per-stream extension frames, bypassing this
+/// gate in the handler). Missing/non-string top-level `type` and
+/// non-objects are not public.
+#[must_use]
+pub fn is_public_event(event: &Value) -> bool {
+    event
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|ty| ty == "server.connected" || is_subscribe_event_type(ty))
+}
+
 /// Whether an event of `event_type` passes a `types` filter.
 ///
 /// Mirrors upstream `EventFeed.subscribe` + publish
@@ -294,11 +452,70 @@ pub fn stream_id() -> String {
     out
 }
 
-/// Fresh `Event.ID`: `evt_` prefix plus time/counter suffix.
+/// `(last_timestamp_ms, counter)` behind [`event_id`]; see there.
+static EVENT_ID_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// 14-char random suffix alphabet of upstream's `ascending()`
+/// (`packages/schema/src/identifier.ts`): digits, upper-case, lower-case.
+const EVENT_ID_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Random 14-char suffix for [`event_id`], upstream-style: one random
+/// byte per character, mapped with `byte % 62` (`crypto.getRandomValues`
+/// upstream; `/dev/urandom` here, splitmix64 fallback like [`stream_id`]).
+fn event_id_random_suffix() -> String {
+    use std::io::Read as _;
+
+    let mut bytes = [0u8; 14];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let ctr = EVENT_CTR.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let mut state = nanos ^ u64::from(std::process::id()).rotate_left(32) ^ ctr.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for chunk in bytes.chunks_mut(8) {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+    }
+    bytes.iter().map(|b| EVENT_ID_ALPHABET[usize::from(b % 62)] as char).collect()
+}
+
+/// Fresh `Event.ID`, upstream's ascending format
+/// (`packages/schema/src/identifier.ts` `ascending()`, used by
+/// `Event.ID.create` in `packages/schema/src/event.ts`):
+/// `evt_` + 12 lowercase hex digits + 14 alphanumeric chars (26 chars
+/// after the prefix). The hex is the low 48 bits of
+/// `timestamp_ms * 0x1000 + counter`, where the counter resets to 1 when
+/// the millisecond advances and increments within a millisecond — so
+/// IDs are strictly lexicographically increasing in creation order
+/// (modulo upstream's own 48-bit wrap, replicated verbatim). One
+/// deliberate deviation: on a backwards clock step the last timestamp
+/// is kept (counter keeps incrementing) instead of upstream's reset,
+/// preserving monotonicity across NTP adjustments.
 fn event_id() -> String {
-    let ctr = EVENT_CTR.fetch_add(1, Ordering::Relaxed);
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    format!("evt_{stamp:032x}{ctr:016x}")
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let value = {
+        let mut state = EVENT_ID_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if now_ms > state.0 {
+            state.0 = now_ms;
+            state.1 = 1;
+        } else {
+            state.1 += 1;
+        }
+        state.0.wrapping_mul(0x1000).wrapping_add(state.1)
+    };
+    format!("evt_{:012x}{}", value & 0xFFFF_FFFF_FFFF, event_id_random_suffix())
 }
 
 /// Milliseconds since the Unix epoch, as a JSON number (`created`).
@@ -1063,6 +1280,99 @@ mod tests {
             assert_eq!(sorted_keys(&ev["data"]), ["sessionID"], "{ty}");
             assert_eq!(ev["data"]["sessionID"], "ses_1", "{ty}");
         }
+    }
+
+    #[test]
+    fn event_id_matches_upstream_ascending_format_and_is_monotonic() {
+        // Upstream `ascending()` (identifier.ts): `evt_` + 12 hex
+        // (timestamp_ms * 0x1000 + per-ms counter, low 48 bits) + 14
+        // chars from [0-9A-Za-z] — 30 chars total, strictly increasing
+        // in creation order.
+        let bus = EventBus::new();
+        let ids: Vec<String> = (0..200)
+            .map(|_| {
+                bus.envelope("session.created", None, Value::Null)["id"]
+                    .as_str()
+                    .expect("id string")
+                    .to_string()
+            })
+            .collect();
+        for id in &ids {
+            assert_eq!(id.len(), 30, "evt_ + 26 chars: {id}");
+            assert!(id.starts_with("evt_"), "prefix: {id}");
+            let (hex, suffix) = id[4..].split_at(12);
+            assert!(
+                hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "12 lowercase hex timestamp/counter chars: {id}"
+            );
+            assert_eq!(suffix.len(), 14, "14-char random suffix: {id}");
+            assert!(
+                suffix.chars().all(|c| c.is_ascii_alphanumeric()),
+                "suffix alphabet [0-9A-Za-z]: {id}"
+            );
+        }
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids strictly increase in creation order");
+        let unique: HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "ids unique");
+    }
+
+    #[test]
+    fn subscribe_event_types_schema_validation() {
+        // The 102-literal snapshot pick: one entry per prefix family.
+        assert_eq!(SUBSCRIBE_EVENT_TYPES.len(), 102);
+        for ty in [
+            "location.shutdown",
+            "credential.switched",
+            "session.created",
+            "session.text.delta",
+            "session.idle",
+            "experimental.mcp.event",
+        ] {
+            assert!(is_subscribe_event_type(ty), "valid literal {ty}");
+            assert_eq!(validate_subscribe_event_types(&type_values(&[ty])), Ok(()), "{ty}");
+        }
+        // `rpc.*` pattern alternative, any suffix (even empty).
+        for ty in ["rpc.custom", "rpc.", "rpc.a.b.c"] {
+            assert!(is_subscribe_event_type(ty), "valid rpc type {ty}");
+        }
+        assert_eq!(validate_subscribe_event_types(&type_values(&["rpc.custom"])), Ok(()));
+        // Empty filter is unfiltered, not an error.
+        assert_eq!(validate_subscribe_event_types(&[]), Ok(()));
+        // Out-of-schema values fail: bogus, the unrequestable seed type,
+        // extension-only space types, case variants, empty.
+        for ty in [
+            "bogus.type",
+            "server.connected",
+            "experimental.space.updated",
+            "experimental.space.resync",
+            "Session.Created",
+            "session.updated",
+            "",
+        ] {
+            assert!(!is_subscribe_event_type(ty), "invalid {ty:?}");
+            assert!(validate_subscribe_event_types(&type_values(&[ty])).is_err(), "rejected {ty:?}");
+        }
+        // First bad value rejects the whole filter and is named.
+        let err = validate_subscribe_event_types(&type_values(&["session.created", "bogus.type"])).expect_err("bogus rejected");
+        assert!(err.contains("bogus.type"), "message names value: {err}");
+    }
+
+    #[test]
+    fn is_public_event_gates_non_upstream_bus_types() {
+        // Upstream `isOpenCodeEvent`: server.connected, ServerDefinitions, rpc.*.
+        assert!(is_public_event(&json!({"type": "session.created"})));
+        assert!(is_public_event(&json!({"type": "credential.switched"})));
+        assert!(is_public_event(&json!({"type": "server.connected"})));
+        assert!(is_public_event(&json!({"type": "rpc.plugin.event"})));
+        // Local-only / extension-only / malformed frames are dropped.
+        assert!(!is_public_event(&json!({"type": "session.updated"})));
+        assert!(!is_public_event(&json!({"type": "session.compaction"})));
+        assert!(!is_public_event(&json!({"type": "experimental.space.updated"})));
+        assert!(!is_public_event(&json!({"type": "test.internal"})));
+        assert!(!is_public_event(&json!({})));
+        assert!(!is_public_event(&json!({"type": 1})));
+        assert!(!is_public_event(&json!("session.created")));
+        assert!(!is_public_event(&Value::Null));
     }
 }
 

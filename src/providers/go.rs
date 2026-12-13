@@ -615,7 +615,7 @@ pub fn build_headers(model: &ModelInfo, session_id: &str) -> Vec<(String, String
     let mut headers = Vec::new();
     push_header(&mut headers, "User-Agent", &user_agent());
     push_header(&mut headers, "x-opencode-session", session_id);
-    for (name, value) in &model.headers {
+    for (name, value) in model.headers.iter() {
         if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-opencode-session") {
             continue;
         }
@@ -1646,10 +1646,10 @@ mod tests {
             family: None,
             name: "Muse Ember 1.1 Free".into(),
             package: None,
-            settings,
-            headers,
-            capabilities: Value::Null,
-            variants: Vec::new(),
+            settings: settings.into(),
+            headers: headers.into(),
+            capabilities: Value::Null.into(),
+            variants: Arc::from([]),
             cost: None,
             limit: None,
             enabled: true,
@@ -1819,7 +1819,7 @@ mod tests {
                 chat_path_for(model),
                 "/chat/completions",
                 "settings={} package={:?}",
-                model.settings,
+                *model.settings,
                 model.package
             );
         }
@@ -1842,7 +1842,7 @@ mod tests {
                 native_path(model),
                 "/openai/v1/chat/completions",
                 "settings={} package={:?}",
-                model.settings,
+                *model.settings,
                 model.package
             );
         }
@@ -1871,7 +1871,7 @@ mod tests {
                 native_path(model),
                 "/anthropic/v1/messages",
                 "settings={} package={:?}",
-                model.settings,
+                *model.settings,
                 model.package
             );
         }
@@ -1894,7 +1894,7 @@ mod tests {
                 native_path(model),
                 "/openai/v1/responses",
                 "settings={} package={:?}",
-                model.settings,
+                *model.settings,
                 model.package
             );
         }
@@ -1932,7 +1932,7 @@ mod tests {
                 native_path(model),
                 "/openai/v1/chat/completions",
                 "settings={} package={:?}",
-                model.settings,
+                *model.settings,
                 model.package
             );
         }

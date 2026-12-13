@@ -489,3 +489,124 @@ non-target providers) replaces the full `serde_json::Value` tree; see
 
 `/api/model` still serves 415 models; equivalence tests pin streaming
 vs value parse output.
+
+## Round 20-8 — 2026-12-13 07:04 UTC (release, HEAD `fcaf08a`)
+
+Release binary rebuilt under the shared build lock (existing binary
+was stale by mtime: built 10:58:13 +0400, HEAD `fcaf08a` committed
+11:00:31 +0400, `src/` files newer). Rebuild output was
+byte-identical to the existing binary (sha256 unchanged), so the
+measurements below describe that sha, rebuilt 11:04:36 +0400:
+
+```
+flock -w 1800 /tmp/opencode/cargo-bench.lock \
+  env CARGO_BUILD_JOBS=2 nice -n 10 cargo build --release
+# Finished release profile in 2m 45s; 10,381,688 B, sha256 (unchanged)
+```
+
+Host: AMD Ryzen 7 7840HS, 16 logical CPUs. **Load average 13–14.4
+during measurement** (parallel round-20 agents), versus
+3.81 / 1.66 / 0.69 for the round 19-6 run — absolute latencies this
+round carry heavy load noise (see Caveats). See `docs/r20-perf.md`
+for the summary.
+
+Canonical bench (`scripts/bench-release.sh --skip-build` under the
+same flock, own port `15421`, warm real user cache), two runs:
+
+```tsv
+idle_rss_kb	startup_ms	model_n	model_avg_ms	model_p95_ms	model_min_ms	model_max_ms	info_n	info_avg_ms	info_p95_ms	info_min_ms	info_max_ms	binary_size_bytes	binary_sha256	binary	port	build_jobs	skip_build
+23776	60.119	100	2.295	4.159	1.677	10.824	100	1.785	1.986	1.582	3.516	10381688	b7df703bbb994840ef159cec7a610cbe81907cf58414c4b7ab44027943d9b644	/home/user/projects/opencode-rust/target/release/opencode-rust	15421	2	1
+23716	67.852	100	2.753	3.804	2.270	5.635	100	2.733	4.011	2.130	6.783	10381688	b7df703bbb994840ef159cec7a610cbe81907cf58414c4b7ab44027943d9b644	/home/user/projects/opencode-rust/target/release/opencode-rust	15421	2	1
+```
+
+Steady-state probe (same binary, own port `15422`, throwaway DB/dir,
+`XDG_CACHE_HOME` pointed at a **temp copy** of the user cache —
+314,134 B, 415 models — so the real cache was not touched by this
+probe; tight no-sleep poll for startup, then RSS/model samples, then
+n=100 latency after settle):
+
+| Instant (from spawn) | RSS | `/api/model` |
+|---|---|---|
+| First `/api/info` 200 | 23,000 KiB | — |
+| +0.2 s sample (300.688 ms elapsed incl. 1 model req) | 24,320 KiB | 314,207 B, 415 models, 2.590 ms (single) |
+| 2,303.253 ms | 33,276 KiB | 314,207 B, 415 models |
+| 5,364.242 ms | 33,760 KiB | 314,207 B, 415 models |
+| 10,446.438 ms → 25,628.400 ms (4 samples) | 34,440 KiB (flat) | 314,207 B, 415 models (every sample) |
+| After n=100 bursts (+2 s) | 34,444 KiB | 314,207 B, 415 models, 2.275 ms (single) |
+
+- Startup (tight poll, 5 attempts): **31.653 ms** spawn → first
+  `/api/info` 200. Not directly comparable to the bench figure,
+  whose 50 ms sleep poll quantizes upward.
+- Post-settle latency, n=100 sequential curl each (same probe
+  spawn): `/api/model` **avg 2.505 ms**, p95 3.346, min 2.047,
+  max 4.356; `/api/info` **avg 2.403 ms**, p95 3.358, min 1.889,
+  max 5.038.
+
+Comparison vs the round 19-6 / post-streaming figures:
+
+| Metric | Prior recorded | Round 20-8 | Delta |
+|---|---|---|---|
+| Startup (`bench-release.sh`, 50 ms poll) | 57.346 ms | 60.119 / 67.852 ms | +2.773 ms (+4.8%) / +10.506 ms (+18.3%) — within one poll quantum + load |
+| Startup (tight poll, probe) | — | 31.653 ms | method differs, do not diff against row above |
+| Pre-refresh idle RSS (+0.2 s, bench) | 26,848 KiB | 23,776 / 23,716 KiB | −3,072 / −3,132 KiB (−11.4% / −11.7%) |
+| Steady idle RSS (post-refresh) | 32,732 KiB ("32.7 MiB"; 31.96 MiB at KiB/1024) | 34,440 KiB (33.63 MiB), flat 10.4–25.6 s | +1,708 KiB (+5.2%) |
+| `/api/model` avg, n=100 (bench) | 0.765 ms | 2.295 / 2.753 ms | ×3.00 / ×3.60 — load-confounded, see below |
+| `/api/model` avg, n=100 (post-settle probe) | 0.765 ms | 2.505 ms | ×3.27 — same caveat |
+| `/api/info` avg, n=100 (bench) | 0.561 ms | 1.785 / 2.733 ms | ×3.18 / ×4.87 — elevated equally, see below |
+| Binary size | 10,026,488 B (r19-6) | 10,381,688 B (9.9007 MiB) | +355,200 B (+3.54%) |
+| Binary sha256 | `7f5584e2…` (r19-6) | `b7df703b…` (above; identical pre/post rebuild) | — |
+| Catalog payload | 314,200 B, 415 models | 314,207 B, 415 models | +7 B, same count |
+
+Interpretation:
+
+- **Steady-state memory held.** Post-refresh RSS is flat at
+  34,440 KiB over 15 s of samples (and unchanged after the n=100
+  bursts), +5.2% versus the post-streaming-parse 32,732 KiB figure —
+  single-spawn probe under load 13+, so treat this as "held, within
+  noise" rather than a confirmed +5% regression. The streaming
+  parse win (release 109.3 → ~32–34 MiB) is intact; the pre-fix
+  ~108 MiB level does not recur.
+- **Latency deltas are not attributable to the endpoints.** Both
+  `/api/model` and the trivial `/api/info` rose ~3–5× over round
+  19-6, and the two bench runs disagree with each other by ~20%.
+  With load average 13–14.4 (16 CPUs nearly saturated by parallel
+  agents) versus 3.81 under round 19-6, host load is the parsimonious
+  explanation; no endpoint-specific regression can be claimed or
+  ruled out from this round. Re-measure on a quiet machine before
+  quoting latency either way.
+- **Startup held.** Bench-method startup (60.119 / 67.852 ms vs
+  57.346 ms) moves by less than one 50 ms poll quantum; the
+  tight-poll spawn→200 is 31.653 ms. The bind-first lazy path is
+  intact (warm cache serves the full 415-model catalog immediately;
+  payload never showed a fallback phase in this probe).
+
+Caveats:
+
+- **Machine heavily loaded** (load average above). This is the
+  dominant caveat for every latency number in this section.
+- Numbers describe binary sha256 `b7df703b…` (mtime 11:04:36 +0400,
+  byte-identical to the 10:58:13 +0400 build it replaced). The
+  worktree was dirty with parallel round-20 edits by 11:06 +0400
+  (`src/catalog.rs` / `src/tools.rs` mtimes after the binary), so
+  do not quote these figures against later trees without a rebuild.
+- Steady RSS is one probe spawn; bench RSS is two runs at the
+  pre-refresh instant only. Latencies are sequential curl
+  `time_total` on loopback, new connection + curl process per
+  request, n=100 per endpoint per run.
+- The probe spawn used a temp `XDG_CACHE_HOME` copy (real cache
+  untouched, still 415 models after); the two `bench-release.sh`
+  runs used the real warm cache, whose background refresh may have
+  rewritten it.
+- Port verified free (`000`) after the probe spawn was killed.
+  No source files were modified for this round.
+
+## Round 20 Arc interning (2026-12-13)
+
+`ModelInfo` JSON fields (`settings`/`capabilities`/`cost`/`limit` as
+`Arc<Value>`, `variants` as `Arc<[Value]>`, `headers` as
+`Arc<BTreeMap<..>>`) plus a catalog intern pass sharing identical
+values across the 415 models. Quiet-tree release measurement (temp
+XDG cache copy, identical method): steady idle **21,940 KiB
+(~21.4 MiB)**, flat ready -> +10 s, 415 models. Progression:
+109.3 MiB (full Value parse) -> 32.7 MiB (streaming parse) ->
+21.9 MiB (Arc interning).

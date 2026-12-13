@@ -98,6 +98,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Chat-completions path appended to the configured `baseURL`.
@@ -386,7 +387,9 @@ struct DiscoveryTarget {
 pub async fn discover_config_models(providers: &Value, client: &reqwest::Client) -> Vec<ModelInfo> {
     let targets = discovery_targets(providers);
     let futures = targets.iter().map(|target| discover_provider_models(client, target));
-    futures_util::future::join_all(futures).await.into_iter().flatten().collect()
+    let mut models: Vec<ModelInfo> = futures_util::future::join_all(futures).await.into_iter().flatten().collect();
+    crate::catalog::intern_models(&mut models);
+    models
 }
 
 /// Discover config-provider models and merge them into `registry` so
@@ -596,10 +599,10 @@ fn discovered_model(provider_id: &str, package: Option<&str>, id: String, name: 
         model_type: "chat".into(),
         family: None,
         package: package.map(ToOwned::to_owned),
-        settings: json!({}),
-        headers: BTreeMap::new(),
-        capabilities: json!({"tools": true, "input": ["text"], "output": ["text"]}),
-        variants: Vec::new(),
+        settings: json!({}).into(),
+        headers: BTreeMap::new().into(),
+        capabilities: json!({"tools": true, "input": ["text"], "output": ["text"]}).into(),
+        variants: Arc::from([]),
         cost: None,
         limit: None,
         enabled: true,
@@ -1782,7 +1785,8 @@ fn finish_tool_calls(calls: BTreeMap<usize, PendingToolCall>, done: Vec<Option<S
                     args_delta: arguments.clone(),
                 }));
                 errors.push(Err(anyhow::anyhow!(
-                    "config provider tool call {index} arguments are not valid JSON: {error}: {}",
+                    "config provider tool call {index} {}: {error}: {}",
+                    super::MALFORMED_ARGS_MARKER,
                     truncate_body(&arguments, 512)
                 )));
             }
@@ -1974,7 +1978,7 @@ impl Provider for ConfigProvider {
             let mut headers: Vec<(String, String)> = self.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
             // Config model headers repeat the provider headers in the
             // catalog; `push_header` replaces instead of duplicating.
-            for (name, value) in &model.headers {
+            for (name, value) in model.headers.iter() {
                 push_header(&mut headers, name, value);
             }
             if let Some(settings) = model.settings.as_object() {
@@ -2078,10 +2082,10 @@ mod tests {
             family: None,
             name: "Mock 1".into(),
             package: Some("aisdk:@ai-sdk/openai-compatible".into()),
-            settings,
-            headers: BTreeMap::new(),
-            capabilities: json!({}),
-            variants: vec![],
+            settings: settings.into(),
+            headers: BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: Arc::from([]),
             cost: None,
             limit: None,
             enabled: true,
@@ -2289,7 +2293,7 @@ mod tests {
         assert_eq!(beta.model_type, "chat");
         assert_eq!(beta.name, "Beta Model");
         assert!(beta.cost.is_none());
-        assert_eq!(beta.capabilities, json!({"tools": true, "input": ["text"], "output": ["text"]}));
+        assert_eq!(*beta.capabilities, json!({"tools": true, "input": ["text"], "output": ["text"]}));
 
         let captured = server.captured();
         assert!(captured.starts_with("GET /v1/models"), "request: {captured}");
@@ -2586,7 +2590,7 @@ mod tests {
     #[test]
     fn build_anthropic_body_defaults_max_tokens_and_maps_tool_round_trips() {
         let mut model = test_model(json!({}));
-        model.limit = Some(json!({"output": 2048}));
+        model.limit = Some(json!({"output": 2048}).into());
         let assistant = ChatMessage {
             role: "assistant".into(),
             content: Some(json!(null)),
@@ -3601,7 +3605,7 @@ mod tests {
         .expect("native config provider")
         .with_retry_policy(no_retry());
         let mut model = test_model(json!({"headers": {"x-model": "model"}}));
-        model.headers = BTreeMap::from([("x-model".into(), "model".into())]);
+        model.headers = BTreeMap::from([("x-model".into(), "model".into())]).into();
         let messages = [ChatMessage::text("user", "hello")];
         let stream = native
             .stream_chat(&model, &messages, &[], "session-1", &[])

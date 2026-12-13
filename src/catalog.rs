@@ -1,6 +1,7 @@
 use crate::types::ModelInfo;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const GO_PACKAGE: &str = "@opencode/ai/providers/openai/responses";
@@ -16,18 +17,32 @@ const MUSE_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "ma
 /// Live models.dev `reasoning_options` values for the fallback deepseek model.
 const DEEPSEEK_EFFORTS: &[&str] = &["low", "high", "max"];
 
-fn effort_variants(efforts: &[&str]) -> Vec<Value> {
-    efforts
-        .iter()
-        .map(|effort| json!({"id": effort, "settings": {"reasoning": {"effort": effort}}}))
-        .collect()
+/// Canonical effort-variant values, interned by effort name (r19 P2
+/// synthesis-side dedup for `variants`, the largest catalog field:
+/// 980 instances, 7 distinct). Synthesis reuses one built `Value` per
+/// effort instead of rebuilding it per model; the returned `Arc<[Value]>`
+/// slices are further shared whole-slice by [`intern_models`].
+fn effort_variant(effort: &str) -> Value {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static INTERNED: OnceLock<Mutex<HashMap<String, Arc<Value>>>> = OnceLock::new();
+    let cache = INTERNED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    let canonical = cache
+        .entry(effort.to_owned())
+        .or_insert_with(|| Arc::new(json!({"id": effort, "settings": {"reasoning": {"effort": effort}}})));
+    (**canonical).clone()
+}
+
+fn effort_variants(efforts: &[&str]) -> Arc<[Value]> {
+    efforts.iter().map(|effort| effort_variant(effort)).collect::<Vec<_>>().into()
 }
 
 /// Curated fallback catalog (filtered to the two supported providers).
 /// Live refresh from models.dev / provider /models appends to this — see refresh().
 pub fn fallback_models() -> Vec<ModelInfo> {
-    let caps = serde_json::json!({"tools":true,"input":["text","image"],"output":["text"],"temperature":true});
-    vec![
+    let caps: Arc<Value> = serde_json::json!({"tools":true,"input":["text","image"],"output":["text"],"temperature":true}).into();
+    let mut models = vec![
         ModelInfo {
             id: "muse-ember-1.1-free".into(),
             model_id: "muse-ember-1.1-free".into(),
@@ -36,8 +51,8 @@ pub fn fallback_models() -> Vec<ModelInfo> {
             family: Some("muse-ember-free".into()),
             name: "Muse Ember 1.1 Free".into(),
             package: Some("@opencode/ai/providers/openai/responses".into()),
-            settings: serde_json::json!({"baseURL":"https://opencode.ai/inference/go/openai/v1"}),
-            headers: BTreeMap::new(),
+            settings: serde_json::json!({"baseURL":"https://opencode.ai/inference/go/openai/v1"}).into(),
+            headers: BTreeMap::new().into(),
             capabilities: caps.clone(),
             variants: effort_variants(MUSE_EFFORTS),
             cost: None,
@@ -53,8 +68,8 @@ pub fn fallback_models() -> Vec<ModelInfo> {
             family: Some("deepseek-flash".into()),
             name: "DeepSeek V4.1 Flash".into(),
             package: Some("@opencode/ai/providers/openai/responses".into()),
-            settings: serde_json::json!({"baseURL":"https://opencode.ai/inference/go/openai/v1"}),
-            headers: BTreeMap::new(),
+            settings: serde_json::json!({"baseURL":"https://opencode.ai/inference/go/openai/v1"}).into(),
+            headers: BTreeMap::new().into(),
             capabilities: caps.clone(),
             variants: effort_variants(DEEPSEEK_EFFORTS),
             cost: None,
@@ -70,11 +85,12 @@ pub fn fallback_models() -> Vec<ModelInfo> {
             family: Some("muse-ember-free".into()),
             name: "Muse Ember 1.1 (free)".into(),
             package: Some("@opencode/ai/providers/openrouter".into()),
-            settings: serde_json::json!({"baseURL":"https://openrouter.ai/api/v1"}),
+            settings: serde_json::json!({"baseURL":"https://openrouter.ai/api/v1"}).into(),
             headers: BTreeMap::from([
                 ("HTTP-Referer".into(), "https://opencode.ai/".into()),
                 ("X-Title".into(), "opencode".into()),
-            ]),
+            ])
+            .into(),
             capabilities: caps,
             variants: effort_variants(MUSE_EFFORTS),
             cost: None,
@@ -82,7 +98,9 @@ pub fn fallback_models() -> Vec<ModelInfo> {
             enabled: true,
             status: Some("active".into()),
         },
-    ]
+    ];
+    intern_models(&mut models);
+    models
 }
 
 /// Per-provider constants applied to every live model from that provider.
@@ -236,11 +254,11 @@ fn is_reasoning(raw: &impl RawFields) -> bool {
 /// are declared (`toggle`/`budget_tokens` — no effort values to derive and
 /// none invented); else the default effort set for reasoning models, and
 /// `[]` for non-reasoning models.
-fn variants_for(raw: &impl RawFields) -> Vec<Value> {
+fn variants_for(raw: &impl RawFields) -> Arc<[Value]> {
     if let Some(variants) = raw.field("variants").and_then(Value::as_array).filter(|v| !v.is_empty()) {
         let variants: Vec<Value> = variants.iter().filter(|v| v.is_object()).cloned().collect();
         if !variants.is_empty() {
-            return variants;
+            return variants.into();
         }
     }
     let efforts = explicit_efforts(raw);
@@ -248,12 +266,12 @@ fn variants_for(raw: &impl RawFields) -> Vec<Value> {
         return effort_variants(&efforts.iter().map(String::as_str).collect::<Vec<_>>());
     }
     if has_reasoning_options(raw) {
-        return Vec::new();
+        return Arc::from([]);
     }
     if is_reasoning(raw) {
         return effort_variants(DEFAULT_REASONING_EFFORTS);
     }
-    Vec::new()
+    Arc::from([])
 }
 
 fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &impl RawFields) -> Option<ModelInfo> {
@@ -288,12 +306,12 @@ fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &impl RawFi
             .map(|s| s.to_owned()),
         name,
         package: Some(provider.package.to_owned()),
-        settings: json!({"baseURL": provider.base_url}),
-        headers: provider.headers.clone(),
-        capabilities: capabilities_for(raw),
+        settings: json!({"baseURL": provider.base_url}).into(),
+        headers: provider.headers.clone().into(),
+        capabilities: capabilities_for(raw).into(),
         variants: variants_for(raw),
-        cost: raw.field("cost").filter(|v| !v.is_null()).cloned(),
-        limit: raw.field("limit").filter(|v| !v.is_null()).cloned(),
+        cost: raw.field("cost").filter(|v| !v.is_null()).cloned().map(Arc::from),
+        limit: raw.field("limit").filter(|v| !v.is_null()).cloned().map(Arc::from),
         enabled: true,
         status: Some("active".to_owned()),
     })
@@ -325,6 +343,7 @@ pub fn parse_models_dev(v: &Value) -> Vec<ModelInfo> {
             _ => {}
         }
     }
+    intern_models(&mut models);
     models
 }
 
@@ -348,7 +367,11 @@ struct ProviderBucket {
 /// the `Value` parser: `supported_providers` order, object-shaped model
 /// maps sorted by key, arrays in document order.
 fn parse_models_dev_bytes(bytes: &[u8]) -> Result<Vec<ModelInfo>, serde_json::Error> {
-    serde_json::from_slice::<ModelsDevCatalog>(bytes).map(|catalog| catalog.0)
+    serde_json::from_slice::<ModelsDevCatalog>(bytes).map(|catalog| {
+        let mut models = catalog.0;
+        intern_models(&mut models);
+        models
+    })
 }
 
 struct ModelsDevCatalog(Vec<ModelInfo>);
@@ -803,11 +826,11 @@ fn config_headers(provider: &Value, model: &Value) -> BTreeMap<String, String> {
 /// matching the object filter `variants_for` applies to live models.
 /// Absent or non-array yields no variants — unlike the live path, the
 /// config path synthesizes none from reasoning/effort fields.
-fn config_variants(raw: &Value) -> Vec<Value> {
+fn config_variants(raw: &Value) -> Arc<[Value]> {
     raw.get("variants")
         .and_then(Value::as_array)
-        .map(|variants| variants.iter().filter(|v| v.is_object()).cloned().collect())
-        .unwrap_or_default()
+        .map(|variants| variants.iter().filter(|v| v.is_object()).cloned().collect::<Vec<_>>().into())
+        .unwrap_or_else(|| Arc::from([]))
 }
 
 /// Build models from a merged `opencode.json` config value (the shape
@@ -879,12 +902,12 @@ pub fn config_models(cfg: &Value) -> Vec<ModelInfo> {
                         .filter(|s| !s.is_empty())
                         .or_else(|| provider.get("package").and_then(Value::as_str).filter(|s| !s.is_empty()))
                         .map(|s| s.to_owned()),
-                    settings: config_settings(provider, raw),
-                    headers: config_headers(provider, raw),
-                    capabilities: capabilities_for(raw),
+                    settings: config_settings(provider, raw).into(),
+                    headers: config_headers(provider, raw).into(),
+                    capabilities: capabilities_for(raw).into(),
                     variants: config_variants(raw),
-                    cost: raw.get("cost").filter(|v| !v.is_null()).cloned(),
-                    limit: raw.get("limit").filter(|v| !v.is_null()).cloned(),
+                    cost: raw.get("cost").filter(|v| !v.is_null()).cloned().map(Arc::from),
+                    limit: raw.get("limit").filter(|v| !v.is_null()).cloned().map(Arc::from),
                     enabled: raw.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                     status: Some(
                         raw.get("status")
@@ -899,6 +922,7 @@ pub fn config_models(cfg: &Value) -> Vec<ModelInfo> {
             }
         }
     }
+    intern_models(&mut models);
     models
 }
 
@@ -920,6 +944,44 @@ pub fn merge_models(mut models: Vec<ModelInfo>, extra: Vec<ModelInfo>) -> Vec<Mo
         }
     }
     models
+}
+
+/// Share identical catalog JSON across `models` (r19 P2): repeated
+/// `settings`/`capabilities`/`variants`/`headers`/`cost`/`limit` values
+/// (measured: 980 variant instances over 7 distinct values, 415 settings
+/// over 2, 415 capabilities over 53, 415 headers over 2) are replaced by
+/// clones of one interned `Arc` per distinct canonical JSON string.
+/// Values stay byte-identical on the wire (`Arc` serializes transparently,
+/// and the canonical key is the compact serialization itself). The hash
+/// maps are transient and dropped on return. Idempotent: re-running on
+/// already-interned models is a no-op in effect.
+pub fn intern_models(models: &mut [ModelInfo]) {
+    fn intern<T: serde::Serialize + ?Sized>(map: &mut HashMap<String, Arc<T>>, current: &Arc<T>) -> Arc<T> {
+        // `current` is already shared when a previous model interned the
+        // same key; serializing anyway keeps one simple correct path.
+        let key = serde_json::to_string(current).unwrap_or_default();
+        Arc::clone(map.entry(key).or_insert_with(|| Arc::clone(current)))
+    }
+    let mut settings: HashMap<String, Arc<Value>> = HashMap::new();
+    let mut capabilities: HashMap<String, Arc<Value>> = HashMap::new();
+    let mut variants: HashMap<String, Arc<[Value]>> = HashMap::new();
+    let mut headers: HashMap<String, Arc<BTreeMap<String, String>>> = HashMap::new();
+    let mut costs: HashMap<String, Arc<Value>> = HashMap::new();
+    let mut limits: HashMap<String, Arc<Value>> = HashMap::new();
+    for model in models.iter_mut() {
+        model.settings = intern(&mut settings, &model.settings);
+        model.capabilities = intern(&mut capabilities, &model.capabilities);
+        model.variants = intern(&mut variants, &model.variants);
+        model.headers = intern(&mut headers, &model.headers);
+        if let Some(current) = &model.cost {
+            let shared = intern(&mut costs, current);
+            model.cost = Some(shared);
+        }
+        if let Some(current) = &model.limit {
+            let shared = intern(&mut limits, current);
+            model.limit = Some(shared);
+        }
+    }
 }
 
 async fn fetch_live_models() -> anyhow::Result<Vec<ModelInfo>> {
@@ -1175,11 +1237,11 @@ mod tests {
         assert_eq!(go_full.name, "Go Full");
         assert_eq!(go_full.family.as_deref(), Some("go-family"));
         assert_eq!(go_full.package.as_deref(), Some(GO_PACKAGE));
-        assert_eq!(go_full.settings, json!({"baseURL": GO_BASE_URL}));
+        assert_eq!(*go_full.settings, json!({"baseURL": GO_BASE_URL}));
         assert!(go_full.headers.is_empty());
-        assert_eq!(go_full.cost, Some(json!({"input": 1, "output": 2})));
-        assert_eq!(go_full.limit, Some(json!({"context": 128000, "output": 4096})));
-        assert_eq!(go_full.capabilities, json!({"tools": true, "temperature": false}));
+        assert_eq!(go_full.cost, Some(json!({"input": 1, "output": 2}).into()));
+        assert_eq!(go_full.limit, Some(json!({"context": 128000, "output": 4096}).into()));
+        assert_eq!(*go_full.capabilities, json!({"tools": true, "temperature": false}));
         assert!(go_full.enabled);
         assert_eq!(go_full.status.as_deref(), Some("active"));
 
@@ -1188,8 +1250,8 @@ mod tests {
         assert_eq!(go_min.family, None);
         assert_eq!(go_min.cost, None);
         assert_eq!(go_min.limit, None);
-        assert_eq!(go_min.capabilities, default_capabilities());
-        assert_eq!(go_min.settings, json!({"baseURL": GO_BASE_URL}));
+        assert_eq!(*go_min.capabilities, default_capabilities());
+        assert_eq!(*go_min.settings, json!({"baseURL": GO_BASE_URL}));
 
         // Id falls back to the map key; capabilities synthesized from
         // native models.dev fields.
@@ -1198,16 +1260,16 @@ mod tests {
         assert_eq!(model_a.name, "Model A");
         assert_eq!(model_a.family.as_deref(), Some("family-a"));
         assert_eq!(model_a.package.as_deref(), Some(OPENROUTER_PACKAGE));
-        assert_eq!(model_a.settings, json!({"baseURL": OPENROUTER_BASE_URL}));
+        assert_eq!(*model_a.settings, json!({"baseURL": OPENROUTER_BASE_URL}));
         assert_eq!(
             model_a.headers.get("HTTP-Referer").map(String::as_str),
             Some("https://opencode.ai/")
         );
         assert_eq!(model_a.headers.get("X-Title").map(String::as_str), Some("opencode"));
-        assert_eq!(model_a.cost, Some(json!({"input": 0.5, "output": 1.5})));
-        assert_eq!(model_a.limit, Some(json!({"context": 200000})));
+        assert_eq!(model_a.cost, Some(json!({"input": 0.5, "output": 1.5}).into()));
+        assert_eq!(model_a.limit, Some(json!({"context": 200000}).into()));
         assert_eq!(
-            model_a.capabilities,
+            *model_a.capabilities,
             json!({"tools": true, "temperature": true, "input": ["text", "image"], "output": ["text"]})
         );
 
@@ -1217,7 +1279,7 @@ mod tests {
         assert_eq!(model_b.family, None);
         assert_eq!(model_b.cost, None);
         assert_eq!(model_b.limit, None);
-        assert_eq!(model_b.capabilities, default_capabilities());
+        assert_eq!(*model_b.capabilities, default_capabilities());
     }
 
     #[test]
@@ -1282,7 +1344,7 @@ mod tests {
         // Explicit variants array wins over reasoning_options.
         assert_eq!(
             find(&models, "explicit").variants,
-            vec![json!({"id": "custom", "settings": {"reasoning": {"effort": "high"}}})]
+            Arc::from([json!({"id": "custom", "settings": {"reasoning": {"effort": "high"}}})])
         );
 
         // No explicit efforts: default set for reasoning models, but not
@@ -1302,6 +1364,51 @@ mod tests {
         assert_eq!(find(&models, "muse-ember-1.1-free").variants, effort_variants(MUSE_EFFORTS));
         assert_eq!(find(&models, "deepseek-v4.1-flash").variants, effort_variants(DEEPSEEK_EFFORTS));
         assert_eq!(find(&models, "meta/muse-ember-1.1:free").variants, effort_variants(MUSE_EFFORTS));
+    }
+
+    #[test]
+    fn effort_variants_interned_synthesis_is_byte_stable() {
+        // Synthesis-side dedup: repeated builds of the same efforts
+        // serialize byte-identically and match the canonical shape.
+        let first = effort_variants(&["high", "low"]);
+        let second = effort_variants(&["high", "low"]);
+        assert_eq!(first, second);
+        assert_eq!(
+            serde_json::to_string(&first).expect("serialize variants"),
+            r#"[{"id":"high","settings":{"reasoning":{"effort":"high"}}},{"id":"low","settings":{"reasoning":{"effort":"low"}}}]"#
+        );
+        assert_eq!(
+            effort_variants(&["high"])[0],
+            json!({"id": "high", "settings": {"reasoning": {"effort": "high"}}})
+        );
+        assert!(effort_variants(&[]).is_empty());
+    }
+
+    #[test]
+    fn intern_models_shares_identical_fields_and_preserves_wire() {
+        let mut models = parse_models_dev(&json!({
+            "opencode-go": {"models": {
+                "a": {"id": "a", "cost": {"input": 1}, "limit": {"context": 10}},
+                "b": {"id": "b", "cost": {"input": 1}, "limit": {"context": 20}}
+            }},
+            "openrouter": {"models": {"c": {"id": "c", "cost": {"input": 2}}}}
+        }));
+        assert_eq!(models.len(), 3);
+        // Same settings/capabilities (both go models share synthesized
+        // defaults), same go headers (empty), same cost for a/b.
+        assert!(Arc::ptr_eq(&models[0].settings, &models[1].settings));
+        assert!(Arc::ptr_eq(&models[0].capabilities, &models[1].capabilities));
+        assert!(Arc::ptr_eq(&models[0].headers, &models[1].headers));
+        assert!(Arc::ptr_eq(&models[0].variants, &models[1].variants));
+        let cost_a = models[0].cost.clone().expect("cost a");
+        let cost_b = models[1].cost.clone().expect("cost b");
+        assert!(Arc::ptr_eq(&cost_a, &cost_b));
+        // Distinct values stay distinct; serialization is unchanged.
+        let before = serde_json::to_string(&models).expect("serialize");
+        intern_models(&mut models);
+        assert_eq!(serde_json::to_string(&models).expect("serialize"), before);
+        assert!(Arc::ptr_eq(&models[0].settings, &models[1].settings));
+        assert!(!Arc::ptr_eq(&models[0].cost.as_ref().unwrap(), &models[2].cost.as_ref().unwrap()));
     }
 
     #[test]
@@ -1369,7 +1476,7 @@ mod tests {
         assert_eq!(chat.model_type, "chat");
         assert_eq!(chat.name, "chat");
         assert_eq!(chat.package.as_deref(), Some("aisdk:@ai-sdk/openai-compatible"));
-        assert_eq!(chat.settings, json!({"apiKey": "secret"}));
+        assert_eq!(*chat.settings, json!({"apiKey": "secret"}));
         assert!(chat.enabled);
         assert_eq!(chat.status.as_deref(), Some("active"));
 
@@ -1434,27 +1541,27 @@ mod tests {
         assert!(is_reasoning_model(&model));
 
         // No variants + no reasoning capability: not reasoning.
-        model.variants.clear();
+        model.variants = Arc::from([]);
         assert!(!is_reasoning_model(&model));
 
         // Explicit `reasoning: true` suffices with no variants.
-        model.capabilities = json!({"reasoning": true});
+        model.capabilities = json!({"reasoning": true}).into();
         assert!(is_reasoning_model(&model));
 
         // Object form with `supported: true` counts too.
-        model.capabilities = json!({"reasoning": {"supported": true}});
+        model.capabilities = json!({"reasoning": {"supported": true}}).into();
         assert!(is_reasoning_model(&model));
 
         // `false` / `supported: false` do not, absent variants.
-        model.capabilities = json!({"reasoning": false});
+        model.capabilities = json!({"reasoning": false}).into();
         assert!(!is_reasoning_model(&model));
-        model.capabilities = json!({"reasoning": {"supported": false}});
+        model.capabilities = json!({"reasoning": {"supported": false}}).into();
         assert!(!is_reasoning_model(&model));
-        model.capabilities = json!(null);
+        model.capabilities = json!(null).into();
         assert!(!is_reasoning_model(&model));
 
         // Non-empty variants win even over `reasoning: false`.
-        model.capabilities = json!({"reasoning": false});
+        model.capabilities = json!({"reasoning": false}).into();
         model.variants = effort_variants(&["high"]);
         assert!(is_reasoning_model(&model));
     }
@@ -1686,10 +1793,12 @@ pub fn load_cached_from(path: &std::path::Path) -> Vec<ModelInfo> {
     let Ok(models) = serde_json::from_str::<Vec<ModelInfo>>(&contents) else {
         return Vec::new();
     };
-    models
+    let mut models: Vec<ModelInfo> = models
         .into_iter()
         .filter(|model| is_supported_provider(&model.provider_id))
-        .collect()
+        .collect();
+    intern_models(&mut models);
+    models
 }
 
 /// Save `models` to the disk cache at [`cache_path`] (see [`save_cached_to`]).
@@ -2089,10 +2198,10 @@ mod config_variants_tests {
         // and extra keys (`body`/`headers`) all survive.
         assert_eq!(
             find_cfg(&models, "m").variants,
-            vec![
+            Arc::from([
                 json!({"id": "low", "settings": {"reasoning": {"effort": "low"}}}),
                 json!({"id": "custom", "settings": {"temperature": 0.2}, "body": {"x": 1}, "headers": {"h": "v"}})
-            ]
+            ])
         );
         // Absent, empty, and non-array variants yield none (no synthesis).
         assert!(find_cfg(&models, "no-variants").variants.is_empty());
@@ -2101,7 +2210,7 @@ mod config_variants_tests {
         // Non-object entries are dropped, as in the live `variants_for` path.
         assert_eq!(
             find_cfg(&models, "mixed-variants").variants,
-            vec![json!({"id": "ok", "settings": {}})]
+            Arc::from([json!({"id": "ok", "settings": {}})])
         );
 
         // Same passthrough via the legacy singular `provider` section with
@@ -2118,15 +2227,15 @@ mod config_variants_tests {
         let legacy_models = config_models(&legacy);
         assert_eq!(
             find_cfg(&legacy_models, "arr").variants,
-            vec![json!({"id": "high", "settings": {"reasoning": {"effort": "high"}}})]
+            Arc::from([json!({"id": "high", "settings": {"reasoning": {"effort": "high"}}})])
         );
     }
 
     #[test]
     fn merge_models_replaces_overlapping_model_wholesale() {
         let mut live = fallback_models()[0].clone();
-        live.cost = Some(json!({"input": 1, "output": 2}));
-        live.limit = Some(json!({"context": 1000}));
+        live.cost = Some(json!({"input": 1, "output": 2}).into());
+        live.limit = Some(json!({"context": 1000}).into());
         assert!(!live.variants.is_empty());
         let other = fallback_models()[2].clone();
 
@@ -2135,7 +2244,7 @@ mod config_variants_tests {
         let mut replacement = live.clone();
         replacement.name = "Config Wins".into();
         replacement.family = None;
-        replacement.variants = vec![json!({"id": "only", "settings": {"reasoning": {"effort": "max"}}})];
+        replacement.variants = Arc::from([json!({"id": "only", "settings": {"reasoning": {"effort": "max"}}})]);
         replacement.cost = None;
         replacement.limit = None;
         replacement.enabled = false;
@@ -2149,7 +2258,7 @@ mod config_variants_tests {
         assert_eq!(got.family, None);
         assert_eq!(
             got.variants,
-            vec![json!({"id": "only", "settings": {"reasoning": {"effort": "max"}}})]
+            Arc::from([json!({"id": "only", "settings": {"reasoning": {"effort": "max"}}})])
         );
         assert_eq!(got.cost, None);
         assert_eq!(got.limit, None);
@@ -2158,7 +2267,7 @@ mod config_variants_tests {
         // An empty-variants replacement clears the live model's variants
         // wholesale rather than falling back to them.
         let mut clearing = live.clone();
-        clearing.variants = Vec::new();
+        clearing.variants = Arc::from([]);
         let merged = merge_models(vec![live], vec![clearing]);
         assert_eq!(merged.len(), 1);
         assert!(merged[0].variants.is_empty());
