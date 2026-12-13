@@ -8,6 +8,16 @@
 //! `{baseURL}/chat/completions` and parses the SSE reply with the shared
 //! [`super::sse_openai_stream`] reader.
 //!
+//! A package containing `anthropic` (for example `@ai-sdk/anthropic` or
+//! `@opencode/ai/providers/anthropic`) selects [`Transport::AnthropicMessages`]
+//! instead: the request goes to `{baseURL}/v1/messages` (or
+//! `{baseURL}/messages` when `baseURL` already ends in `/v1`) with
+//! `x-api-key` + `anthropic-version` headers and a
+//! `{model, max_tokens, system, messages, stream}` body, and the reply is
+//! parsed from the native `message_start` / `content_block_delta` /
+//! `message_delta` / `message_stop` SSE events. Every other qualifying
+//! package keeps chat completions.
+//!
 //! Accepted entry shapes (the merged config `load(...).raw` is not
 //! normalized, so both native and legacy forms reach this module):
 //!
@@ -35,7 +45,12 @@
 //! from the provider's `env` list (first set, non-empty variable). String
 //! values may also use `{env:NAME}` / `${NAME}` templates. No credential is
 //! required, so local mock/OpenAI-compatible servers work unauthenticated;
-//! when a key is configured it is sent as `Authorization: Bearer ...`.
+//! when a key is configured it is sent as `Authorization: Bearer ...` for
+//! chat completions and as `x-api-key` for Anthropic Messages.
+//!
+//! Providers with a usable `settings.baseURL` also discover their models via
+//! `GET {baseURL}/models` at startup and on catalog refresh, unless
+//! `settings.fetchModels` is `false`. See [`discover_config_models`].
 //!
 //! Inbound W3C trace pairs (`traceparent`/`tracestate`) are echoed like the
 //! OpenRouter provider does: a pair is skipped when provider or model
@@ -51,6 +66,49 @@ use std::pin::Pin;
 
 /// Chat-completions path appended to the configured `baseURL`.
 pub const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
+
+/// Models path appended to the configured `baseURL` for discovery.
+pub const MODELS_PATH: &str = "/models";
+
+/// Per-provider discovery bound; a slow or unreachable provider never stalls
+/// startup or the catalog refresh for longer than this.
+const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Anthropic Messages path appended to a `baseURL` that does not already
+/// end in `/v1`.
+pub const ANTHROPIC_MESSAGES_PATH: &str = "/v1/messages";
+
+/// `anthropic-version` header value for Anthropic Messages requests.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Wire format a config provider speaks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Transport {
+    /// `OpenAI` chat completions (`POST {baseURL}/chat/completions`).
+    #[default]
+    ChatCompletions,
+    /// Anthropic Messages (`POST {baseURL}/v1/messages`).
+    AnthropicMessages,
+}
+
+impl Transport {
+    /// Pick the transport from a provider package id. Missing packages keep
+    /// the chat-completions default; an unrecognised package means the entry
+    /// is not claimed by this module.
+    fn from_package(package: Option<&str>) -> Option<Self> {
+        let Some(package) = package else {
+            return Some(Self::ChatCompletions);
+        };
+        let package = package.to_ascii_lowercase();
+        if package.contains("anthropic") {
+            Some(Self::AnthropicMessages)
+        } else if package.contains("openai-compatible") {
+            Some(Self::ChatCompletions)
+        } else {
+            None
+        }
+    }
+}
 
 /// Managed request-body keys + provider-configuration keys that must never
 /// leak from `model.settings` into the wire body. Config models inherit the
@@ -76,7 +134,40 @@ const RESERVED_BODY_KEYS: &[&str] = &[
     "body",
 ];
 
-/// A config-defined, `OpenAI` chat-completions provider.
+/// Body keys owned by [`build_anthropic_body`]; values for these in
+/// `model.settings` never override the constructed request.
+const ANTHROPIC_MANAGED_BODY_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "stream",
+    "stream_options",
+    "tools",
+    "system",
+    "max_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+];
+
+/// Provider-configuration keys that may live in `model.settings` but are
+/// not Anthropic request parameters.
+const PROVIDER_SETTING_KEYS: &[&str] = &[
+    "baseURL",
+    "baseUrl",
+    "base_url",
+    "apiKey",
+    "api_key",
+    "headers",
+    "package",
+    "npm",
+    "api",
+    "env",
+    "options",
+    "compatibility",
+    "body",
+];
+
+/// A config-defined provider speaking either chat completions or Anthropic
+/// Messages.
 #[derive(Clone)]
 pub struct ConfigProvider {
     pub id: String,
@@ -84,9 +175,12 @@ pub struct ConfigProvider {
     pub api_key: Option<String>,
     pub base_url: String,
     pub headers: BTreeMap<String, String>,
+    pub transport: Transport,
 }
 
 impl ConfigProvider {
+    /// Build a chat-completions provider; use [`Self::with_transport`] for
+    /// Anthropic Messages.
     #[must_use]
     pub fn new(id: impl Into<String>, base_url: impl Into<String>, api_key: Option<String>, headers: BTreeMap<String, String>) -> Self {
         Self {
@@ -95,13 +189,23 @@ impl ConfigProvider {
             api_key: api_key.filter(|key| !key.is_empty()),
             base_url: base_url.into(),
             headers,
+            transport: Transport::ChatCompletions,
         }
+    }
+
+    /// Select the wire format for this provider (builder form).
+    #[must_use]
+    pub fn with_transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
     }
 
     /// Build a provider from one `providers.<id>` (or legacy
     /// `provider.<id>`) entry. Returns `None` when the entry does not
-    /// qualify for generic dispatch: it has a non-`openai-compatible`
-    /// package, or it has no usable `baseURL`.
+    /// qualify for generic dispatch: it has a package other than
+    /// `openai-compatible`/`anthropic`, or it has no usable `baseURL`.
+    /// Packages containing `anthropic` select [`Transport::AnthropicMessages`];
+    /// everything else that qualifies keeps chat completions.
     #[must_use]
     pub fn from_config(id: &str, raw: &Value) -> Option<Self> {
         if id.is_empty() || !raw.is_object() {
@@ -110,17 +214,8 @@ impl ConfigProvider {
         let settings = entry_settings(raw);
         let base_url = configured_base_url(raw, &settings)?;
         let package = configured_package(raw, &settings);
-        if let Some(package) = package.as_deref() {
-            if !package.to_ascii_lowercase().contains("openai-compatible") {
-                return None;
-            }
-        }
-        Some(Self::new(
-            id,
-            base_url,
-            configured_api_key(raw, &settings),
-            configured_headers(raw, &settings),
-        ))
+        let transport = Transport::from_package(package.as_deref())?;
+        Some(Self::new(id, base_url, configured_api_key(raw, &settings), configured_headers(raw, &settings)).with_transport(transport))
     }
 }
 
@@ -146,6 +241,196 @@ pub fn collect_config_providers(cfg: &Value) -> Vec<ConfigProvider> {
         }
     }
     providers
+}
+
+/// One config provider eligible for `GET {baseURL}/models` discovery.
+struct DiscoveryTarget {
+    id: String,
+    base_url: String,
+    api_key: Option<String>,
+    headers: BTreeMap<String, String>,
+    package: Option<String>,
+}
+
+/// Discover models for every config provider that has a usable `baseURL`
+/// and does not disable discovery with `settings.fetchModels: false`
+/// (`fetch_models` is accepted too; absent means enabled). Both the native
+/// `providers` and legacy `provider` sections are read; when neither exists,
+/// `providers` may itself be the provider map. Requests run concurrently and
+/// are bounded by [`DISCOVERY_TIMEOUT`]; failures are logged at debug level
+/// and simply yield no models for that provider.
+pub async fn discover_config_models(providers: &Value, client: &reqwest::Client) -> Vec<ModelInfo> {
+    let targets = discovery_targets(providers);
+    let futures = targets.iter().map(|target| discover_provider_models(client, target));
+    futures_util::future::join_all(futures).await.into_iter().flatten().collect()
+}
+
+/// Discover config-provider models and merge them into `registry` so
+/// `/api/model` lists them. Explicit `providers.<id>.models` entries win:
+/// they are never replaced by discovered duplicates. Returns the models
+/// that were merged (empty when discovery is disabled or nothing answers).
+pub async fn refresh_config_models(registry: &super::Registry, config: &Value) -> Vec<ModelInfo> {
+    let client = crate::http_client();
+    let mut discovered = discover_config_models(config, &client).await;
+    if discovered.is_empty() {
+        return discovered;
+    }
+    let explicit = crate::catalog::config_models(config);
+    discovered.retain(|model| {
+        !explicit
+            .iter()
+            .any(|explicit| explicit.provider_id == model.provider_id && (explicit.id == model.id || explicit.model_id == model.model_id))
+    });
+    if discovered.is_empty() {
+        return discovered;
+    }
+    let merged = crate::catalog::merge_models(registry.models_snapshot(), discovered.clone());
+    registry.replace_models(merged);
+    discovered
+}
+
+fn discovery_targets(config: &Value) -> Vec<DiscoveryTarget> {
+    let mut targets: Vec<DiscoveryTarget> = Vec::new();
+    let mut sections: Vec<&Map<String, Value>> = Vec::new();
+    for section in ["providers", "provider"] {
+        if let Some(entries) = config.get(section).and_then(Value::as_object) {
+            sections.push(entries);
+        }
+    }
+    // Callers may pass the `providers` object itself rather than the whole
+    // merged config; support both shapes.
+    if sections.is_empty() {
+        if let Some(entries) = config.as_object() {
+            sections.push(entries);
+        }
+    }
+    for entries in sections {
+        for (id, raw) in entries {
+            let Some(target) = discovery_target(id, raw) else {
+                continue;
+            };
+            if let Some(existing) = targets.iter_mut().find(|existing| existing.id == target.id) {
+                *existing = target;
+            } else {
+                targets.push(target);
+            }
+        }
+    }
+    targets
+}
+
+fn discovery_target(id: &str, raw: &Value) -> Option<DiscoveryTarget> {
+    if id.is_empty() || !raw.is_object() {
+        return None;
+    }
+    let settings = entry_settings(raw);
+    if !fetch_models_enabled(raw, &settings) {
+        return None;
+    }
+    Some(DiscoveryTarget {
+        id: id.to_owned(),
+        base_url: configured_base_url(raw, &settings)?,
+        api_key: configured_api_key(raw, &settings).filter(|key| !key.is_empty()),
+        headers: configured_headers(raw, &settings),
+        package: configured_package(raw, &settings),
+    })
+}
+
+/// `settings.fetchModels` (or `fetch_models`) opts out with `false`;
+/// absent/`true` enables discovery. `raw` fallbacks cover the legacy shape
+/// where discovery settings sit beside `options` instead of inside it.
+fn fetch_models_enabled(raw: &Value, settings: &Map<String, Value>) -> bool {
+    setting_bool(settings, &["fetchModels", "fetch_models"])
+        .or_else(|| raw.get("fetchModels").and_then(Value::as_bool))
+        .or_else(|| raw.get("fetch_models").and_then(Value::as_bool))
+        .unwrap_or(true)
+}
+
+fn setting_bool(settings: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|key| {
+        settings
+            .iter()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+            .and_then(|(_, value)| value.as_bool())
+    })
+}
+
+async fn discover_provider_models(client: &reqwest::Client, target: &DiscoveryTarget) -> Vec<ModelInfo> {
+    let url = format!("{}{MODELS_PATH}", target.base_url.trim_end_matches('/'));
+    let mut headers: Vec<(String, String)> = target.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
+    if let Some(key) = target.api_key.as_deref().filter(|key| !key.is_empty()) {
+        push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+    }
+    let request = apply_headers(client.get(&url).header(reqwest::header::ACCEPT, "application/json"), &headers);
+    let result = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+        let response = request.send().await?.error_for_status()?;
+        let value = response.json::<Value>().await?;
+        Ok::<Value, reqwest::Error>(value)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => parse_discovered_models(&target.id, target.package.as_deref(), &value),
+        Ok(Err(error)) => {
+            tracing::debug!(provider = %target.id, error = %error, "config provider model discovery failed");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!(provider = %target.id, "config provider model discovery timed out");
+            Vec::new()
+        }
+    }
+}
+
+/// Parse an OpenAI-style model list (`{"data":[{"id":"..."}]}`; a bare
+/// array is also accepted) into minimal chat [`ModelInfo`] entries. Entries
+/// without an id are skipped; `name` falls back to the id.
+fn parse_discovered_models(provider_id: &str, package: Option<&str>, value: &Value) -> Vec<ModelInfo> {
+    let items = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut models: Vec<ModelInfo> = Vec::new();
+    for item in items {
+        if !item.is_object() {
+            continue;
+        }
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            continue;
+        };
+        if models.iter().any(|model| model.id == id) {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| id.clone(), ToOwned::to_owned);
+        models.push(ModelInfo {
+            id: id.clone(),
+            model_id: id,
+            provider_id: provider_id.to_owned(),
+            model_type: "chat".into(),
+            family: None,
+            name,
+            package: package.map(ToOwned::to_owned),
+            settings: json!({}),
+            headers: BTreeMap::new(),
+            capabilities: json!({"tools": true, "input": ["text"], "output": ["text"]}),
+            variants: Vec::new(),
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: Some("active".into()),
+        });
+    }
+    models
 }
 
 /// Merge a legacy `options` object and the native `settings` object.
@@ -374,6 +659,257 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     Ok(Value::Object(body))
 }
 
+fn setting_value<'a>(model: &'a ModelInfo, key: &str) -> Option<&'a Value> {
+    model
+        .settings
+        .as_object()?
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
+}
+
+fn is_provider_setting_key(key: &str) -> bool {
+    PROVIDER_SETTING_KEYS.iter().any(|reserved| reserved.eq_ignore_ascii_case(key))
+}
+
+/// Plain-text rendering of a [`ChatMessage`] `content` value for the
+/// Anthropic translation: a string as-is, an array of parts joined with
+/// `\n` keeping string parts and each part's `text` field (images are
+/// dropped — this helper is text-only), `null`/missing as empty, and any
+/// other value as compact JSON.
+fn content_text(content: Option<&Value>) -> String {
+    match content {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| match part {
+                Value::String(text) => Some(text.as_str()),
+                other => other.get("text").and_then(Value::as_str),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn anthropic_text_block(text: &str) -> Value {
+    json!({ "type": "text", "text": text })
+}
+
+/// Normalise a `tool_calls` value: an array as-is, a single object wrapped,
+/// `null` as empty.
+fn tool_call_values(tool_calls: &Value) -> anyhow::Result<Vec<Value>> {
+    match tool_calls {
+        Value::Array(calls) => Ok(calls.clone()),
+        Value::Object(_) => Ok(vec![tool_calls.clone()]),
+        Value::Null => Ok(Vec::new()),
+        _ => anyhow::bail!("config anthropic: tool_calls must be a JSON array or object"),
+    }
+}
+
+/// Extract `(id, name, input)` from one chat tool-call object. Accepts both
+/// the chat-completions shape (`{id, function: {name, arguments}}`) and the
+/// flat shape (`{call_id|id, name, arguments}`); string arguments are
+/// JSON-parsed into the `input` object.
+fn tool_call_parts(call: &Value) -> anyhow::Result<(String, String, Value)> {
+    let function = call.get("function");
+    let id = call
+        .get("call_id")
+        .or_else(|| call.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("config anthropic: tool_call missing call_id/id"))?
+        .to_owned();
+    let name = function
+        .and_then(|function| function.get("name"))
+        .or_else(|| call.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("config anthropic: tool_call missing function name"))?
+        .to_owned();
+    let raw = function
+        .and_then(|function| function.get("arguments"))
+        .or_else(|| call.get("arguments"));
+    let input = match raw {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::String(arguments)) if arguments.is_empty() => json!({}),
+        Some(Value::String(arguments)) => {
+            serde_json::from_str::<Value>(arguments).context("config anthropic: tool_call arguments are not valid JSON")?
+        }
+        Some(other) => other.clone(),
+    };
+    Ok((id, name, if input.is_null() { json!({}) } else { input }))
+}
+
+/// Anthropic content blocks for one non-system, non-tool message: text
+/// parts from `content`, then one `tool_use` block per `tool_calls` entry.
+fn anthropic_content_blocks(message: &ChatMessage) -> anyhow::Result<Vec<Value>> {
+    let mut blocks = Vec::new();
+    match message.content.as_ref() {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            if !text.is_empty() {
+                blocks.push(anthropic_text_block(text));
+            }
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                let text = match part {
+                    Value::String(text) => Some(text.as_str()),
+                    other => other.get("text").and_then(Value::as_str),
+                };
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    blocks.push(anthropic_text_block(text));
+                }
+            }
+        }
+        Some(other) => {
+            let text = other.to_string();
+            if !text.is_empty() {
+                blocks.push(anthropic_text_block(&text));
+            }
+        }
+    }
+    if let Some(tool_calls) = &message.tool_calls {
+        for call in tool_call_values(tool_calls)? {
+            let (id, name, input) = tool_call_parts(&call)?;
+            blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
+        }
+    }
+    Ok(blocks)
+}
+
+/// `max_tokens` for an Anthropic request: the first non-null token-cap
+/// setting, else the model's output limit, else 4096 (the field is
+/// required by the Messages API).
+fn anthropic_max_tokens(model: &ModelInfo) -> Value {
+    for key in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+        if let Some(value) = setting_value(model, key).filter(|value| !value.is_null()) {
+            return value.clone();
+        }
+    }
+    if let Some(output) = model
+        .limit
+        .as_ref()
+        .and_then(|limit| limit.get("output"))
+        .filter(|value| !value.is_null())
+    {
+        return output.clone();
+    }
+    json!(4096)
+}
+
+/// Pure: build the Anthropic Messages request body.
+///
+/// `system`/`developer` messages become the top-level `system` string
+/// (joined with `\n\n`); `tool`/`function` messages become `user` messages
+/// holding one `tool_result` block; every other message becomes a
+/// `user`/`assistant` message of content blocks. Extra `model.settings`
+/// merge first, then managed fields overwrite them; tools are emitted only
+/// when non-empty. `stream` is always `true`, and `max_tokens` is always
+/// present (see [`anthropic_max_tokens`]).
+///
+/// # Errors
+/// Returns an error for a `tool` message without `tool_call_id`, an
+/// unsupported `tool_calls` shape, a tool call without id/name, or tool-call
+/// arguments that are not valid JSON.
+pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut translated: Vec<Value> = Vec::new();
+    for message in messages {
+        if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
+            let text = content_text(message.content.as_ref());
+            if !text.is_empty() {
+                system_parts.push(text);
+            }
+            continue;
+        }
+        if message.role.eq_ignore_ascii_case("tool") || message.role.eq_ignore_ascii_case("function") {
+            let tool_use_id = message
+                .tool_call_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("config anthropic: tool message missing tool_call_id"))?;
+            translated.push(json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": content_text(message.content.as_ref()),
+                }],
+            }));
+            continue;
+        }
+        let role = if message.role.eq_ignore_ascii_case("assistant") {
+            "assistant"
+        } else {
+            "user"
+        };
+        let mut blocks = anthropic_content_blocks(message)?;
+        if blocks.is_empty() {
+            blocks.push(anthropic_text_block(&content_text(message.content.as_ref())));
+        }
+        translated.push(json!({ "role": role, "content": blocks }));
+    }
+
+    let mut body = Map::new();
+    if let Some(settings) = model.settings.as_object() {
+        for (key, value) in settings {
+            let managed = ANTHROPIC_MANAGED_BODY_KEYS.iter().any(|managed| managed.eq_ignore_ascii_case(key));
+            if !managed && !is_provider_setting_key(key) {
+                body.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    body.insert("model".into(), Value::String(model.model_id.clone()));
+    if !system_parts.is_empty() {
+        body.insert("system".into(), Value::String(system_parts.join("\n\n")));
+    }
+    body.insert("messages".into(), Value::Array(translated));
+    body.insert("stream".into(), Value::Bool(true));
+    body.insert("max_tokens".into(), anthropic_max_tokens(model));
+    if tools.is_empty() {
+        body.remove("tools");
+    } else {
+        let tools: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters,
+                })
+            })
+            .collect();
+        body.insert("tools".into(), Value::Array(tools));
+    }
+    Ok(Value::Object(body))
+}
+
+/// Anthropic Messages URL for `base_url`: `/v1/messages`, or `/messages`
+/// when the configured base already ends in `/v1`.
+fn anthropic_messages_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if base.to_ascii_lowercase().ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}{ANTHROPIC_MESSAGES_PATH}")
+    }
+}
+
+/// Normalise an Anthropic `stop_reason` to the chat-completions
+/// finish-reason vocabulary; unrecognised values pass through verbatim.
+fn anthropic_finish_reason(stop_reason: &str) -> String {
+    match stop_reason {
+        "end_turn" | "stop_sequence" => "stop".to_owned(),
+        "tool_use" => "tool_calls".to_owned(),
+        "max_tokens" => "length".to_owned(),
+        "refusal" => "content_filter".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 /// Convert a buffered, non-streaming `OpenAI` chat-completions reply into
 /// the same normalized events as the SSE reader. This is the fallback for
 /// compatible servers that ignore `stream: true` (the upstream mock
@@ -435,25 +971,125 @@ fn non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
     events
 }
 
-/// Stream the provider reply: `text/event-stream` bodies go through the
-/// shared SSE reader; any other body is buffered and translated by
-/// [`non_stream_events`] (or the shared SSE line parser when a server sent
-/// SSE lines under a JSON content type).
-async fn response_stream(response: reqwest::Response) -> BoxStream {
+/// Convert a buffered, non-streaming Anthropic Messages reply into
+/// normalized events. Fallback for servers that ignore `stream: true`.
+fn anthropic_non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let message: String = error.to_string().chars().take(512).collect();
+        events.push(Err(anyhow::anyhow!("provider stream error: {message}")));
+        return events;
+    }
+    if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+        events.push(Ok(StreamEvent::Usage(usage.clone())));
+    }
+    if let Some(blocks) = value.get("content").and_then(Value::as_array) {
+        for (index, block) in blocks.iter().enumerate() {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                        events.push(Ok(StreamEvent::TextDelta(text.to_owned())));
+                    }
+                }
+                Some("tool_use") => {
+                    events.push(Ok(StreamEvent::ToolCallDelta {
+                        index,
+                        id: block.get("id").and_then(Value::as_str).map(ToOwned::to_owned),
+                        name: block.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+                        args_delta: block.get("input").map_or_else(String::new, Value::to_string),
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(stop_reason) = value.get("stop_reason").and_then(Value::as_str) {
+        events.push(Ok(StreamEvent::Done {
+            finish_reason: Some(anthropic_finish_reason(stop_reason)),
+        }));
+    }
+    events
+}
+
+/// Buffered SSE stream for Anthropic Messages: the same unfold/buffer
+/// pattern as [`super::sse_openai_stream`], but complete chunks are fed
+/// through [`super::go::parse_anthropic_sse_line`].
+pub(crate) fn sse_anthropic_stream<S>(stream: S) -> BoxStream
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new());
+    Box::pin(futures_util::stream::unfold(
+        init,
+        |(mut stream, mut buf, mut pending)| async move {
+            loop {
+                if let Some(event) = pending.pop_front() {
+                    return Some((event, (stream, buf, pending)));
+                }
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        let cut = buf.rfind('\n').map(|index| index + 1).unwrap_or(0);
+                        if cut == 0 {
+                            continue;
+                        }
+                        let complete: String = buf.drain(..cut).collect();
+                        for event in super::go::parse_anthropic_sse_line(&complete) {
+                            pending.push_back(event);
+                        }
+                    }
+                    Some(Err(error)) => return Some((Err(error.into()), (stream, buf, pending))),
+                    None => {
+                        if buf.is_empty() {
+                            return None;
+                        }
+                        let rest = std::mem::take(&mut buf);
+                        for event in super::go::parse_anthropic_sse_line(&rest) {
+                            pending.push_back(event);
+                        }
+                        if let Some(event) = pending.pop_front() {
+                            return Some((event, (stream, buf, pending)));
+                        }
+                        return None;
+                    }
+                }
+            }
+        },
+    ))
+}
+
+/// Stream the provider reply for `transport`: `text/event-stream` bodies go
+/// through the matching SSE reader; any other body is buffered and
+/// translated (or handed to the SSE line parser when a server sent SSE lines
+/// under a JSON content type).
+async fn response_stream(response: reqwest::Response, transport: Transport) -> BoxStream {
     let is_sse = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
     if is_sse {
-        return crate::providers::sse_openai_stream(response.bytes_stream());
+        return match transport {
+            Transport::ChatCompletions => crate::providers::sse_openai_stream(response.bytes_stream()),
+            Transport::AnthropicMessages => sse_anthropic_stream(response.bytes_stream()),
+        };
     }
     match response.text().await {
         Ok(text) => {
             let events: Vec<anyhow::Result<StreamEvent>> = if text.trim_start().starts_with("data:") {
-                crate::providers::parse_sse_text(&text)
+                match transport {
+                    Transport::ChatCompletions => crate::providers::parse_sse_text(&text),
+                    Transport::AnthropicMessages => super::go::parse_anthropic_sse_line(&text),
+                }
             } else {
-                non_stream_events(&text)
+                match transport {
+                    Transport::ChatCompletions => non_stream_events(&text),
+                    Transport::AnthropicMessages => anthropic_non_stream_events(&text),
+                }
             };
             Box::pin(futures_util::stream::iter(events))
         }
@@ -508,18 +1144,39 @@ impl Provider for ConfigProvider {
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
-            let body = build_body(model, messages, tools)
-                .with_context(|| format!("build config provider request body for model {}", model.model_id))?;
             let base = self.base_url.trim_end_matches('/');
-            let url = format!("{base}{CHAT_COMPLETIONS_PATH}");
+            let (body, url) = match self.transport {
+                Transport::ChatCompletions => (
+                    build_body(model, messages, tools)
+                        .with_context(|| format!("build config provider request body for model {}", model.model_id))?,
+                    format!("{base}{CHAT_COMPLETIONS_PATH}"),
+                ),
+                Transport::AnthropicMessages => (
+                    build_anthropic_body(model, messages, tools)
+                        .with_context(|| format!("build config anthropic request body for model {}", model.model_id))?,
+                    anthropic_messages_url(base),
+                ),
+            };
             let mut headers: Vec<(String, String)> = self.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
             // Config model headers repeat the provider headers in the
             // catalog; `push_header` replaces instead of duplicating.
             for (name, value) in &model.headers {
                 push_header(&mut headers, name, value);
             }
-            if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
-                push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+            match self.transport {
+                Transport::ChatCompletions => {
+                    if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
+                        push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+                    }
+                }
+                Transport::AnthropicMessages => {
+                    if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
+                        push_header(&mut headers, "x-api-key", key);
+                    }
+                    if !has_header(&headers, "anthropic-version") {
+                        push_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
+                    }
+                }
             }
             if !has_header(&headers, "x-opencode-session") {
                 push_header(&mut headers, "x-opencode-session", session_id);
@@ -544,7 +1201,7 @@ impl Provider for ConfigProvider {
                 }
                 anyhow::bail!("config provider {} request failed with status {status}: {text}", self.id);
             }
-            Ok(response_stream(response).await)
+            Ok(response_stream(response, self.transport).await)
         })
     }
 }
@@ -617,20 +1274,44 @@ mod tests {
     }
 
     #[test]
-    fn from_config_requires_openai_compatible_package_or_missing_package() {
-        // No package + baseURL: generic dispatch.
-        assert!(ConfigProvider::from_config("bare", &json!({"settings": {"baseURL": "http://127.0.0.1:9/v1"}})).is_some());
+    fn from_config_qualifies_compatible_packages_and_anthropic_transport() {
+        // No package + baseURL: generic chat-completions dispatch.
+        let bare =
+            ConfigProvider::from_config("bare", &json!({"settings": {"baseURL": "http://127.0.0.1:9/v1"}})).expect("bare config provider");
+        assert_eq!(bare.transport, Transport::ChatCompletions);
 
-        // Explicit non-compatible package is not claimed.
+        // OpenAI-compatible packages keep chat completions.
+        let compatible = ConfigProvider::from_config(
+            "compatible",
+            &json!({"package": "aisdk:@ai-sdk/openai-compatible", "settings": {"baseURL": "http://127.0.0.1:9/v1"}}),
+        )
+        .expect("compatible config provider");
+        assert_eq!(compatible.transport, Transport::ChatCompletions);
+
+        // Anthropic packages select the Messages transport, native or legacy.
+        let anthropic = ConfigProvider::from_config(
+            "anthropic",
+            &json!({"package": "@opencode/ai/providers/anthropic", "settings": {"baseURL": "http://127.0.0.1:9/v1"}}),
+        )
+        .expect("anthropic config provider");
+        assert_eq!(anthropic.transport, Transport::AnthropicMessages);
+        let legacy = ConfigProvider::from_config(
+            "legacy-anthropic",
+            &json!({"npm": "@ai-sdk/anthropic", "api": "http://127.0.0.1:9/v1"}),
+        )
+        .expect("legacy anthropic config provider");
+        assert_eq!(legacy.transport, Transport::AnthropicMessages);
+
+        // Other packages are not claimed.
         assert!(
             ConfigProvider::from_config(
-                "anthropic",
-                &json!({"package": "@opencode/ai/providers/anthropic", "settings": {"baseURL": "http://127.0.0.1:9/v1"}})
+                "other",
+                &json!({"package": "aisdk:@ai-sdk/google", "settings": {"baseURL": "http://127.0.0.1:9/v1"}})
             )
             .is_none()
         );
 
-        // Compatible package without baseURL cannot dispatch.
+        // A qualifying package without baseURL cannot dispatch.
         assert!(
             ConfigProvider::from_config(
                 "nobase",
@@ -647,17 +1328,18 @@ mod tests {
         let providers = collect_config_providers(&json!({
             "providers": {
                 "one": {"package": "aisdk:@ai-sdk/openai-compatible", "settings": {"baseURL": "http://one.test/v1"}},
-                "skip": {"package": "aisdk:@ai-sdk/anthropic", "settings": {"baseURL": "http://skip.test/v1"}}
+                "anthropic": {"package": "aisdk:@ai-sdk/anthropic", "settings": {"baseURL": "http://anthropic.test/v1"}}
             },
             "provider": {
                 "two": {"api": "http://two.test/v1", "options": {"apiKey": "k"}},
                 "one": {"settings": {"baseURL": "http://one-again.test/v1"}}
             }
         }));
-        assert_eq!(providers.len(), 2);
-        assert_eq!(providers[0].id, "one");
-        assert_eq!(providers[0].base_url, "http://one-again.test/v1");
-        assert_eq!(providers[1].id, "two");
+        assert_eq!(providers.len(), 3);
+        assert_eq!(providers[0].id, "anthropic");
+        assert_eq!(providers[1].id, "one");
+        assert_eq!(providers[1].base_url, "http://one-again.test/v1");
+        assert_eq!(providers[2].id, "two");
     }
 
     #[test]
@@ -680,6 +1362,96 @@ mod tests {
         // A second merge replaces in place rather than appending a duplicate.
         registry.merge_config(&cfg);
         assert_eq!(registry.providers.iter().filter(|provider| provider.id() == "local").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn discover_config_models_reads_models_endpoint_with_bearer() {
+        let server = spawn_fake_server(
+            200,
+            "OK",
+            "application/json",
+            json!({"data": [
+                {"id": "alpha", "object": "model"},
+                {"id": "beta", "name": "Beta Model"},
+                {"name": "no-id"}
+            ]})
+            .to_string(),
+        );
+        let cfg = json!({
+            "providers": {
+                "mockprov": {
+                    "package": "aisdk:@ai-sdk/openai-compatible",
+                    "settings": {"baseURL": server.base_url.clone(), "apiKey": "secret"}
+                }
+            }
+        });
+
+        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        let ids: Vec<&str> = discovered.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["alpha", "beta"]);
+
+        let beta = &discovered[1];
+        assert_eq!(beta.model_id, "beta");
+        assert_eq!(beta.provider_id, "mockprov");
+        assert_eq!(beta.model_type, "chat");
+        assert_eq!(beta.name, "Beta Model");
+        assert!(beta.cost.is_none());
+        assert_eq!(beta.capabilities, json!({"tools": true, "input": ["text"], "output": ["text"]}));
+
+        let captured = server.captured();
+        assert!(captured.starts_with("GET /v1/models"), "request: {captured}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer secret"));
+    }
+
+    #[tokio::test]
+    async fn refresh_config_models_merges_discovered_models_into_registry() {
+        let server = spawn_fake_server(
+            200,
+            "OK",
+            "application/json",
+            json!({"data": [{"id": "alpha"}, {"id": "declared"}]}).to_string(),
+        );
+        let cfg = json!({
+            "providers": {
+                "mockprov": {
+                    "package": "aisdk:@ai-sdk/openai-compatible",
+                    "settings": {"baseURL": server.base_url.clone()},
+                    "models": {"declared": {"name": "Declared"}}
+                }
+            }
+        });
+        let mut registry = super::super::build_registry();
+        registry.merge_config(&cfg);
+
+        let discovered = refresh_config_models(&registry, &cfg).await;
+        assert_eq!(discovered.len(), 1, "explicit config models win over discovered duplicates");
+        assert_eq!(discovered[0].id, "alpha");
+        assert!(registry.model("mockprov", "alpha").is_some());
+        assert_eq!(
+            registry.model("mockprov", "declared").map(|model| model.name).as_deref(),
+            Some("Declared")
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_config_models_skips_fetch_models_false_and_missing_base_url() {
+        let server = spawn_fake_server(200, "OK", "application/json", json!({"data": [{"id": "nope"}]}).to_string());
+        let cfg = json!({
+            "providers": {
+                "disabled": {
+                    "package": "aisdk:@ai-sdk/openai-compatible",
+                    "settings": {"baseURL": server.base_url.clone(), "apiKey": "secret", "fetchModels": false}
+                },
+                "nobase": {
+                    "package": "aisdk:@ai-sdk/openai-compatible",
+                    "settings": {"apiKey": "secret"}
+                }
+            }
+        });
+
+        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        assert!(discovered.is_empty());
+        assert!(server.captured().is_empty(), "disabled provider must not be queried");
     }
 
     #[test]
@@ -751,6 +1523,137 @@ mod tests {
                     "parameters": {"type": "object"}
                 }
             }])
+        );
+    }
+
+    #[test]
+    fn build_anthropic_body_hoists_system_and_maps_messages_tools() {
+        let model = test_model(json!({
+            "baseURL": "http://evil.test/v1",
+            "apiKey": "secret",
+            "max_tokens": 128,
+            "temperature": 0.3,
+            "model": "evil/model",
+            "stream": false,
+            "stream_options": {"include_usage": true}
+        }));
+        let messages = [ChatMessage::text("system", "be terse"), ChatMessage::text("user", "hello")];
+        let tool = ToolDef {
+            name: "get_weather".into(),
+            description: "Get the weather".into(),
+            parameters: json!({"type": "object"}),
+        };
+        let body = build_anthropic_body(&model, &messages, &[tool]).expect("anthropic body");
+
+        assert_eq!(body["model"], json!("mock-1"));
+        assert_eq!(body["max_tokens"], json!(128));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["system"], json!("be terse"));
+        assert_eq!(
+            body["messages"],
+            json!([{"role": "user", "content": [{"type": "text", "text": "hello"}]}])
+        );
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "name": "get_weather",
+                "description": "Get the weather",
+                "input_schema": {"type": "object"}
+            }])
+        );
+        assert_eq!(body["temperature"], json!(0.3));
+        for dropped in ["baseURL", "apiKey", "stream_options"] {
+            assert!(body.get(dropped).is_none(), "{dropped} leaked into the body");
+        }
+    }
+
+    #[test]
+    fn build_anthropic_body_defaults_max_tokens_and_maps_tool_round_trips() {
+        let mut model = test_model(json!({}));
+        model.limit = Some(json!({"output": 2048}));
+        let assistant = ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!(null)),
+            tool_calls: Some(json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}
+            }])),
+            tool_call_id: None,
+            name: None,
+        };
+        let tool_result = ChatMessage {
+            role: "tool".into(),
+            content: Some(json!("found")),
+            tool_calls: None,
+            tool_call_id: Some("call_1".into()),
+            name: None,
+        };
+        let body = build_anthropic_body(&model, &[assistant, tool_result], &[]).expect("anthropic body");
+
+        assert_eq!(body["max_tokens"], json!(2048));
+        assert!(body.get("tools").is_none());
+        assert_eq!(
+            body["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_1", "name": "lookup", "input": {"q": "x"}}]
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "found"}]
+                }
+            ])
+        );
+
+        // The Messages API requires max_tokens even with no settings/limit.
+        let plain = build_anthropic_body(&test_model(json!({})), &[ChatMessage::text("user", "hi")], &[]).expect("plain body");
+        assert_eq!(plain["max_tokens"], json!(4096));
+        assert!(plain.get("system").is_none());
+    }
+
+    #[test]
+    fn anthropic_non_stream_events_maps_text_usage_and_stop_reason() {
+        let events = anthropic_non_stream_events(
+            &json!({
+                "content": [
+                    {"type": "text", "text": "Hello"},
+                    {"type": "tool_use", "id": "call_1", "name": "lookup", "input": {"q": "x"}}
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 2},
+                "stop_reason": "end_turn"
+            })
+            .to_string(),
+        );
+        let events: Vec<_> = events.into_iter().map(|event| event.expect("event")).collect();
+        assert!(matches!(&events[0], StreamEvent::Usage(usage) if usage["input_tokens"] == json!(3)));
+        assert!(matches!(&events[1], StreamEvent::TextDelta(text) if text == "Hello"));
+        assert!(matches!(
+            &events[2],
+            StreamEvent::ToolCallDelta { index: 1, id: Some(id), name: Some(name), args_delta }
+                if id == "call_1" && name == "lookup" && args_delta == "{\"q\":\"x\"}"
+        ));
+        assert!(matches!(&events[3], StreamEvent::Done { finish_reason: Some(reason) } if reason == "stop"));
+
+        assert!(anthropic_non_stream_events("nope").is_empty());
+        let error = anthropic_non_stream_events(&json!({"error": {"type": "overloaded_error"}}).to_string());
+        assert!(error.len() == 1 && error[0].is_err());
+    }
+
+    #[test]
+    fn anthropic_messages_url_handles_base_with_and_without_v1() {
+        assert_eq!(
+            anthropic_messages_url("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_url("https://api.anthropic.com/v1/"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_url("http://127.0.0.1:9/proxy"),
+            "http://127.0.0.1:9/proxy/v1/messages"
         );
     }
 
@@ -889,6 +1792,33 @@ mod tests {
         .join("\n")
     }
 
+    fn anthropic_sse_body() -> String {
+        [
+            "event: message_start",
+            r#"data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],"model":"mock-1","usage":{"input_tokens":3,"output_tokens":1}}}"#,
+            "",
+            "event: content_block_start",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            "",
+            "event: content_block_delta",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#,
+            "",
+            "event: content_block_delta",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#,
+            "",
+            "event: content_block_stop",
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            "",
+            "event: message_delta",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            "",
+            "event: message_stop",
+            r#"data: {"type":"message_stop"}"#,
+            "",
+        ]
+        .join("\n")
+    }
+
     async fn collect(stream: BoxStream) -> Vec<StreamEvent> {
         use futures_util::StreamExt;
         let mut stream = stream;
@@ -958,6 +1888,94 @@ mod tests {
         assert_eq!(body["model"], json!("mock-1"));
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_anthropic_posts_messages_with_x_api_key_and_parses_sse() {
+        let server = spawn_fake_server(200, "OK", "text/event-stream", anthropic_sse_body());
+        let provider = ConfigProvider::new(
+            "mockprov",
+            server.base_url.clone(),
+            Some("secret".into()),
+            BTreeMap::from([("x-tenant".into(), "t".into())]),
+        )
+        .with_transport(Transport::AnthropicMessages);
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("system", "be terse"), ChatMessage::text("user", "hello")];
+
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(&model, &messages, &[], "session-1", &[]),
+        )
+        .await
+        .expect("stream_chat timed out")
+        .expect("stream_chat succeeds");
+        let events = collect(stream).await;
+
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Usage(usage) if usage["input_tokens"] == json!(3)))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Usage(usage) if usage["output_tokens"] == json!(2)))
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Done {
+                finish_reason: Some(reason)
+            } if reason == "stop"
+        )));
+
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /v1/messages"), "request: {captured}");
+        assert_eq!(server.captured_header("x-api-key").as_deref(), Some("secret"));
+        assert_eq!(server.captured_header("anthropic-version").as_deref(), Some("2023-06-01"));
+        assert_eq!(server.captured_header("Authorization"), None);
+        assert_eq!(server.captured_header("x-tenant").as_deref(), Some("t"));
+        assert_eq!(server.captured_header("x-opencode-session").as_deref(), Some("session-1"));
+        let body = server.captured_body();
+        assert_eq!(body["model"], json!("mock-1"));
+        assert_eq!(body["max_tokens"], json!(4096));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["system"], json!("be terse"));
+        assert_eq!(
+            body["messages"],
+            json!([{"role": "user", "content": [{"type": "text", "text": "hello"}]}])
+        );
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_chat_anthropic_maps_error_status() {
+        let server = spawn_fake_server(
+            500,
+            "Internal Server Error",
+            "application/json",
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"boom"}}"#.into(),
+        );
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), Some("secret".into()), BTreeMap::new())
+            .with_transport(Transport::AnthropicMessages);
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "hello")];
+
+        let result = provider.stream_chat(&model, &messages, &[], "session-1", &[]).await;
+        let Err(error) = result else {
+            panic!("status error must not produce a stream");
+        };
+        let message = error.to_string();
+        assert!(message.contains("500"), "{message}");
+        assert!(message.contains("boom"), "{message}");
     }
 
     #[tokio::test]

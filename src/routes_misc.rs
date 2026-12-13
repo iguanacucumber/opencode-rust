@@ -629,8 +629,31 @@ async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Va
         .filter(|s| !s.is_empty())
         .map(|s| s.to_owned())
         .unwrap_or_else(|| crate::types::gen_id("cred"));
-    let label = body.get("label").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-    let activate = body.get("activate").and_then(|v| v.as_bool()).unwrap_or(false);
+    let label = body.get("label").and_then(|v| v.as_str()).unwrap_or("default").to_owned();
+    let activate_flag = body.get("activate").and_then(|v| v.as_bool());
+    // Upstream Credential.create: the new credential becomes the integration's
+    // selection unless `activate: false` and that integration already has one.
+    let activate = {
+        let guard = lock_credentials();
+        if guard.iter().any(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+            return err_status(
+                StatusCode::CONFLICT,
+                crate::types::err_body(
+                    "ConflictError",
+                    &format!("Credential already exists: {id}"),
+                    vec![("resource", json!(id))],
+                ),
+            )
+            .into_response();
+        }
+        let same = guard
+            .iter()
+            .any(|e| e.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()));
+        match activate_flag {
+            Some(false) => !same,
+            _ => true,
+        }
+    };
     let entry = json!({
         "id": id,
         "integrationID": integration_id,
@@ -642,8 +665,10 @@ async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Va
         let mut guard = lock_credentials();
         if activate {
             for existing in guard.iter_mut() {
-                if let Some(obj) = existing.as_object_mut() {
-                    obj.insert("active".to_string(), Value::Bool(false));
+                if existing.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()) {
+                    if let Some(obj) = existing.as_object_mut() {
+                        obj.insert("active".to_string(), Value::Bool(false));
+                    }
                 }
             }
         }
@@ -682,20 +707,32 @@ async fn credential_patch(Path(id): Path<String>, body: axum::body::Bytes) -> St
 }
 
 async fn credential_activate(State(s): State<crate::AppState>, Path(id): Path<String>) -> StatusCode {
-    let mut integration_id: Option<String> = None;
+    // Upstream Credential.activate: unknown id is a silent no-op; only the
+    // target's own integration selection changes.
+    let mut switched: Option<String> = None;
     {
         let mut guard = lock_credentials();
-        for entry in guard.iter_mut() {
-            let is_target = entry.get("id").and_then(|v| v.as_str()) == Some(id.as_str());
-            if is_target {
-                integration_id = entry.get("integrationID").and_then(|v| v.as_str()).map(|x| x.to_string());
+        let target = guard
+            .iter()
+            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+            .cloned();
+        if let Some(target) = target {
+            let iid = target.get("integrationID").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let already = target.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+            for entry in guard.iter_mut() {
+                if entry.get("integrationID").and_then(|v| v.as_str()) == Some(iid.as_str()) {
+                    let is_target = entry.get("id").and_then(|v| v.as_str()) == Some(id.as_str());
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("active".to_string(), Value::Bool(is_target));
+                    }
+                }
             }
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("active".to_string(), Value::Bool(is_target));
+            if !already {
+                switched = Some(iid);
             }
         }
     }
-    if let Some(iid) = integration_id {
+    if let Some(iid) = switched {
         s.bus.publish(
             s.bus
                 .envelope("credential.switched", None, json!({"integrationID": iid, "credentialID": id})),
@@ -4744,50 +4781,352 @@ fn make_video_id() -> String {
     format!("video_{hex_part}{tail}")
 }
 
+const VIDEO_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const VIDEO_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const VIDEO_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+fn video_not_found(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "VideoNotFoundError",
+            &format!("Video not found: {id}"),
+            vec![("videoID", json!(id))],
+        ),
+    )
+}
+
+fn video_job(id: &str) -> Option<Value> {
+    lock_video_jobs()
+        .iter()
+        .find(|j| j.get("id").and_then(|v| v.as_str()) == Some(id))
+        .cloned()
+}
+
+fn openrouter_video_model(model_id: &str) -> crate::types::ModelInfo {
+    crate::types::ModelInfo {
+        id: model_id.to_owned(),
+        model_id: model_id.to_owned(),
+        provider_id: "openrouter".into(),
+        model_type: "video".into(),
+        family: None,
+        name: model_id.to_owned(),
+        package: None,
+        settings: json!({}),
+        headers: BTreeMap::new(),
+        capabilities: json!({}),
+        variants: Vec::new(),
+        cost: None,
+        limit: None,
+        enabled: true,
+        status: None,
+    }
+}
+
+/// Video models may be absent from the cached registry (the fallback
+/// catalog has none and the live catalog only carries chat/image models);
+/// OpenRouter's `/videos/models` list is not consulted here. Accept any
+/// openrouter slug as a video request and reuse the shared resolver for
+/// catalogued models so non-video model types still fail with 422.
+fn resolve_video_model(
+    s: &crate::AppState,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<crate::types::ModelInfo, axum::response::Response> {
+    if provider_id.eq_ignore_ascii_case("openrouter") && s.registry.model(provider_id, model_id).is_none() {
+        return Ok(openrouter_video_model(model_id));
+    }
+    resolve_generate_model(s, provider_id, model_id, "video")
+}
+
+fn openrouter_provider_for(model: &crate::types::ModelInfo) -> crate::providers::openrouter::OpenRouterProvider {
+    let mut provider = crate::providers::openrouter::OpenRouterProvider::from_env();
+    // An explicit environment override (used by local probes/tests) wins;
+    // otherwise honor the model's configured base URL.
+    if std::env::var("OPENROUTER_BASE_URL").ok().filter(|v| !v.is_empty()).is_none() {
+        if let Some(base) = model
+            .settings
+            .get("baseURL")
+            .or_else(|| model.settings.get("baseUrl"))
+            .and_then(Value::as_str)
+            .filter(|base| !base.is_empty())
+        {
+            provider.base_url = base.to_owned();
+        }
+    }
+    provider
+}
+
+fn video_provider_failure(provider_id: &str, message: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::BAD_GATEWAY,
+        crate::types::err_body(
+            "ProviderRequestError",
+            message,
+            vec![("providerID", json!(provider_id)), ("reason", json!("provider"))],
+        ),
+    )
+}
+
+fn video_status_error(status: &Value) -> String {
+    if let Some(error) = status.get("error") {
+        if let Some(message) = error.as_str().filter(|message| !message.is_empty()) {
+            return message.to_owned();
+        }
+        if let Some(message) = error.get("message").and_then(Value::as_str).filter(|message| !message.is_empty()) {
+            return message.to_owned();
+        }
+    }
+    status
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .unwrap_or("video generation failed")
+        .to_owned()
+}
+
+fn finish_video_job_failed(id: &str, reason: &str, error: &str) {
+    let mut jobs = lock_video_jobs();
+    if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
+        job["status"] = json!("failed");
+        job["error"] = json!(error);
+        job["reason"] = json!(reason);
+    }
+}
+
+fn store_video_output(state: &crate::AppState, id: &str, bytes: &[u8], mime: &str) -> Result<(), String> {
+    if bytes.len() > VIDEO_MAX_BYTES {
+        return Err("video output exceeds 512 MiB".into());
+    }
+    let hash = crate::storage::sha256_hex(bytes);
+    if !matches!(state.engine.db.get_blob(&hash), Ok(Some(_))) {
+        state
+            .engine
+            .db
+            .put_blob(&hash, bytes, mime)
+            .map_err(|e| format!("blob storage unavailable: {e}"))?;
+    }
+    let blob_id = make_blob_id();
+    state
+        .engine
+        .db
+        .put_catalog2(&blob_id, &hash, mime, bytes.len() as i64, None, None, Some("video"), None)
+        .map_err(|e| format!("blob catalog unavailable: {e}"))?;
+    let now = crate::types::now_ms();
+    let info = json!({
+        "type": "video",
+        "id": blob_id,
+        "mime": mime,
+        "bytes": bytes.len(),
+        "time": {"created": now, "updated": now},
+    });
+    lock_blobs().push(BlobEntry {
+        info,
+        bytes: bytes.to_vec(),
+        hash,
+    });
+    let mut jobs = lock_video_jobs();
+    if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
+        job["status"] = json!("completed");
+        job["blobs"] = json!([{"id": blob_id, "mime": mime, "bytes": bytes.len()}]);
+    }
+    Ok(())
+}
+
+async fn download_video_output(
+    provider: &crate::providers::openrouter::OpenRouterProvider,
+    url: &str,
+) -> Result<(Vec<u8>, String), String> {
+    let mut request = provider.client.get(url);
+    if let Some(key) = provider.api_key.as_deref().filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let resp = request.send().await.map_err(|e| format!("video download failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("video download {status}"));
+    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or(value).trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("video/mp4")
+        .to_owned();
+    let bytes = resp.bytes().await.map_err(|e| format!("read video download failed: {e}"))?;
+    if bytes.len() > VIDEO_MAX_BYTES {
+        return Err("video output exceeds 512 MiB".into());
+    }
+    Ok((bytes.to_vec(), mime))
+}
+
+async fn poll_video_job(
+    state: crate::AppState,
+    id: String,
+    polling_url: String,
+    provider: crate::providers::openrouter::OpenRouterProvider,
+    interval: std::time::Duration,
+    timeout: std::time::Duration,
+) {
+    let started = std::time::Instant::now();
+    let mut last_error = String::new();
+    loop {
+        tokio::time::sleep(interval).await;
+        if started.elapsed() >= timeout {
+            let message = if last_error.is_empty() {
+                "video generation timed out".to_owned()
+            } else {
+                format!("video generation timed out: {last_error}")
+            };
+            finish_video_job_failed(&id, "unknown", &message);
+            return;
+        }
+        let status = match provider.video_status(&polling_url).await {
+            Ok(status) => status,
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
+        match status.get("status").and_then(Value::as_str).unwrap_or_default() {
+            "completed" => {
+                let Some(url) = status
+                    .get("unsigned_urls")
+                    .and_then(Value::as_array)
+                    .and_then(|urls| urls.first())
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.is_empty())
+                else {
+                    finish_video_job_failed(&id, "unknown", "video generation returned no output");
+                    return;
+                };
+                match download_video_output(&provider, url).await {
+                    Ok((bytes, mime)) => {
+                        if let Err(error) = store_video_output(&state, &id, &bytes, &mime) {
+                            finish_video_job_failed(&id, "unknown", &error);
+                        }
+                    }
+                    Err(error) => finish_video_job_failed(&id, "unknown", &error),
+                }
+                return;
+            }
+            "failed" | "cancelled" | "expired" => {
+                let reason = status.get("status").and_then(Value::as_str).unwrap_or("failed");
+                let error = video_status_error(&status);
+                finish_video_job_failed(&id, reason, &error);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn start_video_job(
+    s: &crate::AppState,
+    provider: crate::providers::openrouter::OpenRouterProvider,
+    model: &crate::types::ModelInfo,
+    prompt: &str,
+) -> Result<Value, axum::response::Response> {
+    if !model.provider_id.eq_ignore_ascii_case("openrouter") {
+        return Err(video_provider_failure(
+            &model.provider_id,
+            "video generation provider is unavailable in this server",
+        ));
+    }
+    let started = provider
+        .video_start(&model.model_id, prompt)
+        .await
+        .map_err(|error| video_provider_failure(&model.provider_id, &error.to_string()))?;
+    let polling_url = started
+        .get("polling_url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| video_provider_failure(&model.provider_id, "video provider returned no polling_url"))?
+        .to_owned();
+    let id = make_video_id();
+    lock_video_jobs().push(json!({
+        "id": id.clone(),
+        "status": "running",
+        "pollingURL": polling_url.clone(),
+        "providerID": model.provider_id.clone(),
+        "model": model.model_id.clone(),
+        "prompt": prompt,
+    }));
+    tokio::spawn(poll_video_job(
+        s.clone(),
+        id.clone(),
+        polling_url,
+        provider,
+        VIDEO_POLL_INTERVAL,
+        VIDEO_POLL_TIMEOUT,
+    ));
+    Ok(json!({"id": id, "status": "running"}))
+}
+
+fn video_job_wire(s: &crate::AppState, job: &Value) -> Value {
+    let id = job.get("id").and_then(Value::as_str).unwrap_or_default();
+    match job.get("status").and_then(Value::as_str).unwrap_or("running") {
+        "completed" => {
+            let mut blobs = Vec::new();
+            if let Some(stored) = job.get("blobs").and_then(Value::as_array) {
+                for blob in stored {
+                    let Some(blob_id) = blob.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    match s.engine.db.get_catalog_wire(blob_id) {
+                        Ok(Some(wire)) => blobs.push(blob_wire_from_db(wire)),
+                        _ => blobs.push(blob.clone()),
+                    }
+                }
+            }
+            json!({"id": id, "status": "completed", "blobs": blobs})
+        }
+        status @ ("failed" | "error") => json!({
+            "id": id,
+            "status": status,
+            "error": job.get("error").and_then(Value::as_str).unwrap_or("video generation failed"),
+            "reason": job.get("reason").and_then(Value::as_str).unwrap_or("unknown"),
+        }),
+        _ => json!({"id": id, "status": "running"}),
+    }
+}
+
 async fn generate_video_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
-    if parsed.get("prompt").and_then(|v| v.as_str()).is_none() {
+    let Some(prompt) = parsed.get("prompt").and_then(|v| v.as_str()) else {
         return err_status(
             StatusCode::BAD_REQUEST,
             crate::types::invalid_request("prompt is required and must be a string"),
         )
         .into_response();
-    }
+    };
+    let prompt = prompt.to_owned();
     let (p, mid) = match model_ref(&parsed) {
         Ok(v) => v,
         Err(resp) => return resp.into_response(),
     };
-    let _model = match resolve_generate_model(&s, &p, &mid, "video") {
+    let model = match resolve_video_model(&s, &p, &mid) {
         Ok(m) => m,
         Err(resp) => return resp.into_response(),
     };
-    if !has_any_credential() {
+    let provider = openrouter_provider_for(&model);
+    if provider.api_key.as_deref().filter(|key| !key.is_empty()).is_none() {
         return generate_unavailable("Generation credentials are unavailable").into_response();
     }
-    let id = make_video_id();
-    lock_video_jobs().push(json!({"id": id.clone(), "status": "running"}));
-    Json(json!({"data": {"id": id, "status": "running"}})).into_response()
+    match start_video_job(&s, provider, &model, &prompt).await {
+        Ok(data) => Json(json!({"data": data})).into_response(),
+        Err(resp) => resp,
+    }
 }
 
-async fn generate_video_get(Path(id): Path<String>) -> impl IntoResponse {
+async fn generate_video_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
     if !valid_video_id(&id) {
         return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid video id")).into_response();
     }
-    let found = lock_video_jobs()
-        .iter()
-        .find(|j| j.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-        .cloned();
-    match found {
-        Some(job) => Json(json!({"data": job})).into_response(),
-        None => err_status(
-            StatusCode::NOT_FOUND,
-            crate::types::err_body(
-                "VideoNotFoundError",
-                &format!("Video not found: {id}"),
-                vec![("videoID", json!(id))],
-            ),
-        )
-        .into_response(),
+    match video_job(&id) {
+        Some(job) => Json(json!({"data": video_job_wire(&s, &job)})).into_response(),
+        None => video_not_found(&id),
     }
 }
 
@@ -11251,7 +11590,11 @@ fn is_uuid(s: &str) -> bool {
     true
 }
 
-async fn push_device_register(State(s): State<crate::AppState>, Path(device_id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn push_device_register(
+    State(s): State<crate::AppState>,
+    Path(device_id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
     let parsed = body_json(&body);
     if !is_uuid(&device_id) {
         return bad_request("device id must be a UUID").into_response();
@@ -11368,7 +11711,11 @@ async fn push_device_update(Path(device_id): Path<String>, body: axum::body::Byt
     Json(json!({"data": device.clone()})).into_response()
 }
 
-async fn push_device_session_set(State(s): State<crate::AppState>, Path((device_id, session_id)): Path<(String, String)>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn push_device_session_set(
+    State(s): State<crate::AppState>,
+    Path((device_id, session_id)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
     let parsed = body_json(&body);
     let bell = match parse_bell(&parsed) {
         Ok(b) => b,
@@ -12888,4 +13235,323 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/debug/location", get(debug_locations).delete(debug_location_evict))
         .route("/api/debug/location/evict", post(debug_location_evict).delete(debug_location_evict))
         .route("/api/debug/heap-dump", post(heap_dump))
+}
+
+#[cfg(test)]
+mod video_generation_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    const FIXTURE: &[u8] = b"0123456789abcdefghij";
+
+    #[derive(Clone, Copy)]
+    enum FakeVideo {
+        Completed,
+        Failed,
+        SubmitError,
+    }
+
+    struct FakeVideoServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeVideoServer {
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().map(|guard| guard.clone()).unwrap_or_default()
+        }
+    }
+
+    fn find_header_end(buffer: &[u8]) -> Option<usize> {
+        buffer.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    fn request_content_length(header_block: &[u8]) -> usize {
+        String::from_utf8_lossy(header_block)
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap_or(0))
+            })
+            .unwrap_or(0)
+    }
+
+    fn spawn_video_server(kind: FakeVideo) -> FakeVideoServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind video fake server");
+        listener.set_nonblocking(true).expect("nonblocking video fake server");
+        let port = listener.local_addr().expect("video fake server addr").port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let base_for_thread = base_url.clone();
+        let expected = match kind {
+            FakeVideo::Completed => 3,
+            FakeVideo::Failed => 2,
+            FakeVideo::SubmitError => 1,
+        };
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut served = 0;
+            while served < expected && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    if let Some(header_end) = find_header_end(&request) {
+                        if request.len() >= header_end + 4 + request_content_length(&request[..header_end]) {
+                            break;
+                        }
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let first = text.lines().next().unwrap_or("").to_owned();
+                if let Ok(mut slot) = captured.lock() {
+                    slot.push(text);
+                }
+                let (status_line, content_type, body) = if first.starts_with("POST /videos") {
+                    match kind {
+                        FakeVideo::SubmitError => (
+                            "HTTP/1.1 402 Payment Required",
+                            "application/json",
+                            serde_json::json!({"error": {"message": "Insufficient credits"}})
+                                .to_string()
+                                .into_bytes(),
+                        ),
+                        _ => (
+                            "HTTP/1.1 200 OK",
+                            "application/json",
+                            serde_json::json!({
+                                "id": "or_job_1",
+                                "polling_url": format!("{base_for_thread}/poll"),
+                                "status": "pending",
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                    }
+                } else if first.starts_with("GET /poll") {
+                    let body = match kind {
+                        FakeVideo::Failed => serde_json::json!({
+                            "id": "or_job_1",
+                            "status": "failed",
+                            "error": {"message": "provider exploded"},
+                        }),
+                        _ => serde_json::json!({
+                            "id": "or_job_1",
+                            "status": "completed",
+                            "unsigned_urls": [format!("{base_for_thread}/content")],
+                        }),
+                    };
+                    ("HTTP/1.1 200 OK", "application/json", body.to_string().into_bytes())
+                } else if first.starts_with("GET /content") {
+                    ("HTTP/1.1 200 OK", "video/mp4", FIXTURE.to_vec())
+                } else {
+                    ("HTTP/1.1 404 Not Found", "text/plain", b"not found".to_vec())
+                };
+                let response = format!(
+                    "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+                served += 1;
+            }
+        });
+        FakeVideoServer { base_url, requests }
+    }
+
+    fn test_state() -> crate::AppState {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("opencode-rust-video-test-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create video test directory");
+        let db = Arc::new(crate::storage::Db::open(&root.join("video.db")).expect("open video test db"));
+        let registry = Arc::new(crate::providers::build_registry());
+        let bus = crate::events::EventBus::new();
+        let directory = root.display().to_string();
+        let engine = Arc::new(crate::session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
+        crate::AppState {
+            registry,
+            engine,
+            bus,
+            directory,
+            models_json: Arc::new(std::sync::RwLock::new(String::new())),
+            pty_hub: Arc::new(crate::pty_ws::PtyHub::default()),
+            pty_tickets: Arc::new(crate::pty_ws::TicketStore::default()),
+            pty_persistent: Arc::new(crate::pty_ws::PersistentPtyHub::default()),
+            space_store: Arc::new(crate::space::SpaceStore::new()),
+            password: None,
+            pairing: Arc::new(crate::pairing::PairingStore::default()),
+            service_status: crate::service_status::SharedServiceStatus::new(),
+        }
+    }
+
+    fn test_model(base_url: &str) -> crate::types::ModelInfo {
+        crate::types::ModelInfo {
+            id: "google/gemini-omni-1.1-flash".into(),
+            model_id: "google/gemini-omni-1.1-flash".into(),
+            provider_id: "openrouter".into(),
+            model_type: "video".into(),
+            family: None,
+            name: "Gemini Omni".into(),
+            package: None,
+            settings: json!({"baseURL": base_url}),
+            headers: BTreeMap::new(),
+            capabilities: json!({}),
+            variants: Vec::new(),
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: None,
+        }
+    }
+
+    async fn wait_video_done(id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(job) = video_job(id) {
+                let status = job.get("status").and_then(Value::as_str).unwrap_or("");
+                if status == "completed" || status == "failed" {
+                    return job;
+                }
+            }
+            assert!(Instant::now() < deadline, "video job {id} did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn video_job_completes_and_stores_blob_catalog_and_job() {
+        let server = spawn_video_server(FakeVideo::Completed);
+        let state = test_state();
+        let model = test_model(&server.base_url);
+        let provider = crate::providers::openrouter::OpenRouterProvider::new(Some("test-key".into()), server.base_url.clone());
+
+        let started = start_video_job(&state, provider, &model, "a red square")
+            .await
+            .expect("video start succeeds");
+        let id = started.get("id").and_then(Value::as_str).expect("job id").to_owned();
+        assert_eq!(started["status"], json!("running"));
+
+        let job = wait_video_done(&id).await;
+        assert_eq!(job["status"], json!("completed"), "{job}");
+        let blobs = job.get("blobs").and_then(Value::as_array).expect("job blobs");
+        assert_eq!(blobs.len(), 1, "{job}");
+        let blob_id = blobs[0].get("id").and_then(Value::as_str).expect("blob id");
+
+        let wire = video_job_wire(&state, &job);
+        assert_eq!(wire["status"], json!("completed"));
+        assert_eq!(wire["blobs"][0]["type"], json!("video"));
+        assert_eq!(wire["blobs"][0]["mime"], json!("video/mp4"));
+        assert_eq!(wire["blobs"][0]["bytes"], json!(FIXTURE.len()));
+        assert!(wire["blobs"][0].get("hash").is_none(), "catalog hash must not leak: {wire}");
+
+        let catalog = state
+            .engine
+            .db
+            .get_catalog_wire(blob_id)
+            .expect("read catalog")
+            .expect("catalog row");
+        assert_eq!(catalog["type"], json!("video"));
+        assert_eq!(catalog["mime"], json!("video/mp4"));
+        assert_eq!(catalog["bytes"], json!(FIXTURE.len()));
+
+        let hash = crate::storage::sha256_hex(FIXTURE);
+        let (bytes, mime) = state.engine.db.get_blob(&hash).expect("read blob").expect("blob bytes");
+        assert_eq!(bytes, FIXTURE);
+        assert_eq!(mime, "video/mp4");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[0].starts_with("POST /videos"), "{}", requests[0]);
+        assert!(
+            requests[0].to_ascii_lowercase().contains("authorization: bearer test-key"),
+            "{}",
+            requests[0]
+        );
+        let posted: Value = serde_json::from_str(requests[0].split_once("\r\n\r\n").expect("POST body").1).expect("start body JSON");
+        assert_eq!(posted["model"], json!("google/gemini-omni-1.1-flash"));
+        assert_eq!(posted["prompt"], json!("a red square"));
+        assert!(requests[1].starts_with("GET /poll"), "{}", requests[1]);
+        assert!(requests[2].starts_with("GET /content"), "{}", requests[2]);
+    }
+
+    #[tokio::test]
+    async fn video_job_marks_provider_failure() {
+        let server = spawn_video_server(FakeVideo::Failed);
+        let state = test_state();
+        let model = test_model(&server.base_url);
+        let provider = crate::providers::openrouter::OpenRouterProvider::new(Some("test-key".into()), server.base_url.clone());
+
+        let started = start_video_job(&state, provider, &model, "a blue circle")
+            .await
+            .expect("video start succeeds");
+        let id = started.get("id").and_then(Value::as_str).expect("job id").to_owned();
+
+        let job = wait_video_done(&id).await;
+        assert_eq!(job["status"], json!("failed"), "{job}");
+        assert_eq!(job["reason"], json!("failed"));
+        assert!(
+            job.get("error").and_then(Value::as_str).unwrap_or("").contains("provider exploded"),
+            "{job}"
+        );
+        let wire = video_job_wire(&state, &job);
+        assert_eq!(wire["status"], json!("failed"));
+        assert_eq!(wire["reason"], json!("failed"));
+        assert!(
+            wire.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains("provider exploded"),
+            "{wire}"
+        );
+        assert!(state.engine.db.list_catalog_wire().expect("list catalog").is_empty());
+    }
+
+    #[tokio::test]
+    async fn video_start_failure_creates_no_job() {
+        let server = spawn_video_server(FakeVideo::SubmitError);
+        let state = test_state();
+        let model = test_model(&server.base_url);
+        let provider = crate::providers::openrouter::OpenRouterProvider::new(Some("test-key".into()), server.base_url.clone());
+
+        let response = start_video_job(&state, provider, &model, "no-credits-prompt")
+            .await
+            .expect_err("402 submit fails");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("error body bytes");
+        let body: Value = serde_json::from_slice(&body).expect("error body JSON");
+        assert_eq!(body["_tag"], json!("ProviderRequestError"));
+        assert!(
+            body.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains("Insufficient credits"),
+            "{body}"
+        );
+        assert!(
+            lock_video_jobs()
+                .iter()
+                .all(|job| job.get("prompt").and_then(Value::as_str) != Some("no-credits-prompt")),
+            "submit failure must not create a job"
+        );
+    }
 }

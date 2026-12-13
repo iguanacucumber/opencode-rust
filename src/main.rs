@@ -522,14 +522,6 @@ async fn skill_file_route(State(s): State<AppState>, Path((skill_id, rel)): Path
 
 // ---- sessions ----
 
-#[derive(serde::Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct CreateSession {
-    agent: Option<String>,
-    model: Option<Value>,
-    title: Option<String>,
-}
-
 async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) -> impl IntoResponse {
     let b = body.map(|j| j.0).unwrap_or(json!({}));
     let input = session::CreateSessionInput {
@@ -1385,7 +1377,7 @@ async fn session_messages(
         }
         Err(session::MessageListError::InvalidType(t)) => invalid(format!("unknown message type: {t:?}")).into_response(),
         Err(session::MessageListError::InvalidOrder(o)) => invalid(format!("unknown message order: {o:?}")).into_response(),
-        Ok((data, previous, next)) if !s.engine.exists(&id) => (
+        Ok(_) if !s.engine.exists(&id) => (
             StatusCode::NOT_FOUND,
             Json(json!({"_tag": "SessionNotFoundError", "sessionID": id})),
         )
@@ -1425,7 +1417,7 @@ async fn session_interrupt(State(s): State<AppState>, Path(id): Path<String>) ->
     Json(json!({"cancelled": true})).into_response()
 }
 
-async fn active_sessions(State(s): State<AppState>) -> Json<Value> {
+async fn active_sessions(State(_): State<AppState>) -> Json<Value> {
     Json(json!({"data": {}}))
 }
 
@@ -1453,7 +1445,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
     let stream_id = events::stream_id();
     s.bus.register_stream(&stream_id);
     let store_rx = s.space_store.register_stream(&stream_id);
-    let mut rx = s.bus.subscribe();
+    let rx = s.bus.subscribe();
     let seed = s.bus.connected_envelope(&stream_id);
     let seed_ev = Event::default().json_data(seed).unwrap_or_else(|_| Event::default().data("{}"));
     let guard = StreamGuard {
@@ -1495,9 +1487,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
         }
     });
     let stream = futures_util::stream::once(async move { Ok(seed_ev) }).chain(rest);
-    Sse::new(stream)
-        .keep_alive(KeepAlive::new())
-        .into_response()
+    Sse::new(stream).keep_alive(KeepAlive::new()).into_response()
 }
 
 async fn fallback_html() -> Html<&'static str> {
@@ -1948,6 +1938,13 @@ async fn main() -> anyhow::Result<()> {
     {
         let cfg = config::load(&directory);
         registry.merge_config(&cfg.raw);
+        // Config providers with a `settings.baseURL` (and no
+        // `settings.fetchModels: false`) discover their model list, so
+        // `/api/model` lists models that are not repeated in the config.
+        let discovered = providers::config_provider::refresh_config_models(&registry, &cfg.raw).await;
+        if !discovered.is_empty() {
+            tracing::debug!(models = discovered.len(), "discovered config provider models");
+        }
         // Policy gate: `provider.use` deny rules remove providers (and their
         // models) entirely (upstream integration-policy semantics).
         let denied_all = cfg

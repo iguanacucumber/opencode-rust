@@ -35,10 +35,14 @@ const ANTHROPIC_MESSAGES_PATH: &str = "/anthropic/v1/messages";
 const OPENAI_RESPONSES_PATH: &str = "/openai/v1/responses";
 const OPENAI_CHAT_PATH: &str = "/openai/v1/chat/completions";
 /// Audio/embedding paths, relative to [`inference_root`].
+#[allow(dead_code)]
 const OPENAI_TRANSCRIPTIONS_PATH: &str = "/openai/v1/audio/transcriptions";
+#[allow(dead_code)]
 const OPENAI_SPEECH_PATH: &str = "/openai/v1/audio/speech";
+#[allow(dead_code)]
 const OPENAI_EMBEDDINGS_PATH: &str = "/openai/v1/embeddings";
 /// SystemOne decisions path, relative to [`inference_root`].
+#[allow(dead_code)]
 const SYSTEMONE_DECISIONS_PATH: &str = "/systemone/v1/systemone";
 /// Hosted GPT-Live sessions path, relative to the Zen inference root
 /// (`https://opencode.ai/inference`) — see [`voice_live_sessions_url`].
@@ -46,6 +50,7 @@ const OPENAI_LIVE_SESSIONS_PATH: &str = "/openai/v1/live/sessions";
 /// Hosted GPT-Live model started by [`GoProvider::voice_session`]. This
 /// is the only voice model upstream lists for the `opencode` (hosted)
 /// provider (engine `openai-live`, transport `webrtc`).
+#[allow(dead_code)]
 pub const VOICE_LIVE_MODEL: &str = "gpt-live-1";
 
 /// Body keys owned by [`build_body`]; values for these in
@@ -648,6 +653,7 @@ fn truncate_body(text: &str, max_chars: usize) -> String {
 /// `Content-Type` for an audio file name, by extension (matched
 /// case-insensitively). Unknown or missing extensions fall back to
 /// `application/octet-stream`.
+#[allow(dead_code)]
 fn audio_content_type(file_name: &str) -> &'static str {
     let extension = file_name.rsplit_once('.').map_or("", |(_, extension)| extension);
     match extension.to_ascii_lowercase().as_str() {
@@ -664,6 +670,7 @@ fn audio_content_type(file_name: &str) -> &'static str {
 
 /// Final path segment of `audio_path` (either separator counts), or
 /// `"audio"` when the path has no non-empty segment.
+#[allow(dead_code)]
 fn audio_file_name(audio_path: &str) -> String {
     audio_path
         .rsplit(|c| c == '/' || c == '\\')
@@ -675,6 +682,7 @@ fn audio_file_name(audio_path: &str) -> String {
 /// File name safe for a multipart `filename="..."` parameter: quotes,
 /// backslashes and CR/LF characters, which could break out of the
 /// quoted parameter or inject headers, become `_`.
+#[allow(dead_code)]
 fn multipart_file_name(file_name: &str) -> String {
     file_name
         .chars()
@@ -689,6 +697,7 @@ fn multipart_file_name(file_name: &str) -> String {
 /// enabled (see `Cargo.toml`: default-features off, json/stream/
 /// rustls only).
 #[must_use]
+#[allow(dead_code)]
 pub fn build_transcription_multipart(model: &str, file_name: &str, audio: &[u8], boundary: &str) -> Vec<u8> {
     let file_name = multipart_file_name(file_name);
     let mut body = Vec::new();
@@ -708,6 +717,7 @@ pub fn build_transcription_multipart(model: &str, file_name: &str, audio: &[u8],
 /// Boundary for a hand-built multipart body: process id, wall-clock
 /// nanoseconds and a per-process counter keep successive bodies (and
 /// other processes) from colliding with the file contents.
+#[allow(dead_code)]
 fn multipart_boundary() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -720,6 +730,7 @@ fn multipart_boundary() -> String {
 /// Pure: build the SystemOne decisions request body — `model`,
 /// `state` and `questions`, verbatim.
 #[must_use]
+#[allow(dead_code)]
 pub fn build_systemone_body(model: &str, state: &str, questions: &Value) -> Value {
     json!({ "model": model, "state": state, "questions": questions })
 }
@@ -765,6 +776,7 @@ pub struct GoProvider {
     pub org_id: Option<String>,
 }
 
+#[allow(dead_code)]
 impl GoProvider {
     pub fn from_env() -> Self {
         Self {
@@ -3102,6 +3114,7 @@ impl GoProvider {
     /// Propagates `decisions_systemone` errors (no API key, request
     /// failure, non-success status, or non-JSON body). Errors never
     /// contain the API key.
+    #[allow(dead_code)]
     pub async fn decisions(&self, model: &str, state: &str, questions: &Value) -> anyhow::Result<Value> {
         let reply = self.decisions_systemone(model, state, questions).await?;
         Ok(decisions_result_from_systemone_reply(&reply, questions))
@@ -3112,6 +3125,7 @@ impl GoProvider {
 /// `{name, ...}` objects), in order; entries without a non-empty
 /// string `name` are skipped. `type` is kept only when it names a
 /// typed decision kind (`predicate`/`choice`/`score`/`error`).
+#[allow(dead_code)]
 fn decisions_question_specs(questions: &Value) -> Vec<(String, Option<String>)> {
     let Some(items) = questions.as_array() else {
         return Vec::new();
@@ -3138,6 +3152,7 @@ fn decisions_question_specs(questions: &Value) -> Vec<(String, Option<String>)> 
 /// `choice`/`score`/`probability` field); a bare number for a
 /// predicate question becomes a clamped predicate answer; any other
 /// value passes through as-is.
+#[allow(dead_code)]
 fn decisions_map_answer(entry: &Value, name: &str, question_type: Option<&str>) -> Value {
     match entry {
         Value::Object(obj) => {
@@ -3183,6 +3198,7 @@ fn decisions_map_answer(entry: &Value, name: &str, question_type: Option<&str>) 
 /// `{"type": "error", "name": ..., "reason": "no_answer"}`. Unlike
 /// the `mod.rs` original there is no strict typed validation:
 /// present entries are kept as-is (see `decisions_map_answer`).
+#[allow(dead_code)]
 fn decisions_result_from_systemone_reply(reply: &Value, questions: &Value) -> Value {
     if let Some(answers) = reply.get("answers").and_then(Value::as_array) {
         return json!({ "answers": answers });
@@ -3343,13 +3359,17 @@ mod decisions_normalization_tests {
 // `{"limits": [...]}` / `{"budgets": [...]}` wrapper shapes.
 
 /// Default OpenCode Console server (upstream `ConsoleAccess.defaultServer`).
+#[allow(dead_code)]
 pub const CONSOLE_DEFAULT_SERVER: &str = "https://opencode.ai/console";
 /// Console budgets path, relative to [`CONSOLE_DEFAULT_SERVER`].
+#[allow(dead_code)]
 pub const CONSOLE_BUDGETS_PATH: &str = "/api/policies/current-budgets";
 /// Prefix of every [`GoProvider::usage_limits`] failure (upstream
 /// `UsageLimits.UnavailableError` message for budgets).
+#[allow(dead_code)]
 pub const USAGE_LIMITS_UNAVAILABLE_PREFIX: &str = "OpenCode Console budgets are unavailable";
 
+#[allow(dead_code)]
 fn usage_limits_unavailable(detail: impl std::fmt::Display) -> String {
     format!("{USAGE_LIMITS_UNAVAILABLE_PREFIX}: {detail}")
 }
@@ -3360,6 +3380,7 @@ fn usage_limits_unavailable(detail: impl std::fmt::Display) -> String {
 /// upstream's default server `https://opencode.ai/console`. The legacy
 /// `https://console.opencode.ai` origin rewrites onto the default
 /// server, mirroring upstream `ConsoleAccess.server`.
+#[allow(dead_code)]
 fn console_server_for_base(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     let origin = match trimmed.find("://") {
@@ -3380,12 +3401,14 @@ fn console_server_for_base(base_url: &str) -> String {
 /// Full Console budgets URL for a configured Go `base_url` (see
 /// [`console_server_for_base`]): `{console-server}/api/policies/current-budgets`.
 #[must_use]
+#[allow(dead_code)]
 pub fn console_budgets_url(base_url: &str) -> String {
     format!("{}{CONSOLE_BUDGETS_PATH}", console_server_for_base(base_url))
 }
 
 /// Insert `alias` into `object` as a clone of `source` when `alias` is
 /// absent and `source` is present (upstream wire name → mapped name).
+#[allow(dead_code)]
 fn insert_value_alias(object: &mut Map<String, Value>, alias: &str, source: &str) {
     if object.contains_key(alias) {
         return;
@@ -3402,6 +3425,7 @@ fn insert_value_alias(object: &mut Map<String, Value>, alias: &str, source: &str
 /// `spentDollars`, per-model `spent` ← `spentDollars`) and `vendors`
 /// reduced from `{id, name}` objects (or strings) to plain names, as
 /// upstream maps them. Non-object entries pass through unchanged.
+#[allow(dead_code)]
 fn normalize_console_budget(budget: &Value) -> Value {
     let Some(mut object) = budget.as_object().cloned() else {
         return budget.clone();
@@ -3435,6 +3459,7 @@ fn normalize_console_budget(budget: &Value) -> Value {
 /// Budget list carried by a Console budgets response: a bare array
 /// (upstream's actual wire shape), or a `{"limits": [...]}` /
 /// `{"budgets": [...]}` wrapper. `None` for any other shape.
+#[allow(dead_code)]
 fn console_budget_limits(value: &Value) -> Option<Vec<Value>> {
     let raw = value
         .as_array()
@@ -3443,6 +3468,7 @@ fn console_budget_limits(value: &Value) -> Option<Vec<Value>> {
     Some(raw.iter().map(normalize_console_budget).collect())
 }
 
+#[allow(dead_code)]
 fn usage_limits_value(workspace: &str, limits: Vec<Value>) -> Value {
     json!({ "workspace": workspace, "limits": limits.clone(), "budgets": limits })
 }
@@ -3450,6 +3476,7 @@ fn usage_limits_value(workspace: &str, limits: Vec<Value>) -> Value {
 /// Percent-encode one `application/x-www-form-urlencoded` component:
 /// unreserved bytes pass through, space becomes `+`, everything else
 /// becomes `%XX` (uppercase hex of the UTF-8 bytes).
+#[allow(dead_code)]
 fn form_urlencode_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for &byte in input.as_bytes() {
@@ -3468,6 +3495,7 @@ fn form_urlencode_component(input: &str) -> String {
 /// present and non-empty). Values are form-encoded; secrets appear
 /// only in the returned body, never in errors.
 #[must_use]
+#[allow(dead_code)]
 pub fn build_oauth_token_form(code: &str, redirect_uri: &str, code_verifier: Option<&str>, client_id: Option<&str>) -> String {
     let mut fields: Vec<(&str, &str)> = vec![("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect_uri)];
     if let Some(verifier) = code_verifier.filter(|verifier| !verifier.is_empty()) {
@@ -3487,6 +3515,7 @@ pub fn build_oauth_token_form(code: &str, redirect_uri: &str, code_verifier: Opt
 /// error) from a token-response value, truncated. `None` when absent
 /// or empty. Only the error field is ever surfaced — never the raw
 /// body, which a hostile endpoint could make echo request secrets.
+#[allow(dead_code)]
 fn oauth_error_field(value: &Value) -> Option<String> {
     let error = value.get("error")?;
     let detail = error
@@ -3497,6 +3526,7 @@ fn oauth_error_field(value: &Value) -> Option<String> {
     (!detail.is_empty()).then_some(detail)
 }
 
+#[allow(dead_code)]
 fn oauth_error_detail(text: &str) -> Option<String> {
     let value: Value = serde_json::from_str(text).ok()?;
     oauth_error_field(&value)
@@ -3514,6 +3544,7 @@ fn oauth_error_detail(text: &str) -> Option<String> {
 /// # Errors
 /// Fails when the response carries an `error`, or no usable access
 /// token. Errors never contain token material.
+#[allow(dead_code)]
 pub fn normalize_oauth_token_response(value: &Value) -> anyhow::Result<Value> {
     if let Some(detail) = oauth_error_field(value) {
         anyhow::bail!("opencode-go oauth token exchange failed: {detail}");
@@ -3570,6 +3601,7 @@ pub fn normalize_oauth_token_response(value: &Value) -> anyhow::Result<Value> {
     Ok(Value::Object(out))
 }
 
+#[allow(dead_code)]
 impl GoProvider {
     /// Console usage limits for `workspace`:
     /// `GET {console-server}/api/policies/current-budgets` (see

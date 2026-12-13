@@ -48,39 +48,50 @@ use std::sync::{Mutex, MutexGuard};
 use serde_json::{Value, json};
 
 /// Invite lifetime in milliseconds (upstream `INVITE_TTL`, 5 minutes).
+#[allow(dead_code)]
 pub const INVITE_TTL_MS: i64 = 300_000;
 
 /// File-ticket lifetime in milliseconds (1 hour, upstream
 /// `FILE_TICKET_TTL_SECONDS`).
+#[allow(dead_code)]
 pub const TICKET_TTL_MS: i64 = 3_600_000;
 
 /// File-ticket lifetime in seconds, as returned in `expires_in`.
+#[allow(dead_code)]
 pub const TICKET_EXPIRES_IN: i64 = 3_600;
 
 /// Maximum accepted `join` length (upstream `join.ts` guard).
+#[allow(dead_code)]
 pub const JOIN_MAX_LEN: usize = 4096;
 
 /// [`MachineStore::add`] error kind: invalid machine name.
+#[allow(dead_code)]
 pub const ERR_INVALID_NAME: &str = "invalid_name";
 
 /// [`MachineStore::add`] error kind: malformed `reach`.
+#[allow(dead_code)]
 pub const ERR_INVALID_REACH: &str = "invalid_reach";
 
 /// [`MachineStore::add`] error kind: minted `join` too long.
+#[allow(dead_code)]
 pub const ERR_JOIN_TOO_LONG: &str = "join_too_long";
 
 /// [`MachineStore::redeem_invite`] error kind: `join` is not a
 /// well-formed invite payload.
+#[allow(dead_code)]
 pub const ERR_MALFORMED_JOIN: &str = "malformed_join";
 
 /// [`MachineStore::redeem_invite`] error kind: invite payload expired.
+#[allow(dead_code)]
 pub const ERR_EXPIRED_JOIN: &str = "expired_join";
 
+#[allow(dead_code)]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 /// `^[a-z][a-z0-9-]{1,62}$` and not `"local"` (upstream `Machines.Name`).
+#[allow(dead_code)]
 fn is_valid_name(name: &str) -> bool {
     if name == "local" || !(2..=63).contains(&name.len()) {
         return false;
@@ -90,6 +101,7 @@ fn is_valid_name(name: &str) -> bool {
 }
 
 /// Every item exactly `{type: "url", url: string}` (spec `Machine.Reach`).
+#[allow(dead_code)]
 fn is_valid_reach(reach: &[Value]) -> bool {
     reach.iter().all(|item| {
         let Some(map) = item.as_object() else {
@@ -99,9 +111,11 @@ fn is_valid_reach(reach: &[Value]) -> bool {
     })
 }
 
+#[allow(dead_code)]
 const BASE64URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Manual base64url encoding (no padding), for the invite payload.
+#[allow(dead_code)]
 fn base64url_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -122,6 +136,7 @@ fn base64url_encode(data: &[u8]) -> String {
 /// accepted, but any non-alphabet byte, a lone trailing char
 /// (`len % 4 == 1`), or a non-canonical encoding (non-zero trailing
 /// bits) is rejected.
+#[allow(dead_code)]
 fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     let trimmed = input.trim_end_matches('=');
     if trimmed.is_empty() || trimmed.len() % 4 == 1 {
@@ -159,6 +174,7 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 
 /// One registered machine.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
 pub struct MachineEntry {
     /// Machine name (also the map key).
     pub name: String,
@@ -173,6 +189,7 @@ pub struct MachineEntry {
 
 /// Store state: machines by name, tickets by ticket id.
 #[derive(Debug, Default)]
+#[allow(dead_code)]
 pub struct Inner {
     /// Registered machines, keyed by name (iteration is name-sorted).
     pub machines: BTreeMap<String, MachineEntry>,
@@ -182,6 +199,7 @@ pub struct Inner {
 }
 
 /// In-memory machine + ticket store. See the module docs.
+#[allow(dead_code)]
 pub struct MachineStore {
     pub inner: Mutex<Inner>,
 }
@@ -192,6 +210,7 @@ impl Default for MachineStore {
     }
 }
 
+#[allow(dead_code)]
 impl MachineStore {
     /// An empty machine store.
     #[must_use]
@@ -403,6 +422,7 @@ impl MachineStore {
 }
 
 /// Spec `Machine.Info` for one entry: host facts only, no `connection`.
+#[allow(dead_code)]
 fn info_wire(entry: &MachineEntry) -> Value {
     json!({
         "id": entry.name,
@@ -766,6 +786,7 @@ mod tests {
 /// `400 InvalidRequestError{kind, field, message}` body shared by the
 /// `*_response` helpers below. `InvalidRequestErrorEncoded` allows exactly
 /// `_tag`/`message` plus optional `kind`/`field`, so no other keys are added.
+#[allow(dead_code)]
 fn invalid_request_body(kind: &str, field: &str, message: &str) -> Value {
     crate::types::err_body("InvalidRequestError", message, vec![("kind", json!(kind)), ("field", json!(field))])
 }
@@ -774,6 +795,7 @@ fn invalid_request_body(kind: &str, field: &str, message: &str) -> Value {
 /// [`MachineStore::redeem_invite`] (wall clock). See [`redeem_response_at`]
 /// for the status mapping and the spec evidence behind it.
 #[must_use]
+#[allow(dead_code)]
 pub fn redeem_response(store: &MachineStore, join: &str) -> (u16, Value) {
     redeem_response_at(store, join, crate::types::now_ms())
 }
@@ -800,6 +822,7 @@ pub fn redeem_response(store: &MachineStore, join: &str) -> (u16, Value) {
 ///
 /// On error the store is unchanged (as in `redeem_invite`).
 #[must_use]
+#[allow(dead_code)]
 pub fn redeem_response_at(store: &MachineStore, join: &str, now_ms: i64) -> (u16, Value) {
     match store.redeem_invite_at(join, now_ms) {
         Ok(info) => (200, info),
@@ -818,6 +841,7 @@ pub fn redeem_response_at(store: &MachineStore, join: &str, now_ms: i64) -> (u16
 /// Handler-ready `(status, body)` for minting an invite via
 /// [`MachineStore::add`] (wall clock). See [`invite_response_at`].
 #[must_use]
+#[allow(dead_code)]
 pub fn invite_response(store: &MachineStore, name: &str, reach: &[Value]) -> (u16, Value) {
     invite_response_at(store, name, reach, crate::types::now_ms())
 }
@@ -840,6 +864,7 @@ pub fn invite_response(store: &MachineStore, name: &str, reach: &[Value]) -> (u1
 ///
 /// On error the store is unchanged (as in `add`).
 #[must_use]
+#[allow(dead_code)]
 pub fn invite_response_at(store: &MachineStore, name: &str, reach: &[Value], now_ms: i64) -> (u16, Value) {
     match store.add_at(name, reach, now_ms) {
         Ok(invite) => (200, invite),

@@ -3076,3 +3076,56 @@ mod body_model_tests {
         }
     }
 }
+
+/// Read a video API response as JSON, keeping upstream error bodies bounded
+/// so they cannot be reflected into the local API unbounded.
+async fn video_response_json(resp: reqwest::Response, action: &str) -> anyhow::Result<Value> {
+    let status = resp.status();
+    let text = resp.text().await.context("read openrouter video response body")?;
+    if !status.is_success() {
+        let body: String = text.chars().take(8192).collect();
+        anyhow::bail!("openrouter video {action} {status}: {body}");
+    }
+    serde_json::from_str(&text).with_context(|| format!("parse openrouter video {action} response"))
+}
+
+impl OpenRouterProvider {
+    /// Submit a video generation job to `POST {base_url}/videos`.
+    /// Returns the decoded provider response (`id`, `polling_url`, `status`).
+    pub async fn video_start(&self, model: &str, prompt: &str) -> anyhow::Result<Value> {
+        let key = self
+            .api_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .context("OPENROUTER_API_KEY not set")?;
+        let url = format!("{}/videos", self.base_url.trim_end_matches('/'));
+        let body = serde_json::json!({"model": model, "prompt": prompt});
+        let resp = self
+            .client
+            .post(url.as_str())
+            .bearer_auth(key)
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("send openrouter video start to {url}"))?;
+        video_response_json(resp, "start").await
+    }
+
+    /// Poll an absolute `polling_url` returned by [`Self::video_start`].
+    pub async fn video_status(&self, polling_url: &str) -> anyhow::Result<Value> {
+        let key = self
+            .api_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .context("OPENROUTER_API_KEY not set")?;
+        let resp = self
+            .client
+            .get(polling_url)
+            .bearer_auth(key)
+            .send()
+            .await
+            .with_context(|| format!("send openrouter video status to {polling_url}"))?;
+        video_response_json(resp, "status").await
+    }
+}

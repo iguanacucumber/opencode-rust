@@ -59,3 +59,26 @@ jobs:
         run: |
           echo "Official test suites failed (see log above). README pass rate was still updated when on main."
           exit 1
+
+  # Unit/integration suites. Runs in parallel with the official suites and
+  # mirrors the MSRV declared in Cargo.toml (rust-version = "1.89").
+  cargo-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.89.0 (MSRV)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.89.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cargo-test
+
+      - name: Run cargo test
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test --locked

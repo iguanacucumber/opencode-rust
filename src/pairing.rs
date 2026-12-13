@@ -508,6 +508,7 @@ pub fn tokens_match(a: &str, b: &str) -> bool {
 /// contains an empty string; an empty `candidates` slice never
 /// verifies either.
 #[must_use]
+#[allow(dead_code)]
 pub fn verify(pairing_token: &str, candidates: &[String]) -> bool {
     if pairing_token.is_empty() {
         return false;
@@ -529,6 +530,7 @@ pub fn verify(pairing_token: &str, candidates: &[String]) -> bool {
 /// [`PairingStore`] tokens are 32 hex chars and codes are 6 digits,
 /// so real values always take the long-token branch.
 #[must_use]
+#[allow(dead_code)]
 pub fn mask_token_prefix(token: &str) -> String {
     let mut prefix = String::with_capacity(16);
     let mut chars = token.chars();
@@ -629,6 +631,7 @@ pub const PAIR_POLICY_ACTION: &str = "experimental.server.pair";
 
 /// Resource the pair statement is matched against upstream
 /// (`ManagedPolicy.match(statements, "experimental.server.pair", "*")`).
+#[allow(dead_code)]
 pub const PAIR_POLICY_RESOURCE: &str = "*";
 
 /// Statement effect that denies pairing upstream.
@@ -651,6 +654,7 @@ pub const REMOTE_ACCESS_DENIED_MESSAGE: &str = "Blocked by configuration policy:
 
 /// HTTP status of the upstream denial (`HttpServerResponse` 403 in
 /// `remote-access.ts` layer; `ForbiddenError` encodes as 403).
+#[allow(dead_code)]
 pub const REMOTE_ACCESS_DENIED_STATUS: u16 = 403;
 
 /// Whether `pattern` wildcard-matches the literal `"*"` resource.

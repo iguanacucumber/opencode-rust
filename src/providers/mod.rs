@@ -450,6 +450,7 @@ pub fn build_registry() -> Registry {
 /// catalog should instead call [`Registry::merge_config`] *after* assigning
 /// the refreshed models, or the refresh will overwrite the config models.
 #[must_use]
+#[allow(dead_code)]
 pub fn build_registry_with_config(cfg: &Value) -> Registry {
     let mut registry = build_registry();
     registry.merge_config(cfg);
@@ -1131,11 +1132,14 @@ mod tests {
 //   synthesized: presence in `supported_parameters` is not a reliable
 //   boolean for those on the live payload.
 
+#[allow(dead_code)]
 const OPENROUTER_PACKAGE: &str = "@opencode/ai/providers/openrouter";
+#[allow(dead_code)]
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// Per-token price -> per-million price as `f64`, rounded to 6 decimal
 /// places. Rejects missing, unparseable, non-finite, and negative input.
+#[allow(dead_code)]
 fn openrouter_per_million(raw: Option<&Value>) -> Option<f64> {
     let per_token = match raw? {
         Value::Number(number) => number.as_f64()?,
@@ -1149,6 +1153,7 @@ fn openrouter_per_million(raw: Option<&Value>) -> Option<f64> {
     Some(if rounded == 0.0 { 0.0 } else { rounded })
 }
 
+#[allow(dead_code)]
 fn openrouter_cost(raw: &Value) -> Option<Value> {
     let pricing = raw.get("pricing")?;
     let mut cost = serde_json::Map::new();
@@ -1161,6 +1166,7 @@ fn openrouter_cost(raw: &Value) -> Option<Value> {
     if cost.is_empty() { None } else { Some(Value::Object(cost)) }
 }
 
+#[allow(dead_code)]
 fn f64_to_u64(value: f64) -> Option<u64> {
     if value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= u64::MAX as f64 {
         Some(value as u64)
@@ -1171,6 +1177,7 @@ fn f64_to_u64(value: f64) -> Option<u64> {
 
 /// `context_length` as a non-negative integer (JSON number or numeric
 /// string).
+#[allow(dead_code)]
 fn openrouter_context_length(raw: Option<&Value>) -> Option<u64> {
     match raw? {
         Value::Number(number) => number.as_u64().or_else(|| number.as_f64().and_then(f64_to_u64)),
@@ -1184,6 +1191,7 @@ fn openrouter_context_length(raw: Option<&Value>) -> Option<u64> {
 
 /// Deduplicated, lowercased, non-empty string list from a modality
 /// side (`"text+image"`) or a string array value.
+#[allow(dead_code)]
 fn modality_side_values(values: impl Iterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for value in values {
@@ -1195,6 +1203,7 @@ fn modality_side_values(values: impl Iterator<Item = String>) -> Vec<String> {
     out
 }
 
+#[allow(dead_code)]
 fn string_array_values(value: Option<&Value>) -> Vec<String> {
     let items = value.and_then(Value::as_array);
     items.map_or_else(Vec::new, |items| {
@@ -1205,6 +1214,7 @@ fn string_array_values(value: Option<&Value>) -> Vec<String> {
 /// `(input, output)` modalities from `architecture.modality`
 /// (`"text+image->text"`), falling back per side to
 /// `architecture.input_modalities` / `output_modalities`.
+#[allow(dead_code)]
 fn openrouter_modalities(raw: &Value) -> (Option<Vec<String>>, Option<Vec<String>>) {
     let architecture = raw.get("architecture");
     let mut input = None;
@@ -1236,6 +1246,7 @@ fn openrouter_modalities(raw: &Value) -> (Option<Vec<String>>, Option<Vec<String
     (input, output)
 }
 
+#[allow(dead_code)]
 fn openrouter_capabilities(raw: &Value) -> Value {
     let tools = raw
         .get("supported_parameters")
@@ -1258,6 +1269,7 @@ fn openrouter_capabilities(raw: &Value) -> Value {
 /// malformed entries are skipped, missing fields become `None` /
 /// fallbacks per the mapping notes above; this never panics.
 #[must_use]
+#[allow(dead_code)]
 pub fn parse_openrouter_models(v: &Value) -> Vec<ModelInfo> {
     let entries: &[Value] = if let Some(data) = v.get("data").and_then(Value::as_array) {
         data.as_slice()
@@ -1317,6 +1329,7 @@ pub fn parse_openrouter_models(v: &Value) -> Vec<ModelInfo> {
 /// missing key is not an error here (unlike chat completions). The
 /// `base` only selects the request URL: returned models always carry
 /// the canonical baseURL from [`parse_openrouter_models`].
+#[allow(dead_code)]
 pub async fn fetch_openrouter_models_live(client: &reqwest::Client, base: &str, key: Option<&str>) -> anyhow::Result<Vec<ModelInfo>> {
     use anyhow::Context as _;
 
@@ -1513,7 +1526,9 @@ mod openrouter_models_tests {
 // invented or carried over: `capabilities` is `{}`, `cost`/`limit` are
 // `None`, `family` is `None`, `variants` is empty.
 
+#[allow(dead_code)]
 const GO_PACKAGE: &str = "@opencode/ai/providers/openai/responses";
+#[allow(dead_code)]
 const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 
 /// Parse a Go `GET /v1/models` response (`{"data": [...]}`) into catalog
@@ -1521,6 +1536,7 @@ const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 /// malformed entries are skipped and missing fields become `None` /
 /// fallbacks per the mapping notes above; this never panics.
 #[must_use]
+#[allow(dead_code)]
 pub fn parse_go_models(v: &Value) -> Vec<ModelInfo> {
     let entries: &[Value] = if let Some(data) = v.get("data").and_then(Value::as_array) {
         data.as_slice()
@@ -1569,6 +1585,7 @@ pub fn parse_go_models(v: &Value) -> Vec<ModelInfo> {
 }
 
 /// Per-source timeout for [`fetch_all_live_models`].
+#[allow(dead_code)]
 const LIVE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Fetch live models from OpenRouter and OpenCode Go and merge them over
@@ -1597,6 +1614,7 @@ const LIVE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5
 /// timeout applied internally (total wall time is therefore ~5s);
 /// callers needing a tighter bound can wrap this call in their own
 /// `tokio::time::timeout`.
+#[allow(dead_code)]
 pub async fn fetch_all_live_models(registry: &Registry) -> Vec<ModelInfo> {
     let openrouter = openrouter::OpenRouterProvider::from_env();
     let openrouter_live = async move {
@@ -1793,6 +1811,7 @@ mod go_models_tests {
 /// least one entry, and every question needs a non-empty string `name`
 /// that is unique within the request. All failures are `Err(String)`;
 /// see the section notes for the documented 400 mapping.
+#[allow(dead_code)]
 pub fn parse_decisions_request(body: &Value) -> Result<(Vec<(String, String)>, String), String> {
     let Some(obj) = body.as_object() else {
         return Err("decision request must be a JSON object".into());
@@ -1844,6 +1863,7 @@ pub fn parse_decisions_request(body: &Value) -> Result<(Vec<(String, String)>, S
 
 /// Provider segment of a `provider/model` ref (first `/` split, as
 /// [`generate_text`] does), or the empty string when there is none.
+#[allow(dead_code)]
 fn decisions_provider_id(model_ref: &str) -> String {
     model_ref
         .trim()
@@ -1856,6 +1876,7 @@ fn decisions_provider_id(model_ref: &str) -> String {
 /// parse as JSON (what [`parse_decisions_request`] produces) are
 /// embedded compactly so typed fields reach the model; anything else
 /// is treated as bare instructions text.
+#[allow(dead_code)]
 fn decisions_prompt(state: &str, questions: &[(String, String)]) -> String {
     let mut prompt = String::new();
     prompt.push_str("Evidence:\n");
@@ -1889,6 +1910,7 @@ fn decisions_prompt(state: &str, questions: &[(String, String)]) -> String {
 /// Extract a JSON value from a model reply: a fenced (```) block when
 /// present, else the substring from the first `{`/`[` to the last
 /// `}`/`]`, so prose-wrapped replies still parse.
+#[allow(dead_code)]
 fn extract_decisions_json(text: &str) -> Result<Value, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1915,6 +1937,7 @@ fn extract_decisions_json(text: &str) -> Result<Value, String> {
 /// Inner content of the first fenced code block in `text`, if any: the
 /// opening fence line is skipped when it is blank or a bare language
 /// tag (e.g. `json`); JSON on the fence line itself is kept.
+#[allow(dead_code)]
 fn fenced_decisions_candidate(text: &str) -> Option<&str> {
     let open = text.find("```")?;
     let after = &text[open + 3..];
@@ -1934,6 +1957,7 @@ fn fenced_decisions_candidate(text: &str) -> Option<&str> {
 }
 
 /// Finite number from a JSON number or a numeric string.
+#[allow(dead_code)]
 fn decisions_number(value: Option<&Value>) -> Option<f64> {
     match value {
         Some(Value::Number(number)) => number.as_f64().filter(|number| number.is_finite()),
@@ -1943,11 +1967,13 @@ fn decisions_number(value: Option<&Value>) -> Option<f64> {
 }
 
 /// [`decisions_number`] clamped to `0..=1`.
+#[allow(dead_code)]
 fn decisions_probability(value: Option<&Value>) -> Option<f64> {
     decisions_number(value).map(|number| number.clamp(0.0, 1.0))
 }
 
 /// Integer from a JSON integer (or an integral, in-range float).
+#[allow(dead_code)]
 fn decisions_integer(value: &Value) -> Option<i64> {
     if let Some(int) = value.as_i64() {
         return Some(int);
@@ -1965,6 +1991,7 @@ fn decisions_integer(value: &Value) -> Option<i64> {
 
 /// Valid spec choice value (`Generate.ChoiceValue`: string or boolean;
 /// `true` and `"true"` are different values, numbers are not choices).
+#[allow(dead_code)]
 fn decisions_choice_value(value: &Value) -> Option<Value> {
     match value {
         Value::String(_) | Value::Bool(_) => Some(value.clone()),
@@ -1972,18 +1999,21 @@ fn decisions_choice_value(value: &Value) -> Option<Value> {
     }
 }
 
+#[allow(dead_code)]
 fn decisions_error_answer(name: &str, reason: &str) -> Value {
     serde_json::json!({"type": "error", "name": name, "reason": reason})
 }
 
 /// Typed question kind (`predicate`/`choice`/`score`) declared by a
 /// serialized question payload, if it parses as one.
+#[allow(dead_code)]
 fn decisions_question_type(payload: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(payload).ok()?;
     typed_decisions_kind(value.get("type").and_then(Value::as_str)?)
 }
 
 /// Lowercased `kind` when it names a typed answer/question kind.
+#[allow(dead_code)]
 fn typed_decisions_kind(kind: &str) -> Option<String> {
     let kind = kind.trim().to_ascii_lowercase();
     if matches!(kind.as_str(), "predicate" | "choice" | "score" | "error") {
@@ -1997,6 +2027,7 @@ fn typed_decisions_kind(kind: &str) -> Option<String> {
 /// `name`, filling `type`/`name` from the question when the reply
 /// omitted them and dropping non-spec fields. Anything that cannot
 /// meet its typed shape becomes an `error` answer.
+#[allow(dead_code)]
 fn normalize_decision_answer(entry: &Value, name: &str, question_type: Option<&str>) -> Value {
     let invalid = || decisions_error_answer(name, "invalid_model_answer");
     let Some(obj) = entry.as_object() else {
@@ -2084,6 +2115,7 @@ fn normalize_decision_answer(entry: &Value, name: &str, question_type: Option<&s
 /// Normalized choice `probabilities` (`[{value, probability}]`), or
 /// `None` when the raw value is not a non-empty array of valid entries
 /// (invalid entries are dropped first).
+#[allow(dead_code)]
 fn decisions_choice_probabilities(raw: Option<&Value>) -> Option<Vec<Value>> {
     let items = raw.and_then(Value::as_array)?;
     let mut out: Vec<Value> = Vec::new();
@@ -2101,6 +2133,7 @@ fn decisions_choice_probabilities(raw: Option<&Value>) -> Option<Vec<Value>> {
 
 /// Normalized score `probabilities`
 /// (`[{value: int, label, probability}]`), or `None` likewise.
+#[allow(dead_code)]
 fn decisions_score_probabilities(raw: Option<&Value>) -> Option<Vec<Value>> {
     let items = raw.and_then(Value::as_array)?;
     let mut out: Vec<Value> = Vec::new();
@@ -2122,6 +2155,7 @@ fn decisions_score_probabilities(raw: Option<&Value>) -> Option<Vec<Value>> {
 /// name-to-answer object, an `{"answers": <object|array>}` envelope,
 /// or a bare array of answer objects carrying `name`; see
 /// [`extract_decisions_json`] for fence/prose tolerance.
+#[allow(dead_code)]
 fn decisions_result_from_reply(text: &str, questions: &[(String, String)]) -> Result<Value, String> {
     let value = extract_decisions_json(text)?;
     let source: &Value = match &value {
@@ -2167,6 +2201,7 @@ fn decisions_result_from_reply(text: &str, questions: &[(String, String)]) -> Re
 /// by [`parse_decisions_request`] (payload = serialized question JSON;
 /// a bare instructions string also works). Returns the inner
 /// `DecisionResult`, `{"answers": [...]}` in question order.
+#[allow(dead_code)]
 pub async fn generate_decisions(
     registry: &Registry,
     model_ref: &str,
@@ -2508,6 +2543,7 @@ mod decisions_tests {
 
 /// Message of a top-level `error` envelope (string, or object with a
 /// `message` string), truncated to 512 chars; `None` when absent/null.
+#[allow(dead_code)]
 fn provider_error_message(v: &Value) -> Option<String> {
     let error = v.get("error")?;
     if error.is_null() {
@@ -2528,6 +2564,7 @@ fn provider_error_message(v: &Value) -> Option<String> {
 /// Extract the transcript `text` from an OpenAI-compatible
 /// transcription response (`{"text": "...", ...}`); see the section
 /// notes. Empty text is `Ok`.
+#[allow(dead_code)]
 pub fn parse_transcription_response(v: &Value) -> Result<String, String> {
     if let Some(message) = provider_error_message(v) {
         return Err(format!("transcription response error: {message}"));
@@ -2544,6 +2581,7 @@ pub fn parse_transcription_response(v: &Value) -> Result<String, String> {
 /// ref; see the section notes) and `text` is the request text
 /// unchanged. All failures are `Err(String)`; see the section notes
 /// for the documented 400 mapping.
+#[allow(dead_code)]
 pub fn parse_speech_request_check(body: &Value) -> Result<(String, String), String> {
     let Some(obj) = body.as_object() else {
         return Err("speech request must be a JSON object".into());
@@ -2585,6 +2623,7 @@ pub fn parse_speech_request_check(body: &Value) -> Result<(String, String), Stri
 /// Extract the first embedding from an OpenAI-compatible embeddings
 /// response (`{"data": [{"embedding": [...]}, ...]}`); see the
 /// section notes.
+#[allow(dead_code)]
 pub fn parse_embedding_response(v: &Value) -> Result<Vec<f64>, String> {
     if let Some(message) = provider_error_message(v) {
         return Err(format!("embedding response error: {message}"));
@@ -2834,6 +2873,7 @@ mod speech_tests {
 /// e.g. `foo-decision-bar`; the explicit `type == "decision"` check
 /// is the precise signal when a catalog provides it.
 #[must_use]
+#[allow(dead_code)]
 pub fn is_decision_model(model: &ModelInfo) -> bool {
     if model.model_type.trim().eq_ignore_ascii_case("decision") {
         return true;
@@ -2852,6 +2892,7 @@ pub fn is_decision_model(model: &ModelInfo) -> bool {
 /// hand-built pairs may carry) falls back to
 /// `{"name": name, "instructions": payload}`.
 #[must_use]
+#[allow(dead_code)]
 fn native_decisions_questions_json(questions: &[(String, String)]) -> Value {
     let items: Vec<Value> = questions
         .iter()
@@ -2873,6 +2914,7 @@ fn native_decisions_questions_json(questions: &[(String, String)]) -> Value {
 /// models on `opencode-go` to the SystemOne decisions endpoint and
 /// everything else to [`generate_decisions`]; see the section notes.
 /// Model resolution (and its errors) matches [`generate_text`].
+#[allow(dead_code)]
 pub async fn generate_decisions_smart(
     registry: &Registry,
     model_ref: &str,
@@ -3217,6 +3259,7 @@ pub fn generate_request_model(config: &Value, body: &Value) -> Result<(String, S
 /// `located(dir, data)`); the helper intentionally carries no
 /// location of its own.
 #[must_use]
+#[allow(dead_code)]
 pub fn usage_limits_wire(limits: &Value) -> Value {
     serde_json::json!({"data": limits.clone()})
 }

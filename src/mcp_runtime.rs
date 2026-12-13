@@ -19,6 +19,7 @@ use std::{
 struct LiveMcp {
     child: Child,
     // Kept open for the child's lifetime: servers exit on stdin EOF.
+    #[allow(dead_code)]
     stdin: Option<ChildStdin>,
 }
 

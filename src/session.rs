@@ -56,6 +56,7 @@ pub const INBOX_KINDS: &[&str] = &["user", "synthetic", "compaction", "move"];
 
 /// `Session.Inbox.Delivery` values accepted by [`Engine::enqueue`] /
 /// [`Engine::patch_inbox`].
+#[allow(dead_code)]
 pub const INBOX_DELIVERIES: &[&str] = &["steer", "queue"];
 
 /// Normalize an inbox kind: known kinds pass through, anything else

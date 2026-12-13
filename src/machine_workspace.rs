@@ -147,6 +147,7 @@ fn confine_workspace(root: &Path, rel: &str) -> Result<PathBuf, String> {
 /// Outcome of [`WorkspaceRegistry::read_workspace_file`]: raw bytes on
 /// success, an error body (`{_tag, message, …}`) on failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum WorkspaceFileOutcome {
     /// File contents, verbatim.
     Bytes(Vec<u8>),
@@ -154,6 +155,7 @@ pub enum WorkspaceFileOutcome {
     Error(Value),
 }
 
+#[allow(dead_code)]
 impl WorkspaceFileOutcome {
     /// The bytes on success, `None` on error.
     #[must_use]
@@ -195,6 +197,7 @@ pub fn global() -> &'static WorkspaceRegistry {
     &GLOBAL
 }
 
+#[allow(dead_code)]
 impl WorkspaceRegistry {
     /// An empty registry.
     #[must_use]

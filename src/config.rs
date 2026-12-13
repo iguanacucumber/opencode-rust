@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
+    #[allow(dead_code)]
     pub directory: String,
     pub raw: Value,
     pub model: Option<String>,
@@ -117,6 +118,7 @@ fn merge(dst: &mut Value, src: Value) {
 }
 
 /// Per-file cap for instruction files.
+#[allow(dead_code)]
 const MAX_INSTRUCTION_BYTES: usize = 100 * 1024;
 
 /// `$XDG_CONFIG_HOME` when set and non-empty, else `~/.config`, else `.config`.
@@ -558,6 +560,7 @@ fn feature_flag_data_in(directory: &str, global_dir: &Path, channel: &str, overr
     }
 }
 
+#[allow(dead_code)]
 fn feature_flags_in(directory: &str, global_dir: &Path, channel: &str, overrides: Option<&str>) -> Value {
     let data = feature_flag_data_in(directory, global_dir, channel, overrides);
     let mut out = JsonMap::new();
@@ -587,6 +590,7 @@ fn feature_flags_in(directory: &str, global_dir: &Path, channel: &str, overrides
 /// Note: as a `Value`, the keys serialize alphabetically (see
 /// [`FeatureFlagData`]); use [`feature_flags_response`] at the handler for
 /// exact upstream key order.
+#[allow(dead_code)]
 pub fn feature_flags(directory: &str) -> Value {
     let overrides = std::env::var("OPENCODE_FLAGS").ok();
     feature_flags_in(directory, &resolved_global_config_dir(), &flag_channel(), overrides.as_deref())
@@ -2888,6 +2892,7 @@ fn upsert_skill(skills: &mut Vec<Value>, skill: Value) {
     skills.push(skill);
 }
 
+#[allow(dead_code)]
 fn discover_skills_in(roots: &[PathBuf]) -> Vec<Value> {
     let mut skills = Vec::new();
     for root in roots {
@@ -3107,6 +3112,7 @@ fn ancestor_chain(directory: &str) -> Vec<PathBuf> {
 }
 
 /// Read a file, capped at [`MAX_INSTRUCTION_BYTES`] (on a char boundary).
+#[allow(dead_code)]
 fn read_capped(path: &Path) -> Option<String> {
     let limit = u64::try_from(MAX_INSTRUCTION_BYTES + 4).unwrap_or(u64::MAX);
     let mut text = String::new();
@@ -3121,6 +3127,7 @@ fn read_capped(path: &Path) -> Option<String> {
     Some(text)
 }
 
+#[allow(dead_code)]
 fn push_instruction(out: &mut Vec<String>, seen: &mut HashSet<PathBuf>, path: &Path) {
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !seen.insert(key) {
@@ -3132,6 +3139,7 @@ fn push_instruction(out: &mut Vec<String>, seen: &mut HashSet<PathBuf>, path: &P
 }
 
 /// `instructions` entries from the merged config: a string or a list of strings.
+#[allow(dead_code)]
 fn config_instruction_patterns(directory: &str) -> Vec<String> {
     match load(directory).raw.get("instructions") {
         Some(Value::String(pattern)) => vec![pattern.clone()],
@@ -3186,6 +3194,7 @@ fn collect_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Expand a simple glob pattern (`*`, `?` per segment, `**` for any depth)
 /// against existing files, relative to `base` unless the pattern is absolute.
+#[allow(dead_code)]
 fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
     let mut paths = expand_glob_any(base, pattern);
     paths.retain(|path| path.is_file());
@@ -3239,6 +3248,7 @@ fn expand_glob_any(base: &Path, pattern: &str) -> Vec<PathBuf> {
 /// `INSTRUCTIONS.md`. Files named by the merged config's `instructions`
 /// (a string or list of paths/globs, relative to `directory`) follow.
 /// Contents are capped at 100KB per file and each file is included at most once.
+#[allow(dead_code)]
 pub fn instructions(directory: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -4470,6 +4480,7 @@ fn cors_origins_in_entries(entries: &[Value]) -> Vec<String> {
     out
 }
 
+#[allow(dead_code)]
 fn cors_origins_in(directory: &str, global_dir: &Path) -> Vec<String> {
     cors_origins_in_entries(&config_documents_in(directory, global_dir))
 }
@@ -4689,6 +4700,7 @@ fn media_blob_value(info: &Value) -> Option<bool> {
 /// *not* applied here; this is the single-document raw value only (full
 /// upstream `Flag.resolve` parity lives in the private
 /// `resolve_feature_flags` behind [`feature_flags`]). No I/O.
+#[allow(dead_code)]
 pub fn media_blob_in(info: &Value) -> bool {
     media_blob_value(info).unwrap_or(false)
 }
@@ -4743,6 +4755,7 @@ pub fn experimental_media_blob(directory: &str) -> bool {
 }
 
 /// Non-empty string at `ptr` in `info`, if any.
+#[allow(dead_code)]
 fn non_empty_str_at(info: &Value, ptr: &str) -> Option<String> {
     info.pointer(ptr)
         .and_then(Value::as_str)
@@ -4767,6 +4780,7 @@ fn non_empty_str_at(info: &Value, ptr: &str) -> Option<String> {
 /// string-only check, matching `GoProvider`'s empty-org filter). `orgName`
 /// and Console `server` metadata are intentionally not extracted here.
 /// No I/O.
+#[allow(dead_code)]
 pub fn console_workspace_id_in(info: &Value) -> Option<String> {
     let is_external = |v: &Value| v.get("type").and_then(Value::as_str) == Some("external");
     if is_external(info) {
@@ -4781,6 +4795,7 @@ pub fn console_workspace_id_in(info: &Value) -> Option<String> {
         .or_else(|| non_empty_str_at(info, "/orgID"))
 }
 
+#[allow(dead_code)]
 fn console_workspace_id_in_dir(directory: &str, global_dir: &Path) -> Option<String> {
     if !Path::new(directory).is_absolute() {
         return None;
@@ -4798,6 +4813,7 @@ fn console_workspace_id_in_dir(directory: &str, global_dir: &Path) -> Option<Str
 /// shim materialized credential metadata into the config directory. The
 /// `OPENCODE_ORG_ID` env var is *not* consulted (it is `GoProvider`
 /// territory in `src/providers/go.rs`, and alone it is not a sign-in).
+#[allow(dead_code)]
 pub fn console_workspace_id(directory: &str) -> Option<String> {
     console_workspace_id_in_dir(directory, &resolved_global_config_dir())
 }
@@ -4807,6 +4823,7 @@ pub fn console_workspace_id(directory: &str) -> Option<String> {
 /// lives in the credential store, not in config files, so routes wiring
 /// the usage endpoint should check the active `opencode` credential (via
 /// [`console_workspace_id_in`]) rather than gating on this alone.
+#[allow(dead_code)]
 pub fn workspace_signed_in(directory: &str) -> bool {
     console_workspace_id(directory).is_some()
 }
@@ -5076,6 +5093,7 @@ fn artifacts_value(info: &Value) -> Option<bool> {
 /// single-document raw value only (full upstream `Flag.resolve` parity
 /// lives in the private `resolve_feature_flags` behind [`feature_flags`]).
 /// No I/O.
+#[allow(dead_code)]
 pub fn artifacts_in(info: &Value) -> bool {
     artifacts_value(info).unwrap_or(false)
 }
