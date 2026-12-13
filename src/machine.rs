@@ -421,6 +421,154 @@ impl MachineStore {
     }
 }
 
+/// Env override for the persistent home seed: 32 bytes as 64-char hex
+/// or unpadded base64url (43 chars). When valid it wins over every
+/// other source (tests/determinism); an invalid value is ignored.
+pub const MACHINE_HOME_SEED_ENV: &str = "OPENCODE_RUST_MACHINE_HOME_SEED";
+
+/// `schema_meta` key holding the base64url-encoded home seed (upstream
+/// KV `machine.home-key`, mirrored on the Rust DB written by
+/// `storage::Db::open`).
+pub const MACHINE_HOME_SEED_META_KEY: &str = "machine.home-key";
+
+#[allow(dead_code)]
+fn random_seed_32() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let _ = f.read_exact(&mut seed);
+    }
+    seed
+}
+
+/// Parse a home seed from [`MACHINE_HOME_SEED_ENV`] text (or a stored
+/// `schema_meta` value): exactly 32 bytes as 64-char hex (either case)
+/// or unpadded base64url. `None` on any other shape.
+#[must_use]
+#[allow(dead_code)]
+pub fn parse_home_seed_value(value: &str) -> Option<[u8; 32]> {
+    let value = value.trim();
+    if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut seed = [0u8; 32];
+        for (i, pair) in value.as_bytes().chunks(2).enumerate() {
+            let hi = (pair[0] as char).to_digit(16)? as u8;
+            let lo = (pair[1] as char).to_digit(16)? as u8;
+            seed[i] = (hi << 4) | lo;
+        }
+        return Some(seed);
+    }
+    let decoded = base64url_decode(value)?;
+    <[u8; 32]>::try_from(decoded).ok()
+}
+
+#[allow(dead_code)]
+fn env_home_seed() -> Option<[u8; 32]> {
+    std::env::var(MACHINE_HOME_SEED_ENV).ok().and_then(|v| parse_home_seed_value(&v))
+}
+
+/// Load-or-generate the home seed persisted in `db_path`'s
+/// `schema_meta` table under [`MACHINE_HOME_SEED_META_KEY`]
+/// (base64url, upstream KV `machine.home-key` form).
+///
+/// `None` — the caller falls back — when the DB file does not exist
+/// (unit contexts without a server DB yet) or cannot be opened/
+/// written. A concurrent first generation converges: the insert is
+/// `OR IGNORE` and the stored value is re-read, so every process
+/// ends up with the one persisted seed.
+#[must_use]
+#[allow(dead_code)]
+pub fn home_seed_for_db(db_path: &std::path::Path) -> Option<[u8; 32]> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open(db_path).ok()?;
+    conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+        .ok()?;
+    let stored = |conn: &rusqlite::Connection| -> Option<String> {
+        match conn.query_row("SELECT value FROM schema_meta WHERE key = ?1", [MACHINE_HOME_SEED_META_KEY], |r| {
+            r.get(0)
+        }) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(_) => None,
+        }
+    };
+    if let Some(seed) = stored(&conn).and_then(|v| parse_home_seed_value(&v)) {
+        return Some(seed);
+    }
+    let seed = random_seed_32();
+    let encoded = crate::machine_noise::base64url_encode(&seed);
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_meta(key, value) VALUES(?1, ?2)",
+        rusqlite::params![MACHINE_HOME_SEED_META_KEY, encoded],
+    )
+    .ok()?;
+    stored(&conn).and_then(|v| parse_home_seed_value(&v))
+}
+
+/// The server DB path whose `schema_meta` holds the home seed,
+/// mirroring `main.rs` resolution (`OPENCODE_RUST_DB`, else
+/// `$XDG_DATA_HOME/opencode-rust/opencode-rust.db`, else
+/// `~/.local/share/opencode-rust/opencode-rust.db`). `None` for
+/// `:memory:`/empty overrides and — in unit-test builds only, when no
+/// explicit override is set — at all, so `cargo test` never touches
+/// the developer's real DB.
+#[allow(dead_code)]
+fn default_home_db_path() -> Option<std::path::PathBuf> {
+    match std::env::var("OPENCODE_RUST_DB") {
+        Ok(p) if !p.trim().is_empty() && p.trim() != ":memory:" => Some(std::path::PathBuf::from(p)),
+        Ok(_) => None,
+        Err(_) if cfg!(test) => None,
+        Err(_) => {
+            let base = match std::env::var_os("XDG_DATA_HOME") {
+                Some(x) if !x.is_empty() => std::path::PathBuf::from(x),
+                _ => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"),
+            };
+            Some(base.join("opencode-rust/opencode-rust.db"))
+        }
+    }
+}
+
+/// The single home-seed source shared by `machine_add` (join `home`)
+/// and the machine-link handler: env override
+/// ([`MACHINE_HOME_SEED_ENV`]) first, then the DB-persisted seed
+/// ([`home_seed_for_db`]), then a process-stable `/dev/urandom`
+/// fallback (unit contexts with no server DB). The non-env result is
+/// cached per process; the persisted/env value is identical across
+/// calls and restarts.
+#[must_use]
+#[allow(dead_code)]
+pub fn home_seed() -> [u8; 32] {
+    if let Some(seed) = env_home_seed() {
+        return seed;
+    }
+    static SEED: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        default_home_db_path()
+            .and_then(|p| home_seed_for_db(&p))
+            .unwrap_or_else(random_seed_32)
+    })
+}
+
+/// The join `home` for a seed: its Ed25519 public key, unpadded
+/// base64url (`machine_noise::Identity`, upstream
+/// `identity.ts` seed → keypair).
+#[must_use]
+#[allow(dead_code)]
+pub fn home_b64url_for_seed(seed: [u8; 32]) -> String {
+    crate::machine_noise::Identity::from_seed_array(seed).home_b64url()
+}
+
+/// The join `home` for this server's persistent home identity
+/// ([`home_seed`]) — what `machine_add` mints and the link handler's
+/// message 2 is checked against.
+#[must_use]
+#[allow(dead_code)]
+pub fn home_b64url() -> String {
+    home_b64url_for_seed(home_seed())
+}
+
 /// Spec `Machine.Info` for one entry: host facts only, no `connection`.
 #[allow(dead_code)]
 fn info_wire(entry: &MachineEntry) -> Value {
@@ -1036,5 +1184,116 @@ mod response_tests {
         assert_eq!(status, 400);
         assert_invalid_request(&body, ERR_JOIN_TOO_LONG, "reach");
         assert!(store.list().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod home_seed_tests {
+    use super::*;
+
+    // RFC 8032 TEST 1 seed -> home, the same vector pinned in
+    // `machine_noise::tests::ed25519_rfc8032_known_answer`.
+    const RFC_SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    const RFC_HOME: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+
+    fn temp_db(label: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("opencode-rust-home-seed-{}-{nanos}-{n}-{label}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp db dir");
+        dir
+    }
+
+    #[test]
+    fn parse_seed_from_hex_and_base64url() {
+        let rfc = parse_home_seed_value(RFC_SEED_HEX).expect("rfc hex seed parses");
+        assert_eq!(rfc[0], 0x9d);
+        assert_eq!(crate::machine_noise::base64url_encode(&rfc).len(), 43);
+        assert_eq!(parse_home_seed_value(&crate::machine_noise::base64url_encode(&rfc)), Some(rfc));
+        assert_eq!(parse_home_seed_value(&RFC_SEED_HEX.to_uppercase()), Some(rfc));
+        assert_eq!(parse_home_seed_value(&format!("  {RFC_SEED_HEX} ")), Some(rfc));
+
+        assert_eq!(parse_home_seed_value(""), None);
+        assert_eq!(parse_home_seed_value("abcd"), None);
+        assert_eq!(parse_home_seed_value(&"z".repeat(64)), None);
+        assert_eq!(parse_home_seed_value(&crate::machine_noise::base64url_encode(b"short")), None);
+        assert_eq!(parse_home_seed_value("not!base64url"), None);
+    }
+
+    #[test]
+    fn same_seed_same_home_across_calls() {
+        let rfc = parse_home_seed_value(RFC_SEED_HEX).unwrap();
+        assert_eq!(home_b64url_for_seed(rfc), RFC_HOME);
+        assert_eq!(home_b64url_for_seed(rfc), home_b64url_for_seed(rfc));
+        assert_eq!(
+            home_b64url_for_seed([9u8; 32]),
+            crate::machine_noise::Identity::from_seed_array([9u8; 32]).home_b64url()
+        );
+        assert_ne!(home_b64url_for_seed([9u8; 32]), home_b64url_for_seed([8u8; 32]));
+    }
+
+    #[test]
+    fn home_seed_is_stable_and_matches_shared_provider() {
+        // `home_seed()` (the source behind both `machine_add` home and
+        // the link handler) is stable within the process, and its home
+        // is exactly the derivation of that seed.
+        assert_eq!(home_seed(), home_seed());
+        assert_eq!(home_b64url(), home_b64url_for_seed(home_seed()));
+        assert_eq!(
+            home_b64url(),
+            crate::machine_noise::Identity::from_seed_array(home_seed()).home_b64url()
+        );
+    }
+
+    #[test]
+    fn seed_persists_in_db_across_reopen() {
+        let dir = temp_db("persist");
+        let db_path = dir.join("opencode-rust.db");
+        // A fresh DB file (as `Db::open` leaves it): provider creates
+        // `schema_meta` + row on first use, then re-reads the same seed.
+        rusqlite::Connection::open(&db_path).expect("create temp db file");
+        let first = home_seed_for_db(&db_path).expect("seed generated in temp db");
+        let second = home_seed_for_db(&db_path).expect("seed re-read from temp db");
+        assert_eq!(first, second);
+        assert_eq!(home_b64url_for_seed(first), home_b64url_for_seed(second));
+
+        // The persisted value is the b64url seed under the meta key.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let stored: String = conn
+            .query_row("SELECT value FROM schema_meta WHERE key = ?1", [MACHINE_HOME_SEED_META_KEY], |r| {
+                r.get(0)
+            })
+            .expect("machine.home-key row persisted");
+        assert_eq!(parse_home_seed_value(&stored), Some(first));
+
+        // A pre-seeded known row wins verbatim (restart with old DB).
+        let dir2 = temp_db("preseeded");
+        let db_path2 = dir2.join("opencode-rust.db");
+        let conn2 = rusqlite::Connection::open(&db_path2).unwrap();
+        conn2
+            .execute_batch("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        conn2
+            .execute(
+                "INSERT INTO schema_meta(key, value) VALUES(?1, ?2)",
+                rusqlite::params![MACHINE_HOME_SEED_META_KEY, crate::machine_noise::base64url_encode(&[7u8; 32])],
+            )
+            .unwrap();
+        drop(conn2);
+        assert_eq!(home_seed_for_db(&db_path2), Some([7u8; 32]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn missing_db_file_falls_back_none() {
+        let dir = temp_db("missing");
+        assert_eq!(home_seed_for_db(&dir.join("no-such.db")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

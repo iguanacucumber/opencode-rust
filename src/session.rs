@@ -2434,6 +2434,119 @@ impl Engine {
         Ok(out)
     }
 
+    /// Whether any catalog row names content `hash`. A failed
+    /// `list_catalog` (e.g. under `SQLITE_FULL`) assumes catalogued
+    /// (`true`) so cleanup keeps the blob — mirrors the r30
+    /// `add_ref`-failure guard in `externalize_attachments`.
+    fn blob_is_catalogued(&self, hash: &str) -> bool {
+        self.db
+            .list_catalog()
+            .map(|rows| rows.iter().any(|row| row.get("hash").and_then(|v| v.as_str()) == Some(hash)))
+            .unwrap_or(true)
+    }
+
+    /// r32-4: `add_ref` leg for a blob an import just stored via
+    /// `put_blob` (callers in `main::externalize_import_messages`).
+    /// Mirrors the r30 handling in `externalize_attachments`: a ref
+    /// failure is logged with hash/session/message context and never
+    /// aborts the import. Documented divergence from upstream `save`
+    /// (blob+ref in one tx): our put+ref are two steps and cannot be
+    /// atomic without a tx spanning both (r20-G7), so on ref failure
+    /// a blob this call just stored is deleted iff nothing references
+    /// or catalogues it (`delete_blob` needs no schema change);
+    /// pre-existing/shared/catalogued blobs are kept. Returns `true`
+    /// iff this call inserted a new ref — a pre-existing identical
+    /// `(hash, session, message)` triple is not owned by this call
+    /// (so a later import-failure sweep must not roll it back).
+    pub(crate) fn record_import_blob_ref(&self, hash: &str, session_id: &str, message_id: &str) -> bool {
+        let pre_existing = self
+            .db
+            .refs_for_blob(hash)
+            .map(|rows| {
+                rows.iter().any(|row| {
+                    row.get("sessionID").and_then(|v| v.as_str()) == Some(session_id)
+                        && row.get("messageID").and_then(|v| v.as_str()) == Some(message_id)
+                })
+            })
+            .unwrap_or(false);
+        match self.db.add_ref(hash, session_id, message_id) {
+            Ok(()) => !pre_existing,
+            Err(e) => {
+                tracing::error!("failed to record blob {hash} reference for session {session_id} message {message_id}: {e}");
+                if !self.blob_is_catalogued(hash) && !self.db.blob_referenced(hash) {
+                    if let Err(de) = self.db.delete_blob(hash) {
+                        tracing::error!("failed to remove unreferenced blob {hash} for session {session_id} message {message_id}: {de}");
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// r32-4: rollback sweep for a failed import externalize
+    /// (r20-G7 atomicity debt, bounded mitigation): for each distinct
+    /// hash `put_blob`-stored during the failed call, drop only the
+    /// refs this call added, then delete the blob row iff no other
+    /// ref (either keying) and no catalog row names it. Shared or
+    /// catalogued blobs keep their bytes (this call's refs are still
+    /// rolled back, leaving pre-existing refs/catalog intact). Blobs
+    /// not stored by this call are never touched — unlike
+    /// `release_refs_for_messages`, which would also release
+    /// pre-existing refs of the same messages. Residual divergence:
+    /// put+ref+the later `import_session_at` still span separate
+    /// steps (no tx), so a failure after this fn's caller returns
+    /// `Ok` (e.g. an import conflict) is not swept here.
+    pub(crate) fn sweep_import_blobs(&self, session_id: &str, stored: &[String], added_refs: &[(String, String)]) {
+        let mut hashes: Vec<&str> = Vec::new();
+        for hash in stored {
+            if !hashes.contains(&hash.as_str()) {
+                hashes.push(hash);
+            }
+        }
+        for hash in hashes {
+            let owned_mids: Vec<&str> = added_refs.iter().filter(|(h, _)| h == hash).map(|(_, m)| m.as_str()).collect();
+            let referenced_elsewhere = self.db.refs_for_hash(hash).iter().any(|row| {
+                let owned = row.get("blobID").and_then(|v| v.as_str()) == Some(hash)
+                    && row.get("sessionID").and_then(|v| v.as_str()) == Some(session_id)
+                    && row
+                        .get("messageID")
+                        .and_then(|v| v.as_str())
+                        .map(|mid| owned_mids.contains(&mid))
+                        .unwrap_or(false);
+                !owned
+            });
+            let catalogued = self.blob_is_catalogued(hash);
+            // Roll back only this call's ref triples. Scoped lock:
+            // `delete_blob` locks `conn` itself.
+            let mut refs_removed = true;
+            if !owned_mids.is_empty() {
+                let result = {
+                    let conn = self.db.conn.lock().unwrap();
+                    let mut res = Ok(());
+                    for mid in &owned_mids {
+                        if let Err(e) = conn.execute(
+                            "DELETE FROM blob_refs WHERE blob_id = ?1 AND session_id = ?2 AND message_id = ?3",
+                            rusqlite::params![hash, session_id, mid],
+                        ) {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                    res
+                };
+                if let Err(e) = result {
+                    refs_removed = false;
+                    tracing::error!("failed to remove import blob {hash} references for session {session_id}: {e}");
+                }
+            }
+            if refs_removed && !catalogued && !referenced_elsewhere {
+                if let Err(de) = self.db.delete_blob(hash) {
+                    tracing::error!("failed to remove unreferenced blob {hash} for session {session_id}: {de}");
+                }
+            }
+        }
+    }
+
     fn push_provider_error(&self, session_id: &str, agent: &str, pid: &str, mid: &str, err: &anyhow::Error) -> Value {
         let text = format!("{err:#}");
         let msg = serde_json::json!({
