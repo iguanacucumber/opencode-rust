@@ -35,6 +35,10 @@ sha2 = "0.10"
 # Noise_XX_25519_AESGCM_SHA256 pattern never selects ChaChaPoly.
 snow = { version = "=0.10.0", default-features = false, features = ["use-aes-gcm", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
+# VT emulator for segment-equivalent PTY checkpoints (src/pty_ws.rs VtFeed;
+# docs/r42-vt-checkpoint.md §6). Exact pin: 0.26.0 declares MSRV 1.85
+# (repo floor 1.89) and Apache-2.0. default-features=false per probe.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 
 [dev-dependencies]
 # Black-box machine-link interop test (tests/official_experimental.rs
