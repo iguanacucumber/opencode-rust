@@ -9,11 +9,15 @@
 //! Each test runs the real binary against a local OpenAI-compatible SSE
 //! mock. The project config carries `policies` rules; the mock issues tool
 //! calls and the assertions cover: `tool.use` deny -> `permission.rejected`
-//! tool part error, no execution (selective per resource); and
-//! `experimental.tool.auto` deny -> ask semantics (call blocked, error part
-//! with the unattended-approval message, `permission.asked` on the event
-//! stream, and `experimental.permission.save` deny stripping the asked
-//! request's `save` candidates so no approval can persist).
+//! tool part error, no execution (selective per resource); whole-action
+//! `tool.use` deny -> tool absent from the provider request's `tools`
+//! catalog; and `experimental.tool.auto` deny -> blocking ask semantics
+//! (`permission.asked` published, prompt loop waits for an HTTP reply:
+//! allow executes, reject settles `permission.rejected`, no reply within
+//! `OPENCODE_RUST_PERMISSION_TIMEOUT_MS` settles the unattended-approval
+//! error, session interrupt settles `aborted`), with
+//! `experimental.permission.save` deny stripping the asked request's
+//! `save` candidates so no approval can persist).
 
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
@@ -59,6 +63,13 @@ fn unique_suffix() -> String {
 }
 
 fn start_server(mock_base_url: &str, policies: Value) -> Server {
+    start_server_with_permission_timeout(mock_base_url, policies, None)
+}
+
+/// Server variant with `OPENCODE_RUST_PERMISSION_TIMEOUT_MS` set (the
+/// Rust-only ask wait cap; unset upstream means an ask blocks until a
+/// reply/interrupt). Used by no-reply timeout tests.
+fn start_server_with_permission_timeout(mock_base_url: &str, policies: Value, permission_timeout_ms: Option<u64>) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-permissions-{suffix}"));
@@ -85,13 +96,25 @@ fn start_server(mock_base_url: &str, policies: Value) -> Server {
     // contributes nothing; absent global files contribute nothing).
     let empty_global = directory.join("no-global-config");
     let empty_system = directory.join("no-system-config");
-    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
+    command
         .env("OPENCODE_RUST_PORT", PORT.to_string())
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
         .env("OPENCODE_RUST_GLOBAL_CONFIG_DIR", &empty_global)
-        .env("OPENCODE_RUST_SYSTEM_CONFIG_DIR", &empty_system)
+        .env("OPENCODE_RUST_SYSTEM_CONFIG_DIR", &empty_system);
+    // Ensure a stray developer env cannot impose a timeout on tests
+    // that expect an indefinite (upstream) ask wait, and vice versa.
+    match permission_timeout_ms {
+        Some(ms) => {
+            command.env("OPENCODE_RUST_PERMISSION_TIMEOUT_MS", ms.to_string());
+        }
+        None => {
+            command.env_remove("OPENCODE_RUST_PERMISSION_TIMEOUT_MS");
+        }
+    }
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -333,8 +356,16 @@ fn capture_permission_events(port: u16) -> (Arc<Mutex<String>>, Arc<AtomicBool>)
 // ---- mock OpenAI-compatible SSE provider ----------------------------------
 
 fn start_mock_provider(responses: Vec<Vec<String>>) -> String {
+    start_mock_provider_capturing(responses).0
+}
+
+/// Mock provider variant that also returns every request body it
+/// receives, in arrival order, for catalog assertions.
+fn start_mock_provider_capturing(responses: Vec<Vec<String>>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind((HOST, 0)).expect("bind mock provider");
     let port = listener.local_addr().expect("mock address").port();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = captured.clone();
     std::thread::spawn(move || {
         for index in 0..responses.len().max(8) {
             let Ok((mut stream, _)) = listener.accept() else { continue };
@@ -342,7 +373,7 @@ fn start_mock_provider(responses: Vec<Vec<String>>) -> String {
             let Some(body) = read_mock_request(&mut stream) else {
                 continue;
             };
-            let _ = body;
+            sink.lock().unwrap_or_else(|err| err.into_inner()).push(body);
             let events = responses.get(index).cloned().unwrap_or_else(|| stop_response("fallback"));
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
@@ -355,7 +386,7 @@ fn start_mock_provider(responses: Vec<Vec<String>>) -> String {
             let _ = stream.write_all(b"0\r\n\r\n");
         }
     });
-    format!("http://{HOST}:{port}")
+    (format!("http://{HOST}:{port}"), captured)
 }
 
 fn read_mock_request(stream: &mut TcpStream) -> Option<String> {
@@ -478,8 +509,9 @@ fn tool_use_deny_blocks_only_matching_resource_and_never_executes() {
     );
 }
 
-/// `experimental.tool.auto` deny: the call is blocked (never executed), the
-/// tool part carries upstream's unattended-ask denial, a
+/// `experimental.tool.auto` deny with no reply: the ask blocks, then
+/// (short `OPENCODE_RUST_PERMISSION_TIMEOUT_MS` here) settles as
+/// upstream's unattended-ask denial; the call is never executed, a
 /// `permission.asked` event is published, and a simultaneous
 /// `experimental.permission.save` deny strips the asked request's `save`
 /// candidates so no approval can be persisted for it.
@@ -487,12 +519,13 @@ fn tool_use_deny_blocks_only_matching_resource_and_never_executes() {
 fn tool_auto_deny_asks_blocks_and_save_deny_strips_save_candidates() {
     let first = tool_call_response(&[("call_ask", "write", json!({"filePath": "ask.txt", "content": "no\n"}))]);
     let mock = start_mock_provider(vec![first, stop_response("Done")]);
-    let server = start_server(
+    let server = start_server_with_permission_timeout(
         &mock,
         json!([
             {"action": "experimental.tool.auto", "resource": "edit:ask.txt", "effect": "deny"},
             {"action": "experimental.permission.save", "resource": "edit:ask.txt", "effect": "deny"},
         ]),
+        Some(1_500),
     );
     let (events, halt) = capture_permission_events(server.port);
     let session_id = create_session(&server);
@@ -574,4 +607,245 @@ fn tool_use_shell_deny_outranks_auto_and_blocks_command() {
     let message = parts[0]["state"]["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("tool.use denies shell:echo should-not-run"), "message: {message}");
     assert!(!marker.exists(), "denied shell command must never execute");
+}
+
+/// Tool catalog filtering (upstream `isActionDenied`): a whole-action
+/// `tool.use` deny (`shell:*`) removes `bash` from the `tools` list the
+/// provider receives, while other tools stay visible — including tools
+/// matched only by an `experimental.tool.auto` deny, which decides Ask
+/// at execution time and must not hide the tool from the catalog.
+#[test]
+fn tool_use_deny_hides_tool_from_provider_catalog() {
+    let (mock, captured) = start_mock_provider_capturing(vec![stop_response("Done")]);
+    let server = start_server(
+        &mock,
+        json!([
+            {"action": "tool.use", "resource": "shell:*", "effect": "deny"},
+            {"action": "experimental.tool.auto", "resource": "edit:*", "effect": "deny"},
+        ]),
+    );
+    let session_id = create_session(&server);
+
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/session/{session_id}/prompt"),
+        Some(&json!({"text": "go"}).to_string()),
+    );
+    assert_eq!(status, 200, "prompt body: {body}");
+    let _messages = wait_for_finish(&server, &session_id, "catalog filtering");
+
+    let bodies = captured.lock().unwrap_or_else(|err| err.into_inner());
+    assert!(!bodies.is_empty(), "mock provider captured no request");
+    let request: Value = serde_json::from_str(&bodies[0]).expect("provider request JSON");
+    let names: Vec<&str> = request["tools"]
+        .as_array()
+        .expect("provider request tools array")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(!names.contains(&"bash"), "tool.use-denied bash must not be offered: {names:?}");
+    for expected in ["read", "write", "edit", "grep", "glob", "list", "webfetch", "websearch"] {
+        assert!(names.contains(&expected), "{expected} must stay in catalog: {names:?}");
+    }
+}
+
+// ---- blocking ask / reply waiter (Round21-5) -------------------------------
+//
+// Upstream `Permission.assert` blocks on a deferred until
+// `permission.reply` (no timeout). The prompt loop now registers the
+// ask in the permission store and blocks; these tests drive the reply
+// (and interrupt/timeout) over HTTP while the prompt is in flight.
+
+fn prompt_go(server: &Server, session_id: &str) {
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/session/{session_id}/prompt"),
+        Some(&json!({"text": "go"}).to_string()),
+    );
+    assert_eq!(status, 200, "prompt body: {body}");
+}
+
+fn permission_requests(server: &Server, session_id: &str) -> Vec<Value> {
+    let (status, body) = http_request("GET", server.port, &format!("/api/session/{session_id}/permission"), None);
+    assert_eq!(status, 200, "GET permission list body: {body}");
+    let value: Value = serde_json::from_str(&body).expect("permission list JSON");
+    value["data"].as_array().cloned().unwrap_or_default()
+}
+
+/// Poll the session permission list until a prompt-generated request
+/// appears; returns its id. The prompt loop is blocked on it meanwhile.
+fn wait_for_permission_request(server: &Server, session_id: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let requests = permission_requests(server, session_id);
+        if let Some(first) = requests.first() {
+            return first["id"].as_str().expect("request id").to_string();
+        }
+        assert!(Instant::now() < deadline, "no pending permission request appeared");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn reply_permission(server: &Server, session_id: &str, request_id: &str, body: &Value) -> (u16, String) {
+    http_request(
+        "POST",
+        server.port,
+        &format!("/api/session/{session_id}/permission/{request_id}/reply"),
+        Some(&body.to_string()),
+    )
+}
+
+fn wait_for_no_permission_requests(server: &Server, session_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if permission_requests(server, session_id).is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "permission request never drained");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn shell_auto_deny_policy() -> Value {
+    json!([{"action": "experimental.tool.auto", "resource": "shell:*", "effect": "deny"}])
+}
+
+fn bash_marker_mock() -> String {
+    let first = tool_call_response(&[("call_bash", "bash", json!({"command": "echo allowed > marker.txt"}))]);
+    start_mock_provider(vec![first, stop_response("Done")])
+}
+
+fn first_tool_part(server: &Server, session_id: &str) -> Value {
+    let messages = wait_for_finish(server, session_id, "blocking ask");
+    let first_assistant = messages
+        .iter()
+        .find(|m| m["type"] == "assistant" && m["finish"] == "tool-calls")
+        .expect("tool-call step");
+    let parts = tool_parts(first_assistant);
+    assert_eq!(parts.len(), 1, "{first_assistant:#?}");
+    parts[0].clone()
+}
+
+/// Reply `always` while the prompt is blocked on the ask: the bash tool
+/// then executes (marker written, part completed) and the approval is
+/// persisted from the request's save candidates.
+#[test]
+fn permission_reply_always_allows_blocked_prompt_tool_to_execute() {
+    let mock = bash_marker_mock();
+    let server = start_server(&mock, shell_auto_deny_policy());
+    let session_id = create_session(&server);
+    let marker = server.directory.join("marker.txt");
+
+    prompt_go(&server, &session_id);
+    let request_id = wait_for_permission_request(&server, &session_id);
+    assert!(!marker.exists(), "tool must not execute before the reply");
+
+    let (status, body) = reply_permission(&server, &session_id, &request_id, &json!({"decision": "always"}));
+    assert_eq!(status, 204, "reply body: {body}");
+
+    let part = first_tool_part(&server, &session_id);
+    assert_eq!(part["state"]["status"], "completed", "{part:#?}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("marker written by allowed bash"),
+        "allowed\n"
+    );
+
+    // "always" persisted the shell save candidate (the whole command).
+    let (status, body) = http_request("GET", server.port, "/api/permission/saved", None);
+    assert_eq!(status, 200, "saved list body: {body}");
+    assert!(body.contains("\"action\":\"shell\""), "saved action: {body}");
+    assert!(body.contains("echo allowed > marker.txt"), "saved resource: {body}");
+    wait_for_no_permission_requests(&server, &session_id);
+}
+
+/// Reply `reject` with feedback: the blocked call settles as a
+/// `permission.rejected` tool part carrying the feedback, and never
+/// executes.
+#[test]
+fn permission_reply_reject_settles_blocked_tool_as_rejected() {
+    let mock = bash_marker_mock();
+    let server = start_server(&mock, shell_auto_deny_policy());
+    let session_id = create_session(&server);
+    let marker = server.directory.join("marker.txt");
+
+    prompt_go(&server, &session_id);
+    let request_id = wait_for_permission_request(&server, &session_id);
+    assert!(!marker.exists(), "tool must not execute before the reply");
+
+    let (status, body) = reply_permission(
+        &server,
+        &session_id,
+        &request_id,
+        &json!({"decision": "reject", "message": "do not run shell"}),
+    );
+    assert_eq!(status, 204, "reply body: {body}");
+
+    let part = first_tool_part(&server, &session_id);
+    assert_eq!(part["state"]["status"], "error", "{part:#?}");
+    assert_eq!(part["state"]["error"]["type"], "permission.rejected");
+    assert_eq!(part["state"]["error"]["message"], "do not run shell");
+    assert!(!marker.exists(), "rejected tool must never execute");
+    wait_for_no_permission_requests(&server, &session_id);
+}
+
+/// No reply within `OPENCODE_RUST_PERMISSION_TIMEOUT_MS`: the ask
+/// settles as upstream's unattended denial and leaves no pending
+/// request behind (a late reply would 404).
+#[test]
+fn permission_ask_without_reply_times_out_as_unattended() {
+    let mock = bash_marker_mock();
+    let server = start_server_with_permission_timeout(&mock, shell_auto_deny_policy(), Some(600));
+    let session_id = create_session(&server);
+    let marker = server.directory.join("marker.txt");
+
+    prompt_go(&server, &session_id);
+
+    let part = first_tool_part(&server, &session_id);
+    assert_eq!(part["state"]["status"], "error", "{part:#?}");
+    assert_eq!(part["state"]["error"]["type"], "permission.rejected");
+    assert_eq!(
+        part["state"]["error"]["message"],
+        "Permission shell needs approval, and nobody is present to give it"
+    );
+    assert!(!marker.exists(), "timed-out tool must never execute");
+    wait_for_no_permission_requests(&server, &session_id);
+}
+
+/// Interrupting the session while the prompt blocks on the ask cancels
+/// the waiter: the tool part settles `aborted`, the tool never
+/// executes, and the pending request is dropped.
+#[test]
+fn session_interrupt_cancels_blocked_permission_waiter() {
+    let mock = bash_marker_mock();
+    let server = start_server(&mock, shell_auto_deny_policy());
+    let session_id = create_session(&server);
+    let marker = server.directory.join("marker.txt");
+
+    prompt_go(&server, &session_id);
+    let _request_id = wait_for_permission_request(&server, &session_id);
+
+    let (status, body) = http_request("POST", server.port, &format!("/api/session/{session_id}/interrupt"), None);
+    assert_eq!(status, 200, "interrupt body: {body}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let current = messages(&server, &session_id);
+        let aborted = current
+            .iter()
+            .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+            .find(|p| p["state"]["status"] == "error" && p["state"]["error"]["type"] == "aborted");
+        if let Some(part) = aborted {
+            assert_eq!(part["state"]["error"]["message"], "Tool execution interrupted", "{part:#?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no aborted tool part after interrupt; last: {current:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!marker.exists(), "interrupted tool must never execute");
+    wait_for_no_permission_requests(&server, &session_id);
 }

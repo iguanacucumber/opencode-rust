@@ -1872,6 +1872,41 @@ pub fn decide_tool_policy(directory: &str, request: &ToolPermissionRequest) -> T
     })
 }
 
+/// Drop tools whose permission action is whole-action denied by
+/// `tool.use` policy from the model-visible catalog (upstream
+/// `isActionDenied`): each tool is probed with the wildcard resource
+/// `"*"`, so the managed-policy lookup is `"{action}:*"` with the action
+/// derived exactly as for a real call (`tool_permission_action`: `bash`
+/// -> `shell`, `write`/`edit` -> `edit`, `list` -> `read`). Only a
+/// `Deny` decision hides the tool; an `experimental.tool.auto` deny
+/// decides `Ask` and keeps it (the execution-time ask flow handles
+/// that), as does an allow that overrides a wildcard deny (last matching
+/// rule wins inside `match_effect`). Resource-specific denies such as
+/// `edit:denied.txt` or `shell:echo *` do not match the `"{action}:*"`
+/// probe, so the tool stays in the catalog and the execution-time check
+/// still blocks the matching calls.
+pub fn filter_denied_tool_defs_with<F: Fn(&str, &str) -> Option<String>>(defs: Vec<ToolDef>, match_effect: F) -> Vec<ToolDef> {
+    defs.into_iter()
+        .filter(|def| {
+            let request = ToolPermissionRequest {
+                action: tool_permission_action(&def.name).to_string(),
+                resources: vec!["*".to_string()],
+                save: Vec::new(),
+            };
+            !matches!(decide_tool_policy_with(&request, &match_effect), ToolPolicyDecision::Deny { .. })
+        })
+        .collect()
+}
+
+/// [`filter_denied_tool_defs_with`] over [`tool_defs`] for `directory`'s
+/// configuration documents, via
+/// `crate::routes_misc::policy_match_effect`.
+pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
+    filter_denied_tool_defs_with(tool_defs(), |action, resource| {
+        crate::routes_misc::policy_match_effect(directory, action, resource)
+    })
+}
+
 pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
     match name {
         "read" => {
@@ -2866,6 +2901,84 @@ mod tests {
             decide_tool_policy(&dir.display().to_string(), &read),
             ToolPolicyDecision::Allow { save_denied: true }
         );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn catalog_filtering_hides_only_tool_use_denied_tools() {
+        let names = |defs: Vec<ToolDef>| defs.into_iter().map(|d| d.name).collect::<Vec<_>>();
+        let all = names(tool_defs());
+
+        // Deny bash (`shell:*`): bash hidden, every other tool present.
+        let deny_shell = |action: &str, resource: &str| match (action, resource) {
+            ("tool.use", "shell:*") => Some("deny".to_string()),
+            _ => None,
+        };
+        let visible = names(filter_denied_tool_defs_with(tool_defs(), deny_shell));
+        assert!(!visible.contains(&"bash".to_string()), "{visible:?}");
+        assert_eq!(visible.len(), all.len() - 1, "{visible:?}");
+        for name in &visible {
+            assert!(all.contains(name), "{name}");
+        }
+
+        // `experimental.tool.auto` deny alone decides Ask, never hides.
+        let auto_shell = |action: &str, resource: &str| match (action, resource) {
+            ("experimental.tool.auto", "shell:*") => Some("deny".to_string()),
+            _ => None,
+        };
+        assert_eq!(names(filter_denied_tool_defs_with(tool_defs(), auto_shell)), all);
+
+        // Deny `*`: every tool's `tool.use` probe (`{action}:*`) is denied.
+        let deny_all = |action: &str, resource: &str| match (action, resource) {
+            ("tool.use", _) if resource.ends_with(":*") => Some("deny".to_string()),
+            _ => None,
+        };
+        assert!(filter_denied_tool_defs_with(tool_defs(), deny_all).is_empty());
+
+        // Allow-specific overrides wildcard deny: the matcher resolves
+        // `shell:*` to allow (last matching rule) while every other
+        // action's probe stays denied, so only bash remains visible.
+        let allow_shell = |action: &str, resource: &str| match (action, resource) {
+            ("tool.use", "shell:*") => Some("allow".to_string()),
+            ("tool.use", _) if resource.ends_with(":*") => Some("deny".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            names(filter_denied_tool_defs_with(tool_defs(), allow_shell)),
+            vec!["bash".to_string()]
+        );
+    }
+
+    #[test]
+    fn visible_tool_defs_from_directory_documents() {
+        let dir = temp_root("perm-catalog");
+        let names = |defs: Vec<ToolDef>| defs.into_iter().map(|d| d.name).collect::<Vec<_>>();
+        let all = names(tool_defs());
+        let write_config = |policies: &str| {
+            write_fixture(&dir, "opencode.json", &format!(r#"{{"policies":[{policies}]}}"#));
+        };
+
+        // Whole-action deny hides bash only; glob matching is upstream's.
+        write_config(r#"{"action":"tool.use","resource":"shell:*","effect":"deny"}"#);
+        let visible = names(visible_tool_defs(&dir.display().to_string()));
+        assert!(!visible.contains(&"bash".to_string()), "{visible:?}");
+        assert_eq!(visible.len(), all.len() - 1, "{visible:?}");
+
+        // Resource-specific deny does not hide the tool (execution blocks it).
+        write_config(r#"{"action":"tool.use","resource":"edit:denied-xyz.txt","effect":"deny"}"#);
+        let visible = names(visible_tool_defs(&dir.display().to_string()));
+        assert!(
+            visible.contains(&"write".to_string()) && visible.contains(&"edit".to_string()),
+            "{visible:?}"
+        );
+
+        // Deny `*` empties the catalog.
+        write_config(r#"{"action":"tool.use","resource":"*","effect":"deny"}"#);
+        assert!(visible_tool_defs(&dir.display().to_string()).is_empty());
+
+        // A later allow-specific rule overrides the wildcard deny for bash.
+        write_config(r#"{"action":"tool.use","resource":"*","effect":"deny"},{"action":"tool.use","resource":"shell:*","effect":"allow"}"#);
+        assert_eq!(names(visible_tool_defs(&dir.display().to_string())), vec!["bash".to_string()]);
         cleanup(&dir);
     }
 

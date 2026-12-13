@@ -1477,7 +1477,13 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
     let stream_id = events::stream_id();
     s.bus.register_stream(&stream_id);
     let store_rx = s.space_store.register_stream(&stream_id);
-    let rx = s.bus.subscribe();
+    // Pre-queue filtering (upstream `EventFeed.publish`): the public
+    // gate + `types` filter are captured at subscribe and applied in
+    // `EventBus::publish` before offer, so filtered-out/non-public
+    // bursts never consume this stream's queue or lag-close it. The
+    // seed frame above and space extension frames below bypass the
+    // filter by design, as upstream.
+    let rx = s.bus.subscribe_filtered(types);
     let seed = s.bus.connected_envelope(&stream_id);
     let seed_ev = Event::default().json_data(seed).unwrap_or_else(|_| Event::default().data("{}"));
     let guard = StreamGuard {
@@ -1485,36 +1491,31 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
         store: s.space_store.clone(),
         id: stream_id.clone(),
     };
-    let init = (rx, store_rx, types, guard);
-    let rest = futures_util::stream::unfold(init, |(mut rx, mut store_rx, types, guard)| async move {
+    let init = (rx, store_rx, guard);
+    let rest = futures_util::stream::unfold(init, |(mut rx, mut store_rx, guard)| async move {
         loop {
             tokio::select! {
                 biased;
                 main = rx.recv() => {
                     match main {
-                        Ok(v) => {
-                            // Upstream `isOpenCodeEvent` gate: non-public
-                            // bus types are dropped before delivery.
-                            if !events::is_public_event(&v) { continue; }
-                            if !events::event_matches_filter(&v, types.as_deref()) { continue; }
-                            return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, types, guard)));
+                        Some(v) => {
+                            return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, guard)));
                         }
-                        Err(_) => return None,
+                        // Lag-closed (matching-event overflow) or bus gone: terminal for this stream only.
+                        None => return None,
                     }
                 }
                 catchup = store_rx.recv() => {
                     match catchup {
-                        Some(v) => return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, types, guard))),
+                        Some(v) => return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, guard))),
                         None => {
                             // store sender dropped (detach raced): wait on main only by
                             // parking store_rx branch — emulate with long pending recv via main loop:
                             match rx.recv().await {
-                                Ok(v) => {
-                                    if !events::is_public_event(&v) { continue; }
-                                    if !events::event_matches_filter(&v, types.as_deref()) { continue; }
-                                    return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, types, guard)));
+                                Some(v) => {
+                                    return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, guard)));
                                 }
-                                Err(_) => return None,
+                                None => return None,
                             }
                         }
                     }
@@ -1736,6 +1737,11 @@ fn decode_basic_credential(value: &str) -> Option<(String, String)> {
 /// username (upstream `ServerAuth.authorized`) plus either the server
 /// password or a live pairing-store session token as the password.
 fn credential_authorized(username: &str, password: &str, expected_password: &str, pairing: &pairing::PairingStore) -> bool {
+    // Upstream `ServerAuth.authorized`: no configured password (empty)
+    // authorizes nothing, including an empty presented password.
+    if expected_password.is_empty() {
+        return false;
+    }
     username == "opencode"
         && (crate::pairing::tokens_match(password, expected_password)
             || pairing.validate_token(password)

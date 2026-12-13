@@ -216,7 +216,14 @@ pub fn conflict(message: &str) -> Value {
 /// and `LocationNotFoundError` (`location` is an object) need `err_body`.
 /// Where an exact upstream message is asserted, use `err_body` with it.
 pub fn not_found(tag: &str, id_key: &str, id: &str) -> Value {
-    err_body(tag, &format!("{id_key} not found: {id}"), vec![(id_key, Value::String(id.into()))])
+    // Upstream SessionNotFoundError message is "Session not found: {id}",
+    // not "{id_key} not found: {id}" (handlers/session-error).
+    let message = if tag == "SessionNotFoundError" {
+        format!("Session not found: {id}")
+    } else {
+        format!("{id_key} not found: {id}")
+    };
+    err_body(tag, &message, vec![(id_key, Value::String(id.into()))])
 }
 
 /// Keep only `allowed` non-null keys from an optional JSON object.
@@ -1142,7 +1149,7 @@ mod tests {
         assert_eq!(keys(&v), BTreeSet::from(["_tag", "message", "sessionID"]));
         assert_eq!(v["_tag"], "SessionNotFoundError");
         assert_eq!(v["sessionID"], "ses_123");
-        assert_eq!(v["message"], "sessionID not found: ses_123");
+        assert_eq!(v["message"], "Session not found: ses_123");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct SessionState {
     pub info: Value,
@@ -1979,25 +1980,34 @@ impl Engine {
     /// queue and returns `true`; `false` when no such pending item
     /// exists (already delivered/cancelled, or unknown session/item —
     /// the HTTP layer still answers 204). Emits
-    /// `session.inbox.cancelled` (`{inboxID}`) on success.
+    /// `session.inbox.cancelled` (`{inboxID}`) on success. On a
+    /// successful removal the item's blob refs are released (upstream
+    /// `SessionInbox.projectCancelled` → `SessionBlob.releaseMessage`,
+    /// `session/inbox.ts:420`): pending input is externalized under
+    /// the inbox id (`main.rs` prompt path), so cancelling must drop
+    /// those `(session, inbox_id)` refs and any blob they alone kept
+    /// alive. The consumed path (`take_next_user_inbox`) is not a
+    /// cancel — there the id becomes the delivered message id and the
+    /// refs transfer to it, so it releases nothing.
     pub fn cancel_inbox(&self, id: &str, inbox_id: &str) -> bool {
         self.ensure_inbox_loaded(id);
         let removed = {
             let mut guard = self.inbox.lock().unwrap();
             match guard.get_mut(id) {
                 Some(items) => match items.iter().position(|i| i.id == inbox_id) {
-                    Some(pos) => {
-                        items.remove(pos);
-                        true
-                    }
-                    None => false,
+                    Some(pos) => Some(items.remove(pos)),
+                    None => None,
                 },
-                None => false,
+                None => None,
             }
         };
+        let removed = removed.is_some();
         if removed {
             if let Err(e) = self.db.delete_inbox(inbox_id) {
                 tracing::error!("failed to delete persisted inbox item {inbox_id} for session {id}: {e}");
+            }
+            if let Err(e) = self.db.release_refs_for_message(id, inbox_id) {
+                tracing::error!("failed to release blob refs for cancelled inbox item {inbox_id} in session {id}: {e}");
             }
             let data = serde_json::json!({"inboxID": inbox_id});
             self.bus.session_event("session.inbox.cancelled", id, data.clone());
@@ -2412,22 +2422,38 @@ impl Engine {
         let agent = info.get("agent").and_then(|v| v.as_str()).unwrap_or("build").to_string();
         let (pid, mid) = {
             let m = info.get("model").cloned().unwrap_or(Value::Null);
-            (
-                m.get("providerID").and_then(|v| v.as_str()).unwrap_or("openrouter").to_string(),
-                m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            )
+            // Model.Ref wire shape is `{id, providerID}`; some clients
+            // send the catalog field name `modelID` instead of `id`.
+            // Accept both so an explicit ref is never silently read as
+            // "no model" (empty id).
+            let pid = m.get("providerID").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mid = m
+                .get("id")
+                .and_then(|v| v.as_str())
+                .or_else(|| m.get("modelID").and_then(|v| v.as_str()))
+                .or_else(|| m.get("modelId").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            if pid.is_empty() && mid.is_empty() {
+                // No model specified on the session: default-model
+                // fallback (config model, else first catalog model),
+                // same as session creation.
+                self.default_model()
+            } else {
+                (if pid.is_empty() { "openrouter".to_string() } else { pid }, mid)
+            }
         };
-        let model = self.registry.model(&pid, &mid).context("model not found")?;
-        let provider = self.registry.get(&pid).context("provider not found")?;
         let cwd = PathBuf::from(&self.directory);
 
         // Delivery: pop the next pending `user` inbox item when one
         // is queued — its id becomes this user message's id, its
         // payload text (when present) its text and its payload
         // `files` its attachments; otherwise mint a fresh id and
-        // use the direct `text` argument. Popped only
-        // after model/provider resolution above succeeded, so a
-        // not-found error never consumes a queued item.
+        // use the direct `text` argument. Popped (and the user
+        // message stored) before model/provider resolution below:
+        // an unknown explicit model settles as a provider-error
+        // assistant after this, never as an invisible abort that
+        // leaves the queued item unconsumed forever.
         let (user_id, text, inbox_files) = self.next_user_message(session_id, text);
         // Attachments: inbox payload files first, then any direct
         // files. Externalizing stores each blob content-addressed
@@ -2476,7 +2502,36 @@ impl Engine {
         self.bus.session_event("session.inbox.delivered", session_id, delivered.clone());
         self.record_event(session_id, "session.inbox.delivered", &delivered);
 
-        let tool_defs = tools::tool_defs();
+        // Resolve the model/provider for this step. An explicitly
+        // requested but unknown model/provider settles immediately as
+        // a provider-error assistant (the same shape a failing
+        // `stream_chat` stores below), so clients polling messages
+        // see the user prompt answered with `finish: "error"` instead
+        // of an execution that vanished with no stored messages.
+        // No default-model substitution here: fallback applies only
+        // when no model was specified at all (handled above).
+        let model = match self.registry.model(&pid, &mid) {
+            Some(model) => model,
+            None => {
+                let e = anyhow::anyhow!("model not found: {pid}/{mid}");
+                self.push_provider_error(session_id, &agent, &pid, &mid, &e);
+                return Err(e);
+            }
+        };
+        let provider = match self.registry.get(&pid) {
+            Some(provider) => provider,
+            None => {
+                let e = anyhow::anyhow!("provider not found: {pid}");
+                self.push_provider_error(session_id, &agent, &pid, &mid, &e);
+                return Err(e);
+            }
+        };
+
+        // Model-visible catalog: tools whole-action denied by `tool.use`
+        // policy are hidden before the provider sees them (upstream
+        // `isActionDenied`); execution-time enforcement still applies to
+        // resource-specific denies and `experimental.tool.auto` asks.
+        let tool_defs = tools::visible_tool_defs(&self.directory);
         let max_steps = max_steps_from_env();
         let system = system_prompt(&self.directory);
         let mut last_assistant = Value::Null;
@@ -2712,11 +2767,15 @@ impl Engine {
                 // `Permission.evaluateInput`): a `tool.use` deny blocks the
                 // call with a tool part error and the tool never executes;
                 // an `experimental.tool.auto` deny makes the call an `ask`
-                // — Rust has no waiter a permission reply could wake (the
-                // reply route only mutates its request store), so the ask
-                // publishes the `permission.asked` request on the event bus
-                // and settles the call as an unattended denial, upstream's
-                // "nobody is present to give it" outcome. When
+                // — like upstream `Permission.assert`, the ask registers
+                // in the permission request store, publishes
+                // `permission.asked`, and blocks until a client replies
+                // via the permission reply route (allow -> execute, with
+                // "always" persisting the request's save candidates in
+                // the reply handler; reject -> `permission.rejected`),
+                // the optional `OPENCODE_RUST_PERMISSION_TIMEOUT_MS`
+                // elapses (unattended denial, as before), or the session
+                // is interrupted (aborted part below). When
                 // `experimental.permission.save` denies saving, the asked
                 // request carries no save candidates, so no approval can be
                 // persisted for it. Only calls that would otherwise execute
@@ -2736,8 +2795,9 @@ impl Engine {
                         }
                         tools::ToolPolicyDecision::Ask { save_denied } => {
                             let save = if save_denied { Vec::new() } else { request.save.clone() };
+                            let request_id = gen_id("per");
                             let wire = permission_request_wire(
-                                &gen_id("per"),
+                                &request_id,
                                 session_id,
                                 &request.action,
                                 serde_json::json!(request.resources),
@@ -2746,12 +2806,34 @@ impl Engine {
                                 Some(serde_json::json!({"type": "tool", "messageID": assistant_id, "id": call.id})),
                                 None,
                             );
+                            // Register before publishing so a reply racing
+                            // the `permission.asked` event finds the
+                            // request (and its waiter) already in place.
+                            let mut reply_rx = crate::routes_misc::register_permission_request(wire.clone());
                             self.bus.session_event("permission.asked", session_id, wire.clone());
                             self.record_event(session_id, "permission.asked", &wire);
-                            permission_block = Some((
-                                "permission.rejected".to_string(),
-                                format!("Permission {} needs approval, and nobody is present to give it", request.action),
-                            ));
+                            match wait_permission_reply(&self.cancelled, session_id, &mut reply_rx).await {
+                                PermissionWaitOutcome::Allowed => {}
+                                PermissionWaitOutcome::Rejected(feedback) => {
+                                    permission_block = Some((
+                                        "permission.rejected".to_string(),
+                                        feedback.unwrap_or_else(|| format!("Permission {} was rejected", request.action)),
+                                    ));
+                                }
+                                PermissionWaitOutcome::TimedOut => {
+                                    crate::routes_misc::cancel_permission_request(session_id, &request_id);
+                                    permission_block = Some((
+                                        "permission.rejected".to_string(),
+                                        format!("Permission {} needs approval, and nobody is present to give it", request.action),
+                                    ));
+                                }
+                                PermissionWaitOutcome::Interrupted => {
+                                    crate::routes_misc::cancel_permission_request(session_id, &request_id);
+                                    // The cancelled set holds this session,
+                                    // so the part selection below settles
+                                    // this call (and the step) as aborted.
+                                }
+                            }
                         }
                         tools::ToolPolicyDecision::Allow { .. } => {}
                     }
@@ -3558,6 +3640,74 @@ fn system_prompt(directory: &str) -> String {
     parts.join("\n\n")
 }
 
+/// Outcome of a prompt-loop permission ask (`Permission.assert` in
+/// upstream): the client replied allow (`once`/`always`), replied
+/// reject (with optional feedback), the Rust timeout elapsed, or the
+/// session was interrupted while waiting.
+enum PermissionWaitOutcome {
+    Allowed,
+    Rejected(Option<String>),
+    TimedOut,
+    Interrupted,
+}
+
+/// `OPENCODE_RUST_PERMISSION_TIMEOUT_MS`: optional Rust-only cap on how
+/// long a prompt-loop permission ask blocks. Upstream
+/// (`packages/core/src/permission.ts`) has NO permission timeout —
+/// `assert` awaits the reply deferred indefinitely, settled only by a
+/// reply, service close, or interruption of the awaiting fiber — so
+/// unset/invalid/`0` means no timeout (upstream behavior). A positive
+/// value makes a no-reply ask settle as the unattended denial.
+fn permission_timeout_from_env() -> Option<Duration> {
+    std::env::var("OPENCODE_RUST_PERMISSION_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+}
+
+/// Block until a permission reply arrives on `rx`, the session is
+/// interrupted (set in `cancelled`), or the optional timeout elapses.
+/// Polls at 25ms so interrupt/timeout are observed promptly even though
+/// the reply itself arrives via the watch channel.
+async fn wait_permission_reply(
+    cancelled: &Mutex<HashSet<String>>,
+    session_id: &str,
+    rx: &mut tokio::sync::watch::Receiver<Option<crate::routes_misc::PermissionReply>>,
+) -> PermissionWaitOutcome {
+    let deadline = permission_timeout_from_env().map(|timeout| Instant::now() + timeout);
+    loop {
+        if cancelled.lock().unwrap().contains(session_id) {
+            return PermissionWaitOutcome::Interrupted;
+        }
+        if let Some(reply) = rx.borrow().clone() {
+            return if reply.decision == "reject" {
+                PermissionWaitOutcome::Rejected(reply.message)
+            } else {
+                PermissionWaitOutcome::Allowed
+            };
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return PermissionWaitOutcome::TimedOut;
+        }
+        let poll = Duration::from_millis(25);
+        let sleep_for = match deadline {
+            Some(deadline) => poll.min(deadline.saturating_duration_since(Instant::now())),
+            None => poll,
+        };
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    // All senders dropped without a decision (request
+                    // purged concurrently): treat as interrupted.
+                    return PermissionWaitOutcome::Interrupted;
+                }
+            }
+            _ = tokio::time::sleep(sleep_for) => {}
+        }
+    }
+}
+
 fn max_steps_from_env() -> usize {
     std::env::var("OPENCODE_RUST_MAX_STEPS")
         .ok()
@@ -3615,7 +3765,8 @@ impl Engine {
     /// Commit the staged revert: truncate the session to the staged
     /// boundary message (inclusive — messages up to and including
     /// `revert.messageID` in durable sequence are kept, all later
-    /// messages are deleted) in memory and in the DB (see
+    /// messages are deleted — their blob refs are released with them,
+    /// upstream `releaseFrom` — in memory and in the DB (see
     /// `truncate_messages_after`), then clear the staged state. The
     /// boundary message itself is kept; to end *before* a message,
     /// stage its predecessor. Unknown session is
@@ -3677,14 +3828,19 @@ impl Engine {
     }
 
     /// Delete, from the `messages` table, every row after `boundary`
-    /// (an index into `durable`) for this session. Storage has no
-    /// truncate method, so this goes through the pub `Db::conn`:
-    /// prefer the boundary row's `rowid` (`DELETE ... AND rowid > ?`,
-    /// which also drops id-less rows after it); when the boundary
-    /// message exists only in memory, fall back to deleting the
-    /// dropped ids one by one. Delete failures are logged (the
-    /// boundary `rowid` lookup itself stays best-effort: a missing
-    /// row is the expected memory-only case, not an error).
+    /// (an index into `durable`) for this session, then release the
+    /// dropped messages' blob refs (upstream projector revert →
+    /// `SessionBlob.releaseFrom`, `session/projector.ts:1204` with
+    /// `session/blob.ts:498-499`; here the dropped set is the messages
+    /// after the inclusive boundary this engine keeps). Storage has
+    /// no truncate method, so the row deletion goes through the pub
+    /// `Db::conn`: prefer the boundary row's `rowid`
+    /// (`DELETE ... AND rowid > ?`, which also drops id-less rows
+    /// after it); when the boundary message exists only in memory,
+    /// fall back to deleting the dropped ids one by one. Delete
+    /// failures are logged (the boundary `rowid` lookup itself stays
+    /// best-effort: a missing row is the expected memory-only case,
+    /// not an error), and ref release likewise logs and continues.
     fn truncate_messages_after(&self, id: &str, durable: &[Value], boundary: usize) {
         if boundary + 1 >= durable.len() {
             return;
@@ -3694,33 +3850,41 @@ impl Engine {
             .iter()
             .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
-        let conn = self.db.conn.lock().unwrap();
-        let seq: Option<i64> = conn
-            .query_row(
-                "SELECT rowid FROM messages WHERE session_id = ?1 AND id = ?2",
-                rusqlite::params![id, boundary_id],
-                |r| r.get(0),
-            )
-            .ok();
-        match seq {
-            Some(seq) => {
-                if let Err(e) = conn.execute(
-                    "DELETE FROM messages WHERE session_id = ?1 AND rowid > ?2",
-                    rusqlite::params![id, seq],
-                ) {
-                    tracing::error!("failed to truncate messages after rowid {seq} for session {id}: {e}");
-                }
-            }
-            None => {
-                for dropped in &dropped_ids {
+        {
+            let conn = self.db.conn.lock().unwrap();
+            let seq: Option<i64> = conn
+                .query_row(
+                    "SELECT rowid FROM messages WHERE session_id = ?1 AND id = ?2",
+                    rusqlite::params![id, boundary_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            match seq {
+                Some(seq) => {
                     if let Err(e) = conn.execute(
-                        "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
-                        rusqlite::params![id, dropped.as_str()],
+                        "DELETE FROM messages WHERE session_id = ?1 AND rowid > ?2",
+                        rusqlite::params![id, seq],
                     ) {
-                        tracing::error!("failed to truncate message {dropped} for session {id}: {e}");
+                        tracing::error!("failed to truncate messages after rowid {seq} for session {id}: {e}");
+                    }
+                }
+                None => {
+                    for dropped in &dropped_ids {
+                        if let Err(e) = conn.execute(
+                            "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
+                            rusqlite::params![id, dropped.as_str()],
+                        ) {
+                            tracing::error!("failed to truncate message {dropped} for session {id}: {e}");
+                        }
                     }
                 }
             }
+        }
+        // `Db::release_refs_for_messages` takes the connection lock
+        // itself, so it runs after the block above releases it.
+        let dropped_refs: Vec<&str> = dropped_ids.iter().map(String::as_str).collect();
+        if let Err(e) = self.db.release_refs_for_messages(id, &dropped_refs) {
+            tracing::error!("failed to release blob refs of truncated messages for session {id}: {e}");
         }
     }
 }
@@ -3736,7 +3900,14 @@ fn message_time_ms(m: &Value) -> Option<i64> {
 /// is a string) from a stored `model` value; `None` otherwise.
 fn valid_model_ref(model: Option<&Value>) -> Option<Value> {
     let model = model?.as_object()?;
-    let id = model.get("id")?.as_str()?;
+    // Accept the catalog field name `modelID` as well as the wire
+    // `id` (see `run_prompt_inner` model extraction) so a ref stored
+    // verbatim from such a client still projects as a usable ref.
+    let id = model
+        .get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| model.get("modelID").and_then(|v| v.as_str()))
+        .or_else(|| model.get("modelId").and_then(|v| v.as_str()))?;
     let provider_id = model.get("providerID")?.as_str()?;
     let mut out = serde_json::json!({"id": id, "providerID": provider_id});
     if let Some(variant) = model.get("variant").and_then(|v| v.as_str()) {
@@ -5436,6 +5607,89 @@ mod tests {
         assert!(engine.list_inbox(&id).is_empty());
     }
 
+    /// `cancel_inbox` releases the cancelled item's blob refs
+    /// (upstream `projectCancelled` → `releaseMessage`): pending
+    /// input is externalized under the inbox id, so cancelling drops
+    /// those refs and any blob they alone kept alive, while shared
+    /// and catalogued blobs survive. A failed cancel (unknown id)
+    /// releases nothing, and the consumed path
+    /// (`take_next_user_inbox`, via `next_user_message`) is not a
+    /// cancel — its refs transfer to the delivered message.
+    #[test]
+    fn inbox_cancel_releases_blob_refs() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+
+        let doomed = engine.enqueue(&id, "user", serde_json::json!({"text": "cancel me with media"}), "queue");
+        // Externalize under the inbox id, as the prompt HTTP path does.
+        let refs = engine.externalize_attachments(
+            &id,
+            &doomed.id,
+            &serde_json::json!([
+                {"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"},
+                {"data": "c2hhcmVk", "mime": "image/png", "name": "shared.png"}
+            ])
+            .as_array()
+            .unwrap()
+            .clone(),
+        );
+        assert_eq!(refs.len(), 2);
+        let solo = crate::storage::sha256_hex(b"hello");
+        let shared = crate::storage::sha256_hex(b"shared");
+        assert_eq!(refs[0]["media"], serde_json::json!(solo));
+        assert_eq!(refs[1]["media"], serde_json::json!(shared));
+        // The same bytes referenced by a surviving message, and a
+        // catalogued blob referenced only by the doomed item.
+        engine.db.add_ref(&shared, &id, "msg_keep").unwrap();
+        let catalogued = crate::storage::sha256_hex(b"inbox-cat");
+        engine.db.put_blob(&catalogued, b"inbox-cat", "image/png").unwrap();
+        engine.db.put_catalog("blob_cat_inbox", &catalogued, "image/png", 9, None).unwrap();
+        engine.db.add_ref(&catalogued, &id, &doomed.id).unwrap();
+
+        // A failed cancel releases nothing.
+        assert!(!engine.cancel_inbox(&id, "msg_nope"));
+        assert!(engine.db.blob_referenced(&solo));
+        assert!(matches!(engine.db.get_blob(&solo), Ok(Some(_))));
+
+        assert!(engine.cancel_inbox(&id, &doomed.id));
+        assert_eq!(engine.db.refcount(&solo).unwrap(), 0);
+        assert!(!engine.db.blob_referenced(&solo));
+        assert!(matches!(engine.db.get_blob(&solo), Ok(None)), "unshared cancelled blob deleted");
+
+        assert!(
+            matches!(engine.db.get_blob(&shared), Ok(Some(_))),
+            "shared blob survives via msg_keep"
+        );
+        assert!(engine.db.blob_referenced(&shared));
+        assert_eq!(engine.db.refcount(&shared).unwrap(), 1);
+
+        assert!(
+            matches!(engine.db.get_blob(&catalogued), Ok(Some(_))),
+            "catalog row keeps bytes alive"
+        );
+        assert!(!engine.db.blob_referenced(&catalogued), "cancelled item ref released");
+        assert!(engine.db.get_catalog("blob_cat_inbox").unwrap().is_some());
+
+        // Consuming (not cancelling) an item keeps its refs: they now
+        // belong to the delivered message under the same id.
+        let delivered = engine.enqueue(&id, "user", serde_json::json!({"text": "deliver me"}), "queue");
+        engine.externalize_attachments(
+            &id,
+            &delivered.id,
+            &serde_json::json!([{"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"}])
+                .as_array()
+                .unwrap()
+                .clone(),
+        );
+        let (message_id, _, _) = engine.next_user_message(&id, "fallback".to_string());
+        assert_eq!(message_id, delivered.id);
+        assert_eq!(engine.db.refcount(&solo).unwrap(), 1);
+        assert!(
+            matches!(engine.db.get_blob(&solo), Ok(Some(_))),
+            "consumed item refs transfer to the message"
+        );
+    }
+
     /// Pending inbox items are written through to the DB: a fresh
     /// engine over a reopened file DB sees them (hydrated on first
     /// inbox access, no session load needed), with delivery patches
@@ -5750,6 +6004,81 @@ mod tests {
         engine.commit_revert("ses_test").unwrap();
         assert_eq!(durable_ids(&engine, "ses_test").len(), 9);
         assert_eq!(engine.messages("ses_test").len(), 9);
+    }
+
+    /// `commit_revert` releases the truncated messages' blob refs
+    /// (upstream projector `releaseFrom`): an unshared blob's row is
+    /// deleted with its last ref, a blob shared with another session
+    /// or named by a catalog row survives, and the kept boundary
+    /// message's refs are untouched. Staging alone releases nothing.
+    #[test]
+    fn revert_commit_releases_blob_refs_of_truncated_messages() {
+        let engine = engine_with_fixture();
+        let solo = crate::storage::sha256_hex(b"revert-solo");
+        engine.db.put_blob(&solo, b"revert-solo", "image/png").unwrap();
+        engine.db.add_ref(&solo, "ses_test", "msg_x").unwrap();
+
+        let shared = crate::storage::sha256_hex(b"revert-shared");
+        engine.db.put_blob(&shared, b"revert-shared", "image/png").unwrap();
+        engine.db.add_ref(&shared, "ses_test", "msg_x").unwrap();
+        engine.db.add_ref(&shared, "ses_other", "msg_other").unwrap();
+
+        let kept = crate::storage::sha256_hex(b"revert-kept");
+        engine.db.put_blob(&kept, b"revert-kept", "image/png").unwrap();
+        engine.db.add_ref(&kept, "ses_test", "msg_b").unwrap();
+
+        let catalogued = crate::storage::sha256_hex(b"revert-catalogued");
+        engine.db.put_blob(&catalogued, b"revert-catalogued", "image/png").unwrap();
+        engine
+            .db
+            .put_catalog("blob_cat_revert", &catalogued, "image/png", 15, None)
+            .unwrap();
+        engine.db.add_ref(&catalogued, "ses_test", "msg_a").unwrap();
+
+        let cat_keyed = crate::storage::sha256_hex(b"revert-cat-keyed");
+        engine.db.put_blob(&cat_keyed, b"revert-cat-keyed", "image/png").unwrap();
+        engine
+            .db
+            .put_catalog("blob_cat_revert2", &cat_keyed, "image/png", 16, None)
+            .unwrap();
+        engine.db.add_ref("blob_cat_revert2", "ses_test", "msg_synthetic").unwrap();
+
+        engine.stage_revert("ses_test", "msg_b").unwrap();
+        assert!(engine.db.blob_referenced(&solo), "staging alone releases nothing");
+        engine.commit_revert("ses_test").unwrap();
+        assert_eq!(
+            durable_ids(&engine, "ses_test"),
+            vec!["msg_z".to_string(), "msg_assistant".to_string(), "msg_b".to_string()]
+        );
+
+        assert!(matches!(engine.db.get_blob(&solo), Ok(None)), "unshared truncated blob deleted");
+        assert!(!engine.db.blob_referenced(&solo));
+        assert_eq!(engine.db.refcount(&solo).unwrap(), 0);
+
+        assert!(
+            matches!(engine.db.get_blob(&shared), Ok(Some(_))),
+            "shared blob survives for ses_other"
+        );
+        assert!(engine.db.blob_referenced(&shared));
+        let shared_refs = engine.db.refs_for_hash(&shared);
+        assert_eq!(shared_refs.len(), 1);
+        assert_eq!(shared_refs[0]["sessionID"], serde_json::json!("ses_other"));
+
+        assert!(matches!(engine.db.get_blob(&kept), Ok(Some(_))), "boundary message blob kept");
+        assert_eq!(engine.db.refcount(&kept).unwrap(), 1);
+
+        assert!(
+            matches!(engine.db.get_blob(&catalogued), Ok(Some(_))),
+            "catalog row keeps bytes alive"
+        );
+        assert!(!engine.db.blob_referenced(&catalogued), "truncated bare-hash ref released");
+        assert!(engine.db.get_catalog("blob_cat_revert").unwrap().is_some());
+
+        assert!(
+            matches!(engine.db.get_blob(&cat_keyed), Ok(Some(_))),
+            "catalog row keeps cat-keyed bytes alive"
+        );
+        assert!(engine.db.refs_for_hash(&cat_keyed).is_empty(), "truncated catalog-id ref released");
     }
 
     /// Commit errors: nothing staged, unknown session, and a staged
@@ -6327,5 +6656,37 @@ mod tests {
         assert_eq!((ordered[1].id.as_str(), ordered[1].name.as_str()), ("call_b", "write"));
         assert_eq!(ordered[1].args, "{\"path\":\"b\"}");
         assert!(calls.is_empty(), "ordered calls consume the accumulator");
+    }
+}
+
+#[cfg(test)]
+mod handler_policy_parity_tests {
+    use super::SessionDiffError;
+
+    // Upstream `handler-policy.test.ts:8-19`: `missingSession`
+    // (`handlers/session-error.ts:7-12`) maps a core session-not-found
+    // failure to the wire `SessionNotFoundError{sessionID, message}`
+    // with message `Session not found: {sessionID}`. The Rust seam is
+    // `SessionDiffError::SessionNotFound::to_wire` (404). Note this pins
+    // the diff-handler mapping only: HTTP handlers built on
+    // `types::not_found(.., "sessionID", ..)` synthesize
+    // `"sessionID not found: {id}"` instead (types.rs), a divergence
+    // outside this module. The `failedMessageDecode` half of the
+    // upstream test has no Rust seam (no MessageDecodeError type, no
+    // mapping/logging-annotation helper) and is not pinned here.
+    #[test]
+    fn missing_session_mapping_matches_upstream() {
+        let session_id = "ses_handler_policy";
+        let err = SessionDiffError::SessionNotFound(session_id.to_string());
+        assert_eq!(err.http_status(), 404);
+        assert_eq!(
+            err.to_wire(),
+            serde_json::json!({
+                "_tag": "SessionNotFoundError",
+                "sessionID": session_id,
+                "message": format!("Session not found: {session_id}"),
+            })
+        );
+        assert_eq!(err.to_string(), format!("Session not found: {session_id}"));
     }
 }

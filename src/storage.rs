@@ -690,13 +690,30 @@ fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
 }
 
 fn message_insert_on(conn: &Connection, session_id: &str, msg: &Value) -> rusqlite::Result<usize> {
+    let created = msg.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0);
+    // `seq` is persisted when the JSON carries it (values round-tripped
+    // from the compat view); otherwise the engine assigns it here:
+    // `max(effective seq) + 1` per session, evaluated inside the INSERT
+    // statement itself so the read-max/write sequence is atomic against
+    // other connections (mirrors the compat trigger's assignment).
+    // Effective seq is `COALESCE(seq, rowid)` so not-yet-backfilled
+    // pre-change rows count at their view value. This keeps every
+    // Rust-written row non-NULL in `seq`, which is what lets the durable
+    // listings `ORDER BY seq` on `idx_messages_session_seq` instead of
+    // sorting by `rowid` in a temp B-tree. `time_updated` falls back to
+    // `time_created` when the JSON carries no `time.updated`.
+    let seq = msg.get("seq").and_then(|v| v.as_i64());
+    let updated = msg.pointer("/time/updated").and_then(|v| v.as_i64()).unwrap_or(created);
     conn.execute(
-        "INSERT OR REPLACE INTO messages(id,session_id,data_json,time_created) VALUES(?1,?2,?3,?4)",
+        "INSERT OR REPLACE INTO messages(id,session_id,data_json,time_created,seq,time_updated) \
+         VALUES(?1,?2,?3,?4,COALESCE(?5,(SELECT COALESCE(MAX(COALESCE(seq,rowid)),0)+1 FROM messages WHERE session_id=?2)),?6)",
         rusqlite::params![
             msg.get("id").and_then(|v| v.as_str()),
             session_id,
             msg.to_string(),
-            msg.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0)
+            created,
+            seq,
+            updated
         ],
     )
 }
@@ -797,30 +814,189 @@ fn blob_catalog_wire_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value
     Ok(v)
 }
 
+/// Additive `messages` migration (G4): real `seq` + `time_updated` columns
+/// so the compat view stops discarding the values upstream-shaped inserts
+/// provide. Duplicate-column errors are ignored (fresh DBs already carry
+/// the columns in their CREATE TABLE). Existing rows are backfilled with
+/// exactly what the old view derived (`seq = rowid`,
+/// `time_updated = time_created`), and the per-session unique index is
+/// created after the backfill (rowids are globally unique, so the
+/// backfill itself can never violate it). Every statement is best-effort:
+/// a pathological pre-existing DB (e.g. a hand-edited stored `seq` equal
+/// to a later NULL-`seq` row's rowid in the same session) must still open
+/// — such rows keep NULL `seq` and the view's `COALESCE(seq, rowid)`
+/// yields the same value the backfill would have written. Rows written
+/// by the Rust path no longer stay NULL between opens: `message_insert_on`
+/// assigns `seq = max(effective seq) + 1` per session at insert time, so
+/// the backfill here now only fires for pre-change rows and direct-table
+/// writers. The durable listings order by the stored `seq` (NULLs last,
+/// for any such residue), and the insert trigger's duplicate check
+/// compares against that same coalesced value.
+fn migrate_messages(conn: &Connection) {
+    for col in ["seq INTEGER", "time_updated INTEGER"] {
+        let _ = conn.execute(&format!("ALTER TABLE messages ADD COLUMN {col}"), []);
+    }
+    let _ = conn.execute("UPDATE messages SET seq = rowid WHERE seq IS NULL", []);
+    let _ = conn.execute("UPDATE messages SET time_updated = time_created WHERE time_updated IS NULL", []);
+    let _ = conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq)",
+        [],
+    );
+}
+
+/// Upstream-schema compatibility views (`blob`, `session_message`) with
+/// INSTEAD OF INSERT triggers, so external tools/tests writing the
+/// upstream table shapes land in our `blobs`/`messages` tables.
+///
+/// The views/triggers are dropped and recreated on every open (rather
+/// than `IF NOT EXISTS`): a DB created by an older binary carries the old
+/// definitions, and `CREATE ... IF NOT EXISTS` would keep the lossy
+/// `session_message` view/trigger forever. Recreation is cheap and runs
+/// at open, before any seeding. Errors are swallowed per statement, as
+/// before (e.g. a real upstream *table* squatting on the `blob`/
+/// `session_message` name makes DROP VIEW fail; the CREATEs then no-op).
+///
+/// The `session_message` trigger (G4) persists `NEW.seq`/`NEW.time_updated`
+/// into the real `messages` columns (auto-assigning `seq = max(seq)+1`
+/// per session when omitted, `time_updated = time_created` when omitted)
+/// and rejects, via `RAISE(ABORT)` (a constraint error, statement rolled
+/// back): inserts whose `session_id` has no `sessions` row (upstream:
+/// FK to `session`), and inserts reusing a `(session_id, seq)` already
+/// held by a *different* message (upstream: unique index
+/// `session_message_session_seq_idx`). The duplicate check uses the
+/// view's effective seq (`COALESCE(seq, rowid)`) so it also catches
+/// collisions with not-yet-backfilled Rust-written rows; re-inserting
+/// the *same* message id with its own seq stays allowed (`INSERT OR
+/// REPLACE` update semantics, as before). The unique index on
+/// `messages(session_id, seq)` (see [`migrate_messages`]) is the
+/// backstop for writers that bypass the view.
+fn compat_views(conn: &Connection) {
+    for stmt in [
+        "DROP TRIGGER IF EXISTS session_message_insert_compat",
+        "DROP TRIGGER IF EXISTS blob_insert_compat",
+        "DROP VIEW IF EXISTS session_message",
+        "DROP VIEW IF EXISTS blob",
+        "CREATE VIEW blob AS SELECT hash, mime, length(data) AS bytes, data, created AS time_created FROM blobs",
+        "CREATE TRIGGER blob_insert_compat INSTEAD OF INSERT ON blob BEGIN
+           INSERT OR REPLACE INTO blobs(hash, mime, data, created) VALUES(NEW.hash, NEW.mime, NEW.data, NEW.time_created);
+         END",
+        "CREATE VIEW session_message AS SELECT id, session_id, json_extract(data_json, '$.type') AS type, COALESCE(seq, rowid) AS seq, time_created, COALESCE(time_updated, time_created) AS time_updated, data_json AS data FROM messages",
+        "CREATE TRIGGER session_message_insert_compat INSTEAD OF INSERT ON session_message BEGIN
+           SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed: session_message.session_id references sessions.id')
+             WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = NEW.session_id);
+           SELECT RAISE(ABORT, 'UNIQUE constraint failed: session_message.session_id, session_message.seq')
+             WHERE NEW.seq IS NOT NULL
+               AND EXISTS (SELECT 1 FROM messages WHERE session_id = NEW.session_id AND id IS NOT NEW.id AND COALESCE(seq, rowid) = NEW.seq);
+           INSERT OR REPLACE INTO messages(id, session_id, data_json, time_created, seq, time_updated)
+             VALUES(NEW.id, NEW.session_id, json_set(NEW.data, '$.id', NEW.id, '$.type', NEW.type), NEW.time_created,
+                    COALESCE(NEW.seq, (SELECT COALESCE(MAX(COALESCE(seq, rowid)), 0) + 1 FROM messages WHERE session_id = NEW.session_id)),
+                    COALESCE(NEW.time_updated, NEW.time_created));
+         END",
+    ] {
+        let _ = conn.execute_batch(stmt);
+    }
+}
+
 /// Add the r10 `blob_catalog` columns to a pre-existing DB (duplicate-column
 /// errors ignored, same guard pattern as the `sessions` ALTERs in `open`).
 /// Legacy rows keep NULLs; the wire mapper derives `type` from `mime` and
 /// `updated` from `created` for them.
-/// Upstream-schema compatibility views (`blob`, `session_message`) with
-/// INSTEAD OF INSERT triggers, so external tools/tests writing the
-/// upstream table shapes land in our `blobs`/`messages` tables.
-fn compat_views(conn: &Connection) {
-    let _ = conn.execute_batch(
-        "CREATE VIEW IF NOT EXISTS blob AS SELECT hash, mime, length(data) AS bytes, data, created AS time_created FROM blobs;
-         CREATE TRIGGER IF NOT EXISTS blob_insert_compat INSTEAD OF INSERT ON blob BEGIN
-           INSERT OR REPLACE INTO blobs(hash, mime, data, created) VALUES(NEW.hash, NEW.mime, NEW.data, NEW.time_created);
-         END;
-         CREATE VIEW IF NOT EXISTS session_message AS SELECT id, session_id, json_extract(data_json, '$.type') AS type, rowid AS seq, time_created, time_created AS time_updated, data_json AS data FROM messages;
-         CREATE TRIGGER IF NOT EXISTS session_message_insert_compat INSTEAD OF INSERT ON session_message BEGIN
-           INSERT OR REPLACE INTO messages(id, session_id, data_json, time_created) VALUES(NEW.id, NEW.session_id, json_set(NEW.data, '$.id', NEW.id, '$.type', NEW.type), NEW.time_created);
-         END;",
-    );
-}
-
 fn migrate_blob_catalog(conn: &Connection) {
     for col in ["name TEXT", "session_id TEXT", "type TEXT", "updated INTEGER"] {
         let _ = conn.execute(&format!("ALTER TABLE blob_catalog ADD COLUMN {col}"), []);
     }
+}
+
+/// Current schema version, stamped into both `PRAGMA user_version` and the
+/// `schema_meta` `version` row (kept in sync by [`stamp_schema_version`]).
+/// Bump stepwise when a future migration changes shape; never downgrade.
+const SCHEMA_VERSION: i64 = 1;
+
+/// Explicit per-connection pragmas (G10/G12), applied at every open instead
+/// of relying on SQLite defaults:
+///
+/// - `journal_mode=WAL` (file DBs only; verified by read-back — an
+///   `execute_batch` alone silently leaves `delete` on filesystems without
+///   WAL support, so a non-`wal` result is an error, not a silent fallback).
+/// - `synchronous=NORMAL`, matching upstream (`database.ts`): in WAL this
+///   survives process crash/kill, but an OS/power failure can lose the most
+///   recent uncheckpointed commits — accepted tradeoff vs SQLite's FULL
+///   default for the many small writes this DB takes; do not "fix" to FULL
+///   without measuring.
+/// - `busy_timeout=5000` (per-connection; covers external writers — the
+///   single `Mutex<Connection>` cannot contend with itself).
+/// - `foreign_keys=OFF` is intentional: no FKs are declared anywhere in
+///   this schema, and `delete_session`'s manual cascade is the only
+///   cleanup. Enabling it would be a no-op today and would only bite if
+///   FKs were added without also adding cascades.
+fn apply_pragmas(conn: &Connection, file_backed: bool) -> anyhow::Result<()> {
+    if file_backed {
+        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        anyhow::ensure!(
+            mode.eq_ignore_ascii_case("wal"),
+            "journal_mode=WAL requested but got {mode:?} (filesystem without WAL support?)"
+        );
+    }
+    conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;")?;
+    Ok(())
+}
+
+/// Indexes for the hot lookups that previously scanned (G8), created
+/// `IF NOT EXISTS` so both fresh and pre-existing DBs converge:
+///
+/// - `messages(session_id, time_created, id)`: the time-ordered listing
+///   (`list_messages`/`list_messages_page`) in index order, no temp B-tree
+///   for the `id` tiebreak. The durable listings order by `seq` instead of
+///   `rowid` (not an indexable column) and are served by the compat
+///   region's `idx_messages_session_seq` on `(session_id, seq)`: every
+///   sanctioned writer stores a non-NULL `seq` (the compat trigger assigns
+///   `max+1` when omitted, `message_insert_on` does the same for the Rust
+///   path, and [`migrate_messages`] backfills pre-change rows to their
+///   `rowid`), so the durable order needs no temp B-tree.
+/// - `events(session_id, seq)`: per-session event listing (`ORDER BY seq`);
+///   plus `events(session_id, time_created)` for time-window queries.
+/// - `blob_catalog(hash)`: the `hash -> id` subqueries in
+///   `delete_catalog`/`blob_referenced`/`refs_for_hash` (r8 spec, never
+///   added). Note `blob_catalog` has no `blob_id` column — blob-id lookups
+///   on `blob_refs` are already covered by its `(blob_id, …)` PK.
+/// - `inbox_items(session_id, consumed, time_created)`: pending-inbox
+///   listing filtered by session + unconsumed, oldest first.
+fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_messages_session_time_id ON messages(session_id, time_created, id);
+         CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
+         CREATE INDEX IF NOT EXISTS idx_events_session_time ON events(session_id, time_created);
+         CREATE INDEX IF NOT EXISTS idx_blob_catalog_hash ON blob_catalog(hash);
+         CREATE INDEX IF NOT EXISTS idx_inbox_session_consumed ON inbox_items(session_id, consumed, time_created);",
+    )?;
+    Ok(())
+}
+
+/// Stamp the schema version (G9): create `schema_meta(key, value)` if
+/// absent (pre-versioning DBs), then set its `version` row and
+/// `PRAGMA user_version` to [`SCHEMA_VERSION`] — but only upward: a higher
+/// existing version is preserved verbatim in both places, never downgraded.
+/// Additive metadata only; no table shapes change here.
+fn stamp_schema_version(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let effective = user_version.max(SCHEMA_VERSION);
+    let stored: Option<String> = conn
+        .query_row("SELECT value FROM schema_meta WHERE key = 'version'", [], |r| r.get(0))
+        .optional()?;
+    let stored_version: i64 = stored.and_then(|v| v.parse().ok()).unwrap_or(0);
+    if stored_version < effective {
+        conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES('version', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [effective.to_string()],
+        )?;
+    }
+    if user_version < SCHEMA_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
+    }
+    Ok(())
 }
 
 /// Own SQLite DB (not upstream's). Sessions/messages/events persistence.
@@ -834,15 +1010,14 @@ impl Db {
             std::fs::create_dir_all(parent).ok();
         }
         let conn = Connection::open(path).context("open sqlite")?;
+        apply_pragmas(&conn, true)?;
         conn.execute_batch(
-            "PRAGMA busy_timeout=5000;
-             PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS sessions (
+            "CREATE TABLE IF NOT EXISTS sessions (
                id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT,
                model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}',
                time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT);
              CREATE TABLE IF NOT EXISTS messages (
-               id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER);
+               id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
              CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, time_created);
              CREATE TABLE IF NOT EXISTS inbox_items (
                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
@@ -875,24 +1050,22 @@ impl Db {
         // DBs created before the r10 blob wire columns: add them (no-op if
         // present, incl. fresh DBs whose CREATE above already has them).
         migrate_blob_catalog(&conn);
+        // DBs created before the G4 `seq`/`time_updated` columns: add +
+        // backfill them (must precede `compat_views`, whose view/trigger
+        // reference the new columns).
+        migrate_messages(&conn);
         compat_views(&conn);
-        // Migration guard: stamp `user_version=1` only on fresh/pre-versioning
-        // DBs (version 0; the idempotent schema above is v1-compatible).
-        // Never downgrade a higher version — future migrations must branch
-        // on `user_version` and bump it stepwise, not reset it here.
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version == 0 {
-            conn.execute_batch("PRAGMA user_version=1;")?;
-        }
+        create_indexes(&conn)?;
+        stamp_schema_version(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
     pub fn in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
+        apply_pragmas(&conn, false)?;
         conn.execute_batch(
-            "PRAGMA busy_timeout=5000;
-             CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT, model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}', time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT);
-             CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER);
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT, model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}', time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
              CREATE INDEX idx_messages_session ON messages(session_id, time_created);
              CREATE TABLE inbox_items (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
              CREATE INDEX idx_inbox_session ON inbox_items(session_id, time_created);
@@ -906,13 +1079,10 @@ impl Db {
         // Fresh schema above already carries the r10 columns; the guarded
         // ALTERs are a no-op here but keep one migration path for both.
         migrate_blob_catalog(&conn);
+        migrate_messages(&conn);
         compat_views(&conn);
-        // Migration guard (see `open`): stamp fresh DBs (version 0) as v1;
-        // never downgrade a higher `user_version`.
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version == 0 {
-            conn.execute_batch("PRAGMA user_version=1;")?;
-        }
+        create_indexes(&conn)?;
+        stamp_schema_version(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -1232,17 +1402,52 @@ impl Db {
     /// No foreign keys are declared anywhere in this schema (and
     /// `PRAGMA foreign_keys` is never enabled), so this manual cascade is
     /// the only cleanup: sessions, messages, inbox items, blob refs and
-    /// events for the session. Content-addressed `blobs` rows are
-    /// deliberately retained — they may be shared with other sessions,
-    /// and refcount-based release is a separate concern.
+    /// events for the session. Blob release (upstream `releaseSession`,
+    /// core `session/blob.ts:467-503`): hashes this session's refs named
+    /// (bare-hash or catalog-id keying, resolved via `blob_catalog`) lose
+    /// their content-addressed `blobs` row in the same transaction iff no
+    /// ref under either keying and no catalog row names the hash anymore
+    /// — a blob shared with another session (or a surviving catalog row)
+    /// is retained and stays readable from there. Catalog rows are not
+    /// deleted here: upstream keeps a deleted session's catalog blobs
+    /// listed by id (`server/handlers/blob.ts:30`); `delete_catalog` /
+    /// the blob DELETE endpoint owns catalog-row removal.
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        // Hashes kept alive only by this session's refs, resolved before
+        // the refs go (catalog-id refs resolve to their row's hash).
+        let mut hashes: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT DISTINCT blob_id FROM blob_refs WHERE session_id=?1")?;
+            let blob_ids: Vec<Option<String>> = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for blob_id in blob_ids.into_iter().flatten() {
+                let catalog_hash: Option<Option<String>> = tx
+                    .query_row("SELECT hash FROM blob_catalog WHERE id=?1", [&blob_id], |r| r.get(0))
+                    .optional()?;
+                hashes.push(catalog_hash.flatten().unwrap_or(blob_id));
+            }
+        }
+        hashes.sort();
+        hashes.dedup();
         tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         tx.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
         tx.execute("DELETE FROM inbox_items WHERE session_id=?1", [id])?;
         tx.execute("DELETE FROM blob_refs WHERE session_id=?1", [id])?;
         tx.execute("DELETE FROM events WHERE session_id=?1", [id])?;
+        for hash in &hashes {
+            let remaining_refs: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM blob_refs \
+                 WHERE blob_id = ?1 OR blob_id IN (SELECT id FROM blob_catalog WHERE hash = ?1)",
+                [hash],
+                |r| r.get(0),
+            )?;
+            let remaining_catalog: i64 = tx.query_row("SELECT COUNT(*) FROM blob_catalog WHERE hash = ?1", [hash], |r| r.get(0))?;
+            if remaining_refs == 0 && remaining_catalog == 0 {
+                tx.execute("DELETE FROM blobs WHERE hash=?1", [hash])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1272,25 +1477,34 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Messages in durable insertion order (`rowid`), regardless of
-    /// `time_created`. Unlike `list_messages` (time-ordered), this preserves
-    /// the order rows were inserted.
+    /// Messages in durable order (`seq`), regardless of `time_created`.
+    /// Unlike `list_messages` (time-ordered), this preserves the order
+    /// rows were inserted: every sanctioned writer stores a non-NULL
+    /// `seq` assigned monotonically per session (see `message_insert_on`,
+    /// the compat trigger, and the `migrate_messages` backfill), so the
+    /// order is served by `idx_messages_session_seq` with no temp B-tree
+    /// (`rowid` itself is not indexable). Residual NULL-`seq` rows
+    /// (migration backfill blocked by a unique collision, or direct-table
+    /// writes) sort last, by `rowid` among themselves.
     pub fn list_messages_durable(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare("SELECT data_json FROM messages WHERE session_id=?1 ORDER BY rowid")?;
+        let mut stmt = c.prepare("SELECT data_json FROM messages WHERE session_id=?1 ORDER BY seq NULLS LAST, rowid")?;
         let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
         Ok(rows
             .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Durable insertion sequence (`rowid`) of `message_id` within
-    /// `session_id`, or `None` if no such message is stored under that session.
+    /// Durable insertion sequence (effective `seq`: the stored `seq`, or
+    /// `rowid` for a residual NULL-`seq` row — the compat view's
+    /// `COALESCE(seq, rowid)`) of `message_id` within `session_id`, or
+    /// `None` if no such message is stored under that session. This is
+    /// the cursor currency of [`Db::list_messages_durable_page`].
     pub fn message_seq(&self, session_id: &str, message_id: &str) -> anyhow::Result<Option<i64>> {
         let c = self.conn.lock().unwrap();
         let seq: Option<i64> = c
             .query_row(
-                "SELECT rowid FROM messages WHERE session_id = ?1 AND id = ?2",
+                "SELECT COALESCE(seq, rowid) FROM messages WHERE session_id = ?1 AND id = ?2",
                 rusqlite::params![session_id, message_id],
                 |r| r.get(0),
             )
@@ -1298,43 +1512,51 @@ impl Db {
         Ok(seq)
     }
 
-    /// Durable insertion sequence (`rowid`) of `message_id` within
-    /// `session_id` — alias of [`Db::message_seq`] under the rowid name, so
-    /// callers paging by cursor do not need the `seq` terminology. `None` if
-    /// no such message is stored under that session.
+    /// Durable insertion sequence of `message_id` within `session_id` —
+    /// alias of [`Db::message_seq`]: since the durable listings order by
+    /// `seq`, the value returned (and used by cursor callers such as
+    /// `Engine::diff_since`) is the effective seq, not the raw `rowid`;
+    /// the name is retained for existing callers. `None` if no such
+    /// message is stored under that session.
     pub fn message_rowid_by_id(&self, session_id: &str, message_id: &str) -> anyhow::Result<Option<i64>> {
         self.message_seq(session_id, message_id)
     }
 
-    /// One page of messages in durable insertion order (`rowid` ASC), pushed
-    /// into SQL (`ORDER BY rowid LIMIT ?`) so a page costs O(page), not
-    /// O(transcript) — unlike `list_messages_durable`, which loads every row.
+    /// One page of messages in durable order (`seq` ASC), pushed into SQL
+    /// (`ORDER BY seq LIMIT ?` on `idx_messages_session_seq`) so a page
+    /// costs O(page), not O(transcript) — unlike `list_messages_durable`,
+    /// which loads every row.
     ///
-    /// Cursors are exclusive `rowid`s (see [`Db::message_rowid_by_id`]):
-    /// - `after_rowid` alone (or both cursors): the first `limit` rows with
-    ///   `rowid > after_rowid` (and `rowid < before_rowid` when also given),
-    ///   ASC — a forward walk chaining `after_rowid` off each page's last row.
-    /// - `before_rowid` alone: the latest `limit` rows with
-    ///   `rowid < before_rowid`, returned ASC — the page immediately
+    /// Cursors are exclusive effective `seq`s (see [`Db::message_seq`]):
+    /// - `after_seq` alone (or both cursors): the first `limit` rows with
+    ///   `seq > after_seq` (and `seq < before_seq` when also given),
+    ///   ASC — a forward walk chaining `after_seq` off each page's last row.
+    /// - `before_seq` alone: the latest `limit` rows with
+    ///   `seq < before_seq`, returned ASC — the page immediately
     ///   preceding the cursor, mirroring [`Db::list_messages_page`].
     /// - Neither: the first `limit` rows. `limit = 0`, an unknown session, or
     ///   a cursor at/past the boundary yields an empty page.
+    ///
+    /// Cursor comparisons are on the stored `seq`, so residual
+    /// NULL-`seq` rows (see `list_messages_durable`) are not reachable
+    /// through a cursor; they appear only in the unbounded listing, last.
     pub fn list_messages_durable_page(
         &self,
         session_id: &str,
         limit: usize,
-        before_rowid: Option<i64>,
-        after_rowid: Option<i64>,
+        before_seq: Option<i64>,
+        after_seq: Option<i64>,
     ) -> anyhow::Result<Vec<Value>> {
         let c = self.conn.lock().unwrap();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         // Backward page: fetch the `limit` rows nearest the cursor in DESC
-        // rowid order, then flip back to ASC presentation (as
+        // seq order, then flip back to ASC presentation (as
         // `list_messages_page` does for its `before` cursor).
-        if after_rowid.is_none() {
-            if let Some(before) = before_rowid {
-                let mut stmt =
-                    c.prepare("SELECT data_json FROM messages WHERE session_id = ?1 AND rowid < ?2 ORDER BY rowid DESC LIMIT ?3")?;
+        if after_seq.is_none() {
+            if let Some(before) = before_seq {
+                let mut stmt = c.prepare(
+                    "SELECT data_json FROM messages WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC NULLS LAST, rowid DESC LIMIT ?3",
+                )?;
                 let rows = stmt.query_map(rusqlite::params![session_id, before, limit], |r| r.get::<_, String>(0))?;
                 let mut out: Vec<Value> = rows
                     .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
@@ -1346,11 +1568,11 @@ impl Db {
         let mut stmt = c.prepare(
             "SELECT data_json FROM messages \
              WHERE session_id = ?1 \
-             AND (?2 IS NULL OR rowid > ?2) \
-             AND (?3 IS NULL OR rowid < ?3) \
-             ORDER BY rowid ASC LIMIT ?4",
+             AND (?2 IS NULL OR seq > ?2) \
+             AND (?3 IS NULL OR seq < ?3) \
+             ORDER BY seq ASC NULLS LAST, rowid LIMIT ?4",
         )?;
-        let rows = stmt.query_map(rusqlite::params![session_id, after_rowid, before_rowid, limit], |r| {
+        let rows = stmt.query_map(rusqlite::params![session_id, after_seq, before_seq, limit], |r| {
             r.get::<_, String>(0)
         })?;
         Ok(rows
@@ -1869,6 +2091,79 @@ impl Db {
         rows.filter_map(std::result::Result::ok).collect()
     }
 
+    /// Release every `blob_refs` row for one message (upstream
+    /// `SessionBlob.releaseMessage`, core `session/blob.ts:493-495`,
+    /// called on inbox cancel from `session/inbox.ts:420`): delete the
+    /// refs keyed by `(session_id, message_id)` — for a cancelled inbox
+    /// item its id is the would-be message id the refs were recorded
+    /// under — then delete the `blobs` rows of the released hashes that
+    /// nothing names anymore. See [`Db::release_refs_for_messages`].
+    pub fn release_refs_for_message(&self, session_id: &str, message_id: &str) -> anyhow::Result<()> {
+        self.release_refs_for_messages(session_id, &[message_id])
+    }
+
+    /// Release the refs of `message_ids` in `session_id`, in one
+    /// transaction (upstream `releaseFrom`/`releaseMessage` +
+    /// `release`, core `session/blob.ts:467-499`; revert calls it from
+    /// the projector at `session/projector.ts:1204`): resolve the refs'
+    /// `blob_id`s to content hashes first (bare-hash keying names the
+    /// hash itself; catalog-id keying resolves via `blob_catalog`),
+    /// delete the refs, then delete each distinct hash's `blobs` row
+    /// iff no ref under either keying and no `blob_catalog` row names
+    /// it anymore. A blob shared with a surviving message/session, or
+    /// still named by a catalog row, keeps its bytes — the same
+    /// DB-side rule [`Db::delete_catalog`]'s caller applies in
+    /// `routes_misc::blob_delete` (post-delete `blob_referenced` + no
+    /// surviving catalog row). The in-memory-entry leg of that rule
+    /// needs no separate check here: in-memory blob entries are only
+    /// pushed after their catalog row is stored (`blob_create` /
+    /// `store_video_output` in `routes_misc.rs`), so a surviving
+    /// in-memory entry implies a surviving catalog row. Unknown ids
+    /// are a no-op; catalog rows themselves are never deleted here.
+    pub fn release_refs_for_messages(&self, session_id: &str, message_ids: &[&str]) -> anyhow::Result<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut hashes: Vec<String> = Vec::new();
+        for message_id in message_ids {
+            let mut stmt = tx.prepare("SELECT DISTINCT blob_id FROM blob_refs WHERE session_id=?1 AND message_id=?2")?;
+            let blob_ids: Vec<Option<String>> = stmt
+                .query_map(rusqlite::params![session_id, message_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for blob_id in blob_ids.into_iter().flatten() {
+                let catalog_hash: Option<Option<String>> = tx
+                    .query_row("SELECT hash FROM blob_catalog WHERE id=?1", [&blob_id], |r| r.get(0))
+                    .optional()?;
+                hashes.push(catalog_hash.flatten().unwrap_or(blob_id));
+            }
+        }
+        hashes.sort();
+        hashes.dedup();
+        for message_id in message_ids {
+            tx.execute(
+                "DELETE FROM blob_refs WHERE session_id=?1 AND message_id=?2",
+                rusqlite::params![session_id, message_id],
+            )?;
+        }
+        for hash in &hashes {
+            let remaining_refs: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM blob_refs \
+                 WHERE blob_id = ?1 OR blob_id IN (SELECT id FROM blob_catalog WHERE hash = ?1)",
+                [hash],
+                |r| r.get(0),
+            )?;
+            let remaining_catalog: i64 = tx.query_row("SELECT COUNT(*) FROM blob_catalog WHERE hash = ?1", [hash], |r| r.get(0))?;
+            if remaining_refs == 0 && remaining_catalog == 0 {
+                tx.execute("DELETE FROM blobs WHERE hash=?1", [hash])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Insert (or update) one automation, keyed by its `id` field, which
     /// must be a non-empty string. The stored automation object is kept
     /// verbatim as JSON (`data_json`): no fields are added, renamed or
@@ -2331,6 +2626,319 @@ mod tests {
         let reopened = Db::open(&path).unwrap();
         assert_eq!(version_of(&reopened), 2, "higher version left untouched");
         drop(reopened);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn pragmas_explicit_on_open() {
+        fn pragma_i64(db: &Db, name: &str) -> i64 {
+            let c = db.conn.lock().unwrap();
+            c.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0)).unwrap()
+        }
+        fn pragma_str(db: &Db, name: &str) -> String {
+            let c = db.conn.lock().unwrap();
+            c.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, String>(0)).unwrap()
+        }
+
+        // In-memory: synchronous=NORMAL (1, upstream parity), foreign_keys
+        // intentionally OFF, busy_timeout set. No WAL (meaningless in RAM).
+        let mem = Db::in_memory().unwrap();
+        assert_eq!(pragma_i64(&mem, "synchronous"), 1, "synchronous=NORMAL");
+        assert_eq!(pragma_i64(&mem, "foreign_keys"), 0, "foreign_keys=OFF intentional (manual cascade)");
+        assert_eq!(pragma_i64(&mem, "busy_timeout"), 5000);
+
+        // File DB: journal_mode actually lands in WAL (verified at open).
+        let path = std::env::temp_dir().join(format!("opencode-storage-pragmas-{}-{}.db", std::process::id(), now_ms()));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(pragma_str(&db, "journal_mode"), "wal");
+        assert_eq!(pragma_i64(&db, "synchronous"), 1, "synchronous=NORMAL");
+        assert_eq!(pragma_i64(&db, "foreign_keys"), 0);
+        assert_eq!(pragma_i64(&db, "busy_timeout"), 5000);
+        drop(db);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn pre_versioning_db_upgraded_with_schema_meta() {
+        fn schema_meta_version(db: &Db) -> Option<String> {
+            let c = db.conn.lock().unwrap();
+            c.query_row("SELECT value FROM schema_meta WHERE key = 'version'", [], |r| r.get::<_, String>(0))
+                .optional()
+                .unwrap()
+        }
+        fn index_names(db: &Db) -> Vec<String> {
+            let c = db.conn.lock().unwrap();
+            let mut stmt = c
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex%'")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        }
+
+        // Fresh in-memory DBs are stamped too.
+        let mem = Db::in_memory().unwrap();
+        assert_eq!(schema_meta_version(&mem).as_deref(), Some(SCHEMA_VERSION.to_string().as_str()));
+
+        // Simulate a pre-versioning DB: old-shape tables only, no
+        // schema_meta, user_version=0, sessions missing newer columns.
+        let path = std::env::temp_dir().join(format!("opencode-storage-preversion-{}-{}.db", std::process::id(), now_ms()));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT, model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}', time_created INTEGER, time_updated INTEGER);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER);
+                 INSERT INTO sessions(id, project_id, directory, title, time_created, time_updated) VALUES('ses_old', 'global', '/tmp', 'old', 100, 110);
+                 INSERT INTO messages(id, session_id, data_json, time_created) VALUES('msg_old', 'ses_old', '{\"id\":\"msg_old\",\"type\":\"user\",\"text\":\"hi\",\"time\":{\"created\":100}}', 100);",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        // Data written by the old shape survives the additive upgrade.
+        let session = db.get_session("ses_old").unwrap().expect("old session preserved");
+        assert_eq!(session["title"], "old");
+        assert_eq!(message_ids(&db.list_messages("ses_old").unwrap()), ["msg_old"]);
+        // Version stamped in both schema_meta and user_version.
+        assert_eq!(schema_meta_version(&db).as_deref(), Some(SCHEMA_VERSION.to_string().as_str()));
+        {
+            let c = db.conn.lock().unwrap();
+            let uv: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(uv, SCHEMA_VERSION);
+        }
+        // New indexes created on the migrated DB.
+        let indexes = index_names(&db);
+        for expected in [
+            "idx_messages_session_time_id",
+            "idx_events_session_seq",
+            "idx_events_session_time",
+            "idx_blob_catalog_hash",
+            "idx_inbox_session_consumed",
+        ] {
+            assert!(indexes.iter().any(|n| n == expected), "missing index {expected}: {indexes:?}");
+        }
+        drop(db);
+
+        // Reopen is idempotent: version/row/indexes/data unchanged.
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(schema_meta_version(&reopened).as_deref(), Some(SCHEMA_VERSION.to_string().as_str()));
+        assert_eq!(message_ids(&reopened.list_messages("ses_old").unwrap()), ["msg_old"]);
+        drop(reopened);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn session_listing_uses_index_not_scan() {
+        let db = Db::in_memory().unwrap();
+        // Seed a noisy neighbour session so a scan would be visible/costly.
+        for i in 0..200 {
+            db.insert_message("ses_other", &sample_message(&format!("msg_other_{i:03}"), i))
+                .unwrap();
+        }
+        for i in 0..20 {
+            db.insert_message("ses_target", &sample_message(&format!("msg_t{i:02}"), i))
+                .unwrap();
+        }
+        db.insert_event(Some("ses_other"), "session.other", &serde_json::json!({"n": 1}))
+            .unwrap();
+        db.insert_event(Some("ses_target"), "session.target", &serde_json::json!({"n": 2}))
+            .unwrap();
+        db.put_catalog("blob_1", "hashabc", "image/png", 3, None).unwrap();
+        db.insert_inbox(&serde_json::json!({"id": "inb_1", "sessionID": "ses_target", "time": {"created": 1}}))
+            .unwrap();
+
+        let c = db.conn.lock().unwrap();
+        let plan_lines = |sql: &str, param: &str| -> Vec<String> {
+            let mut stmt = c.prepare(sql).unwrap();
+            let rows = stmt.query_map([param], |r| r.get::<_, String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+
+        // `list_messages` shape: SEARCH via the new index, no SCAN, and no
+        // temp B-tree for the `id` tiebreak (G8's verified claim).
+        let lines = plan_lines(
+            "EXPLAIN QUERY PLAN SELECT id, data_json FROM messages WHERE session_id=?1 ORDER BY time_created, id",
+            "ses_target",
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("SEARCH messages USING INDEX idx_messages_session_time_id")),
+            "messages plan: {lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("SCAN messages")), "messages plan: {lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("TEMP B-TREE")), "messages plan: {lines:?}");
+
+        // Per-session events: index search on (session_id, seq), no scan.
+        let lines = plan_lines(
+            "EXPLAIN QUERY PLAN SELECT seq, session_id, type, data_json, time_created FROM events WHERE session_id=?1 ORDER BY seq ASC LIMIT 10",
+            "ses_target",
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("SEARCH events USING INDEX idx_events_session_seq")),
+            "events plan: {lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("SCAN events")), "events plan: {lines:?}");
+
+        // blob_catalog hash lookup (delete_catalog/blob_referenced subqueries).
+        let lines = plan_lines("EXPLAIN QUERY PLAN SELECT id FROM blob_catalog WHERE hash=?1", "hashabc");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("SEARCH blob_catalog USING INDEX idx_blob_catalog_hash")),
+            "blob_catalog plan: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("SCAN blob_catalog")),
+            "blob_catalog plan: {lines:?}"
+        );
+
+        // Pending inbox for a session (exact `list_inbox` shape).
+        let lines = plan_lines(
+            "EXPLAIN QUERY PLAN SELECT id, session_id, kind, payload_json, delivery, time_created FROM inbox_items WHERE session_id = ?1 AND COALESCE(consumed, 0) = 0 ORDER BY time_created ASC, rowid ASC",
+            "ses_target",
+        );
+        assert!(!lines.iter().any(|l| l.contains("SCAN inbox_items")), "inbox plan: {lines:?}");
+    }
+
+    #[test]
+    fn durable_listing_uses_index_not_temp_btree() {
+        fn explain(c: &Connection, sql: &str, params: &[&dyn rusqlite::types::ToSql]) -> Vec<String> {
+            let mut stmt = c.prepare(sql).unwrap();
+            let rows = stmt.query_map(params, |r| r.get::<_, String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        }
+        fn assert_index_plan(lines: &[String], what: &str) {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("SEARCH messages USING INDEX idx_messages_session_seq")),
+                "{what} plan: {lines:?}"
+            );
+            assert!(!lines.iter().any(|l| l.contains("SCAN messages")), "{what} plan: {lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("TEMP B-TREE")), "{what} plan: {lines:?}");
+        }
+
+        let db = Db::in_memory().unwrap();
+        // Noisy neighbour first, so global rowids and per-session seqs diverge.
+        for i in 0..200 {
+            db.insert_message("ses_other", &sample_message(&format!("msg_other_{i:03}"), i))
+                .unwrap();
+        }
+        for i in 0..20 {
+            db.insert_message("ses_target", &sample_message(&format!("msg_t{i:02}"), 100 - i))
+                .unwrap();
+        }
+
+        // Engine-assigned seqs: stored, non-NULL, monotonic per session
+        // starting at 1 regardless of the 200 preceding global rowids.
+        {
+            let c = db.conn.lock().unwrap();
+            let mut stmt = c.prepare("SELECT seq FROM messages WHERE session_id=?1 ORDER BY seq").unwrap();
+            let seqs: Vec<Option<i64>> = stmt
+                .query_map(["ses_target"], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(seqs.len(), 20);
+            assert!(seqs.iter().all(|s| s.is_some()), "NULL seqs: {seqs:?}");
+            assert_eq!(seqs.first(), Some(&Some(1)));
+            assert_eq!(seqs.last(), Some(&Some(20)));
+        }
+        // Durable order is insertion (seq) order, not time_created order.
+        let expected: Vec<String> = (0..20).map(|i| format!("msg_t{i:02}")).collect();
+        assert_eq!(
+            message_ids(&db.list_messages_durable("ses_target").unwrap()),
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        let c = db.conn.lock().unwrap();
+        // Exact `list_messages_durable` shape.
+        let lines = explain(
+            &c,
+            "EXPLAIN QUERY PLAN SELECT data_json FROM messages WHERE session_id=?1 ORDER BY seq NULLS LAST, rowid",
+            &[&"ses_target"],
+        );
+        assert_index_plan(&lines, "durable listing");
+        // Exact forward `list_messages_durable_page` shape.
+        let none: Option<i64> = None;
+        let lines = explain(
+            &c,
+            "EXPLAIN QUERY PLAN SELECT data_json FROM messages WHERE session_id = ?1 AND (?2 IS NULL OR seq > ?2) AND (?3 IS NULL OR seq < ?3) ORDER BY seq ASC NULLS LAST, rowid LIMIT ?4",
+            &[&"ses_target", &none, &none, &3_i64],
+        );
+        assert_index_plan(&lines, "durable forward page");
+        // Exact backward `list_messages_durable_page` shape.
+        let lines = explain(
+            &c,
+            "EXPLAIN QUERY PLAN SELECT data_json FROM messages WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC NULLS LAST, rowid DESC LIMIT ?3",
+            &[&"ses_target", &10_i64, &3_i64],
+        );
+        assert_index_plan(&lines, "durable backward page");
+    }
+
+    #[test]
+    fn durable_listing_orders_prechange_null_seq_rows() {
+        let path = std::env::temp_dir().join(format!("opencode-storage-durable-nullseq-{}-{}.db", std::process::id(), now_ms()));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        // Simulate a DB last written by the pre-change binary: the `seq`
+        // column exists but Rust-written rows carry NULL seq, inserted
+        // out of time order (late, early, mid).
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
+                 CREATE TABLE blobs (hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
+                 INSERT INTO sessions(id, title) VALUES('ses_old', 'old');
+                 INSERT INTO messages(id, session_id, data_json, time_created, seq, time_updated)
+                   VALUES('msg_late', 'ses_old', '{\"id\":\"msg_late\",\"time\":{\"created\":300}}', 300, NULL, NULL);
+                 INSERT INTO messages(id, session_id, data_json, time_created, seq, time_updated)
+                   VALUES('msg_early', 'ses_old', '{\"id\":\"msg_early\",\"time\":{\"created\":100}}', 100, NULL, NULL);
+                 INSERT INTO messages(id, session_id, data_json, time_created, seq, time_updated)
+                   VALUES('msg_mid', 'ses_old', '{\"id\":\"msg_mid\",\"time\":{\"created\":200}}', 200, NULL, NULL);",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        // Migration backfilled seq = rowid at open, so the seq-ordered
+        // durable listing reproduces the original insertion order.
+        assert_eq!(
+            message_ids(&db.list_messages_durable("ses_old").unwrap()),
+            ["msg_late", "msg_early", "msg_mid"]
+        );
+        {
+            let c = db.conn.lock().unwrap();
+            let nulls: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE session_id=?1 AND seq IS NULL",
+                    ["ses_old"],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(nulls, 0, "pre-change NULL seqs backfilled at open");
+        }
+        // A post-change Rust insert continues after the backfilled seqs.
+        db.insert_message("ses_old", &sample_message("msg_new", 400)).unwrap();
+        assert_eq!(
+            message_ids(&db.list_messages_durable("ses_old").unwrap()),
+            ["msg_late", "msg_early", "msg_mid", "msg_new"]
+        );
+        drop(db);
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
@@ -3341,6 +3949,136 @@ mod tests {
     }
 
     #[test]
+    fn delete_session_releases_unreferenced_blobs_keeps_shared_and_catalogued() {
+        let db = Db::in_memory().unwrap();
+        db.upsert_session(&sample_session("ses_1", 100)).unwrap();
+        db.upsert_session(&sample_session("ses_2", 200)).unwrap();
+
+        // Shared by both sessions (bare-hash keying): survives ses_1.
+        let shared = sha256_hex(b"shared-media");
+        db.put_blob(&shared, b"shared-media", "image/png").unwrap();
+        db.add_ref(&shared, "ses_1", "msg_1").unwrap();
+        db.add_ref(&shared, "ses_2", "msg_2").unwrap();
+
+        // Solo to ses_1: released with ses_1.
+        let solo = sha256_hex(b"solo-media");
+        db.put_blob(&solo, b"solo-media", "image/png").unwrap();
+        db.add_ref(&solo, "ses_1", "msg_3").unwrap();
+
+        // Referenced by ses_1 but also named by a catalog row: the
+        // catalog row keeps the bytes (session delete never drops
+        // catalog rows).
+        let catalogued = sha256_hex(b"catalogued-media");
+        db.put_blob(&catalogued, b"catalogued-media", "image/png").unwrap();
+        db.put_catalog("blob_cat_1", &catalogued, "image/png", 16, None).unwrap();
+        db.add_ref(&catalogued, "ses_1", "msg_4").unwrap();
+
+        db.delete_session("ses_1").unwrap();
+
+        assert!(matches!(db.get_blob(&shared), Ok(Some(_))), "shared blob retained for ses_2");
+        assert!(db.blob_referenced(&shared));
+        assert!(matches!(db.get_blob(&solo), Ok(None)), "solo blob released with ses_1");
+        assert!(!db.blob_referenced(&solo));
+        assert!(matches!(db.get_blob(&catalogued), Ok(Some(_))), "catalog row keeps bytes alive");
+        assert!(
+            db.get_catalog("blob_cat_1").unwrap().is_some(),
+            "catalog row itself survives session delete"
+        );
+
+        db.delete_session("ses_2").unwrap();
+        assert!(matches!(db.get_blob(&shared), Ok(None)), "shared blob released with last session");
+        assert!(!db.blob_referenced(&shared));
+    }
+
+    /// `release_refs_for_message(s)` (upstream `releaseMessage` /
+    /// `releaseFrom`): refs of the named messages go, and a blob row
+    /// goes with them iff no ref under either keying and no catalog
+    /// row names its hash anymore.
+    #[test]
+    fn release_refs_for_messages_releases_unshared_keeps_shared_and_catalogued() {
+        let db = Db::in_memory().unwrap();
+
+        // Solo, bare-hash keying, only on the dropped message: released.
+        let solo = sha256_hex(b"release-solo");
+        db.put_blob(&solo, b"release-solo", "image/png").unwrap();
+        db.add_ref(&solo, "ses_1", "msg_drop").unwrap();
+
+        // Shared bare-hash ref: ses_1's dropped ref goes, ses_2's keeps
+        // the blob (under either keying `blob_referenced` still sees it).
+        let shared = sha256_hex(b"release-shared");
+        db.put_blob(&shared, b"release-shared", "image/png").unwrap();
+        db.add_ref(&shared, "ses_1", "msg_drop").unwrap();
+        db.add_ref(&shared, "ses_2", "msg_keep").unwrap();
+
+        // Named by a catalog row: bare-hash ref on the dropped message
+        // goes, but the catalog row keeps the bytes.
+        let catalogued = sha256_hex(b"release-catalogued");
+        db.put_blob(&catalogued, b"release-catalogued", "image/png").unwrap();
+        db.put_catalog("blob_cat_rel", &catalogued, "image/png", 16, None).unwrap();
+        db.add_ref(&catalogued, "ses_1", "msg_drop").unwrap();
+
+        // Catalog-id keying only on the dropped message: that ref goes
+        // too, and the catalog row still keeps the bytes.
+        let cat_keyed = sha256_hex(b"release-cat-keyed");
+        db.put_blob(&cat_keyed, b"release-cat-keyed", "image/png").unwrap();
+        db.put_catalog("blob_cat_rel2", &cat_keyed, "image/png", 17, None).unwrap();
+        db.add_ref("blob_cat_rel2", "ses_1", "msg_drop2").unwrap();
+
+        // Catalog-id keying shared with a kept message: blob stays
+        // referenced through the surviving ref.
+        let cat_shared = sha256_hex(b"release-cat-shared");
+        db.put_blob(&cat_shared, b"release-cat-shared", "image/png").unwrap();
+        db.put_catalog("blob_cat_rel3", &cat_shared, "image/png", 18, None).unwrap();
+        db.add_ref("blob_cat_rel3", "ses_1", "msg_drop").unwrap();
+        db.add_ref("blob_cat_rel3", "ses_1", "msg_keep").unwrap();
+
+        // Same message id in another session is not the dropped one.
+        db.add_ref(&solo, "ses_2", "msg_drop").unwrap();
+
+        db.release_refs_for_messages("ses_1", &["msg_drop", "msg_drop2"]).unwrap();
+
+        // Solo ref for ses_1 gone; ses_2's same-id ref keeps it alive.
+        assert_eq!(db.refcount(&solo).unwrap(), 1);
+        let refs = db.refs_for_hash(&solo);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["sessionID"], serde_json::json!("ses_2"));
+        assert!(matches!(db.get_blob(&solo), Ok(Some(_))), "surviving session ref keeps solo blob");
+
+        assert!(matches!(db.get_blob(&shared), Ok(Some(_))), "shared blob retained for ses_2");
+        assert!(db.blob_referenced(&shared));
+        assert_eq!(db.refcount(&shared).unwrap(), 1);
+
+        assert!(matches!(db.get_blob(&catalogued), Ok(Some(_))), "catalog row keeps bytes alive");
+        assert!(!db.blob_referenced(&catalogued), "ses_1 bare-hash ref released");
+        assert!(
+            db.get_catalog("blob_cat_rel").unwrap().is_some(),
+            "catalog row itself survives release"
+        );
+
+        assert!(
+            matches!(db.get_blob(&cat_keyed), Ok(Some(_))),
+            "catalog row keeps cat-keyed bytes alive"
+        );
+        assert!(db.refs_for_hash(&cat_keyed).is_empty(), "catalog-id ref released with msg_drop2");
+        assert!(!db.blob_referenced(&cat_keyed));
+
+        assert!(matches!(db.get_blob(&cat_shared), Ok(Some(_))), "shared catalog-id blob retained");
+        assert!(db.blob_referenced(&cat_shared));
+        assert_eq!(db.refcount("blob_cat_rel3").unwrap(), 1);
+
+        // Single-message release (inbox-cancel shape): the last ref
+        // goes and the unshared blob row is deleted with it.
+        db.release_refs_for_message("ses_2", "msg_drop").unwrap();
+        assert!(matches!(db.get_blob(&solo), Ok(None)), "solo blob released with last ref");
+        assert!(!db.blob_referenced(&solo));
+
+        // Unknown message / empty list are no-ops.
+        db.release_refs_for_message("ses_1", "msg_nope").unwrap();
+        db.release_refs_for_messages("ses_1", &[]).unwrap();
+        assert!(matches!(db.get_blob(&shared), Ok(Some(_))), "no-op releases keep blobs");
+    }
+
+    #[test]
     fn blob_catalog_migration_on_preexisting_schema() {
         let path = std::env::temp_dir().join(format!(
             "opencode-storage-blob-catalog-migration-{}-{}.db",
@@ -3646,6 +4384,297 @@ mod tests {
         assert!(again.get_pty_state("pty_persistent_1").unwrap().is_none());
         assert!(again.list_pty_states().unwrap().is_empty());
         drop(again);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// `(seq, time_created, time_updated)` as read back through the
+    /// `session_message` compat view, or `None` when no such row exists.
+    fn compat_row(db: &Db, id: &str) -> Option<(i64, Option<i64>, Option<i64>)> {
+        let c = db.conn.lock().unwrap();
+        c.query_row(
+            "SELECT seq, time_created, time_updated FROM session_message WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    /// Insert one row through the upstream-shaped `session_message`
+    /// compat view (the `media.test.ts` seeding shape).
+    fn compat_insert(
+        db: &Db,
+        id: &str,
+        session_id: Option<&str>,
+        seq: Option<i64>,
+        time_created: Option<i64>,
+        time_updated: Option<i64>,
+        data: &str,
+    ) -> Result<usize, rusqlite::Error> {
+        let c = db.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES(?1, ?2, 'user', ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, session_id, seq, time_created, time_updated, data],
+        )
+    }
+
+    #[test]
+    fn compat_seq_time_updated_roundtrip_media_shape() {
+        let db = Db::in_memory().unwrap();
+        db.upsert_session(&sample_session("ses_1", 100)).unwrap();
+
+        // Upstream `media.test.ts` seeding, verbatim shapes: a `blob` row,
+        // then two `session_message` rows (`seq` 1001 inserted before
+        // 1000; `data` JSON omits `id`/`type` — the trigger injects them).
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute(
+                "INSERT INTO blob (hash, mime, bytes, data, time_created) VALUES (?1, 'image/png', 3, ?2, 1)",
+                rusqlite::params!["d".repeat(64), b"abc".as_slice()],
+            )
+            .unwrap();
+            let bytes: i64 = c
+                .query_row("SELECT bytes FROM blob WHERE hash = ?1", ["d".repeat(64)], |r| r.get(0))
+                .unwrap();
+            assert_eq!(bytes, 3);
+        }
+        let orphan_data = serde_json::json!({
+            "text": "orphan",
+            "files": [{"uri": format!("media:{}", "d".repeat(64)), "mime": "image/png", "name": "gone.png", "source": {"type": "inline"}}],
+            "time": {"created": 1001},
+        })
+        .to_string();
+        compat_insert(
+            &db,
+            "msg_orphan_media",
+            Some("ses_1"),
+            Some(1001),
+            Some(1001),
+            Some(1001),
+            &orphan_data,
+        )
+        .unwrap();
+        let gone_data = serde_json::json!({"text": "gone", "time": {"created": 1000}}).to_string();
+        compat_insert(&db, "msg_gone_media", Some("ses_1"), Some(1000), Some(1000), Some(1000), &gone_data).unwrap();
+
+        // Provided seq/time_updated survive the round-trip (not rowid /
+        // time_created derivations) ...
+        assert_eq!(compat_row(&db, "msg_orphan_media"), Some((1001, Some(1001), Some(1001))));
+        assert_eq!(compat_row(&db, "msg_gone_media"), Some((1000, Some(1000), Some(1000))));
+        // ... the trigger still injects id/type into the stored JSON ...
+        {
+            let c = db.conn.lock().unwrap();
+            let (mid, ty): (String, String) = c
+                .query_row(
+                    "SELECT json_extract(data_json, '$.id'), json_extract(data_json, '$.type') FROM messages WHERE id = 'msg_orphan_media'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((mid.as_str(), ty.as_str()), ("msg_orphan_media", "user"));
+        }
+        // ... and the Rust readers see the seeded messages.
+        assert_eq!(
+            message_ids(&db.list_messages("ses_1").unwrap()),
+            ["msg_gone_media", "msg_orphan_media"]
+        );
+
+        // Omitted seq/time_updated: seq auto-assigns past the session max,
+        // time_updated falls back to time_created (old compatible shape).
+        compat_insert(&db, "msg_noseq", Some("ses_1"), None, Some(1100), None, &gone_data).unwrap();
+        assert_eq!(compat_row(&db, "msg_noseq"), Some((1002, Some(1100), Some(1100))));
+
+        // Re-inserting the same message id with its own seq updates in
+        // place (INSERT OR REPLACE semantics preserved), it is not a dup.
+        compat_insert(
+            &db,
+            "msg_gone_media",
+            Some("ses_1"),
+            Some(1000),
+            Some(1000),
+            Some(3000),
+            &orphan_data,
+        )
+        .unwrap();
+        assert_eq!(compat_row(&db, "msg_gone_media"), Some((1000, Some(1000), Some(3000))));
+        assert_eq!(db.count_messages("ses_1").unwrap(), 3);
+    }
+
+    #[test]
+    fn compat_duplicate_seq_rejected() {
+        let db = Db::in_memory().unwrap();
+        db.upsert_session(&sample_session("ses_1", 100)).unwrap();
+        db.upsert_session(&sample_session("ses_2", 100)).unwrap();
+        let data = serde_json::json!({"text": "hi", "time": {"created": 1}}).to_string();
+
+        compat_insert(&db, "msg_a", Some("ses_1"), Some(7000), Some(1), Some(1), &data).unwrap();
+        let err = compat_insert(&db, "msg_b", Some("ses_1"), Some(7000), Some(2), Some(2), &data).unwrap_err();
+        assert!(err.to_string().contains("UNIQUE"), "dup seq error: {err}");
+        // Statement rolled back: no partial row, original untouched.
+        assert_eq!(compat_row(&db, "msg_b"), None);
+        assert_eq!(compat_row(&db, "msg_a"), Some((7000, Some(1), Some(1))));
+        assert_eq!(db.count_messages("ses_1").unwrap(), 1);
+
+        // Uniqueness is per-session: the same seq under ses_2 is fine.
+        compat_insert(&db, "msg_c", Some("ses_2"), Some(7000), Some(1), Some(1), &data).unwrap();
+
+        // A Rust-written row (seq column NULL, view seq = rowid) also
+        // blocks a compat insert claiming that effective seq.
+        db.insert_message("ses_1", &sample_message("msg_rust", 50)).unwrap();
+        let rust_rowid = db.message_seq("ses_1", "msg_rust").unwrap().expect("stored");
+        let err = compat_insert(&db, "msg_dup_rust", Some("ses_1"), Some(rust_rowid), Some(3), Some(3), &data).unwrap_err();
+        assert!(err.to_string().contains("UNIQUE"), "rust-row dup seq error: {err}");
+        assert_eq!(compat_row(&db, "msg_dup_rust"), None);
+
+        // Backstop: direct table writes bypassing the view hit the
+        // unique index on messages(session_id, seq).
+        let c = db.conn.lock().unwrap();
+        let err = c
+            .execute(
+                "INSERT INTO messages(id, session_id, data_json, time_created, seq) VALUES('msg_direct', 'ses_1', '{}', 1, 7000)",
+                [],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("UNIQUE"), "index dup seq error: {err}");
+    }
+
+    #[test]
+    fn compat_orphan_session_rejected() {
+        let db = Db::in_memory().unwrap();
+        db.upsert_session(&sample_session("ses_1", 100)).unwrap();
+        let data = serde_json::json!({"text": "hi", "time": {"created": 1}}).to_string();
+
+        let err = compat_insert(&db, "msg_orphan", Some("ses_missing"), Some(1), Some(1), Some(1), &data).unwrap_err();
+        assert!(err.to_string().contains("FOREIGN KEY"), "orphan error: {err}");
+        assert_eq!(compat_row(&db, "msg_orphan"), None);
+        assert_eq!(db.count_messages("ses_missing").unwrap(), 0);
+
+        // NULL session_id is an orphan too (rejected by the FK guard
+        // before the NOT NULL column check).
+        let err = compat_insert(&db, "msg_nullsess", None, Some(1), Some(1), Some(1), &data).unwrap_err();
+        assert!(err.to_string().contains("FOREIGN KEY"), "null-session error: {err}");
+        assert_eq!(compat_row(&db, "msg_nullsess"), None);
+
+        // The aborted statements do not poison the connection: a valid
+        // insert for an existing session still lands afterwards.
+        compat_insert(&db, "msg_ok", Some("ses_1"), Some(1), Some(1), Some(1), &data).unwrap();
+        assert_eq!(db.count_messages("ses_1").unwrap(), 1);
+    }
+
+    #[test]
+    fn compat_time_updated_preserved() {
+        let db = Db::in_memory().unwrap();
+        db.upsert_session(&sample_session("ses_1", 100)).unwrap();
+        let data = serde_json::json!({"text": "hi", "time": {"created": 1000}}).to_string();
+
+        // time_updated distinct from time_created proves it is stored,
+        // not derived at read time.
+        compat_insert(&db, "msg_tu", Some("ses_1"), Some(42), Some(1000), Some(2500), &data).unwrap();
+        assert_eq!(compat_row(&db, "msg_tu"), Some((42, Some(1000), Some(2500))));
+
+        // Omitted time_updated falls back to time_created.
+        compat_insert(&db, "msg_tu_fb", Some("ses_1"), Some(43), Some(1100), None, &data).unwrap();
+        assert_eq!(compat_row(&db, "msg_tu_fb"), Some((43, Some(1100), Some(1100))));
+
+        // The Rust write path likewise persists seq/time.updated when a
+        // value carries them.
+        db.insert_message(
+            "ses_1",
+            &serde_json::json!({"id": "msg_rust_tu", "type": "user", "text": "hi", "seq": 77, "time": {"created": 500, "updated": 900}}),
+        )
+        .unwrap();
+        assert_eq!(compat_row(&db, "msg_rust_tu"), Some((77, Some(500), Some(900))));
+    }
+
+    #[test]
+    fn compat_migration_old_schema_db_gains_seq_columns() {
+        let path = std::env::temp_dir().join(format!("opencode-storage-compat-seq-{}-{}.db", std::process::id(), now_ms()));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        // Simulate a DB file created by the pre-G4 binary: old `messages`
+        // shape (no seq/time_updated) and the old lossy compat
+        // view/trigger definitions.
+        let (old_rowid, seeded_rowid) = {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER);
+                 CREATE INDEX idx_messages_session ON messages(session_id, time_created);
+                 CREATE TABLE blobs (hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
+                 INSERT INTO sessions(id, title) VALUES('ses_old', 'old');
+                 INSERT INTO messages(id, session_id, data_json, time_created)
+                   VALUES('msg_old', 'ses_old', '{\"id\":\"msg_old\",\"type\":\"user\",\"text\":\"hi\",\"time\":{\"created\":100}}', 100);
+                 CREATE VIEW blob AS SELECT hash, mime, length(data) AS bytes, data, created AS time_created FROM blobs;
+                 CREATE TRIGGER blob_insert_compat INSTEAD OF INSERT ON blob BEGIN
+                   INSERT OR REPLACE INTO blobs(hash, mime, data, created) VALUES(NEW.hash, NEW.mime, NEW.data, NEW.time_created);
+                 END;
+                 CREATE VIEW session_message AS SELECT id, session_id, json_extract(data_json, '$.type') AS type, rowid AS seq, time_created, time_created AS time_updated, data_json AS data FROM messages;
+                 CREATE TRIGGER session_message_insert_compat INSTEAD OF INSERT ON session_message BEGIN
+                   INSERT OR REPLACE INTO messages(id, session_id, data_json, time_created) VALUES(NEW.id, NEW.session_id, json_set(NEW.data, '$.id', NEW.id, '$.type', NEW.type), NEW.time_created);
+                 END;
+                 INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data)
+                   VALUES('msg_old_seeded', 'ses_old', 'user', 9999, 200, 200, '{\"text\":\"seeded\",\"time\":{\"created\":200}}');",
+            )
+            .unwrap();
+            let rowid = |id: &str| {
+                raw.query_row("SELECT rowid FROM messages WHERE id = ?1", [id], |r| r.get::<_, i64>(0))
+                    .unwrap()
+            };
+            (rowid("msg_old"), rowid("msg_old_seeded"))
+        };
+
+        {
+            let db = Db::open(&path).unwrap();
+            // Additive migration: columns + unique index now exist ...
+            {
+                let c = db.conn.lock().unwrap();
+                let mut stmt = c.prepare("PRAGMA table_info(messages)").unwrap();
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert!(cols.iter().any(|col| col == "seq"), "messages cols: {cols:?}");
+                assert!(cols.iter().any(|col| col == "time_updated"), "messages cols: {cols:?}");
+                let index: Option<String> = c
+                    .query_row(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_session_seq'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap();
+                assert_eq!(index.as_deref(), Some("idx_messages_session_seq"));
+            }
+            // ... existing rows backfilled with exactly what the old view
+            // derived (the historically discarded seq=9999 is gone; the
+            // rowid it landed as is what the old view showed) ...
+            assert_eq!(compat_row(&db, "msg_old"), Some((old_rowid, Some(100), Some(100))));
+            assert_eq!(compat_row(&db, "msg_old_seeded"), Some((seeded_rowid, Some(200), Some(200))));
+            assert_eq!(message_ids(&db.list_messages("ses_old").unwrap()), ["msg_old", "msg_old_seeded"]);
+
+            // ... and the recreated view/trigger are live (not the stale
+            // IF NOT EXISTS definitions): new compat inserts persist
+            // seq/time_updated and enforce dup/orphan rules.
+            let data = serde_json::json!({"text": "new", "time": {"created": 1001}}).to_string();
+            compat_insert(&db, "msg_new", Some("ses_old"), Some(1001), Some(1001), Some(1001), &data).unwrap();
+            assert_eq!(compat_row(&db, "msg_new"), Some((1001, Some(1001), Some(1001))));
+            let err = compat_insert(&db, "msg_new_dup", Some("ses_old"), Some(1001), Some(1002), Some(1002), &data).unwrap_err();
+            assert!(err.to_string().contains("UNIQUE"), "migrated dup error: {err}");
+            let err = compat_insert(&db, "msg_new_orphan", Some("ses_missing"), Some(5), Some(5), Some(5), &data).unwrap_err();
+            assert!(err.to_string().contains("FOREIGN KEY"), "migrated orphan error: {err}");
+        }
+
+        // Reopen: migration is idempotent, stored seqs are not rewritten.
+        {
+            let reopened = Db::open(&path).unwrap();
+            assert_eq!(compat_row(&reopened, "msg_old"), Some((old_rowid, Some(100), Some(100))));
+            assert_eq!(compat_row(&reopened, "msg_new"), Some((1001, Some(1001), Some(1001))));
+            assert_eq!(reopened.count_messages("ses_old").unwrap(), 3);
+        }
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

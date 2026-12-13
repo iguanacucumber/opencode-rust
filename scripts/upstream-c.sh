@@ -96,6 +96,7 @@ FILES=(
 	artifact
 	codemode-api
 	job
+	provider
 	remote-access
 	session-shell
 	vcs

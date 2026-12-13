@@ -5,3 +5,4 @@
 *.db-shm
 .spec/
 secrets.env
+dist

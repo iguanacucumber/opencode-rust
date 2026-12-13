@@ -27,6 +27,12 @@ Commands:
   chat <id> <text...>  send a prompt and wait for the reply (default; --no-wait prints the enqueue response)
   run <text...>        create a session, send a prompt, and wait for the reply (default; --no-wait prints the enqueue response)
 
+Chat/run flags (may appear anywhere among their arguments):
+  --model <providerID/modelID>   model for this prompt (sent as providerID/modelID fields) (-m)
+  --format <text|json>           text (default) prints the reply text; json prints the full assistant message as JSON
+  --session <id>                 resume this session instead of creating one (run; chat alias) (-s)
+  --wait / --no-wait             wait for the reply (default) / print the enqueue response immediately
+
 Global flags (before the subcommand):
   --server <url>    server base URL (env OPENCODE_RUST_URL, default http://127.0.0.1:4096)
   --password <pw>   basic-auth password for user \"opencode\" (env OPENCODE_RUST_PASSWORD)
@@ -240,8 +246,9 @@ pub const CLIENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// Terminal outcome of a wait-for-reply poll over one message list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionOutcome {
-    /// A settled assistant reply and its text content (possibly empty).
-    Completed(String),
+    /// A settled assistant reply carrying the full assistant message
+    /// (callers extract its text, or print it whole for `--format json`).
+    Completed(Value),
     /// A settled assistant reply carrying an error; the human message.
     Error(String),
 }
@@ -321,7 +328,7 @@ fn content_text(message: &Value) -> Option<String> {
 /// assistant message that has settled (`time.completed` present). An
 /// assistant carrying an error (`finish: "error"` or an `error` field)
 /// yields [`CompletionOutcome::Error`]; any other settled assistant yields
-/// [`CompletionOutcome::Completed`] with its text. `None` means keep polling.
+/// [`CompletionOutcome::Completed`] with the full message. `None` means keep polling.
 pub fn detect_completion(messages: &[Value], baseline_assistant_count: usize) -> Option<CompletionOutcome> {
     for message in messages
         .iter()
@@ -334,7 +341,7 @@ pub fn detect_completion(messages: &[Value], baseline_assistant_count: usize) ->
         if let Some(error) = assistant_error_message(message) {
             return Some(CompletionOutcome::Error(error));
         }
-        return Some(CompletionOutcome::Completed(extract_assistant_text(message).unwrap_or_default()));
+        return Some(CompletionOutcome::Completed(message.clone()));
     }
     None
 }
@@ -362,32 +369,224 @@ fn client_timeout() -> std::time::Duration {
     parse_client_timeout_secs(std::env::var("OPENCODE_RUST_CLIENT_TIMEOUT_SECS").ok().as_deref())
 }
 
+fn parse_flag_bool(value: &str) -> Option<bool> {
+    match value {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// The wait value a token sets if it is a `--wait`/`--no-wait` flag (bare or
+/// `=true`/`=false` form), else `None`. Lookalikes (`--waiting`,
+/// `--wait=bogus`) are prompt text, not flags.
+fn wait_override(token: &str) -> Option<bool> {
+    match token {
+        "--wait" => Some(true),
+        "--no-wait" => Some(false),
+        _ => token
+            .strip_prefix("--wait=")
+            .and_then(parse_flag_bool)
+            .or_else(|| token.strip_prefix("--no-wait=").and_then(parse_flag_bool).map(|v| !v)),
+    }
+}
+
 /// Split `--wait`/`--no-wait` (and `=true`/`=false` forms) out of `chat`/`run`
 /// arguments wherever they appear. Waiting is the default; the last flag wins.
 pub fn split_wait_flag(rest: &[String]) -> (bool, Vec<String>) {
-    fn parse_bool(value: &str) -> Option<bool> {
-        match value {
-            "true" | "1" | "yes" => Some(true),
-            "false" | "0" | "no" => Some(false),
-            _ => None,
-        }
-    }
     let mut wait = true;
     let mut kept = Vec::new();
     for token in rest {
-        match token.as_str() {
-            "--wait" => wait = true,
-            "--no-wait" => wait = false,
-            _ if token.strip_prefix("--wait=").is_some_and(|v| parse_bool(v).is_some()) => {
-                wait = parse_bool(token.strip_prefix("--wait=").unwrap()).unwrap();
-            }
-            _ if token.strip_prefix("--no-wait=").is_some_and(|v| parse_bool(v).is_some()) => {
-                wait = !parse_bool(token.strip_prefix("--no-wait=").unwrap()).unwrap();
-            }
-            _ => kept.push(token.clone()),
+        match wait_override(token) {
+            Some(value) => wait = value,
+            None => kept.push(token.clone()),
         }
     }
     (wait, kept)
+}
+
+/// Reply rendering for `chat`/`run`: plain reply text, or the full assistant
+/// message as JSON. Upstream `run` calls these `default` and `json`
+/// (`--format` in the upstream CLI); `default` is accepted as an alias of
+/// `text`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// Parse a `--format` value: `text`/`default` for [`OutputFormat::Text`],
+/// `json` for [`OutputFormat::Json`], anything else `None`.
+pub fn parse_output_format(value: &str) -> Option<OutputFormat> {
+    match value {
+        "text" | "default" => Some(OutputFormat::Text),
+        "json" => Some(OutputFormat::Json),
+        _ => None,
+    }
+}
+
+/// A `--model` reference split into provider and model id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRef {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+/// Parse a `--model` value of the form `providerID/modelID`, splitting on
+/// the first `/` (model ids may themselves contain `/`, e.g.
+/// `openrouter/openai/gpt-5` -> provider `openrouter`, model
+/// `openai/gpt-5`). Returns `None` when there is no `/` or either side is
+/// empty.
+pub fn parse_model_ref(value: &str) -> Option<ModelRef> {
+    let (provider, model) = value.trim().split_once('/')?;
+    if provider.is_empty() || model.is_empty() {
+        return None;
+    }
+    Some(ModelRef {
+        provider_id: provider.to_string(),
+        model_id: model.to_string(),
+    })
+}
+
+/// Prompt flags parsed out of `chat`/`run` arguments: `--wait`/`--no-wait`,
+/// `--model`, `--format`, and `--session`. `error` holds the first usage
+/// error (missing or malformed flag value); callers must reject it before
+/// touching the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptFlags {
+    pub wait: bool,
+    pub model: Option<ModelRef>,
+    pub format: OutputFormat,
+    pub session: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for PromptFlags {
+    fn default() -> Self {
+        Self {
+            wait: true,
+            model: None,
+            format: OutputFormat::Text,
+            session: None,
+            error: None,
+        }
+    }
+}
+
+fn set_first_error(flags: &mut PromptFlags, message: String) {
+    if flags.error.is_none() {
+        flags.error = Some(message);
+    }
+}
+
+/// Split the `chat`/`run` prompt flags (`--wait`/`--no-wait`, `--model`/`-m`,
+/// `--format`, `--session`/`-s`; both `--flag value` and `--flag=value`
+/// forms) out of the arguments wherever they appear, mirroring upstream
+/// `opencode run`. Waiting is the default and the last occurrence of each
+/// flag wins. Malformed flag values are recorded in
+/// [`PromptFlags::error`] (first one wins) instead of being kept as prompt
+/// text; everything else is returned verbatim as the remaining arguments.
+pub fn split_prompt_flags(rest: &[String]) -> (PromptFlags, Vec<String>) {
+    let mut flags = PromptFlags::default();
+    let mut kept = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        let token = &rest[i];
+        if let Some(wait) = wait_override(token) {
+            flags.wait = wait;
+            i += 1;
+            continue;
+        }
+        // Long/short flag name plus an inline `=value`, if any.
+        let (name, inline): (&str, Option<String>) = match token.as_str() {
+            "--model" | "-m" => ("--model", None),
+            "--format" => ("--format", None),
+            "--session" | "-s" => ("--session", None),
+            _ if token.starts_with("--model=") => ("--model", Some(token["--model=".len()..].to_string())),
+            _ if token.starts_with("--format=") => ("--format", Some(token["--format=".len()..].to_string())),
+            _ if token.starts_with("--session=") => ("--session", Some(token["--session=".len()..].to_string())),
+            _ => {
+                kept.push(token.clone());
+                i += 1;
+                continue;
+            }
+        };
+        let value = match inline {
+            Some(value) => {
+                i += 1;
+                value
+            }
+            None => {
+                if i + 1 < rest.len() {
+                    let value = rest[i + 1].clone();
+                    i += 2;
+                    value
+                } else {
+                    set_first_error(&mut flags, format!("{name} requires a value"));
+                    i += 1;
+                    continue;
+                }
+            }
+        };
+        match name {
+            "--model" => match parse_model_ref(&value) {
+                Some(model) => flags.model = Some(model),
+                None => set_first_error(&mut flags, format!("--model must be providerID/modelID, got {value:?}")),
+            },
+            "--format" => match parse_output_format(&value) {
+                Some(format) => flags.format = format,
+                None => set_first_error(&mut flags, format!("--format must be text or json, got {value:?}")),
+            },
+            "--session" => {
+                if value.trim().is_empty() {
+                    set_first_error(&mut flags, "--session requires a session id".to_string());
+                } else {
+                    flags.session = Some(value);
+                }
+            }
+            _ => unreachable!("flag name is one of --model/--format/--session"),
+        }
+    }
+    (flags, kept)
+}
+
+/// JSON body posted to the prompt endpoint: `{"text": ...}` plus a model
+/// object when `--model` was given, carrying `providerID` and `modelID`
+/// (plus `id` mirroring `modelID`: the server's prompt handler stores the
+/// `model` field verbatim on the session, but its downstream model-ref
+/// validation reads `id` + `providerID`, so both spellings are sent for
+/// the model to actually take effect).
+pub fn prompt_body(text: &str, model: Option<&ModelRef>) -> Value {
+    let mut body = json!({"text": text});
+    if let Some(model) = model {
+        body["model"] = json!({
+            "providerID": model.provider_id,
+            "modelID": model.model_id,
+            "id": model.model_id,
+        });
+    }
+    body
+}
+
+/// Render a settled assistant message for wait mode: extracted reply text
+/// for [`OutputFormat::Text`], the full message as pretty JSON for
+/// [`OutputFormat::Json`].
+pub fn format_reply(format: OutputFormat, message: &Value) -> String {
+    match format {
+        OutputFormat::Text => extract_assistant_text(message).unwrap_or_default(),
+        OutputFormat::Json => pretty_json(message),
+    }
+}
+
+/// Render a prompt enqueue response for `--no-wait`: extracted text (else
+/// pretty JSON) for [`OutputFormat::Text`], always pretty JSON for
+/// [`OutputFormat::Json`].
+pub fn format_enqueue_response(format: OutputFormat, value: &Value) -> String {
+    match format {
+        OutputFormat::Text => extract_assistant_text(value).unwrap_or_else(|| pretty_json(value)),
+        OutputFormat::Json => pretty_json(value),
+    }
 }
 
 fn timeout_message(timeout: std::time::Duration, session_id: &str, snippet: Option<&str>) -> String {
@@ -503,24 +702,21 @@ async fn fetch_messages(client: &Client, session_id: &str) -> Result<Value, CliE
     client.request_json("GET", &path, None).await
 }
 
-async fn prompt_and_print(client: &Client, session_id: &str, text: &str, wait: bool) -> Result<(), CliError> {
+async fn prompt_and_print(client: &Client, session_id: &str, text: &str, flags: &PromptFlags) -> Result<(), CliError> {
     // The prompt endpoint only enqueues the prompt and spawns the run, so in
     // wait mode snapshot the pre-existing assistant count first: the reply is
     // the first settled assistant message beyond that baseline.
-    let baseline = if wait {
+    let baseline = if flags.wait {
         let existing = fetch_messages(client, session_id).await?;
         count_assistant_messages(as_array(&existing).unwrap_or(&[]))
     } else {
         0
     };
     let path = format!("/api/session/{session_id}/prompt");
-    let body = json!({"text": text});
+    let body = prompt_body(text, flags.model.as_ref());
     let value = client.request_json("POST", &path, Some(&body)).await?;
-    if !wait {
-        match extract_assistant_text(&value) {
-            Some(text) => out_line(&text)?,
-            None => out_line(&pretty_json(&value))?,
-        }
+    if !flags.wait {
+        out_line(&format_enqueue_response(flags.format, &value))?;
         return Ok(());
     }
     let timeout = client_timeout();
@@ -530,8 +726,8 @@ async fn prompt_and_print(client: &Client, session_id: &str, text: &str, wait: b
         let messages_value = fetch_messages(client, session_id).await?;
         let messages = as_array(&messages_value).unwrap_or(&[]);
         match detect_completion(messages, baseline) {
-            Some(CompletionOutcome::Completed(reply)) => {
-                out_line(&reply)?;
+            Some(CompletionOutcome::Completed(message)) => {
+                out_line(&format_reply(flags.format, &message))?;
                 return Ok(());
             }
             Some(CompletionOutcome::Error(error)) => {
@@ -565,19 +761,28 @@ async fn run_inner(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::usage(Some(&format!("error: unknown command: {command}"))));
     }
 
-    // `--wait`/`--no-wait` apply to chat/run only and may appear anywhere in
-    // their arguments; strip them before validating or joining the prompt.
-    let (wait, args) = if matches!(command, "chat" | "run") {
-        split_wait_flag(&parsed.rest)
+    // The prompt flags (`--wait`/`--no-wait`, `--model`, `--format`,
+    // `--session`) apply to chat/run only and may appear anywhere in their
+    // arguments; strip them before validating or joining the prompt.
+    let (prompt_flags, args) = if matches!(command, "chat" | "run") {
+        split_prompt_flags(&parsed.rest)
     } else {
-        (true, parsed.rest.clone())
+        (PromptFlags::default(), parsed.rest.clone())
     };
+    if let Some(error) = prompt_flags.error.as_deref() {
+        return Err(CliError::usage(Some(&format!("error: {error}"))));
+    }
 
     // Validate required arguments before touching the network so usage
     // errors exit 2 even when no server is reachable.
     match command {
-        "chat" if args.len() < 2 => {
-            return Err(CliError::usage(Some("error: chat requires <sessionID> <text...>")));
+        "chat" if prompt_flags.session.is_none() && args.len() < 2 => {
+            return Err(CliError::usage(Some(
+                "error: chat requires <sessionID> <text...> (or --session <id> <text...>)",
+            )));
+        }
+        "chat" if args.is_empty() => {
+            return Err(CliError::usage(Some("error: chat requires <text...>")));
         }
         "run" if args.is_empty() => {
             return Err(CliError::usage(Some("error: run requires <text...>")));
@@ -624,20 +829,31 @@ async fn run_inner(args: &[String]) -> Result<(), CliError> {
             }
         }
         "chat" => {
-            let session_id = &args[0];
-            let text = args[1..].join(" ");
-            prompt_and_print(&client, session_id, &text, wait).await?;
+            // `--session <id>` is an alias for the positional <id>: with it,
+            // every remaining argument is prompt text.
+            let (session_id, text) = match &prompt_flags.session {
+                Some(id) => (id.clone(), args.join(" ")),
+                None => (args[0].clone(), args[1..].join(" ")),
+            };
+            prompt_and_print(&client, &session_id, &text, &prompt_flags).await?;
         }
         "run" => {
             let text = args.join(" ");
-            let created = client.request_json("POST", "/api/session", Some(&json!({}))).await?;
-            let Some(session_id) = extract_session_id(&created) else {
-                return Err(CliError::failure(format!(
-                    "error: server did not return a session id: {}",
-                    pretty_json(&created)
-                )));
+            // `--session <id>` resumes that session instead of creating one.
+            let session_id = match &prompt_flags.session {
+                Some(id) => id.clone(),
+                None => {
+                    let created = client.request_json("POST", "/api/session", Some(&json!({}))).await?;
+                    let Some(session_id) = extract_session_id(&created) else {
+                        return Err(CliError::failure(format!(
+                            "error: server did not return a session id: {}",
+                            pretty_json(&created)
+                        )));
+                    };
+                    session_id
+                }
             };
-            prompt_and_print(&client, &session_id, &text, wait).await?;
+            prompt_and_print(&client, &session_id, &text, &prompt_flags).await?;
         }
         _ => return Err(CliError::usage(Some(&format!("error: unknown command: {command}")))),
     }
@@ -832,11 +1048,11 @@ mod tests {
         ];
         assert_eq!(
             detect_completion(&messages, 1),
-            Some(CompletionOutcome::Completed("new reply".to_string()))
+            Some(CompletionOutcome::Completed(assistant("new reply")))
         );
         assert_eq!(
             detect_completion(&messages, 0),
-            Some(CompletionOutcome::Completed("old reply".to_string()))
+            Some(CompletionOutcome::Completed(assistant("old reply")))
         );
     }
 
@@ -937,8 +1153,8 @@ mod tests {
         });
         let done = assistant("fresh reply");
         assert_eq!(
-            detect_completion(&[old_error, pending.clone(), done], 1),
-            Some(CompletionOutcome::Completed("fresh reply".to_string()))
+            detect_completion(&[old_error, pending.clone(), done.clone()], 1),
+            Some(CompletionOutcome::Completed(done))
         );
         // The unsettled candidate is still the snippet source on timeout.
         assert_eq!(last_assistant_snippet(&[pending], 0).as_deref(), Some("working"));
@@ -1011,5 +1227,212 @@ mod tests {
     fn usage_lists_wait_default_and_no_wait() {
         assert!(USAGE.contains("--no-wait"));
         assert!(USAGE.contains("OPENCODE_RUST_CLIENT_TIMEOUT_SECS"));
+    }
+
+    #[test]
+    fn parse_model_ref_splits_on_first_slash() {
+        assert_eq!(
+            parse_model_ref("openai/gpt-5"),
+            Some(ModelRef {
+                provider_id: "openai".to_string(),
+                model_id: "gpt-5".to_string()
+            })
+        );
+        // Model ids may contain slashes: only the first one separates.
+        assert_eq!(
+            parse_model_ref("openrouter/openai/gpt-5"),
+            Some(ModelRef {
+                provider_id: "openrouter".to_string(),
+                model_id: "openai/gpt-5".to_string()
+            })
+        );
+        assert_eq!(
+            parse_model_ref("  anthropic/claude-x  ").map(|m| m.model_id).as_deref(),
+            Some("claude-x")
+        );
+        assert_eq!(parse_model_ref("gpt-5"), None);
+        assert_eq!(parse_model_ref("/gpt-5"), None);
+        assert_eq!(parse_model_ref("openai/"), None);
+        assert_eq!(parse_model_ref(""), None);
+    }
+
+    #[test]
+    fn parse_output_format_values() {
+        assert_eq!(parse_output_format("text"), Some(OutputFormat::Text));
+        // Upstream spelling of the default format.
+        assert_eq!(parse_output_format("default"), Some(OutputFormat::Text));
+        assert_eq!(parse_output_format("json"), Some(OutputFormat::Json));
+        assert_eq!(parse_output_format("yaml"), None);
+        assert_eq!(parse_output_format(""), None);
+        assert_eq!(parse_output_format("JSON"), None);
+    }
+
+    #[test]
+    fn split_prompt_flags_defaults_keep_args() {
+        let (flags, kept) = split_prompt_flags(&argv(&["ses_1", "hello", "world"]));
+        assert_eq!(flags, PromptFlags::default());
+        assert!(flags.wait);
+        assert_eq!(kept, vec!["ses_1".to_string(), "hello".to_string(), "world".to_string()]);
+    }
+
+    #[test]
+    fn split_prompt_flags_model_format_and_wait_anywhere() {
+        let (flags, kept) = split_prompt_flags(&argv(&["--model", "openai/gpt-5", "hi", "--format", "json"]));
+        assert_eq!(
+            flags.model,
+            Some(ModelRef {
+                provider_id: "openai".to_string(),
+                model_id: "gpt-5".to_string()
+            })
+        );
+        assert_eq!(flags.format, OutputFormat::Json);
+        assert!(flags.wait);
+        assert_eq!(flags.error, None);
+        assert_eq!(kept, vec!["hi".to_string()]);
+
+        let (flags, kept) = split_prompt_flags(&argv(&["--no-wait", "--model=openai/gpt-5", "--format=text", "hi"]));
+        assert!(!flags.wait);
+        assert_eq!(flags.model.as_ref().map(|m| m.provider_id.as_str()), Some("openai"));
+        assert_eq!(flags.format, OutputFormat::Text);
+        assert_eq!(kept, vec!["hi".to_string()]);
+
+        // Last occurrence wins for every flag.
+        let (flags, _) = split_prompt_flags(&argv(&[
+            "--model",
+            "a/b",
+            "--model",
+            "c/d",
+            "--format",
+            "json",
+            "--format",
+            "text",
+            "--no-wait",
+            "--wait",
+            "hi",
+        ]));
+        assert_eq!(flags.model.as_ref().map(|m| m.provider_id.as_str()), Some("c"));
+        assert_eq!(flags.format, OutputFormat::Text);
+        assert!(flags.wait);
+    }
+
+    #[test]
+    fn split_prompt_flags_session_and_aliases() {
+        let (flags, kept) = split_prompt_flags(&argv(&["--session", "ses_9", "hello", "world"]));
+        assert_eq!(flags.session.as_deref(), Some("ses_9"));
+        assert_eq!(kept, vec!["hello".to_string(), "world".to_string()]);
+
+        let (flags, kept) = split_prompt_flags(&argv(&["-m", "prov/mod", "-s", "ses_1", "hi"]));
+        assert_eq!(flags.session.as_deref(), Some("ses_1"));
+        assert_eq!(flags.model.as_ref().map(|m| m.model_id.as_str()), Some("mod"));
+        assert_eq!(kept, vec!["hi".to_string()]);
+
+        let (flags, kept) = split_prompt_flags(&argv(&["--session=ses_2", "hi"]));
+        assert_eq!(flags.session.as_deref(), Some("ses_2"));
+        assert_eq!(kept, vec!["hi".to_string()]);
+    }
+
+    #[test]
+    fn split_prompt_flags_errors() {
+        // Model without a provider separator.
+        let (flags, kept) = split_prompt_flags(&argv(&["--model", "gpt-5", "hi"]));
+        assert_eq!(flags.model, None);
+        assert_eq!(kept, vec!["hi".to_string()]);
+        assert!(
+            flags
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("--model must be providerID/modelID"))
+        );
+
+        // Missing values at the end of the argument list.
+        for args in [
+            argv(&["hi", "--model"]),
+            argv(&["hi", "--format"]),
+            argv(&["hi", "--session"]),
+            argv(&["hi", "-m"]),
+        ] {
+            let (flags, _) = split_prompt_flags(&args);
+            assert!(flags.error.as_deref().is_some_and(|e| e.contains("requires a value")), "{args:?}");
+        }
+
+        // Unknown format and empty inline values.
+        let (flags, _) = split_prompt_flags(&argv(&["--format", "yaml", "hi"]));
+        assert!(flags.error.as_deref().is_some_and(|e| e.contains("--format must be text or json")));
+        let (flags, _) = split_prompt_flags(&argv(&["--session=", "hi"]));
+        assert!(
+            flags
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("--session requires a session id"))
+        );
+        let (flags, _) = split_prompt_flags(&argv(&["--model=", "hi"]));
+        assert!(
+            flags
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("--model must be providerID/modelID"))
+        );
+
+        // Lookalike prompt tokens stay part of the prompt.
+        let (flags, kept) = split_prompt_flags(&argv(&["--models", "--formatx", "--sessions", "hi"]));
+        assert_eq!(flags.error, None);
+        assert_eq!(
+            kept,
+            vec![
+                "--models".to_string(),
+                "--formatx".to_string(),
+                "--sessions".to_string(),
+                "hi".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn prompt_body_includes_model_object_when_given() {
+        assert_eq!(prompt_body("hello", None), json!({"text": "hello"}));
+        let model = ModelRef {
+            provider_id: "openai".to_string(),
+            model_id: "gpt-5".to_string(),
+        };
+        assert_eq!(
+            prompt_body("hello", Some(&model)),
+            json!({"text": "hello", "model": {"providerID": "openai", "modelID": "gpt-5", "id": "gpt-5"}})
+        );
+    }
+
+    #[test]
+    fn format_reply_selects_text_or_full_json() {
+        let message = assistant("hello");
+        assert_eq!(format_reply(OutputFormat::Text, &message), "hello");
+        let rendered = format_reply(OutputFormat::Json, &message);
+        assert_eq!(serde_json::from_str::<Value>(&rendered).ok(), Some(message.clone()));
+        assert!(rendered.contains("\"id\": \"msg_a\""));
+
+        let no_text = json!({"id": "m", "type": "assistant", "content": []});
+        assert_eq!(format_reply(OutputFormat::Text, &no_text), "");
+        assert_eq!(
+            serde_json::from_str::<Value>(&format_reply(OutputFormat::Json, &no_text)).ok(),
+            Some(no_text)
+        );
+    }
+
+    #[test]
+    fn format_enqueue_response_selects_text_or_json() {
+        let value = json!({"data": {"content": [{"type": "text", "text": "queued"}]}});
+        assert_eq!(format_enqueue_response(OutputFormat::Text, &value), "queued");
+        assert_eq!(
+            serde_json::from_str::<Value>(&format_enqueue_response(OutputFormat::Json, &value)).ok(),
+            Some(value.clone())
+        );
+        // Text mode falls back to pretty JSON when nothing is extractable.
+        let bare = json!({"data": {"id": "inbox_1"}});
+        assert_eq!(format_enqueue_response(OutputFormat::Text, &bare), pretty_json(&bare));
+    }
+
+    #[test]
+    fn usage_lists_prompt_flags() {
+        assert!(USAGE.contains("--model <providerID/modelID>"));
+        assert!(USAGE.contains("--format <text|json>"));
+        assert!(USAGE.contains("--session <id>"));
     }
 }
