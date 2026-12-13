@@ -1138,6 +1138,7 @@ pub enum ContentKind {
 
 impl ContentKind {
     /// `Text`/`Json`/`Html` carry readable text; `Binary` does not.
+    #[allow(dead_code)]
     pub const fn is_textual(self) -> bool {
         matches!(self, ContentKind::Text | ContentKind::Json | ContentKind::Html)
     }
@@ -1182,6 +1183,7 @@ pub fn unsupported_content_type_error(ct: &str) -> Option<String> {
     }
 }
 
+#[allow(dead_code)]
 fn parse_range_digits(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1189,6 +1191,7 @@ fn parse_range_digits(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
+#[allow(dead_code)]
 fn strip_bytes_unit(t: &str) -> Option<&str> {
     if t.len() >= 6 && t[..6].eq_ignore_ascii_case("bytes=") {
         Some(&t[6..])
@@ -1207,6 +1210,7 @@ fn strip_bytes_unit(t: &str) -> Option<&str> {
 /// (`bytes=-500`) — a suffix's start depends on the resource length,
 /// which this signature lacks; use [`resolve_range_header`] (which
 /// takes the length) for those.
+#[allow(dead_code)]
 pub fn parse_range_header(h: &str) -> Option<(u64, Option<u64>)> {
     if !h.is_ascii() {
         return None;
@@ -1241,6 +1245,7 @@ pub fn parse_range_header(h: &str) -> Option<(u64, Option<u64>)> {
 /// unsatisfiable for `size` (start at/past EOF, zero suffix, or an
 /// empty resource) — callers needing a 416-vs-ignore distinction
 /// should keep a tri-state parser like `routes_misc::ByteRange`.
+#[allow(dead_code)]
 pub fn resolve_range_header(h: &str, size: u64) -> Option<(u64, u64)> {
     if size == 0 {
         return None;
@@ -1978,6 +1983,7 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
 }
 
 /// Maximum lines returned by [`file_diff_lines`].
+#[allow(dead_code)]
 const MAX_FILE_DIFF_LINES: usize = 200;
 
 // --- File snapshots (content-addressed store under `.opencode/snapshots`) ---
@@ -2015,10 +2021,12 @@ fn fnv1a64_hex(bytes: &[u8]) -> String {
 
 /// A snapshot name is exactly 16 hex digits: rejects path separators,
 /// `..`, and any other traversal attempt in restore hashes.
+#[allow(dead_code)]
 fn is_snapshot_hash(value: &str) -> bool {
     value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[allow(dead_code)]
 fn is_snapshot_file_name(value: &str) -> bool {
     value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
@@ -2031,6 +2039,7 @@ pub fn snapshot_store_dir(cwd: &Path) -> PathBuf {
 
 /// Lexically absolutize `path` (against the process working directory)
 /// and fold `.`/`..` components without touching the filesystem.
+#[allow(dead_code)]
 fn absolute_path(path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -2051,6 +2060,7 @@ fn absolute_path(path: &Path) -> PathBuf {
 }
 
 /// Infer the snapshot root for `path` (see module note above).
+#[allow(dead_code)]
 fn snapshot_root_for(path: &Path) -> PathBuf {
     let abs = absolute_path(path);
     if let Some(parent) = abs.parent() {
@@ -2120,6 +2130,7 @@ pub fn snapshot_before_write_in(cwd: &Path, path: &Path) -> Option<String> {
 /// Like [`snapshot_before_write_in`] but infers the store root from
 /// `path`'s ancestors (see the note at the top of this section);
 /// prefer the `_in` form when the working directory is known.
+#[allow(dead_code)]
 pub fn snapshot_before_write(path: &Path) -> Option<String> {
     snapshot_before_write_to(&snapshot_store_dir(&snapshot_root_for(path)), path)
 }
@@ -2128,6 +2139,7 @@ pub fn snapshot_before_write(path: &Path) -> Option<String> {
 /// directories. Written via a temp file in `dest`'s directory + rename,
 /// so a failed restore leaves `dest` untouched (renaming onto an
 /// existing directory fails cleanly).
+#[allow(dead_code)]
 fn restore_from_store(src: &Path, hash: &str, dest: &Path) -> Result<(), String> {
     if !src.is_file() {
         return Err(format!("Snapshot not found: {hash}"));
@@ -2154,6 +2166,7 @@ fn restore_from_store(src: &Path, hash: &str, dest: &Path) -> Result<(), String>
 /// Restore snapshot `hash` from `snapshot_store_dir(cwd)` onto `dest`
 /// (creating parent directories). `Err` for a malformed hash, a
 /// missing snapshot, or a failed write; `dest` is untouched on failure.
+#[allow(dead_code)]
 pub fn restore_snapshot_in(cwd: &Path, hash: &str, dest: &Path) -> Result<(), String> {
     if !is_snapshot_hash(hash) {
         return Err(format!("Invalid snapshot hash: {hash}"));
@@ -2164,6 +2177,7 @@ pub fn restore_snapshot_in(cwd: &Path, hash: &str, dest: &Path) -> Result<(), St
 /// Like [`restore_snapshot_in`] but infers the store root from `dest`'s
 /// ancestors (see the note at the top of this section); prefer the
 /// `_in` form when the working directory is known.
+#[allow(dead_code)]
 pub fn restore_snapshot(hash: &str, dest: &Path) -> Result<(), String> {
     if !is_snapshot_hash(hash) {
         return Err(format!("Invalid snapshot hash: {hash}"));
@@ -2176,6 +2190,7 @@ pub fn restore_snapshot(hash: &str, dest: &Path) -> Result<(), String> {
 /// sorted by hash. Empty when the store does not exist yet. Only files
 /// named by a 16-hex-digit hash count; temp files and anything else in
 /// the directory are ignored.
+#[allow(dead_code)]
 pub fn list_snapshots(cwd: &Path) -> Vec<(String, PathBuf)> {
     let store = snapshot_store_dir(cwd);
     let Ok(rd) = std::fs::read_dir(&store) else {
@@ -2203,6 +2218,7 @@ pub fn list_snapshots(cwd: &Path) -> Vec<(String, PathBuf)> {
 /// and only the changed middle is emitted, so a one-line change reads
 /// as one `-`/`+` pair with no context. Identical inputs (including
 /// inputs differing only in a trailing newline) yield no lines.
+#[allow(dead_code)]
 pub fn file_diff_lines(before: &str, after: &str) -> Vec<String> {
     let before_lines: Vec<&str> = before.lines().collect();
     let after_lines: Vec<&str> = after.lines().collect();
@@ -3332,6 +3348,7 @@ mod tests {
 /// propagated unchanged: malformed hash, missing snapshot, or a failed
 /// write, with `dest` untouched on failure. Parent directories of
 /// `dest` are created.
+#[allow(dead_code)]
 pub fn apply_snapshot_restore(cwd: &Path, hash: &str, dest: &Path) -> Result<(), String> {
     restore_snapshot_in(cwd, hash, dest)
 }
@@ -3347,6 +3364,7 @@ pub fn apply_snapshot_restore(cwd: &Path, hash: &str, dest: &Path) -> Result<(),
 /// The store has no filename index, so this cannot answer which file
 /// the content came from or whether it is the latest snapshot for a
 /// given file — only that these exact bytes were snapshotted sometime.
+#[allow(dead_code)]
 pub fn snapshot_for_content(cwd: &Path, content: &[u8]) -> Option<String> {
     let hash = fnv1a64_hex(content);
     snapshot_store_dir(cwd).join(&hash).is_file().then_some(hash)

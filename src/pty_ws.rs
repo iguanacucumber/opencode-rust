@@ -60,7 +60,7 @@
 //! file intentionally does not touch `main.rs` or `routes_misc.rs`.
 
 use axum::extract::ws::{Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -435,6 +435,7 @@ fn unregister_pty_socket(id: u64) {
 /// Number of live ordinary PTY sockets currently registered (one per
 /// running [`ws_handler`]).
 #[must_use]
+#[allow(dead_code)]
 pub fn pty_socket_count() -> usize {
     lock(&*PTY_SOCKETS).len()
 }
@@ -1684,11 +1685,13 @@ pub struct TerminalChild {
     pub child: Child,
     /// `true` when the command runs on a real PTY slave allocated by
     /// util-linux `script`; `false` for the stdio-pipe fallback.
+    #[allow(dead_code)]
     pub is_real_pty: bool,
 }
 
 /// Alias matching the `ChildProcess` name used for this return type in
 /// the R9 task description.
+#[allow(dead_code)]
 pub type ChildProcess = TerminalChild;
 
 fn is_executable_file(path: &Path) -> bool {
@@ -2478,6 +2481,7 @@ fn unregister_client_mcp_socket(id: u64) {
 /// Number of live client-MCP sockets currently registered (one per
 /// running [`client_mcp_ws_handler`]).
 #[must_use]
+#[allow(dead_code)]
 pub fn client_mcp_socket_count() -> usize {
     lock(&*CLIENT_MCP_SOCKETS).len()
 }

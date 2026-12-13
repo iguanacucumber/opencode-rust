@@ -43,10 +43,12 @@ pub const SUBSCRIBER_CAPACITY: usize = 4096;
 /// slow stream simply ends, so inventing such a frame would fabricate
 /// wire shape. Callers branch on this constant rather than re-deriving
 /// the policy per handler.
+#[allow(dead_code)]
 pub const LAGGED_IS_TERMINAL: bool = true;
 
 /// Constant-valued accessor for [`LAGGED_IS_TERMINAL`]; see its docs.
 #[must_use]
+#[allow(dead_code)]
 pub fn lagged_is_terminal() -> bool {
     LAGGED_IS_TERMINAL
 }
@@ -73,6 +75,7 @@ pub fn lagged_is_terminal() -> bool {
 /// own copy; a future encode-once cache would need that payload-type
 /// change first.
 #[must_use]
+#[allow(dead_code)]
 pub fn encode_event(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
 }
@@ -82,6 +85,7 @@ pub fn encode_event(v: &Value) -> String {
 /// callers that think in terms of a best-effort serialization attempt;
 /// semantics are identical, including the encode-once caveat above.
 #[must_use]
+#[allow(dead_code)]
 pub fn try_serialize(v: &Value) -> String {
     encode_event(v)
 }
@@ -188,6 +192,7 @@ pub fn validate_event_type_values(types: &[String]) -> Result<(), String> {
 /// of any filtering upstream, so callers must send it unfiltered
 /// rather than running it through this helper.
 #[must_use]
+#[allow(dead_code)]
 pub fn matches_types(event_type: &str, filter: &Option<Vec<String>>) -> bool {
     match filter {
         None => true,
@@ -1144,6 +1149,7 @@ fn tag_space_change(space: &str, change: Value) -> Value {
 /// analogue of [`matches_types`] for the main channel — but note the
 /// handler must not also run space frames through the `types` filter.
 #[must_use]
+#[allow(dead_code)]
 pub fn matches_space(value: &Value, space: &str) -> bool {
     value.get("space").and_then(Value::as_str) == Some(space)
 }
@@ -2024,6 +2030,7 @@ fn space_change_space(value: &Value) -> Option<&str> {
 /// [`SpaceBus::subscribe_space_from`] for a space-filtered replay,
 /// or pre-filter `changes`.
 #[must_use]
+#[allow(dead_code)]
 pub fn missed_since<'a>(changes: &'a [Value], cursor: &str) -> Vec<Value> {
     filter_missed(changes, None, cursor)
 }

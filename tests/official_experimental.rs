@@ -1785,7 +1785,7 @@ fn push_device_crud() {
 fn request_tracing_propagates_traceparent_active() {
     let (mock_base_url, captured) = start_mock_provider();
     let config = format!(
-        r#"{{"providers":{{"mockprov":{{"name":"Mock Provider","package":"aisdk:@ai-sdk/openai-compatible","settings":{{"apiKey":"secret","baseURL":"{mock_base_url}"}},"models":{{"mock-1":{{}}}}}}}}}}"#
+        r#"{{"providers":{{"mockprov":{{"name":"Mock Provider","package":"aisdk:@ai-sdk/openai-compatible","settings":{{"apiKey":"secret","baseURL":"{mock_base_url}","fetchModels":false}},"models":{{"mock-1":{{}}}}}}}}}}"#
     );
     let server = start_server_with_config(&config);
 

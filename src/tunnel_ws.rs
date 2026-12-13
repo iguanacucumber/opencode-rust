@@ -32,19 +32,21 @@
 //!   name is assumed by this module — extraction is the caller's job.
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Close code for a present-but-invalid tunnel/link ticket (`4403`,
 /// private-use range; the task-specified stub code — upstream's exact
 /// browser-tunnel ticket failure code is unverified).
+#[allow(dead_code)]
 pub const CLOSE_INVALID_TICKET: u16 = 4403;
 
 /// Gate an optional ticket: no ticket is allowed (the `101`-only tests
 /// send none), a present ticket must satisfy `verify`. An empty ticket
 /// is rejected without calling `verify`. Returns `Err(code)` with
 /// [`CLOSE_INVALID_TICKET`] on rejection.
+#[allow(dead_code)]
 pub fn ticket_gate(ticket: Option<&str>, verify: &dyn Fn(&str) -> bool) -> Result<(), u16> {
     match ticket {
         None => Ok(()),
@@ -104,6 +106,7 @@ pub fn respond_binary(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.is_empty() { None } else { Some(bytes.to_vec()) }
 }
 
+#[allow(dead_code)]
 async fn close_invalid_ticket(mut ws: WebSocket) {
     let _ = ws
         .send(Message::Close(Some(CloseFrame {
@@ -162,6 +165,7 @@ pub async fn machine_link_ws(ws: WebSocket) {
 /// [`browser_tunnel_ws`] behind [`ticket_gate`]: a present-but-invalid
 /// `ticket` closes with [`CLOSE_INVALID_TICKET`] before any frame is
 /// handled; no ticket (or a valid one) proceeds to the stub loop.
+#[allow(dead_code)]
 pub async fn browser_tunnel_ws_gated(ws: WebSocket, ticket: Option<String>, verify: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
     if ticket_gate(ticket.as_deref(), verify.as_ref()).is_err() {
         close_invalid_ticket(ws).await;
@@ -172,6 +176,7 @@ pub async fn browser_tunnel_ws_gated(ws: WebSocket, ticket: Option<String>, veri
 
 /// [`machine_link_ws`] behind [`ticket_gate`]; see
 /// [`browser_tunnel_ws_gated`].
+#[allow(dead_code)]
 pub async fn machine_link_ws_gated(ws: WebSocket, ticket: Option<String>, verify: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
     if ticket_gate(ticket.as_deref(), verify.as_ref()).is_err() {
         close_invalid_ticket(ws).await;

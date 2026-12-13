@@ -138,6 +138,7 @@ pub fn location_exists_on_disk(path: &Path) -> bool {
 /// of [`location_exists_on_disk`]. A path that exists but is not a
 /// directory (e.g. a regular file) therefore counts as missing, since
 /// it cannot serve as a loaded location.
+#[allow(dead_code)]
 pub fn is_missing(path: &Path) -> bool {
     !location_exists_on_disk(path)
 }

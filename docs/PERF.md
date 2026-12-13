@@ -393,3 +393,84 @@ burst n=10):
   for cold fallback. Machine under parallel-agent load.
 - RSS is `ps` resident set at the stated instant only; no
   peak-RSS or growth-over-session measurement here.
+
+## Round 19-6 — 2026-12-13 05:53 UTC (release, rusqlite 0.44 + tokio trim)
+
+Run under the shared build lock, sequential, no source edits:
+
+```
+flock -w 1800 /tmp/opencode/cargo-bench.lock \
+  env CARGO_BUILD_JOBS=2 nice -n 10 scripts/bench-release.sh
+```
+
+Build: `Finished release profile [optimized] target(s) in 1m 10s`
+(256 warnings, no errors). Host: AMD Ryzen 7 7840HS, 16 logical CPUs;
+load average 3.81 / 1.66 / 0.69 around the run (machine busy).
+Warm user catalog cache (`~/.cache/opencode-rust/models.json` was
+present; the script does not override `XDG_CACHE_HOME`).
+
+Exact stdout:
+
+```
+idle_rss_kb	startup_ms	model_n	model_avg_ms	model_p95_ms	model_min_ms	model_max_ms	info_n	info_avg_ms	info_p95_ms	info_min_ms	info_max_ms	binary_size_bytes	binary_sha256	binary	port	build_jobs	skip_build
+26848	57.346	100	0.765	0.994	0.539	1.409	100	0.561	0.728	0.375	0.891	10026488	7f5584e2f1b9b8d4c02fe7a1b05b2aa3a038ae849bc0c3793e4adae296145e70	/home/user/projects/opencode-rust/target/release/opencode-rust	14201	2	0
+```
+
+Comparison to prior recorded figures (rusqlite bench: 22.6 MiB idle
+RSS, ~59 ms startup, ~3 ms `/api/model` avg, 9,951,864 B binary):
+
+| Metric | Prior recorded | Round 19-6 | Delta |
+|---|---|---|---|
+| Idle RSS (0.2 s after ready) | 22.6 MiB (23,142 KiB) | 26,848 KiB (26.2 MiB) | +3,706 KiB (+16.0%) |
+| Startup (spawn → first `/api/info` 200) | ~59 ms | 57.346 ms | −1.7 ms (−2.8%) |
+| `/api/model` avg, n=100 | ~3 ms (r12) | 0.765 ms | −2.235 ms (−74.5%) |
+| `/api/model` p95 / min / max | — | 0.994 / 0.539 / 1.409 ms | — |
+| `/api/info` avg, n=100 | — | 0.561 ms | — |
+| Binary size | 9,951,864 B | 10,026,488 B | +74,624 B (+0.75%) |
+| Binary sha256 | — | `7f5584e2…` | — |
+
+Interpretation:
+
+- **Startup is unchanged/noise-level** at ~57 ms vs ~59 ms; both are
+  the lazy bind-first path with a warm cache.
+- **`/api/model` is sub-millisecond** (0.765 ms avg), well below the
+  r12 ~3 ms figure. Both serve the pre-serialized body; the gap is
+  large enough to be more than curl noise, but this run was not
+  repeated, so treat the size of the improvement as unconfirmed.
+- **Binary grew ~75 KB** (+0.75%) with rusqlite 0.44 + tokio trim
+  relative to the prior 9,951,864 B build.
+- **The 26.8 MiB idle RSS is a pre-refresh sample, not steady state.**
+  The benchmark samples 0.2 s after ready, before the background
+  catalog refresh lands. Round 8 already warned about this.
+
+Steady-state follow-up probe (same binary, own port 14299, throwaway
+DB/dir, and a **copy** of the user catalog cache so the real cache was
+not touched):
+
+| Instant | RSS |
+|---|---|
+| ready | 26,936 KiB |
+| +0.2 s | 27,532 KiB |
+| +2 s / +5 s / +10 s | 110,976 KiB |
+| after settle, `/api/model` | 314,200 B, 415 models, 1.99 ms (single sample) |
+
+So post-refresh steady idle is **110,976 KiB (~108.4 MiB)**, ~4.1×
+the benchmark's idle figure and consistent with the round-8
+post-refresh observation (~101–116 MiB in debug). Do not quote
+26.2 MiB as steady idle RSS for this design. The +3.6 MiB delta vs
+the prior 22.6 MiB figure is measured at the same pre-refresh instant,
+so it is a like-for-like comparison of the startup phase, not of
+steady state.
+
+Caveats:
+
+- Single benchmark run; latencies are n=100 sequential curl
+  `time_total` on loopback, new connection and curl process spawn per
+  request; differences below ~0.1 ms are noise.
+- Machine was under parallel-agent load (load average above); absolute
+  ms values carry some noise.
+- The bench does not record payload size or model count; the probe's
+  314,200 B / 415 models is the only payload evidence here.
+- RSS is `ps` instantaneous resident set; no peak-RSS or leak check.
+- No source files were modified for this round; this section is the
+  only change.

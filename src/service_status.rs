@@ -166,6 +166,7 @@ impl Default for ServiceStatus {
 /// Upstream dispatch also requires the built app to be installed
 /// (`state.type === "ready" && Option.isSome(app)`, `process.ts:329`); this
 /// gate covers the status half, which is all a flip-before-serve wiring has.
+#[allow(dead_code)]
 pub const fn info_gate(state: ServiceState) -> bool {
     matches!(state, ServiceState::Ready)
 }
@@ -193,6 +194,7 @@ pub const fn retry_after_secs_for(state: ServiceState) -> Option<u8> {
 /// `code` for non-info dispatch while not ready (`process.ts:383-397`):
 /// `service_starting` / `service_failed` / `service_stopping`; `None` when
 /// ready. `Stopped` reuses `service_stopping`.
+#[allow(dead_code)]
 pub const fn unavailable_code_for(state: ServiceState) -> Option<&'static str> {
     match state {
         ServiceState::Ready => None,

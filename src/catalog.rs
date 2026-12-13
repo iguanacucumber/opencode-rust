@@ -2,11 +2,6 @@ use crate::types::ModelInfo;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-/// Go `/v1/usage` → `UsageLimits.Info` mapping, canonical home in
-/// `providers` (next to `GoProvider::fetch_usage`); re-exported here
-/// for catalog-side callers. See `docs/r3-usage-notes.md`.
-pub use crate::providers::{empty_usage_limits, usage_limits_from_go};
-
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const GO_PACKAGE: &str = "@opencode/ai/providers/openai/responses";
 const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
@@ -511,6 +506,7 @@ pub fn activation_for(provider_id: &str) -> &'static str {
 /// live models whose synthesized capabilities omit `reasoning`
 /// (see `fallback_models`) while `variants_for` populated efforts.
 #[must_use]
+#[allow(dead_code)]
 pub fn is_reasoning_model(model: &ModelInfo) -> bool {
     if !model.variants.is_empty() {
         return true;
@@ -953,12 +949,19 @@ pub async fn refresh_loop(
             // never let that clobber a larger live/disk catalog.
             Ok(models) if models.len() > 3 || snapshot.len() <= 3 => {
                 consecutive_failures = 0;
-                let extra = config_models(&crate::config::load(&directory).raw);
+                let cfg = crate::config::load(&directory).raw;
+                let extra = config_models(&cfg);
                 let merged = merge_models(models, extra);
-                registry.replace_models(merged.clone());
+                registry.replace_models(merged);
+                // Config providers may also advertise a `GET /models` list;
+                // merge it before caching so `/api/model` includes it.
+                let discovered = crate::providers::config_provider::refresh_config_models(registry, &cfg).await;
+                if !discovered.is_empty() {
+                    tracing::debug!(models = discovered.len(), "refreshed config provider models");
+                }
+                let merged = registry.models_snapshot();
                 save_cached_models(&merged);
-                let body = serde_json::to_string(&json!({"location": {"directory": &location_dir}, "data": registry.models_snapshot()}))
-                    .unwrap_or_default();
+                let body = serde_json::to_string(&json!({"location": {"directory": &location_dir}, "data": merged})).unwrap_or_default();
                 if let Ok(mut g) = cache.write() {
                     *g = body;
                 }
@@ -1247,6 +1250,7 @@ mod cache_tests {
 /// to `"chat"`), so this is an exact-match predicate, with no case
 /// folding or trimming.
 #[must_use]
+#[allow(dead_code)]
 pub fn is_chat_model(model: &ModelInfo) -> bool {
     model.model_type == "chat"
 }
@@ -1258,6 +1262,7 @@ pub fn is_chat_model(model: &ModelInfo) -> bool {
 /// are dropped, merged, or normalized. An empty slice yields an empty
 /// map, and the counts always sum to `models.len()`.
 #[must_use]
+#[allow(dead_code)]
 pub fn partition_by_type(models: &[ModelInfo]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for model in models {
@@ -1276,6 +1281,7 @@ pub fn partition_by_type(models: &[ModelInfo]) -> BTreeMap<String, usize> {
 /// types a `/api/model` response exposes is handled by the endpoint's
 /// `types` filter, not by filtering the catalog here.
 #[must_use]
+#[allow(dead_code)]
 pub fn chat_models(models: &[ModelInfo]) -> Vec<ModelInfo> {
     models.iter().filter(|model| is_chat_model(model)).cloned().collect()
 }
@@ -1543,6 +1549,7 @@ mod config_variants_tests {
 /// Drop a trailing `#variant` suffix (`provider/model#high`, the config
 /// short-ref form) so the base model can be resolved; a leading `#`
 /// (empty base) is left untouched and simply resolves to nothing.
+#[allow(dead_code)]
 fn strip_model_variant(model_ref: &str) -> &str {
     match model_ref.split_once('#') {
         Some((base, _variant)) if !base.trim().is_empty() => base,
@@ -1550,6 +1557,7 @@ fn strip_model_variant(model_ref: &str) -> &str {
     }
 }
 
+#[allow(dead_code)]
 fn find_catalog_model(models: &[ModelInfo], provider_id: Option<&str>, model_id: &str) -> Option<ModelInfo> {
     models
         .iter()
@@ -1575,6 +1583,7 @@ fn find_catalog_model(models: &[ModelInfo], provider_id: Option<&str>, model_id:
 /// (mirroring `Registry::model`) and does no I/O. Empty/blank references
 /// and unknown refs yield `None`.
 #[must_use]
+#[allow(dead_code)]
 pub fn model_from_ref(models: &[ModelInfo], model_ref: &str) -> Option<ModelInfo> {
     let model_ref = strip_model_variant(model_ref.trim());
     if model_ref.is_empty() {
@@ -1598,6 +1607,7 @@ pub fn model_from_ref(models: &[ModelInfo], model_ref: &str) -> Option<ModelInfo
 /// (`{"providerID": ..., "id": ...}`), and the native config selection
 /// object (`{"providerID": ..., "model": ...}`, see
 /// `config::model_selection_value`). Anything else yields `None`.
+#[allow(dead_code)]
 fn model_from_config_value(models: &[ModelInfo], value: &Value) -> Option<ModelInfo> {
     match value {
         Value::String(raw) => model_from_ref(models, raw),
@@ -1644,6 +1654,7 @@ fn model_from_config_value(models: &[ModelInfo], value: &Value) -> Option<ModelI
 /// process's working directory. The caller owns loading `config` for the
 /// intended directory.
 #[must_use]
+#[allow(dead_code)]
 pub fn default_model(models: &[ModelInfo], config: &Value) -> Option<ModelInfo> {
     config
         .get("model")
@@ -1657,6 +1668,7 @@ pub fn default_model(models: &[ModelInfo], config: &Value) -> Option<ModelInfo> 
 /// `models` (`Registry::models_snapshot()`), without depending on the
 /// process working directory.
 #[must_use]
+#[allow(dead_code)]
 pub fn resolve_default_model(models: &[ModelInfo], config: &Value) -> Option<ModelInfo> {
     default_model(models, config)
 }

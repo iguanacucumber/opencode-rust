@@ -127,6 +127,7 @@ pub struct ProviderInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[allow(dead_code)]
 pub struct Location {
     pub directory: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,6 +135,7 @@ pub struct Location {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[allow(dead_code)]
 pub struct Located<T> {
     pub location: Location,
     pub data: T,
@@ -202,6 +204,7 @@ pub fn invalid_request(message: &str) -> Value {
 
 /// `409 ConflictErrorEncoded`: exactly `{_tag, message}`; the optional
 /// `resource` field is omitted (use `err_body` if one is ever required).
+#[allow(dead_code)]
 pub fn conflict(message: &str) -> Value {
     err_body("ConflictError", message, Vec::new())
 }
@@ -557,6 +560,7 @@ pub fn message_wire(msg: &Value) -> Value {
 /// `time.idle = now` — but only if a busy stamp was present or no idle is
 /// recorded yet, so a repeated idle call does not bump `idle`. Missing or
 /// non-object `info`/`time` is (re)created as an object.
+#[allow(dead_code)]
 pub fn touch_session_times(info: &mut Value, busy: bool) {
     if !info.is_object() {
         *info = Value::Object(serde_json::Map::new());
@@ -585,6 +589,7 @@ pub fn touch_session_times(info: &mut Value, busy: bool) {
 /// `Session.Message.Assistant.Text` (`AssistantContent` variant, openapi
 /// `Session.Message.Assistant.Text_1`): required `type`/`text`, no other
 /// keys emitted (`native` is optional upstream and omitted).
+#[allow(dead_code)]
 pub fn text_part(text: &str) -> Value {
     serde_json::json!({"type": "text", "text": text})
 }
@@ -592,6 +597,7 @@ pub fn text_part(text: &str) -> Value {
 /// `Session.Message.Assistant.Reasoning` (openapi
 /// `Session.Message.Assistant.Reasoning_1`): required `type`/`text`;
 /// optional `native`/`time{created}` are omitted.
+#[allow(dead_code)]
 pub fn reasoning_part(text: &str) -> Value {
     serde_json::json!({"type": "reasoning", "text": text})
 }
@@ -611,6 +617,7 @@ pub fn reasoning_part(text: &str) -> Value {
 /// if absent. `completed` (`content`/`metadata`) and `error` (`error`)
 /// fields are caller-supplied via `state` and are not fabricated.
 /// `time.created` is stamped with `now_ms()`.
+#[allow(dead_code)]
 pub fn tool_part(id: &str, name: &str, input: Value, state: Value) -> Value {
     fn streaming_input(v: Value) -> Value {
         match v {
@@ -679,6 +686,7 @@ pub fn tool_part(id: &str, name: &str, input: Value, state: Value) -> Value {
 /// `Session.Inbox.UserPayload` — required `text` only; optional
 /// `agents`/`files`/`metadata`/`skills` are omitted. `delivery` is the
 /// `Session.Inbox.Delivery` enum (`"steer"` | `"queue"`), emitted verbatim.
+#[allow(dead_code)]
 pub fn inbox_user_wire(id: &str, session_id: &str, text: &str, delivery: &str, created: i64) -> Value {
     serde_json::json!({
         "id": id,
@@ -698,6 +706,7 @@ pub fn inbox_user_wire(id: &str, session_id: &str, text: &str, delivery: &str, c
 /// schema (`UserPayload`/`SyntheticPayload`: required `text`;
 /// `CompactionPayload`: any non-null; `MovePayload{_1}`: required
 /// `projectID` + `location`, optional `subpath`).
+#[allow(dead_code)]
 pub fn inbox_item_wire(kind: &str, payload: Value, delivery: &str) -> Value {
     serde_json::json!({"type": kind, "payload": payload, "delivery": delivery})
 }
@@ -707,6 +716,7 @@ pub fn inbox_item_wire(kind: &str, payload: Value, delivery: &str) -> Value {
 /// `snapshot` (`Snapshot.ID`). There is no `type` enum and no `state` key,
 /// so `state` is accepted for call-site compatibility but intentionally not
 /// emitted, and the optional fields are omitted (never fabricated).
+#[allow(dead_code)]
 pub fn revert_wire(state: &str, message_id: &str) -> Value {
     let _ = state;
     serde_json::json!({"messageID": message_id})
@@ -724,6 +734,7 @@ pub fn revert_wire(state: &str, message_id: &str) -> Value {
 /// response (`{id, effect}`), not in the stored request. `source` is
 /// emitted only when `Some` and non-null; `resources`/`save`/`metadata` are
 /// emitted verbatim (callers pass `[]`/`{}` for the routes_misc defaults).
+#[allow(dead_code)]
 pub fn permission_request_wire(
     id: &str,
     session_id: &str,
@@ -752,6 +763,7 @@ pub fn permission_request_wire(
 
 /// Integer count from a `by_type` stats bag (`stats_wire`): first present
 /// numeric key wins, clamped to the spec minimum of 0.
+#[allow(dead_code)]
 fn stats_count(by_type: &Value, keys: &[&str]) -> i64 {
     let src = by_type.as_object();
     for key in keys {
@@ -772,6 +784,7 @@ fn stats_count(by_type: &Value, keys: &[&str]) -> i64 {
 /// A caller-supplied object in `by_type["tools"]` is filtered to its mode's
 /// keys with required totals/usage fields filled; anything else (absent,
 /// non-object, unknown mode) degrades to the minimal valid `{"mode": "none"}`.
+#[allow(dead_code)]
 fn wire_stats_tools(by_type: &Value) -> Value {
     let src = wire_get(by_type.as_object(), "tools").and_then(Value::as_object);
     let mode = wire_get(src, "mode").and_then(Value::as_str).unwrap_or("");
@@ -825,6 +838,7 @@ fn wire_stats_tools(by_type: &Value) -> Value {
 /// (default `{"mode": "none"}`). `first`/`last` become `range.from`/`to`;
 /// `tokens` is normalized via `wire_tokens`; `cost` passes through when a
 /// number, else `0`.
+#[allow(dead_code)]
 pub fn stats_wire(session_id: &str, total: i64, by_type: &Value, tokens: &Value, cost: &Value, first: i64, last: i64) -> Value {
     let _ = session_id;
     let cost = if cost.is_number() { cost.clone() } else { Value::from(0) };
@@ -864,6 +878,7 @@ pub fn stats_wire(session_id: &str, total: i64, by_type: &Value, tokens: &Value,
 /// `"messages"`, `role` `"user"`, `category` `"chat"`, `wire`/`title` `""`,
 /// `chars`/`tokens` `0`. A present object `ref` (`ItemRef`: required `kind`
 /// only) is filtered to its allowed keys with `kind` filled as `"message"`.
+#[allow(dead_code)]
 fn wire_raw_part(part: &Value, index: usize, offset_tokens: i64) -> Value {
     let src = part.as_object();
     let mut out = wire_filtered(
@@ -913,6 +928,7 @@ fn wire_raw_part(part: &Value, index: usize, offset_tokens: i64) -> Value {
 /// `source` passes through verbatim (upstream enum `"live"` | `"estimated"`).
 /// `parts` must be a `RawPart` array; each entry is normalized by
 /// `wire_raw_part` (non-array `parts` becomes `[]`).
+#[allow(dead_code)]
 pub fn raw_context_wire(session_id: &str, through_seq: i64, source: &str, measured_prompt: i64, parts: Value) -> Value {
     let mut offset_tokens: i64 = 0;
     let normalized: Vec<Value> = parts
@@ -991,6 +1007,7 @@ pub fn log_entry_wire(seq: i64, ty: &str, data: Value, created: i64) -> Value {
 /// `expires_ms` is emitted as `expires` (ms epoch) verbatim; `reach` is
 /// emitted verbatim (array of `Machine.Reach` `{type: "url", url}` and/or
 /// server-appended `{type: "iroh", relays?}` items — caller's responsibility).
+#[allow(dead_code)]
 pub fn machine_invite_wire(name: &str, join: &str, expires_ms: i64, reach: Value) -> Value {
     serde_json::json!({"name": name, "join": join, "expires": expires_ms, "reach": reach})
 }
@@ -999,6 +1016,7 @@ pub fn machine_invite_wire(name: &str, join: &str, expires_ms: i64, reach: Value
 /// `status` only. The minimal valid `status` is the `unpaired` variant —
 /// `{type: "unpaired"}` (known, never paired; its only required key is
 /// `type`). No transport/os/arch claims are fabricated here.
+#[allow(dead_code)]
 pub fn machine_info_wire(name: &str) -> Value {
     serde_json::json!({"id": name, "status": {"type": "unpaired"}})
 }
@@ -1009,6 +1027,7 @@ pub fn machine_info_wire(name: &str) -> Value {
 /// `now_ms()` stamp; optional `archived` omitted); `sandboxes` is `[]`.
 /// Optional `vcs`/`icon`/`commands` are omitted; `name` is emitted only when
 /// `Some` (absent, never `null`, when `None`).
+#[allow(dead_code)]
 pub fn project_wire(id: &str, directory: &str, name: Option<&str>) -> Value {
     let now = now_ms();
     let mut map = serde_json::Map::new();
@@ -1740,6 +1759,7 @@ mod tests {
 /// where `media(png)` is `` `media:${sha256hex}` `` (line 85). `hash` here
 /// is that bare lowercase-hex SHA-256, so `uri` is `media:<hash>`.
 /// `name: None` omits the key entirely (never `null`).
+#[allow(dead_code)]
 pub fn media_ref_wire(hash: &str, mime: &str, name: Option<&str>) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("type".into(), Value::String("file".into()));
@@ -1758,6 +1778,7 @@ pub fn media_ref_wire(hash: &str, mime: &str, name: Option<&str>) -> Value {
 /// (no parameters for them here). Emits the inline source — cf. upstream
 /// `media.test.ts` user files
 /// `{data: png, mime: "image/png", source: {type: "inline"}, name: "shot.png"}`.
+#[allow(dead_code)]
 pub fn file_attachment_data_wire(mime: &str, data_b64: &str) -> Value {
     serde_json::json!({
         "data": data_b64,
@@ -1825,6 +1846,7 @@ mod media_wire_tests {
 /// Upstream uses both together, e.g. `{kind: "Payload"}` for decode
 /// failures (`schema-error.test.ts`) and `{kind: "invalid_name",
 /// field: "name"}` (`machine-routes.test.ts`).
+#[allow(dead_code)]
 pub fn invalid_request_wire(msg: &str, fields: &[(&str, Value)]) -> Value {
     let extra: Vec<(&str, Value)> = fields
         .iter()
@@ -1846,6 +1868,7 @@ pub fn invalid_request_wire(msg: &str, fields: &[(&str, Value)]) -> Value {
 /// exists-check + absolutize case and builds this same body via
 /// `err_body`; [`not_found`] cannot be used here because `location` is
 /// an object, not a string id.
+#[allow(dead_code)]
 pub fn location_not_found_wire(directory: &str) -> Value {
     err_body(
         "LocationNotFoundError",
@@ -1860,6 +1883,7 @@ pub fn location_not_found_wire(directory: &str) -> Value {
 /// `session-shell.test.ts`, `"vcs"`/`"pty"` likewise; the no-service
 /// variant stays covered by `err_body("ServiceUnavailableError", msg,
 /// vec![])`).
+#[allow(dead_code)]
 pub fn service_unavailable_wire(service: &str, msg: &str) -> Value {
     err_body("ServiceUnavailableError", msg, vec![("service", Value::String(service.into()))])
 }
@@ -1879,6 +1903,7 @@ pub fn service_unavailable_wire(service: &str, msg: &str) -> Value {
 /// under a named alias, adding no keys. (The client-side
 /// `UnsupportedContentType` reason in `packages/client` is not an HTTP
 /// wire body and is deliberately not reproduced here.)
+#[allow(dead_code)]
 pub fn unsupported_content_wire(detail: &str) -> Value {
     invalid_request(detail)
 }

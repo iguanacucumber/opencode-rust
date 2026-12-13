@@ -2,6 +2,8 @@
 # Run upstream C-partial server tests against the Rust server via the shim.
 # Bash + curl + awk + fuser only. Sequential, nice -n 10 everywhere.
 # Adapted from scripts/upstream-b.sh with this class's file list + port.
+# The upstream harness is local-only; rebuild it per
+# docs/r19-harness-restore.md before relying on these results.
 #
 # Assumes target/debug/opencode-rust already exists (build nothing by
 # default). Pass --build to run `cargo build` first with CARGO_BUILD_JOBS=2.
@@ -13,8 +15,9 @@
 # Env:
 #   RUST_TEST_PORT   port for Rust server + RUST_TEST_URL (default 14321)
 #   OPENCODE_RUST_BIN  binary path (default <repo>/target/debug/opencode-rust)
-#   UPSTREAM_SERVER_DIR  upstream packages/server dir
-#                        (default /tmp/opencode/upstream/packages/server)
+#   UPSTREAM_DIR     upstream checkout root (default /tmp/opencode/upstream)
+#   UPSTREAM_SERVER_DIR  upstream packages/server dir override
+#                        (default $UPSTREAM_DIR/packages/server)
 #   OPENCODE_FLAGS   comma-separated flag overrides (e.g. -full_codemode);
 #                    exported unchanged to the Rust server and the bun/shim
 #                    test process (shim dedicated spawns inherit it via
@@ -25,6 +28,10 @@
 #                    OPENCODE_RUST_CHANNEL=dev on dedicated spawns, and the
 #                    shared Rust server falls back to it for flag defaults.
 #                    Passthrough only: never set/defaulted by this script.
+#   RUST_SHIM_PROCESS  never set here (A-only): an inherited gate is cleared
+#                    so the real TS implementation stays in use.
+#   RUST_SHIM_OAUTH  not defaulted here (B-only fetch OAuth stub); an
+#                    inherited value still passes through.
 #
 # The shared Rust server on RUST_TEST_PORT is the RUST_TEST_URL fallback for
 # shim paths without a per-config-directory dedicated spawn. The bun runs
@@ -57,15 +64,19 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${OPENCODE_RUST_BIN:-$ROOT/target/debug/opencode-rust}"
 export RUST_BIN="$BIN"
+# Process shim is A-only; clear any inherited gate so the real TS
+# implementation stays in use.
+unset RUST_SHIM_PROCESS
 # Passthrough only (see header): keep caller-set values exported to the
 # Rust server and bun/shim children; export of an unset name is a no-op
 # and this script assigns neither variable a default.
 export OPENCODE_FLAGS
 export RUST_SHIM_CHANNEL
-export RUST_SHIM_OAUTH="${RUST_SHIM_OAUTH:-1}"
 PORT="${RUST_TEST_PORT:-14321}"
 BASE="http://127.0.0.1:$PORT"
-SERVER_DIR="${UPSTREAM_SERVER_DIR:-/tmp/opencode/upstream/packages/server}"
+export RUST_TEST_URL="$BASE"
+UPSTREAM_DIR="${UPSTREAM_DIR:-/tmp/opencode/upstream}"
+SERVER_DIR="${UPSTREAM_SERVER_DIR:-$UPSTREAM_DIR/packages/server}"
 RUN_DATE="$(date '+%Y-%m-%d %H:%M %Z')"
 # Baseline-delta file (see header); empty when HOME is unset.
 BASELINE_FILE=""
@@ -94,8 +105,9 @@ for arg in "$@"; do
 		printf 'usage: %s [--build] [file ...]\n' "$0" >&2
 		printf 'file: test basename without .test.ts (e.g. vcs worktree); default: all files\n' >&2
 		printf 'files: %s\n' "${FILES[*]}" >&2
-		printf 'env: RUST_TEST_PORT (default 14321), OPENCODE_RUST_BIN, UPSTREAM_SERVER_DIR\n' >&2
-		printf 'env passthrough (exported unchanged, never defaulted): OPENCODE_FLAGS, RUST_SHIM_CHANNEL, RUST_SHIM_OAUTH\n' >&2
+		printf 'env: RUST_TEST_PORT (default 14321), OPENCODE_RUST_BIN, UPSTREAM_DIR, UPSTREAM_SERVER_DIR\n' >&2
+		printf 'env passthrough (exported unchanged, never defaulted): OPENCODE_FLAGS, RUST_SHIM_CHANNEL\n' >&2
+		printf 'env cleared: RUST_SHIM_PROCESS (A-only); RUST_SHIM_OAUTH is not defaulted here (B-only)\n' >&2
 		printf 'baseline: ~/.cache/opencode-rust/upstream-c.json (last run summary; next run prints pass/fail delta vs it, then saves current run)\n' >&2
 		exit 2
 		;;
@@ -181,10 +193,13 @@ if ! command -v fuser >/dev/null 2>&1; then
 fi
 if [ ! -d "$SERVER_DIR" ]; then
 	err "upstream server dir not found: $SERVER_DIR"
+	err "the harness is local-only: restore it per docs/r19-harness-restore.md,"
+	err "or set UPSTREAM_DIR (currently $UPSTREAM_DIR) or UPSTREAM_SERVER_DIR"
 	exit 2
 fi
 if [ ! -f "$SERVER_DIR/../core/script/test.ts" ]; then
 	err "upstream runner not found: $SERVER_DIR/../core/script/test.ts"
+	err "the restored checkout must contain packages/core/script/test.ts next to packages/server"
 	exit 2
 fi
 for f in "${FILES[@]}"; do
@@ -523,7 +538,7 @@ for f in "${FILES[@]}"; do
 
 	log="$LOGDIR/$f.log"
 	printf '==> %s ... ' "$f"
-	if RUST_TEST_URL="$BASE" RUST_BIN="$BIN" nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1; then
+	if nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1; then
 		rc=0
 	else
 		rc=$?

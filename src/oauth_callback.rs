@@ -36,15 +36,18 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 /// Body of the page served to the browser after the callback.
+#[allow(dead_code)]
 pub const SUCCESS_HTML: &str = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Authentication complete</title></head><body><h1>Authentication complete</h1><p>You may close this window and return to the application.</p></body></html>\n";
 
 /// Upper bound on the request head read from the browser before
 /// parsing (request line plus headers; the body of a `GET` redirect
 /// is empty).
+#[allow(dead_code)]
 const MAX_REQUEST_HEAD_BYTES: usize = 65_536;
 
 /// Parsed OAuth callback: the redirect's query parameters and path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct CallbackQuery {
     /// `code` query parameter, percent-decoded.
     pub code: Option<String>,
@@ -61,6 +64,7 @@ pub struct CallbackQuery {
 /// `http://127.0.0.1:<port><path>`. A missing leading `/` in `path`
 /// is added, and an empty `path` becomes `/`.
 #[must_use]
+#[allow(dead_code)]
 pub fn callback_url(port: u16, path: &str) -> String {
     let path = if path.is_empty() {
         "/".to_owned()
@@ -77,6 +81,7 @@ pub fn callback_url(port: u16, path: &str) -> String {
 /// accepted connection; the task then ends (freeing the port).
 /// Dropping the receiver before any connection arrives cancels the
 /// task and frees the port too; `handle.abort()` also ends it.
+#[allow(dead_code)]
 pub async fn start_callback_server(port: u16) -> io::Result<(oneshot::Receiver<CallbackQuery>, JoinHandle<()>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     Ok(start_callback_server_on(listener))
@@ -88,6 +93,7 @@ pub async fn start_callback_server(port: u16) -> io::Result<(oneshot::Receiver<C
 /// receiver/handle and shutdown semantics as
 /// [`start_callback_server`].
 #[must_use]
+#[allow(dead_code)]
 pub fn start_callback_server_on(listener: TcpListener) -> (oneshot::Receiver<CallbackQuery>, JoinHandle<()>) {
     let (mut tx, rx) = oneshot::channel();
     let handle = tokio::spawn(async move {
@@ -111,6 +117,7 @@ pub fn start_callback_server_on(listener: TcpListener) -> (oneshot::Receiver<Cal
 /// the parsed [`CallbackQuery`]. A non-`GET` request line or an
 /// unparseable one yields a default (empty) query, but the
 /// connection is still answered and consumed.
+#[allow(dead_code)]
 pub async fn serve_once(listener: TcpListener) -> io::Result<CallbackQuery> {
     let (mut stream, _peer_addr) = listener.accept().await?;
     let request_head = read_request_head(&mut stream).await?;
@@ -127,6 +134,7 @@ pub async fn serve_once(listener: TcpListener) -> io::Result<CallbackQuery> {
     Ok(query)
 }
 
+#[allow(dead_code)]
 async fn read_request_head(stream: &mut TcpStream) -> io::Result<String> {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 1024];
@@ -143,10 +151,12 @@ async fn read_request_head(stream: &mut TcpStream) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[allow(dead_code)]
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
 
+#[allow(dead_code)]
 fn parse_request_head(head: &str) -> CallbackQuery {
     let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or_default();
@@ -159,6 +169,7 @@ fn parse_request_head(head: &str) -> CallbackQuery {
     parse_target(target)
 }
 
+#[allow(dead_code)]
 fn parse_target(target: &str) -> CallbackQuery {
     // Fragments are never sent by browsers, but strip one if present.
     let target = target.split('#').next().unwrap_or_default();
@@ -194,6 +205,7 @@ fn parse_target(target: &str) -> CallbackQuery {
 
 /// Accept an absolute-form target (`http://host[:port]/path?...`, as
 /// sent to a proxy) by dropping the scheme and authority.
+#[allow(dead_code)]
 fn strip_absolute_form(target: &str) -> &str {
     let Some(rest) = target.strip_prefix("http://").or_else(|| target.strip_prefix("https://")) else {
         return target;
@@ -204,6 +216,7 @@ fn strip_absolute_form(target: &str) -> &str {
     }
 }
 
+#[allow(dead_code)]
 fn percent_decode(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -233,6 +246,7 @@ fn percent_decode(input: &str, plus_as_space: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[allow(dead_code)]
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -248,20 +262,25 @@ use std::time::Duration;
 /// order: `packages/core/src/plugin/provider/openai.ts:22-23`
 /// (`callbackPort` 1455, `callbackFallbackPort` 1457), asserted by
 /// `fetch.test.ts:446-487`.
+#[allow(dead_code)]
 pub const OPENAI_CALLBACK_PORTS: [u16; 2] = [1455, 1457];
 
 /// Upstream OpenAI callback path (`openai.ts:75,107`):
 /// `/auth/callback` (any other path is `404` upstream).
+#[allow(dead_code)]
 pub const OPENAI_CALLBACK_PATH: &str = "/auth/callback";
 
 /// Upstream OpenAI OAuth client id (`openai.ts:20`).
+#[allow(dead_code)]
 pub const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 /// Upstream OpenAI authorize endpoint (`openai.ts:21,414`):
 /// `{issuer}/oauth/authorize` with issuer `https://auth.openai.com`.
+#[allow(dead_code)]
 pub const OPENAI_AUTHORIZE_BASE: &str = "https://auth.openai.com/oauth/authorize";
 
 /// Upstream OpenAI browser-flow scope (`openai.ts:418`).
+#[allow(dead_code)]
 pub const OPENAI_SCOPE: &str = "openid profile email offline_access";
 
 /// Loopback OAuth `redirect_uri` for `port`/`path`.
@@ -271,6 +290,7 @@ pub const OPENAI_SCOPE: &str = "openid profile email offline_access";
 /// literal `localhost` host (see [`openai_redirect_uri`]) must not
 /// use this helper for their `redirect_uri`.
 #[must_use]
+#[allow(dead_code)]
 pub fn oauth_redirect_uri(port: u16, path: &str) -> String {
     callback_url(port, path)
 }
@@ -284,6 +304,7 @@ pub fn oauth_redirect_uri(port: u16, path: &str) -> String {
 /// 1457). Use this for OpenAI authorize URLs; the listener itself
 /// still binds `127.0.0.1` (see [`start_callback_server`]).
 #[must_use]
+#[allow(dead_code)]
 pub fn openai_redirect_uri(port: u16) -> String {
     format!("http://localhost:{port}{OPENAI_CALLBACK_PATH}")
 }
@@ -300,6 +321,7 @@ pub fn openai_redirect_uri(port: u16) -> String {
 /// yields `Err("Missing OAuth state")`. An empty `error` is
 /// ignored. Callers must still compare `state` against the value
 /// they generated — this helper only checks presence.
+#[allow(dead_code)]
 pub fn parse_callback_query(query: &CallbackQuery) -> Result<(String, String), String> {
     if let Some(error) = query.error.as_deref().filter(|error| !error.is_empty()) {
         return Err(format!("OAuth callback error: {error}"));
@@ -325,6 +347,7 @@ pub fn parse_callback_query(query: &CallbackQuery) -> Result<(String, String), S
 /// `percent_encode`). For the full upstream OpenAI parameter set
 /// (PKCE and extras), use [`openai_authorize_url`].
 #[must_use]
+#[allow(dead_code)]
 pub fn authorize_url(base: &str, client_id: &str, redirect_uri: &str, state: &str, scope: &str) -> String {
     build_query_url(
         base,
@@ -349,6 +372,7 @@ pub fn authorize_url(base: &str, client_id: &str, redirect_uri: &str, state: &st
 /// decoded parameters are identical to upstream's
 /// `URLSearchParams`, which encodes space as `+`).
 #[must_use]
+#[allow(dead_code)]
 pub fn openai_authorize_url(redirect_uri: &str, code_challenge: &str, state: &str) -> String {
     build_query_url(
         OPENAI_AUTHORIZE_BASE,
@@ -373,6 +397,7 @@ pub fn openai_authorize_url(redirect_uri: &str, code_challenge: &str, state: &st
 /// the port) and `Err("timed out waiting for OAuth callback after …")`
 /// is returned. Bind failures are returned as
 /// `Err("failed to bind OAuth callback port <port>: <io error>")`.
+#[allow(dead_code)]
 pub async fn wait_for_callback(port: u16, timeout: Duration) -> Result<CallbackQuery, String> {
     let (rx, handle) = start_callback_server(port)
         .await
@@ -384,11 +409,13 @@ pub async fn wait_for_callback(port: u16, timeout: Duration) -> Result<CallbackQ
 /// (for an ephemeral `127.0.0.1:0` bind whose port the caller read
 /// first, or a port obtained through caller-controlled
 /// bind/retry/fallback logic).
+#[allow(dead_code)]
 pub async fn wait_for_callback_on(listener: TcpListener, timeout: Duration) -> Result<CallbackQuery, String> {
     let (rx, handle) = start_callback_server_on(listener);
     wait_for_callback_receiver(rx, handle, timeout).await
 }
 
+#[allow(dead_code)]
 async fn wait_for_callback_receiver(
     rx: oneshot::Receiver<CallbackQuery>,
     handle: JoinHandle<()>,
@@ -418,6 +445,7 @@ async fn wait_for_callback_receiver(
     }
 }
 
+#[allow(dead_code)]
 fn build_query_url(base: &str, params: &[(&str, &str)]) -> String {
     if params.is_empty() {
         return base.to_owned();
@@ -437,11 +465,13 @@ fn build_query_url(base: &str, params: &[(&str, &str)]) -> String {
     format!("{base}{separator}{query}")
 }
 
+#[allow(dead_code)]
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Percent-encode per RFC 3986: unreserved bytes
 /// (`A-Z a-z 0-9 - _ . ~`) pass through; every other byte becomes
 /// `%XX` (uppercase hex), so space is `%20`, never `+`.
+#[allow(dead_code)]
 fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for &byte in value.as_bytes() {
