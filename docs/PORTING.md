@@ -83,7 +83,7 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
   - Closed in round 9: `flag.test.ts` 5/5 (shim `Flag.Overrides` → `OPENCODE_FLAGS` env).
 - C-internals: upstream C-class/internal tests (non-black-box, not exercised via the HTTP shim) remain pending porting; the round-9 "100%" figure covers active tests only, with 97 official tests still pending/ignored.
 - Go live smoke: blocked on `OPENCODE_API_KEY` env (live Go provider smoke pending a key; OAuth credential not reused — see the round 4/5 bullet above).
-- Rebuild `--release` from the current tree and re-run the PERF/STARTUP probes to measure lazy catalog startup on release (bind-first is measured warm-debug at ~39 ms, round 8; fallback phase + post-refresh on release still unmeasured); retry/periodic catalog refresh still pending (docs/STARTUP.md §9.3).
+- Re-run the release bench on a rebuilt release binary to confirm startup after the catalog streaming-parse change (round-19 bench, 2026-12-13, measured ~57 ms spawn→first `/api/info` and pre-fix ~108.4 MiB post-refresh steady; current post-fix steady is 32.7 MiB release / 44.4 MiB debug over 415 models — `docs/PERF.md` Round 19-6 + Round 19 catalog memory fix; fallback-phase latency still unmeasured); retry/periodic catalog refresh still pending (docs/STARTUP.md §9.3).
 - spawn_blocking for sync tools/DB (async-rust), lock unwrap hardening (REVIEW.md).
 
 ## Round 19 status (2026-12-13)
@@ -211,12 +211,13 @@ stores (see Limitations).
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **252/252 active pass, 0 fail, 14 pending** | `tests/official_*.rs`; 244 + 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) in round 19; pending = 14 `#[ignore]` anchors; CI pass-rate block recomputes next run |
+| Rust ported official suites | **266/266 active pass, 0 fail, 12 pending** | `tests/official_*.rs`; **266 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 12 `#[ignore]` anchors; CI pass-rate block recomputes next run |
 | Upstream A | **44/44 pass, 0 fail** | re-verified result JSON for 19 files (`automation`, `config`, `heap-dump`, `session-*`, …) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
 | Upstream C-partial | **23/23 pass, 0 fail** | 9 files: `artifact` 1, `codemode-api` 1, `job` 1, `remote-access` 3, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 23 cases, not 23 C files |
 | Live provider smokes | **PASS** | Go: `opencode-go/deepseek-v4.1-flash` → `smoke-ok` persisted (the first candidate `glm-5.2` was rejected as not included in the account's Go plan). OpenRouter: `openrouter/meta/muse-ember-1.1:free` → `smoke-ok` persisted. Both manual and key-gated. |
-| Release bench, idle | **22.6 MiB (23,142 KiB)** | prior recorded release run, binary 9,951,864 B; ~59 ms spawn→first `/api/info`, ~3 ms `/api/model` |
+| Release bench, startup/latency | **~57 ms** spawn→first `/api/info` (57.3 ms, round-19) | 2026-12-13, `docs/PERF.md` Round 19-6, release binary 10,026,488 B; `/api/model` 0.77 ms avg, `/api/info` 0.56 ms avg (n=100); startup predates the streaming parse and may change slightly — not re-benched, no new figure claimed |
+| Release steady idle RSS, post-catalog-refresh | **32.7 MiB (32,732 KiB)** release; **44.4 MiB (44,388 KiB)** debug | 2026-12-13, `docs/PERF.md` Round 19 catalog memory fix: streaming parse, 415 models, flat over 24 s; supersedes pre-fix ~108–109 MiB (historical) |
 
 What these numbers do **not** mean:
 
@@ -225,12 +226,16 @@ What these numbers do **not** mean:
   `bun install`, and the shim patches under `/tmp/opencode/upstream`
   (shim v15). They supersede the `fce2b00` numbers. The ported Rust
   suites and the Rust code are unaffected by the harness itself.
-- **22.6 MiB is the bench's pre-refresh sample**, taken 0.2 s after ready and
-  before the background catalog refresh. The round-19 release re-run measured
-  26.8 MiB at the same instant and ~108.4 MiB after refresh settles
-  (`docs/PERF.md`, Round 19-6). Quote 22.6 MiB only as the startup-phase
-  figure, never as steady idle RSS; the loaded TS server is not a like-for-like
-  baseline either.
+- **Current steady idle RSS is 32.7 MiB (32,732 KiB) release / 44.4 MiB
+  (44,388 KiB) debug**, measured post-refresh with the streaming catalog
+  parse, 415 models, flat over 24 s (2026-12-13, `docs/PERF.md` Round 19
+  catalog memory fix). Historical only (do not quote as current): 22.6 MiB
+  was a prior pre-refresh sample (0.2 s after ready, before the background
+  catalog refresh); the round-19 bench measured 26,848 KiB (26.2 MiB)
+  pre-refresh and its follow-up probe measured 110,976 KiB (~108.4 MiB)
+  post-refresh pre-fix (`docs/PERF.md`, Round 19-6). Quote the pre-refresh
+  figures only as startup-phase figures, never as steady idle RSS; the
+  loaded TS server is not a like-for-like baseline either.
 - **C 23/23 is a runner ledger, not the strict C tally.** It is 23 passing
   cases across 9 files; several are shim-assisted (createRoutes forwarder,
   Job/voice/artifact service intercepts). `remote-access` is 2 Rust-served
@@ -265,7 +270,7 @@ What these numbers do **not** mean:
    graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh,
    native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host.
    `scripts/official-full.sh` lists the per-file reason; this is separate from
-   the 14 pending ported Rust tests.
+   the 12 pending ported Rust tests.
 5. **14 structural pending ported tests.** Breakdown: 7 in
    `tests/official_events.rs` (4 Effect/EventFeed/sse-failure internals, 3
    live-provider: generate-text, video lifecycle, voice), 4 in
@@ -283,11 +288,15 @@ What these numbers do **not** mean:
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 252-test figure is hermetic and excludes these.
+   `docs/r17-video.md`). The 266-test figure is hermetic and excludes these.
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
-   cache, `ps` instantaneous RSS; no peak/leak measurement. The 22.6 MiB
-   pre-refresh number is not comparable to the loaded TS baseline or to
-   post-refresh steady state.
+   cache, `ps` instantaneous RSS; no peak/leak measurement. Current
+   post-refresh steady idle is 32.7 MiB release / 44.4 MiB debug (streaming
+   parse, 415 models, 2026-12-13, `docs/PERF.md` Round 19 catalog memory
+   fix); startup ~57 ms is the round-19 bench (Round 19-6) and may change
+   slightly with the streaming parse (not re-benched). Historical
+   pre-refresh (22.6 / 26.2 MiB) and pre-fix (~108 MiB) figures are not
+   current and not comparable to the loaded TS baseline.
 
 ### Verification for this section
 
@@ -302,15 +311,19 @@ What these numbers do **not** mean:
   `.route` registrations, 231 method bindings, 18 extra routes).
 - Pending count re-checked at HEAD with the anchored attribute grep:
   14 = 7 events + 4 experimental + 3 mcp. The three round-19 auth regressions
-  are active, so the ported suite is 252 active / 0 fail.
+  are active, so the ported suite is 266 active / 0 fail.
 - A/B/C sums from the cached result JSONs: A 44/44 across 19 files, B 42/42
   across 13 files, C 23/23 across 9 files. Harness provenance and limits as in
   `docs/UPSTREAM-TESTS.md` "Round 19 re-verification".
 - Live smoke lines re-read from the recorded smoke outputs (Go:
   `deepseek-v4.1-flash` → `smoke-ok`; OpenRouter:
   `meta/muse-ember-1.1:free` → `smoke-ok`).
-- Bench context cross-checked against `docs/PERF.md` Round 19-6 (22.6 MiB
-  prior pre-refresh, 26.8 MiB round-19 pre-refresh, 110,976 KiB post-refresh).
+- Bench/memory context cross-checked against `docs/PERF.md` Round 19-6
+  (2026-12-13: startup 57.3 ms, 26,848 KiB pre-refresh, 110,976 KiB
+  pre-fix post-refresh — historical) and Round 19 catalog memory fix
+  (2026-12-13: current post-streaming steady 32,732 KiB release /
+  44,388 KiB debug, 415 models; pre-fix "before" 109.3 MiB release —
+  historical).
 - Cross-checks: `docs/r17-remaining.md` (18-at-HEAD pending capability
   buckets; four later flips bring it to 14 / shim ceiling warnings),
   `docs/r17-iroh.md` (defer Iroh, carrier first),

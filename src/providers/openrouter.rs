@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 /// Request fields owned by [`build_body`]; settings must never override them.
 const MANAGED_BODY_KEYS: &[&str] = &["model", "messages", "stream", "stream_options", "tools"];
@@ -127,7 +128,7 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     body.insert("stream".into(), Value::Bool(true));
     body.insert("stream_options".into(), Value::Object(stream_options));
 
-    if let Value::Object(settings) = &model.settings {
+    if let Some(settings) = model.settings.as_object() {
         for (key, value) in settings {
             if is_managed_or_consumed(key, value) {
                 continue;
@@ -688,10 +689,10 @@ mod tests {
             family: None,
             name: "Claude Test".into(),
             package: None,
-            settings,
-            headers: std::collections::BTreeMap::new(),
-            capabilities: json!({}),
-            variants: vec![],
+            settings: settings.into(),
+            headers: std::collections::BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: Arc::from([]),
             cost: None,
             limit: None,
             enabled: true,
@@ -1377,7 +1378,7 @@ mod tests {
     #[test]
     fn applicable_trace_headers_skips_model_headers_dups_and_repeats() {
         let mut model = test_model(Value::Null);
-        model.headers.insert("Traceparent".to_string(), "00-stale-01".to_string());
+        Arc::make_mut(&mut model.headers).insert("Traceparent".to_string(), "00-stale-01".to_string());
         let trace = vec![
             ("traceparent".to_string(), "00-inbound-01".to_string()),
             ("tracestate".to_string(), "vendor=value".to_string()),
@@ -2204,10 +2205,10 @@ mod variant_tests {
             family: None,
             name: "Claude Test".into(),
             package: None,
-            settings: Value::Null,
-            headers: std::collections::BTreeMap::new(),
-            capabilities: json!({}),
-            variants,
+            settings: Value::Null.into(),
+            headers: std::collections::BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: variants.into(),
             cost: None,
             limit: None,
             enabled: true,
@@ -2434,7 +2435,7 @@ pub fn with_variant(model: &ModelInfo, variant_id: Option<&str>) -> ModelInfo {
         }
     }
 
-    out.settings = Value::Object(settings);
+    *Arc::make_mut(&mut out.settings) = Value::Object(settings);
     out
 }
 
@@ -2455,10 +2456,10 @@ mod with_variant_tests {
             family: None,
             name: "Claude Test".into(),
             package: None,
-            settings,
-            headers: std::collections::BTreeMap::new(),
-            capabilities: json!({}),
-            variants,
+            settings: settings.into(),
+            headers: std::collections::BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: variants.into(),
             cost: None,
             limit: None,
             enabled: true,
@@ -2577,7 +2578,7 @@ mod with_variant_tests {
         // A matching variant on non-object settings starts from an empty object.
         let model = merge_model(Value::Null, vec![high_variant()]);
         let merged = with_variant(&model, Some("high"));
-        assert_eq!(merged.settings, json!({"reasoning": {"effort": "high"}}));
+        assert_eq!(*merged.settings, json!({"reasoning": {"effort": "high"}}));
 
         let messages = [ChatMessage::text("user", "hello")];
         let body = build_body(&merged, &messages, &[]).expect("build_body");
@@ -2730,10 +2731,10 @@ mod reasoning_budget_tests {
             family: None,
             name: "Claude Test".into(),
             package: None,
-            settings,
-            headers: std::collections::BTreeMap::new(),
-            capabilities: json!({}),
-            variants,
+            settings: settings.into(),
+            headers: std::collections::BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: variants.into(),
             cost: None,
             limit: None,
             enabled: true,
@@ -2984,10 +2985,10 @@ mod body_model_tests {
             family: None,
             name: "Claude Test".into(),
             package: None,
-            settings,
-            headers: std::collections::BTreeMap::new(),
-            capabilities: json!({}),
-            variants: vec![],
+            settings: settings.into(),
+            headers: std::collections::BTreeMap::new().into(),
+            capabilities: json!({}).into(),
+            variants: Arc::from([]),
             cost: None,
             limit: None,
             enabled: true,

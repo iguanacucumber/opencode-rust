@@ -668,7 +668,7 @@ fn artifact_disabled_list_and_providers_403() {
 /// Deliberately excluded (still class C): the plugin-registered `s3`
 /// provider legs (`:110-115,195-218`) and the
 /// `Context.get(LocationServiceMap)` provider-removal leg
-/// (`:231-259`) — see `artifact_plugin_provider_leg_ignored`. This
+/// (`:231-259`) — see `artifact_plugin_provider_leg_disabled_only`. This
 /// port creates the sessionless artifact shape (upstream's
 /// "Standalone report" case, `:154-163`), so the session-linked
 /// `sessionID` echo is not asserted. Header-level `/view` assertions
@@ -751,27 +751,35 @@ fn artifact_local_store_lifecycle() {
     assert_contains(&body, "\"ArtifactNotFoundError\"", "artifact get deleted tag");
 }
 
-/// C: plugin-backed artifacts — `artifact.test.ts:29-118,195-218`
-/// writes a custom plugin (`ctx.experimental.artifact.transform`),
-/// waits `pluginsLoaded`, expects local + plugin `s3` providers, then
-/// creates/reads/lists with `provider:"s3"`.
-/// Update (round 17b): the disabled leg below passes against the
-/// existing binary — with no config the list is 403 `ForbiddenError`
-/// (`artifact.test.ts:106-108`); the enabled built-in `local` store now
-/// has its own active port (`artifact_local_store_lifecycle` above).
-/// Kept ignored for the plugin leg alone: the standalone binary has no
-/// JS plugin runtime (`serveRoutes`/`pluginsLoaded`,
-/// `ctx.experimental.artifact.transform`), so `artifact_providers`
-/// echoes `local` only and a `provider:"s3"` create answers 404
-/// `ProviderNotFoundError{providerID:"s3"}` (verified). Upstream passes
-/// this file under shim v11, which executes the plugin inside the JS
-/// test process and intercepts the artifact routes — a harness-side
-/// capability, not a Rust route surface. Fix: a JS plugin provider
-/// registry feeding `artifact_providers` / `artifact_create` in
+/// Disabled-leg slice of the C-class plugin-backed artifacts port —
+/// `artifact.test.ts:29-118,195-218` (writes a custom plugin,
+/// `ctx.experimental.artifact.transform`, waits `pluginsLoaded`,
+/// expects local + plugin `s3` providers, then creates/reads/lists
+/// with `provider:"s3"`), disabled-location expectation at
+/// `artifact.test.ts:106-108`.
+/// Covered HERE (only): the disabled local store gate — with no
+/// artifacts config the harness-spawned server has artifacts disabled,
+/// so `GET /api/experimental/artifacts` answers 403 `ForbiddenError`
+/// via `artifacts_gate_dir` (`src/routes_misc.rs:9624`, reached from
+/// `artifact_list`). The enabled built-in `local` store has its own
+/// active port (`artifact_local_store_lifecycle` above), and the
+/// providers-endpoint 403 leg is in
+/// `artifact_disabled_list_and_providers_403` above.
+/// NOT covered here: the plugin-`s3` leg (`serveRoutes`/
+/// `pluginsLoaded`, `ctx.experimental.artifact.transform`,
+/// `provider:"s3"` create/read/list) remains untested in this Rust
+/// suite — the standalone binary has no JS plugin runtime, so
+/// `artifact_providers` echoes `local` only and a `provider:"s3"`
+/// create answers 404 `ProviderNotFoundError{providerID:"s3"}`
+/// (verified). Upstream `artifact.test.ts` covers that leg via shim
+/// v11, which executes the plugin inside the JS test process and
+/// intercepts the artifact routes — a harness-side capability, not a
+/// Rust route surface. Fix (still pending, tracked in
+/// `docs/r20-pending.md` row #8): a JS plugin provider registry
+/// feeding `artifact_providers` / `artifact_create` in
 /// `src/routes_misc.rs`.
 #[test]
-#[ignore = "C: JS plugin artifact provider (serveRoutes/pluginsLoaded, ctx.experimental.artifact.transform s3); disabled leg 403 passes, local store active port exists, plugin s3 leg structural (upstream green via shim v11)"]
-fn artifact_plugin_provider_leg_ignored() {
+fn artifact_plugin_provider_leg_disabled_only() {
     let server = start_server();
     let (status, body) = http_request("GET", server.port, "/api/experimental/artifacts", None);
     assert_eq!(

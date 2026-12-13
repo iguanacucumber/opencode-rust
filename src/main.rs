@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod catalog;
+mod cli_client;
 mod config;
 mod events;
 mod location_tracker;
@@ -1467,6 +1468,11 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
         if let Err(e) = events::validate_event_type_values(vals) {
             return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e))).into_response();
         }
+        // Upstream schema parity: values outside the 102 literals +
+        // `rpc.*` fail Effect query decode with 400 before subscribing.
+        if let Err(e) = events::validate_subscribe_event_types(vals) {
+            return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e))).into_response();
+        }
     }
     let stream_id = events::stream_id();
     s.bus.register_stream(&stream_id);
@@ -1487,6 +1493,9 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                 main = rx.recv() => {
                     match main {
                         Ok(v) => {
+                            // Upstream `isOpenCodeEvent` gate: non-public
+                            // bus types are dropped before delivery.
+                            if !events::is_public_event(&v) { continue; }
                             if !events::event_matches_filter(&v, types.as_deref()) { continue; }
                             return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, types, guard)));
                         }
@@ -1501,6 +1510,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                             // parking store_rx branch — emulate with long pending recv via main loop:
                             match rx.recv().await {
                                 Ok(v) => {
+                                    if !events::is_public_event(&v) { continue; }
                                     if !events::event_matches_filter(&v, types.as_deref()) { continue; }
                                     return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, types, guard)));
                                 }
@@ -1513,7 +1523,21 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
         }
     });
     let stream = futures_util::stream::once(async move { Ok(seed_ev) }).chain(rest);
-    Sse::new(stream).keep_alive(KeepAlive::new()).into_response()
+    // Upstream handler (`handlers/event.ts`): `: heartbeat` comment every
+    // 15s, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`,
+    // `X-Content-Type-Options: nosniff` (axum defaults only `no-cache`
+    // and an empty `: ` comment).
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("heartbeat"))
+        .into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    headers.insert("x-accel-buffering", axum::http::HeaderValue::from_static("no"));
+    headers.insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
+    resp
 }
 
 async fn fallback_html() -> Html<&'static str> {
@@ -2008,6 +2032,11 @@ async fn cors_and_site_middleware(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let cli_args: Vec<String> = std::env::args().collect();
+    if cli_client::is_client_mode(&cli_args) {
+        let code = cli_client::run(&cli_args).await;
+        std::process::exit(code);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();

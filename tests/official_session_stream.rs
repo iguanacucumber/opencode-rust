@@ -710,3 +710,79 @@ fn prompt_stream_error_flushes_partial_assistant() {
     assert_eq!(assistant["content"][0]["type"], "text");
     assert_eq!(assistant["content"][0]["text"], "Partial");
 }
+
+/// Malformed tool arguments at a `tool_calls` finish (H1): the config
+/// provider emits the raw call, `Done`, then its validation `Err`. The
+/// session must settle the call as `tool.input-json` — not abort the turn
+/// as `provider.transport` — never execute it, feed the error back on the
+/// next request, and complete.
+#[test]
+fn prompt_malformed_tool_args_at_tool_calls_settles_input_json() {
+    let malformed_response = vec![
+        data(json!({"choices": [{"index": 0, "delta": {"content": "Writing "}}]})),
+        data(json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "call_bad", "type": "function",
+             "function": {"name": "write", "arguments": "{\"filePath\":\"bad.txt\",\"content\":oops}"}}
+        ]}}]})),
+        data(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})),
+        data(json!({"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}})),
+        done(),
+    ];
+    let mock = start_mock_provider(vec![malformed_response, stop_response("Recovered")]);
+    let server = start_server(&mock.base_url);
+    let session_id = create_session(&server);
+
+    let (status, body) = post_prompt(&server, &session_id, "write it");
+    assert_eq!(status, 200, "prompt body: {body}");
+
+    let messages = wait_for_messages(&server, &session_id, "malformed tool_calls recovery", |messages| {
+        assistant_messages(messages).iter().any(|m| m["finish"] == "stop")
+    });
+    let assistants = assistant_messages(&messages);
+    assert_eq!(assistants.len(), 2, "input-json step + recovery step: {messages:#?}");
+
+    let first = assistants[0];
+    assert_eq!(first["finish"], "tool-calls");
+    assert_eq!(first["rawFinish"], "tool_calls");
+    assert!(first.get("error").is_none(), "settled step carries no step error: {first:#?}");
+    let tool = &first["content"]
+        .as_array()
+        .expect("content")
+        .iter()
+        .find(|part| part["type"] == "tool")
+        .expect("settled tool part");
+    assert_eq!(tool["id"], "call_bad");
+    assert_eq!(tool["name"], "write");
+    assert_eq!(tool["state"]["status"], "error");
+    assert_eq!(tool["state"]["error"]["type"], "tool.input-json");
+    assert!(
+        tool["state"]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("could not be parsed as JSON"),
+        "{tool:#?}"
+    );
+    assert_eq!(tool["state"]["input"], json!({}));
+    assert!(
+        !server.directory.join("bad.txt").exists(),
+        "malformed tool arguments must never execute"
+    );
+
+    let second_assistant = assistants[1];
+    assert_eq!(second_assistant["finish"], "stop");
+    assert_eq!(second_assistant["content"][0]["text"], "Recovered");
+
+    // The tool error is fed back on the next provider request.
+    let second = mock.request_body(1);
+    let request_messages = second["messages"].as_array().expect("request messages");
+    let tool_messages: Vec<&Value> = request_messages.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(tool_messages.len(), 1, "one result for the settled call: {request_messages:#?}");
+    assert_eq!(tool_messages[0]["tool_call_id"], "call_bad");
+    assert!(
+        tool_messages[0]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("could not be parsed as JSON"),
+        "tool error reached the next request: {tool_messages:#?}"
+    );
+}

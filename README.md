@@ -6,7 +6,7 @@ Not affiliated with Anomaly / OpenCode.
 
 ## Status
 
-The V2 surface is registered end to end (**212/212** spec operations across 171 paths), the ported official suites are green (**252/252** active tests, 14 pending; three round-19 auth regressions and five session-stream tests added), and the upstream A/B/C runners were re-verified green on 2026-12-13 (**44/44**, **42/42**, **23/23**). Behavioral fidelity is narrower than route registration — see [Limitations](#limitations).
+The V2 surface is registered end to end (**212/212** spec operations across 171 paths), the ported official suites are green (**266/266** active tests, 12 pending; three round-19 auth regressions and five session-stream tests added), and the upstream A/B/C runners were re-verified green on 2026-12-13 (**44/44**, **42/42**, **23/23**). Behavioral fidelity is narrower than route registration — see [Limitations](#limitations).
 
 ## Quick start
 
@@ -63,7 +63,7 @@ Subsystems not listed here (config/agents/skills, events/SSE, filesystem, VCS/wo
 | Check | Result | Evidence |
 |---|---|---|
 | Spec route registration | **212/212** ops (0 missing) | `docs/route-coverage.md` |
-| Ported official suites | **252/252** active pass, 0 fail, **14 pending** | `tests/official_*.rs`; 244 + 3 round-19 auth tests + 5 session-stream tests (`official_session_stream.rs`: split/parallel tool calls, length continuation, content-filter, interrupt, stream error) (CI block recomputes next run) |
+| Ported official suites | **266/266** active pass, 0 fail, **12 pending** | `tests/official_*.rs`; **266 active** incl. 3 round-19 auth tests + 5 session-stream tests (`official_session_stream.rs`: split/parallel tool calls, length continuation, content-filter, interrupt, stream error) added in round 19 (CI block recomputes next run) |
 | Upstream A runner | **44/44** pass (19 files) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
 | Upstream B runner | **42/42** pass (13 files) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
 | Upstream C-partial runner | **23/23** pass (9 files, 23 cases) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
@@ -77,18 +77,19 @@ The C **23/23** is a runner ledger of 23 passing cases across 9 files, not the s
 
 ## Performance
 
-Release build, one Linux x86_64 machine (AMD Ryzen 7 7840HS), warm disk catalog cache, single run:
+Release build, one Linux x86_64 machine (AMD Ryzen 7 7840HS), warm disk catalog cache. Startup/latency are the round-19 release bench (2026-12-13, `docs/PERF.md` Round 19-6, single run); steady idle RSS is current as of the catalog streaming-parse fix (2026-12-13, `docs/PERF.md` "Round 19 catalog memory fix", 415 models, flat over 24 s):
 
 | Metric | Value |
 |---|---:|
-| Startup (spawn → first `/api/info` 200) | **57.3 ms** |
-| `/api/model` | **0.77 ms** avg, 0.99 ms p95 (n=100 sequential) |
-| `/api/info` | 0.56 ms avg (n=100) |
-| Idle RSS at ready + 0.2 s | **26.2 MiB** (26,848 KiB) — pre-refresh |
-| Steady idle RSS after catalog refresh | **~108 MiB** (110,976 KiB) |
-| Binary | 10,026,488 B, release + fat LTO + stripped |
+| Startup (spawn → first `/api/info` 200) | **~57 ms** (57.3 ms in the round-19 bench; the streaming parse may change this slightly — not re-benched, no new figure claimed) |
+| `/api/model` | **0.77 ms** avg, 0.99 ms p95 (n=100 sequential, round-19 bench) |
+| `/api/info` | 0.56 ms avg (n=100, round-19 bench) |
+| Idle RSS at ready + 0.2 s | **26.2 MiB** (26,848 KiB) — pre-refresh startup-phase sample (round-19 bench), not steady state |
+| Steady idle RSS after catalog refresh | **32.7 MiB** (32,732 KiB) release; **44.4 MiB** (44,388 KiB) debug — post streaming-parse, 415 models (2026-12-13, `docs/PERF.md` Round 19 catalog memory fix) |
+| Historical steady idle RSS (pre-fix, superseded) | ~108–109 MiB release (110,976 KiB in the Round 19-6 follow-up probe; 109.3 MiB "before" in the memory-fix table) — historical only, do not quote as current |
+| Binary | 10,026,488 B, release + fat LTO + stripped (round-19 bench) |
 
-Caveats: sequential loopback `curl` including per-request curl process spawn; the machine was under parallel-agent load; RSS is instantaneous `ps` resident set, not peak or leak-tested. **26 MiB is the startup-phase sample taken before the background catalog refresh lands — do not quote it as steady idle RSS.** Reproduce with `scripts/bench-release.sh`; methodology and raw runs are in `docs/PERF.md`.
+Caveats: sequential loopback `curl` including per-request curl process spawn; the machine was under parallel-agent load; RSS is instantaneous `ps` resident set, not peak or leak-tested. **26.2 MiB is the startup-phase sample taken before the background catalog refresh lands — do not quote it as steady idle RSS, and do not quote the pre-fix ~108 MiB figure as current steady state.** Reproduce with `scripts/bench-release.sh`; methodology and raw runs are in `docs/PERF.md`.
 
 ## Official test suite pass rate
 
@@ -120,11 +121,11 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-13. Suites port upstr
 - **No JS plugin runtime.** Plugin routes and config shapes exist, but no plugin package is executed: `ctx.experimental.artifact.transform`/S3 providers, `Plugin.define` hooks, plugin tools, and `ctx.rpc.register` are absent. Plugin-backed artifact ports, the RPC-registry ports, and upstream `provider`/`rpc-handler-errors`/`browser-tunnel` remain structural.
 - **workerd deferred.** No `src/workerd.rs`, Durable-Object storage, or replacement service graph. The machine-link `WebSocketPair` port is still ignored.
 - **Iroh deferred.** No `iroh` dependency, endpoint lifecycle, Ed25519 home identity, Noise XX, Frames, Link hello/refusal, or machine driver. `MachineStore` is invite/ticket bookkeeping only; do not claim machine-Iroh parity.
-- **29 upstream C files are NOT-RUN.** They need in-process TS/`createRoutes` graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh, native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host. `scripts/official-full.sh` lists the per-file reason; this is separate from the 14 pending ported Rust tests.
+- **29 upstream C files are NOT-RUN.** They need in-process TS/`createRoutes` graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh, native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host. `scripts/official-full.sh` lists the per-file reason; this is separate from the 12 pending ported Rust tests.
 - **14 structural pending ported tests:** 7 in `official_events` (Effect/EventFeed/SSE internals and live-provider generate/video/voice), 4 in `official_experimental` (artifact plugin, Iroh, space-store, workerd machine link), 3 in `official_mcp` (plugin RPC registry).
 - **Subsystem fidelity gaps:** persistent PTY has no live process behind `PersistentPtyHub` and no resize ioctl; machine routes still use a static duplicate store; space has no upstream DB/offline layer; automation has no background scheduler; artifact has only the local provider; config providers are OpenAI-compatible chat only. Sync tools and rusqlite calls still block the async prompt loop.
-- **Key-gated provider paths.** Live Go/OpenRouter smokes and live `generate_text` are manual and never CI. Voice is workspace-entitlement blocked (`docs/r17-voice.md`); the video lifecycle needs a fake provider (`docs/r17-video.md`). The 252-test figure is hermetic and excludes these.
-- **Benchmark scope.** Single machine, single sequential run, warm catalog cache. See [Performance](#performance) caveats and `docs/PERF.md`.
+- **Key-gated provider paths.** Live Go/OpenRouter smokes and live `generate_text` are manual and never CI. Voice is workspace-entitlement blocked (`docs/r17-voice.md`); the video lifecycle needs a fake provider (`docs/r17-video.md`). The 266-test figure is hermetic and excludes these.
+- **Benchmark scope.** Single machine, single sequential run, warm catalog cache. Current steady idle RSS is 32.7 MiB release / 44.4 MiB debug post streaming-parse (415 models, 2026-12-13, `docs/PERF.md` Round 19 catalog memory fix); startup ~57 ms is the round-19 bench (Round 19-6) and may change slightly with the streaming parse (not re-benched). Pre-refresh and pre-fix RSS figures are historical only. See [Performance](#performance) caveats and `docs/PERF.md`.
 
 ## License
 

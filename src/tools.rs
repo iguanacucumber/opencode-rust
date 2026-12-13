@@ -994,7 +994,10 @@ fn grep_fallback(root: &Path, pat: &str, include: Option<&str>, case_sensitive: 
                     let haystack = if case_sensitive { line.to_string() } else { line.to_lowercase() };
                     if haystack.contains(&needle) {
                         out.push(format!("{}:{}:{}", p.display(), i + 1, line));
-                        if out.len() >= limit {
+                        // Stop at limit + 1 so `format_grep_output` can
+                        // detect total > limit and append the truncation
+                        // notice (CI fallback path has no `rg` output).
+                        if out.len() > limit {
                             return false;
                         }
                     }
@@ -1668,6 +1671,205 @@ fn run_websearch(query: &str, count: usize) -> String {
             }
         }
     }
+}
+
+/// Managed-policy permission request for one local tool call, mirroring
+/// upstream `ManagedPolicy.ToolRequest` (`packages/core/src/managed-policy.ts:45-50`):
+/// `action` is the permission action the tool asserts under, `resources` are
+/// the strings that action is checked against, and `save` is what an
+/// "always" reply would persist for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPermissionRequest {
+    pub action: String,
+    pub resources: Vec<String>,
+    pub save: Vec<String>,
+}
+
+/// Permission action a Rust tool name asserts under. Upstream renames two
+/// tools here: its shell tool is `shell` (Rust calls it `bash`), and its
+/// write/edit/patch leaves all assert `edit` (`tool/plugin/write.ts:50`,
+/// `edit.ts:297`, `file-write.ts:74`). Rust `list` is a directory read, so
+/// it asserts `read` like upstream's read tool on a directory. Every other
+/// tool asserts under its own name (`grep.ts:105`, `glob.ts:69`,
+/// `webfetch.ts:150`, `websearch.ts:59` all use `action: name`), and
+/// unknown tools keep their name so a deny can still match them.
+pub fn tool_permission_action(name: &str) -> &str {
+    match name {
+        "bash" | "shell" => "shell",
+        "write" | "edit" => "edit",
+        "list" => "read",
+        other => other,
+    }
+}
+
+/// Upstream `Permission.site` (`packages/core/src/permission.ts:145-149`):
+/// what "Allow always" saves for a web URL — its origin, with and without a
+/// path. A URL with credentials or whitespace in its site, or with `*`/`?`
+/// wildcards anywhere, gets no fixed origin: it saves only itself (or
+/// nothing, when it contains a wildcard).
+fn permission_site(url: &str) -> Vec<String> {
+    let lower = url.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("https://") {
+        Some(8)
+    } else if lower.starts_with("http://") {
+        Some(7)
+    } else {
+        None
+    };
+    if let Some(scheme_len) = scheme_len {
+        let rest = &url[scheme_len..];
+        let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+        let host = &rest[..end];
+        if !host.is_empty() && !host.contains('@') && !host.chars().any(|c: char| c.is_whitespace() || c == '*') {
+            let origin = &url[..scheme_len + end];
+            return vec![origin.to_string(), format!("{origin}/*")];
+        }
+    }
+    if url.contains('*') || url.contains('?') {
+        Vec::new()
+    } else {
+        vec![url.to_string()]
+    }
+}
+
+/// Derive the [`ToolPermissionRequest`] for a tool call without executing
+/// it. Resources follow each upstream leaf's `permission.assert` input:
+/// file tools assert their target resource (save: the same resource,
+/// upstream's per-machine `always()` pattern approximated by the resource
+/// itself), grep/glob assert the pattern (save `*`), webfetch asserts the
+/// URL without its fragment (save `Permission.site(url)`), websearch
+/// asserts the query (save `*`), and shell asserts the whole command
+/// string (upstream asserts the scanner's per-subcommand resources; Rust
+/// has no portable shell scanner, so the full command is the resource and
+/// the save candidate). A call whose resource argument is missing or
+/// empty derives no resources, so managed policy cannot match it — the
+/// tool itself then reports the missing argument, exactly as before.
+pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPermissionRequest {
+    let action = tool_permission_action(name).to_string();
+    let file_resource = |given: &str| resource_name(cwd, &resolve(cwd, given), given);
+    let (resources, save): (Vec<String>, Vec<String>) = match name {
+        "read" => match file_path_arg(args) {
+            Some(given) => {
+                let resource = file_resource(given);
+                (vec![resource.clone()], vec!["*".to_string()])
+            }
+            None => (Vec::new(), Vec::new()),
+        },
+        "write" | "edit" => match file_path_arg(args) {
+            Some(given) => {
+                let resource = file_resource(given);
+                (vec![resource.clone()], vec![resource])
+            }
+            None => (Vec::new(), Vec::new()),
+        },
+        "bash" | "shell" => match shell_command_string(args) {
+            Some(command) => (vec![command.clone()], vec![command]),
+            None => (Vec::new(), Vec::new()),
+        },
+        "list" => {
+            let given = non_empty_str_arg(args, "path").unwrap_or(".");
+            let resource = file_resource(given);
+            (vec![resource], vec!["*".to_string()])
+        }
+        "grep" | "glob" => match non_empty_str_arg(args, "pattern") {
+            Some(pattern) => (vec![pattern.to_string()], vec!["*".to_string()]),
+            None => (Vec::new(), Vec::new()),
+        },
+        "webfetch" => match non_empty_str_arg(args, "url") {
+            Some(url_raw) => {
+                let url = url_raw.trim().split('#').next().unwrap_or_default().to_string();
+                let save = permission_site(&url);
+                if url.is_empty() {
+                    (Vec::new(), Vec::new())
+                } else {
+                    (vec![url], save)
+                }
+            }
+            None => (Vec::new(), Vec::new()),
+        },
+        "websearch" => match non_empty_str_arg(args, "query") {
+            Some(query) => (vec![query.trim().to_string()], vec!["*".to_string()]),
+            None => (Vec::new(), Vec::new()),
+        },
+        _ => (Vec::new(), Vec::new()),
+    };
+    ToolPermissionRequest { action, resources, save }
+}
+
+/// Outcome of managed-policy evaluation for one tool call, mirroring
+/// upstream `ManagedPolicy.toolPolicy` + `saveDenied`
+/// (`packages/core/src/managed-policy.ts:53-100`) as consumed by
+/// `Permission.evaluateInput` (`packages/core/src/permission.ts:248-294`):
+/// a `tool.use` deny decides `deny` first, an
+/// `experimental.tool.auto` deny downgrades the call to `ask` (never an
+/// automatic allow), and `save_denied` records whether
+/// `experimental.permission.save` denies persisting or replaying approvals
+/// for this request (resources and save candidates alike) — when set, no
+/// approval may be saved for the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolPolicyDecision {
+    Allow { save_denied: bool },
+    Deny { message: String, save_denied: bool },
+    Ask { save_denied: bool },
+}
+
+impl ToolPolicyDecision {
+    /// Whether `experimental.permission.save` denied this request; the
+    /// prompt loop matches the variants directly, tests read it here.
+    #[allow(dead_code)]
+    pub fn save_denied(&self) -> bool {
+        match self {
+            ToolPolicyDecision::Allow { save_denied }
+            | ToolPolicyDecision::Deny { save_denied, .. }
+            | ToolPolicyDecision::Ask { save_denied } => *save_denied,
+        }
+    }
+}
+
+/// Evaluate managed policy for `request` through `match_effect`, the
+/// `(action, resource) -> effect` lookup (`policy_match_effect` in
+/// practice). Resources are checked as `"{action}:{resource}"`, upstream's
+/// `toolPolicy`/`saveDenied` resource shape. The opaque-shell arm of
+/// upstream `toolPolicy` (a shell command the portable scanner could not
+/// analyze, needing approval when a broad `tool.use`/
+/// `experimental.tool.auto` deny exists) is not evaluated here: Rust has
+/// no shell scanner, so no request carries a scanner `reason`. Broad
+/// managed denies still match the whole-command shell resource directly.
+pub fn decide_tool_policy_with<F: Fn(&str, &str) -> Option<String>>(
+    request: &ToolPermissionRequest,
+    match_effect: F,
+) -> ToolPolicyDecision {
+    let managed = |policy: &str, resource: &str| match_effect(policy, &format!("{}:{}", request.action, resource));
+    let save_denied = request
+        .resources
+        .iter()
+        .chain(request.save.iter())
+        .any(|resource| managed("experimental.permission.save", resource).as_deref() == Some("deny"));
+    for resource in &request.resources {
+        if managed("tool.use", resource).as_deref() == Some("deny") {
+            return ToolPolicyDecision::Deny {
+                message: format!("Blocked by configuration policy: tool.use denies {}:{}", request.action, resource),
+                save_denied,
+            };
+        }
+    }
+    if request
+        .resources
+        .iter()
+        .any(|resource| managed("experimental.tool.auto", resource).as_deref() == Some("deny"))
+    {
+        return ToolPolicyDecision::Ask { save_denied };
+    }
+    ToolPolicyDecision::Allow { save_denied }
+}
+
+/// [`decide_tool_policy_with`] over the configuration documents for
+/// `directory` (earliest-loaded document wins, last matching rule inside
+/// it), via `crate::routes_misc::policy_match_effect`.
+pub fn decide_tool_policy(directory: &str, request: &ToolPermissionRequest) -> ToolPolicyDecision {
+    decide_tool_policy_with(request, |action, resource| {
+        crate::routes_misc::policy_match_effect(directory, action, resource)
+    })
 }
 
 pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
@@ -2494,6 +2696,177 @@ mod tests {
         }
         std::fs::write(&p, content).expect("write fixture");
         p
+    }
+
+    #[test]
+    fn tool_permission_request_maps_actions_and_resources_per_tool() {
+        let dir = temp_root("perm-request");
+        let req = |name: &str, args: Value| tool_permission_request(name, &args, &dir);
+        assert_eq!(
+            req("read", json!({"filePath": "a.txt"})),
+            ToolPermissionRequest {
+                action: "read".into(),
+                resources: vec!["a.txt".into()],
+                save: vec!["*".into()]
+            }
+        );
+        assert_eq!(
+            req("write", json!({"path": "src/b.txt", "content": "x"})),
+            ToolPermissionRequest {
+                action: "edit".into(),
+                resources: vec!["src/b.txt".into()],
+                save: vec!["src/b.txt".into()]
+            }
+        );
+        assert_eq!(req("edit", json!({"filePath": "c.txt"})).action, "edit");
+        assert_eq!(
+            req("bash", json!({"command": "rm -rf build"})),
+            ToolPermissionRequest {
+                action: "shell".into(),
+                resources: vec!["rm -rf build".into()],
+                save: vec!["rm -rf build".into()]
+            }
+        );
+        assert_eq!(req("shell", json!({"command": "ls"})).action, "shell");
+        assert_eq!(
+            req("list", json!({"path": "src"})),
+            ToolPermissionRequest {
+                action: "read".into(),
+                resources: vec!["src".into()],
+                save: vec!["*".into()]
+            }
+        );
+        assert_eq!(req("list", json!({})).resources, vec![".".to_string()]);
+        assert_eq!(
+            req("grep", json!({"pattern": "foo.*"})),
+            ToolPermissionRequest {
+                action: "grep".into(),
+                resources: vec!["foo.*".into()],
+                save: vec!["*".into()]
+            }
+        );
+        assert_eq!(req("glob", json!({"pattern": "**/*.rs"})).resources, vec!["**/*.rs".to_string()]);
+        assert_eq!(req("websearch", json!({"query": "rust fs"})).resources, vec!["rust fs".to_string()]);
+        assert!(req("read", json!({})).resources.is_empty());
+        assert!(req("bash", json!({})).resources.is_empty());
+        assert!(req("unknown-tool", json!({"x": 1})).resources.is_empty());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn tool_permission_request_webfetch_site_and_fragment() {
+        let dir = temp_root("perm-webfetch");
+        let req = tool_permission_request("webfetch", &json!({"url": "https://example.com/a/b?x=1#frag"}), &dir);
+        assert_eq!(req.action, "webfetch");
+        assert_eq!(req.resources, vec!["https://example.com/a/b?x=1".to_string()], "fragment stripped");
+        assert_eq!(
+            req.save,
+            vec!["https://example.com".to_string(), "https://example.com/*".to_string()]
+        );
+        let req = tool_permission_request("webfetch", &json!({"url": "https://user@example.com/a"}), &dir);
+        assert_eq!(req.save, vec!["https://user@example.com/a".to_string()]);
+        let req = tool_permission_request("webfetch", &json!({"url": "https://*.example.com/a"}), &dir);
+        assert!(req.save.is_empty(), "{req:?}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn tool_policy_decision_tool_use_deny_outranks_auto_deny_and_allow() {
+        let request = ToolPermissionRequest {
+            action: "shell".into(),
+            resources: vec!["rm -rf build".into()],
+            save: vec!["rm -rf build".into()],
+        };
+        let deny = |action: &str, resource: &str| match (action, resource) {
+            ("tool.use", "shell:rm -rf build") => Some("deny".to_string()),
+            ("experimental.tool.auto", "shell:rm -rf build") => Some("deny".to_string()),
+            _ => None,
+        };
+        match decide_tool_policy_with(&request, deny) {
+            ToolPolicyDecision::Deny { message, save_denied } => {
+                assert!(message.contains("Blocked by configuration policy"), "{message}");
+                assert!(message.contains("tool.use denies shell:rm -rf build"), "{message}");
+                assert!(!save_denied);
+            }
+            other => panic!("tool.use deny must win over auto deny: {other:?}"),
+        }
+        let auto_only = |action: &str, resource: &str| match (action, resource) {
+            ("experimental.tool.auto", "shell:rm -rf build") => Some("deny".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            decide_tool_policy_with(&request, auto_only),
+            ToolPolicyDecision::Ask { save_denied: false }
+        );
+        let allow = |_: &str, _: &str| Some("allow".to_string());
+        assert_eq!(
+            decide_tool_policy_with(&request, allow),
+            ToolPolicyDecision::Allow { save_denied: false }
+        );
+        assert_eq!(
+            decide_tool_policy_with(&request, |_: &str, _: &str| None),
+            ToolPolicyDecision::Allow { save_denied: false }
+        );
+    }
+
+    #[test]
+    fn tool_policy_decision_save_denied_via_resource_or_save_candidate() {
+        let request = ToolPermissionRequest {
+            action: "read".into(),
+            resources: vec!["a.txt".into()],
+            save: vec!["*".into()],
+        };
+        let by_save = |action: &str, resource: &str| match (action, resource) {
+            ("experimental.permission.save", "read:*") => Some("deny".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            decide_tool_policy_with(&request, by_save),
+            ToolPolicyDecision::Allow { save_denied: true }
+        );
+        let by_resource = |action: &str, resource: &str| match (action, resource) {
+            ("experimental.permission.save", "read:a.txt") => Some("deny".to_string()),
+            _ => None,
+        };
+        assert!(decide_tool_policy_with(&request, by_resource).save_denied());
+        let both = |action: &str, resource: &str| match (action, resource) {
+            ("experimental.permission.save", "read:*") | ("experimental.tool.auto", "read:a.txt") => Some("deny".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            decide_tool_policy_with(&request, both),
+            ToolPolicyDecision::Ask { save_denied: true }
+        );
+    }
+
+    #[test]
+    fn tool_policy_decision_from_directory_documents() {
+        let dir = temp_root("perm-dir");
+        write_fixture(
+            &dir,
+            "opencode.json",
+            r#"{"policies":[
+                {"action":"tool.use","resource":"edit:denied-xyz.txt","effect":"deny"},
+                {"action":"experimental.tool.auto","resource":"shell:needs-ask-xyz *","effect":"deny"},
+                {"action":"experimental.permission.save","resource":"read:*","effect":"deny"}
+            ]}"#,
+        );
+        let edit = tool_permission_request("write", &json!({"filePath": "denied-xyz.txt", "content": "x"}), &dir);
+        assert!(matches!(
+            decide_tool_policy(&dir.display().to_string(), &edit),
+            ToolPolicyDecision::Deny { .. }
+        ));
+        let shell = tool_permission_request("bash", &json!({"command": "needs-ask-xyz now"}), &dir);
+        assert_eq!(
+            decide_tool_policy(&dir.display().to_string(), &shell),
+            ToolPolicyDecision::Ask { save_denied: false }
+        );
+        let read = tool_permission_request("read", &json!({"filePath": "anything.txt"}), &dir);
+        assert_eq!(
+            decide_tool_policy(&dir.display().to_string(), &read),
+            ToolPolicyDecision::Allow { save_denied: true }
+        );
+        cleanup(&dir);
     }
 
     #[test]
