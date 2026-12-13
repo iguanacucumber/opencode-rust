@@ -442,20 +442,26 @@ fn mcp_list_empty_located_shape() {
 
 /// Upstream `plugin.list`: `GET /api/plugin` returns
 /// `Location.response(Array(Plugin.Info))` (protocol/src/groups/plugin.ts:10-13).
-/// Empty when no plugin is enabled. Rust: src/routes_misc.rs `list_plugins`
-/// stub. Non-empty plugin listing (and the plugin RPC registry behind
-/// rpc-handler-errors.test.ts) is pending; see ignored tests below.
+/// The builtin list always carries `opencode.browser` (r37:
+/// `{id, source:{type:"builtin"}, features:{server:true},
+/// state:{status:"active"}}`, internal.ts:270 + core/plugin.ts
+/// slotInfo default — see official_pty browser region). The
+/// plugin RPC registry behind rpc-handler-errors.test.ts remains
+/// pending; see ignored tests below.
 #[test]
-fn plugin_list_empty_located_shape() {
+fn plugin_list_contains_browser_builtin() {
     let server = start_server();
     let (status, body) = http_get(server.port, "/api/plugin");
     assert_eq!(status, 200, "GET /api/plugin body: {body}");
-    assert_contains(&body, "\"data\":[]", "plugin_list_empty_located_shape data");
-    assert_contains(&body, "\"location\"", "plugin_list_empty_located_shape location");
+    assert_contains(&body, "\"id\":\"opencode.browser\"", "plugin_list browser id");
+    assert_contains(&body, "\"source\":{\"type\":\"builtin\"}", "plugin_list browser source");
+    assert_contains(&body, "\"features\":{\"server\":true}", "plugin_list browser features");
+    assert_contains(&body, "\"state\":{\"status\":\"active\"}", "plugin_list browser state");
+    assert_contains(&body, "\"location\"", "plugin_list location");
     assert_contains(
         &body,
         &server.directory.display().to_string(),
-        "plugin_list_empty_located_shape location.directory value",
+        "plugin_list_contains_browser_builtin location.directory value",
     );
 }
 
@@ -464,8 +470,8 @@ fn plugin_list_empty_located_shape() {
 // Spec (`plugin.list|gui|check|update`):
 // * `plugin.list` GET /api/plugin -> 200 located
 //   `{location:{directory}, data:Plugin.Info[]}`. Already pinned above
-//   (`plugin_list_empty_located_shape`): located `{data:[]}` matches the
-//   spec empty case.
+//   (`plugin_list_contains_browser_builtin`): the builtin entry
+//   (r37) replaces the former empty-list stub case.
 // * `plugin.gui` GET /api/plugin/gui -> 200 located
 //   `{location, data:Plugin.GuiBundle}`, where GuiBundle requires
 //   `code`/`revision`/`options`; query `id` (Plugin.ID) is required and

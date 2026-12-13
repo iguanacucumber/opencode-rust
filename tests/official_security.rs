@@ -43,6 +43,10 @@ struct Server {
     port: u16,
     directory: PathBuf,
     db_path: PathBuf,
+    /// Server stdout+stderr capture file, only for
+    /// `start_server_with_log_capture` spawns (all others keep
+    /// `Stdio::null()` and this is `None`).
+    log_path: Option<PathBuf>,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -52,6 +56,9 @@ impl Drop for Server {
         let _ = self.child.wait();
         for suffix in ["", "-wal", "-shm"] {
             let path = PathBuf::from(format!("{}{}", self.db_path.display(), suffix));
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(path) = &self.log_path {
             let _ = std::fs::remove_file(path);
         }
         let _ = std::fs::remove_dir_all(&self.directory);
@@ -76,12 +83,26 @@ fn start_server_with_env(password: &str) -> Server {
     start_server_inner(Some(password))
 }
 
+/// Spawn variant that captures the child's stdout+stderr into a temp
+/// log file (readable via `Server::captured_log`) instead of nulling
+/// them, for defect log-redaction legs. Tracing writes synchronously,
+/// so anything logged handling a request is in the file by the time
+/// that request's response is received.
+fn start_server_with_log_capture() -> Server {
+    start_server_inner_opts(None, true)
+}
+
 fn start_server_inner(password: Option<&str>) -> Server {
+    start_server_inner_opts(password, false)
+}
+
+fn start_server_inner_opts(password: Option<&str>, capture_log: bool) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-security-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory for security server");
     let db_path = std::env::temp_dir().join(format!("opencode-rust-security-{suffix}.db"));
+    let log_path = capture_log.then(|| std::env::temp_dir().join(format!("opencode-rust-security-{suffix}.log")));
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
     command
@@ -89,9 +110,14 @@ fn start_server_inner(password: Option<&str>) -> Server {
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdin(Stdio::null());
+    if let Some(path) = &log_path {
+        let file = std::fs::File::create(path).expect("create server log capture file");
+        let cloned = file.try_clone().expect("clone server log capture file");
+        command.stdout(Stdio::from(file)).stderr(Stdio::from(cloned));
+    } else {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
     match password {
         Some(password) => {
             command.env("OPENCODE_RUST_PASSWORD", password);
@@ -107,6 +133,7 @@ fn start_server_inner(password: Option<&str>) -> Server {
         port: PORT,
         directory,
         db_path,
+        log_path,
         _serial: serial,
     };
     server.wait_until_ready(password.is_some());
@@ -138,6 +165,16 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Current captured stdout+stderr (empty for non-capturing spawns).
+    /// Reads through the path while the child runs; safe on Linux
+    /// because the child writes via the inherited fd.
+    fn captured_log(&self) -> String {
+        self.log_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -288,6 +325,19 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
 
 fn assert_contains(body: &str, needle: &str, context: &str) {
     assert!(body.contains(needle), "{context}: expected {needle:?} in body: {body}");
+}
+
+/// Upstream defect `ref` shape (`defect-response.test.ts:62,79`):
+/// `err_` + exactly 8 lowercase hex digits (`/^err_[0-9a-f]{8}$/`).
+fn assert_err_ref_shape(body: &str, context: &str) {
+    let reference = extract_string_field(body, "ref");
+    let hex = reference
+        .strip_prefix("err_")
+        .unwrap_or_else(|| panic!("{context}: ref must start with err_, got {reference:?} in body: {body}"));
+    assert!(
+        hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "{context}: ref must match ^err_[0-9a-f]{{8}}$, got {reference:?} in body: {body}"
+    );
 }
 
 fn get(port: u16, path: &str) -> Resp {
@@ -1032,6 +1082,14 @@ fn defect_500_unknown_error_shape() {
     assert_contains(&resp.body, "\"_tag\":\"UnknownError\"", "defect _tag");
     assert_contains(&resp.body, "\"ref\":\"err_", "defect ref prefix");
     assert_contains(&resp.body, "\"message\":\"", "defect message");
+    // r37-2: strict upstream ref shape (was prefix-only) + bare defect
+    // body (no `data` envelope), mirroring legs 1/2's `toEqual` bodies.
+    assert_err_ref_shape(&resp.body, "defect");
+    assert!(
+        !resp.body.contains("\"data\":"),
+        "defect body must be bare, no data envelope: {}",
+        resp.body
+    );
 
     // Server survives the defect and keeps serving valid writes.
     let ok = post(server.port, "/api/experimental/fs/write?path=ok.txt", "hello");
@@ -1063,6 +1121,152 @@ fn unknown_api_route_404() {
         "unknown /api route must not serve the SPA fallback, got: {}",
         &resp.body.chars().take(120).collect::<String>()
     );
+}
+
+// --- defect-response wire legs completion (r37-2; docs/r37-defect-legs.md) ---
+//
+// Upstream `defect-response.test.ts` boots in-process with
+// `Database.Service` access (`:25`) and seeds per-connection state
+// (`PRAGMA max_page_count = 1` `:55`, `CREATE TEMP TABLE session_v2`
+// `:72/:94`) on the server's own SQLite connection — none of that
+// crosses to a spawned black-box server (PRAGMA/TEMP are
+// per-connection; see r27-defect §2 and r37 doc). The legs below are
+// the wire-observable remainder: request-decoding failures answer the
+// upstream 400 `InvalidRequestError{kind:"Payload"}` shape
+// (`schema-error.test.ts:50-52` contract, same decode class), and
+// credential query values never reach the captured server log or the
+// defect body on the upstream leg-3 shaped requests.
+
+/// Malformed JSON / typed-wrong payloads on POST routes are 400
+/// `InvalidRequestError` with `kind:"Payload"` (upstream
+/// `schema-error.test.ts:50-52` decode half; the generate route is
+/// upstream's verbatim subject there, prompt/session-create are the
+/// defect-file routes). No defect 500, no plain-text extractor body,
+/// and the server keeps serving valid requests afterwards.
+#[test]
+fn defect_malformed_json_post_routes_400_payload_shape() {
+    let server = start_server();
+    let port = server.port;
+    let session = create_session(port);
+
+    let cases: Vec<(String, &str, &str)> = vec![
+        ("/api/experimental/generate".to_string(), "{bad", "generate malformed JSON"),
+        (
+            "/api/experimental/generate".to_string(),
+            "{\"prompt\":1}",
+            "generate typed-wrong prompt (schema-error.test.ts:50-52 verbatim)",
+        ),
+        (format!("/api/session/{session}/prompt"), "{bad", "prompt malformed JSON"),
+        ("/api/session".to_string(), "{bad", "session create malformed JSON"),
+    ];
+    for (path, body, label) in cases {
+        let resp = post(port, &path, body);
+        assert_eq!(resp.status, 400, "{label}: expected 400, body: {}", resp.body);
+        assert_contains(&resp.body, "\"_tag\":\"InvalidRequestError\"", label);
+        assert_contains(&resp.body, "\"kind\":\"Payload\"", label);
+        assert!(
+            !resp.body.contains("Failed to parse the request body as JSON"),
+            "{label}: must not leak the plain-text extractor rejection: {}",
+            resp.body
+        );
+    }
+
+    // Server survives every decoding failure (valid prompt still works;
+    // resume:false keeps it inert under the harness).
+    let ok = post(
+        port,
+        &format!("/api/session/{session}/prompt"),
+        "{\"text\":\"hi\",\"resume\":false}",
+    );
+    assert_eq!(ok.status, 200, "valid prompt after malformed bodies: {}", ok.body);
+    let info = get(port, "/api/info");
+    assert_eq!(info.status, 200, "server must survive decoding failures: {}", info.body);
+}
+
+/// Upstream leg 3 (`defect-response.test.ts:86-105`): credential query
+/// values (`ticket=1.secret`, `auth_token=...`) on a defecting session
+/// request must not reach the log. Black-box honest remainder: the
+/// TEMP-shadow 500 cannot be induced here (per-connection), so this
+/// fires the same shaped requests on healthy + defecting routes and
+/// asserts the secret values appear in neither the defect body nor
+/// the captured server log. The positive assertion (a `request
+/// failed` line whose route reads `ticket=REDACTED&auth_token=REDACTED`)
+/// is NOT reachable black-box: only the panic / bare-empty-500 paths
+/// log a route at all (mapped 500s do not), and neither is inducible
+/// over the wire — the redaction function itself is pinned in-crate
+/// (`defect_middleware_tests::redacted_route_scrubs_credential_query_values`).
+/// See docs/r37-defect-legs.md.
+#[test]
+fn defect_query_secrets_absent_from_body_and_captured_log() {
+    let server = start_server_with_log_capture();
+    let port = server.port;
+    let session = create_session(port);
+    let ticket = "1.secret";
+    let auth_token = "b3BlbmNvZGU6c2VjcmV0";
+    let secret_query = format!("ticket={ticket}&auth_token={auth_token}");
+    std::fs::create_dir(server.directory.join("defect-target")).expect("create fs-write target dir");
+
+    // Healthy leg-3-shaped read: 200 (upstream 500 needs the TEMP shadow).
+    let read = get(port, &format!("/api/session/{session}?{secret_query}"));
+    assert_eq!(read.status, 200, "session read with secret query body: {}", read.body);
+    assert!(!read.body.contains(ticket), "read body must not echo ticket: {}", read.body);
+    assert!(!read.body.contains(auth_token), "read body must not echo auth_token: {}", read.body);
+
+    // Defecting route carrying the same query: upstream leg-1/2 shape,
+    // and neither secret value in the body.
+    let defect = post(
+        port,
+        &format!("/api/experimental/fs/write?path=defect-target&{secret_query}"),
+        "hello",
+    );
+    assert_eq!(defect.status, 500, "defect write body: {}", defect.body);
+    assert_contains(&defect.body, "\"_tag\":\"UnknownError\"", "defect _tag");
+    assert_err_ref_shape(&defect.body, "defect");
+    assert!(!defect.body.contains(ticket), "defect body must not echo ticket: {}", defect.body);
+    assert!(
+        !defect.body.contains(auth_token),
+        "defect body must not echo auth_token: {}",
+        defect.body
+    );
+
+    // Raw-target shape (semicolon form from the r32-6 raw legs,
+    // ticket-flavoured): on a no-password server the segment reaches
+    // routing as the sessionID itself (`{id};ticket=1.secret` is one
+    // path segment) -> 404 SessionNotFoundError echoing that id to
+    // the caller. The body echo is caller-visible routing, not a
+    // log; the log absence asserts below are the leg-3 claim.
+    let raw = raw_socket_request(port, "GET", &format!("/api/session/{session};ticket={ticket}"), "");
+    assert_eq!(raw.status, 404, "semicolon ticket target body: {}", raw.body);
+    assert_contains(&raw.body, "\"_tag\":\"SessionNotFoundError\"", "semicolon ticket _tag");
+
+    // Capture must be live before absence means anything: the startup
+    // line is logged before the listener serves readiness. Poll
+    // briefly for it, then assert both secret values are absent from
+    // everything captured (stdout+stderr).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut log = server.captured_log();
+    while !log.contains("opencode-rust listening") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+        log = server.captured_log();
+    }
+    assert!(
+        log.contains("opencode-rust listening"),
+        "log capture must contain the startup line before absence asserts, got: {log}"
+    );
+    assert!(!log.contains(ticket), "captured log must not contain ticket value: {log}");
+    assert!(!log.contains(auth_token), "captured log must not contain auth_token value: {log}");
+    assert!(
+        !log.contains(&format!("ticket={ticket}")),
+        "captured log must not contain the ticket pair: {log}"
+    );
+    assert!(
+        !log.contains(&format!("auth_token={auth_token}")),
+        "captured log must not contain the auth_token pair: {log}"
+    );
+
+    // Server still healthy after the defect + rejected target.
+    let info = get(port, "/api/info");
+    assert_eq!(info.status, 200, "server must survive defect/redacted legs: {}", info.body);
 }
 
 // --- handler-policy parity completion (r27-4) ---

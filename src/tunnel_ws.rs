@@ -15,8 +15,10 @@
 //!   TCP yet). [`machine_link_ws`] runs the Noise `Link` responder
 //!   below; the pure text responders ([`browser_tunnel_respond`] /
 //!   [`machine_link_respond`]) remain as test-pinned stub rules, no
-//!   longer on the browser-tunnel socket path. There is no plugin
-//!   RPC behind the browser socket yet.
+//!   longer on the browser-tunnel socket path. The browser plugin
+//!   RPC behind the socket is the Rust-alone `tunnel.*` surface in
+//!   `routes_misc::rpc_call` (ticket registration, grants, legacy
+//!   relays); the JS plugin host itself is not run.
 //! - Browser-tunnel ticket gating is pre-upgrade and route-owned:
 //!   `browser_tunnel` in `routes_misc.rs` classifies the
 //!   `x-opencode-browser-ticket` header with [`browser_tunnel_gate`]
@@ -26,11 +28,12 @@
 //!   base64url tickets, 30s TTL (`DEFAULT_TTL`, `:14`), full-match-
 //!   or-keep binding check, delete-on-success). Minting is
 //!   `pub(crate)` only ([`mint_browser_ticket`] for direct tickets,
-//!   [`register_attachment`] for parked attachments) — without the
-//!   browser plugin host there is still no RPC caller and no HTTP
-//!   mint route (upstream has none either), so black-box callers
-//!   still only ever see refusals (`401` no ticket/no credentials,
-//!   `403` handler-side / consume-miss, mirroring
+//!   [`register_attachment`] for parked attachments); the HTTP
+//!   caller is the `experimental.browser` `tunnel.ticket` RPC in
+//!   `routes_misc::rpc_call` (no HTTP mint route, upstream has none
+//!   either), so black-box callers still only ever see refusals
+//!   (`401` no ticket/no credentials, `403` handler-side /
+//!   consume-miss, mirroring
 //!   `handlers/experimental/browser-tunnel.ts:166-193`). A consumed
 //!   ticket whose binding matches a registered attachment
 //!   ([`BrowserAttachmentRegistry`], parked by session+connection)
@@ -508,13 +511,60 @@ pub(crate) struct MuxCloseSignal {
 /// (`stream`, `:30`), and disposal. Parking is by
 /// session+connection key; a new registration for the same pair
 /// replaces this one (see [`BrowserAttachmentRegistry::register`]).
+/// One legacy `tunnel.open` TCP connection (`tunnel.ts:15-197`):
+/// split halves behind async locks so concurrent RPC read/write
+/// calls do not fight over one `std` guard held across `await`.
+pub(crate) struct LegacyTunnel {
+    read_half: tokio::sync::Mutex<tokio::net::tcp::OwnedReadHalf>,
+    write_half: tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>,
+    write_ended: AtomicBool,
+}
+
 pub(crate) struct BrowserAttachment {
     binding: BrowserTicketBinding,
+    /// Snapshot of `experimental.browser_stream_tunnel` at
+    /// registration (`connection.ts:277-292` snaps `streamEnabled`
+    /// + policy per attachment). Gates ticket/grant and selects
+    /// legacy policy-checked vs plain connects.
+    stream_enabled: bool,
+    /// Egress grants (`egress-policy.ts:110-119,195-219`): normalized
+    /// host -> granted ports for this attachment only.
+    grants: Mutex<HashMap<String, HashSet<u16>>>,
+    /// Legacy tunnels by id; `None` is a claimed slot still
+    /// connecting (`tunnel-machine.ts:9-14`, cap 64).
+    tunnels: Mutex<HashMap<String, Option<Arc<LegacyTunnel>>>>,
     close_tx: watch::Sender<Option<MuxCloseSignal>>,
     current_mux: Mutex<Option<u64>>,
     next_mux_token: AtomicU64,
     attached_emitted: AtomicBool,
     registry: Mutex<Option<Weak<BrowserAttachmentRegistry>>>,
+    /// Published browser state (`state` RPC, `rpc.ts:758`;
+    /// upstream machine `browserState`, `machine.ts:44,301,465-473`):
+    /// starts `{tabs:[],focusedTabID:null}` at attach, replaced
+    /// wholesale by each accepted `state` publish for this
+    /// attachment. Stored here and replayed to no one else —
+    /// upstream reads it only server-side (`selectConnection`,
+    /// `machine.ts:667`); a replacement attachment starts empty.
+    browser_state: Mutex<Value>,
+    /// Parked server->plugin commands by requestID (upstream
+    /// machine `pending` map, `machine.ts:45,344-359`): stored by
+    /// `request.started`, fetched via the `command` RPC
+    /// (`selectPendingCommand`, `machine.ts:623-635` — a peek, the
+    /// entry survives until `result` settles it).
+    pending_commands: Mutex<HashMap<String, Value>>,
+    /// Settled outcomes by requestID (`result` RPC, `rpc.ts:760`):
+    /// upstream settles the in-process tool Deferred
+    /// (`connection.ts:201-210`); with no tool host the outcome is
+    /// parked here so correlation stays observable in-crate.
+    settled_results: Mutex<HashMap<String, Value>>,
+    /// Parked `attach` RPC outcome (`closed`/`replaced`,
+    /// `rpc.ts:753-755`): first resolution wins, mirroring the
+    /// one-shot `closed` Deferred (`connection.ts:24,176-179`).
+    attach_outcome_tx: watch::Sender<Option<&'static str>>,
+    /// Kept-alive receiver: `watch::send` drops the value when
+    /// no receiver exists, so one lives on the attachment and
+    /// `wait_attach_closed` clones it.
+    attach_outcome_rx: Mutex<watch::Receiver<Option<&'static str>>>,
 }
 
 impl std::fmt::Debug for BrowserAttachment {
@@ -528,15 +578,123 @@ impl std::fmt::Debug for BrowserAttachment {
 
 impl BrowserAttachment {
     #[allow(dead_code)] // constructed by the registry register path
-    fn new(binding: BrowserTicketBinding) -> Self {
+    fn new(binding: BrowserTicketBinding, stream_enabled: bool) -> Self {
         let (close_tx, _) = watch::channel(None);
+        let (attach_outcome_tx, attach_outcome_rx) = watch::channel(None);
         Self {
             binding,
+            stream_enabled,
+            grants: Mutex::new(HashMap::new()),
+            tunnels: Mutex::new(HashMap::new()),
             close_tx,
             current_mux: Mutex::new(None),
             next_mux_token: AtomicU64::new(0),
             attached_emitted: AtomicBool::new(false),
             registry: Mutex::new(None),
+            browser_state: Mutex::new(json!({"tabs": [], "focusedTabID": null})),
+            pending_commands: Mutex::new(HashMap::new()),
+            settled_results: Mutex::new(HashMap::new()),
+            attach_outcome_tx,
+            attach_outcome_rx: Mutex::new(attach_outcome_rx),
+        }
+    }
+
+    /// Cap on parked commands per attachment (bounded queue; the
+    /// legacy-tunnel cap is 64, `tunnel-machine.ts:6`).
+    const MAX_PENDING_COMMANDS: usize = 64;
+
+    /// Current published browser state (see field docs).
+    #[allow(dead_code)] // read side is in-crate/test only (no wire GET upstream)
+    #[must_use]
+    pub(crate) fn browser_state(&self) -> Value {
+        self.browser_state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replace the published browser state (`state.updated`,
+    /// `machine.ts:465-473`): caller validated it upstream-shaped.
+    pub(crate) fn set_browser_state(&self, state: Value) {
+        *self.browser_state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+
+    /// Park a command for `request_id` (`request.started`,
+    /// `machine.ts:344-359`). `false` when the bounded queue is
+    /// full or the requestID is already pending (upstream ignores
+    /// a duplicate start, `machine.ts:345`).
+    pub(crate) fn park_command(&self, request_id: &str, command: Value) -> bool {
+        let mut pending = self.pending_commands.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() >= Self::MAX_PENDING_COMMANDS || pending.contains_key(request_id) {
+            return false;
+        }
+        pending.insert(request_id.to_owned(), command);
+        true
+    }
+
+    /// The parked command for `request_id`, if any — a peek
+    /// (`selectPendingCommand`); settling removes it.
+    #[must_use]
+    pub(crate) fn pending_command(&self, request_id: &str) -> Option<Value> {
+        self.pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(request_id)
+            .cloned()
+    }
+
+    /// Settle `request_id` with `outcome` (`request.settled`,
+    /// `machine.ts:361-374,475-513`): drops the pending command
+    /// and parks the outcome. `false` when nothing was pending
+    /// (upstream no-ops the settle but the RPC still succeeds).
+    pub(crate) fn settle_command(&self, request_id: &str, outcome: Value) -> bool {
+        let was_pending = self
+            .pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id)
+            .is_some();
+        self.settled_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id.to_owned(), outcome);
+        was_pending
+    }
+
+    /// The parked settled outcome for `request_id`, if any.
+    #[allow(dead_code)] // read side is in-crate/test only (upstream settles a Deferred)
+    #[must_use]
+    pub(crate) fn settled_result(&self, request_id: &str) -> Option<Value> {
+        self.settled_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(request_id)
+            .cloned()
+    }
+
+    /// Resolve the parked `attach` RPC: first outcome wins
+    /// (`closed` on detach, `replaced` on supersession).
+    pub(crate) fn resolve_attach(&self, outcome: &'static str) {
+        let already = self.attach_outcome_tx.borrow().is_some();
+        if !already {
+            let _ = self.attach_outcome_tx.send(Some(outcome));
+        }
+    }
+
+    /// Parked `attach` outcome so far, if resolved.
+    #[must_use]
+    pub(crate) fn attach_outcome(&self) -> Option<&'static str> {
+        *self.attach_outcome_tx.borrow()
+    }
+
+    /// Wait for the parked `attach` RPC to resolve (`closed` /
+    /// `replaced`; a dropped sender collapses to `closed`).
+    pub(crate) async fn wait_attach_closed(&self) -> &'static str {
+        let mut rx = self.attach_outcome_rx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        loop {
+            if let Some(outcome) = *rx.borrow() {
+                return outcome;
+            }
+            if rx.changed().await.is_err() {
+                return "closed";
+            }
         }
     }
 
@@ -545,6 +703,171 @@ impl BrowserAttachment {
     #[must_use]
     pub(crate) fn binding(&self) -> &BrowserTicketBinding {
         &self.binding
+    }
+
+    /// Snapshotted stream-tunnel enablement for this attachment.
+    #[must_use]
+    pub(crate) fn stream_enabled(&self) -> bool {
+        self.stream_enabled
+    }
+
+    /// Grant this attachment egress to `host:port` (+ `extra_ports`),
+    /// mirroring `EgressPolicy.makePolicy().grant`
+    /// (`egress-policy.ts:195-219`): metadata hosts/addresses and
+    /// protected ports are refused with upstream's exact messages.
+    /// Legacy connects honour grants (see
+    /// [`Self::open_legacy_tunnel`]); the WS mux path evaluates its
+    /// pre-grant policy snapshot (documented remaining work).
+    pub(crate) fn grant(&self, host: &str, port: u16, extra_ports: &[u16]) -> Result<(), String> {
+        let normalized = normalize_egress_host(host);
+        if normalized.is_empty() || is_metadata_host(&normalized) {
+            return Err(format!("Cannot grant reserved metadata host: {host}"));
+        }
+        if let Some(literal) = parse_ip_literal(&normalized) {
+            let cls = classify_ip(literal);
+            if matches!(cls, EgressAddressClass::Metadata | EgressAddressClass::Reserved) {
+                return Err(format!("Cannot grant reserved address: {host}"));
+            }
+        }
+        for candidate in std::iter::once(port).chain(extra_ports.iter().copied()) {
+            if candidate == 0 {
+                return Err(format!("Invalid port in grant: {candidate}"));
+            }
+            if is_reserved_port(candidate) {
+                return Err(format!("Cannot grant protected management port {candidate}."));
+            }
+        }
+        let mut grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = grants.entry(normalized).or_default();
+        entry.insert(port);
+        entry.extend(extra_ports.iter().copied());
+        Ok(())
+    }
+
+    fn grants_snapshot(&self) -> HashMap<String, HashSet<u16>> {
+        self.grants.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether `host:port` is granted to this attachment.
+    #[allow(dead_code)] // exercised by tests / grant RPC path
+    #[must_use]
+    pub(crate) fn is_granted(&self, host: &str, port: u16) -> bool {
+        grants_allow(&self.grants_snapshot(), host, port)
+    }
+
+    /// Open a legacy tunnel (`tunnel.ts:31-113`): plain TCP when the
+    /// stream tunnel is disabled (pre-PR behaviour, `:36-78`),
+    /// policy-checked egress (grants honoured) when enabled.
+    /// Returns the opaque tunnel id (`crypto.randomUUID()` upstream).
+    pub(crate) async fn open_legacy_tunnel(&self, host: &str, port: u16) -> Result<String, String> {
+        /// `MAX_TUNNELS` (`tunnel-machine.ts:6`).
+        const MAX_LEGACY_TUNNELS: usize = 64;
+        let id = random_tunnel_id();
+        {
+            let mut tunnels = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+            if tunnels.len() >= MAX_LEGACY_TUNNELS {
+                return Err(format!("Browser attachment has reached its {MAX_LEGACY_TUNNELS}-connection limit."));
+            }
+            tunnels.insert(id.clone(), None);
+        }
+        let connected = if self.stream_enabled {
+            egress_connect_with_grants(host, port, &self.grants_snapshot())
+                .await
+                .map_err(|error| error.to_string())
+        } else {
+            match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port))).await {
+                Ok(Ok(stream)) => Ok(stream),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("Browser tunnel target connection timed out.".to_owned()),
+            }
+        };
+        let tcp = match connected {
+            Ok(tcp) => tcp,
+            Err(message) => {
+                self.tunnels.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                return Err(message);
+            }
+        };
+        let (read_half, write_half) = tcp.into_split();
+        let tunnel = Arc::new(LegacyTunnel {
+            read_half: tokio::sync::Mutex::new(read_half),
+            write_half: tokio::sync::Mutex::new(write_half),
+            write_ended: AtomicBool::new(false),
+        });
+        self.tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), Some(tunnel));
+        Ok(id)
+    }
+
+    fn legacy_tunnel(&self, tunnel_id: &str) -> Option<Arc<LegacyTunnel>> {
+        self.tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tunnel_id)
+            .and_then(Clone::clone)
+    }
+
+    /// One legacy read of up to 64 KiB (`TUNNEL_CHUNK_BYTES`,
+    /// `rpc.ts:70`; `tunnel.ts:114-153`): `(bytes, eof)`. EOF evicts
+    /// the tunnel; unknown/closed ids fail `closed or unknown`.
+    pub(crate) async fn read_legacy_tunnel(&self, tunnel_id: &str) -> Result<(Vec<u8>, bool), String> {
+        let Some(tunnel) = self.legacy_tunnel(tunnel_id) else {
+            return Err("Browser tunnel is closed or unknown.".to_owned());
+        };
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut half = tunnel.read_half.lock().await;
+        match half.read(&mut buf).await {
+            Ok(0) => {
+                self.close_legacy_tunnel(tunnel_id);
+                Ok((Vec::new(), true))
+            }
+            Ok(n) => {
+                buf.truncate(n);
+                Ok((buf, false))
+            }
+            Err(error) => {
+                self.close_legacy_tunnel(tunnel_id);
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// One legacy write (`tunnel.ts:154-191`); `end` half-closes
+    /// after the bytes. Unknown/ended tunnels fail `not writable`.
+    pub(crate) async fn write_legacy_tunnel(&self, tunnel_id: &str, data: &[u8], end: bool) -> Result<(), String> {
+        let Some(tunnel) = self.legacy_tunnel(tunnel_id) else {
+            return Err("Browser tunnel is not writable.".to_owned());
+        };
+        if tunnel.write_ended.load(Ordering::SeqCst) {
+            return Err("Browser tunnel is not writable.".to_owned());
+        }
+        let mut half = tunnel.write_half.lock().await;
+        if let Err(error) = half.write_all(data).await {
+            drop(half);
+            self.close_legacy_tunnel(tunnel_id);
+            return Err(error.to_string());
+        }
+        if end {
+            if let Err(error) = half.shutdown().await {
+                drop(half);
+                self.close_legacy_tunnel(tunnel_id);
+                return Err(error.to_string());
+            }
+            tunnel.write_ended.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Close a legacy tunnel (`tunnel.ts:192`): idempotent, unknown
+    /// ids are a no-op success upstream.
+    pub(crate) fn close_legacy_tunnel(&self, tunnel_id: &str) {
+        self.tunnels.lock().unwrap_or_else(|e| e.into_inner()).remove(tunnel_id);
+    }
+
+    fn dispose_legacy_tunnels(&self) {
+        self.tunnels.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     #[allow(dead_code)] // register path
@@ -646,6 +969,19 @@ fn browser_registry_key(session_id: &str, connection_id: &str) -> String {
 pub(crate) struct BrowserAttachmentRegistry {
     store: Arc<BrowserTicketStore>,
     inner: Mutex<HashMap<String, Arc<BrowserAttachment>>>,
+    /// Commands parked before any attachment registered for the
+    /// `(session, connection)` pair, by requestID. Upstream a
+    /// `request.started` with no attached connection settles
+    /// disconnected-before-dispatch (`machine.ts:177-187`); with
+    /// no in-process tool host the Rust-alone parking queue holds
+    /// them until the pair attaches, then the `routes_misc`
+    /// wrapper drains + emits their `command` controls.
+    parked_commands: Mutex<HashMap<String, HashMap<String, Value>>>,
+    /// Monotonic per-(session,connection) generation allocator
+    /// (`BrowserMachine.selectNextAttempt`, `machine.ts:601-603`):
+    /// never reset by unregister, so a re-registration can never
+    /// reuse a revoked attachment's generation.
+    last_generation: Mutex<HashMap<String, u64>>,
 }
 
 impl BrowserAttachmentRegistry {
@@ -655,6 +991,8 @@ impl BrowserAttachmentRegistry {
         Self {
             store,
             inner: Mutex::new(HashMap::new()),
+            parked_commands: Mutex::new(HashMap::new()),
+            last_generation: Mutex::new(HashMap::new()),
         }
     }
 
@@ -684,12 +1022,18 @@ impl BrowserAttachmentRegistry {
     /// (`connection.ts:168-173`, `stream-mux.ts:687-703`). Revoke
     /// runs before the new mint so a same-generation
     /// re-registration cannot revoke its own fresh ticket.
-    #[allow(dead_code)] // called via register_attachment (future RPC caller in bin)
+    #[allow(dead_code)] // called via register_attachment (direct-mint/test seam)
     pub(crate) fn register(self: &Arc<Self>, binding: BrowserTicketBinding) -> Option<String> {
+        self.register_with_options(binding, true)
+    }
+
+    /// Like [`Self::register`], snapshotting `stream_enabled`
+    /// (`connection.ts:277-292`) onto the parked attachment.
+    pub(crate) fn register_with_options(self: &Arc<Self>, binding: BrowserTicketBinding, stream_enabled: bool) -> Option<String> {
         let (Some(session_id), Some(connection_id)) = (binding.session_id.clone(), binding.connection_id.clone()) else {
             return None;
         };
-        let attachment = Arc::new(BrowserAttachment::new(binding.clone()));
+        let attachment = Arc::new(BrowserAttachment::new(binding.clone(), stream_enabled));
         attachment.set_registry(self);
         let prior = {
             let mut guard = self.lock();
@@ -699,11 +1043,90 @@ impl BrowserAttachmentRegistry {
             if let (Some(session), Some(connection)) = (prior.binding.session_id.as_deref(), prior.binding.connection_id.as_deref()) {
                 self.store.revoke_attachment(session, connection, prior.binding.generation);
             }
+            prior.dispose_legacy_tunnels();
+            prior.resolve_attach("replaced");
             if let Some(token) = prior.current_mux_token() {
                 prior.signal_close(token, CLOSE_ATTACHMENT_REPLACED, "replaced");
             }
         }
         self.store.mint(binding)
+    }
+
+    /// Park an attachment for the `attach` RPC (`connection.ts:268-327`):
+    /// like [`Self::register_with_options`] but **no ticket is
+    /// minted** (upstream `tunnel.ticket` mints per live
+    /// attachment; `attach` only registers + parks), and
+    /// replacement is **per session** — upstream keeps one live
+    /// attachment per session (`machine.ts:236-269`: a new
+    /// `attach.started` closes the prior attempt `replaced`
+    /// whatever its connectionID), so every parked attachment
+    /// for `binding.session_id` is superseded: tickets revoked,
+    /// legacy tunnels disposed, live mux closed `4002
+    /// "replaced"`, parked `attach` resolved `"replaced"`, and
+    /// that pair's pre-attachment command queue dropped.
+    /// `None` only for an unbound binding (no session/connection).
+    pub(crate) fn park_attachment(self: &Arc<Self>, binding: BrowserTicketBinding, stream_enabled: bool) -> Option<Arc<BrowserAttachment>> {
+        let (session_id, connection_id) = (binding.session_id.clone()?, binding.connection_id.clone()?);
+        let attachment = Arc::new(BrowserAttachment::new(binding, stream_enabled));
+        attachment.set_registry(self);
+        let priors: Vec<Arc<BrowserAttachment>> = {
+            let mut guard = self.lock();
+            let priors: Vec<Arc<BrowserAttachment>> = guard
+                .values()
+                .filter(|existing| existing.binding.session_id.as_deref() == Some(session_id.as_str()))
+                .cloned()
+                .collect();
+            for prior in &priors {
+                if let Some(connection) = prior.binding.connection_id.as_deref() {
+                    guard.remove(&browser_registry_key(&session_id, connection));
+                }
+            }
+            guard.insert(browser_registry_key(&session_id, &connection_id), Arc::clone(&attachment));
+            priors
+        };
+        for prior in priors {
+            if let (Some(session), Some(connection)) = (prior.binding.session_id.as_deref(), prior.binding.connection_id.as_deref()) {
+                self.store.revoke_attachment(session, connection, prior.binding.generation);
+                self.parked_commands
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&browser_registry_key(session, connection));
+            }
+            prior.dispose_legacy_tunnels();
+            prior.resolve_attach("replaced");
+            if let Some(token) = prior.current_mux_token() {
+                prior.signal_close(token, CLOSE_ATTACHMENT_REPLACED, "replaced");
+            }
+        }
+        Some(attachment)
+    }
+
+    /// Park `command` for `(session, connection)` **before** any
+    /// attachment registered there (see field docs). `false`
+    /// when the bounded per-pair queue is full.
+    pub(crate) fn park_command(&self, session_id: &str, connection_id: &str, request_id: &str, command: Value) -> bool {
+        const MAX_PARKED_PER_PAIR: usize = 64;
+        let mut queue = self.parked_commands.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = queue.entry(browser_registry_key(session_id, connection_id)).or_default();
+        if entry.len() >= MAX_PARKED_PER_PAIR {
+            return false;
+        }
+        entry.insert(request_id.to_owned(), command);
+        true
+    }
+
+    /// Drain the pre-attachment queue for `(session, connection)`
+    /// (sorted by requestID for deterministic delivery).
+    pub(crate) fn drain_parked_commands(&self, session_id: &str, connection_id: &str) -> Vec<(String, Value)> {
+        let drained = self
+            .parked_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&browser_registry_key(session_id, connection_id))
+            .unwrap_or_default();
+        let mut drained: Vec<(String, Value)> = drained.into_iter().collect();
+        drained.sort_by(|a, b| a.0.cmp(&b.0));
+        drained
     }
 
     /// Drop the attachment for `(session, connection, generation)`
@@ -725,6 +1148,9 @@ impl BrowserAttachmentRegistry {
             return;
         };
         self.store.revoke_attachment(session_id, connection_id, generation);
+        attachment.dispose_legacy_tunnels();
+        attachment.resolve_attach("closed");
+        self.parked_commands.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         if let Some(token) = attachment.current_mux_token() {
             attachment.signal_close(token, CLOSE_ATTACHMENT_CLOSED, "closed");
         }
@@ -739,6 +1165,25 @@ impl BrowserAttachmentRegistry {
         let (session_id, connection_id) = (binding.session_id.as_deref()?, binding.connection_id.as_deref()?);
         let attachment = self.lock().get(&browser_registry_key(session_id, connection_id))?.clone();
         (attachment.binding.generation == binding.generation).then_some(attachment)
+    }
+
+    /// The live parked attachment for `(session, connection)` at
+    /// any generation (`liveAttachment`, `connection.ts:249-263`):
+    /// the RPC grant/legacy lookup. `None` is the upstream
+    /// no-attachment `unavailable` case.
+    #[must_use]
+    pub(crate) fn lookup(&self, session_id: &str, connection_id: &str) -> Option<Arc<BrowserAttachment>> {
+        self.lock().get(&browser_registry_key(session_id, connection_id)).cloned()
+    }
+
+    /// Next monotonic generation for `(session, connection)`
+    /// (upstream attempt allocation, `machine.ts:601-603`).
+    #[must_use]
+    pub(crate) fn next_generation(&self, session_id: &str, connection_id: &str) -> u64 {
+        let mut generations = self.last_generation.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = generations.entry(browser_registry_key(session_id, connection_id)).or_insert(0);
+        *entry += 1;
+        *entry
     }
 
     /// A mux session on `attachment` ended (see
@@ -765,6 +1210,7 @@ impl BrowserAttachmentRegistry {
         if removed.is_some() {
             self.store
                 .revoke_attachment(session_id, connection_id, attachment.binding.generation);
+            attachment.resolve_attach("closed");
         }
     }
 
@@ -804,6 +1250,27 @@ pub(crate) fn browser_attachment_registry() -> Arc<BrowserAttachmentRegistry> {
 #[must_use]
 pub(crate) fn register_attachment(binding: BrowserTicketBinding) -> Option<String> {
     browser_attachment_registry().register(binding)
+}
+
+/// Park an attachment snapshotting `stream_enabled` and mint its
+/// first ticket (the `tunnel.ticket` RPC caller).
+#[must_use]
+pub(crate) fn register_attachment_with_options(binding: BrowserTicketBinding, stream_enabled: bool) -> Option<String> {
+    browser_attachment_registry().register_with_options(binding, stream_enabled)
+}
+
+/// The live parked attachment for `(session, connection)`, if any
+/// (upstream `liveAttachment` for grant/legacy RPCs).
+#[must_use]
+pub(crate) fn attachment_for_session_connection(session_id: &str, connection_id: &str) -> Option<Arc<BrowserAttachment>> {
+    browser_attachment_registry().lookup(session_id, connection_id)
+}
+
+/// Next monotonic generation for `(session, connection)` in the
+/// process-wide registry (RPC ticket allocation).
+#[must_use]
+pub(crate) fn next_browser_generation(session_id: &str, connection_id: &str) -> u64 {
+    browser_attachment_registry().next_generation(session_id, connection_id)
 }
 
 /// Drop a parked attachment and revoke its tickets (see
@@ -1169,6 +1636,110 @@ async fn egress_connect(host: &str, port: u16) -> Result<TcpStream, EgressConnec
     Err(EgressConnectError::Connect(
         last_error.unwrap_or_else(|| "Browser tunnel target connection timed out.".to_owned()),
     ))
+}
+
+fn grants_allow(grants: &HashMap<String, HashSet<u16>>, host: &str, port: u16) -> bool {
+    grants.get(&normalize_egress_host(host)).is_some_and(|ports| ports.contains(&port))
+}
+
+/// [`egress_connect`] plus attachment grants: a policy denial whose
+/// reason is exactly the loopback/private authorization refusal
+/// (`egress-policy.ts:161-185`, `isGranted` at `:161,178`) falls
+/// back to verified-IP dialling when the attachment granted
+/// `host:port`. Metadata/reserved/mixed-class denials never fall
+/// back. Used by legacy tunnels only; the WS mux session keeps its
+/// pre-grant evaluation (remaining wiring).
+async fn egress_connect_with_grants(
+    host: &str,
+    port: u16,
+    grants: &HashMap<String, HashSet<u16>>,
+) -> Result<TcpStream, EgressConnectError> {
+    match egress_connect(host, port).await {
+        Ok(stream) => Ok(stream),
+        Err(EgressConnectError::Denied(reason)) if grants_allow(grants, host, port) && reason.ends_with("is not authorized.") => {
+            let denied = EgressConnectError::Denied(reason);
+            if is_reserved_port(port) {
+                return Err(denied);
+            }
+            let normalized = normalize_egress_host(host);
+            if is_reserved_localhost_domain(&normalized) {
+                // `.localhost` grants still require direct loopback
+                // resolution (`egress-policy.ts:145-151`, before grants).
+                let resolved: Vec<IpAddr> = match parse_ip_literal(&normalized) {
+                    Some(literal) => vec![literal],
+                    None => match tokio::net::lookup_host((normalized.as_str(), port)).await {
+                        Ok(iter) => iter.map(|addr| addr.ip()).collect(),
+                        Err(_) => return Err(denied),
+                    },
+                };
+                if resolved.is_empty() || !resolved.iter().all(|ip| is_direct_loopback(*ip)) {
+                    return Err(denied);
+                }
+            }
+            let resolved: Vec<IpAddr> = match parse_ip_literal(&normalized) {
+                Some(literal) => vec![literal],
+                None => match tokio::net::lookup_host((normalized.as_str(), port)).await {
+                    Ok(iter) => iter.map(|addr| addr.ip()).collect(),
+                    Err(_) => return Err(EgressConnectError::Connect(format!("Could not resolve target host: {normalized}"))),
+                },
+            };
+            let mut last_error: Option<String> = None;
+            for address in resolved {
+                if !matches!(classify_ip(address), EgressAddressClass::Loopback | EgressAddressClass::Private) {
+                    return Err(EgressConnectError::Denied(
+                        "Target blocked by egress policy: reserved target address.".to_owned(),
+                    ));
+                }
+                let target = SocketAddr::new(address, port);
+                match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)).await {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(error)) => last_error = Some(error.to_string()),
+                    Err(_) => last_error = Some("Browser tunnel target connection timed out.".to_owned()),
+                }
+            }
+            Err(EgressConnectError::Connect(
+                last_error.unwrap_or_else(|| "Browser tunnel target connection timed out.".to_owned()),
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Random UUIDv4-shaped legacy tunnel id (`crypto.randomUUID()`,
+/// `tunnel.ts:34`).
+fn random_tunnel_id() -> String {
+    let mut buf = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut buf))
+        .is_ok();
+    if !filled {
+        let ticket = random_browser_ticket();
+        let bytes = ticket.as_bytes();
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = bytes[i % bytes.len()];
+        }
+    }
+    buf[6] = (buf[6] & 0x0f) | 0x40;
+    buf[8] = (buf[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        buf[0],
+        buf[1],
+        buf[2],
+        buf[3],
+        buf[4],
+        buf[5],
+        buf[6],
+        buf[7],
+        buf[8],
+        buf[9],
+        buf[10],
+        buf[11],
+        buf[12],
+        buf[13],
+        buf[14],
+        buf[15]
+    )
 }
 
 /// Upstream RESET reasons are the error message sliced to 200
@@ -3674,6 +4245,186 @@ mod tests {
             None,
             "unregister revokes the minted ticket"
         );
+    }
+
+    #[tokio::test]
+    async fn tunnel_attachment_park_state_command_result_correlation() {
+        let registry = Arc::new(BrowserAttachmentRegistry::new(Arc::new(BrowserTicketStore::new())));
+        // Command parked before any attachment exists (bounded
+        // pre-attachment queue), delivered at registration.
+        let command = json!({"action": {"type": "tabs.list"}, "files": []});
+        assert!(registry.park_command("ses_park", "conn_park", "req-early", command.clone()));
+        let attachment = registry
+            .park_attachment(attachment_binding("ses_park", "conn_park", 1), true)
+            .expect("park attachment");
+        assert!(attachment.attach_outcome().is_none(), "attach parks unresolved");
+        let drained = registry.drain_parked_commands("ses_park", "conn_park");
+        assert_eq!(drained, vec![("req-early".to_owned(), command.clone())]);
+        assert!(
+            registry.drain_parked_commands("ses_park", "conn_park").is_empty(),
+            "queue drained once"
+        );
+        assert!(attachment.park_command(&drained[0].0, drained[0].1.clone()));
+        assert_eq!(attachment.pending_command("req-early"), Some(command), "command fetchable (peek)");
+        assert_eq!(
+            attachment.pending_command("req-early"),
+            Some(json!({"action": {"type": "tabs.list"}, "files": []}))
+        );
+
+        // State publish stored on the attachment.
+        let state = json!({"tabs": [{"id": "tab_1"}], "focusedTabID": "tab_1"});
+        attachment.set_browser_state(state.clone());
+        assert_eq!(attachment.browser_state(), state);
+
+        // Result correlates: pending drops, outcome parked.
+        let outcome = json!({"type": "success", "result": {"value": {"tabs": []}, "files": []}});
+        assert!(attachment.settle_command("req-early", outcome.clone()));
+        assert_eq!(attachment.pending_command("req-early"), None);
+        assert_eq!(attachment.settled_result("req-early"), Some(outcome));
+        assert!(!attachment.settle_command("req-unknown", json!({"type": "failure", "code": "x", "message": "y"})));
+
+        // Attach parking resolves exactly once (first outcome wins).
+        attachment.resolve_attach("replaced");
+        assert_eq!(attachment.wait_attach_closed().await, "replaced");
+        attachment.resolve_attach("closed");
+        assert_eq!(attachment.attach_outcome(), Some("replaced"));
+
+        // Per-session replacement: a new connection for the same
+        // session supersedes the prior attachment entirely.
+        let first = registry
+            .park_attachment(attachment_binding("ses_replace", "conn_a", 1), true)
+            .expect("park first");
+        let first_ticket = registry.ticket_store().mint(first.binding().clone()).expect("mint first");
+        let second = registry
+            .park_attachment(attachment_binding("ses_replace", "conn_b", 1), true)
+            .expect("park replacement");
+        assert_eq!(first.attach_outcome(), Some("replaced"));
+        assert!(registry.lookup("ses_replace", "conn_a").is_none());
+        assert!(Arc::ptr_eq(
+            &registry.lookup("ses_replace", "conn_b").expect("second live"),
+            &second
+        ));
+        assert_eq!(
+            registry
+                .ticket_store()
+                .consume(&first_ticket, &attachment_consume("ses_replace", "conn_a")),
+            None,
+            "replacement revokes the prior attachment's tickets"
+        );
+    }
+
+    #[test]
+    fn tunnel_rpc_registry_lookup_generation_and_stream_snapshot() {
+        let registry = Arc::new(BrowserAttachmentRegistry::new(Arc::new(BrowserTicketStore::new())));
+        assert!(registry.lookup("ses_rpc_lookup", "conn_rpc_lookup").is_none());
+        let generation = registry.next_generation("ses_rpc_lookup", "conn_rpc_lookup");
+        let generation2 = registry.next_generation("ses_rpc_lookup", "conn_rpc_lookup");
+        assert_eq!((generation, generation2), (1, 2), "monotonic per-(session,connection) generations");
+        let binding = attachment_binding("ses_rpc_lookup", "conn_rpc_lookup", generation2);
+        let ticket = registry.register_with_options(binding.clone(), false).expect("register mints");
+        let live = registry
+            .lookup("ses_rpc_lookup", "conn_rpc_lookup")
+            .expect("live attachment by session+connection");
+        assert!(!live.stream_enabled(), "stream_enabled snapshot=false");
+        assert!(registry.lookup_for_binding(&binding).is_some());
+        assert!(
+            registry
+                .ticket_store()
+                .consume(&ticket, &attachment_consume("ses_rpc_lookup", "conn_rpc_lookup"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn tunnel_attachment_grant_validation_and_allowlist() {
+        let registry = Arc::new(BrowserAttachmentRegistry::new(Arc::new(BrowserTicketStore::new())));
+        registry.register_with_options(attachment_binding("ses_grant", "conn_grant", 1), true);
+        let attachment = registry.lookup("ses_grant", "conn_grant").expect("attachment");
+        attachment
+            .grant("Dev.Example.COM.", 5173, &[5174])
+            .expect("grant stores normalized host+ports");
+        assert!(attachment.is_granted("dev.example.com", 5173));
+        assert!(attachment.is_granted("dev.example.com", 5174));
+        assert!(!attachment.is_granted("dev.example.com", 9999));
+        assert_eq!(
+            attachment.grant("metadata.google.internal", 80, &[]).unwrap_err(),
+            "Cannot grant reserved metadata host: metadata.google.internal"
+        );
+        assert_eq!(
+            attachment.grant("169.254.169.254", 80, &[]).unwrap_err(),
+            "Cannot grant reserved address: 169.254.169.254"
+        );
+        assert_eq!(
+            attachment.grant("127.0.0.1", 22, &[]).unwrap_err(),
+            "Cannot grant protected management port 22."
+        );
+        assert!(!attachment.is_granted("127.0.0.1", 22), "refused grants store nothing");
+    }
+
+    /// Local TCP echo target for legacy-tunnel unit tests.
+    async fn spawn_legacy_echo() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("echo listener");
+        let port = listener.local_addr().expect("echo addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn tunnel_legacy_open_read_write_close_roundtrip_and_policy() {
+        let echo_port = spawn_legacy_echo().await;
+        let registry = Arc::new(BrowserAttachmentRegistry::new(Arc::new(BrowserTicketStore::new())));
+        registry.register_with_options(attachment_binding("ses_legacy", "conn_legacy", 1), true);
+        let attachment = registry.lookup("ses_legacy", "conn_legacy").expect("attachment");
+
+        let tunnel_id = attachment
+            .open_legacy_tunnel("127.0.0.1", echo_port)
+            .await
+            .expect("legacy open echoes");
+        assert_eq!(tunnel_id.len(), 36, "uuid-shaped tunnel id: {tunnel_id}");
+        attachment.write_legacy_tunnel(&tunnel_id, b"x", false).await.expect("legacy write");
+        let (data, eof) = attachment.read_legacy_tunnel(&tunnel_id).await.expect("legacy read");
+        assert_eq!((data.as_slice(), eof), (b"x".as_slice(), false));
+
+        // Policy-checked when stream-enabled: management port denial
+        // carries upstream's blocked reason verbatim.
+        let denied = attachment.open_legacy_tunnel("127.0.0.1", 22).await.unwrap_err();
+        assert!(denied.contains("protected local port"), "policy denial: {denied}");
+
+        attachment.close_legacy_tunnel(&tunnel_id);
+        assert_eq!(
+            attachment.read_legacy_tunnel(&tunnel_id).await.unwrap_err(),
+            "Browser tunnel is closed or unknown."
+        );
+        assert_eq!(
+            attachment.write_legacy_tunnel(&tunnel_id, b"x", false).await.unwrap_err(),
+            "Browser tunnel is not writable."
+        );
+
+        // Stream-disabled attachment: plain connect, no policy check.
+        registry.register_with_options(attachment_binding("ses_legacy_plain", "conn_plain", 1), false);
+        let plain = registry.lookup("ses_legacy_plain", "conn_plain").expect("plain attachment");
+        let plain_id = plain.open_legacy_tunnel("127.0.0.1", echo_port).await.expect("plain legacy open");
+        plain.write_legacy_tunnel(&plain_id, b"y", true).await.expect("plain write+end");
+        let (data, eof) = plain.read_legacy_tunnel(&plain_id).await.expect("plain read");
+        assert_eq!((data.as_slice(), eof), (b"y".as_slice(), false));
+        plain.close_legacy_tunnel(&plain_id);
     }
 
     #[test]

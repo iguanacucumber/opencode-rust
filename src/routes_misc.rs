@@ -55,7 +55,28 @@ macro_rules! stub_get {
     };
 }
 
-stub_get!(list_plugins, json!([]));
+/// Upstream `plugin.list`: `Location.response(Array(Plugin.Info))`
+/// (protocol groups/plugin.ts:10-13). The builtin list always
+/// carries the browser plugin (`internal.ts:270` post list,
+/// unconditional — `experimental.browser_stream_tunnel` only
+/// sizes its tunnel host, `internal.ts:298-304`; both
+/// browser-tunnel tests poll for it, `browser-tunnel.test.ts:95-100`).
+/// Exact `Plugin.Info` shape (`schema/plugin.ts:51-56`):
+/// `{id, source, features, state}` — no name/version fields.
+/// Internal generations carry no `features`, so `slotInfo`
+/// defaults them to `{server:true}` (`core/src/plugin.ts:306-313`),
+/// and the source is `{type:"builtin"}` (`internal.ts:305-319`).
+async fn list_plugins(State(s): State<crate::AppState>) -> Json<Value> {
+    Json(located(
+        &s.directory,
+        json!([{
+            "id": "opencode.browser",
+            "source": {"type": "builtin"},
+            "features": {"server": true},
+            "state": {"status": "active"},
+        }]),
+    ))
+}
 stub_get!(list_pty, json!([]));
 stub_get!(list_references, json!([]));
 async fn list_flags_out(
@@ -4770,9 +4791,17 @@ async fn run_text_generation_traced(
 async fn generate_text_handler(State(s): State<crate::AppState>, headers: HeaderMap, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let Some(prompt) = parsed.get("prompt").and_then(|v| v.as_str()) else {
+        // Upstream decode failure shape (`schema-error.test.ts:50-52`):
+        // 400 InvalidRequestError{kind:"Payload"}. Malformed JSON lands
+        // here too (`body_json` falls back to `{}`), matching upstream's
+        // `request.json()` catch -> Payload branch.
         return err_status(
             StatusCode::BAD_REQUEST,
-            crate::types::invalid_request("prompt is required and must be a string"),
+            crate::types::err_body(
+                "InvalidRequestError",
+                "prompt is required and must be a string",
+                vec![("kind", json!("Payload"))],
+            ),
         )
         .into_response();
     };
@@ -10395,18 +10424,593 @@ async fn mcp_resource_catalog(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!({"resources": [], "templates": []})))
 }
 
-async fn rpc_call(axum::extract::Path((rpc_id, _method)): axum::extract::Path<(String, String)>) -> impl axum::response::IntoResponse {
-    // Empty plugin RPC registry: no registration can have created an entry,
-    // so upstream's missing-entry check (core rpc.ts:112) fires for every id
-    // before the method check (:113-114). `rpc.method_not_found` requires a
-    // known id and `rpc.internal` requires a registered method whose
-    // handler/schema defects (rpc-handler-errors.test.ts:41-50 registers
-    // `broken` in-process); neither exists here, and no generic rule maps
-    // id/method names to a defect. handlers/rpc.ts omits `data` when unset.
+/// Built-in Rust-alone browser RPC id (upstream
+/// `Browser.Definition`, `plugin-browser/src/rpc.ts:750-751`).
+const BROWSER_RPC_ID: &str = "experimental.browser";
+
+/// Declared browser-method error (`connection.ts` `call.error(
+/// "unavailable", msg, {})`): HTTP 400 `RpcError` with `data: {}`
+/// (the encoded `errors.unavailable` struct, `rpc.ts:732`;
+/// `handlers/rpc.ts:17-21` includes `data` when set).
+fn rpc_declared_unavailable(message: &str) -> axum::response::Response {
     (
-        axum::http::StatusCode::BAD_REQUEST,
-        Json(json!({"_tag": "RpcError", "type": "rpc.unavailable", "message": format!("RPC is unavailable: {rpc_id}")})),
+        StatusCode::BAD_REQUEST,
+        Json(json!({"_tag": "RpcError", "type": "unavailable", "message": message, "data": {}})),
     )
+        .into_response()
+}
+
+/// Input-schema failure (core `rpc.ts:117-119`
+/// `failure("rpc.invalid_input", …)`; no `data`, so
+/// `handlers/rpc.ts:20` omits it).
+fn rpc_invalid_input(message: String) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"_tag": "RpcError", "type": "rpc.invalid_input", "message": message})),
+    )
+        .into_response()
+}
+
+/// `(sessionID, connectionID)` from a browser RPC `input`
+/// (`attachment` schema, `rpc.ts:713`): both required strings.
+fn browser_rpc_attachment(input: &Value) -> Result<(String, String), String> {
+    let field = |name: &str| {
+        input
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("Invalid RPC input: {name} is required and must be a non-empty string."))
+    };
+    Ok((field("sessionID")?, field("connectionID")?))
+}
+
+/// `TunnelTarget {host, port}` (`rpc.ts:715-718`): host 1..=253
+/// chars matching `^[a-zA-Z0-9._:%-]+$`, port 1..=65535.
+fn browser_rpc_target(input: &Value) -> Result<(String, u16), String> {
+    let target = input
+        .get("target")
+        .ok_or_else(|| "Invalid RPC input: target is required.".to_owned())?;
+    let host = target
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|host| {
+            !host.is_empty()
+                && host.len() <= 253
+                && host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'%' | b'-'))
+        })
+        .ok_or_else(|| "Invalid RPC input: target.host is invalid.".to_owned())?
+        .to_owned();
+    let port = browser_rpc_port(target.get("port"), "target.port")?;
+    Ok((host, port))
+}
+
+fn browser_rpc_port(value: Option<&Value>, name: &str) -> Result<u16, String> {
+    match value.and_then(Value::as_u64) {
+        Some(port) if (1..=65535).contains(&port) => Ok(port as u16),
+        _ => Err(format!("Invalid RPC input: {name} must be an integer between 1 and 65535.")),
+    }
+}
+
+/// `requestID` (`request` schema, `rpc.ts:714`): required string.
+fn browser_rpc_request_id(input: &Value) -> Result<String, String> {
+    input
+        .get("requestID")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Invalid RPC input: requestID is required and must be a non-empty string.".to_owned())
+}
+
+/// Publish a browser `command` control (`Control` union member,
+/// `rpc.ts:740-744`): the desktop fetches the parked command via
+/// the `command` RPC. Emission lives here (bus owner), next to
+/// `publish_browser_attached_control`'s pattern.
+fn publish_browser_command_control(s: &crate::AppState, connection_id: &str, request_id: &str) {
+    s.bus.publish(s.bus.envelope(
+        crate::tunnel_ws::BROWSER_CONTROL_EVENT_TYPE,
+        None,
+        json!({"type": "command", "connectionID": connection_id, "requestID": request_id}),
+    ));
+}
+
+/// Drain the registry's pre-attachment command queue for
+/// `(session, connection)` into `attachment`, emitting a
+/// `command` control per delivered command (`dispatch-command`,
+/// `connection.ts:194-200`). Returns nothing; callers run this
+/// right after a registration (attach or ticket fallback).
+fn deliver_parked_browser_commands(
+    s: &crate::AppState,
+    attachment: &crate::tunnel_ws::BrowserAttachment,
+    session_id: &str,
+    connection_id: &str,
+) {
+    let drained = crate::tunnel_ws::browser_attachment_registry().drain_parked_commands(session_id, connection_id);
+    for (request_id, command) in drained {
+        if attachment.park_command(&request_id, command) {
+            publish_browser_command_control(s, connection_id, &request_id);
+        }
+    }
+}
+
+/// `tunnelID` (`tunnel` schema, `rpc.ts:720`: `short`, ≤2048 chars).
+fn browser_rpc_tunnel_id(input: &Value) -> Result<String, String> {
+    input
+        .get("tunnelID")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 2048)
+        .map(str::to_owned)
+        .ok_or_else(|| "Invalid RPC input: tunnelID is required and must be a string of at most 2048 characters.".to_owned())
+}
+
+/// Resolve `experimental.browser_stream_tunnel` for `directory`
+/// (upstream `flags.enabled("browser_stream_tunnel")`,
+/// `internal.ts:303`): `OPENCODE_FLAGS` explicit/`all` first, then
+/// config `experimental.browser_stream_tunnel` (find-last), then
+/// `experimental.all_flags` (find-last), then the build-channel
+/// default (on for local/dev — the key is neither opt-in-only nor
+/// local-only, `schema/config/flag.ts:40-59`; `config.rs`
+/// `resolve_feature_flags` precedence, narrowed to this key).
+fn browser_stream_tunnel_enabled(directory: &str) -> bool {
+    if let Ok(flags) = std::env::var("OPENCODE_FLAGS") {
+        let mut explicit: Option<bool> = None;
+        let mut wildcard = false;
+        for part in flags.split(',') {
+            match part.trim() {
+                "browser_stream_tunnel" => explicit = Some(true),
+                "-browser_stream_tunnel" => explicit = Some(false),
+                "all" => wildcard = true,
+                "-all" => wildcard = false,
+                _ => {}
+            }
+        }
+        if let Some(value) = explicit {
+            return value;
+        }
+        if wildcard {
+            return true;
+        }
+    }
+    let docs = crate::config::config_documents(directory);
+    fn experimental_of<'a>(entry: &'a Value) -> Option<&'a Value> {
+        if entry.get("type").and_then(Value::as_str) == Some("document") {
+            entry.pointer("/info/experimental")
+        } else {
+            None
+        }
+    }
+    let experimental = experimental_of;
+    if let Some(value) = docs.iter().rev().find_map(|entry| {
+        experimental(entry)
+            .and_then(|exp| exp.get("browser_stream_tunnel"))
+            .and_then(Value::as_bool)
+    }) {
+        return value;
+    }
+    if docs
+        .iter()
+        .rev()
+        .find_map(|entry| experimental(entry).and_then(|exp| exp.get("all_flags")).and_then(Value::as_bool))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let channel = std::env::var("OPENCODE_RUST_CHANNEL")
+        .ok()
+        .or_else(|| std::env::var("RUST_SHIM_CHANNEL").ok())
+        .unwrap_or_else(|| "dev".to_owned());
+    channel == "dev" || channel == "local"
+}
+
+async fn rpc_call(
+    State(s): State<crate::AppState>,
+    axum::extract::Path((rpc_id, method)): axum::extract::Path<(String, String)>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    body: axum::body::Bytes,
+) -> impl axum::response::IntoResponse {
+    // Rust-alone browser surface only: the JS plugin host is not
+    // run, so every other id — and every method outside the
+    // implemented set — keeps the empty-registry reply
+    // (upstream missing-entry check, core rpc.ts:112; `broken`
+    // handler/schema defects need an in-process registration,
+    // rpc-handler-errors.test.ts:41-50, and stay structural).
+    // Implemented methods are the exact `Browser.Definition` ids
+    // (`rpc.ts:753-778`): `attach` / `state` / `command` /
+    // `result` / `tunnel.ticket` / `tunnel.grant` / `tunnel.open`
+    // / `tunnel.read` / `tunnel.write` / `tunnel.close`.
+    // Divergences from upstream dispatch, by design for the
+    // Rust-alone slice (no JS execution):
+    // - `attach` registers + parks here (upstream
+    //   `connection.ts:268-327`) but emits `attached` immediately:
+    //   upstream waits for the permission grant sync
+    //   (`syncPermissions`, `machine.ts:295-308` →
+    //   `connection.ts:222-248`, session.update with the browser
+    //   ACCESS rules) — Rust has no plugin-host permission sync
+    //   to wait on, so emission is at registration, exactly once
+    //   via `take_attached_emission`.
+    // - `tunnel.ticket` with a live attachment only mints, bound
+    //   to that attachment's generation (upstream
+    //   `connection.ts:357-410`); with **no** attachment it keeps
+    //   the r36 fallback of registering one here (mint + parked
+    //   `attached` emission), since pre-r37 black-box callers
+    //   drive ticket-first.
+    // - A dropped `attach` HTTP future cannot be observed through
+    //   the consumed `Bytes` body, so — unlike upstream
+    //   (`connection.ts:317-325`, detach unless a WS mux owns
+    //   liveness) — a parked attachment lives until replaced,
+    //   unregistered, or its mux ends naturally.
+    // - `command` accepts an optional `command` payload simulating
+    //   the in-process tool-origin `request.started`
+    //   (`connection.ts:494-533`, `machine.ts:344-359`), which has
+    //   no Rust counterpart: payload present = park (+ emit the
+    //   `command` control, or queue pre-attachment for delivery
+    //   at registration); absent = fetch the parked `Command`
+    //   (`selectPendingCommand`, `connection.ts:339-350`).
+    const METHODS: [&str; 10] = [
+        "attach",
+        "state",
+        "command",
+        "result",
+        "tunnel.ticket",
+        "tunnel.grant",
+        "tunnel.open",
+        "tunnel.read",
+        "tunnel.write",
+        "tunnel.close",
+    ];
+    if rpc_id != BROWSER_RPC_ID || !METHODS.contains(&method.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"_tag": "RpcError", "type": "rpc.unavailable", "message": format!("RPC is unavailable: {rpc_id}")})),
+        )
+            .into_response();
+    }
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => value,
+            Err(error) => return rpc_invalid_input(format!("Invalid RPC input: {error}")),
+        }
+    };
+    let input = payload.get("input").cloned().unwrap_or(Value::Null);
+    const NO_ATTACHMENT: &str = "Browser attachment is unavailable; its network connections were closed.";
+    match method.as_str() {
+        "attach" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            // `version: Literal(4)` (`rpc.ts:754`).
+            if input.get("version").and_then(Value::as_u64) != Some(4) {
+                return rpc_invalid_input("Invalid RPC input: version must be 4.".to_owned());
+            }
+            // Session gate (`connection.ts:270-274`): unknown
+            // session, or one belonging to another location.
+            let Some(info) = session_info(&s, &session_id) else {
+                return rpc_declared_unavailable("Session not found.");
+            };
+            let pairs = crate::parse_raw_query(raw_query.as_deref().unwrap_or(""));
+            let location_directory = crate::query_one(&pairs, "location[directory]")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| s.directory.clone());
+            if let Some(session_directory) = session_directory(&info)
+                && session_directory != location_directory
+            {
+                return rpc_declared_unavailable("Session belongs to another location.");
+            }
+            // Snapshot stream enablement at attach
+            // (`connection.ts:277-292`); park per-session
+            // (replacement resolves any prior attach parked).
+            let stream_enabled = browser_stream_tunnel_enabled(&s.directory);
+            let generation = crate::tunnel_ws::next_browser_generation(&session_id, &connection_id);
+            let binding = crate::tunnel_ws::BrowserTicketBinding {
+                session_id: Some(session_id.clone()),
+                connection_id: Some(connection_id.clone()),
+                location_directory: Some(location_directory),
+                generation,
+                protocol: Some(crate::tunnel_ws::BROWSER_TUNNEL_PROTOCOL_VERSION),
+            };
+            let Some(attachment) = crate::tunnel_ws::browser_attachment_registry().park_attachment(binding, stream_enabled) else {
+                return rpc_declared_unavailable("Browser is unavailable.");
+            };
+            // Permission-sync point: upstream emits `attached`
+            // only after `syncPermissions` grants the session's
+            // browser rules (`machine.ts:295-308`). Rust has no
+            // plugin-host sync to wait on — emit now, exactly once
+            // (`take_attached_emission` inside the publisher).
+            publish_browser_attached_control(&s, &attachment);
+            deliver_parked_browser_commands(&s, &attachment, &session_id, &connection_id);
+            // Park until closed/replaced (`connection.ts:313-316`):
+            // resolves `closed` on detach/mux-end, `replaced` when
+            // a newer attach supersedes this session's attachment.
+            let outcome = attachment.wait_attach_closed().await;
+            Json(json!({"output": outcome})).into_response()
+        }
+        "state" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let Some(state) = input.get("state").filter(|value| value.is_object()) else {
+                return rpc_invalid_input("Invalid RPC input: state is required and must be an object.".to_owned());
+            };
+            // `isAttachedConnection` gate (`connection.ts:328-338`).
+            let Some(attachment) = crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id) else {
+                return rpc_declared_unavailable("Browser is unavailable.");
+            };
+            attachment.set_browser_state(state.clone());
+            Json(json!({})).into_response()
+        }
+        "command" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let request_id = match browser_rpc_request_id(&input) {
+                Ok(id) => id,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            if let Some(command) = input.get("command") {
+                // Park simulation of the internal `request.started`
+                // dispatch (see rpc_call docs): validate the
+                // `Command` envelope shape lightly (`rpc.ts:694-700`:
+                // action + files required), park, emit control.
+                if !command.is_object()
+                    || command.get("action").is_none_or(|action| !action.is_object())
+                    || command.get("files").is_none_or(|files| !files.is_array())
+                {
+                    return rpc_invalid_input("Invalid RPC input: command must be an object with action and files.".to_owned());
+                }
+                match crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id) {
+                    Some(attachment) => {
+                        if !attachment.park_command(&request_id, command.clone()) {
+                            return rpc_declared_unavailable("Browser request is no longer available.");
+                        }
+                        publish_browser_command_control(&s, &connection_id, &request_id);
+                        Json(json!({})).into_response()
+                    }
+                    None => {
+                        // No attachment yet: queue for delivery at
+                        // registration (attach drains + emits).
+                        if !crate::tunnel_ws::browser_attachment_registry().park_command(
+                            &session_id,
+                            &connection_id,
+                            &request_id,
+                            command.clone(),
+                        ) {
+                            return rpc_declared_unavailable("Browser request is no longer available.");
+                        }
+                        Json(json!({})).into_response()
+                    }
+                }
+            } else {
+                // Fetch (`connection.ts:339-350`): peek the parked
+                // command; absent (or no attachment) is unavailable.
+                let pending = crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id)
+                    .and_then(|attachment| attachment.pending_command(&request_id));
+                match pending {
+                    Some(command) => Json(json!({"output": command})).into_response(),
+                    None => rpc_declared_unavailable("Browser request is no longer available."),
+                }
+            }
+        }
+        "result" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let request_id = match browser_rpc_request_id(&input) {
+                Ok(id) => id,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let outcome = input
+                .get("outcome")
+                .filter(|value| value.is_object() && matches!(value.get("type").and_then(Value::as_str), Some("success" | "failure")));
+            let Some(outcome) = outcome else {
+                return rpc_invalid_input("Invalid RPC input: outcome is required and must be a success/failure object.".to_owned());
+            };
+            // `isAttachedConnection` gate (`connection.ts:351-356`);
+            // settling an unknown requestID is an upstream no-op
+            // success (`machine.ts:361-374`).
+            let Some(attachment) = crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id) else {
+                return rpc_declared_unavailable("Browser is unavailable.");
+            };
+            attachment.settle_command(&request_id, outcome.clone());
+            Json(json!({})).into_response()
+        }
+        "tunnel.ticket" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            if let Some(protocol) = input.get("protocol")
+                && protocol.as_u64() != Some(1)
+            {
+                return rpc_invalid_input("Invalid RPC input: protocol must be 1.".to_owned());
+            }
+            // Live attachment (registered by `attach`, or an
+            // earlier ticket fallback): mint only, bound to its
+            // generation — no re-registration, no re-emission of
+            // `attached` (upstream `connection.ts:357-410`;
+            // disabled snapshot -> unavailable `:363-365`).
+            if let Some(attachment) = crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id) {
+                if !attachment.stream_enabled() {
+                    return rpc_declared_unavailable("Browser stream tunnel is disabled.");
+                }
+                let Some(ticket) = crate::tunnel_ws::browser_ticket_store().mint(attachment.binding().clone()) else {
+                    return rpc_declared_unavailable("Too many pending browser tunnel upgrade tickets.");
+                };
+                return Json(json!({
+                    "output": {
+                        "ticket": ticket,
+                        "expiresIn": crate::tunnel_ws::BROWSER_TUNNEL_TICKET_TTL_SECS,
+                        "protocol": 1,
+                        "path": crate::tunnel_ws::BROWSER_TUNNEL_PATH,
+                    }
+                }))
+                .into_response();
+            }
+            if !browser_stream_tunnel_enabled(&s.directory) {
+                return rpc_declared_unavailable("Browser stream tunnel is disabled.");
+            }
+            let pairs = crate::parse_raw_query(raw_query.as_deref().unwrap_or(""));
+            let location_directory = crate::query_one(&pairs, "location[directory]")
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    input
+                        .pointer("/location/directory")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| s.directory.clone());
+            let generation = crate::tunnel_ws::next_browser_generation(&session_id, &connection_id);
+            let binding = crate::tunnel_ws::BrowserTicketBinding {
+                session_id: Some(session_id),
+                connection_id: Some(connection_id),
+                location_directory: Some(location_directory),
+                generation,
+                protocol: Some(crate::tunnel_ws::BROWSER_TUNNEL_PROTOCOL_VERSION),
+            };
+            let Some(ticket) = crate::tunnel_ws::register_attachment_with_options(binding.clone(), true) else {
+                return rpc_declared_unavailable("Too many pending browser tunnel upgrade tickets.");
+            };
+            // Attached control emission lives HERE, at ticket
+            // registration (moved off the WS bind path): upstream
+            // emits post-permission-sync from `attach`
+            // (`connection.ts:181-193`); exactly once per
+            // registration via `take_attached_emission`.
+            if let Some(attachment) = crate::tunnel_ws::attachment_for_binding(&binding) {
+                publish_browser_attached_control(&s, &attachment);
+                if let (Some(session), Some(connection)) = (binding.session_id.as_deref(), binding.connection_id.as_deref()) {
+                    deliver_parked_browser_commands(&s, &attachment, session, connection);
+                }
+            }
+            Json(json!({
+                "output": {
+                    "ticket": ticket,
+                    "expiresIn": crate::tunnel_ws::BROWSER_TUNNEL_TICKET_TTL_SECS,
+                    "protocol": 1,
+                    "path": crate::tunnel_ws::BROWSER_TUNNEL_PATH,
+                }
+            }))
+            .into_response()
+        }
+        "tunnel.grant" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let (host, port) = match browser_rpc_target(&input) {
+                Ok(target) => target,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let mut ports: Vec<u16> = Vec::new();
+            if let Some(list) = input.get("ports") {
+                let Some(items) = list.as_array() else {
+                    return rpc_invalid_input("Invalid RPC input: ports must be an array.".to_owned());
+                };
+                for item in items {
+                    match browser_rpc_port(Some(item), "ports") {
+                        Ok(port) => ports.push(port),
+                        Err(message) => return rpc_invalid_input(message),
+                    }
+                }
+            }
+            let Some(attachment) = crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id) else {
+                return rpc_declared_unavailable(NO_ATTACHMENT);
+            };
+            if !attachment.stream_enabled() {
+                return rpc_declared_unavailable("Browser stream tunnel is disabled.");
+            }
+            match attachment.grant(&host, port, &ports) {
+                Ok(()) => Json(json!({})).into_response(),
+                Err(message) => rpc_declared_unavailable(&message),
+            }
+        }
+        "tunnel.open" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let (host, port) = match browser_rpc_target(&input) {
+                Ok(target) => target,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let Some(attachment) = crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id) else {
+                return rpc_declared_unavailable(NO_ATTACHMENT);
+            };
+            match attachment.open_legacy_tunnel(&host, port).await {
+                Ok(tunnel_id) => Json(json!({"output": tunnel_id})).into_response(),
+                Err(message) => rpc_declared_unavailable(&message),
+            }
+        }
+        "tunnel.read" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let tunnel_id = match browser_rpc_tunnel_id(&input) {
+                Ok(id) => id,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let Some(attachment) = crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id) else {
+                return rpc_declared_unavailable(NO_ATTACHMENT);
+            };
+            match attachment.read_legacy_tunnel(&tunnel_id).await {
+                Ok((data, eof)) => Json(json!({"output": {"data": base64_encode(&data), "eof": eof}})).into_response(),
+                Err(message) => rpc_declared_unavailable(&message),
+            }
+        }
+        "tunnel.write" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let tunnel_id = match browser_rpc_tunnel_id(&input) {
+                Ok(id) => id,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let data_text = input.get("data").and_then(Value::as_str).unwrap_or("");
+            let Some(data) = crate::pty_ws::base64_decode(data_text) else {
+                return rpc_invalid_input("Invalid RPC input: data must be base64.".to_owned());
+            };
+            if data.len() > crate::tunnel_mux::MAX_FRAME_PAYLOAD_BYTES {
+                return rpc_invalid_input("Invalid RPC input: data exceeds the 64 KiB tunnel chunk limit.".to_owned());
+            }
+            let end = match input.get("end") {
+                None | Some(Value::Null) => false,
+                Some(&Value::Bool(value)) => value,
+                Some(_) => return rpc_invalid_input("Invalid RPC input: end must be a boolean.".to_owned()),
+            };
+            let Some(attachment) = crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id) else {
+                return rpc_declared_unavailable(NO_ATTACHMENT);
+            };
+            match attachment.write_legacy_tunnel(&tunnel_id, &data, end).await {
+                Ok(()) => Json(json!({})).into_response(),
+                Err(message) => rpc_declared_unavailable(&message),
+            }
+        }
+        "tunnel.close" => {
+            let (session_id, connection_id) = match browser_rpc_attachment(&input) {
+                Ok(pair) => pair,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let tunnel_id = match browser_rpc_tunnel_id(&input) {
+                Ok(id) => id,
+                Err(message) => return rpc_invalid_input(message),
+            };
+            let Some(attachment) = crate::tunnel_ws::attachment_for_session_connection(&session_id, &connection_id) else {
+                return rpc_declared_unavailable(NO_ATTACHMENT);
+            };
+            attachment.close_legacy_tunnel(&tunnel_id);
+            Json(json!({})).into_response()
+        }
+        _ => unreachable!("METHODS gate above"),
+    }
 }
 
 pub fn purge_session_interactions(session_id: &str) {
@@ -12239,17 +12843,22 @@ async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::bod
     invalid("transport", &format!("{model} only supports webrtc transport")).into_response()
 }
 
-/// Publish the browser `attached` control for a registered
-/// attachment whose mux is being bound (exactly once per
-/// registration). The attachment registry stays transport-local;
-/// publishing lives here, next to the handler that owns the bus.
-/// Upstream emits this from the plugin `attach` RPC after the
+/// Publish the browser `attached` control for a freshly
+/// registered attachment (exactly once per registration). Called
+/// by the `attach` RPC handler after `park_attachment`
+/// (r37 — the upstream sequence: attach emits, a following
+/// `tunnel.ticket` only mints), and by the `tunnel.ticket` RPC
+/// fallback after `register_attachment_with_options` succeeds
+/// when no `attach` preceded it — emission moved off the WS
+/// bind path (r35) so an RPC observes it before any upgrade.
+/// The attachment registry stays transport-local and never emits
+/// itself; publishing lives here, next to the bus owner.
+/// Upstream emits from the plugin `attach` RPC after the
 /// permission sync (`machine.ts:306`, `connection.ts:181-193`)
-/// with `capabilities:["tunnel.ws.v1"]` iff stream-enabled; the
-/// RPC caller is remaining work, at which point emission moves
-/// to the register path and this wrapper's call site goes away.
-/// The upstream `Control` union (`rpc.ts:733-748`) has no
-/// `detached` member, so unregister publishes nothing.
+/// with `capabilities:["tunnel.ws.v1"]` iff stream-enabled (the
+/// attachment's snapshot). The upstream `Control` union
+/// (`rpc.ts:733-748`) has no `detached` member, so unregister
+/// publishes nothing.
 fn publish_browser_attached_control(s: &crate::AppState, attachment: &crate::tunnel_ws::BrowserAttachment) {
     let Some(connection_id) = attachment.binding().connection_id.as_deref() else {
         return;
@@ -12260,7 +12869,7 @@ fn publish_browser_attached_control(s: &crate::AppState, attachment: &crate::tun
     s.bus.publish(s.bus.envelope(
         crate::tunnel_ws::BROWSER_CONTROL_EVENT_TYPE,
         None,
-        crate::tunnel_ws::browser_control_attached_data(connection_id, true),
+        crate::tunnel_ws::browser_control_attached_data(connection_id, attachment.stream_enabled()),
     ));
 }
 
@@ -12271,13 +12880,13 @@ async fn browser_tunnel(State(s): State<crate::AppState>, req: axum::extract::Re
     // atomically consumes the attachment-bound ticket before
     // upgrading (handlers/experimental/browser-tunnel.ts:152-217;
     // gateway core/src/experimental/browser-tunnel.ts:80-133, 30s
-    // TTL). Rust has no browser plugin host yet, so tickets are
-    // minted only via the crate-internal
-    // `tunnel_ws::mint_browser_ticket` (direct, echo-seam tickets)
-    // and `tunnel_ws::register_attachment` (parked attachments;
-    // future plugin RPC `attach`/`tunnel.ticket` wiring — no HTTP
-    // mint route exists upstream either), so black-box
-    // presentations still consume-miss to 403. A consumed ticket
+    // TTL). Tickets are minted by the `tunnel.ticket` RPC
+    // (`rpc_call`, registering the attachment) and, in-crate only,
+    // `tunnel_ws::mint_browser_ticket` (direct echo-seam tickets;
+    // no HTTP mint route exists upstream either), so unissued
+    // presentations still consume-miss to 403. The `attached`
+    // control is emitted by that RPC at registration, not here at
+    // WS bind. A consumed ticket
     // upgrades to the egress mux (`tunnel_ws::browser_tunnel_ws_egress`,
     // real TCP under egress policy) when its binding matches a
     // registered attachment, else to the StreamMux echo session
@@ -12380,9 +12989,6 @@ async fn browser_tunnel(State(s): State<crate::AppState>, req: axum::extract::Re
             let attachment = consumed_binding
                 .as_ref()
                 .and_then(|binding| crate::tunnel_ws::attachment_for_binding(binding));
-            if let Some(attachment) = &attachment {
-                publish_browser_attached_control(&s, attachment);
-            }
             let (mut parts, _body) = req.into_parts();
             match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
                 Ok(ws) => match attachment {
@@ -13023,6 +13629,25 @@ fn machine_serve_error(machine: &str, text: &str, e: &std::io::Error) -> axum::r
     }
 }
 
+/// WHATWG `application/x-www-form-urlencoded` serializer (upstream
+/// `new URLSearchParams({path, ticket})`, handlers/machine.ts
+/// fileTicket): alphanumerics and `* - . _` verbatim, space -> `+`,
+/// every other byte -> `%XX` (so `~` -> `%7E`). Distinct from
+/// `percent_encode_component` (`encodeURIComponent` semantics, for
+/// content headers): either encoding round-trips through the query
+/// decoder, but the emitted ticket URL string must match upstream.
+fn form_urlencode_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b' ' => out.push('+'),
+            b if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 async fn machine_file_ticket(
     State(s): State<crate::AppState>,
     Query(q): Query<HashMap<String, String>>,
@@ -13048,10 +13673,10 @@ async fn machine_file_ticket(
     if let Err(resp) = parse_machine_path(&text) {
         return resp;
     }
-    let mut url = format!("/api/experimental/machine/file/read?path={}", percent_encode_component(&text));
+    let mut url = format!("/api/experimental/machine/file/read?path={}", form_urlencode_component(&text));
     if let Some(password) = server_password() {
         let (ticket, expires) = machine_file_ticket_mint(&password, &text, crate::types::now_ms());
-        url.push_str(&format!("&ticket={ticket}"));
+        url.push_str(&format!("&ticket={}", form_urlencode_component(&ticket)));
         return Json(json!({"data": {"url": url, "expires": expires}})).into_response();
     }
     Json(json!({"data": {"url": url}})).into_response()
@@ -15391,6 +16016,29 @@ mod machine_file_ticket_tests {
 
         // Password rotation revokes every outstanding ticket.
         assert!(!machine_ticket_valid(&ticket, PATH, "rotated-secret", NOW_MS));
+    }
+
+    #[test]
+    fn ticket_url_form_encoding_matches_urlsearchparams() {
+        // Upstream fileTicket builds the URL with WHATWG
+        // `URLSearchParams` (handlers/machine.ts): space -> `+`,
+        // `~` -> `%7E`, only alphanumerics and `* - . _` verbatim.
+        // Vectors from bun:
+        //   new URLSearchParams({path:"gpu:~/a b.png"})
+        //   new URLSearchParams({path:"gpu:~/é b~.png +*&"})
+        assert_eq!(form_urlencode_component("gpu:~/a b.png"), "gpu%3A%7E%2Fa+b.png");
+        assert_eq!(
+            form_urlencode_component("AZaz09*-._~!'()* @:+/\\?=&%#,;"),
+            "AZaz09*-._%7E%21%27%28%29*+%40%3A%2B%2F%5C%3F%3D%26%25%23%2C%3B"
+        );
+        assert_eq!(
+            form_urlencode_component("gpu:~/é b~.png +*&"),
+            "gpu%3A%7E%2F%C3%A9+b%7E.png+%2B*%26"
+        );
+        // Ticket alphabet (digits, `.`, base64url) is form-invariant.
+        assert_eq!(form_urlencode_component("1700003600.abcXYZ09-_"), "1700003600.abcXYZ09-_");
+        // Contrast: the content-header encoder keeps `~`, uses `%20`.
+        assert_eq!(percent_encode_component("~ "), "~%20");
     }
 
     #[test]
