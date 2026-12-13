@@ -79,7 +79,7 @@ Caveats: sequential loopback `curl` includes per-request process spawn and a new
 The ported official suites (`tests/official_*.rs`) re-implement upstream `packages/server/test` (v2.5.1) as black-box HTTP tests against this binary. Re-run locally 2026-12-13 (exit 0) and by CI on every push:
 
 <!-- OFFICIAL-TESTS:START -->
-### Official test suite pass rate: **100.0%** (320/320 active tests pass, 10 pending)
+### Official test suite pass rate: **100.0%** (322/322 active tests pass, 10 pending)
 
 _Auto-updated by CI (`official-tests` workflow) on 2026-12-13. Suites port upstream `packages/server/test` (v2.5.1) black-box; real upstream `bun test` A-class results are in `docs/upstream-shim.md`._
 
@@ -87,8 +87,8 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-13. Suites port upstr
 |---|---:|---:|---:|
 | official_config | 18 | 0 | 0 |
 | official_events | 55 | 0 | 5 |
-| official_experimental | 28 | 0 | 2 |
-| official_mcp | 35 | 0 | 3 |
+| official_experimental | 29 | 0 | 2 |
+| official_mcp | 36 | 0 | 3 |
 | official_permissions | 8 | 0 | 0 |
 | official_providers | 8 | 0 | 0 |
 | official_pty | 66 | 0 | 0 |
@@ -100,7 +100,7 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-13. Suites port upstr
 | official_session | 10 | 0 | 0 |
 | official_session2 | 38 | 0 | 0 |
 | official_session_stream | 7 | 0 | 0 |
-| **Total** | **320** | **0** | **10** |
+| **Total** | **322** | **0** | **10** |
 <!-- OFFICIAL-TESTS:END -->
 
 What the percentage does and does not mean:
