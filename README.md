@@ -4,7 +4,7 @@
 
 [![Official test suite](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml/badge.svg)](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange)
+![Rust 1.91+](https://img.shields.io/badge/Rust-1.91%2B-orange)
 
 Not affiliated with Anomaly / OpenCode.
 
@@ -12,7 +12,7 @@ Not affiliated with Anomaly / OpenCode.
 
 |  | opencode-rust | TypeScript server (`opencode serve` v2.5.1) |
 |---|---|---|
-| Runtime | Single native binary, 12.0 MiB, no JS runtime | 262 MiB `opencode.exe` (Bun-compiled) |
+| Runtime | Single native binary, 22.5 MiB, no JS runtime | 262 MiB `opencode.exe` (Bun-compiled) |
 | Cold startup → first `/api/info` | **23 ms** tight-poll (61 ms by `bench-release.sh`'s 50 ms poll) | 118–172 ms tight-poll to first HTTP response |
 | Idle RSS | **26.4 MiB** steady (15.6 MiB pre-refresh) | ~136 MiB cold idle; ~314 MiB observed after first authenticated `/api/model` |
 | `/api/info` latency, n=100 sequential `curl` | **0.147 ms avg** (post-fix, see [Performance](#performance)) | 0.62 ms authenticated |
@@ -23,7 +23,7 @@ Same machine, same day — methodology and caveats in [Performance](#performance
 
 ## Quick start
 
-Requires Rust **1.89+**. The real-PTY path uses util-linux `script(1)` when present and falls back to stdio pipes otherwise.
+Requires Rust **1.91+**. The real-PTY path uses util-linux `script(1)` when present and falls back to stdio pipes otherwise.
 
 ```sh
 cargo build --release
@@ -68,9 +68,9 @@ Fresh measurements, 2026-12-13, one Linux x86_64 machine (AMD Ryzen 7 7840HS, 16
 | `/api/model`, n=100 sequential curl | 4.1 ms avg (p95 4.8) | not comparable fresh (72-byte empty catalog); first burst had a 330 ms catalog-init outlier |
 | `/api/info`, n=100 sequential curl | **0.147 ms avg** (p95 0.232; post-fix release `d165efdc…`, 2026-12-13 — see [docs/PERF.md](docs/PERF.md)) | **0.62 ms avg** authenticated |
 | `/api/info`, keep-alive (Python `http.client`, n=300) | **0.092 ms avg** (p95 0.102; post-fix release) | **0.28 ms avg** authenticated |
-| Binary / install footprint | **12.0 MiB** single file (12,590,152 B, release `fa9b964b…`) | 262 MiB ELF executable |
+| Binary / install footprint | **22.5 MiB** single file (23,586,976 B, release `fd00aea1…`; incl. Iroh transport) | 262 MiB ELF executable |
 
-Honest reading: the rewrite is ~5–7× faster to first response and ~5× lighter at steady idle, in a 22× smaller footprint, and after the shim-cache fix it also answers the trivial `/api/info` endpoint faster on this host (0.147 ms vs 0.62 ms authenticated TypeScript per-request `curl`; the earlier ~5.5 ms Rust figure was a per-request shim config search walking a debris-filled `/tmp` — see [docs/PERF.md](docs/PERF.md)). Earlier quiet-machine Rust benches recorded sub-millisecond `/api/model` (0.77 ms, round 19, [docs/PERF.md](docs/PERF.md)), so re-run on a quiet machine before drawing conclusions either way.
+Honest reading: the rewrite is ~5–7× faster to first response and ~5× lighter at steady idle, in a 12× smaller footprint, and after the shim-cache fix it also answers the trivial `/api/info` endpoint faster on this host (0.147 ms vs 0.62 ms authenticated TypeScript per-request `curl`; the earlier ~5.5 ms Rust figure was a per-request shim config search walking a debris-filled `/tmp` — see [docs/PERF.md](docs/PERF.md)). Earlier quiet-machine Rust benches recorded sub-millisecond `/api/model` (0.77 ms, round 19, [docs/PERF.md](docs/PERF.md)), so re-run on a quiet machine before drawing conclusions either way.
 
 Caveats: sequential loopback `curl` includes per-request process spawn and a new connection; the TypeScript `/api/model` payload is not comparable on a fresh `HOME`; RSS is instantaneous `ps` resident set, not peak or leak-tested. Reproduce Rust with `scripts/bench-release.sh [--skip-build]`; full methodology and history in [docs/PERF.md](docs/PERF.md).
 
@@ -142,7 +142,7 @@ Subsystems not listed here (config/agents/skills, events/SSE, filesystem, VCS/wo
 ## Development
 
 ```sh
-cargo test --locked                      # unit + integration suites (MSRV 1.89 in CI)
+cargo test --locked                      # unit + integration suites (MSRV 1.91 in CI)
 scripts/official-pass-rate.sh            # ported official suites; updates the pass-rate section above
 python3 scripts/route-coverage.py        # regenerates docs/route-coverage.md
 scripts/bench-release.sh                 # release bench: startup, RSS, /api/model + /api/info latency

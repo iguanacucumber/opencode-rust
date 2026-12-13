@@ -232,7 +232,7 @@ OPENCODE_RUST_NO_EXECUTION_PLANE, OPENCODE_RUST_GLOBAL_CONFIG_DIR,
 OPENCODE_RUST_SYSTEM_CONFIG_DIR, OPENCODE_RUST_RETRY_MAX,
 OPENCODE_RUST_TRUST_PEER_HEADER); they are not needed for normal use.
 
-Requires Rust 1.89+ only if rebuilding from source; this prebuilt
+Requires Rust 1.91+ only if rebuilding from source; this prebuilt
 binary needs no Bun/Node runtime.
 EOF
 

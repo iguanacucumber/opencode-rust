@@ -61,17 +61,17 @@ jobs:
           exit 1
 
   # Unit/integration suites. Runs in parallel with the official suites and
-  # mirrors the MSRV declared in Cargo.toml (rust-version = "1.89").
+  # mirrors the MSRV declared in Cargo.toml (rust-version = "1.91").
   cargo-test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust 1.89.0 (MSRV)
+      - name: Install Rust 1.91.0 (MSRV)
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.89.0
+          toolchain: 1.91.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2

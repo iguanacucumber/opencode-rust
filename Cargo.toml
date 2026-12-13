@@ -2,7 +2,7 @@
 name = "opencode-rust"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 description = "Fast low-memory Rust rewrite of OpenCode server (unofficial)"
 license = "MIT"
 
@@ -37,8 +37,14 @@ snow = { version = "=0.10.0", default-features = false, features = ["use-aes-gcm
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
 # VT emulator for segment-equivalent PTY checkpoints (src/pty_ws.rs VtFeed;
 # docs/r42-vt-checkpoint.md §6). Exact pin: 0.26.0 declares MSRV 1.85
-# (repo floor 1.89) and Apache-2.0. default-features=false per probe.
+# (repo floor 1.91) and Apache-2.0. default-features=false per probe.
 alacritty_terminal = { version = "=0.26.0", default-features = false }
+# Machine-link Iroh transport (src/machine_iroh.rs; docs/r42-iroh.md).
+# Exact pin =1.7.0 (declares MSRV 1.91 — the reason for the repo MSRV
+# bump): minimal features (`tls-ring` only) reproduce the measured
+# scratch configuration (`/tmp/opencode/r42-iroh/iroh-min`), i.e. no
+# default metrics/portmapper/tls-ring-ml-kem extras.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 
 [dev-dependencies]
 # Black-box machine-link interop test (tests/official_experimental.rs
@@ -59,7 +65,7 @@ pedantic = "warn"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true
 
 [profile.dev]

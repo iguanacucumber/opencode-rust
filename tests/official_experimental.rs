@@ -4722,13 +4722,10 @@ fn machine_link_black_box_interop() {
 // docs/r42-worker-protocol.md), and `machine_remove` ends the live
 // socket. The pins below assert the upstream shapes directly.
 //
-// Skipped structural (class (a), r36 row 8 residual): the upstream
-// harness's `Iroh.Testing` `provideService` offline binding
-// (`machine-routes.test.ts:45`) and its consequence — the bound home Iroh
-// endpoint appending `{type: "iroh"}` to invite reach (`:136-138`) —
-// cannot cross into the spawned Rust child (no Iroh transport). The
-// join/reach pin in `machine_routes_list_overlay_and_join_fields`
-// asserts the unappended echo instead.
+// The bound home Iroh endpoint appends `{type: "iroh"}` to invite
+// reach (`machine-routes.test.ts:136-138`); the join/reach pin in
+// `machine_routes_list_overlay_and_join_fields` asserts the appended
+// entry in both the response body and the decoded join.
 // ---------------------------------------------------------------------------
 
 const MACHINE_ROUTES_HELLO_V2: &[u8] = br#"{"type":"hello","protocol":3,"os":"linux","arch":"x64","home":"/home/worker","instance":"11111111-2222-4333-8444-555555555555","processes":[],"version":"0.2.0"}"#;
@@ -5432,22 +5429,21 @@ fn machine_routes_list_overlay_and_join_fields() {
     );
     assert_contains(&join_json, "\"v\":1", "machine_routes join wire version");
     assert!(join.starts_with("ocjoin_"), "machine_routes join prefix: {join}");
-    // Reach echo: supplied URLs verbatim, no appended entry (structural
-    // Iroh caveat in the doc comment). The exact-token check is safe: the
-    // base64url join/secret alphabet contains no quotes.
+    // Reach echo: supplied URLs verbatim plus the appended
+    // `{"type":"iroh"}` entry (home endpoint binds in the test env;
+    // upstream `handlers/machine.ts:686`). The exact-token check is
+    // safe: the base64url join/secret alphabet contains no quotes.
     assert_contains(
         &body,
         "\"url\":\"wss://example.com/api/experimental/machine/link\"",
         "machine_routes invite reach url 1",
     );
     assert_contains(&body, "\"url\":\"ws://127.0.0.1:4096\"", "machine_routes invite reach url 2");
-    assert!(
-        !body.contains("\"type\":\"iroh\""),
-        "machine_routes invite reach has no appended iroh entry (structural): {body}"
-    );
-    assert!(
-        !join_json.contains("\"type\":\"iroh\""),
-        "machine_routes decoded join reach has no appended iroh entry (structural): {join_json}"
+    assert_contains(&body, "\"type\":\"iroh\"", "machine_routes invite reach has appended iroh entry");
+    assert_contains(
+        &join_json,
+        "\"type\":\"iroh\"",
+        "machine_routes decoded join reach has appended iroh entry",
     );
 
     // Fresh list entry: exactly the unpaired status, no overlay fields
@@ -5503,9 +5499,8 @@ fn machine_routes_answer_fs(ws: &mut MachineLinkBbWs, transport: &mut snow::Tran
 /// worker's reply serves the HTTP response, and §1.5 errors map to
 /// the existing HTTP shapes (404 FileNotFoundError for
 /// not_found/wrong_kind refusals, 403 for permission causes, 409
-/// otherwise). `fs` replies are never echoed; an unrecognized
-/// post-hello type (`started`, spawn-leg remainder) still echoes
-/// verbatim.
+/// otherwise). `fs` replies and process replies (`started` et al.)
+/// are consumed by the driver, never echoed.
 #[test]
 fn machine_routes_file_via_worker_leg() {
     let server = start_server_with_password("secret");
@@ -5520,12 +5515,11 @@ fn machine_routes_file_via_worker_leg() {
     machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
     machine_routes_ping_echo(&mut ws, &mut transport, "file-via-worker");
 
-    // Spawn-leg remainder: an unrecognized type still echoes (§4.5
-    // non-goal: no spawn processing yet).
+    // Spawn leg landed: `started` is consumed by the driver (no
+    // tracked process `p1` here, so it is dropped), never echoed.
     let started = br#"{"type":"started","id":"p1","pid":1000}"#;
     machine_routes_send_frames(&mut ws, &mut transport, started);
-    let echo = machine_routes_recv_frames(&mut ws, &mut transport, "file-via-worker started echo");
-    assert_eq!(echo, started, "machine_routes file leg: started still echoes (Sleg remainder)");
+    machine_routes_no_frame(&mut ws, "file-via-worker: started consumed, not echoed");
 
     // --- read: worker bytes served over HTTP ---
     let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/read?path=gpu:/note");
@@ -5680,4 +5674,226 @@ fn machine_routes_file_read_worker_disconnect_mid_call() {
     assert_eq!(status, 503, "machine_routes file disconnect body: {body}");
     assert_contains(&body, "\"ServiceUnavailableError\"", "machine_routes file disconnect tag");
     assert_contains(&body, "machine gpu is offline", "machine_routes file disconnect message");
+}
+
+// ---------------------------------------------------------------------------
+// Round43 shell-over-worker legs (docs/r43-shell-trigger.md §3, option B):
+// `POST /api/shell` with a `machine:<name>:/abs` cwd spawns
+// `[hello.shell, "-c", command]` on the fake worker (streamed `start`,
+// no `outputFile`), awaits `started`, streams `output{}` chunks into
+// the record, and settles on `exit`. Offline/unknown machines keep the
+// pinned 503s and never spawn locally.
+// ---------------------------------------------------------------------------
+
+const SHELL_MACHINE_HELLO: &[u8] = br#"{"type":"hello","protocol":3,"os":"linux","arch":"x64","home":"/home/worker","shell":"/bin/sh","instance":"11111111-2222-4333-8444-555555555555","processes":[],"version":"0.2.0"}"#;
+
+/// Fire a shell create over HTTP on a background thread (the test
+/// thread then plays the worker: receive `start`, reply `started`).
+fn shell_create_async(port: u16, body: &str) -> std::thread::JoinHandle<(u16, String)> {
+    let body = body.to_owned();
+    std::thread::spawn(move || http_request_auth("POST", port, "/api/shell", Some(&body), Some(AUTH)))
+}
+
+/// Scan SSE events until one carries `type` (bounded; unrelated
+/// events are skipped). Returns the matching payload.
+fn shell_sse_wait(sse: &mut SseClient, ty: &str) -> String {
+    let marker = format!("\"type\":\"{ty}\"");
+    for _ in 0..40 {
+        let event = sse.next_event();
+        if event.contains(&marker) {
+            return event;
+        }
+    }
+    panic!("shell SSE: no {ty} event within 40 events");
+}
+
+/// Poll `GET /api/shell/{id}` until the body contains `needle`.
+fn shell_poll_until(port: u16, id: &str, needle: &str) -> String {
+    let path = format!("/api/shell/{id}");
+    let mut body = String::new();
+    for _ in 0..50 {
+        let (status, b) = http_request_auth("GET", port, &path, None, Some(AUTH));
+        assert_eq!(status, 200, "shell poll GET {path} body: {b}");
+        body = b;
+        if body.contains(needle) {
+            return body;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("shell poll: {path} never contained {needle:?}: {body}");
+}
+
+#[test]
+fn machine_routes_shell_via_worker_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let mut sse = SseClient::connect(server.port, "/api/event", Some(AUTH));
+    assert_eq!(sse.status(), 200, "machine shell SSE status");
+
+    let (_j, home, secret, _b, _jj) = machine_routes_add(
+        &server,
+        "shellbox",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [31u8; 32], "shellbox", "shell-via-worker");
+    machine_routes_send_frames(&mut ws, &mut transport, SHELL_MACHINE_HELLO);
+    machine_routes_ping_echo(&mut ws, &mut transport, "shell-via-worker");
+
+    // Create: option-B streamed start, argv from hello shell, no outputFile.
+    let pending = shell_create_async(server.port, "{\"command\":\"echo hi\",\"cwd\":\"shellbox:/tmp/work\"}");
+    let frame = machine_routes_recv_frames(&mut ws, &mut transport, "shell start frame");
+    let start = String::from_utf8_lossy(&frame).into_owned();
+    assert_contains(&start, "\"type\":\"start\"", "machine shell start type");
+    assert_contains(&start, "\"argv\":[\"/bin/sh\",\"-c\",\"echo hi\"]", "machine shell start argv");
+    assert_contains(&start, "\"cwd\":\"/tmp/work\"", "machine shell start cwd");
+    assert_contains(&start, "\"stdin\":false", "machine shell start stdin");
+    assert_contains(&start, "\"TERM\":\"xterm-256color\"", "machine shell start env term");
+    assert_contains(&start, "\"OPENCODE_TERMINAL\":\"1\"", "machine shell start env terminal");
+    assert!(
+        !start.contains("outputFile"),
+        "machine shell start has no outputFile (option B): {start}"
+    );
+    let proc_id = json_string_after(&start, "\"id\":\"");
+
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"started\",\"id\":\"{proc_id}\",\"pid\":4242}}").as_bytes(),
+    );
+    let (status, body) = pending.join().expect("machine shell create thread");
+    assert_eq!(status, 200, "machine shell create body: {body}");
+    assert_contains(&body, "\"status\":\"running\"", "machine shell create status");
+    assert_contains(&body, "\"shell\":\"/bin/sh\"", "machine shell create shell field");
+    assert_contains(&body, "\"pid\":4242", "machine shell create pid");
+    assert_contains(&body, "\"cwd\":\"/tmp/work\"", "machine shell create cwd");
+    let shell_id = json_id_with_prefix(&body, "sh_");
+
+    let created = shell_sse_wait(&mut sse, "shell.created");
+    assert_contains(&created, &shell_id, "machine shell created event id");
+
+    // Merged-stream chunks by offset, then exit 0.
+    let out1 = format!(
+        "{{\"type\":\"output\",\"id\":\"{proc_id}\",\"offset\":0,\"stream\":\"stdout\",\"data\":\"{}\"}}",
+        base64_encode(b"hi\n")
+    );
+    let out2 = format!(
+        "{{\"type\":\"output\",\"id\":\"{proc_id}\",\"offset\":3,\"stream\":\"stderr\",\"data\":\"{}\"}}",
+        base64_encode(b"warn\n")
+    );
+    machine_routes_send_frames(&mut ws, &mut transport, out1.as_bytes());
+    machine_routes_send_frames(&mut ws, &mut transport, out2.as_bytes());
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"exit\",\"id\":\"{proc_id}\",\"bytes\":8,\"code\":0}}").as_bytes(),
+    );
+
+    let got = shell_poll_until(server.port, &shell_id, "\"status\":\"exited\"");
+    assert_contains(&got, "\"exit\":0", "machine shell exited code");
+    assert_contains(&got, "\"pid\":4242", "machine shell get pid");
+
+    let (status, body) = http_request_auth("GET", server.port, &format!("/api/shell/{shell_id}/output"), None, Some(AUTH));
+    assert_eq!(status, 200, "machine shell output body: {body}");
+    assert_contains(&body, "hi\\nwarn\\n", "machine shell output streamed bytes");
+    assert_contains(&body, "\"size\":8", "machine shell output size");
+    assert_contains(&body, "\"truncated\":false", "machine shell output truncated");
+
+    let exited = shell_sse_wait(&mut sse, "shell.exited");
+    assert_contains(&exited, &shell_id, "machine shell exited event id");
+    assert_contains(&exited, "\"status\":\"exited\"", "machine shell exited event status");
+}
+
+#[test]
+fn machine_shell_offline_create_503() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    // Registered but never linked: offline wording, service "shell".
+    let _added = machine_routes_add(
+        &server,
+        "shellbox",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/shell",
+        Some("{\"command\":\"echo hi\",\"cwd\":\"shellbox:/tmp/work\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 503, "machine shell offline create body: {body}");
+    assert_contains(&body, "\"_tag\":\"ServiceUnavailableError\"", "machine shell offline tag");
+    assert_contains(&body, "\"service\":\"shell\"", "machine shell offline service");
+    assert_contains(&body, "machine shellbox is offline", "machine shell offline message");
+
+    // Unknown machine: today's pinned message verbatim, no spawn text.
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/shell",
+        Some("{\"command\":\"echo hi\",\"cwd\":\"nopebox:/tmp\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 503, "machine shell unknown create body: {body}");
+    assert_contains(
+        &body,
+        "Working directory does not exist on nopebox: /tmp",
+        "machine shell unknown message",
+    );
+    assert!(!body.contains("failed to spawn"), "machine shell unknown has no spawn text: {body}");
+
+    let (status, body) = http_request_auth("GET", server.port, "/api/shell", None, Some(AUTH));
+    assert_eq!(status, 200, "machine shell offline list body: {body}");
+    assert_contains(&body, "\"data\":[]", "machine shell offline created no record");
+}
+
+#[test]
+fn machine_routes_shell_delete_kills_via_worker_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_j, home, secret, _b, _jj) = machine_routes_add(
+        &server,
+        "shellbox",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [32u8; 32], "shellbox", "shell-delete");
+    machine_routes_send_frames(&mut ws, &mut transport, SHELL_MACHINE_HELLO);
+    machine_routes_ping_echo(&mut ws, &mut transport, "shell-delete");
+
+    let pending = shell_create_async(server.port, "{\"command\":\"sleep 60\",\"cwd\":\"shellbox:/tmp/work\"}");
+    let frame = machine_routes_recv_frames(&mut ws, &mut transport, "shell delete start frame");
+    let start = String::from_utf8_lossy(&frame).into_owned();
+    assert_contains(
+        &start,
+        "\"argv\":[\"/bin/sh\",\"-c\",\"sleep 60\"]",
+        "machine shell delete start argv",
+    );
+    let proc_id = json_string_after(&start, "\"id\":\"");
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"started\",\"id\":\"{proc_id}\",\"pid\":7777}}").as_bytes(),
+    );
+    let (status, body) = pending.join().expect("machine shell delete create thread");
+    assert_eq!(status, 200, "machine shell delete create body: {body}");
+    let shell_id = json_id_with_prefix(&body, "sh_");
+
+    // DELETE kills through the driver (SIGTERM frame to the worker);
+    // the worker pid 7777 is never signalled locally.
+    let (status, body) = http_request_auth("DELETE", server.port, &format!("/api/shell/{shell_id}"), None, Some(AUTH));
+    assert_eq!(status, 204, "machine shell delete body: {body}");
+    let frame = machine_routes_recv_frames(&mut ws, &mut transport, "shell delete kill frame");
+    let kill = String::from_utf8_lossy(&frame).into_owned();
+    assert_contains(&kill, "\"type\":\"kill\"", "machine shell delete kill type");
+    assert_contains(&kill, &format!("\"id\":\"{proc_id}\""), "machine shell delete kill proc id");
+    assert_contains(&kill, "\"signal\":\"SIGTERM\"", "machine shell delete kill signal");
+
+    let (status, body) = http_request_auth("GET", server.port, &format!("/api/shell/{shell_id}"), None, Some(AUTH));
+    assert_eq!(status, 404, "machine shell delete get body: {body}");
+    assert_contains(&body, "\"ShellNotFoundError\"", "machine shell delete get tag");
+    let (status, body) = http_request_auth("GET", server.port, "/api/shell", None, Some(AUTH));
+    assert_eq!(status, 200, "machine shell delete list body: {body}");
+    assert_contains(&body, "\"data\":[]", "machine shell delete record gone");
 }

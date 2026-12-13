@@ -3178,7 +3178,9 @@ async fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool)
             let prompt_text = prompt.clone();
             let target_clone = target_id.clone();
             tokio::spawn(async move {
-                let _ = engine.run_prompt(&target_clone, prompt_text).await;
+                let _ = engine
+                    .run_prompt_supervised(&target_clone, prompt_text, Vec::new(), Vec::new())
+                    .await;
             });
             let runs = snapshot.get("runCount").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
             automation_store_update(&id, move |obj| {
@@ -8397,6 +8399,83 @@ async fn integration_command_cancel(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// Live worker-process handles for machine shells, keyed by shell id
+/// (`docs/r43-shell-trigger.md` §3). The worker pid in the public
+/// record is meaningless locally, so `shell_delete` must kill through
+/// this handle, never via a local `kill`.
+static SHELL_MACHINE_HANDLES: std::sync::LazyLock<Mutex<HashMap<String, crate::machine_driver::ProcessHandle>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_shell_machine_handles() -> MutexGuard<'static, HashMap<String, crate::machine_driver::ProcessHandle>> {
+    SHELL_MACHINE_HANDLES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn shell_machine_handle_insert(id: &str, handle: crate::machine_driver::ProcessHandle) {
+    lock_shell_machine_handles().insert(id.to_owned(), handle);
+}
+
+fn shell_machine_handle_take(id: &str) -> Option<crate::machine_driver::ProcessHandle> {
+    lock_shell_machine_handles().remove(id)
+}
+
+fn shell_machine_handle_remove(id: &str) {
+    lock_shell_machine_handles().remove(id);
+}
+
+/// Machine-cwd candidate for `shell_create`: the historic
+/// `<machine>:/abs` prefix (`machine_prefix`) plus the files leg's
+/// `<machine>:~` / `<machine>:~/…` rests (`parse_machine_path`, round43
+/// §3 gate & parse). Returns `(machine, rest)`.
+fn shell_machine_candidate(cwd_raw: &str) -> Option<(String, String)> {
+    if let Some(pair) = machine_prefix(cwd_raw) {
+        return Some(pair);
+    }
+    if let Ok((MachinePrefix::Machine(name), rest)) = parse_machine_path(cwd_raw) {
+        if rest == "~" || rest.starts_with("~/") {
+            return Some((name, rest));
+        }
+    }
+    None
+}
+
+fn shell_entry_exists(id: &str) -> bool {
+    lock_shell_runs().iter().any(|e| e.get("id").and_then(|v| v.as_str()) == Some(id))
+}
+
+/// Append the not-yet-seen tail of a driver output snapshot to the
+/// watcher buffer (capped at `CAPTURE_CAP_BYTES`, round43 §3). A
+/// snapshot shorter than `seen` is a driver retraction: restart from it.
+fn shell_machine_buf_append(buf: &mut Vec<u8>, seen: &mut usize, snapshot: &[u8]) {
+    if snapshot.len() < *seen {
+        buf.clear();
+        *seen = 0;
+    }
+    if snapshot.len() > *seen {
+        let fresh = &snapshot[*seen..];
+        let room = CAPTURE_CAP_BYTES.saturating_sub(buf.len());
+        buf.extend_from_slice(&fresh[..fresh.len().min(room)]);
+        *seen = snapshot.len();
+    }
+}
+
+/// Materialize the watcher buffer into the record's `_output` string.
+/// No-op (returns `false`) when the record was deleted mid-run.
+fn shell_machine_write_output(id: &str, buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf).into_owned();
+    let mut guard = lock_shell_runs();
+    if let Some(e) = guard.iter_mut().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id)) {
+        if let Some(obj) = e.as_object_mut() {
+            obj.insert("_output".to_string(), Value::String(text));
+        }
+        return true;
+    }
+    false
+}
+
+fn shell_publish(bus: &crate::events::EventBus, ty: &str, data: Value) {
+    bus.publish(bus.envelope(ty, None, data));
+}
+
 fn shell_info(entry: &Value) -> Value {
     let mut out = entry.clone();
     if let Some(obj) = out.as_object_mut() {
@@ -8448,6 +8527,216 @@ async fn shell_list(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!(data)))
 }
 
+/// Watcher for one machine shell (round43 §3, option B streamed
+/// `start`): poll the driver's merged output snapshot by offset into
+/// the record's `_output`, arm the timeout (SIGTERM, then SIGKILL
+/// after the 3 s grace), and settle the record on exit. Missing
+/// record (deleted mid-run) stops the watcher without publishing.
+async fn shell_machine_watcher(handle: crate::machine_driver::ProcessHandle, id: String, bus: crate::events::EventBus, timeout_ms: u64) {
+    use crate::machine_driver::{ExitOutcome, OutputView};
+    use crate::machine_wire::Signal;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut seen: usize = 0;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    let mut kill_sent_at: Option<tokio::time::Instant> = None;
+    let mut sigkill_sent = false;
+    while handle.is_running() {
+        if !shell_entry_exists(&id) {
+            shell_machine_handle_remove(&id);
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if !timed_out && now >= deadline {
+            timed_out = true;
+            handle.kill(Signal::Sigterm);
+            kill_sent_at = Some(now);
+        } else if timed_out && !sigkill_sent && kill_sent_at.is_some_and(|t| now >= t + std::time::Duration::from_secs(3)) {
+            handle.kill(Signal::Sigkill);
+            sigkill_sent = true;
+        }
+        if let Ok(snapshot) = handle.output_so_far(OutputView::All) {
+            let before = buf.len();
+            shell_machine_buf_append(&mut buf, &mut seen, &snapshot);
+            if buf.len() != before && !shell_machine_write_output(&id, &buf) {
+                shell_machine_handle_remove(&id);
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    // Final snapshot (readable after a normal exit; a gone process
+    // keeps the bytes already buffered above).
+    if let Ok(snapshot) = handle.output_so_far(OutputView::All) {
+        shell_machine_buf_append(&mut buf, &mut seen, &snapshot);
+    }
+    let exit_result = handle.wait_exit().await;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if timed_out {
+        text = if text.is_empty() {
+            format!("(timeout after {timeout_ms}ms, killed)")
+        } else {
+            format!("{text}\n(timeout after {timeout_ms}ms, killed)")
+        };
+    }
+    let (status, exit_code, signal): (&str, Option<i64>, Option<String>) = match &exit_result {
+        Ok(info) => match &info.outcome {
+            ExitOutcome::Exited(code) => {
+                if timed_out {
+                    ("timeout", None, None)
+                } else {
+                    ("exited", Some(*code), None)
+                }
+            }
+            ExitOutcome::Killed(sig) => {
+                if timed_out {
+                    ("timeout", None, None)
+                } else if sig.is_empty() {
+                    ("exited", None, None)
+                } else {
+                    ("exited", None, Some(sig.clone()))
+                }
+            }
+        },
+        Err(_) => {
+            if timed_out {
+                ("timeout", None, None)
+            } else {
+                ("killed", None, None)
+            }
+        }
+    };
+    let settled = {
+        let mut guard = lock_shell_runs();
+        let found = guard.iter_mut().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
+        match found {
+            Some(e) => {
+                let started = e.pointer("/time/started").cloned().unwrap_or_else(|| json!(crate::types::now_ms()));
+                if let Some(obj) = e.as_object_mut() {
+                    obj.insert("_output".to_string(), Value::String(text));
+                    obj.insert("status".to_string(), json!(status));
+                    if let Some(code) = exit_code {
+                        obj.insert("exit".to_string(), json!(code));
+                    }
+                    if let Some(sig) = &signal {
+                        obj.insert("signal".to_string(), json!(sig));
+                    }
+                    obj.insert(
+                        "time".to_string(),
+                        json!({
+                            "started": started,
+                            "completed": crate::types::now_ms(),
+                        }),
+                    );
+                }
+                true
+            }
+            None => false,
+        }
+    };
+    shell_machine_handle_remove(&id);
+    if settled {
+        let mut data = json!({"id": id, "status": status});
+        if let Some(code) = exit_code {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("exit".to_string(), json!(code));
+            }
+        }
+        shell_publish(&bus, "shell.exited", data);
+    }
+}
+
+/// Machine branch of `shell_create` (round43 §3): never falls through
+/// to a local spawn. Awaits `started` before responding — success
+/// pushes the record and returns 200 `running` with `pid` filled;
+/// any refusal is a 503 `service:"shell"` with no record created.
+async fn shell_create_on_machine(
+    s: &crate::AppState,
+    command: String,
+    machine: String,
+    rest: String,
+    timeout_ms: u64,
+    metadata: Value,
+) -> axum::response::Response {
+    let today_message = format!("Working directory does not exist on {machine}: {rest}");
+    // Flag gate (round43 §4): flag-off keeps today's 503 verbatim.
+    if !machines_enabled(&s.directory) {
+        return shell_unavailable(&today_message).into_response();
+    }
+    let Some(driver) = crate::machine_driver::live_driver(&machine) else {
+        // Unknown machine keeps today's pinned message; a known but
+        // offline machine gets the file routes' offline wording.
+        let message = if machine_registered(&machine) {
+            format!("machine {machine} is offline")
+        } else {
+            today_message
+        };
+        return shell_unavailable(&message).into_response();
+    };
+    let hello = crate::tunnel_ws::live_machine_hello(&machine);
+    if hello.as_ref().is_some_and(|h| h.os == "win32") {
+        return shell_unavailable(&format!("machine {machine} shell is not supported")).into_response();
+    }
+    let cwd_abs = match machine_worker_path(&machine, &rest) {
+        Some(p) => p,
+        None if rest.starts_with('/') => rest.clone(),
+        None => return shell_unavailable(&today_message).into_response(),
+    };
+    // No `driver.shell()` accessor exists yet (round43 report item);
+    // the live hello is the same source `rules()` mirrors upstream
+    // (`hello.shell ?? "sh"`, driver.ts:153-157).
+    let shell_bin = hello
+        .and_then(|h| h.shell)
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "sh".to_string());
+    let spec = crate::machine_wire::SpawnSpec {
+        argv: vec![shell_bin.clone(), "-c".to_string(), command.clone()],
+        cwd: cwd_abs.clone(),
+        env: [
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("OPENCODE_TERMINAL".to_string(), "1".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        stdin: false,
+        output_file: None,
+    };
+    let handle = match driver.spawn(spec).await {
+        Ok(h) => h,
+        Err(e) => return shell_unavailable(&e.to_string()).into_response(),
+    };
+    let pid = handle.pid().await.unwrap_or(0);
+    let id = crate::types::gen_id("sh");
+    let mut entry = json!({
+        "id": id.clone(),
+        "status": "running",
+        "command": command,
+        "cwd": cwd_abs,
+        "shell": shell_bin,
+        "file": "",
+        "metadata": metadata,
+        "time": {"started": crate::types::now_ms()},
+        "_output": "",
+        "_machine": machine,
+        "_machine_proc": handle.id().to_string(),
+    });
+    if pid > 0 {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("pid".to_string(), json!(pid));
+        }
+    }
+    let response_info = shell_info(&entry);
+    lock_shell_runs().push(entry);
+    shell_machine_handle_insert(&id, handle.clone());
+    shell_publish(&s.bus, "shell.created", json!({"info": response_info.clone()}));
+    let bus = s.bus.clone();
+    let watch_id = id.clone();
+    tokio::spawn(async move {
+        shell_machine_watcher(handle, watch_id, bus, timeout_ms).await;
+    });
+    Json(located(&s.directory, response_info)).into_response()
+}
+
 async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let Some(command) = crate::tools::shell_command_string(&parsed) else {
@@ -8458,9 +8747,22 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
         .into_response();
     };
     let cwd_raw = crate::tools::shell_workdir_string(&parsed).unwrap_or_else(|| s.directory.clone());
-    if let Some((machine, absolute)) = machine_prefix(&cwd_raw) {
-        let message = format!("Working directory does not exist on {machine}: {absolute}");
-        return shell_unavailable(&message).into_response();
+    // `timeout` is milliseconds (tools.rs bash semantics); absent/0 -> 120s default.
+    let timeout_ms = parsed
+        .get("timeout")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+                .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
+        })
+        .filter(|t| *t > 0)
+        .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS);
+    let metadata = parsed.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    // Machine cwd (round43 §3): spawn on the worker via its driver —
+    // never a local spawn. Runs before the local no-execution-plane
+    // gate below, which is local-only (the worker is the plane here).
+    if let Some((machine, rest)) = shell_machine_candidate(&cwd_raw) {
+        return shell_create_on_machine(&s, command, machine, rest, timeout_ms, metadata).await;
     }
     let cwd = match crate::tools::validate_workdir(std::path::Path::new(&s.directory), &cwd_raw) {
         Ok(p) => p,
@@ -8474,17 +8776,6 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
             .into_response();
     }
     let id = crate::types::gen_id("sh");
-    // `timeout` is milliseconds (tools.rs bash semantics); absent/0 -> 120s default.
-    let timeout_ms = parsed
-        .get("timeout")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
-                .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
-        })
-        .filter(|t| *t > 0)
-        .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS);
-    let metadata = parsed.get("metadata").cloned().unwrap_or_else(|| json!({}));
     let entry = json!({
         "id": id.clone(),
         "status": "running",
@@ -8574,29 +8865,57 @@ async fn shell_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> 
     }
 }
 
-async fn shell_delete(Path(id): Path<String>) -> StatusCode {
-    // Kill a still-running child by pid (stored by shell_create at spawn);
-    // only while running, so a recycled pid of an exited command is never signalled.
-    let pid = {
+async fn shell_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    // Machine records (round43 §3): kill through the driver handle —
+    // the stored pid is the WORKER's and must never be signalled
+    // locally. Detection is by the `_machine*` keys, checked first.
+    let (machine_running, existed_machine, local_pid) = {
         let mut guard = lock_shell_runs();
-        let pid = guard
-            .iter()
-            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-            .filter(|e| e.get("status").and_then(|v| v.as_str()) == Some("running"))
-            .and_then(|e| {
-                e.get("_pid")
-                    .or_else(|| e.get("pid"))
-                    .and_then(|v| v.as_u64())
-                    .and_then(|p| u32::try_from(p).ok())
-            })
-            .filter(|p| *p > 0);
+        let found = guard.iter().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
+        let is_machine = found.is_some_and(|e| e.get("_machine_proc").is_some() || e.get("_machine").is_some());
+        let running = found.is_some_and(|e| e.get("status").and_then(|v| v.as_str()) == Some("running"));
+        let local_pid = if is_machine || !running {
+            None
+        } else {
+            found
+                .and_then(|e| {
+                    e.get("_pid")
+                        .or_else(|| e.get("pid"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|p| u32::try_from(p).ok())
+                })
+                .filter(|p| *p > 0)
+        };
         guard.retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
-        pid
+        (is_machine && running, is_machine, local_pid)
     };
-    if let Some(pid) = pid {
+    if existed_machine {
+        if machine_running {
+            if let Some(handle) = shell_machine_handle_take(&id) {
+                handle.kill(crate::machine_wire::Signal::Sigterm);
+                // Fire-and-forget escalation so DELETE stays 204-immediate.
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    if handle.is_running() {
+                        handle.kill(crate::machine_wire::Signal::Sigkill);
+                    }
+                });
+            } else {
+                shell_machine_handle_remove(&id);
+            }
+        } else {
+            shell_machine_handle_remove(&id);
+        }
+        shell_publish(&s.bus, "shell.deleted", json!({"id": id.clone()}));
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    // Local records: kill a still-running child by pid (stored by
+    // shell_create at spawn); only while running, so a recycled pid
+    // of an exited command is never signalled.
+    if let Some(pid) = local_pid {
         let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
     }
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn shell_output(
@@ -13002,39 +13321,10 @@ async fn machine_link_upgrade(State(s): State<crate::AppState>, req: axum::extra
         Err(e) => return e.into_response(),
     };
     // Snapshot the pending invite secrets and paired worker keys
-    // for the Noise XX link handshake
-    // (`tunnel_ws::MachineLinkResponder`): an unknown worker key is
-    // admitted only with a live invite secret byte-equal to one
-    // whose invite has not expired; a paired key reconnects
-    // whatever secret it carries (`identify` first). Both are
-    // copied out of `lock_machines` before the upgrade so no store
-    // lock is held across the socket's life.
-    let config = {
-        let guard = lock_machines();
-        let invites = guard
-            .iter()
-            .filter_map(|rec| {
-                let secret = crate::tunnel_ws::decode_link_secret_b64url(&rec.invite_secret)?;
-                Some(crate::tunnel_ws::LinkInviteSecret {
-                    machine: rec.name.clone(),
-                    secret,
-                    expires_ms: rec.invite_expires,
-                })
-            })
-            .collect::<Vec<_>>();
-        let paired = guard
-            .iter()
-            .filter_map(|rec| {
-                let key = crate::tunnel_ws::decode_link_secret_b64url(rec.worker_key.as_deref()?)?;
-                Some((key, rec.name.clone()))
-            })
-            .collect::<Vec<_>>();
-        crate::tunnel_ws::MachineLinkConfig {
-            home_seed: crate::tunnel_ws::process_machine_link_seed(),
-            invites,
-            paired,
-        }
-    };
+    // for the Noise XX link handshake (see
+    // `machine_link_config_snapshot`); copied out before the
+    // upgrade so no store lock is held across the socket's life.
+    let config = machine_link_config_snapshot();
     ws.on_upgrade(move |socket| crate::tunnel_ws::machine_link_ws_with_permit(socket, config, Some(permit)))
         .into_response()
 }
@@ -13094,6 +13384,43 @@ fn lock_machines() -> MutexGuard<'static, Vec<MachineRecord>> {
     MACHINES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Snapshot the responder config for one machine-link connection
+/// (WS upgrade in `machine_link_upgrade`, Iroh serve loop in
+/// `tunnel_ws::spawn_machine_iroh_serve`): the home seed plus every
+/// pending invite secret and paired worker key copied out of the
+/// machine store, so no store lock is held across a socket's life
+/// and admission is identical on both transports — an unknown
+/// worker key is admitted only with a live invite secret
+/// byte-equal to one whose invite has not expired; a paired key
+/// reconnects whatever secret it carries (`identify` first).
+/// Refreshed per connection accept, never per message.
+pub(crate) fn machine_link_config_snapshot() -> crate::tunnel_ws::MachineLinkConfig {
+    let guard = lock_machines();
+    let invites = guard
+        .iter()
+        .filter_map(|rec| {
+            let secret = crate::tunnel_ws::decode_link_secret_b64url(&rec.invite_secret)?;
+            Some(crate::tunnel_ws::LinkInviteSecret {
+                machine: rec.name.clone(),
+                secret,
+                expires_ms: rec.invite_expires,
+            })
+        })
+        .collect::<Vec<_>>();
+    let paired = guard
+        .iter()
+        .filter_map(|rec| {
+            let key = crate::tunnel_ws::decode_link_secret_b64url(rec.worker_key.as_deref()?)?;
+            Some((key, rec.name.clone()))
+        })
+        .collect::<Vec<_>>();
+    crate::tunnel_ws::MachineLinkConfig {
+        home_seed: crate::tunnel_ws::process_machine_link_seed(),
+        invites,
+        paired,
+    }
+}
+
 fn machine_registered(name: &str) -> bool {
     lock_machines().iter().any(|m| m.name == name)
 }
@@ -13113,10 +13440,18 @@ fn record_proven_worker_key(rec: &mut MachineRecord, key_b64: &str) {
 
 /// Bind a hello-accepted link socket into the HTTP store: the
 /// machine is paired under the proven key, any refusal clears,
-/// and the hello overlay (os/arch/version/websocket connection)
-/// goes live until the socket drops. Called from the link run
-/// loop at hello-accept (`tunnel_ws::machine_link_ws_run`).
-pub(crate) fn machine_link_accepted(socket_id: u64, machine: &str, hello: &crate::tunnel_ws::LinkHello, worker_key: [u8; 32]) {
+/// and the hello overlay (os/arch/version?, `{type:
+/// connection_type}` — `"websocket"` on the WS carrier, `"iroh"`
+/// on the Iroh carrier) goes live until the socket drops. Called
+/// from the link run loop at hello-accept
+/// (`tunnel_ws::machine_link_ws_run` / the Iroh serve loop).
+pub(crate) fn machine_link_accepted(
+    socket_id: u64,
+    machine: &str,
+    hello: &crate::tunnel_ws::LinkHello,
+    worker_key: [u8; 32],
+    connection_type: &str,
+) {
     let mut status = json!({
         "type": "online",
         "os": hello.os,
@@ -13126,7 +13461,7 @@ pub(crate) fn machine_link_accepted(socket_id: u64, machine: &str, hello: &crate
         map.insert("version".to_owned(), json!(version));
     }
     if let Some(map) = status.as_object_mut() {
-        map.insert("connection".to_owned(), json!({"type": "websocket"}));
+        map.insert("connection".to_owned(), json!({"type": connection_type}));
     }
     let key_b64 = base64url(&worker_key);
     let mut guard = lock_machines();
@@ -13188,11 +13523,31 @@ pub(crate) fn machine_link_dropped(socket_id: u64, machine: &str) {
     }
 }
 
+/// Dial a stored machine over iroh: resolves the machine's stored
+/// `reach` and, iff it carries an iroh entry (appended by
+/// `machine_add` when this home's endpoint bound), opens one
+/// carrier bi-stream to the join `home` endpoint id
+/// (`crate::machine_iroh::dial_reach`; records minted here share this
+/// home, so that id is this node's own). `None` for unknown machines,
+/// url-only reach, or a failed dial. The inbound serve side is
+/// `tunnel_ws::spawn_machine_iroh_serve`; this remains the bounded
+/// dial entry only — no HTTP surface.
+#[allow(dead_code)]
+pub(crate) async fn dial_machine_by_reach(name: &str) -> Option<(crate::machine_iroh::SendStream, crate::machine_iroh::RecvStream)> {
+    let reach = {
+        let guard = lock_machines();
+        let rec = guard.iter().find(|m| m.name == name)?;
+        rec.reach.as_array()?.clone()
+    };
+    crate::machine_iroh::dial_reach(&reach, crate::machine_iroh::home_endpoint_id()).await
+}
+
 /// `experimental.machines` resolution (config.rs `resolve_feature_flags` is
 /// not exposed for this key): OPENCODE_FLAGS explicit/all, then config
 /// `experimental.machines`/`all_flags` (dir chain, then global file), then
-/// channel default (dev/local/unset on).
-fn machines_enabled(directory: &str) -> bool {
+/// channel default (dev/local/unset on). `pub(crate)` for the `main.rs`
+/// startup gate of the Iroh serve loop (same flag as the WS link route).
+pub(crate) fn machines_enabled(directory: &str) -> bool {
     if let Ok(flags) = std::env::var("OPENCODE_FLAGS") {
         let (mut explicit, mut all) = (None::<bool>, false);
         for item in flags.split(',') {
@@ -13460,13 +13815,29 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
         )
         .into_response();
     }
+    // Iroh reach append (upstream `handlers/machine.ts:684-688`:
+    // validate payload reach → maybe-bind → append
+    // `{type:"iroh"}` after caller URLs → join-length recheck below).
+    // The append happens only when this node's home endpoint binds
+    // (bounded wait); bind failure/timeout keeps the WS-only reach,
+    // upstream's fallback. The appended list is what the join carries,
+    // what the store keeps, and what the response returns.
+    let mut reach_with_iroh = reach_arr.clone();
+    let bound = tokio::time::timeout(std::time::Duration::from_secs(5), crate::machine_iroh::home_endpoint())
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if bound {
+        reach_with_iroh.push(crate::machine_iroh::iroh_reach_entry());
+    }
     let expires = crate::types::now_ms() + 300_000;
     let secret = base64url(&random_bytes(32));
     // Home identity is the server's one persistent seed (shared with
     // the link handler via `machine::home_seed`), never per-add random:
     // a real worker checks it against link message 2 after restart.
     let home = crate::machine::home_b64url();
-    let join_payload = json!({"v": 1, "home": home, "secret": secret, "expires": expires, "reach": reach_arr});
+    let join_payload = json!({"v": 1, "home": home, "secret": secret, "expires": expires, "reach": &reach_with_iroh});
     let join = format!("ocjoin_{}", base64url(join_payload.to_string().as_bytes()));
     if join.len() > 4096 {
         return err_status(
@@ -13481,14 +13852,14 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
     {
         let mut guard = lock_machines();
         if let Some(rec) = guard.iter_mut().find(|m| m.name == name) {
-            rec.reach = Value::Array(reach_arr.clone());
-            rec.invite_secret = secret;
+            rec.reach = Value::Array(reach_with_iroh.clone());
+            rec.invite_secret = secret.clone();
             rec.invite_expires = expires;
             rec.invite_replace = replace;
         } else {
             guard.push(MachineRecord {
                 name: name.clone(),
-                reach: Value::Array(reach_arr.clone()),
+                reach: Value::Array(reach_with_iroh.clone()),
                 invite_secret: secret,
                 invite_expires: expires,
                 invite_replace: replace,
@@ -13499,7 +13870,7 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
             });
         }
     }
-    Json(json!({"data": {"name": name, "join": join, "expires": expires, "reach": reach_arr}})).into_response()
+    Json(json!({"data": {"name": name, "join": join, "expires": expires, "reach": reach_with_iroh}})).into_response()
 }
 
 /// Upstream registers no GET on `/api/experimental/machine/{name}`
@@ -14822,7 +15193,7 @@ fn session_is_running(id: &str) -> bool {
 fn spawn_session_run(engine: std::sync::Arc<crate::session::Engine>, id: String, text: String) {
     running_mark(&id);
     tokio::spawn(async move {
-        let result = engine.run_prompt(&id, text).await;
+        let result = engine.run_prompt_supervised(&id, text, Vec::new(), Vec::new()).await;
         running_clear(&id);
         if let Err(e) = result {
             engine
