@@ -3,6 +3,9 @@ use crate::providers::Registry;
 use crate::storage::Db;
 use crate::tools;
 use crate::types::*;
+// Re-exported so the `failedMessageDecode` parity seam is reachable as
+// `session::{error_ref, message_decode_error_body}` as well as via `types`.
+pub use crate::types::{error_ref, message_decode_error_body};
 use anyhow::Context;
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -134,6 +137,23 @@ fn inbox_payload_files(payload: &Value) -> Vec<Value> {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default()
+}
+
+/// Upstream `failedMessageDecode` log line (`handlers/session-error.ts`):
+/// `failed to decode session message` annotated `{ref, sessionID,
+/// messageID}`. `ref_id` must be the same [`error_ref`] value passed to
+/// [`message_decode_error_body`] so log and response correlate. The
+/// `ref` field name needs a string literal in `tracing` (`ref` is a
+/// Rust keyword). Wired at the stored-message decode site in
+/// `db_messages_with_rowids`; see there for why that site logs but
+/// preserves its existing fallback instead of surfacing the body.
+pub fn log_message_decode_failure(ref_id: &str, session_id: &str, message_id: &str) {
+    tracing::error!(
+        "ref" = %ref_id,
+        sessionID = %session_id,
+        messageID = %message_id,
+        "failed to decode session message"
+    );
 }
 
 /// Session-scoped failure mirroring the wire errors the HTTP layer maps:
@@ -1011,10 +1031,34 @@ impl Engine {
     fn db_messages_with_rowids(&self, session_id: &str) -> Vec<(i64, Value)> {
         let result = (|| -> rusqlite::Result<Vec<(i64, Value)>> {
             let conn = self.db.conn.lock().unwrap();
-            let mut stmt = conn.prepare("SELECT rowid, data_json FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
-            let rows = stmt.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let mut stmt = conn.prepare("SELECT rowid, id, data_json FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
+            let rows = stmt.query_map([session_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?;
             Ok(rows
-                .map(|r| r.map(|(rowid, s)| (rowid, serde_json::from_str::<Value>(&s).unwrap_or(Value::Null))))
+                .map(|r| {
+                    r.map(|(rowid, message_id, s)| {
+                        // Stored-message decode failure: upstream
+                        // `failedMessageDecode` logs + surfaces
+                        // `UnknownError{ref}` via
+                        // `message_decode_error_body`. This closure is
+                        // infallible (`Vec<(rowid, Value)>`; callers
+                        // `durable_messages`/`diff_since` likewise) and
+                        // the HTTP mapping lives outside this module, so
+                        // surfacing the body here is not behavior-
+                        // preserving. Log with a fresh ref (correlates
+                        // 1:1 with the body once a caller surfaces it)
+                        // and keep the existing `Value::Null` fallback.
+                        let v = match serde_json::from_str::<Value>(&s) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                log_message_decode_failure(&error_ref(), session_id, &message_id);
+                                Value::Null
+                            }
+                        };
+                        (rowid, v)
+                    })
+                })
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })();
         match result {
@@ -4406,6 +4450,28 @@ mod tests {
             .collect()
     }
 
+    /// Stored-message decode failure (`db_messages_with_rowids`) keeps
+    /// the pre-existing `Value::Null` fallback — now additionally logged
+    /// via `log_message_decode_failure` — and valid rows / the success
+    /// path are unaffected.
+    #[test]
+    fn corrupt_stored_message_falls_back_to_null() {
+        let engine = engine_with_fixture();
+        {
+            let conn = engine.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, session_id, data_json) VALUES (?1, ?2, ?3)",
+                rusqlite::params!["msg_corrupt", "ses_test", "{not json"],
+            )
+            .unwrap();
+        }
+        let (page, _, _) = engine.list_messages_page("ses_test", None, 50, None).unwrap();
+        assert_eq!(page.iter().filter(|m| m.is_null()).count(), 1);
+        let present: Vec<&str> = page.iter().filter_map(|m| m.get("id").and_then(|v| v.as_str())).collect();
+        assert_eq!(present.len(), fixture_messages().len());
+        assert!(present.contains(&"msg_z"));
+    }
+
     /// Upstream: omission retains the full transcript in durable sequence
     /// reversed (default `desc`); type filter applies before pagination in
     /// either direction, with `previous`/`next` round-trips.
@@ -6671,9 +6737,14 @@ mod handler_policy_parity_tests {
     // the diff-handler mapping only: HTTP handlers built on
     // `types::not_found(.., "sessionID", ..)` synthesize
     // `"sessionID not found: {id}"` instead (types.rs), a divergence
-    // outside this module. The `failedMessageDecode` half of the
-    // upstream test has no Rust seam (no MessageDecodeError type, no
-    // mapping/logging-annotation helper) and is not pinned here.
+    // outside this module. The `failedMessageDecode` half is pinned
+    // below against `types::message_decode_error_body` +
+    // `log_message_decode_failure` (`handlers/session-error.ts:26-34`).
+    // Wiring note: the one stored-message decode site in this module
+    // (`db_messages_with_rowids`) logs via the helper but preserves its
+    // infallible `Value::Null` fallback (its callers return plain
+    // `Vec<Value>`), so no HTTP body is surfaced there yet; the corrupt-
+    // row fallback is pinned in `mod tests`.
     #[test]
     fn missing_session_mapping_matches_upstream() {
         let session_id = "ses_handler_policy";
@@ -6688,5 +6759,39 @@ mod handler_policy_parity_tests {
             })
         );
         assert_eq!(err.to_string(), format!("Session not found: {session_id}"));
+    }
+
+    // Upstream `failedMessageDecode` (`handlers/session-error.ts:26-34`):
+    // log `failed to decode session message` annotated
+    // `{ref, sessionID, messageID}` and respond
+    // `UnknownError{message: "Unexpected server error...", ref}` with
+    // `ref` matching `^err_[0-9a-f]{8}$`. The body carries no
+    // session/message ids (log annotation only).
+    #[test]
+    fn failed_message_decode_body_matches_upstream() {
+        let ref_id = super::error_ref();
+        assert_eq!(ref_id.len(), 12);
+        assert!(ref_id.starts_with("err_"));
+        assert!(
+            ref_id[4..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "{ref_id}"
+        );
+        let body = super::message_decode_error_body(&ref_id, "ses_handler_policy", "msg_1");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "_tag": "UnknownError",
+                "message": "Unexpected server error. Check server logs for details.",
+                "ref": ref_id,
+            })
+        );
+    }
+
+    #[test]
+    fn failed_message_decode_log_helper_is_noop_without_subscriber() {
+        // No tracing subscriber is installed in unit tests; the call
+        // must simply not panic (the wired site exercises it for real
+        // when a subscriber is present).
+        super::log_message_decode_failure(&super::error_ref(), "ses_handler_policy", "msg_1");
     }
 }

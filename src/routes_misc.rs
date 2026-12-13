@@ -6164,6 +6164,16 @@ struct PersistentMeta {
     cwd: String,
     cols: u16,
     rows: u16,
+    /// Hub child pid recorded at create (R24-3): lets an imported
+    /// (replacement-process) Info still report the original child's
+    /// pid upstream-style when no live hub handle exists here.
+    pid: u32,
+    /// Creation time, unix epoch milliseconds (daemon `started_at`).
+    created_ms: i64,
+    /// Live hub handle clone when this process spawned the child;
+    /// `None` for DB-imported metas. Backs the daemon-socket hooks
+    /// (which have no `AppState`) with status/output/snapshot text.
+    handle: Option<crate::pty_ws::PtyHandle>,
 }
 
 static PERSISTENT_PTYS: Mutex<Vec<PersistentMeta>> = Mutex::new(Vec::new());
@@ -6184,10 +6194,11 @@ fn pty_not_found(id: &str) -> axum::response::Response {
 fn persistent_info(s: &crate::AppState, meta: &PersistentMeta) -> Value {
     let (pid, status, output) = match s.pty_hub.get(&meta.id) {
         Some(h) => (h.pid, h.status(), h.output_value()),
-        None => (0, "exited", json!({"head": 0, "tail": 0})),
+        // Imported meta (no live handle in this process): report the
+        // pid recorded at create (R24-3), status exited.
+        None => (meta.pid, "exited", json!({"head": 0, "tail": 0})),
     };
-    let hs = handoff_snapshot();
-    json!({
+    let mut info = json!({
         "id": meta.id,
         "title": meta.user_title.clone().unwrap_or_else(|| meta.create_title.clone()),
         "command": meta.command,
@@ -6200,14 +6211,368 @@ fn persistent_info(s: &crate::AppState, meta: &PersistentMeta) -> Value {
         "foregroundProcess": Value::Null,
         "size": {"cols": meta.cols, "rows": meta.rows},
         "output": output,
-        // Additive local fields (not in upstream Info schema): the
-        // server-global handoff signal, visible here and in snapshot.info.
-        "handoffInFlight": hs.in_flight,
-        "in_flight": hs.in_flight,
-        "savedScripts": hs.saved_scripts,
-        "handoffRuns": hs.runs,
-        "handoffDiscards": hs.discards,
+    });
+    // R24-3: upstream `PersistentPty.Info` (schema/persistent-pty.ts)
+    // has exactly the fields above — the exact-match assertions in
+    // upstream persistent-pty.test.ts (e.g. :86, Info decodes) reject
+    // extras. The server-global handoff signal fields below are
+    // local-only diagnostics: emitted only in legacy mode (neither
+    // `OPENCODE_RUST_PTY_ROOT` nor a handoff directory configured),
+    // which keeps the already-ported Rust handoff tests green; in
+    // upstream-parity mode (root/handoff env set, the shim-forwarded
+    // case) Info is schema-exact.
+    if !crate::pty_ws::persistent_upstream_exact_shapes() {
+        let hs = handoff_snapshot();
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("handoffInFlight".to_string(), json!(hs.in_flight));
+            obj.insert("in_flight".to_string(), json!(hs.in_flight));
+            obj.insert("savedScripts".to_string(), json!(hs.saved_scripts));
+            obj.insert("handoffRuns".to_string(), json!(hs.runs));
+            obj.insert("handoffDiscards".to_string(), json!(hs.discards));
+        }
+    }
+    info
+}
+
+// --- daemon-socket data hooks (R24-3, protocol-9 `list`/`get`/…) ---
+// Called from `pty_ws::PersistentDaemon` connection threads, which have
+// no `AppState`; hence metas carry their hub handle. Values follow the
+// upstream daemon `ProcessInfo` wire shape (`daemon.ts`/`protocol.rs`).
+
+fn persistent_daemon_num(id: &str) -> Option<u64> {
+    id.strip_prefix("pty_persistent_").and_then(|s| s.parse().ok())
+}
+
+fn daemon_process_value(m: &PersistentMeta) -> Value {
+    let id = persistent_daemon_num(&m.id).unwrap_or(0);
+    let (pid, status, output): (u32, &str, Value) = match &m.handle {
+        Some(h) => (if h.pid > 0 { h.pid } else { m.pid }, h.status(), h.output_value()),
+        None => (m.pid, "exited", json!({"head": 0, "tail": 0})),
+    };
+    let lifecycle = if status == "running" {
+        json!({"status": "running"})
+    } else {
+        json!({"status": "exited", "exit_code": Value::Null})
+    };
+    let mut command: Vec<Value> = vec![json!(m.command)];
+    command.extend(m.args.iter().map(|a| json!(a)));
+    json!({
+        "id": id,
+        "mode": "pty",
+        "pid": pid,
+        "command": command,
+        "cwd": m.cwd,
+        "group_id": m.session_id,
+        "lifecycle": lifecycle,
+        "output_head": output.get("head").cloned().unwrap_or(json!(0)),
+        "output_tail": output.get("tail").cloned().unwrap_or(json!(0)),
+        "started_at": m.created_ms.max(0),
+        "exited_at": Value::Null,
+        "pty": {
+            "title": m.user_title.clone().unwrap_or_else(|| m.create_title.clone()),
+            "user_title": m.user_title,
+            "foreground_process": Value::Null,
+            "cols": m.cols,
+            "rows": m.rows,
+        },
     })
+}
+
+fn persistent_daemon_find_meta(id: u64) -> Option<PersistentMeta> {
+    let guard = lock_persistent();
+    guard
+        .iter()
+        .find(|m| persistent_daemon_num(&m.id) == Some(id))
+        .map(|m| PersistentMeta {
+            id: m.id.clone(),
+            session_id: m.session_id.clone(),
+            create_title: m.create_title.clone(),
+            user_title: m.user_title.clone(),
+            command: m.command.clone(),
+            args: m.args.clone(),
+            cwd: m.cwd.clone(),
+            cols: m.cols,
+            rows: m.rows,
+            pid: m.pid,
+            created_ms: m.created_ms,
+            handle: m.handle.clone(),
+        })
+}
+
+/// Protocol-9 `list`: pty processes (pipe mode is always empty here —
+/// this daemon serves terminals only, see R24 blockers).
+#[must_use]
+pub(crate) fn persistent_daemon_list(pipe_mode: bool) -> Vec<Value> {
+    if pipe_mode {
+        return Vec::new();
+    }
+    let guard = lock_persistent();
+    let mut metas: Vec<&PersistentMeta> = guard.iter().collect();
+    metas.sort_by_key(|m| persistent_daemon_num(&m.id).unwrap_or(u64::MAX));
+    metas.into_iter().map(daemon_process_value).collect()
+}
+
+/// Protocol-9 `get`.
+#[must_use]
+pub(crate) fn persistent_daemon_get(id: u64) -> Option<Value> {
+    persistent_daemon_find_meta(id).map(|m| daemon_process_value(&m))
+}
+
+/// Protocol-9 `snapshot` wire response. Checkpoint is empty (this
+/// server has no ghostty screen checkpoint; see R24 blockers).
+#[must_use]
+pub(crate) fn persistent_daemon_snapshot(id: u64) -> Option<Value> {
+    let meta = persistent_daemon_find_meta(id)?;
+    let text = meta.handle.as_ref().map_or_else(String::new, |h| h.snapshot_text());
+    Some(json!({
+        "type": "snapshot",
+        "process": daemon_process_value(&meta),
+        "text": text,
+        "checkpoint_base64": "",
+        "cursor_x": 0,
+        "cursor_y": 0,
+    }))
+}
+
+/// Protocol-9 `read_rows` wire response: last `rows` screen lines
+/// (terminal height when `rows` is `None`), from the snapshot text.
+#[must_use]
+pub(crate) fn persistent_daemon_read_rows(id: u64, rows: Option<u64>) -> Option<Value> {
+    let meta = persistent_daemon_find_meta(id)?;
+    let text = meta.handle.as_ref().map_or_else(String::new, |h| h.snapshot_text());
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    // split() yields a trailing "" for a trailing newline; upstream
+    // rows are screen lines without that artefact.
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let want = rows.filter(|n| *n > 0).unwrap_or_else(|| u64::from(meta.rows.max(1))) as usize;
+    if lines.len() > want {
+        lines = lines[lines.len() - want..].to_vec();
+    }
+    Some(json!({
+        "type": "rows",
+        "process": daemon_process_value(&meta),
+        "lines": lines,
+        "cursor_x": 0,
+        "cursor_y": 0,
+    }))
+}
+
+/// Protocol-9 `rename`: empty/null title clears the user title
+/// (upstream daemon `user_title` semantics).
+pub(crate) fn persistent_daemon_rename(id: u64, title: Option<String>) -> bool {
+    let mut guard = lock_persistent();
+    match guard.iter_mut().find(|m| persistent_daemon_num(&m.id) == Some(id)) {
+        Some(m) => {
+            m.user_title = title.filter(|t| !t.is_empty());
+            true
+        }
+        None => false,
+    }
+}
+
+/// Protocol-9 `terminate`: forget the meta and kill the hub child.
+/// (DB row cleanup needs `AppState` and is left to the HTTP delete
+/// path; a stale row may re-import on a later handoff POST.)
+pub(crate) fn persistent_daemon_terminate(id: u64) -> bool {
+    let (removed, handle) = {
+        let mut guard = lock_persistent();
+        let mut handle = None;
+        let before = guard.len();
+        guard.retain(|m| {
+            if persistent_daemon_num(&m.id) == Some(id) {
+                handle = m.handle.clone();
+                false
+            } else {
+                true
+            }
+        });
+        (guard.len() != before, handle)
+    };
+    if let Some(h) = handle {
+        let _ = h.kill();
+    }
+    if removed {
+        PERSISTENT_CURRENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| persistent_daemon_num(v) != Some(id));
+    }
+    removed
+}
+
+/// Hub handle for a daemon numeric id (protocol-9 subscribe/write
+/// bridging from `pty_ws` connection threads, which have no AppState).
+#[must_use]
+pub(crate) fn persistent_daemon_handle(id: u64) -> Option<crate::pty_ws::PtyHandle> {
+    persistent_daemon_find_meta(id).and_then(|m| m.handle)
+}
+
+// --- detached daemon client (root mode, R25-2) ---
+// When `OPENCODE_RUST_PTY_ROOT` is set, a detached daemon process
+// (`__pty-daemon`) owns terminals; these handlers adopt it via
+// `service.json` + protocol-9 ops and project its `ProcessInfo`
+// values to `PersistentPty.Info`. Daemon unreachable -> fall back to
+// the legacy local (hub/meta) behaviour below each branch.
+
+fn daemon_process_to_info(process: &Value) -> Value {
+    let num = process.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let command_items: Vec<String> = process
+        .get("command")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let (command, args) = match command_items.split_first() {
+        Some((first, rest)) => (first.clone(), rest.to_vec()),
+        None => (crate::pty_ws::DEFAULT_SHELL.to_owned(), Vec::new()),
+    };
+    let pty = process.get("pty").cloned().unwrap_or(json!({}));
+    let user_title = pty.get("user_title").cloned().unwrap_or(Value::Null);
+    let title = match &user_title {
+        Value::String(t) if !t.is_empty() => t.clone(),
+        _ => pty.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+    };
+    let status = process
+        .pointer("/lifecycle/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("exited")
+        .to_owned();
+    json!({
+        "id": format!("pty_persistent_{num}"),
+        "title": title,
+        "command": command,
+        "args": args,
+        "cwd": process.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
+        "status": status,
+        "pid": process.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
+        "sessionID": process.get("group_id").and_then(|v| v.as_str()).unwrap_or(""),
+        "userTitle": user_title,
+        "foregroundProcess": pty.get("foreground_process").cloned().unwrap_or(Value::Null),
+        "size": {
+            "cols": pty.get("cols").and_then(|v| v.as_u64()).unwrap_or(80),
+            "rows": pty.get("rows").and_then(|v| v.as_u64()).unwrap_or(24),
+        },
+        "output": {
+            "head": process.get("output_head").and_then(|v| v.as_u64()).unwrap_or(0),
+            "tail": process.get("output_tail").and_then(|v| v.as_u64()).unwrap_or(0),
+        },
+    })
+}
+
+/// Merge a daemon `ProcessInfo` into the local meta registry (+ DB
+/// row + counter bump) so legacy paths (import, current-mapping)
+/// resolve the id in this process. Returns the string id.
+fn adopt_daemon_process(s: &crate::AppState, process: &Value) -> Option<String> {
+    let num = process.get("id").and_then(|v| v.as_u64())?;
+    let id = format!("pty_persistent_{num}");
+    PERSISTENT_COUNTER.fetch_max(num + 1, std::sync::atomic::Ordering::SeqCst);
+    let pty = process.get("pty").cloned().unwrap_or(json!({}));
+    let command_items: Vec<String> = process
+        .get("command")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let (command, args) = match command_items.split_first() {
+        Some((first, rest)) => (first.clone(), rest.to_vec()),
+        None => (crate::pty_ws::DEFAULT_SHELL.to_owned(), Vec::new()),
+    };
+    let pid = process
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let cols = pty
+        .get("cols")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(80);
+    let rows = pty
+        .get("rows")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(24);
+    let user_title = pty
+        .get("user_title")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    let meta = {
+        let mut guard = lock_persistent();
+        if let Some(existing) = guard.iter_mut().find(|m| m.id == id) {
+            existing.pid = pid;
+            existing.cols = cols;
+            existing.rows = rows;
+            existing.user_title = user_title.clone();
+            PersistentMeta {
+                id: existing.id.clone(),
+                session_id: existing.session_id.clone(),
+                create_title: existing.create_title.clone(),
+                user_title: existing.user_title.clone(),
+                command: existing.command.clone(),
+                args: existing.args.clone(),
+                cwd: existing.cwd.clone(),
+                cols: existing.cols,
+                rows: existing.rows,
+                pid: existing.pid,
+                created_ms: existing.created_ms,
+                handle: existing.handle.clone(),
+            }
+        } else {
+            let meta = PersistentMeta {
+                id: id.clone(),
+                session_id: process.get("group_id").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                create_title: pty.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                user_title,
+                command,
+                args,
+                cwd: process.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                cols,
+                rows,
+                pid,
+                created_ms: process
+                    .get("started_at")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(|| crate::types::now_ms()),
+                handle: None,
+            };
+            guard.push(PersistentMeta {
+                id: meta.id.clone(),
+                session_id: meta.session_id.clone(),
+                create_title: meta.create_title.clone(),
+                user_title: meta.user_title.clone(),
+                command: meta.command.clone(),
+                args: meta.args.clone(),
+                cwd: meta.cwd.clone(),
+                cols: meta.cols,
+                rows: meta.rows,
+                pid: meta.pid,
+                created_ms: meta.created_ms,
+                handle: None,
+            });
+            meta
+        }
+    };
+    persist_pty_meta(s, &meta);
+    Some(id)
+}
+
+/// Daemon `get` for a string id: `None` = daemon unreachable (fall
+/// back locally), `Some(None)` = reachable but not found (404),
+/// `Some(Some(process))` = found.
+fn root_daemon_get(s: &crate::AppState, id: &str) -> Option<Option<Value>> {
+    let _ = s;
+    let num = persistent_daemon_num(id)?;
+    let (_, reg) = crate::pty_ws::daemon_registration_from_env()?;
+    let resp = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "get", "id": num}))?;
+    Some(resp.get("process").cloned())
+}
+
+fn adopt_from_daemon(s: &crate::AppState, id: &str) -> bool {
+    match root_daemon_get(s, id) {
+        Some(Some(process)) => adopt_daemon_process(s, &process).is_some(),
+        _ => false,
+    }
 }
 
 fn persistent_find(s: &crate::AppState, id: &str) -> Option<Value> {
@@ -6246,6 +6611,8 @@ fn pty_meta_row(m: &PersistentMeta) -> Value {
         "checkpoint": Value::Null,
         "cmd": cmd,
         "cwd": m.cwd,
+        "pid": m.pid,
+        "created": m.created_ms,
     })
 }
 
@@ -6333,6 +6700,92 @@ async fn persistent_create_impl(s: &crate::AppState, session_from_path: Option<S
         .unwrap_or_default();
     let mut cmd = vec![command.clone()];
     cmd.extend(args.iter().cloned());
+    // R25-2 detached-daemon mode (`OPENCODE_RUST_PTY_ROOT` set): a
+    // separate `__pty-daemon` process owns the terminal (survives
+    // this server). Spawn/adopt it, then `create_pty` over the
+    // protocol-9 socket; the daemon-assigned numeric id becomes
+    // `pty_persistent_<n>`. Validation above (incl. cwd) runs first,
+    // so invalid creates never start the daemon.
+    if crate::pty_ws::persistent_pty_root_from_env().is_some() {
+        let Some((_daemon_dir, reg)) = crate::pty_ws::ensure_external_daemon() else {
+            return err_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::types::err_body(
+                    "ServiceUnavailableError",
+                    "failed to start persistent PTY daemon",
+                    vec![("service", json!("opencode-pty"))],
+                ),
+            )
+            .into_response();
+        };
+        let env_value = parsed.get("env").cloned().unwrap_or_else(|| json!({}));
+        let request = json!({
+            "op": "create_pty",
+            "command": cmd,
+            "cwd": cwd_string.clone(),
+            "cols": cols,
+            "rows": rows,
+            "title": title,
+            "group_id": session_id,
+            "env": env_value,
+        });
+        let resp = crate::pty_ws::daemon_request_once(&reg, &request);
+        let process = resp.as_ref().and_then(|r| r.get("process").cloned());
+        let Some(process) = process else {
+            let message = resp
+                .as_ref()
+                .and_then(|r| r.get("message"))
+                .and_then(|v| v.as_str())
+                .map_or_else(|| "daemon create_pty failed".to_owned(), str::to_owned);
+            return err_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::types::err_body(
+                    "ServiceUnavailableError",
+                    &format!("failed to start persistent PTY: {message}"),
+                    vec![("service", json!("opencode-pty"))],
+                ),
+            )
+            .into_response();
+        };
+        let num = process.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        PERSISTENT_COUNTER.fetch_max(num + 1, std::sync::atomic::Ordering::SeqCst);
+        let id = format!("pty_persistent_{num}");
+        let pty = process.get("pty").cloned().unwrap_or(json!({}));
+        let meta = PersistentMeta {
+            id: id.clone(),
+            session_id: process.get("group_id").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+            create_title: pty.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+            user_title: pty
+                .get("user_title")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned),
+            command,
+            args,
+            cwd: cwd_string.clone(),
+            cols,
+            rows,
+            pid: process
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
+            created_ms: process
+                .get("started_at")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| crate::types::now_ms()),
+            handle: None,
+        };
+        let info = daemon_process_to_info(&process);
+        persist_pty_meta(s, &meta);
+        {
+            let mut guard = lock_persistent();
+            if !guard.iter().any(|m| m.id == id) {
+                guard.push(meta);
+            }
+        }
+        return Json(json!({"data": info})).into_response();
+    }
     // Spawn under pty_persistent_<n>; retry on the (rare) id collision.
     let mut spawned_id = None;
     for _ in 0..16 {
@@ -6368,6 +6821,11 @@ async fn persistent_create_impl(s: &crate::AppState, session_from_path: Option<S
         )
         .into_response();
     };
+    // R24-3 daemon layout: lazily create `<root>/<uuid>/service.json`
+    // + socket listener on first successful create (root mode only;
+    // never on invalid-cwd/failed spawns above, list or handoff).
+    let _daemon = crate::pty_ws::ensure_persistent_daemon();
+    let handle = s.pty_hub.get(&id);
     let meta = PersistentMeta {
         id: id.clone(),
         session_id,
@@ -6378,6 +6836,9 @@ async fn persistent_create_impl(s: &crate::AppState, session_from_path: Option<S
         cwd: cwd_string,
         cols,
         rows,
+        pid: handle.as_ref().map_or(0, |h| h.pid),
+        created_ms: crate::types::now_ms(),
+        handle,
     };
     let info = persistent_info(s, &meta);
     persist_pty_meta(s, &meta);
@@ -6398,6 +6859,26 @@ async fn persistent_create_session(
 }
 
 fn persistent_list_infos(s: &crate::AppState, session_filter: Option<&str>) -> Vec<Value> {
+    // R25-2: in root mode the detached daemon is authoritative
+    // (restart adoption: a fresh server lists the survivor's
+    // terminals). Unreachable daemon -> legacy local list below.
+    if crate::pty_ws::persistent_pty_root_from_env().is_some() {
+        if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
+            if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "list", "mode": "pty"})) {
+                if let Some(processes) = resp.get("processes").and_then(|v| v.as_array()) {
+                    let mut infos: Vec<Value> = Vec::new();
+                    for process in processes {
+                        adopt_daemon_process(s, process);
+                        let group = process.get("group_id").and_then(|v| v.as_str()).unwrap_or("");
+                        if session_filter.is_none_or(|f| group == f) {
+                            infos.push(daemon_process_to_info(process));
+                        }
+                    }
+                    return infos;
+                }
+            }
+        }
+    }
     let guard = lock_persistent();
     let mut metas: Vec<&PersistentMeta> = guard.iter().collect();
     metas.sort_by(|a, b| a.id.cmp(&b.id));
@@ -6417,6 +6898,16 @@ async fn persistent_list_session(State(s): State<crate::AppState>, Path(session_
 }
 
 async fn persistent_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if crate::pty_ws::persistent_pty_root_from_env().is_some() {
+        match root_daemon_get(&s, &id) {
+            Some(Some(process)) => {
+                adopt_daemon_process(&s, &process);
+                return Json(json!({"data": daemon_process_to_info(&process)})).into_response();
+            }
+            Some(None) => return pty_not_found(&id),
+            None => {}
+        }
+    }
     match persistent_find(&s, &id) {
         Some(info) => Json(json!({"data": info})).into_response(),
         None => pty_not_found(&id),
@@ -6432,6 +6923,45 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
             _ => return payload_error("request body must be a JSON object").into_response(),
         }
     };
+    // R25-2 root mode: forward resize/rename to the detached daemon
+    // (validating exactly like the local path first), then answer
+    // from a fresh daemon `get`. Reachable-not-found -> 404;
+    // unreachable daemon -> fall through to the local path.
+    if crate::pty_ws::persistent_pty_root_from_env().is_some() {
+        let size_opt = match persistent_size(&parsed) {
+            Err(resp) => return resp,
+            Ok(v) => v,
+        };
+        let title_patch: Option<Option<String>> = match parsed.get("title") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(t)) => Some(if t.is_empty() { None } else { Some(t.clone()) }),
+            Some(_) => return payload_error("title must be a string or null").into_response(),
+        };
+        if let Some(num) = persistent_daemon_num(&id) {
+            if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
+                if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "get", "id": num})) {
+                    if resp.get("process").is_none() {
+                        return pty_not_found(&id);
+                    }
+                    if let Some((cols, rows)) = size_opt {
+                        let _ = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "resize", "id": num, "cols": cols, "rows": rows}));
+                    }
+                    if let Some(new_title) = &title_patch {
+                        let title_value = new_title.as_ref().map_or(Value::Null, |t| json!(t));
+                        let _ = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "rename", "id": num, "title": title_value}));
+                    }
+                    if let Some(fresh) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "get", "id": num})) {
+                        if let Some(process) = fresh.get("process") {
+                            adopt_daemon_process(&s, process);
+                            return Json(json!({"data": daemon_process_to_info(process)})).into_response();
+                        }
+                    }
+                    return pty_not_found(&id);
+                }
+            }
+        }
+    }
     // Unknown id -> 404 on either path (checked before applying).
     {
         let guard = lock_persistent();
@@ -6476,6 +7006,9 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
             m.cwd.clone(),
             m.cols,
             m.rows,
+            m.pid,
+            m.created_ms,
+            m.handle.clone(),
         )
     }) {
         let meta = PersistentMeta {
@@ -6488,6 +7021,9 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
             cwd: m.6,
             cols: m.7,
             rows: m.8,
+            pid: m.9,
+            created_ms: m.10,
+            handle: m.11,
         };
         persist_pty_meta(&s, &meta);
     }
@@ -6498,6 +7034,31 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
 }
 
 async fn persistent_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    // R25-2 root mode: terminate on the detached daemon first;
+    // local meta/DB cleanup follows either way when reachable.
+    if crate::pty_ws::persistent_pty_root_from_env().is_some() {
+        if let Some(num) = persistent_daemon_num(&id) {
+            if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
+                if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "terminate", "id": num})) {
+                    let daemon_ok = resp.get("type").and_then(|v| v.as_str()) == Some("ok");
+                    let local_existed = {
+                        let mut guard = lock_persistent();
+                        let before = guard.len();
+                        guard.retain(|m| m.id != id);
+                        guard.len() != before
+                    };
+                    s.pty_hub.kill(&id);
+                    s.pty_persistent.kill(&id);
+                    let _ = s.engine.db.delete_pty_state(&id);
+                    PERSISTENT_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, v| v != &id);
+                    if daemon_ok || local_existed {
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    return pty_not_found(&id);
+                }
+            }
+        }
+    }
     let existed = {
         let mut guard = lock_persistent();
         let before = guard.len();
@@ -6515,6 +7076,31 @@ async fn persistent_delete(State(s): State<crate::AppState>, Path(id): Path<Stri
 }
 
 async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    // R25-2 root mode: snapshot text/offsets live in the detached
+    // daemon (this is the restart-adoption read path). Reachable
+    // error -> 404; unreachable -> legacy local snapshot below.
+    if crate::pty_ws::persistent_pty_root_from_env().is_some() {
+        if let Some(num) = persistent_daemon_num(&id) {
+            if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
+                if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "snapshot", "id": num})) {
+                    if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
+                        return pty_not_found(&id);
+                    }
+                    if let Some(process) = resp.get("process") {
+                        adopt_daemon_process(&s, process);
+                        let text = resp.get("text").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                        let info = daemon_process_to_info(process);
+                        let cursor_x = resp.get("cursor_x").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let cursor_y = resp.get("cursor_y").and_then(|v| v.as_u64()).unwrap_or(0);
+                        return Json(
+                            json!({"data": {"info": info, "text": text, "checkpoint": "", "cursor": {"x": cursor_x, "y": cursor_y}}}),
+                        )
+                        .into_response();
+                    }
+                }
+            }
+        }
+    }
     // Meta-first (preserves 404 + correct title/session): Info already
     // carries handoff fields and hub output offsets via persistent_info;
     // text comes from the live hub handle's captured ring, falling back
@@ -6538,14 +7124,18 @@ async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<St
     // No meta: preserve the persistent-store-only hit (imported
     // sessions) as before; hub-only ids no longer bridge (R23-17).
     if let Some(mut snap) = s.pty_persistent.snapshot(&id) {
-        // Merge server-global handoff signal fields (store info lacks them).
-        let hs = handoff_snapshot();
-        if let Some(info) = snap.get_mut("info").and_then(|v| v.as_object_mut()) {
-            info.insert("handoffInFlight".to_string(), json!(hs.in_flight));
-            info.insert("in_flight".to_string(), json!(hs.in_flight));
-            info.insert("savedScripts".to_string(), json!(hs.saved_scripts.clone()));
-            info.insert("handoffRuns".to_string(), json!(hs.runs));
-            info.insert("handoffDiscards".to_string(), json!(hs.discards));
+        // Merge server-global handoff signal fields (store info lacks
+        // them) — legacy mode only; upstream-exact mode leaves the
+        // store Info schema-exact (R24-3, see persistent_info).
+        if !crate::pty_ws::persistent_upstream_exact_shapes() {
+            let hs = handoff_snapshot();
+            if let Some(info) = snap.get_mut("info").and_then(|v| v.as_object_mut()) {
+                info.insert("handoffInFlight".to_string(), json!(hs.in_flight));
+                info.insert("in_flight".to_string(), json!(hs.in_flight));
+                info.insert("savedScripts".to_string(), json!(hs.saved_scripts.clone()));
+                info.insert("handoffRuns".to_string(), json!(hs.runs));
+                info.insert("handoffDiscards".to_string(), json!(hs.discards));
+            }
         }
         return Json(json!({"data": snap})).into_response();
     }
@@ -6561,6 +7151,53 @@ async fn persistent_read(
         let valid = raw.parse::<i64>().is_ok_and(|n| (1..=65535).contains(&n)) && !raw.contains('.');
         if !valid {
             return payload_error("lines must be an integer between 1 and 65535").into_response();
+        }
+    }
+    // R25-2 root mode: resolve the session's current terminal on
+    // the daemon (local current-map is empty after a restart):
+    // newest `group_id == session` process, then its snapshot text.
+    if crate::pty_ws::persistent_pty_root_from_env().is_some() {
+        if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
+            if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "list", "mode": "pty"})) {
+                if let Some(processes) = resp.get("processes").and_then(|v| v.as_array()).cloned() {
+                    let newest = processes
+                        .iter()
+                        .filter(|p| p.get("group_id").and_then(|v| v.as_str()) == Some(session_id.as_str()))
+                        .max_by_key(|p| p.get("started_at").and_then(|v| v.as_u64()).unwrap_or(0));
+                    let Some(process) = newest else {
+                        return Json(json!({"data": Value::Null})).into_response();
+                    };
+                    let num = process.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    adopt_daemon_process(&s, process);
+                    let pty_id = format!("pty_persistent_{num}");
+                    PERSISTENT_CURRENT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(session_id.clone(), pty_id.clone());
+                    let text = match crate::pty_ws::daemon_request_once(&reg, &json!({"op": "snapshot", "id": num})) {
+                        Some(snap) => snap.get("text").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                        None => String::new(),
+                    };
+                    let pty = process.get("pty").cloned().unwrap_or(json!({}));
+                    let title = match pty.get("user_title") {
+                        Some(Value::String(t)) if !t.is_empty() => t.clone(),
+                        _ => pty.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                    };
+                    return Json(json!({"data": {
+                        "ptyID": pty_id,
+                        "title": title,
+                        "cwd": process.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
+                        "foregroundProcess": pty.get("foreground_process").cloned().unwrap_or(Value::Null),
+                        "screen": {
+                            "text": text,
+                            "cols": pty.get("cols").and_then(|v| v.as_u64()).unwrap_or(80),
+                            "rows": pty.get("rows").and_then(|v| v.as_u64()).unwrap_or(24),
+                            "cursor": {"x": 0, "y": 0},
+                        },
+                    }}))
+                    .into_response();
+                }
+            }
         }
     }
     let current = PERSISTENT_CURRENT
@@ -6610,7 +7247,14 @@ async fn persistent_connect_token(State(s): State<crate::AppState>, Path(id): Pa
         );
     }
     if persistent_find(&s, &id).is_none() {
-        return pty_not_found(&id);
+        // R25-2: after a restart the meta may only exist on the
+        // detached daemon; adopt it before declaring 404.
+        if crate::pty_ws::persistent_pty_root_from_env().is_some() {
+            adopt_from_daemon(&s, &id);
+        }
+        if persistent_find(&s, &id).is_none() {
+            return pty_not_found(&id);
+        }
     }
     let ticket = s.pty_tickets.mint(&id);
     Json(json!({"data": {"ticket": ticket, "expires_in": crate::pty_ws::TICKET_TTL_SECS}})).into_response()
@@ -6659,6 +7303,40 @@ async fn persistent_connect(
         .filter(|n| *n >= 0)
         .map(|n| n as u64)
         .unwrap_or(0);
+    // R25-2 root mode: attach via the detached daemon's `subscribe`
+    // stream (replay from cursor + live output; input/resize ride
+    // the same connection). Reachable-not-found -> 404 (ticket
+    // already consumed above, matching local ordering); unreachable
+    // daemon -> local hub attach below.
+    if crate::pty_ws::persistent_pty_root_from_env().is_some() {
+        if let Some(num) = persistent_daemon_num(&id) {
+            if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
+                if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "get", "id": num})) {
+                    let Some(process) = resp.get("process").cloned() else {
+                        return pty_not_found(&id);
+                    };
+                    adopt_daemon_process(&s, &process);
+                    if q.get("role").map(|r| r.as_str()) != Some("observer") {
+                        let group_id = process.get("group_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                        if !group_id.is_empty() {
+                            PERSISTENT_CURRENT
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(group_id, id.clone());
+                        }
+                    }
+                    use axum::extract::FromRequestParts;
+                    let (mut parts, _body) = req.into_parts();
+                    return match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+                        Ok(ws) => ws
+                            .on_upgrade(move |socket| crate::pty_ws::ws_handler_daemon(socket, reg, num, cursor))
+                            .into_response(),
+                        Err(e) => e.into_response(),
+                    };
+                }
+            }
+        }
+    }
     let Some(handle) = s.pty_hub.get(&id) else {
         return pty_not_found(&id);
     };
@@ -6807,6 +7485,10 @@ async fn persistent_shutdown(State(s): State<crate::AppState>) -> StatusCode {
         s.pty_hub.kill(&id);
     }
     PERSISTENT_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // R24-3: upstream `pty.shutdown` also stops the daemon (its
+    // `service.json` disappears); a later create restarts the listener
+    // in the same directory. No-op when no daemon was created.
+    crate::pty_ws::persistent_daemon_shutdown();
     StatusCode::NO_CONTENT
 }
 
@@ -6838,6 +7520,7 @@ async fn persistent_handoff(State(s): State<crate::AppState>) -> impl IntoRespon
                     Some((first, rest)) => (first.clone(), rest.to_vec()),
                     None => (String::new(), Vec::new()),
                 };
+                let handle = s.pty_hub.get(&id);
                 guard.push(PersistentMeta {
                     id,
                     session_id: row
@@ -6861,6 +7544,13 @@ async fn persistent_handoff(State(s): State<crate::AppState>) -> impl IntoRespon
                         .and_then(|v| v.as_u64())
                         .and_then(|n| u16::try_from(n).ok())
                         .unwrap_or(24),
+                    pid: row
+                        .get("pid")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0),
+                    created_ms: row.get("created").and_then(|v| v.as_i64()).unwrap_or(0),
+                    handle,
                 });
             }
         }
@@ -6919,6 +7609,22 @@ async fn persistent_handoff(State(s): State<crate::AppState>) -> impl IntoRespon
                 .into_response();
             }
         }
+    }
+    // R24-3 upstream-exact mode (daemon root or handoff directory
+    // configured): upstream `endpoint.handoff` returns the bare
+    // `{handoff}` object — `null` when no daemon owner exists (never
+    // started, or shut down), otherwise the prepared
+    // `{directory, instanceID, ticket, expiresAt}`. The exact-match
+    // assertion at upstream persistent-pty.test.ts:335 rejects any
+    // `data` wrapper or diagnostic extras here. This must NOT create
+    // the daemon directory (the test asserts the root still does not
+    // exist after this POST), hence `persistent_daemon_if_created`.
+    if crate::pty_ws::persistent_upstream_exact_shapes() {
+        // In-process daemon when created; else a live detached
+        // daemon's prepared ticket via its owner connection (R25-2).
+        // Neither path creates the daemon directory.
+        let handoff = crate::pty_ws::persistent_handoff_value();
+        return Json(json!({"handoff": handoff})).into_response();
     }
     // No daemon process in this server: honest null handoff (both the
     // spec's bare {handoff} wrapper and {data:{handoff}} are carried,
@@ -13413,8 +14119,11 @@ async fn client_mcp_attach(
     }
     let (mut parts, _body) = req.into_parts();
     match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        // The handler is the MCP client: it needs the same bound
+        // name+directory the ticket was consumed against to key the
+        // attach registry entry its tools register under.
         Ok(ws) => ws
-            .on_upgrade(move |socket| crate::pty_ws::client_mcp_ws_handler(socket))
+            .on_upgrade(move |socket| crate::pty_ws::client_mcp_ws_handler_named(socket, bound_name, bound_loc))
             .into_response(),
         Err(e) => e.into_response(),
     }

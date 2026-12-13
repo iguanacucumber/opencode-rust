@@ -1187,32 +1187,71 @@ fn mint_client_mcp_ticket(port: u16, name: &str) -> String {
     ticket
 }
 
-/// Client-initiated initialize handshake (Rust `mcp_rpc_reply_state`
-/// direction): send initialize id=1, assert the echoed reply, then send
-/// `notifications/initialized`. Upstream is server-initiated (the client
-/// replies to the server's initialize); see test doc comments below.
-fn client_mcp_initialize_cm(stream: &mut TcpStream) {
-    ws_send_text_cm(
-        stream,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0.0"}}}"#,
-    );
-    let reply = ws_recv_text_cm(stream);
-    assert_contains(&reply, "\"id\":1", "client-mcp initialize reply id");
-    assert_contains(
-        &reply,
-        "\"protocolVersion\":\"2025-03-26\"",
-        "client-mcp initialize reply echoes protocolVersion",
-    );
-    ws_send_text_cm(stream, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+/// Numeric/string `id` echoed from a server-initiated frame text.
+fn client_mcp_frame_id_cm(text: &str) -> String {
+    let start = text.find("\"id\":").expect("client-mcp frame carries an id") + "\"id\":".len();
+    let tail = &text[start..];
+    let end = tail.find(|c| c == ',' || c == '}').expect("client-mcp frame id terminates");
+    tail[..end].trim().to_string()
 }
 
-/// tools/list round-trip (id=2); returns the reply text.
-fn client_mcp_tools_list_cm(stream: &mut TcpStream) -> String {
-    ws_send_text_cm(stream, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
-    let reply = ws_recv_text_cm(stream);
-    assert_contains(&reply, "\"id\":2", "client-mcp tools/list reply id");
-    reply
+/// Reply to a server-initiated request with a `result` value.
+fn client_mcp_reply_result_cm(stream: &mut TcpStream, id: &str, result_json: &str) {
+    ws_send_text_cm(stream, &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result_json}}}"#));
 }
+
+/// Server-initiated fake-host handshake (upstream direction, the
+/// mirror of `connectClient` in client-mcp.test.ts:79-92): the
+/// *server* sends `initialize` first (id 1, protocolVersion
+/// `2025-11-25`, capabilities `{elicitation, roots}`, clientInfo
+/// `opencode/unknown` — fields mirrored from upstream core's MCP
+/// client), this host replies echoing the offered version, the
+/// server sends `notifications/initialized`, then requests
+/// `tools/list` (id 2), which this host answers with `tools_json`
+/// (a JSON array of tool definitions).
+fn client_mcp_fake_host_handshake_cm(stream: &mut TcpStream, tools_json: &str) {
+    let init = ws_recv_text_cm(stream);
+    assert_contains(&init, "\"method\":\"initialize\"", "server sends initialize first");
+    assert_contains(
+        &init,
+        "\"protocolVersion\":\"2025-11-25\"",
+        "server initialize offers upstream legacy protocolVersion",
+    );
+    assert_contains(&init, "\"roots\":{}", "server initialize declares roots capability");
+    assert_contains(&init, "\"elicitation\"", "server initialize declares elicitation capability");
+    assert_contains(
+        &init,
+        "\"name\":\"opencode\",\"version\":\"unknown\"",
+        "server initialize clientInfo mirrors upstream default",
+    );
+    let init_id = client_mcp_frame_id_cm(&init);
+    assert_eq!(init_id, "1", "server initialize is the first request: {init}");
+    client_mcp_reply_result_cm(
+        stream,
+        &init_id,
+        r#"{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"test-client","version":"1.0.0"}}"#,
+    );
+
+    let initialized = ws_recv_text_cm(stream);
+    assert_contains(
+        &initialized,
+        "\"method\":\"notifications/initialized\"",
+        "server sends notifications/initialized after the result",
+    );
+    assert!(
+        !initialized.contains("\"id\""),
+        "initialized notification carries no id: {initialized}"
+    );
+
+    let list = ws_recv_text_cm(stream);
+    assert_contains(&list, "\"method\":\"tools/list\"", "server requests tools/list after initialized");
+    let list_id = client_mcp_frame_id_cm(&list);
+    assert_eq!(list_id, "2", "tools/list follows initialize: {list}");
+    client_mcp_reply_result_cm(stream, &list_id, &format!(r#"{{"tools":{tools_json}}}"#));
+}
+
+/// Default fake-host tool catalog: upstream's `open_terminal`.
+const CM_FAKE_HOST_TOOLS: &str = r#"[{"name":"open_terminal","description":"Open a terminal","inputSchema":{"type":"object"}}]"#;
 
 // ---- client-mcp.test.ts: round14/15 real WS bodies (flipped 6) ----
 
@@ -1221,19 +1260,18 @@ fn client_mcp_tools_list_cm(stream: &mut TcpStream) -> String {
 /// `tui_open_terminal`, tools/call forwards _meta sessionID and returns
 /// content, socket close detaches tools + registry entry.
 ///
-/// Round14 adaptation (r13 src landed: `client_mcp_attach`
-/// routes_misc.rs:11867 -> `pty_ws::client_mcp_ws_handler`;
-/// `mcp_rpc_reply_state` pty_ws.rs:2469): the Rust peer is
-/// client-initiated JSON-RPC (upstream is server-initiated with the
-/// client hosting tools), and there is no client-tool registry behind
-/// tools/list (`mcp_rpc_reply` pty_ws.rs:2364 replies `"tools":[]`;
-/// tools/call falls through to -32601, pty_ws.rs:2465-2467). So this
-/// pins the transport slice that exists: minted ticket -> 101 ->
-/// initialize (id echo + protocolVersion echo) -> initialized ->
-/// tools/list reply -> client close ends the socket. The upstream
-/// registry/tools-call assertions (`tui_open_terminal`,
-/// `_meta["ai.opencode/sessionID"]` forwarding) remain unimplemented
-/// and are NOT pinned here; tighten when the registry lands.
+/// Round25 adaptation: the Rust handler is now server-initiated
+/// (upstream direction) — it sends `initialize`, awaits the reply,
+/// sends `notifications/initialized`, requests `tools/list`, and
+/// caches the host's definitions in its `(directory, name)` attach
+/// registry (`pty_ws::client_mcp_ws_handler_named` /
+/// `ClientMcpAttach`). This black-box test pins the wire order and
+/// fields (see `client_mcp_fake_host_handshake_cm`); the registry
+/// contents and the `tools/call` relay (`_meta` forwarding) are
+/// asserted in the `pty_ws` unit tests, since no HTTP surface
+/// exposes the registry (upstream `mcp.list` likewise excludes
+/// attached hosts — they surface via `Mcp.tools()`, which has no
+/// Rust prompt-loop equivalent yet).
 #[test]
 fn client_mcp_attaches_for_socket_lifetime() {
     let server = start_server();
@@ -1241,18 +1279,11 @@ fn client_mcp_attaches_for_socket_lifetime() {
     let dir = percent_encode_component(&server.directory.display().to_string());
     let path = format!("/api/experimental/client-mcp?name=tui&ticket={ticket}&location%5Bdirectory%5D={dir}");
     let mut stream = ws_connect_cm(server.port, &path);
-    client_mcp_initialize_cm(&mut stream);
-    let reply = client_mcp_tools_list_cm(&mut stream);
-    // Deviation pin (see doc): std reply is an empty catalog, not the
-    // upstream client-hosted [tui/open_terminal].
-    assert_contains(
-        &reply,
-        "\"tools\":[]",
-        "client-mcp tools/list empty catalog (no client-tool registry yet)",
-    );
-    // Upstream: socket close detaches tools + registry entry. Rust's
-    // socket unregisters on exit (pty_ws.rs:2568); detachment is not
-    // HTTP-observable, so only the close itself is exercised.
+    client_mcp_fake_host_handshake_cm(&mut stream, CM_FAKE_HOST_TOOLS);
+    // Upstream: socket close detaches tools + registry entry. Rust
+    // deregisters on exit (asserted in the pty_ws unit test);
+    // detachment itself is not HTTP-observable, so only the close
+    // itself is exercised here.
     ws_send_close_cm(&mut stream);
     drop(stream);
 }
@@ -1282,9 +1313,7 @@ fn client_mcp_reload_closes_1012_and_reattaches() {
 
     let ticket = mint_client_mcp_ticket(server.port, "tui");
     let mut stream = attach(&ticket);
-    client_mcp_initialize_cm(&mut stream);
-    let reply = client_mcp_tools_list_cm(&mut stream);
-    assert_contains(&reply, "\"tools\":[]", "client-mcp attached (tools/list answered) before reload");
+    client_mcp_fake_host_handshake_cm(&mut stream, CM_FAKE_HOST_TOOLS);
 
     let (status, body) = http_post(server.port, "/api/location/reload", "{}");
     assert_eq!(status, 204, "POST /api/location/reload body: {body}");
@@ -1295,9 +1324,7 @@ fn client_mcp_reload_closes_1012_and_reattaches() {
     // Reattach on a fresh ticket (the first was consumed at upgrade).
     let ticket = mint_client_mcp_ticket(server.port, "tui");
     let mut stream = attach(&ticket);
-    client_mcp_initialize_cm(&mut stream);
-    let reply = client_mcp_tools_list_cm(&mut stream);
-    assert_contains(&reply, "\"tools\":[]", "client-mcp re-attached after reload (tools/list answered)");
+    client_mcp_fake_host_handshake_cm(&mut stream, CM_FAKE_HOST_TOOLS);
     ws_send_close_cm(&mut stream);
 }
 
@@ -1318,8 +1345,8 @@ fn client_mcp_reload_closes_1012_and_reattaches() {
 /// 403, unauthenticated WS never 101, mismatched-name ticket never
 /// 101, other-directory GET 403, fresh ticket attaches, reused
 /// ticket never 101. Upstream's "tools contain server web"
-/// assertion (:251-255) has no Rust equivalent (tools/list is `[]`,
-/// no registry) and is not pinned here.
+/// assertion (:251-255) is pinned in the `pty_ws` unit tests (the
+/// registry has no HTTP surface), not here.
 #[test]
 fn client_mcp_single_use_ticket_flow() {
     let server = start_server();
@@ -1350,11 +1377,12 @@ fn client_mcp_single_use_ticket_flow() {
     let (status, body) = http_get(server.port, &path);
     assert_eq!(status, 403, "GET {path} other-directory ticket body: {body}");
 
-    // Fresh ticket opens and attaches (initialize handshake; the
-    // upstream tools-registry assertion has no Rust equivalent yet).
+    // Fresh ticket opens and attaches (server-initiated handshake;
+    // the upstream tools-registry assertion is pinned in the pty_ws
+    // unit tests — no HTTP surface exposes the registry).
     let fresh = mint_client_mcp_ticket(server.port, "web");
     let mut stream = ws_connect_cm(server.port, &format!("/api/experimental/client-mcp?name=web&ticket={fresh}"));
-    client_mcp_initialize_cm(&mut stream);
+    client_mcp_fake_host_handshake_cm(&mut stream, CM_FAKE_HOST_TOOLS);
 
     // Reused ticket never opens.
     let (reused, status, line) = ws_try_connect_cm(server.port, &format!("/api/experimental/client-mcp?name=web&ticket={fresh}"));
@@ -1396,26 +1424,23 @@ fn client_mcp_rejects_invalid_name() {
 /// the socket with code 1011 (handlers/mcp.ts:181-189 attach-failed
 /// close, deliberately not a normal close).
 ///
-/// Round14 adaptation (r13 src: `mcp_rpc_reply_state` pty_ws.rs:2469):
-/// upstream's initialize is server-initiated (server sends initialize,
-/// client replies with the error, server closes 1011); the Rust peer
-/// is client-initiated and has no server->client initialize to reject,
-/// so the same wire shape arrives as the client's first frame: a
-/// JSON-RPC error response before initialize, which Rust maps to the
-/// same 1011 attach-failed close (pty_ws.rs:2475-2476). Verified by
-/// probe: close frame 1011 "client-mcp attach failed". (Invalid
-/// initialize without protocolVersion and tools/list before
-/// initialize close 1011 too, pty_ws.rs:2486-2492 — same code path.)
+/// Round25: the Rust handler is server-initiated like upstream —
+/// it sends `initialize` first and this host replies with the
+/// upstream :298-300 JSON-RPC error payload (`-32603 "not today"`,
+/// correlated to the server's request id); the handshake failure
+/// closes the socket 1011 (`pty_ws` attach-failed close).
 #[test]
 fn client_mcp_initialize_rejected_closes_1011() {
     let server = start_server();
     let ticket = mint_client_mcp_ticket(server.port, "tui");
     let path = format!("/api/experimental/client-mcp?name=tui&ticket={ticket}");
     let mut stream = ws_connect_cm(server.port, &path);
-    // Upstream :298-300 rejection payload, sent pre-initialize here.
+    let init = ws_recv_text_cm(&mut stream);
+    assert_contains(&init, "\"method\":\"initialize\"", "server sends initialize first");
+    let init_id = client_mcp_frame_id_cm(&init);
     ws_send_text_cm(
         &mut stream,
-        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"not today"}}"#,
+        &format!(r#"{{"jsonrpc":"2.0","id":{init_id},"error":{{"code":-32603,"message":"not today"}}}}"#),
     );
     let code = ws_recv_close_code_cm(&mut stream);
     assert_eq!(
@@ -1447,7 +1472,7 @@ fn client_mcp_server_shutdown_while_attached() {
     let ticket = mint_client_mcp_ticket(server.port, "tui");
     let path = format!("/api/experimental/client-mcp?name=tui&ticket={ticket}");
     let mut stream = ws_connect_cm(server.port, &path);
-    client_mcp_initialize_cm(&mut stream);
+    client_mcp_fake_host_handshake_cm(&mut stream, CM_FAKE_HOST_TOOLS);
 
     let (status, body) = http_post(server.port, "/api/experimental/persistent-pty/shutdown", "{}");
     assert_eq!(status, 204, "POST /api/experimental/persistent-pty/shutdown body: {body}");
@@ -1519,7 +1544,7 @@ fn ws_try_connect_cm_with_header(port: u16, path: &str, extra_header: Option<&st
 /// Upstream tests 1/2/5/6 attach exactly this way (Basic
 /// `opencode:secret`, no ticket; client-mcp.test.ts:26,127,178,293).
 /// Rust adaption pins the transport slice that exists (101 +
-/// client-initiated initialize/tools/list stub, see
+/// server-initiated initialize/tools/list handshake, see
 /// `client_mcp_attaches_for_socket_lifetime`): valid Basic and valid
 /// `auth_token` reach 101 + initialize; no-auth and wrong-password
 /// are refused 401 (main.rs middleware); an invalid ticket presented
@@ -1533,12 +1558,10 @@ fn client_mcp_basic_attach_without_ticket() {
     let auth = "Authorization: Basic b3BlbmNvZGU6c2VjcmV0";
     let wrong_auth = "Authorization: Basic b3BlbmNvZGU6d3Jvbmc=";
 
-    // Valid Basic, no ticket -> 101 + initialize round-trip.
+    // Valid Basic, no ticket -> 101 + server-initiated handshake.
     let (mut stream, status, line) = ws_try_connect_cm_with_header(server.port, "/api/experimental/client-mcp?name=tui", Some(auth));
     assert_eq!(status, 101, "Basic-only client-MCP WS must open, got {line}");
-    client_mcp_initialize_cm(&mut stream);
-    let reply = client_mcp_tools_list_cm(&mut stream);
-    assert_contains(&reply, "\"tools\":[]", "Basic-attached tools/list answered (stub catalog)");
+    client_mcp_fake_host_handshake_cm(&mut stream, CM_FAKE_HOST_TOOLS);
     ws_send_close_cm(&mut stream);
     drop(stream);
 
@@ -1548,7 +1571,7 @@ fn client_mcp_basic_attach_without_ticket() {
     let path = "/api/experimental/client-mcp?name=tui&auth_token=b3BlbmNvZGU6c2VjcmV0";
     let (mut stream, status, line) = ws_try_connect_cm_with_header(server.port, path, None);
     assert_eq!(status, 101, "auth_token client-MCP WS must open, got {line}");
-    client_mcp_initialize_cm(&mut stream);
+    client_mcp_fake_host_handshake_cm(&mut stream, CM_FAKE_HOST_TOOLS);
     ws_send_close_cm(&mut stream);
     drop(stream);
 
@@ -1589,8 +1612,97 @@ fn client_mcp_basic_attach_without_ticket() {
     let path = format!("/api/experimental/client-mcp?name=web&ticket={ticket}");
     let (mut stream, status, line) = ws_try_connect_cm_with_header(server.port, &path, None);
     assert_eq!(status, 101, "fresh-ticket client-MCP WS must open, got {line}");
-    client_mcp_initialize_cm(&mut stream);
+    client_mcp_fake_host_handshake_cm(&mut stream, CM_FAKE_HOST_TOOLS);
     ws_send_close_cm(&mut stream);
+}
+
+/// Round25 server-initiated direction, raw fake host over a ticket
+/// attach: the server's `initialize` is the FIRST frame, it carries
+/// the upstream-mirrored fields, and only after this host replies
+/// does the server send `notifications/initialized` + `tools/list`.
+/// Registry contents are not HTTP-observable (no prompt-loop caller
+/// exists yet), so they are asserted in the `pty_ws` unit tests;
+/// here the observable proof the negotiated session + tool cache
+/// are live is that a host `notifications/tools/list_changed`
+/// elicits a fresh server `tools/list` request, which this host
+/// answers, after which the server waits silently (no further
+/// frames until the host closes).
+#[test]
+fn client_mcp_server_initiated_initialize_then_tools_list() {
+    let server = start_server();
+    let ticket = mint_client_mcp_ticket(server.port, "tui");
+    let dir = percent_encode_component(&server.directory.display().to_string());
+    let path = format!("/api/experimental/client-mcp?name=tui&ticket={ticket}&location%5Bdirectory%5D={dir}");
+    let mut stream = ws_connect_cm(server.port, &path);
+
+    // First frame on the wire is the server's initialize request.
+    let init = ws_recv_text_cm(&mut stream);
+    assert_contains(&init, "\"method\":\"initialize\"", "first server frame is initialize");
+    assert_contains(
+        &init,
+        "\"protocolVersion\":\"2025-11-25\"",
+        "initialize protocolVersion (upstream LATEST)",
+    );
+    assert_contains(&init, "\"roots\":{}", "initialize capabilities.roots");
+    assert_contains(
+        &init,
+        "\"elicitation\":{\"form\":{},\"url\":{}}",
+        "initialize capabilities.elicitation",
+    );
+    assert_contains(
+        &init,
+        "\"clientInfo\":{\"name\":\"opencode\",\"version\":\"unknown\"}",
+        "initialize clientInfo (upstream core default)",
+    );
+    let init_id = client_mcp_frame_id_cm(&init);
+    assert_eq!(init_id, "1", "initialize is server request id 1: {init}");
+    client_mcp_reply_result_cm(
+        &mut stream,
+        &init_id,
+        r#"{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"test-client","version":"1.0.0"}}"#,
+    );
+
+    // Then notifications/initialized, then a tools/list request.
+    let initialized = ws_recv_text_cm(&mut stream);
+    assert_contains(
+        &initialized,
+        "\"method\":\"notifications/initialized\"",
+        "initialized follows the reply",
+    );
+    let list = ws_recv_text_cm(&mut stream);
+    assert_contains(&list, "\"method\":\"tools/list\"", "tools/list follows initialized");
+    let list_id = client_mcp_frame_id_cm(&list);
+    assert_eq!(list_id, "2", "tools/list is server request id 2: {list}");
+    client_mcp_reply_result_cm(&mut stream, &list_id, &format!(r#"{{"tools":{CM_FAKE_HOST_TOOLS}}}"#));
+
+    // A host list_changed notification makes the server re-list:
+    // the session and its tool cache are live. (Cache contents are
+    // asserted in pty_ws unit tests; no HTTP surface exposes them.)
+    ws_send_text_cm(&mut stream, r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#);
+    let relist = ws_recv_text_cm(&mut stream);
+    assert_contains(
+        &relist,
+        "\"method\":\"tools/list\"",
+        "list_changed triggers a fresh tools/list request",
+    );
+    let relist_id = client_mcp_frame_id_cm(&relist);
+    assert_eq!(relist_id, "3", "re-list is the next server request id: {relist}");
+    client_mcp_reply_result_cm(
+        &mut stream,
+        &relist_id,
+        r#"{"tools":[{"name":"open_terminal","description":"Open a terminal v2","inputSchema":{"type":"object"}}]}"#,
+    );
+
+    // After the refreshed listing the server waits for host input:
+    // no further frames arrive unprompted.
+    let extra = ws_recv_frame_cm(&mut stream, Duration::from_millis(300));
+    assert!(
+        extra.is_none(),
+        "server must not send unprompted frames after tools/list, got {extra:?}"
+    );
+
+    ws_send_close_cm(&mut stream);
+    drop(stream);
 }
 
 // ---- Active (HTTP transport): upstream codemode-api.test.ts ----

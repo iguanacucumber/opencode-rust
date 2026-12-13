@@ -7,14 +7,14 @@ Source: anomalyco/opencode @ v2.5.1 (TypeScript/Effect). Target: standalone Rust
 | TS surface | Rust |
 |---|---|
 | HttpApi routes (171 paths/212 ops) | axum Router in src/main.rs + src/routes_misc.rs (212/212 registered at round-9 — see Verification; registration count, not behavioral completeness) |
-| Provider runtimes (openrouter, openai-compatible) | src/providers/{openrouter,go}.rs, normalized SSE in providers/mod.rs |
+| Provider runtimes (openrouter, go, config providers) | src/providers/{openrouter,go,config_provider}.rs, normalized SSE in providers/mod.rs |
 | Session execution + inbox/revert engines | src/session.rs `Engine` (tool loop, fork/switch/synthetic; inbox `list_inbox`/`get_inbox`/`cancel_inbox`/`patch_inbox` + enqueue/take-next, revert `stage_revert`/`clear_revert`/`commit_revert`), handlers in src/main.rs, persistence via `Db::set_revert`/`inbox_items` in src/storage.rs — caveat: staging only records the `{messageID}` boundary (no message/file touched until commit); commit truncates inclusively to the boundary message |
 | Tools (read/write/edit/bash/grep/glob/list) | src/tools.rs |
 | Storage (drizzle-sqlite upstream) | src/storage.rs (own rusqlite schema; interchange pending) |
 | Events (107-variant V2Event) | src/events.rs envelope {id,created,type,data} |
 | Config/agents/skills discovery | src/config.rs |
 | PTY WebSocket transport | src/pty_ws.rs (`PtyHub`/`PtyHandle`, WS handler; `pty_hub` in AppState in src/main.rs) — caveat: `ws_handler` spawns via `spawn_terminal`, a real PTY through util-linux `script(1)` when present on PATH (initial winsize via an `stty cols/rows; exec …` prefix; 80x24 for `ws_handler`) with stdio-pipe fallback when `script` is absent/fails; post-spawn resize is still recorded without ioctl (no live pty-slave fd; see the "Real-PTY child spawn" section in src/pty_ws.rs) |
-| Persistent PTY + connect tickets | src/pty_ws.rs `PersistentPtyHub` + `TicketStore` (both held in AppState as `pty_persistent`/`pty_tickets` in src/main.rs; `TicketStore::mint`/`consume` wired in the persistent-pty handlers in src/routes_misc.rs) — caveat: those handlers are currently backed by `PtyHub` + static `PERSISTENT_PTYS` metadata, so snapshot/read report honest empties (hub children spawn with null output); `PersistentPtyHub` is not yet the backing store for the routes |
+| Persistent PTY + connect tickets | src/pty_ws.rs `PersistentPtyHub` + `TicketStore` (both held in AppState as `pty_persistent`/`pty_tickets` in src/main.rs; `TicketStore::mint`/`consume` wired in the persistent-pty handlers in src/routes_misc.rs) — caveat: those handlers are backed by `PtyHub` live children + static `PERSISTENT_PTYS` metadata (round 23: hub children drain stdout/stderr into a bounded 2 MiB replay ring from spawn, and Info `output` offsets, snapshot/read text and connect replay read the live handle directly — `PERSISTENT_REPLAY_CAPACITY_BYTES` in src/pty_ws.rs, persistent handlers in src/routes_misc.rs); `PersistentPtyHub` is bookkeeping only (spawns nothing, no process-global bridge in its `snapshot`) and is not the route backing store |
 | Experimental space sync | src/space.rs `SpaceStore` (in-memory MVS; `space_store` in AppState, handlers in src/routes_misc.rs) — caveat: in-memory only, no persistence/offline store |
 | Experimental blob/media | `blobs`/`blob_catalog`/`blob_refs` tables + `Db::put_blob`/`put_catalog` et al. in src/storage.rs; handlers (`blob_*`/`media_get`) in src/routes_misc.rs, prompt-path externalize in src/session.rs `Engine::externalize_attachments` — caveats: catalog handlers' wire source is still the in-memory `BLOBS` entries (DB catalog shape cannot carry name/sessionID/type/updated, per `blob_create`); `media_get` serves stored bytes from `Db::get_blob` without the upstream referenced-only (`blob_refs`) check (documented deviation in `media_get`); real `media.test.ts` still 0/2 (see Round 9 verification) |
 | Server pairing | src/pairing.rs `PairingStore` (in-memory codes/tokens) + `pair_create`/`pair_connect` handlers in src/main.rs (`POST /api/pair`, `GET /auth/connect/{code}`) — registered as part of the round-8 212/212 route set |
@@ -69,7 +69,7 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
 
 ## Follow-ups
 
-- Plugin JS runtime, voice, machine/push: routes exist, implementations pending (see official-classification.md). Space sync landed as in-memory `SpaceStore` in src/space.rs (no persistence). PTY WS transport landed in src/pty_ws.rs with a real PTY via `script(1)` for the ordinary spawn (round 9; initial winsize via `stty`), but post-spawn resize/ioctl fidelity is still pending (resize recorded only, no TIOCSWINSZ on a live slave — needs `openpty`/`forkpty`), and persistent-PTY snapshot/read still report honest empties until the routes are backed by `PersistentPtyHub` output capture instead of `PtyHub` null-output children.
+- Plugin JS runtime, voice, machine/push: routes exist, implementations pending (see official-classification.md). Space sync landed as in-memory `SpaceStore` in src/space.rs (no persistence). PTY WS transport landed in src/pty_ws.rs with a real PTY via `script(1)` for the ordinary spawn (round 9; initial winsize via `stty`), but post-spawn resize/ioctl fidelity is still pending (resize recorded only, no TIOCSWINSZ on a live slave — needs `openpty`/`forkpty`), and persistent-PTY snapshot/read now read the `PtyHub` handle's pre-attach replay ring (2 MiB cap, wired round 23; `PersistentPtyHub` spawns nothing and is not the route backing store).
 - B-class residuals (round-10 list; 19/42 B-class tests still fail against real TS servers in the final round-9 B run — 23/42 pass, up from 20/42 at round 8 and 13/42 at round 6; behavioral-parity gaps behind routes that are now all registered (212/212), so registration alone does not close these). Per file, first failing assert in the final-run logs (categories carried from docs/r8-b-analysis.md where the locus is unchanged):
   - `fetch.test.ts` (7/14 fail): missing-folder loop now fails at `/api/session/global/form` 200 vs expected 404 (`:56`; earlier endpoints in that loop now pass); custom-CORS test at `:301` (preflight status/allow-headers parity — Rust now receives the dedicated config, so this is Rust-side); OpenAI OAuth occupy-port tests ×3 at `:453`/`:466`/`:479` (class C, wontfix upstream-b); session-view test at `:516`; pending-session routing test at `:588`. Flipped to pass in round 9: session-interrupt 404 test and the Basic-auth (`password`) test.
   - `fs.test.ts` (3/5 fail): test 1 MCP-reuse 5 s timeout (no assert frame; MCP spawn-on-location-load still missing, or mark wontfix-C); test 2 Range/conditional at `:216` (If-Modified-Since → 304 vs 200); test 4 HEAD/abort fd-count at `:405` (class C — fds of the bun process). Watch and downloads tests now pass.
@@ -83,7 +83,7 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
   - Closed in round 9: `flag.test.ts` 5/5 (shim `Flag.Overrides` → `OPENCODE_FLAGS` env).
 - C-internals: upstream C-class/internal tests (non-black-box, not exercised via the HTTP shim) remain pending porting; the round-9 "100%" figure covers active tests only, with 97 official tests still pending/ignored.
 - Go live smoke: blocked on `OPENCODE_API_KEY` env (live Go provider smoke pending a key; OAuth credential not reused — see the round 4/5 bullet above).
-- Re-run the release bench on a rebuilt release binary to confirm startup after the catalog streaming-parse change (round-19 bench, 2026-12-13, measured ~57 ms spawn→first `/api/info` and pre-fix ~108.4 MiB post-refresh steady; current post-fix steady is 32.7 MiB release / 44.4 MiB debug over 415 models — `docs/PERF.md` Round 19-6 + Round 19 catalog memory fix; fallback-phase latency still unmeasured); retry/periodic catalog refresh still pending (docs/STARTUP.md §9.3).
+- Re-run the release bench on a rebuilt release binary to confirm startup after the catalog streaming-parse change (round-19 bench, 2026-12-13, measured ~57 ms spawn→first `/api/info` and pre-fix ~108.4 MiB post-refresh steady; current post-Arc-interning steady is 21,940 KiB release over 415 models (streaming-parse step was 32.7 MiB release / 44.4 MiB debug, superseded — `docs/PERF.md` Round 19-6 + Round 19 catalog memory fix + Round 20 Arc interning); fallback-phase latency still unmeasured); retry/periodic catalog refresh still pending (docs/STARTUP.md §9.3).
 - spawn_blocking for sync tools/DB (async-rust), lock unwrap hardening (REVIEW.md).
 
 ## Round 19 status (2026-12-13)
@@ -109,11 +109,11 @@ there is still no JS runtime in the process.
 | HTTP surface | `src/main.rs` + `src/routes_misc.rs` | 212/212 spec operations registered (171 paths); 176 `.route(...)` calls / 231 method bindings; 18 extra non-spec routes (see `docs/route-coverage.md`) |
 | Config / agents / skills | `src/config.rs`, `src/catalog.rs` | Per-directory config merge, provider/model catalog, agent/skill discovery; catalog refresh is a background task |
 | Events | `src/events.rs`, `EventBus` | SSE envelope `{id,created,type,data}` for the 107-variant V2Event union; broadcast bus feeds event and space streams |
-| Providers | `src/providers/{mod,go,openrouter,config_provider}.rs` | Shared `Provider` trait + normalized `StreamEvent`; Go, OpenRouter and generic OpenAI-compatible config providers |
+| Providers | `src/providers/{mod,go,openrouter,config_provider}.rs` | Shared `Provider` trait + normalized `StreamEvent`; Go, OpenRouter and generic config providers (package-dispatched: OpenAI-compatible chat, Anthropic Messages, Google GenerateContent, Azure chat completions) |
 | Storage | `src/storage.rs` | Own SQLite schema via rusqlite 0.44 (bundled), WAL, `user_version=1`; sessions/messages/inbox/events/blobs/catalog/refs/automations/pty state |
 | Session engine | `src/session.rs` `Engine` | Async prompt/tool loop, inbox, revert, fork/switch, diffs; DB persistence through `Db` |
 | Tools | `src/tools.rs` | Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `list`, `webfetch`, `websearch`; snapshots/diffs for write/edit |
-| PTY | `src/pty_ws.rs`, PTY routes in `src/routes_misc.rs` | `PtyHub`/`PtyHandle`, `PersistentPtyHub`, `TicketStore`; ordinary WS spawns a real PTY via util-linux `script(1)` when available |
+| PTY | `src/pty_ws.rs`, PTY routes in `src/routes_misc.rs` | `PtyHub`/`PtyHandle`, `PersistentPtyHub`, `TicketStore`; ordinary WS spawns a real PTY via util-linux `script(1)` when available; hub/persistent children drain output into a 2 MiB replay ring from spawn (r23) |
 | Space | `src/space.rs` `SpaceStore` | Spec `Space.*` sync/store, bus-backed subscribe, optional JSON sidecar persistence |
 | Machine | `src/machine.rs` `MachineStore`, `src/machine_workspace.rs`, `src/tunnel_ws.rs` | Invite/ticket store, local machine routes, workspace registry and WS upgrade/echo; no link transport |
 | Artifact | Artifact routes + local store in `src/routes_misc.rs` | `experimental.artifacts` gate, local on-disk provider under `<directory>/.opencode/artifacts/<id>/` |
@@ -140,13 +140,17 @@ stores (see Limitations).
   OpenRouter model/usage surfaces; trace headers are propagated like the
   config-provider path.
 - `src/providers/config_provider.rs` adds generic config-defined providers:
-  native `providers.<id>` and legacy `provider.<id>` entries, `{baseURL}` +
-  `/chat/completions`, `settings`/`options` merge, `{env:...}`/`${...}`
-  templates, provider/model headers, trace-pair propagation, and both SSE and
-  buffered non-stream replies. It deliberately only accepts an
-  `openai-compatible` package (or a bare usable `baseURL`); a config entry
-  naming an Anthropic package is skipped, because Anthropic Messages is
-  implemented as Go's native path, not as a generic config-provider protocol.
+  native `providers.<id>` and legacy `provider.<id>` entries,
+  `settings`/`options` merge, `{env:...}`/`${...}` templates,
+  provider/model headers, trace-pair propagation, and both SSE and buffered
+  non-stream replies. Transport is dispatched by package
+  (`Transport::from_package`): `openai-compatible` (or no package with a
+  usable `baseURL`) posts `{baseURL}/chat/completions`; an `anthropic`
+  package posts native Messages (`{baseURL}/v1/messages`, `x-api-key`); a
+  non-Vertex `google` package posts GenerateContent
+  (`:streamGenerateContent?alt=sse`, `x-goog-api-key`); an `azure` package
+  posts Azure chat completions under `/v1` (`api-key` + `api-version`).
+  AWS Bedrock and `google-vertex` are not claimed.
 - Live evidence: OpenRouter free smoke and Go smoke both persisted an assistant
   `smoke-ok` reply through a real session prompt (see Verification). Both are
   manual, env-key-gated checks, not CI.
@@ -180,17 +184,22 @@ stores (see Limitations).
   through util-linux `script -qec` (initial winsize via an `stty cols/rows;
   exec …` prefix) and falls back to stdio pipes with `is_real_pty == false`.
   Post-spawn resize is recorded only: there is no live pty-slave fd and no
-  `TIOCSWINSZ` (needs `openpty`/`forkpty`). `PersistentPtyHub` has replay rings
-  and snapshot-text projection, but the persistent routes still create
-  `PtyHub` children with null output, so persistent snapshot/read output is
-  honestly empty. Tickets are minted/consumed; location reload closes sockets
-  with code 1012.
+  `TIOCSWINSZ` (needs `openpty`/`forkpty`). Since round 23, `PtyHub` children
+  drain stdout/stderr from spawn into a bounded 2 MiB replay ring
+  (`PERSISTENT_REPLAY_CAPACITY_BYTES`), independent of any attach; the
+  persistent routes read that live handle directly — Info `output`
+  head/tail offsets, snapshot/read text, and connect replay via
+  `ws_handler_attached` (replays retained bytes from a cursor, then streams
+  live output to the same hub child, which survives disconnect).
+  `PersistentPtyHub` itself spawns nothing (replay-ring bookkeeping only,
+  no process-global bridge in its `snapshot`). Tickets are minted/consumed;
+  location reload closes sockets with code 1012.
 - **Space.** `SpaceStore` implements the spec write/sync/subscribe/unsubscribe
   shapes, snapshots/deltas, epochs, revisions and tombstones, with closed
   stream pruning and a bus. State is in-memory unless `OPENCODE_RUST_DB` is
   set, in which case a `<db>.space.json` sidecar persists epoch/heads/deleted
   keys across restarts. There is no upstream DB `LayerNode`/recorded-SQL layer
-  and no offline store; the direct-unit `space-store` test remains pending.
+  and no offline store; the direct-unit `space-store` LayerNode cases remain pending (paged-sync wire leg active).
 - **Machine.** `MachineStore` is a process-local invite/file-ticket store
   (`ocjoin_` payloads, URL-only reach); the HTTP machine routes use a separate
   static `MACHINES` subset, so there are still two stores and two join shapes.
@@ -211,13 +220,13 @@ stores (see Limitations).
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **287/287 active pass, 0 fail, 11 pending** | `tests/official_*.rs`; **287 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 11 `#[ignore]` anchors; CI pass-rate block recomputes next run |
+| Rust ported official suites | **292/292 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **292 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 10 `#[ignore]` anchors; CI pass-rate block recomputes next run |
 | Upstream A | **44/44 pass, 0 fail** | re-verified result JSON for 19 files (`automation`, `config`, `heap-dump`, `session-*`, …) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
-| Upstream C-partial | **26/26 pass, 0 fail** | 11 files: `artifact` 1, `codemode-api` 1, `job` 1, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 26 cases, not 26 C files |
+| Upstream C-partial | **28/28 pass, 0 fail** | 12 files: `artifact` 1, `codemode-api` 1, `job` 1, `provider` 1, `remote-access` 3, `machine-workspace-routes` 2, `rpc-handler-errors` 2, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 28 cases, not 28 C files |
 | Live provider smokes | **PASS** | Go: `opencode-go/deepseek-v4.1-flash` → `smoke-ok` persisted (the first candidate `glm-5.2` was rejected as not included in the account's Go plan). OpenRouter: `openrouter/meta/muse-ember-1.1:free` → `smoke-ok` persisted. Both manual and key-gated. |
 | Release bench, startup/latency | **~57 ms** spawn→first `/api/info` (57.3 ms, round-19) | 2026-12-13, `docs/PERF.md` Round 19-6, release binary 10,026,488 B; `/api/model` 0.77 ms avg, `/api/info` 0.56 ms avg (n=100); startup predates the streaming parse and may change slightly — not re-benched, no new figure claimed |
-| Release steady idle RSS, post-catalog-refresh | **32.7 MiB (32,732 KiB)** release; **44.4 MiB (44,388 KiB)** debug | 2026-12-13, `docs/PERF.md` Round 19 catalog memory fix: streaming parse, 415 models, flat over 24 s; supersedes pre-fix ~108–109 MiB (historical) |
+| Release steady idle RSS, post-catalog-refresh | **21,940 KiB release** post Arc interning | 2026-12-13, `docs/PERF.md` Round 20 Arc interning: 415 models, flat ready→+10 s; streaming-parse step was 32.7 MiB release / 44.4 MiB debug (`Round 19 catalog memory fix`, flat over 24 s) — superseded; pre-fix ~108–109 MiB historical |
 
 What these numbers do **not** mean:
 
@@ -226,18 +235,21 @@ What these numbers do **not** mean:
   `bun install`, and the shim patches under `/tmp/opencode/upstream`
   (shim v15). They supersede the `fce2b00` numbers. The ported Rust
   suites and the Rust code are unaffected by the harness itself.
-- **Current steady idle RSS is 32.7 MiB (32,732 KiB) release / 44.4 MiB
-  (44,388 KiB) debug**, measured post-refresh with the streaming catalog
-  parse, 415 models, flat over 24 s (2026-12-13, `docs/PERF.md` Round 19
-  catalog memory fix). Historical only (do not quote as current): 22.6 MiB
+- **Current steady idle RSS is 21,940 KiB release**, measured post-refresh
+  after Arc interning, 415 models, flat ready→+10 s (2026-12-13,
+  `docs/PERF.md` Round 20 Arc interning; progression 109.3 MiB full-value
+  parse → 32.7 MiB streaming parse → 21,940 KiB Arc interning). Historical
+  only (do not quote as current): the streaming-parse step (32.7 MiB
+  release / 44.4 MiB debug, `docs/PERF.md` Round 19 catalog memory fix,
+  flat over 24 s); 22.6 MiB
   was a prior pre-refresh sample (0.2 s after ready, before the background
   catalog refresh); the round-19 bench measured 26,848 KiB (26.2 MiB)
   pre-refresh and its follow-up probe measured 110,976 KiB (~108.4 MiB)
   post-refresh pre-fix (`docs/PERF.md`, Round 19-6). Quote the pre-refresh
   figures only as startup-phase figures, never as steady idle RSS; the
   loaded TS server is not a like-for-like baseline either.
-- **C 26/26 is a runner ledger, not the strict C tally.** It is 26 passing
-  cases across 11 files; several are shim-assisted (createRoutes forwarder,
+- **C 28/28 is a runner ledger, not the strict C tally.** It is 28 passing
+  cases across 12 files; several are shim-assisted (createRoutes forwarder,
   Job/voice/artifact service intercepts). `remote-access` is 2 Rust-served
   HTTP tests plus one upstream `ServerProcess.start` policy leg, because the
   C runner leaves `RUST_SHIM_PROCESS` unset. The strict C classification remains
@@ -254,8 +266,13 @@ What these numbers do **not** mean:
 1. **No JS plugin runtime.** Plugin routes and config shapes exist, but no
    plugin package is executed: `ctx.experimental.artifact.transform`/S3
    providers, `Plugin.define` hooks, plugin tools and `ctx.rpc.register` are
-   absent. The artifact plugin-backed port, the three RPC-registry ports and
-   upstream `provider`/`rpc-handler-errors`/`browser-tunnel` remain structural.
+   absent. Plugin-backed artifact ports and the RPC-registry ported tests
+   remain structural in Rust alone. Upstream `provider` (upstream-c 1/1)
+   and `rpc-handler-errors` (upstream-c 2/2) now pass via the shim's
+   pending-plugin registry / captured `rpc.register` executor — shim
+   evidence, not Rust plugin execution (see `scripts/official-full.sh`,
+   `docs/r23-ledger.md`); upstream `browser-tunnel` remains NOT-RUN /
+   structural (`docs/r23-browser-tunnel.md`).
 2. **workerd deferred.** There is no `src/workerd.rs`, Durable-Object storage
    or replacement service graph. A password-gated `/api/info` can satisfy the
    first profile assertion, but there is no workerd runtime behind it; the
@@ -266,36 +283,43 @@ What these numbers do **not** mean:
    recommends implementing the dependency-free 2-byte carrier first; even then
    `machine-iroh.test.ts` does not go green, so do not claim machine-Iroh
    parity.
-4. **28 upstream C files are NOT-RUN.** They need in-process TS/`createRoutes`
+4. **27 upstream C files are NOT-RUN** (42 unique runnable of 69 files in
+   `scripts/official-full.sh`). They need in-process TS/`createRoutes`
    graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh,
    native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host.
    `scripts/official-full.sh` lists the per-file reason; this is separate from
-   the 11 pending ported Rust tests.
-5. **14 structural pending ported tests.** Breakdown: 7 in
-   `tests/official_events.rs` (4 Effect/EventFeed/sse-failure internals, 3
-   live-provider: generate-text, video lifecycle, voice), 4 in
-   `tests/official_experimental.rs` (artifact plugin, Iroh, space-store,
-   workerd machine link), 3 in `tests/official_mcp.rs` (plugin RPC registry).
+   the 10 pending ported Rust tests.
+5. **10 structural pending ported tests.** Breakdown (anchored `#[ignore]`
+   grep at HEAD): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
+   TS-internal injections, 1 live-xAI voice entitlement), 3 in
+   `tests/official_experimental.rs` (Iroh, workerd machine link;
+   space-store wire leg active, LayerNode remainder documented there), 3 in `tests/official_mcp.rs` (plugin RPC registry
+   defects; upstream `rpc-handler-errors` is shim-covered).
    Several bodies are placeholders; removing an `#[ignore]` is only a flip
    when the body asserts Rust-served behavior.
-6. **Subsystem fidelity gaps.** Persistent PTY has no live process behind
-   `PersistentPtyHub` and no resize ioctl; machine routes still use a static
+6. **Subsystem fidelity gaps.** Persistent-PTY routes run on live `PtyHub`
+   children with pre-attach replay-ring capture (r23, see PTY above), but
+   resize still has no ioctl/`TIOCSWINSZ` and `PersistentPtyHub` itself
+   spawns nothing (bookkeeping only); machine routes still use a static
    duplicate store; space has no upstream DB/offline layer; automation has no
    background scheduler; artifact has only the local provider; config
-   providers are OpenAI-compatible chat only. Sync tools/DB still block the
-   async prompt loop.
+   providers dispatch by package to OpenAI-compatible chat, Anthropic
+   Messages, Google GenerateContent, or Azure chat completions
+   (Bedrock/`google-vertex` unclaimed; see Provider stack). Sync tools/DB
+   still block the async prompt loop.
 7. **Key-gated provider paths.** Go/OpenRouter live smokes and live
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 287-test figure is hermetic and excludes these.
+   `docs/r17-video.md`). The 292-test figure is hermetic and excludes these.
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
    cache, `ps` instantaneous RSS; no peak/leak measurement. Current
-   post-refresh steady idle is 32.7 MiB release / 44.4 MiB debug (streaming
-   parse, 415 models, 2026-12-13, `docs/PERF.md` Round 19 catalog memory
-   fix); startup ~57 ms is the round-19 bench (Round 19-6) and may change
-   slightly with the streaming parse (not re-benched). Historical
-   pre-refresh (22.6 / 26.2 MiB) and pre-fix (~108 MiB) figures are not
+   post-refresh steady idle is 21,940 KiB release (Arc interning, 415
+   models, 2026-12-13, `docs/PERF.md` Round 20 Arc interning); startup
+   ~57 ms is the round-19 bench (Round 19-6) and may change slightly with
+   the streaming parse (not re-benched). Historical pre-refresh
+   (22.6 / 26.2 MiB), streaming-parse (32.7 MiB release / 44.4 MiB debug),
+   and pre-fix (~108 MiB) figures are not
    current and not comparable to the loaded TS baseline.
 
 ### Verification for this section
@@ -310,22 +334,27 @@ What these numbers do **not** mean:
 - Route count from `docs/route-coverage.md` (212 registered / 0 missing; 176
   `.route` registrations, 231 method bindings, 18 extra routes).
 - Pending count re-checked at HEAD with the anchored attribute grep:
-  14 = 7 events + 4 experimental + 3 mcp. The three round-19 auth regressions
-  are active, so the ported suite is 287 active / 0 fail.
+  10 = 5 events + 2 experimental + 3 mcp (298 `#[test]`/`#[tokio::test]`
+  attrs in `tests/official_*.rs` minus 11 anchored `#[ignore]`s). The
+  three round-19 auth regressions are active, so the ported suite is
+  292 active / 0 fail.
 - A/B/C sums from the cached result JSONs: A 44/44 across 19 files, B 42/42
-  across 13 files, C 26/26 across 11 files. Harness provenance and limits as in
+  across 13 files, C 28/28 across 12 files. Harness provenance and limits as in
   `docs/UPSTREAM-TESTS.md` "Round 19 re-verification".
 - Live smoke lines re-read from the recorded smoke outputs (Go:
   `deepseek-v4.1-flash` → `smoke-ok`; OpenRouter:
   `meta/muse-ember-1.1:free` → `smoke-ok`).
 - Bench/memory context cross-checked against `docs/PERF.md` Round 19-6
   (2026-12-13: startup 57.3 ms, 26,848 KiB pre-refresh, 110,976 KiB
-  pre-fix post-refresh — historical) and Round 19 catalog memory fix
-  (2026-12-13: current post-streaming steady 32,732 KiB release /
-  44,388 KiB debug, 415 models; pre-fix "before" 109.3 MiB release —
-  historical).
-- Cross-checks: `docs/r17-remaining.md` (18-at-HEAD pending capability
-  buckets; four later flips bring it to 14 / shim ceiling warnings),
-  `docs/r17-iroh.md` (defer Iroh, carrier first),
-  `docs/r18-createroutes.md` (30 NOT-RUN C files and createRoutes ceiling).
+  pre-fix post-refresh — historical), Round 19 catalog memory fix
+  (2026-12-13: streaming-parse step 32,732 KiB release / 44,388 KiB debug,
+  415 models — superseded; pre-fix "before" 109.3 MiB release —
+  historical), and Round 20 Arc interning (current post-interning steady
+  21,940 KiB release, 415 models).
+- Cross-checks: `docs/r17-remaining.md` (dated r17 audit: 18 pending
+  capability buckets at that time; superseded by the anchored HEAD count
+  above, 11), `docs/r17-iroh.md` (defer Iroh, carrier first),
+  `docs/r18-createroutes.md` (dated r18 audit: 30 NOT-RUN C files at that
+  time and createRoutes ceiling; 27 NOT-RUN at HEAD per
+  `scripts/official-full.sh`).
   No code was edited and no Rust/upstream suite was re-run for this section.

@@ -96,6 +96,7 @@ FILES=(
 	artifact
 	codemode-api
 	job
+	machine-workspace-routes
 	provider
 	remote-access
 	rpc-handler-errors

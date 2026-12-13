@@ -16,16 +16,16 @@
 # Runner assignment (actual delegate FILES lists, not class alone):
 #   A files -> upstream-a        (18 A; upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
-#   C-runner eleven -> upstream-c (artifact, codemode-api, job, provider,
+#   C-runner twelve -> upstream-c (artifact, codemode-api, job, machine-workspace-routes, provider,
 #                                 remote-access, rpc-handler-errors, session-shell, vcs,
 #                                 video-generate, voice, worktree)
 #   other runnable C in upstream-b.sh FILES -> upstream-b
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; cors, integration-policy =
 #      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
-#   remaining C -> NOT-RUN       (27 files, structural reason per row)
+#   remaining C -> NOT-RUN       (26 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 71 for 69 files (42 unique runnable + 27 NOT-RUN).
+# runner mentions total 72 for 69 files (43 unique runnable + 26 NOT-RUN).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -85,7 +85,7 @@ ROWS=(
 	"machine-iroh.test.ts|C|NOT-RUN|Native Iroh binding; core Machines/Link services; makeWorker fixture (r10 No)"
 	"machine-link.test.ts|C|NOT-RUN|Direct handlers/machine imports; TestClock; makeWorker dials Link over WS (r10 No)"
 	"machine-routes.test.ts|C|NOT-RUN|ServerProcess.start unshimmed; Iroh.Testing provideService offline binding (r10 No)"
-	"machine-workspace-routes.test.ts|C|NOT-RUN|Fake WorkspaceDriver registry via node.replace; Context.get Workspace.Service (r10 No)"
+	"machine-workspace-routes.test.ts|C|upstream-c|Shim fake Workspace.Service.create materializes drivers into Rust workspace registry; tilde/list/broken intercepts (r24 2/2)"
 	"mcp-route.test.ts|A|upstream-a|Plain fetch DELETE/POST routing assertions; no MCP server spawned"
 	"media.test.ts|C|upstream-b|ServerFetch.make with database.path forwarded; sqlite seeding lands via Rust compat views (r10 Partial, r11 Yes-star)"
 	"message.test.ts|A|upstream-a|OpenCode client over ServerFetch.make handler; type-filter/pagination at HTTP boundary"
@@ -238,7 +238,7 @@ print_table() {
 	printf 'Runner mentions: upstream-a %s files, upstream-b %s files, upstream-c %s files, NOT-RUN %s files.\n' \
 		"$n_arun" "$n_brun" "$n_crun" "$n_notrun"
 	printf 'Note: model.test.ts is in both upstream-a.sh and upstream-b.sh FILES (counted in both mentions);\n'
-	printf '      C-runner eleven artifact/codemode-api/job/provider/remote-access/rpc-handler-errors/session-shell/vcs/\n'
+	printf '      C-runner twelve artifact/codemode-api/job/machine-workspace-routes/provider/remote-access/rpc-handler-errors/session-shell/vcs/\n'
 	printf '      video-generate/voice/worktree -> upstream-c; remaining C -> NOT-RUN.\n'
 	printf '\n'
 	printf '## Per-file classification (%s)\n' "$total"

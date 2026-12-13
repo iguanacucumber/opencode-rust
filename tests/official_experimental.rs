@@ -2241,25 +2241,371 @@ fn space_sse() {
     assert_ne!(json_string_after(&body, "\"epoch\":\""), epoch, "space epoch rotates on reset");
 }
 
-/// C: direct store layer graph — `space-store.test.ts:18-48`
-/// (`LayerNode.compile(Database/Bus/SpaceStore)`, `recordedSql`,
-/// `Deferred` revision gates, `EventFeed.make` streams).
-/// First unreachable assertion: a sync of a space written with
-/// `SpaceStore.BatchSize + 10` changes returns live rows up to the
-/// starting head, then a delta page (`space-store.test.ts:123-140`,
-/// "syncs a space in pages"). The Rust `SpaceStore` (`src/space.rs`)
-/// is binary-crate-internal with its own in-crate unit tests, and
-/// `LayerNode`/`recordedSql`/`Deferred` gates have no Rust
-/// equivalent reachable from an integration test; the HTTP-level
-/// sync/subscribe behaviour is covered by `space_sse` above. Fix:
-/// in-crate `#[cfg(test)]` pagination/gate tests in `src/space.rs`.
-#[test]
-#[ignore = "C: SpaceStore/Bus/Database LayerNode graph and recorded SQL; first unreachable assertion: paged sync BatchSize+10 (space-store.test.ts:123-140)"]
-fn space_store_ignored() {
-    panic!(
-        "port pending: SpaceStore is binary-crate-internal (src/space.rs) with no LayerNode/recordedSql equivalent; \
-         first assertion space-store.test.ts:123-140 unreachable over HTTP (see space_sse)"
+/// One parsed wire page from `POST /api/experimental/space/sync`
+/// (std-only scan of the compact JSON; this test's values are plain
+/// `kN` keys with numeric/`"new"` values, no escapes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSpacePage {
+    kind: String,
+    space: String,
+    epoch: String,
+    revision: i64,
+    cursor: String,
+    next: Option<String>,
+    entries: Vec<(String, String)>,
+    deleted: Vec<String>,
+}
+
+fn parse_space_page(body: &str) -> ParsedSpacePage {
+    let mut entries = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("\"key\":\"") {
+        rest = &rest[start + "\"key\":\"".len()..];
+        let key_end = rest.find('"').expect("unterminated key in space page");
+        let key = rest[..key_end].to_string();
+        rest = &rest[key_end..];
+        let value_start = rest.find("\"value\":\"").expect("entry without value in space page") + "\"value\":\"".len();
+        rest = &rest[value_start..];
+        let value_end = rest.find('"').expect("unterminated value in space page");
+        entries.push((key, rest[..value_end].to_string()));
+        rest = &rest[value_end..];
+    }
+    let deleted = match body.find("\"deleted\":[") {
+        Some(start) => {
+            let rest = &body[start + "\"deleted\":[".len()..];
+            let end = rest.find(']').expect("unterminated deleted array in space page");
+            let inner = &rest[..end];
+            let mut keys = Vec::new();
+            let mut inner_rest = inner;
+            while let Some(start) = inner_rest.find('"') {
+                inner_rest = &inner_rest[start + 1..];
+                let key_end = inner_rest.find('"').expect("unterminated deleted key in space page");
+                keys.push(inner_rest[..key_end].to_string());
+                inner_rest = &inner_rest[key_end + 1..];
+            }
+            keys
+        }
+        None => Vec::new(),
+    };
+    ParsedSpacePage {
+        kind: json_string_after(body, "\"type\":\""),
+        space: json_string_after(body, "\"space\":\""),
+        epoch: json_string_after(body, "\"epoch\":\""),
+        revision: json_i64_after(body, "\"revision\":"),
+        cursor: json_string_after(body, "\"cursor\":\""),
+        next: body.contains("\"next\":\"").then(|| json_string_after(body, "\"next\":\"")),
+        entries,
+        deleted,
+    }
+}
+
+/// Client-side follower ported from upstream `follower`
+/// (`space-store.test.ts:89-109`): a delta's entries and deletions
+/// apply at once; a snapshot's entries apply at once and keys none
+/// of its pages held are removed after its last page.
+struct SpacePageFollower {
+    state: std::collections::BTreeMap<String, String>,
+    snapshot: Option<std::collections::BTreeSet<String>>,
+}
+
+impl SpacePageFollower {
+    fn new() -> Self {
+        Self {
+            state: std::collections::BTreeMap::new(),
+            snapshot: None,
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(held) = self.snapshot.take() {
+            self.state.retain(|key, _| held.contains(key));
+        }
+    }
+
+    fn apply(&mut self, page: &ParsedSpacePage) {
+        if page.kind == "delta" {
+            self.finish();
+        }
+        for (key, value) in &page.entries {
+            self.state.insert(key.clone(), value.clone());
+        }
+        if page.kind == "delta" {
+            for key in &page.deleted {
+                self.state.remove(key);
+            }
+        }
+        if page.kind == "snapshot" {
+            let held = self.snapshot.get_or_insert_with(std::collections::BTreeSet::new);
+            for (key, _) in &page.entries {
+                held.insert(key.clone());
+            }
+        }
+        if page.next.is_none() {
+            self.finish();
+        }
+    }
+}
+
+fn space_write_ok(server: &Server, payload: &str, context: &str) -> String {
+    let (status, body) = http_request_auth("POST", server.port, "/api/experimental/space/write", Some(payload), Some(AUTH));
+    assert_eq!(status, 200, "{context} body: {body}");
+    body
+}
+
+/// One sync POST for space `big`; requires exactly one returned page.
+fn space_sync_raw(server: &Server, cursor: Option<&str>) -> String {
+    let payload = match cursor {
+        Some(cursor) => format!("{{\"spaces\":[{{\"space\":\"big\",\"cursor\":\"{cursor}\"}}]}}"),
+        None => "{\"spaces\":[{\"space\":\"big\"}]}".to_string(),
+    };
+    let (status, body) = http_request_auth("POST", server.port, "/api/experimental/space/sync", Some(&payload), Some(AUTH));
+    assert_eq!(status, 200, "space paged sync body: {body}");
+    assert_eq!(
+        body.matches("\"space\":\"big\"").count(),
+        1,
+        "space paged sync must return exactly one page: {body}"
     );
+    body
+}
+
+/// `syncAll` ported: follow `next` until a page has none.
+fn space_sync_all_pages(server: &Server, cursor: Option<&str>) -> Vec<ParsedSpacePage> {
+    let mut pages = Vec::new();
+    let mut next = cursor.map(str::to_string);
+    loop {
+        let page = parse_space_page(&space_sync_raw(server, next.as_deref()));
+        next = page.next.clone();
+        pages.push(page);
+        assert!(pages.len() <= 10, "space syncAll runaway cursor chain");
+        if next.is_none() {
+            break;
+        }
+    }
+    pages
+}
+
+/// B: paged-sync wire leg — upstream `space-store.test.ts:129-193`
+/// ("syncs a space in pages: live rows up to the starting head, then
+/// a delta of what changed meanwhile"), audited wire-observable in
+/// `docs/r24-space-store.md` G1-G5. `SpaceStore.BatchSize` (500) is
+/// Rust `SYNC_ROW_BUDGET` (`src/space.rs:46`), spent per sync request
+/// in request order; with one requested space it is that page's row
+/// limit. Sequential writes between pages are sequential POSTs to
+/// `/api/experimental/space/write`; pages come from
+/// `/api/experimental/space/sync` (`pages[0]`, same authenticated
+/// helpers as `space_sse` above).
+/// Deliberately excluded (stay STRUCTURAL, no HTTP surface; r24 §3):
+/// direct `SpaceRows.remove/purge/floor` on the raw DB,
+/// `recordedSql` statement-count assertions, `hold()`/`Deferred`
+/// gates straddling commit/delivery/subscribe, lock-ordering under
+/// Fiber concurrency, and purge-cadence raw tombstone counts —
+/// Rust `src/space.rs` has no floor/purge equivalent (tombstones
+/// are never purged). Per r24 §2 this flip replaces the old
+/// `space_store_ignored` LayerNode panic body with this active wire
+/// test (the `workerd_profile_ignored` pattern) and keeps that
+/// excluded-cases note here, rather than splitting off a renamed
+/// ignored test.
+#[test]
+fn space_store_paged_sync_wire_leg() {
+    let server = start_server();
+
+    // G1 seed: BatchSize + 10 = 510 sets in one write (<= the 1024 cap).
+    let seed_changes: Vec<String> = (0..510)
+        .map(|i| format!("{{\"space\":\"big\",\"key\":\"k{i}\",\"value\":\"{i}\"}}"))
+        .collect();
+    let seed_payload = format!("{{\"changes\":[{}]}}", seed_changes.join(","));
+    let seed_body = space_write_ok(&server, &seed_payload, "space paged seed write");
+    assert_eq!(
+        json_i64_after(&seed_body, "\"revision\":"),
+        510,
+        "space paged seed revision: {seed_body}"
+    );
+
+    // G1 first snapshot page: 500 entries up to the starting head.
+    let first_body = space_sync_raw(&server, None);
+    let epoch = json_string_after(&first_body, "\"epoch\":\"");
+    assert_contains(&seed_body, &format!("\"cursor\":\"{epoch}.510\""), "space paged seed cursor");
+    let first = parse_space_page(&first_body);
+    assert_eq!(first.kind, "snapshot", "space paged first kind");
+    assert_eq!(first.space, "big", "space paged first space");
+    assert_eq!(first.epoch, epoch, "space paged first epoch");
+    assert_eq!(first.revision, 500, "space paged first revision (BatchSize)");
+    assert_eq!(first.cursor, format!("{epoch}.500"), "space paged first cursor");
+    assert_eq!(
+        first.next.as_deref(),
+        Some(format!("{epoch}.500.510").as_str()),
+        "space paged first next"
+    );
+    assert!(
+        !first_body.contains("\"deleted\""),
+        "space paged first snapshot has no deleted field"
+    );
+    let expected_first: Vec<(String, String)> = (0..500).map(|i| (format!("k{i}"), i.to_string())).collect();
+    assert_eq!(first.entries, expected_first, "space paged first entries k0..k499 in order");
+    assert!(first.deleted.is_empty(), "space paged first deleted");
+
+    // G2 writes between pages: four sequential POSTs, revisions 511-514.
+    let between_writes: Vec<(String, i64)> = vec![
+        ("{\"changes\":[{\"space\":\"big\",\"key\":\"k0\",\"value\":null}]}".to_string(), 511),
+        (
+            "{\"changes\":[{\"space\":\"big\",\"key\":\"k1\",\"value\":\"new\"}]}".to_string(),
+            512,
+        ),
+        (
+            "{\"changes\":[{\"space\":\"big\",\"key\":\"k505\",\"value\":\"new\"}]}".to_string(),
+            513,
+        ),
+        (
+            "{\"changes\":[{\"space\":\"big\",\"key\":\"k506\",\"value\":null}]}".to_string(),
+            514,
+        ),
+    ];
+    for (payload, revision) in &between_writes {
+        let body = space_write_ok(&server, payload, "space paged between-pages write");
+        assert_eq!(
+            json_i64_after(&body, "\"revision\":"),
+            *revision,
+            "space paged between-pages revision: {body}"
+        );
+        assert_contains(
+            &body,
+            &format!("\"cursor\":\"{epoch}.{revision}\""),
+            "space paged between-pages cursor",
+        );
+    }
+
+    // G3 continuation snapshot page: 8 entries (k505/k506 changed meanwhile).
+    let second_body = space_sync_raw(&server, first.next.as_deref());
+    let second = parse_space_page(&second_body);
+    assert_eq!(second.kind, "snapshot", "space paged second kind");
+    assert_eq!(second.space, "big", "space paged second space");
+    assert_eq!(second.epoch, epoch, "space paged second epoch");
+    assert_eq!(second.revision, 510, "space paged second revision (starting head)");
+    assert_eq!(second.cursor, format!("{epoch}.510"), "space paged second cursor");
+    assert_eq!(
+        second.next.as_deref(),
+        Some(format!("{epoch}.510").as_str()),
+        "space paged second next"
+    );
+    assert!(
+        !second_body.contains("\"deleted\""),
+        "space paged second snapshot has no deleted field"
+    );
+    let expected_second: Vec<(String, String)> = [500, 501, 502, 503, 504, 507, 508, 509]
+        .into_iter()
+        .map(|i| (format!("k{i}"), i.to_string()))
+        .collect();
+    assert_eq!(second.entries, expected_second, "space paged second entries");
+    assert!(second.deleted.is_empty(), "space paged second deleted");
+
+    // G4 delta page: what changed meanwhile, no `next`.
+    let third_body = space_sync_raw(&server, second.next.as_deref());
+    let third = parse_space_page(&third_body);
+    assert_eq!(third.kind, "delta", "space paged third kind");
+    assert_eq!(third.space, "big", "space paged third space");
+    assert_eq!(third.epoch, epoch, "space paged third epoch");
+    assert_eq!(third.revision, 514, "space paged third revision");
+    assert_eq!(third.cursor, format!("{epoch}.514"), "space paged third cursor");
+    assert_eq!(third.next, None, "space paged third has no next");
+    assert_eq!(
+        third.entries,
+        vec![("k1".to_string(), "new".to_string()), ("k505".to_string(), "new".to_string())],
+        "space paged third entries"
+    );
+    assert_eq!(
+        third.deleted,
+        vec!["k0".to_string(), "k506".to_string()],
+        "space paged third deleted"
+    );
+    assert_contains(&third_body, "\"deleted\":[\"k0\",\"k506\"]", "space paged third deleted wire shape");
+
+    // G5 `current`: full sync from no cursor under head 514 (2 snapshot pages).
+    let current_pages = space_sync_all_pages(&server, None);
+    assert_eq!(current_pages.len(), 2, "space paged current page count");
+    assert!(
+        current_pages.iter().all(|page| page.kind == "snapshot"),
+        "space paged current pages are snapshots"
+    );
+    let mut current_follower = SpacePageFollower::new();
+    for page in &current_pages {
+        current_follower.apply(page);
+    }
+    let expected_current: std::collections::BTreeMap<String, String> = (0..510)
+        .filter(|i| *i != 0 && *i != 506)
+        .map(|i| {
+            let value = if i == 1 || i == 505 { "new".to_string() } else { i.to_string() };
+            (format!("k{i}"), value)
+        })
+        .collect();
+    assert_eq!(current_follower.state.len(), 508, "space paged current entry count");
+    assert!(!current_follower.state.contains_key("k0"), "space paged current lacks k0");
+    assert!(!current_follower.state.contains_key("k506"), "space paged current lacks k506");
+    assert_eq!(current_follower.state, expected_current, "space paged current state");
+
+    // G5 resume loop (upstream :186-191): one cumulative follower applies
+    // first/second/third in turn; from each page's cursor, syncAll reaches
+    // the same current state with no snapshot page.
+    let mut held = SpacePageFollower::new();
+    for (index, page) in [&first, &second, &third].into_iter().enumerate() {
+        held.apply(page);
+        let resumed = space_sync_all_pages(&server, Some(&page.cursor));
+        assert_eq!(resumed.len(), 1, "space paged resume from {} page count", page.cursor);
+        assert!(
+            resumed.iter().all(|resumed_page| resumed_page.kind != "snapshot"),
+            "space paged resume from {} has no snapshot page",
+            page.cursor
+        );
+        let resumed_page = &resumed[0];
+        assert_eq!(resumed_page.kind, "delta", "space paged resume kind");
+        assert_eq!(resumed_page.space, "big", "space paged resume space");
+        assert_eq!(resumed_page.epoch, epoch, "space paged resume epoch");
+        assert_eq!(resumed_page.revision, 514, "space paged resume revision");
+        assert_eq!(resumed_page.cursor, format!("{epoch}.514"), "space paged resume cursor");
+        assert_eq!(resumed_page.next, None, "space paged resume has no next");
+        match index {
+            0 => {
+                let expected: Vec<(String, String)> = [500, 501, 502, 503, 504, 507, 508, 509]
+                    .into_iter()
+                    .map(|i| (format!("k{i}"), i.to_string()))
+                    .chain([("k1".to_string(), "new".to_string()), ("k505".to_string(), "new".to_string())])
+                    .collect();
+                assert_eq!(resumed_page.entries, expected, "space paged resume from 500 entries");
+                assert_eq!(
+                    resumed_page.deleted,
+                    vec!["k0".to_string(), "k506".to_string()],
+                    "space paged resume from 500 deleted"
+                );
+            }
+            1 => {
+                assert_eq!(
+                    resumed_page.entries,
+                    vec![("k1".to_string(), "new".to_string()), ("k505".to_string(), "new".to_string())],
+                    "space paged resume from 510 entries"
+                );
+                assert_eq!(
+                    resumed_page.deleted,
+                    vec!["k0".to_string(), "k506".to_string()],
+                    "space paged resume from 510 deleted"
+                );
+            }
+            _ => {
+                assert!(resumed_page.entries.is_empty(), "space paged resume from 514 entries empty");
+                assert!(resumed_page.deleted.is_empty(), "space paged resume from 514 deleted empty");
+            }
+        }
+        let mut replay = SpacePageFollower {
+            state: held.state.clone(),
+            snapshot: None,
+        };
+        for resumed_page in &resumed {
+            replay.apply(resumed_page);
+        }
+        assert_eq!(
+            replay.state, expected_current,
+            "space paged resume from {} reaches current",
+            page.cursor
+        );
+    }
 }
 
 /// C: workerd profile — `workerd.test.ts:42-69`

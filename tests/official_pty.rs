@@ -3114,3 +3114,516 @@ fn persistent_pty_attach_replays_pre_attach_output_without_rerunning() {
     let (status, body) = http_delete(server.port, &path);
     assert_eq!(status, 204, "DELETE {path} body: {body}");
 }
+
+// --- Persistent daemon layout (round 24-3) ---
+//
+// Upstream (`packages/process-daemon/src/daemon.rs|unix.rs`,
+// `packages/core/src/persistent-pty/daemon.ts`, server
+// `persistent-pty.test.ts`): ONE daemon directory `<pty.root>/<uuid36>`
+// holding `service.json` `{instance_id, pid, protocol: 9, socket,
+// token, features}`; the daemon is started lazily (the root does not
+// exist before the first successful create, :334-339/:383-387), and
+// `POST …/persistent-pty/handoff` before that answers exactly
+// `{handoff: null}` (:335-337) — after a create it answers the bare
+// prepared `{handoff: {directory, instanceID, ticket, expiresAt}}`
+// (handlers/persistent-pty.ts:65). Rust forwards `pty.root` as
+// `OPENCODE_RUST_PTY_ROOT` (shim-owned plumbing; see
+// `docs/r24-pty-daemon.md`). In that mode Info/snapshot are
+// schema-exact (no local handoff-signal extras); legacy mode keeps
+// the extras the round-13 handoff tests above assert.
+
+/// Spawn variant with `OPENCODE_RUST_PTY_ROOT` set (and any inherited
+/// handoff envs removed, so the fresh-daemon path is deterministic).
+fn start_server_with_pty_root(pty_root: &std::path::Path) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for official-pty server");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}.db"));
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("OPENCODE_RUST_PTY_ROOT", pty_root)
+        .env_remove("OPENCODE_RUST_PTY_HANDOFF_DIRECTORY")
+        .env_remove("OPENCODE_RUST_PTY_HANDOFF_INSTANCE_ID")
+        .env_remove("OPENCODE_RUST_PTY_HANDOFF_TICKET")
+        .env_remove("OPENCODE_RUST_PTY_HANDOFF_EXPIRES_AT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        keep_db: false,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+/// Integer value of `"<field>":<digits>` (first occurrence).
+fn extract_u64_field(body: &str, field: &str) -> u64 {
+    let needle = format!("\"{field}\":");
+    let pos = body.find(&needle).unwrap_or_else(|| panic!("field {field} in: {body}")) + needle.len();
+    let rest = body[pos..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().unwrap_or_else(|_| panic!("numeric field {field} in: {body}"))
+}
+
+/// String value of `"<field>": "<value>"` tolerating the pretty
+/// spacing in `service.json` (upstream writes it pretty-printed).
+fn extract_string_field_spaced(body: &str, field: &str) -> String {
+    let needle = format!("\"{field}\":");
+    let pos = body.find(&needle).unwrap_or_else(|| panic!("field {field} in: {body}")) + needle.len();
+    let rest = body[pos..]
+        .trim_start()
+        .strip_prefix('"')
+        .unwrap_or_else(|| panic!("string field {field} in: {body}"));
+    rest.split('"').next().expect("string field value").to_owned()
+}
+
+fn write_unix_frame(stream: &mut std::os::unix::net::UnixStream, payload: &str) {
+    stream
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .expect("write daemon frame header");
+    stream.write_all(payload.as_bytes()).expect("write daemon frame body");
+    stream.flush().expect("flush daemon frame");
+}
+
+fn read_unix_frame(stream: &mut std::os::unix::net::UnixStream) -> String {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).expect("read daemon frame header");
+    let len = u32::from_be_bytes(header) as usize;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).expect("read daemon frame body");
+    String::from_utf8(payload).expect("daemon frame is utf8 json")
+}
+
+/// Upstream persistent-pty.test.ts:334-339 + :383-387 + :335, and the
+/// daemon `discover()` hello (core daemon.ts:243-268): with
+/// `OPENCODE_RUST_PTY_ROOT` set, a handoff POST before any create is
+/// exactly `{handoff:null}` and creates nothing; the first create
+/// writes exactly one `<root>/<uuid36>/service.json` whose `pid` is
+/// the *detached daemon* pid (R25-2: a separate `__pty-daemon`
+/// process, != server pid), and the socket at its `socket` path
+/// answers the protocol-9 `ping`/`own`/`prepare_handoff` hello.
+/// Info/snapshot in this mode carry no local handoff extras
+/// (schema-exact); after the create, handoff answers the bare
+/// prepared object. Shutdown removes `service.json` (upstream :566
+/// analogue) and the daemon process exits.
+#[test]
+fn persistent_pty_root_writes_service_json_with_daemon_pid_and_exact_shapes() {
+    let suffix = unique_suffix();
+    let pty_root = std::env::temp_dir().join(format!("opencode-rust-pty-root-{suffix}"));
+    let _ = std::fs::remove_dir_all(&pty_root);
+    assert!(!pty_root.exists(), "pty root starts absent (upstream :334)");
+    let server = start_server_with_pty_root(&pty_root);
+    let server_pid = server.child.id();
+    let dir = server.directory.display().to_string();
+
+    // Handoff before any create: exact body, still no root (:335-339).
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} body: {body}");
+    assert_eq!(body.trim(), "{\"handoff\":null}", "exact handoff-null body (upstream :335)");
+    assert!(!pty_root.exists(), "handoff must not start the daemon / create root");
+
+    let id = create_persistent_pty_with_script(server.port, &dir, "printf daemon-layout; exec cat", "layout");
+    let _snap = wait_for_snapshot_text(server.port, &id, "daemon-layout");
+
+    // Layout: exactly one uuid36 directory with service.json (:383-387).
+    let entries: Vec<std::path::PathBuf> = std::fs::read_dir(&pty_root)
+        .expect("pty root exists after create")
+        .map(|e| e.expect("root entry").path())
+        .collect();
+    assert_eq!(entries.len(), 1, "exactly one daemon directory: {entries:?}");
+    let daemon_dir = entries[0].clone();
+    let dir_name = daemon_dir.file_name().expect("daemon dir name").to_string_lossy().into_owned();
+    assert_eq!(dir_name.len(), 36, "daemon dir name is uuid36: {dir_name}");
+    assert!(
+        dir_name.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+        "daemon dir name charset [0-9a-f-]: {dir_name}"
+    );
+    let service = std::fs::read_to_string(daemon_dir.join("service.json")).expect("service.json exists in daemon dir (upstream :387)");
+    let daemon_pid = extract_u64_field(&service, "pid") as u32;
+    assert_ne!(
+        daemon_pid, server_pid,
+        "service.json pid is the detached daemon pid, not the server pid"
+    );
+    assert!(daemon_pid > 0, "daemon pid positive: {daemon_pid}");
+    assert!(pid_alive(daemon_pid), "daemon pid {daemon_pid} is alive");
+    assert_eq!(extract_u64_field(&service, "protocol"), 9, "service.json protocol 9");
+    assert_contains(&service, "\"features\": []", "service.json features []");
+    let instance_id = extract_string_field_spaced(&service, "instance_id");
+    assert_eq!(instance_id.len(), 32, "instance_id is 32 hex chars: {instance_id}");
+    let socket_path = PathBuf::from(extract_string_field_spaced(&service, "socket"));
+    let token = extract_string_field_spaced(&service, "token");
+    assert!(socket_path.exists(), "daemon socket bound at {}: {service}", socket_path.display());
+
+    // Info / snapshot are schema-exact in root mode (no local extras).
+    let info_path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &info_path);
+    assert_eq!(status, 200, "GET {info_path} body: {body}");
+    assert_persistent_pty_info_required_fields(&body, "persistent pty root-mode get");
+    for extra in [
+        "\"handoffInFlight\"",
+        "\"handoffRuns\"",
+        "\"handoffDiscards\"",
+        "\"savedScripts\"",
+        "\"in_flight\"",
+    ] {
+        assert!(!body.contains(extra), "root-mode Info has no local extra {extra}: {body}");
+    }
+    let snap_path = format!("{info_path}/snapshot");
+    let (status, body) = http_get(server.port, &snap_path);
+    assert_eq!(status, 200, "GET {snap_path} body: {body}");
+    assert!(!body.contains("\"handoffRuns\""), "root-mode snapshot.info has no extras: {body}");
+
+    // Protocol-9 minimum hello over the unix socket (daemon.ts
+    // discover/claim/handoff): ping -> pong, own -> owned,
+    // prepare_handoff -> handoff ticket.
+    {
+        use std::os::unix::net::UnixStream;
+        let mut stream = UnixStream::connect(&socket_path).expect("connect daemon socket");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("socket read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("socket write timeout");
+        write_unix_frame(&mut stream, &format!("{{\"token\":\"{token}\",\"request\":{{\"op\":\"ping\"}}}}"));
+        let pong = read_unix_frame(&mut stream);
+        assert_contains(&pong, "\"type\":\"pong\"", "daemon ping pong");
+        assert_eq!(extract_u64_field(&pong, "pid") as u32, daemon_pid, "pong pid == daemon pid");
+        assert_eq!(extract_u64_field(&pong, "protocol"), 9, "pong protocol");
+        assert_contains(&pong, &format!("\"instance_id\":\"{instance_id}\""), "pong instance_id");
+        drop(stream);
+
+        // Owner claim is a fresh connection (upstream openOwner), kept
+        // open for prepare_handoff afterwards.
+        let mut stream = UnixStream::connect(&socket_path).expect("connect daemon socket for own");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("socket read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("socket write timeout");
+        write_unix_frame(
+            &mut stream,
+            &format!("{{\"token\":\"{token}\",\"request\":{{\"op\":\"own\",\"instance_id\":\"{instance_id}\",\"ticket\":null}}}}"),
+        );
+        let owned = read_unix_frame(&mut stream);
+        assert_contains(&owned, "\"type\":\"owned\"", "daemon own owned");
+        write_unix_frame(
+            &mut stream,
+            &format!("{{\"token\":\"{token}\",\"request\":{{\"op\":\"prepare_handoff\"}}}}"),
+        );
+        let handoff_resp = read_unix_frame(&mut stream);
+        assert_contains(&handoff_resp, "\"type\":\"handoff\"", "owner prepare_handoff");
+        assert!(!extract_field(&handoff_resp, "ticket").is_empty(), "handoff ticket: {handoff_resp}");
+        assert!(extract_u64_field(&handoff_resp, "expires_at") > 0, "handoff expiry: {handoff_resp}");
+    }
+
+    // HTTP handoff after create: bare prepared object, no data wrapper
+    // or extras (handlers/persistent-pty.ts returns `{handoff}`).
+    let (status, body) = http_post(server.port, &handoff_path, "{}");
+    assert_eq!(status, 200, "POST {handoff_path} after create body: {body}");
+    assert_contains(&body, "\"handoff\":{", "prepared handoff object (bare, not data-wrapped)");
+    assert_contains(
+        &body,
+        &format!("\"directory\":\"{}\"", daemon_dir.display()),
+        "handoff directory is the daemon dir",
+    );
+    assert_contains(&body, &format!("\"instanceID\":\"{instance_id}\""), "handoff instanceID");
+    assert_contains(&body, "\"ticket\":\"", "handoff ticket");
+    assert_contains(&body, "\"expiresAt\":", "handoff expiresAt");
+    assert!(!body.contains("\"data\""), "no data wrapper in exact handoff: {body}");
+    assert!(!body.contains("\"handoffRuns\""), "no extras in exact handoff: {body}");
+
+    // Shutdown stops the daemon registration (upstream :566 analogue:
+    // after the replacement closes, service.json is gone).
+    let shutdown_path = format!("{PERSISTENT_PTY_COLLECTION}/shutdown");
+    let (status, body) = http_post(server.port, &shutdown_path, "{}");
+    assert_eq!(status, 204, "POST {shutdown_path} body: {body}");
+    assert!(!daemon_dir.join("service.json").exists(), "service.json removed by shutdown");
+    // The detached daemon process exits on shutdown (bounded poll;
+    // zombie-aware: the live server never reaps it).
+    wait_pid_dead(daemon_pid, "daemon after shutdown");
+
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir_all(&pty_root);
+}
+
+// --- Detached PTY daemon survival (round 25-2) ---
+//
+// Root mode now spawns a separate `__pty-daemon` process owning the
+// terminals: `service.json` pid is the daemon pid (never the server
+// pid), a daemon-socket `write` reaches the terminal, the WS connect
+// bridge replays/streams through the daemon `subscribe` stream, and
+// the terminal + replay ring survive a server SIGKILL — a restarted
+// server on the same DB/root adopts the survivor via list/snapshot.
+
+/// Spawn variant reusing an explicit directory + DB (restart tests)
+/// with `OPENCODE_RUST_PTY_ROOT` set; files are kept on Drop.
+fn start_server_with_db_and_pty_root(directory: PathBuf, db_path: PathBuf, pty_root: &std::path::Path) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    std::fs::create_dir_all(&directory).expect("create temp directory for root-mode server");
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("OPENCODE_RUST_PTY_ROOT", pty_root)
+        .env_remove("OPENCODE_RUST_PTY_HANDOFF_DIRECTORY")
+        .env_remove("OPENCODE_RUST_PTY_HANDOFF_INSTANCE_ID")
+        .env_remove("OPENCODE_RUST_PTY_HANDOFF_TICKET")
+        .env_remove("OPENCODE_RUST_PTY_HANDOFF_EXPIRES_AT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary (db+root variant)");
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        keep_db: true,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+/// Best-effort detached-daemon shutdown on drop, so a panicking test
+/// never leaks a resident daemon (which would inherit harness fds).
+struct DaemonGuard {
+    socket_path: PathBuf,
+    token: String,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        use std::os::unix::net::UnixStream;
+        if let Ok(mut stream) = UnixStream::connect(&self.socket_path) {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            write_unix_frame(
+                &mut stream,
+                &format!("{{\"token\":\"{}\",\"request\":{{\"op\":\"shutdown\"}}}}", self.token),
+            );
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut header = [0u8; 4];
+            let _ = stream.read_exact(&mut header);
+        }
+    }
+}
+
+fn daemon_socket_request(socket_path: &std::path::Path, token: &str, request: &str) -> String {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket_path).expect("connect daemon socket");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("socket read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("socket write timeout");
+    write_unix_frame(&mut stream, &format!("{{\"token\":\"{token}\",\"request\":{request}}}"));
+    read_unix_frame(&mut stream)
+}
+
+fn read_root_service_json(pty_root: &std::path::Path) -> (u32, PathBuf, String) {
+    let entries: Vec<PathBuf> = std::fs::read_dir(pty_root)
+        .expect("pty root exists")
+        .map(|e| e.expect("root entry").path())
+        .collect();
+    assert_eq!(entries.len(), 1, "exactly one daemon directory: {entries:?}");
+    let service = std::fs::read_to_string(entries[0].join("service.json")).expect("service.json");
+    (
+        extract_u64_field(&service, "pid") as u32,
+        PathBuf::from(extract_string_field_spaced(&service, "socket")),
+        extract_string_field_spaced(&service, "token"),
+    )
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // A zombie still has a /proc entry until its parent reaps it
+    // (the server never waits on the detached daemon), so an exited
+    // daemon whose parent is the still-running server shows up here.
+    // Count zombies as dead; check the stat state field after comm.
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let after_comm = stat.rsplit(')').next().unwrap_or_default();
+    after_comm.split_whitespace().next() != Some("Z")
+}
+
+fn wait_pid_dead(pid: u32, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!pid_alive(pid), "{what} pid {pid} exited");
+}
+
+fn persistent_num(id: &str) -> u64 {
+    id.strip_prefix("pty_persistent_")
+        .expect("persistent id prefix")
+        .parse()
+        .expect("persistent numeric suffix")
+}
+
+/// Root mode: `service.json` pid is the detached daemon (via a
+/// `__pty-daemon` process), ≠ server pid; a daemon-socket `write`
+/// reaches the terminal; HTTP snapshot and the WS subscribe bridge
+/// both observe the terminal's output and input round-trips.
+#[test]
+fn persistent_pty_root_daemon_pid_differs_and_socket_write_and_ws_bridge() {
+    let suffix = unique_suffix();
+    let pty_root = std::env::temp_dir().join(format!("opencode-rust-pty-root-{suffix}"));
+    let _ = std::fs::remove_dir_all(&pty_root);
+    let server = start_server_with_pty_root(&pty_root);
+    let server_pid = server.child.id();
+    let dir = server.directory.display().to_string();
+
+    let id = create_persistent_pty_with_script(server.port, &dir, "printf root-daemon-ready; exec cat", "root-daemon");
+    wait_for_snapshot_text(server.port, &id, "root-daemon-ready");
+
+    let (daemon_pid, socket_path, token) = read_root_service_json(&pty_root);
+    assert_ne!(daemon_pid, server_pid, "daemon pid differs from server pid");
+    assert!(pid_alive(daemon_pid), "daemon pid alive: {daemon_pid}");
+    let guard = DaemonGuard {
+        socket_path: socket_path.clone(),
+        token: token.clone(),
+    };
+
+    // Daemon-socket `write` op reaches the cat child.
+    let num = persistent_num(&id);
+    let resp = daemon_socket_request(
+        &socket_path,
+        &token,
+        &format!("{{\"op\":\"write\",\"id\":{num},\"data\":\"via-daemon-socket\\n\"}}"),
+    );
+    assert_contains(&resp, "\"type\":\"ok\"", "daemon write ok");
+    wait_for_snapshot_text(server.port, &id, "via-daemon-socket");
+
+    // WS connect in root mode bridges the daemon subscribe stream:
+    // replay first, then live input echo.
+    let ticket = mint_persistent_connect_ticket(server.port, &id);
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    let received = ws_recv_until(&mut stream, "root-daemon-ready", Duration::from_secs(5));
+    assert!(
+        received.contains("root-daemon-ready"),
+        "ws replay via daemon subscribe: {received:?}"
+    );
+    ws_send_text(&mut stream, "via-ws-bridge\n");
+    let received = ws_recv_until(&mut stream, "via-ws-bridge", Duration::from_secs(5));
+    assert!(received.contains("via-ws-bridge"), "ws input via daemon write: {received:?}");
+    ws_send_close(&mut stream);
+    drop(stream);
+
+    // Detach does not kill the daemon-owned terminal.
+    wait_for_snapshot_text(server.port, &id, "via-ws-bridge");
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_delete(server.port, &path);
+    assert_eq!(status, 204, "DELETE {path} body: {body}");
+
+    drop(guard);
+    wait_pid_dead(daemon_pid, "daemon after guard shutdown");
+    let _ = std::fs::remove_dir_all(&pty_root);
+}
+
+/// Server-kill survival (upstream test 6 core): a root-mode `cat`
+/// terminal and its replay output survive the server's SIGKILL
+/// because the detached daemon owns them; a restarted server with
+/// the same DB + pty root adopts the survivor (list contains it,
+/// snapshot shows pre-kill output, info pid/status unchanged-next).
+#[test]
+fn persistent_pty_root_terminal_survives_server_sigkill_and_readopted() {
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}"));
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}.db"));
+    let pty_root = std::env::temp_dir().join(format!("opencode-rust-pty-root-{suffix}"));
+    let _ = std::fs::remove_dir_all(&pty_root);
+    let _ = std::fs::remove_dir_all(&directory);
+
+    let mut server1 = start_server_with_db_and_pty_root(directory.clone(), db_path.clone(), &pty_root);
+    let server1_pid = server1.child.id();
+    let dir = directory.display().to_string();
+    let id = create_persistent_pty_with_script(server1.port, &dir, "printf before-kill-marker; exec cat", "survivor");
+    wait_for_snapshot_text(server1.port, &id, "before-kill-marker");
+
+    let info_path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server1.port, &info_path);
+    assert_eq!(status, 200, "GET {info_path} body: {body}");
+    let terminal_pid = extract_u64_field(&body, "pid") as u32;
+    assert!(
+        terminal_pid > 0 && terminal_pid != server1_pid,
+        "terminal pid {terminal_pid} (server {server1_pid})"
+    );
+
+    let (daemon_pid, socket_path, token) = read_root_service_json(&pty_root);
+    assert_ne!(daemon_pid, server1_pid, "daemon pid differs from first server pid");
+    let num = persistent_num(&id);
+    let resp = daemon_socket_request(
+        &socket_path,
+        &token,
+        &format!("{{\"op\":\"write\",\"id\":{num},\"data\":\"survived-in-ring\\n\"}}"),
+    );
+    assert_contains(&resp, "\"type\":\"ok\"", "pre-kill daemon write ok");
+    wait_for_snapshot_text(server1.port, &id, "survived-in-ring");
+
+    // SIGKILL the server (Child::kill is SIGKILL on unix) and reap.
+    // The detached daemon and its cat child must both survive.
+    server1.child.kill().expect("SIGKILL first server");
+    let _ = server1.child.wait();
+    drop(server1);
+    assert!(pid_alive(daemon_pid), "daemon {daemon_pid} survives server SIGKILL");
+    assert!(pid_alive(terminal_pid), "terminal cat {terminal_pid} survives server SIGKILL");
+    // Clean up the socket guard only at the very end; keep a handle
+    // so panics still shut the daemon down.
+    let guard = DaemonGuard {
+        socket_path: socket_path.clone(),
+        token: token.clone(),
+    };
+
+    // Restarted server, same directory + DB + pty root.
+    let server2 = start_server_with_db_and_pty_root(directory.clone(), db_path.clone(), &pty_root);
+    assert_ne!(server2.child.id(), server1_pid, "restarted server is a new process");
+
+    // Adoption: list contains the survivor, snapshot shows the
+    // pre-kill ring output, info reports the original terminal pid.
+    let list_path = persistent_pty_spec_collection();
+    let (status, body) = http_get(server2.port, &list_path);
+    assert_eq!(status, 200, "GET {list_path} after restart body: {body}");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "restarted list adopts survivor");
+
+    let body = wait_for_snapshot_text(server2.port, &id, "before-kill-marker");
+    assert_contains(&body, "survived-in-ring", "restarted snapshot shows pre-kill ring output");
+
+    let (status, body) = http_get(server2.port, &info_path);
+    assert_eq!(status, 200, "GET {info_path} after restart body: {body}");
+    assert_eq!(
+        extract_u64_field(&body, "pid") as u32,
+        terminal_pid,
+        "adopted info pid is the survivor cat"
+    );
+    assert_contains(&body, "\"status\":\"running\"", "adopted terminal still running");
+
+    // Cleanup: terminate via HTTP, shut the daemon down, reap files.
+    let (status, body) = http_delete(server2.port, &info_path);
+    assert_eq!(status, 204, "DELETE {info_path} body: {body}");
+    drop(server2);
+    drop(guard);
+    wait_pid_dead(daemon_pid, "daemon after cleanup shutdown");
+    wait_pid_dead(terminal_pid, "terminal after terminate");
+    let _ = std::fs::remove_dir_all(&pty_root);
+    let _ = std::fs::remove_dir_all(&directory);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+    }
+}

@@ -158,9 +158,18 @@ fn command_parts(cmd: &[String]) -> (String, Vec<String>) {
 }
 
 fn spawn_child(cmd: &[String], cwd: &Path, capture_output: bool) -> io::Result<Child> {
+    spawn_child_env(cmd, cwd, capture_output, &[])
+}
+
+/// [`spawn_child`] with explicit extra environment entries (daemon-owned
+/// `create_pty` env). Entries override the inherited environment.
+fn spawn_child_env(cmd: &[String], cwd: &Path, capture_output: bool, env: &[(String, String)]) -> io::Result<Child> {
     let (program, args) = command_parts(cmd);
     let mut command = Command::new(&program);
     command.args(&args).current_dir(cwd).stdin(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
     if capture_output {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
     } else {
@@ -472,6 +481,12 @@ impl PtyHub {
     /// Fails with `InvalidInput` for an empty id and `AlreadyExists` for
     /// a duplicate id (checked before spawning, so no child leaks).
     pub fn create_with_id(&self, id: String, cmd: Vec<String>, cwd: PathBuf) -> io::Result<String> {
+        self.create_with_id_env(id, cmd, cwd, &[])
+    }
+
+    /// Like [`PtyHub::create_with_id`], with explicit extra environment
+    /// entries for the child (daemon-owned `create_pty`).
+    pub fn create_with_id_env(&self, id: String, cmd: Vec<String>, cwd: PathBuf, env: &[(String, String)]) -> io::Result<String> {
         if id.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "pty id must not be empty"));
         }
@@ -495,7 +510,7 @@ impl PtyHub {
         // flock-wrapped cargo runs; a stdio child's stdin pipe EOFs on
         // server death instead. Real-PTY fidelity for hub children is
         // future work once spawning can close inherited fds.
-        let child = spawn_child(&cmd, &cwd, true)?;
+        let child = spawn_child_env(&cmd, &cwd, true, env)?;
         let handle = PtyHandle::new(id.clone(), cmd, cwd, child);
         sessions.insert(id.clone(), handle);
         Ok(id)
@@ -1759,6 +1774,2003 @@ impl PersistentPtyHub {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Persistent daemon filesystem layout (R24-3): `<root>/<daemon-uuid>/service.json`
+// plus a minimum protocol-9 unix-socket server.
+//
+// Upstream shape (read from `packages/process-daemon/src/daemon.rs`,
+// `daemon/unix.rs`, `protocol.rs` and `packages/core/src/persistent-pty/
+// daemon.ts`): ONE daemon process owns every terminal. Its runtime
+// directory is `<root>/<id>` where `<id>` is a random UUID minted by the
+// *server* (`crypto.randomUUID()`, passed as `--name`); inside it the
+// daemon writes `service.json` (registration) with exactly
+// `{instance_id, pid, protocol: 9, socket, token, features}` (daemon dir
+// mode 0700, file 0600, tmp+rename), and binds a unix socket at
+// `/tmp/opencode-pty-<uid>/<sha256(canonical dir)[..32]>.sock` (root
+// overridable via upstream's `OPENCODE_PTY_SOCKET_DIR`). The server
+// *discovers* that daemon by reading `service.json` and speaking framed
+// protocol 9 (`ping` -> `pong`, `own` -> `owned`, `prepare_handoff` ->
+// `handoff{ticket, expires_at}`, `list`/`get`/... on 4-byte-BE-length
+// JSON envelopes `{token, request}`).
+//
+// Rust-side env contract (forwarded by the shim team, which owns
+// `fetch.ts`; this module only reads them):
+// - `OPENCODE_RUST_PTY_ROOT`: upstream `options.pty.root`. When set and
+//   non-empty, the first successful persistent create lazily creates the
+//   daemon directory + `service.json` + socket listener (never on
+//   list/get/handoff/read — upstream starts the daemon only on create,
+//   and tests assert the root does not exist before that). Unset/empty
+//   preserves the pre-R24 hub behaviour exactly (no dir, no socket).
+// - `OPENCODE_RUST_PTY_HANDOFF_DIRECTORY` / `_INSTANCE_ID` / `_TICKET` /
+//   `_EXPIRES_AT`: upstream `options.pty.handoff` for a replacement
+//   server. When the directory's `service.json` still parses, names the
+//   same instance, and speaks protocol 9, this process adopts that
+//   directory (rewriting `pid` to ours, rebinding the same deterministic
+//   socket path); when it is gone/stale the replacement boots fresh
+//   under `OPENCODE_RUST_PTY_ROOT` (upstream test 7 semantics).
+// - `OPENCODE_PTY_SOCKET_DIR`: upstream's own socket-root override,
+//   honoured verbatim.
+//
+// R25-2 detached mode: when `OPENCODE_RUST_PTY_ROOT` is set the
+// server spawns this binary as `__pty-daemon <root>` (see
+// `ensure_external_daemon` / `run_pty_daemon` below); that process
+// owns the terminals and replay ring, `service.json` pid is the
+// *daemon* pid, and a replacement server adopts it via the socket
+// (list/get/snapshot/subscribe) — terminals survive server SIGKILL.
+// The in-process listener remains only for handoff-directory legacy
+// adoption when no root is configured. Daemon ops: `ping`/`own`/
+// `prepare_handoff`/`shutdown`/`list`/`get`/`snapshot`/`read_rows`/
+// `rename`/`terminate` plus `create_pty`/`write`/`input`/`resize`/
+// `subscribe` (streaming, see `serve_subscribe`). Unsupported:
+// `create_pipe`, `control`, `signal`, `wait`, `replay`,
+// `set_metadata` (upstream-style `unsupported request`). Terminals
+// are still stdio pipes, not real PTYs (module limitations): replay
+// fidelity is the daemon's bounded ring, resize is record-only.
+
+/// Protocol version of the upstream process-daemon (protocol 9).
+pub const PERSISTENT_DAEMON_PROTOCOL_VERSION: u32 = 9;
+/// Largest accepted protocol-9 frame (upstream `MAX_FRAME_BYTES`).
+pub const PERSISTENT_DAEMON_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Daemon handoff ticket lifetime (upstream ownership `HANDOFF_TIMEOUT`).
+pub const PERSISTENT_DAEMON_HANDOFF_TTL_MS: u64 = 120_000;
+/// Env: persistent-PTY daemon root (upstream `pty.root`).
+pub const PTY_ROOT_ENV: &str = "OPENCODE_RUST_PTY_ROOT";
+/// Env: inherited handoff daemon directory (absolute).
+pub const PTY_HANDOFF_DIRECTORY_ENV: &str = "OPENCODE_RUST_PTY_HANDOFF_DIRECTORY";
+/// Env: inherited handoff instance id.
+pub const PTY_HANDOFF_INSTANCE_ID_ENV: &str = "OPENCODE_RUST_PTY_HANDOFF_INSTANCE_ID";
+/// Env: inherited handoff ticket.
+pub const PTY_HANDOFF_TICKET_ENV: &str = "OPENCODE_RUST_PTY_HANDOFF_TICKET";
+/// Env: inherited handoff expiry, unix epoch milliseconds.
+pub const PTY_HANDOFF_EXPIRES_AT_ENV: &str = "OPENCODE_RUST_PTY_HANDOFF_EXPIRES_AT";
+/// Upstream's own socket-root env (honoured verbatim).
+pub const PTY_SOCKET_DIR_ENV: &str = "OPENCODE_PTY_SOCKET_DIR";
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    let raw = env_nonempty(name)?;
+    let path = PathBuf::from(raw.trim());
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(std::env::current_dir().ok()?.join(path))
+    }
+}
+
+/// `OPENCODE_RUST_PTY_ROOT` as a path, if set and non-empty.
+#[must_use]
+pub fn persistent_pty_root_from_env() -> Option<PathBuf> {
+    env_path(PTY_ROOT_ENV)
+}
+
+/// `OPENCODE_RUST_PTY_HANDOFF_DIRECTORY` as a path, if set and non-empty.
+#[must_use]
+pub fn persistent_handoff_directory_from_env() -> Option<PathBuf> {
+    env_path(PTY_HANDOFF_DIRECTORY_ENV)
+}
+
+/// Whether an upstream-parity mode is configured (daemon root or an
+/// inherited handoff directory). In this mode persistent
+/// info/snapshot/handoff responses carry exactly the upstream schema
+/// fields (no local diagnostic extras); with neither env set the legacy
+/// local shapes (handoff signal fields in Info) are preserved for the
+/// already-ported Rust tests.
+#[must_use]
+pub fn persistent_upstream_exact_shapes() -> bool {
+    persistent_pty_root_from_env().is_some() || persistent_handoff_directory_from_env().is_some()
+}
+
+fn daemon_random_bytes(count: usize) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut buf = vec![0u8; count];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    // Fallback (no /dev/urandom): xorshift seeded from time+pid. Only
+    // uniqueness matters here (dir/instance/token names).
+    let mut state = (crate::types::now_ms() as u64) ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15;
+    for byte in &mut buf {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = (state >> 32) as u8;
+    }
+    buf
+}
+
+fn daemon_random_hex(bytes: usize) -> String {
+    daemon_random_bytes(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Random UUID-shaped (8-4-4-4-12 hex, 36 chars) daemon directory name,
+/// matching upstream's `crypto.randomUUID()` dir naming (test regex
+/// `^[0-9a-f-]{36}$`).
+#[must_use]
+pub fn persistent_daemon_dir_name() -> String {
+    let mut b = daemon_random_bytes(16);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex = |range: std::ops::Range<usize>| b[range].iter().map(|x| format!("{x:02x}")).collect::<String>();
+    format!("{}-{}-{}-{}-{}", hex(0..4), hex(4..6), hex(6..8), hex(8..10), hex(10..16))
+}
+
+/// Standard base64 (with padding) encoding, for protocol-9
+/// `checkpoint_base64` fields (no base64 crate in this workspace).
+#[must_use]
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b[2] & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Standard base64 decoding (with padding), inverse of
+/// [`base64_encode`]. `None` on malformed input. Used for protocol-9
+/// `subscribe` output frames and `write`/`input` payloads.
+#[must_use]
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn value_of(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().filter(|b| **b == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut acc: u32 = 0;
+        for (i, byte) in chunk.iter().enumerate() {
+            let v = if *byte == b'=' {
+                0
+            } else if i < 4 - pad {
+                value_of(*byte)?
+            } else {
+                return None;
+            };
+            acc = (acc << 6) | v;
+        }
+        out.push((acc >> 16) as u8);
+        if pad < 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+
+fn effective_uid() -> u32 {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                // Fields: real, effective, saved, fs — effective is index 1.
+                if let Some(uid) = rest.split_whitespace().nth(1).and_then(|v| v.parse().ok()) {
+                    return uid;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Upstream unix socket path for a daemon directory:
+/// `<socket-root>/opencode-pty-<uid>/<sha256(canonical dir)[..32]>.sock`
+/// where the socket root is `OPENCODE_PTY_SOCKET_DIR` (absolute, no
+/// `..`) or `/tmp`. Short enough for `sun_path` regardless of how long
+/// the runtime root is (upstream `socket_file`).
+pub fn persistent_daemon_socket_path(directory: &Path) -> io::Result<PathBuf> {
+    let canonical = directory.canonicalize()?;
+    let base = match std::env::var_os(PTY_SOCKET_DIR_ENV).map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() && !dir.components().any(|c| matches!(c, std::path::Component::ParentDir)) => dir,
+        _ => PathBuf::from("/tmp"),
+    };
+    let root = base.join(format!("opencode-pty-{}", effective_uid()));
+    std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    }
+    let digest = crate::storage::sha256_hex(canonical.to_string_lossy().as_bytes());
+    Ok(root.join(format!("{}.sock", &digest[..32])))
+}
+
+/// Upstream daemon registration (`service.json`) fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistentDaemonRegistration {
+    pub instance_id: String,
+    pub pid: u32,
+    pub protocol: u32,
+    pub socket: PathBuf,
+    pub token: String,
+    pub features: Vec<String>,
+}
+
+impl PersistentDaemonRegistration {
+    /// Exact wire value: `{instance_id, pid, protocol, socket, token, features}`.
+    #[must_use]
+    pub fn value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "instance_id": self.instance_id,
+            "pid": self.pid,
+            "protocol": self.protocol,
+            "socket": self.socket.to_string_lossy(),
+            "token": self.token,
+            "features": self.features,
+        })
+    }
+
+    /// Read `<directory>/service.json` (upstream `read_registration`).
+    #[must_use]
+    pub fn read_from(directory: &Path) -> Option<Self> {
+        let data = std::fs::read(directory.join("service.json")).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&data).ok()?;
+        Some(Self {
+            instance_id: value.get("instance_id")?.as_str()?.to_owned(),
+            pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
+            protocol: u32::try_from(value.get("protocol")?.as_u64()?).ok()?,
+            socket: PathBuf::from(value.get("socket")?.as_str()?),
+            token: value.get("token")?.as_str()?.to_owned(),
+            features: value
+                .get("features")?
+                .as_array()?
+                .iter()
+                .filter_map(|f| f.as_str().map(str::to_owned))
+                .collect(),
+        })
+    }
+
+    /// Write `<directory>/service.json` atomically (tmp+rename, mode
+    /// 0600 on unix), like upstream `write_registration`. The directory
+    /// must already exist.
+    pub fn write_to(&self, directory: &Path) -> io::Result<()> {
+        let temporary = directory.join(format!("service.{}.tmp", self.instance_id));
+        let data = serde_json::to_string_pretty(&self.value()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        {
+            let mut file = options.open(&temporary)?;
+            file.write_all(data.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temporary, directory.join("service.json"))
+    }
+}
+
+/// Create `<root>/<uuid>/service.json` with a fresh registration whose
+/// `pid` is the current (server) process id, and return
+/// `(directory, registration)`. Used by the env-driven ensure path and
+/// by unit tests. The socket path is computed (and its parent created)
+/// but nothing binds it here.
+pub fn init_persistent_daemon_layout(root: &Path) -> io::Result<(PathBuf, PersistentDaemonRegistration)> {
+    let directory = root.join(persistent_daemon_dir_name());
+    std::fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
+    let registration = PersistentDaemonRegistration {
+        instance_id: daemon_random_hex(16),
+        pid: std::process::id(),
+        protocol: PERSISTENT_DAEMON_PROTOCOL_VERSION,
+        socket: persistent_daemon_socket_path(&directory)?,
+        token: daemon_random_hex(16),
+        features: Vec::new(),
+    };
+    registration.write_to(&directory)?;
+    Ok((directory, registration))
+}
+
+/// One terminal owned directly by a [`PersistentDaemon`] (the
+/// detached-daemon mode): the hub child plus the `ProcessInfo` fields
+/// the protocol-9 wire reports. In the legacy in-process listener these
+/// are empty and ops fall back to the routes_misc daemon hooks.
+#[derive(Clone)]
+struct DaemonTerminal {
+    id: u64,
+    handle: PtyHandle,
+    command: Vec<String>,
+    cwd: String,
+    group_id: String,
+    title: String,
+    user_title: Option<String>,
+    cols: u16,
+    rows: u16,
+    started_ms: u64,
+}
+
+impl DaemonTerminal {
+    /// Upstream daemon `ProcessInfo` wire shape (same fields as
+    /// routes_misc `daemon_process_value`).
+    fn process_value(&self) -> serde_json::Value {
+        let status = self.handle.status();
+        let lifecycle = if status == "running" {
+            serde_json::json!({"status": "running"})
+        } else {
+            serde_json::json!({"status": "exited", "exit_code": serde_json::Value::Null})
+        };
+        let (head, tail) = self.handle.output_offsets();
+        let command: Vec<serde_json::Value> = if self.command.is_empty() {
+            vec![serde_json::json!(DEFAULT_SHELL)]
+        } else {
+            self.command.iter().map(|c| serde_json::json!(c)).collect()
+        };
+        serde_json::json!({
+            "id": self.id,
+            "mode": "pty",
+            "pid": self.handle.pid,
+            "command": command,
+            "cwd": self.cwd,
+            "group_id": self.group_id,
+            "lifecycle": lifecycle,
+            "output_head": head,
+            "output_tail": tail,
+            "started_at": self.started_ms,
+            "exited_at": serde_json::Value::Null,
+            "pty": {
+                "title": self.user_title.clone().unwrap_or_else(|| self.title.clone()),
+                "user_title": self.user_title,
+                "foreground_process": serde_json::Value::Null,
+                "cols": self.cols,
+                "rows": self.rows,
+            },
+        })
+    }
+}
+
+/// The persistent daemon: registration + ticket state +
+/// unix-socket listener thread. In root mode the server spawns a
+/// detached process running [`run_pty_daemon`] (this struct with its
+/// own [`PtyHub`] of daemon-owned terminals, surviving server death);
+/// the legacy in-process listener (handoff-directory adoption only)
+/// delegates terminal data to the routes_misc daemon hooks.
+pub struct PersistentDaemon {
+    pub directory: PathBuf,
+    pub registration: PersistentDaemonRegistration,
+    ticket: Mutex<Option<(String, u64)>>,
+    running: std::sync::atomic::AtomicBool,
+    /// Hub owning daemon-spawned terminal children (detached mode).
+    hub: Arc<PtyHub>,
+    /// Daemon-owned terminals by numeric protocol id.
+    terminals: Mutex<HashMap<u64, DaemonTerminal>>,
+    /// Next numeric terminal id to assign (`create_pty`).
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl PersistentDaemon {
+    /// Build a daemon handle for an existing directory/registration
+    /// (no files written, no listener bound).
+    #[must_use]
+    pub fn new(directory: PathBuf, registration: PersistentDaemonRegistration) -> Self {
+        Self {
+            directory,
+            registration,
+            ticket: Mutex::new(None),
+            running: std::sync::atomic::AtomicBool::new(false),
+            hub: Arc::new(PtyHub::new()),
+            terminals: Mutex::new(HashMap::new()),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn own_terminal(&self, id: u64) -> Option<DaemonTerminal> {
+        lock(&self.terminals).get(&id).cloned()
+    }
+
+    /// Spawn a daemon-owned terminal from a `create_pty` request and
+    /// return its `ProcessInfo` value. Accepted request fields (flat,
+    /// or nested under `pty`/`spec`/`input`): `command` (argv array or
+    /// program string plus `args`), `cwd`, `cols`/`columns`,
+    /// `rows`/`lines` (or nested `size`), `title`,
+    /// `group_id`/`sessionID`, `env` (object of strings).
+    fn create_own_pty(&self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let field = |keys: &[&str]| -> Option<serde_json::Value> {
+            for key in keys {
+                if let Some(v) = request.get(*key) {
+                    return Some(v.clone());
+                }
+            }
+            for nest in ["pty", "spec", "input", "request"] {
+                if let Some(inner) = request.get(nest) {
+                    for key in keys {
+                        if let Some(v) = inner.get(*key) {
+                            return Some(v.clone());
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let text = |keys: &[&str]| field(keys).and_then(|v| v.as_str().map(str::to_owned));
+        let dim = |keys: &[&str], fallback: u16| -> u16 {
+            let direct = field(keys)
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|n| *n > 0);
+            let size = field(&["size"]).and_then(|size| {
+                keys.iter().find_map(|k| {
+                    size.get(*k)
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                })
+            });
+            direct.or(size).unwrap_or(fallback)
+        };
+        let cols = dim(&["cols", "columns"], 80);
+        let rows = dim(&["rows", "lines"], 24);
+        let mut cmd: Vec<String> = Vec::new();
+        if let Some(command) = field(&["command", "argv", "cmd"]) {
+            match &command {
+                serde_json::Value::Array(items) => {
+                    cmd = items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                }
+                serde_json::Value::String(single) if !single.is_empty() => cmd.push(single.clone()),
+                _ => {}
+            }
+        }
+        if let Some(args) = field(&["args"]).and_then(|v| v.as_array().cloned()) {
+            // `args` without a program is meaningless; with an empty
+            // command the hub spawns the default shell (args ignored).
+            if !cmd.is_empty() {
+                cmd.extend(args.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+            }
+        }
+        let cwd_raw = text(&["cwd"]).unwrap_or_else(|| "/".to_owned());
+        let cwd_path = {
+            let p = PathBuf::from(&cwd_raw);
+            if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p)
+            }
+        };
+        if !cwd_path.is_dir() {
+            return Err(format!("cwd is not a directory: {cwd_raw}"));
+        }
+        let env: Vec<(String, String)> = field(&["env"])
+            .and_then(|v| v.as_object().cloned())
+            .map(|obj| obj.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned()))).collect())
+            .unwrap_or_default();
+        let title = text(&["title"]).unwrap_or_default();
+        let group_id = text(&["group_id", "session_id", "sessionID", "sessionId"]).unwrap_or_default();
+        let stored_cmd = cmd.clone();
+        for _ in 0..64 {
+            let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let string_id = format!("pty_persistent_{id}");
+            match self.hub.create_with_id_env(string_id.clone(), cmd.clone(), cwd_path.clone(), &env) {
+                Ok(_) => {
+                    let handle = self.hub.get(&string_id).ok_or_else(|| "terminal vanished after spawn".to_owned())?;
+                    handle.set_size(TerminalSize::new(cols, rows));
+                    let terminal = DaemonTerminal {
+                        id,
+                        handle,
+                        command: stored_cmd,
+                        cwd: cwd_path.display().to_string(),
+                        group_id,
+                        title,
+                        user_title: None,
+                        cols,
+                        rows,
+                        started_ms: u64::try_from(crate::types::now_ms()).unwrap_or(0),
+                    };
+                    let process = terminal.process_value();
+                    lock(&self.terminals).insert(id, terminal);
+                    return Ok(process);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("failed to start terminal: {e}")),
+            }
+        }
+        Err("failed to allocate terminal id".to_owned())
+    }
+
+    /// Decode a `write`/`input` payload: `data` (string bytes),
+    /// `input` (string), `data_base64`/`base64`, or `bytes` (numbers).
+    fn input_bytes(request: &serde_json::Value) -> Option<Vec<u8>> {
+        if let Some(s) = request.get("data").and_then(|v| v.as_str()) {
+            return Some(s.as_bytes().to_vec());
+        }
+        if let Some(s) = request.get("input").and_then(|v| v.as_str()) {
+            return Some(s.as_bytes().to_vec());
+        }
+        if let Some(s) = request
+            .get("data_base64")
+            .or_else(|| request.get("base64"))
+            .and_then(|v| v.as_str())
+        {
+            return base64_decode(s);
+        }
+        if let Some(items) = request.get("bytes").and_then(|v| v.as_array()) {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(u8::try_from(item.as_u64()?).ok()?);
+            }
+            return Some(out);
+        }
+        None
+    }
+
+    fn own_snapshot(&self, terminal: &DaemonTerminal) -> serde_json::Value {
+        serde_json::json!({
+            "type": "snapshot",
+            "process": terminal.process_value(),
+            "text": terminal.handle.snapshot_text(),
+            "checkpoint_base64": "",
+            "cursor_x": 0,
+            "cursor_y": 0,
+        })
+    }
+
+    fn own_read_rows(&self, terminal: &DaemonTerminal, rows: Option<u64>) -> serde_json::Value {
+        let text = terminal.handle.snapshot_text();
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if lines.last() == Some(&"") {
+            lines.pop();
+        }
+        let want = rows.filter(|n| *n > 0).unwrap_or_else(|| u64::from(terminal.rows.max(1))) as usize;
+        if lines.len() > want {
+            lines = lines[lines.len() - want..].to_vec();
+        }
+        serde_json::json!({
+            "type": "rows",
+            "process": terminal.process_value(),
+            "lines": lines,
+            "cursor_x": 0,
+            "cursor_y": 0,
+        })
+    }
+
+    /// Whether the socket listener is currently bound.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.running.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Prepare (or reuse the unexpired) handoff ticket; returns
+    /// `(ticket, expires_at_ms)`. Mirrors upstream `prepare_handoff`
+    /// (120 s TTL, cached while valid).
+    pub fn prepare_handoff(&self) -> (String, u64) {
+        let now = crate::types::now_ms().max(0) as u64;
+        let mut guard = lock(&self.ticket);
+        if let Some((ticket, expires)) = guard.as_ref() {
+            if *expires > now {
+                return (ticket.clone(), *expires);
+            }
+        }
+        let ticket = daemon_random_hex(16);
+        let expires = now + PERSISTENT_DAEMON_HANDOFF_TTL_MS;
+        *guard = Some((ticket.clone(), expires));
+        (ticket, expires)
+    }
+
+    /// Seed the prepared ticket from an inherited handoff
+    /// (`OPENCODE_RUST_PTY_HANDOFF_TICKET`/`_EXPIRES_AT`) when adopting
+    /// a daemon directory in a replacement process, so a successor
+    /// `own` claim carrying that ticket validates as upstream's would.
+    pub fn seed_handoff_ticket(&self, ticket: String, expires_at_ms: u64) {
+        *lock(&self.ticket) = Some((ticket, expires_at_ms));
+    }
+
+    /// Whether `ticket` is the currently prepared, unexpired ticket.
+    #[must_use]
+    pub fn claim_ticket_valid(&self, ticket: &str) -> bool {
+        let now = crate::types::now_ms().max(0) as u64;
+        match lock(&self.ticket).as_ref() {
+            Some((prepared, expires)) => prepared == ticket && *expires > now,
+            None => false,
+        }
+    }
+
+    /// Upstream `PersistentPty.Handoff` value for `POST …/handoff`:
+    /// `{directory, instanceID, ticket, expiresAt}`.
+    #[must_use]
+    pub fn handoff_value(&self) -> serde_json::Value {
+        let (ticket, expires_at) = self.prepare_handoff();
+        serde_json::json!({
+            "directory": self.directory.to_string_lossy(),
+            "instanceID": self.registration.instance_id,
+            "ticket": ticket,
+            "expiresAt": expires_at,
+        })
+    }
+
+    /// Stop the listener and remove `service.json` + the socket file
+    /// (only the registration naming this instance). Idempotent. A
+    /// later create restarts the listener in the same directory
+    /// (upstream's same-id daemon respawn after `shutdown`).
+    pub fn shutdown(&self) {
+        self.running.store(false, std::sync::atomic::Ordering::Release);
+        *lock(&self.ticket) = None;
+        // Detached mode: daemon-owned terminals die with the daemon
+        // (upstream `pty.shutdown` stops the daemon process).
+        let owned: Vec<u64> = {
+            let mut terminals = lock(&self.terminals);
+            terminals.drain().map(|(id, _)| id).collect()
+        };
+        for id in owned {
+            self.hub.kill(&format!("pty_persistent_{id}"));
+        }
+        if let Some(current) = PersistentDaemonRegistration::read_from(&self.directory) {
+            if current.instance_id == self.registration.instance_id {
+                let _ = std::fs::remove_file(self.directory.join("service.json"));
+            }
+        }
+        let _ = std::fs::remove_file(&self.registration.socket);
+    }
+
+    /// (Re)write `service.json` with our pid and bind the unix socket
+    /// listener thread. No-op on non-unix, or when a live foreign owner
+    /// already accepts on the socket path (client-mode adoption while
+    /// the original owner lives is not implemented; see blockers).
+    pub fn start_listener(self: &Arc<Self>) {
+        if self.is_running() {
+            return;
+        }
+        let ours = PersistentDaemonRegistration {
+            pid: std::process::id(),
+            ..self.registration.clone()
+        };
+        let _ = ours.write_to(&self.directory);
+        #[cfg(unix)]
+        {
+            if self.registration.socket.exists() && std::os::unix::net::UnixStream::connect(&self.registration.socket).is_ok() {
+                return; // live foreign owner; do not clobber
+            }
+            let _ = std::fs::remove_file(&self.registration.socket);
+            let listener = match std::os::unix::net::UnixListener::bind(&self.registration.socket) {
+                Ok(listener) => listener,
+                Err(_) => return,
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&self.registration.socket, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = listener.set_nonblocking(true);
+            self.running.store(true, std::sync::atomic::Ordering::Release);
+            let daemon = Arc::clone(self);
+            std::thread::spawn(move || {
+                while daemon.is_running() {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let daemon = Arc::clone(&daemon);
+                            std::thread::spawn(move || daemon.serve_connection(stream));
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            self.running.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(unix)]
+    fn serve_connection(&self, mut stream: std::os::unix::net::UnixStream) {
+        let mut owner = false;
+        loop {
+            let payload = match read_daemon_frame(&mut stream) {
+                Ok(payload) => payload,
+                Err(_) => return,
+            };
+            let envelope: serde_json::Value = match serde_json::from_slice(&payload) {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            let token = envelope.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            let request = envelope.get("request").cloned().unwrap_or(serde_json::Value::Null);
+            // Streaming attach turns the connection into a subscribe
+            // stream (replay + live output frames, interleaved write
+            // frames handled by the reader thread in serve_subscribe).
+            if !owner && token == self.registration.token && request.get("op").and_then(|v| v.as_str()) == Some("subscribe") {
+                self.serve_subscribe(stream, token.to_owned(), &request);
+                return;
+            }
+            let (response, close) = self.handle_request(token, &request, &mut owner);
+            if write_daemon_frame(&mut stream, &response).is_err() {
+                return;
+            }
+            if close {
+                return;
+            }
+        }
+    }
+
+    /// Streaming `subscribe`: send a `subscribed` frame carrying the
+    /// replay range `[cursor, tail)` (base64), then `output` frames for
+    /// live bytes (10 ms ring poll), then an `exited` frame when the
+    /// child is done and the ring is drained. A reader thread on a
+    /// cloned stream handles interleaved `write`/`input`/`resize`
+    /// envelopes and `unsubscribe` until EOF. Cursor past the tail (or
+    /// unknown terminal) answers one `error` frame and closes.
+    #[cfg(unix)]
+    fn serve_subscribe(&self, mut stream: std::os::unix::net::UnixStream, token: String, request: &serde_json::Value) {
+        let error = |message: &str| serde_json::json!({"type": "error", "message": message});
+        let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cursor = request
+            .get("cursor")
+            .or_else(|| request.get("offset"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let (handle, process) = match self.own_terminal(id) {
+            Some(terminal) => (terminal.handle.clone(), terminal.process_value()),
+            None => match crate::routes_misc::persistent_daemon_handle(id) {
+                Some(handle) => {
+                    let process = crate::routes_misc::persistent_daemon_get(id).unwrap_or(serde_json::json!({"id": id}));
+                    (handle, process)
+                }
+                None => {
+                    let _ = write_daemon_frame(&mut stream, &error(&format!("terminal {id} not found")));
+                    return;
+                }
+            },
+        };
+        let Some(range) = handle.read_range(cursor) else {
+            let _ = write_daemon_frame(&mut stream, &error("cursor past end of output"));
+            return;
+        };
+        let mut last_offset = range.end_offset;
+        let subscribed = serde_json::json!({
+            "type": "subscribed",
+            "process": process,
+            "cursor": range.available_offset,
+            "end_offset": range.end_offset,
+            "truncated": range.truncated,
+            "data_base64": base64_encode(&range.bytes),
+        });
+        if write_daemon_frame(&mut stream, &subscribed).is_err() {
+            return;
+        }
+        // Reader thread: interleaved input/control frames on clones.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut reader) = stream.try_clone() {
+            let reader_handle = handle.clone();
+            let reader_stop = Arc::clone(&stop);
+            let reader_token = token;
+            std::thread::spawn(move || {
+                loop {
+                    let Ok(payload) = read_daemon_frame(&mut reader) else { break };
+                    let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+                        break;
+                    };
+                    if envelope.get("token").and_then(|v| v.as_str()) != Some(reader_token.as_str()) {
+                        break;
+                    }
+                    let req = envelope.get("request").cloned().unwrap_or(serde_json::Value::Null);
+                    match req.get("op").and_then(|v| v.as_str()).unwrap_or("") {
+                        "write" | "input" => {
+                            if let Some(bytes) = Self::input_bytes(&req) {
+                                if reader_handle.write_input(&bytes).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        "resize" | "set_size" => {
+                            let cols = req.get("cols").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok());
+                            let rows = req.get("rows").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok());
+                            if let (Some(cols), Some(rows)) = (cols, rows) {
+                                reader_handle.set_size(TerminalSize::new(cols, rows));
+                            }
+                        }
+                        "unsubscribe" => break,
+                        _ => {}
+                    }
+                }
+                reader_stop.store(true, std::sync::atomic::Ordering::Release);
+            });
+        }
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            match handle.read_range(last_offset) {
+                Some(range) if !range.bytes.is_empty() => {
+                    last_offset = range.end_offset;
+                    let frame = serde_json::json!({
+                        "type": "output",
+                        "id": id,
+                        "offset": range.available_offset,
+                        "end_offset": range.end_offset,
+                        "truncated": range.truncated,
+                        "data_base64": base64_encode(&range.bytes),
+                    });
+                    if write_daemon_frame(&mut stream, &frame).is_err() {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
+                Some(_) => {
+                    if !handle.is_alive() && handle.output_complete() {
+                        let frame = serde_json::json!({"type": "exited", "id": id, "end_offset": last_offset});
+                        let _ = write_daemon_frame(&mut stream, &frame);
+                        // Wake the reader thread + signal client EOF.
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                None => return,
+            }
+        }
+    }
+
+    /// One protocol-9 request. Returns `(response, close_after_write)`.
+    /// Factored out of the socket loop for unit tests.
+    pub fn handle_request(&self, token: &str, request: &serde_json::Value, owner: &mut bool) -> (serde_json::Value, bool) {
+        let error = |message: &str| (serde_json::json!({"type": "error", "message": message}), true);
+        if token != self.registration.token {
+            return error("authentication failed");
+        }
+        let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        if op.is_empty() {
+            return error("invalid request: missing field `op`");
+        }
+        if *owner {
+            return match op {
+                "prepare_handoff" => {
+                    let (ticket, expires_at) = self.prepare_handoff();
+                    (
+                        serde_json::json!({"type": "handoff", "ticket": ticket, "expires_at": expires_at}),
+                        false,
+                    )
+                }
+                "shutdown" => {
+                    self.shutdown();
+                    (serde_json::json!({"type": "ok"}), true)
+                }
+                _ => error("owner connection only accepts prepare_handoff or shutdown"),
+            };
+        }
+        match op {
+            "ping" => (
+                serde_json::json!({
+                    "type": "pong",
+                    "instance_id": self.registration.instance_id,
+                    "pid": self.registration.pid,
+                    "protocol": PERSISTENT_DAEMON_PROTOCOL_VERSION,
+                    "features": self.registration.features,
+                }),
+                true,
+            ),
+            "own" => {
+                let instance_id = request.get("instance_id").and_then(|v| v.as_str()).unwrap_or("");
+                if instance_id != self.registration.instance_id {
+                    return error("daemon instance_id mismatch");
+                }
+                if let Some(ticket) = request.get("ticket").and_then(|v| v.as_str()) {
+                    if !ticket.is_empty() && !self.claim_ticket_valid(ticket) {
+                        return error("handoff ticket invalid or expired");
+                    }
+                }
+                *owner = true;
+                (serde_json::json!({"type": "owned"}), false)
+            }
+            "prepare_handoff" => error("handoff requires the owner connection"),
+            "shutdown" => {
+                self.shutdown();
+                (serde_json::json!({"type": "ok"}), true)
+            }
+            "list" => {
+                let pipe_mode = request.get("mode").and_then(|v| v.as_str()) == Some("pipe");
+                // Daemon-owned terminals first (detached mode); the
+                // routes_misc hook supplies legacy in-process metas.
+                // Own entries win on id collision; merged + sorted.
+                let mut by_id: std::collections::BTreeMap<u64, serde_json::Value> = std::collections::BTreeMap::new();
+                if !pipe_mode {
+                    for process in crate::routes_misc::persistent_daemon_list(false) {
+                        if let Some(id) = process.get("id").and_then(|v| v.as_u64()) {
+                            by_id.insert(id, process);
+                        }
+                    }
+                    for terminal in lock(&self.terminals).values() {
+                        by_id.insert(terminal.id, terminal.process_value());
+                    }
+                }
+                (
+                    serde_json::json!({
+                        "type": "processes",
+                        "processes": by_id.into_values().collect::<Vec<_>>(),
+                    }),
+                    true,
+                )
+            }
+            "get" | "snapshot" | "read_rows" => {
+                let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let own = self.own_terminal(id);
+                let response = match op {
+                    "get" => match own {
+                        Some(t) => Some(serde_json::json!({"type": "process", "process": t.process_value()})),
+                        None => crate::routes_misc::persistent_daemon_get(id)
+                            .map(|process| serde_json::json!({"type": "process", "process": process})),
+                    },
+                    "snapshot" => match own {
+                        Some(t) => Some(self.own_snapshot(&t)),
+                        None => crate::routes_misc::persistent_daemon_snapshot(id),
+                    },
+                    _ => match own {
+                        Some(t) => Some(self.own_read_rows(&t, request.get("rows").and_then(|v| v.as_u64()))),
+                        None => crate::routes_misc::persistent_daemon_read_rows(id, request.get("rows").and_then(|v| v.as_u64())),
+                    },
+                };
+                match response {
+                    Some(response) => (response, true),
+                    None => error(&format!("terminal {id} not found")),
+                }
+            }
+            "create_pty" => match self.create_own_pty(request) {
+                Ok(process) => (serde_json::json!({"type": "process", "process": process}), true),
+                Err(message) => error(&message),
+            },
+            "write" | "input" => {
+                let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let handle = self
+                    .own_terminal(id)
+                    .map(|t| t.handle)
+                    .or_else(|| crate::routes_misc::persistent_daemon_handle(id));
+                match (handle, Self::input_bytes(request)) {
+                    (Some(handle), Some(bytes)) => match handle.write_input(&bytes) {
+                        Ok(()) => (serde_json::json!({"type": "ok"}), true),
+                        Err(e) => error(&format!("terminal {id} write failed: {e}")),
+                    },
+                    (None, _) => error(&format!("terminal {id} not found")),
+                    (_, None) => error("invalid request: missing input data"),
+                }
+            }
+            "resize" | "set_size" => {
+                let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cols = request.get("cols").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok());
+                let rows = request.get("rows").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok());
+                let (Some(cols), Some(rows)) = (cols, rows) else {
+                    return error("invalid request: resize requires cols and rows");
+                };
+                let mut found = false;
+                if self.own_terminal(id).is_some() {
+                    // Record-only (stdio child has no winsize ioctl);
+                    // the recorded size is what `get` reports.
+                    if let Some(mut t) = lock(&self.terminals).get_mut(&id) {
+                        t.cols = cols;
+                        t.rows = rows;
+                        t.handle.set_size(TerminalSize::new(cols, rows));
+                    }
+                    found = true;
+                } else if let Some(handle) = crate::routes_misc::persistent_daemon_handle(id) {
+                    handle.set_size(TerminalSize::new(cols, rows));
+                    found = true;
+                }
+                if found {
+                    (serde_json::json!({"type": "ok"}), true)
+                } else {
+                    error(&format!("terminal {id} not found"))
+                }
+            }
+            "subscribe" => {
+                // Single-frame form (the socket path streams via
+                // serve_subscribe): replay range for `cursor`.
+                let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cursor = request
+                    .get("cursor")
+                    .or_else(|| request.get("offset"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let resolved = self.own_terminal(id).map(|t| (t.handle.clone(), t.process_value())).or_else(|| {
+                    crate::routes_misc::persistent_daemon_handle(id).map(|h| {
+                        (
+                            h,
+                            crate::routes_misc::persistent_daemon_get(id).unwrap_or(serde_json::json!({"id": id})),
+                        )
+                    })
+                });
+                match resolved {
+                    Some((handle, process)) => match handle.read_range(cursor) {
+                        Some(range) => (
+                            serde_json::json!({
+                                "type": "subscribed",
+                                "process": process,
+                                "cursor": range.available_offset,
+                                "end_offset": range.end_offset,
+                                "truncated": range.truncated,
+                                "data_base64": base64_encode(&range.bytes),
+                            }),
+                            true,
+                        ),
+                        None => error("cursor past end of output"),
+                    },
+                    None => error(&format!("terminal {id} not found")),
+                }
+            }
+            "rename" => {
+                let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let title = request.get("title").and_then(|v| v.as_str()).map(str::to_owned);
+                let renamed = {
+                    let mut terminals = lock(&self.terminals);
+                    match terminals.get_mut(&id) {
+                        Some(t) => {
+                            t.user_title = title.clone().filter(|s| !s.is_empty());
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if renamed || crate::routes_misc::persistent_daemon_rename(id, title) {
+                    (serde_json::json!({"type": "ok"}), true)
+                } else {
+                    error(&format!("terminal {id} not found"))
+                }
+            }
+            "terminate" => {
+                let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let own = lock(&self.terminals).remove(&id);
+                if let Some(t) = own {
+                    let _ = t.handle.kill();
+                    self.hub.kill(&format!("pty_persistent_{id}"));
+                    (serde_json::json!({"type": "ok"}), true)
+                } else if crate::routes_misc::persistent_daemon_terminate(id) {
+                    (serde_json::json!({"type": "ok"}), true)
+                } else {
+                    error(&format!("terminal {id} not found"))
+                }
+            }
+            // Still unsupported (upstream ops with no local analogue):
+            // pipe processes (`create_pipe`), `control`/`signal`
+            // (no job control on stdio children), `wait` (poll `get`
+            // lifecycle instead), `replay` (use `subscribe` cursor /
+            // `read_rows`), `set_metadata`. Answered upstream-style
+            // so clients fail cleanly.
+            _ => error(&format!("unsupported request: {op}")),
+        }
+    }
+}
+
+/// Frame read that tolerates socket read timeouts at frame
+/// boundaries: retries `WouldBlock`/`TimedOut` reads while tracking
+/// bytes already consumed for the current frame, and aborts when
+/// `stop` is set before a new frame starts. Used by the client
+/// subscribe reader so a long-idle terminal never times out.
+fn read_daemon_frame_retry(reader: &mut impl Read, stop: &std::sync::atomic::AtomicBool) -> io::Result<Vec<u8>> {
+    let mut header = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        match reader.read(&mut header[filled..filled + 1]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "daemon stream eof")),
+            Ok(n) => filled += n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if filled == 0 && stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "subscribe reader stopped"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len > PERSISTENT_DAEMON_MAX_FRAME_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+    }
+    let mut payload = vec![0u8; len];
+    let mut off = 0usize;
+    while off < payload.len() {
+        match reader.read(&mut payload[off..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "daemon stream eof")),
+            Ok(n) => off += n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(payload)
+}
+
+fn read_daemon_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut header = [0u8; 4];
+    reader.read_exact(&mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len > PERSISTENT_DAEMON_MAX_FRAME_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+fn write_daemon_frame(writer: &mut impl Write, value: &serde_json::Value) -> io::Result<()> {
+    let payload = serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if payload.len() > PERSISTENT_DAEMON_MAX_FRAME_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+    }
+    writer.write_all(&(payload.len() as u32).to_be_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()
+}
+
+static PERSISTENT_DAEMON: Mutex<Option<Arc<PersistentDaemon>>> = Mutex::new(None);
+
+/// The daemon created by this process, if any. Never creates files or
+/// a listener (safe to call from `POST …/handoff`, which upstream must
+/// not start the daemon).
+#[must_use]
+pub fn persistent_daemon_if_created() -> Option<Arc<PersistentDaemon>> {
+    lock(&PERSISTENT_DAEMON).clone()
+}
+
+/// Stop the daemon and remove its `service.json`. Called by the
+/// persistent shutdown route. In root mode the daemon is the detached
+/// child process: send it the protocol-9 `shutdown` op, which kills
+/// its terminals, removes `service.json`, and exits the process.
+pub fn persistent_daemon_shutdown() {
+    if let Some(daemon) = persistent_daemon_if_created() {
+        daemon.shutdown();
+        return;
+    }
+    if let Some((_, registration)) = daemon_registration_from_env() {
+        let _ = daemon_request_once(&registration, &serde_json::json!({"op": "shutdown"}));
+    }
+}
+
+/// Lazily create (or adopt) the persistent daemon for this process.
+/// Returns `None` when neither `OPENCODE_RUST_PTY_ROOT` nor an
+/// adoptable `OPENCODE_RUST_PTY_HANDOFF_DIRECTORY` is configured, or
+/// when a live foreign daemon owns the adopted directory. Called only
+/// on successful persistent create (and re-called after shutdown to
+/// restart the listener in the same directory).
+#[must_use]
+pub fn ensure_persistent_daemon() -> Option<Arc<PersistentDaemon>> {
+    if let Some(existing) = persistent_daemon_if_created() {
+        if !existing.is_running() {
+            existing.start_listener();
+        }
+        return Some(existing);
+    }
+    // Adopt a handed-off directory whose registration still names the
+    // expected instance at protocol 9 (upstream replacement claim);
+    // otherwise boot fresh under the root (registration gone == test 7).
+    let adopted = persistent_handoff_directory_from_env().and_then(|dir| {
+        let registration = PersistentDaemonRegistration::read_from(&dir)?;
+        if registration.protocol != PERSISTENT_DAEMON_PROTOCOL_VERSION {
+            return None;
+        }
+        if let Some(expected) = env_nonempty(PTY_HANDOFF_INSTANCE_ID_ENV) {
+            if expected != registration.instance_id {
+                return None;
+            }
+        }
+        Some((dir, registration))
+    });
+    let (directory, mut registration) = match adopted {
+        Some((dir, reg)) => (dir, reg),
+        None => {
+            let root = persistent_pty_root_from_env()?;
+            let (directory, registration) = init_persistent_daemon_layout(&root).ok()?;
+            // Layout written; bind below via the shared Arc path.
+            let daemon = Arc::new(PersistentDaemon::new(directory, registration));
+            daemon.start_listener();
+            let mut guard = lock(&PERSISTENT_DAEMON);
+            if guard.is_none() {
+                *guard = Some(Arc::clone(&daemon));
+            }
+            return guard.clone();
+        }
+    };
+    // Adopted: keep instance/token, take the deterministic socket path
+    // for this directory, and refuse to clobber a live foreign owner.
+    #[cfg(unix)]
+    {
+        if let Ok(socket) = persistent_daemon_socket_path(&directory) {
+            if socket.exists() && std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                return None;
+            }
+            registration.socket = socket;
+        }
+    }
+    registration.pid = std::process::id();
+    registration.protocol = PERSISTENT_DAEMON_PROTOCOL_VERSION;
+    let _ = registration.write_to(&directory);
+    let daemon = Arc::new(PersistentDaemon::new(directory, registration));
+    if let (Some(ticket), Some(expires)) = (
+        env_nonempty(PTY_HANDOFF_TICKET_ENV),
+        env_nonempty(PTY_HANDOFF_EXPIRES_AT_ENV).and_then(|v| v.trim().parse::<u64>().ok()),
+    ) {
+        if expires > crate::types::now_ms().max(0) as u64 {
+            daemon.seed_handoff_ticket(ticket, expires);
+        }
+    }
+    daemon.start_listener();
+    let mut guard = lock(&PERSISTENT_DAEMON);
+    if guard.is_none() {
+        *guard = Some(Arc::clone(&daemon));
+    }
+    guard.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Detached daemon process (R25-2): the server spawns this same binary
+// as `__pty-daemon <root>`; that process owns every terminal, so
+// terminals and replay survive server death. A replacement server
+// adopts the live daemon via `service.json` + the protocol-9 socket
+// (ping/list/get/snapshot/subscribe) without rewriting `pid` — the
+// file keeps naming the (still living) daemon.
+//
+// Detachment without unsafe: the crate forbids `unsafe_code`, so
+// `pre_exec(setsid)` is unavailable. Instead the spawner uses
+// `CommandExt::process_group(0)` (safe, stable since Rust 1.64; this
+// crate's MSRV is 1.89 — verified by compilation), null stdio, and a
+// `/bin/sh -c 'trap "" HUP; exec "$@"'` wrapper so SIGHUP is *ignored*
+// (ignored dispositions survive exec) in the exec'd daemon. The
+// daemon joins no controlling terminal in harness/shim spawns and is
+// its own process-group leader, so a server SIGKILL cannot reach it.
+// Full `setsid` remains the upstream shape; only signal/session
+// membership differs, not ownership/survival.
+
+/// Hidden daemon mode argument (`argv[1]`).
+pub const PTY_DAEMON_ARG: &str = "__pty-daemon";
+
+/// Whether `argv` selects the hidden PTY daemon mode.
+#[must_use]
+pub fn is_pty_daemon_mode(args: &[String]) -> bool {
+    args.get(1).map(String::as_str) == Some(PTY_DAEMON_ARG)
+}
+
+/// The `<root>` argument of [`is_pty_daemon_mode`], if present and
+/// non-empty.
+#[must_use]
+pub fn pty_daemon_root(args: &[String]) -> Option<PathBuf> {
+    if !is_pty_daemon_mode(args) {
+        return None;
+    }
+    args.get(2).filter(|v| !v.trim().is_empty()).map(PathBuf::from)
+}
+
+/// Scan `<root>/*/service.json` (sorted by directory name) for
+/// registrations. Never creates anything.
+#[must_use]
+pub fn scan_daemon_registrations(root: &Path) -> Vec<(PathBuf, PersistentDaemonRegistration)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    dirs.into_iter()
+        .filter_map(|dir| PersistentDaemonRegistration::read_from(&dir).map(|reg| (dir, reg)))
+        .filter(|(_, reg)| reg.protocol == PERSISTENT_DAEMON_PROTOCOL_VERSION)
+        .collect()
+}
+
+/// The registration a server should talk to, if any: an inherited
+/// handoff directory first (when its registration parses at protocol
+/// 9), else the first registration under `OPENCODE_RUST_PTY_ROOT`.
+/// Never creates files and never spawns.
+#[must_use]
+pub fn daemon_registration_from_env() -> Option<(PathBuf, PersistentDaemonRegistration)> {
+    if let Some(dir) = persistent_handoff_directory_from_env() {
+        if let Some(reg) = PersistentDaemonRegistration::read_from(&dir) {
+            if reg.protocol == PERSISTENT_DAEMON_PROTOCOL_VERSION {
+                return Some((dir, reg));
+            }
+        }
+    }
+    let root = persistent_pty_root_from_env()?;
+    scan_daemon_registrations(&root).into_iter().next()
+}
+
+#[cfg(unix)]
+fn daemon_connect(registration: &PersistentDaemonRegistration, timeout: Duration) -> io::Result<std::os::unix::net::UnixStream> {
+    let stream = std::os::unix::net::UnixStream::connect(&registration.socket)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    Ok(stream)
+}
+
+/// One framed protocol-9 request/response on a fresh connection.
+/// `None` on any transport/parse failure (daemon down/stale).
+#[must_use]
+pub fn daemon_request_once(registration: &PersistentDaemonRegistration, request: &serde_json::Value) -> Option<serde_json::Value> {
+    #[cfg(unix)]
+    {
+        let mut stream = daemon_connect(registration, Duration::from_secs(5)).ok()?;
+        let envelope = serde_json::json!({"token": registration.token, "request": request});
+        write_daemon_frame(&mut stream, &envelope).ok()?;
+        let payload = read_daemon_frame(&mut stream).ok()?;
+        serde_json::from_slice(&payload).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = registration;
+        let _ = request;
+        None
+    }
+}
+
+/// Whether the registration names a live protocol-9 daemon (`ping`).
+#[must_use]
+pub fn daemon_ping_ok(registration: &PersistentDaemonRegistration) -> bool {
+    match daemon_request_once(registration, &serde_json::json!({"op": "ping"})) {
+        Some(pong) => {
+            pong.get("type").and_then(|v| v.as_str()) == Some("pong")
+                && pong.get("protocol").and_then(|v| v.as_u64()) == Some(u64::from(PERSISTENT_DAEMON_PROTOCOL_VERSION))
+        }
+        None => false,
+    }
+}
+
+/// Spawn the detached daemon child for `root` (see detachment notes
+/// above). Returns the spawned child (reparented on server exit).
+fn spawn_detached_pty_daemon(root: &Path) -> io::Result<Child> {
+    let exe = std::env::current_exe()?;
+    let root_string = root.display().to_string();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Preferred: sh trap wrapper — SIGHUP ignored across exec,
+        // same pid after exec, own process group.
+        let mut wrapped = Command::new("/bin/sh");
+        wrapped
+            .args(["-c", "trap '' HUP; exec \"$@\"", "opencode-pty-daemon"])
+            .arg(&exe)
+            .arg(PTY_DAEMON_ARG)
+            .arg(&root_string)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        match wrapped.spawn() {
+            Ok(child) => return Ok(child),
+            Err(_) => {}
+        }
+        let mut direct = Command::new(&exe);
+        direct
+            .arg(PTY_DAEMON_ARG)
+            .arg(&root_string)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        direct.spawn()
+    }
+    #[cfg(not(unix))]
+    {
+        Command::new(exe)
+            .arg(PTY_DAEMON_ARG)
+            .arg(root_string)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    }
+}
+
+/// Ensure a live detached daemon exists for `OPENCODE_RUST_PTY_ROOT`:
+/// adopt the registration from the env (handoff directory or root
+/// scan) when it answers `ping`; otherwise spawn `__pty-daemon` and
+/// poll (bounded 5 s) until it answers. `None` when no root is
+/// configured or the daemon never came up.
+#[must_use]
+pub fn ensure_external_daemon() -> Option<(PathBuf, PersistentDaemonRegistration)> {
+    if let Some(found) = daemon_registration_from_env() {
+        if daemon_ping_ok(&found.1) {
+            return Some(found);
+        }
+    }
+    let root = persistent_pty_root_from_env()?;
+    spawn_detached_pty_daemon(&root).ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(found) = scan_daemon_registrations(&root).into_iter().find(|(_, reg)| daemon_ping_ok(reg)) {
+            return Some(found);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Prepare a handoff ticket on the live external daemon via an owner
+/// connection (`own` -> `owned`, then `prepare_handoff`). Returns the
+/// upstream `PersistentPty.Handoff` value. Never spawns a daemon.
+#[must_use]
+pub fn daemon_prepare_handoff(directory: &Path, registration: &PersistentDaemonRegistration) -> Option<serde_json::Value> {
+    #[cfg(unix)]
+    {
+        let mut stream = daemon_connect(registration, Duration::from_secs(5)).ok()?;
+        let own = serde_json::json!({
+            "token": registration.token,
+            "request": {"op": "own", "instance_id": registration.instance_id, "ticket": serde_json::Value::Null},
+        });
+        write_daemon_frame(&mut stream, &own).ok()?;
+        let payload = read_daemon_frame(&mut stream).ok()?;
+        let owned: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+        if owned.get("type").and_then(|v| v.as_str()) != Some("owned") {
+            return None;
+        }
+        let prepare = serde_json::json!({"token": registration.token, "request": {"op": "prepare_handoff"}});
+        write_daemon_frame(&mut stream, &prepare).ok()?;
+        let payload = read_daemon_frame(&mut stream).ok()?;
+        let handoff: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+        let ticket = handoff.get("ticket")?.as_str()?.to_owned();
+        let expires_at = handoff.get("expires_at")?.as_u64()?;
+        Some(serde_json::json!({
+            "directory": directory.display().to_string(),
+            "instanceID": registration.instance_id,
+            "ticket": ticket,
+            "expiresAt": expires_at,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, registration);
+        None
+    }
+}
+
+/// Handoff value for `POST …/handoff` in upstream-exact mode:
+/// the in-process daemon when this process created one, else a live
+/// external daemon's prepared ticket. `None` = upstream `{handoff:
+/// null}`. Never creates a daemon directory or spawns.
+#[must_use]
+pub fn persistent_handoff_value() -> Option<serde_json::Value> {
+    if let Some(daemon) = persistent_daemon_if_created() {
+        if daemon.is_running() {
+            return Some(daemon.handoff_value());
+        }
+    }
+    let (directory, registration) = daemon_registration_from_env()?;
+    if !daemon_ping_ok(&registration) {
+        return None;
+    }
+    daemon_prepare_handoff(&directory, &registration)
+}
+
+/// Run the detached daemon for `root` until its `shutdown` op (or a
+/// fatal bind failure). Adopts a stale registration directory already
+/// under `root` (same instance/token, `pid` rewritten to this
+/// process by `start_listener`); otherwise creates the fresh
+/// `<root>/<uuid>/service.json` layout naming this process. Exits 1
+/// when another live daemon already owns the directory/socket.
+pub fn run_pty_daemon(root: PathBuf) -> i32 {
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        eprintln!("pty-daemon: unix sockets required");
+        1
+    }
+    #[cfg(unix)]
+    {
+        let stale = scan_daemon_registrations(&root)
+            .into_iter()
+            .find(|(_, reg)| std::os::unix::net::UnixStream::connect(&reg.socket).is_err());
+        let (directory, registration) = match stale {
+            Some((dir, reg)) => (
+                dir,
+                PersistentDaemonRegistration {
+                    pid: std::process::id(),
+                    ..reg
+                },
+            ),
+            None => {
+                // A live registration without a connectable socket is
+                // not adoptable here; a connectable one means another
+                // daemon owns the root — start_listener refuses below.
+                match init_persistent_daemon_layout(&root) {
+                    Ok(found) => found,
+                    Err(err) => {
+                        eprintln!("pty-daemon: init layout under {}: {err}", root.display());
+                        return 1;
+                    }
+                }
+            }
+        };
+        let daemon = Arc::new(PersistentDaemon::new(directory, registration));
+        daemon.start_listener();
+        if !daemon.is_running() {
+            eprintln!("pty-daemon: socket already owned or bind failed");
+            return 1;
+        }
+        // Resident: park until the shutdown op flips `running`.
+        while daemon.is_running() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        0
+    }
+}
+
+/// Attach one WebSocket to a daemon-owned terminal (root mode):
+/// bridge the daemon `subscribe` stream (replay from `cursor`, then
+/// live `output` frames) to WebSocket text/binary frames, and WS
+/// input to `write`/`resize` frames on the same daemon connection.
+/// Disconnect detaches only — the daemon child and ring survive.
+pub async fn ws_handler_daemon(mut ws: WebSocket, registration: PersistentDaemonRegistration, daemon_id: u64, cursor: u64) {
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
+    let socket_id = register_pty_socket(close_tx);
+    #[cfg(not(unix))]
+    {
+        let _ = (registration, daemon_id, cursor);
+        let _ = ws.send(Message::Close(None)).await;
+        unregister_pty_socket(socket_id);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let mut stream = match UnixStream::connect(&registration.socket) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = ws.send(Message::Close(None)).await;
+                unregister_pty_socket(socket_id);
+                return;
+            }
+        };
+        // Short read timeout + retry (see read_daemon_frame_retry):
+        // idle terminals never time the subscribe stream out, and
+        // the reader wakes promptly when the writer side stops.
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let subscribe = serde_json::json!({
+            "token": registration.token,
+            "request": {"op": "subscribe", "id": daemon_id, "cursor": cursor},
+        });
+        if write_daemon_frame(&mut stream, &subscribe).is_err() {
+            let _ = ws.send(Message::Close(None)).await;
+            unregister_pty_socket(socket_id);
+            return;
+        }
+        let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(OUTPUT_CHANNEL_CAPACITY);
+        let (input_tx, mut input_rx) = mpsc::channel::<serde_json::Value>(INPUT_CHANNEL_CAPACITY);
+        // Output reader thread: subscribed/output frames -> channel;
+        // an error/exited/EOF frame ends the stream.
+        let mut reader = match stream.try_clone() {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = ws.send(Message::Close(None)).await;
+                unregister_pty_socket(socket_id);
+                return;
+            }
+        };
+        let reader_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop_thread = Arc::clone(&reader_stop);
+        std::thread::spawn(move || {
+            loop {
+                let Ok(payload) = read_daemon_frame_retry(&mut reader, &reader_stop_thread) else {
+                    break;
+                };
+                let Ok(frame) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+                    break;
+                };
+                match frame.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "subscribed" | "output" => {
+                        let decoded = frame
+                            .get("data_base64")
+                            .and_then(|v| v.as_str())
+                            .and_then(base64_decode)
+                            .unwrap_or_default();
+                        if !decoded.is_empty() && output_tx.blocking_send(decoded).is_err() {
+                            break;
+                        }
+                    }
+                    "error" | "exited" => break,
+                    _ => {}
+                }
+            }
+        });
+        // Input writer thread: request values -> framed envelopes.
+        // On channel close it stops the reader thread and half-closes
+        // the socket so the daemon's subscribe loop unwinds too.
+        let mut writer = stream;
+        let token = registration.token.clone();
+        let writer_stop = Arc::clone(&reader_stop);
+        std::thread::spawn(move || {
+            while let Some(request) = input_rx.blocking_recv() {
+                let envelope = serde_json::json!({"token": token, "request": request});
+                if write_daemon_frame(&mut writer, &envelope).is_err() {
+                    break;
+                }
+            }
+            writer_stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = writer.shutdown(std::net::Shutdown::Write);
+        });
+
+        let mut sent_close_frame = false;
+        loop {
+            tokio::select! {
+                biased;
+                close_code = close_rx.recv() => {
+                    if let Some(code) = close_code {
+                        let _ = ws.send(pty_close_frame(code)).await;
+                        sent_close_frame = true;
+                    }
+                    break;
+                }
+                message = ws.next() => {
+                    match message {
+                        Some(Ok(Message::Text(text))) => {
+                            let text = text.to_string();
+                            if let Some(size) = parse_resize(&text) {
+                                let req = serde_json::json!({"op": "resize", "id": daemon_id, "cols": size.cols, "rows": size.rows});
+                                if input_tx.send(req).await.is_err() { break; }
+                                continue;
+                            }
+                            let req = serde_json::json!({"op": "write", "id": daemon_id, "data": text});
+                            if input_tx.send(req).await.is_err() { break; }
+                        }
+                        Some(Ok(Message::Binary(bytes))) => {
+                            let req = serde_json::json!({"op": "write", "id": daemon_id, "data_base64": base64_encode(&bytes)});
+                            if input_tx.send(req).await.is_err() { break; }
+                        }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Err(_)) => break,
+                    }
+                }
+                output = output_rx.recv() => {
+                    match output {
+                        Some(bytes) => {
+                            if ws.send(output_frame(&bytes)).await.is_err() { break; }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        unregister_pty_socket(socket_id);
+        if !sent_close_frame {
+            let _ = ws.send(Message::Close(None)).await;
+        }
+        drop(input_tx);
+    }
+}
+
+#[cfg(test)]
+mod daemon_layout_tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-rust-daemon-test-{tag}-{}-{}",
+            std::process::id(),
+            daemon_random_hex(4)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn service_json_layout_matches_upstream_registration() {
+        let root = test_dir("layout");
+        let (directory, registration) = init_persistent_daemon_layout(&root).expect("init layout");
+        // <root>/<uuid36>/service.json, one directory only.
+        assert_eq!(directory.parent(), Some(root.as_path()));
+        let name = directory.file_name().expect("dir name").to_string_lossy().into_owned();
+        assert_eq!(name.len(), 36, "uuid dir name: {name}");
+        assert!(
+            name.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+            "uuid dir name charset: {name}"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&root).expect("root entries").collect();
+        assert_eq!(entries.len(), 1);
+
+        let raw = std::fs::read(directory.join("service.json")).expect("service.json exists");
+        let value: serde_json::Value = serde_json::from_slice(&raw).expect("service.json parses");
+        let object = value.as_object().expect("registration object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["features", "instance_id", "pid", "protocol", "socket", "token"],
+            "exact upstream registration fields"
+        );
+        assert_eq!(value["protocol"], PERSISTENT_DAEMON_PROTOCOL_VERSION);
+        assert_eq!(value["pid"], std::process::id(), "pid is our (server) pid");
+        assert_eq!(value["features"], serde_json::json!([]));
+        assert_eq!(value["instance_id"], registration.instance_id);
+        assert!(!value["token"].as_str().expect("token string").is_empty());
+        let socket = value["socket"].as_str().expect("socket string");
+        assert!(socket.ends_with(".sock"), "socket path: {socket}");
+        assert!(socket.len() < 108, "socket path fits sun_path: {socket}");
+        assert_eq!(PersistentDaemonRegistration::read_from(&directory), Some(registration.clone()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(directory.join("service.json"))
+                .expect("service.json metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "service.json is private");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_socket_path_is_short_and_deterministic() {
+        let dir = test_dir("sockpath");
+        let first = persistent_daemon_socket_path(&dir).expect("socket path");
+        let second = persistent_daemon_socket_path(&dir).expect("socket path again");
+        assert_eq!(first, second, "same directory hashes to same socket");
+        assert!(first.as_os_str().len() < 108, "fits sun_path: {}", first.display());
+        let parent = first.parent().expect("socket parent");
+        assert!(
+            parent
+                .file_name()
+                .expect("parent name")
+                .to_string_lossy()
+                .starts_with("opencode-pty-"),
+            "socket root naming: {}",
+            parent.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base64_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(base64_encode(&[0xff]), "/w==");
+        assert_eq!(base64_encode(&[0xff, 0xff]), "//8=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn daemon_frame_round_trip() {
+        let mut buf: Vec<u8> = Vec::new();
+        let value = serde_json::json!({"token": "t", "request": {"op": "ping"}});
+        write_daemon_frame(&mut buf, &value).expect("write frame");
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&read_daemon_frame(&mut buf.as_slice()).expect("read frame")).expect("frame json");
+        assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn protocol9_minimum_handshake_ping_own_prepare() {
+        let root = test_dir("handshake");
+        let (directory, registration) = init_persistent_daemon_layout(&root).expect("init layout");
+        let daemon = PersistentDaemon::new(directory.clone(), registration.clone());
+        let mut owner = false;
+
+        // Bad token: upstream answers "authentication failed" and closes.
+        let (resp, close) = daemon.handle_request("wrong", &serde_json::json!({"op": "ping"}), &mut owner);
+        assert_eq!(resp, serde_json::json!({"type": "error", "message": "authentication failed"}));
+        assert!(close);
+
+        // Ping: exact pong shape the TS discover() checks.
+        let (resp, _) = daemon.handle_request(&registration.token, &serde_json::json!({"op": "ping"}), &mut owner);
+        assert_eq!(
+            resp,
+            serde_json::json!({
+                "type": "pong",
+                "instance_id": registration.instance_id,
+                "pid": std::process::id(),
+                "protocol": 9,
+                "features": [],
+            })
+        );
+
+        // prepare_handoff requires the owner connection.
+        let (resp, _) = daemon.handle_request(&registration.token, &serde_json::json!({"op": "prepare_handoff"}), &mut owner);
+        assert_eq!(resp["message"], "handoff requires the owner connection");
+
+        // Own with wrong instance fails; right instance owns.
+        let (resp, _) = daemon.handle_request(
+            &registration.token,
+            &serde_json::json!({"op": "own", "instance_id": "nope", "ticket": null}),
+            &mut owner,
+        );
+        assert_eq!(resp["message"], "daemon instance_id mismatch");
+        assert!(!owner);
+        let (resp, close) = daemon.handle_request(
+            &registration.token,
+            &serde_json::json!({"op": "own", "instance_id": registration.instance_id, "ticket": null}),
+            &mut owner,
+        );
+        assert_eq!(resp, serde_json::json!({"type": "owned"}));
+        assert!(!close && owner, "owner connection stays open");
+
+        // Owner prepare_handoff: ticket + expiry ~120s out, cached.
+        let (resp, _) = daemon.handle_request(&registration.token, &serde_json::json!({"op": "prepare_handoff"}), &mut owner);
+        assert_eq!(resp["type"], "handoff");
+        let ticket = resp["ticket"].as_str().expect("ticket").to_owned();
+        assert!(!ticket.is_empty());
+        let expires = resp["expires_at"].as_u64().expect("expires_at");
+        let now = crate::types::now_ms().max(0) as u64;
+        assert!(expires > now && expires <= now + PERSISTENT_DAEMON_HANDOFF_TTL_MS, "expiry sane");
+        assert!(daemon.claim_ticket_valid(&ticket));
+        assert!(!daemon.claim_ticket_valid("bogus"));
+
+        // Unknown op (non-owner path is covered by owner gate here):
+        // owner connection rejects everything but prepare/shutdown.
+        let (resp, _) = daemon.handle_request(&registration.token, &serde_json::json!({"op": "list", "mode": "pty"}), &mut owner);
+        assert_eq!(resp["message"], "owner connection only accepts prepare_handoff or shutdown");
+
+        // Fresh connection: subscribe to an unknown terminal fails
+        // cleanly (R25-2: known ids stream via serve_subscribe).
+        let mut guest = false;
+        let (resp, _) = daemon.handle_request(&registration.token, &serde_json::json!({"op": "subscribe", "id": 1}), &mut guest);
+        assert_eq!(resp["message"], "terminal 1 not found");
+        let (resp, _) = daemon.handle_request(&registration.token, &serde_json::json!({"op": "get", "id": 424242}), &mut guest);
+        assert_eq!(resp["type"], "error", "unknown terminal: {resp}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R25-2 daemon-owned ops over `handle_request`: `create_pty`
+    /// spawns under the daemon hub, `write` feeds the child,
+    /// `snapshot`/`subscribe` replay the ring, `resize` records,
+    /// `list`/`get` project the same ProcessInfo, `terminate` kills.
+    #[test]
+    fn daemon_owned_create_write_subscribe_resize_terminate() {
+        let root = test_dir("ops");
+        let (directory, registration) = init_persistent_daemon_layout(&root).expect("init layout");
+        let daemon = PersistentDaemon::new(directory, registration.clone());
+        let token = registration.token.clone();
+        let guest = &mut false;
+
+        // create_pty: /bin/cat echoes its stdin back through the hub.
+        let (resp, _) = daemon.handle_request(
+            &token,
+            &serde_json::json!({
+                "op": "create_pty",
+                "command": ["/bin/cat"],
+                "cwd": std::env::temp_dir().display().to_string(),
+                "cols": 100,
+                "rows": 30,
+                "title": "ops-cat",
+                "group_id": "ses_ops",
+            }),
+            guest,
+        );
+        assert_eq!(resp["type"], "process", "create_pty process: {resp}");
+        let process = resp["process"].clone();
+        assert_eq!(process["id"], 1, "first daemon id: {process}");
+        assert!(process["pid"].as_u64().expect("pid") > 0, "child pid: {process}");
+        assert_eq!(process["lifecycle"]["status"], "running");
+        assert_eq!(process["pty"]["cols"], 100);
+        assert_eq!(process["group_id"], "ses_ops");
+
+        // write op feeds cat; poll snapshot until the echo lands.
+        let (resp, _) = daemon.handle_request(
+            &token,
+            &serde_json::json!({"op": "write", "id": 1, "data": "hello-daemon-ops\n"}),
+            guest,
+        );
+        assert_eq!(resp, serde_json::json!({"type": "ok"}), "write ok: {resp}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut text = String::new();
+        loop {
+            let (snap, _) = daemon.handle_request(&token, &serde_json::json!({"op": "snapshot", "id": 1}), guest);
+            text = snap["text"].as_str().unwrap_or("").to_owned();
+            if text.contains("hello-daemon-ops") || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(text.contains("hello-daemon-ops"), "snapshot shows written echo: {text:?}");
+
+        // subscribe (single-frame form): replay from cursor 0.
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "subscribe", "id": 1, "cursor": 0}), guest);
+        assert_eq!(resp["type"], "subscribed", "subscribe frame: {resp}");
+        let replay = base64_decode(resp["data_base64"].as_str().expect("data_base64")).expect("base64 replay");
+        assert!(
+            String::from_utf8_lossy(&replay).contains("hello-daemon-ops"),
+            "subscribe replay carries echo: {replay:?}"
+        );
+        // Cursor past the tail is an error, not a replay.
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "subscribe", "id": 1, "cursor": 999_999}), guest);
+        assert_eq!(resp["type"], "error", "past-tail cursor: {resp}");
+
+        // resize records on the process projection.
+        let (resp, _) = daemon.handle_request(
+            &token,
+            &serde_json::json!({"op": "resize", "id": 1, "cols": 120, "rows": 40}),
+            guest,
+        );
+        assert_eq!(resp, serde_json::json!({"type": "ok"}));
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "get", "id": 1}), guest);
+        assert_eq!(resp["process"]["pty"]["cols"], 120, "resized cols: {resp}");
+        assert_eq!(resp["process"]["pty"]["rows"], 40);
+
+        // list contains the owned terminal; input alias also writes.
+        let (resp, _) = daemon.handle_request(
+            &token,
+            &serde_json::json!({"op": "input", "id": 1, "data": "via-input-op\n"}),
+            guest,
+        );
+        assert_eq!(resp, serde_json::json!({"type": "ok"}));
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "list", "mode": "pty"}), guest);
+        let processes = resp["processes"].as_array().expect("processes");
+        assert!(processes.iter().any(|p| p["id"] == 1), "list contains owned: {resp}");
+
+        // read_rows projects screen lines including both echoes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (rows, _) = daemon.handle_request(&token, &serde_json::json!({"op": "read_rows", "id": 1}), guest);
+            let lines = rows["lines"].as_array().cloned().unwrap_or_default();
+            let joined: Vec<String> = lines.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect();
+            if joined.iter().any(|l| l.contains("via-input-op")) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // terminate kills + forgets; get then 404s at protocol level.
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "terminate", "id": 1}), guest);
+        assert_eq!(resp, serde_json::json!({"type": "ok"}));
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "get", "id": 1}), guest);
+        assert_eq!(resp["type"], "error", "terminated get: {resp}");
+
+        // Unsupported ops still fail upstream-style.
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "create_pipe", "command": ["/bin/cat"]}), guest);
+        assert_eq!(resp["message"], "unsupported request: create_pipe");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn base64_decode_round_trip_and_rejects_garbage() {
+        assert_eq!(base64_decode(""), Some(Vec::new()));
+        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64_decode(&base64_encode(&[0xff, 0x00, 0x61])), Some(vec![0xff, 0x00, 0x61]));
+        assert_eq!(base64_decode("!!!"), None);
+        assert_eq!(base64_decode("aGVsbG8"), None, "unpadded length not multiple of 4");
+    }
+}
+
 #[cfg(test)]
 mod persistent_tests {
     use super::*;
@@ -2961,40 +4973,56 @@ impl PersistentPtyHub {
     }
 }
 
-/// Pure JSON-RPC reply for one client-MCP request value, or `None` when
-/// no reply is owed (notifications, responses, non-objects, missing
-/// method). The response `id` echoes the request `id` verbatim (string
-/// or number; `null` when absent on a recognised method).
-#[must_use]
-pub fn mcp_rpc_reply(req: &serde_json::Value) -> Option<serde_json::Value> {
-    let obj = req.as_object()?;
-    let method = obj.get("method")?.as_str()?;
-    let has_id = obj.contains_key("id");
-    let id = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
-    let reply = |result: serde_json::Value| Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}));
-    match method {
-        "initialize" => {
-            let protocol_version = req
-                .pointer("/params/protocolVersion")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("2024-11-05");
-            reply(serde_json::json!({
-                "protocolVersion": protocol_version,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "opencode-rust", "version": "0.1.0"},
-            }))
-        }
-        "notifications/initialized" => None,
-        "ping" => reply(serde_json::json!({})),
-        "tools/list" => reply(serde_json::json!({"tools": []})),
-        _ if has_id => Some(serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": -32601, "message": format!("Method not found: {method}")},
-        })),
-        _ => None,
-    }
-}
+/// Protocol version offered in the server-initiated `initialize`
+/// request this peer sends to an attached client-MCP host. Mirrors
+/// upstream's MCP client: attached clients run the legacy handshake
+/// (`packages/core/src/mcp/client.ts` `Attached` defaults to
+/// `protocol: "legacy"`), and the SDK's legacy handshake offers
+/// `legacyProtocolVersions(...)[0]`, i.e.
+/// `LATEST_PROTOCOL_VERSION` from `@modelcontextprotocol/core`
+/// constants (`"2025-11-25"`). The attached host echoes its choice in
+/// the `initialize` result; only versions in
+/// [`CLIENT_MCP_SUPPORTED_PROTOCOL_VERSIONS`] are accepted.
+pub const CLIENT_MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Legacy protocol versions upstream's SDK accepts in an `initialize`
+/// result (its `SUPPORTED_PROTOCOL_VERSIONS` filtered to pre-2026-07-28,
+/// in offer order).
+const CLIENT_MCP_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
+
+/// `clientInfo.name` sent in the server-initiated `initialize`
+/// request. Upstream core passes `options.clientInfo` through from
+/// the MCP service, which is unset on the server attach path, so the
+/// SDK client defaults to `{name: "opencode", version: "unknown"}`
+/// (`packages/core/src/mcp/client.ts` `Client` construction in
+/// `initialize`).
+pub const CLIENT_MCP_CLIENT_NAME: &str = "opencode";
+
+/// `clientInfo.version` sent in the server-initiated `initialize`
+/// request (see [`CLIENT_MCP_CLIENT_NAME`]).
+pub const CLIENT_MCP_CLIENT_VERSION: &str = "unknown";
+
+/// Startup (`initialize`) timeout, mirroring upstream core's
+/// `DEFAULT_STARTUP_TIMEOUT` (30s): the SDK `client.connect` call for
+/// an attached transport uses it as the handshake deadline.
+const CLIENT_MCP_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Catalog (`tools/list`) timeout, mirroring upstream core's
+/// `DEFAULT_CATALOG_TIMEOUT` (30s).
+const CLIENT_MCP_CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tool execution timeout for attached clients, mirroring upstream
+/// core's `ATTACHED_EXECUTION_TIMEOUT` (10 minutes). Configured
+/// (stdio/remote) servers use their configured timeout instead; that
+/// path does not route through this relay yet.
+const CLIENT_MCP_ATTACHED_EXECUTION_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// `_meta` key carrying the calling session id on `tools/call`,
+/// mirroring upstream core (`client.ts` `callTool` stamps
+/// `_meta: {"ai.opencode/sessionID": sessionID}` when one is given)
+/// and the client-side host mirror (`packages/client/src/mcp.ts`).
+#[allow(dead_code)]
+const CLIENT_MCP_SESSION_ID_META_KEY: &str = "ai.opencode/sessionID";
 
 /// Close code when client-MCP attach fails its initialize handshake
 /// (upstream `client-mcp.test.ts` "closes with 1011 when the client
@@ -3064,77 +5092,439 @@ fn client_mcp_close_frame(code: u16) -> Message {
     }))
 }
 
-/// Stateful counterpart of [`mcp_rpc_reply`]: same replies, plus the
-/// attach handshake lifecycle. Returns `(reply, close_code)` where
-/// `close_code` is `Some(1011)` ([`CLIENT_MCP_CLOSE_ATTACH_FAILED`])
-/// for a lifecycle violation — no reply is owed in that case, the
-/// caller closes the socket with that code.
+/// Session state negotiated by the server-initiated `initialize`
+/// handshake with an attached client-MCP host: the host's chosen
+/// `protocolVersion`, its advertised `capabilities` and `serverInfo`,
+/// and its optional `instructions`, stored verbatim from the result.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClientMcpNegotiated {
+    pub(crate) protocol_version: String,
+    pub(crate) capabilities: serde_json::Value,
+    pub(crate) server_info: serde_json::Value,
+    pub(crate) instructions: Option<String>,
+}
+
+/// One attached client-MCP host session: this peer is the MCP
+/// *client*, the attached app is the MCP *server* (upstream
+/// `McpSocketClient`: "only the connection direction is inverted").
 ///
-/// Rules (deliberately stricter than the stateless compat fn, whose
-/// existing behaviour and tests are unchanged):
+/// The session owns the JSON-RPC machinery for one socket:
+/// server-initiated requests (`initialize`, `tools/list`,
+/// `tools/call`) are written to the outbound channel the WebSocket
+/// handler drains, incrementing ids are correlated against the
+/// `pending` map, and inbound frames are fed back through
+/// [`ClientMcpAttach::deliver`]. Splitting the session from the
+/// socket is what lets unit tests drive a full fake-host round-trip
+/// over channel pairs instead of a live WebSocket.
 ///
-/// - `initialize` with missing, empty, or non-string
-///   `params.protocolVersion` is rejected for any later frame too:
-///   `(None, Some(1011))`, `initialized` unchanged. A valid initialize
-///   sets `*initialized = true` and replies exactly like
-///   [`mcp_rpc_reply`] (echoing `protocolVersion`).
-/// - A JSON-RPC error *response* (`error` present, no `method`) before
-///   initialize — the upstream shape where the client rejects the
-///   server's initialize with `-32603 "not today"` — closes 1011.
-///   Result responses, and responses after initialize, are ignored.
-/// - `tools/*` requests (`tools/list`, `tools/call`, ...) before a
-///   valid initialize close 1011: tools only exist once the socket is
-///   attached, and attach happens at initialize (upstream attaches a
-///   client's tools only after its initialize succeeds).
-/// - Everything else keeps stateless compat behaviour: `ping` and
-///   unknown methods get their usual replies even before initialize,
-///   notifications get none, and after initialize `tools/call` still
-///   falls through to `-32601` (executing tools is the server->client
-///   direction upstream; this peer does not host tool execution).
-#[must_use]
-pub fn mcp_rpc_reply_state(req: &serde_json::Value, initialized: &mut bool) -> (Option<serde_json::Value>, Option<u16>) {
-    let Some(obj) = req.as_object() else {
-        return (None, None);
-    };
-    let Some(method) = obj.get("method").and_then(serde_json::Value::as_str) else {
-        // JSON-RPC response (result/error, no method).
-        if !*initialized && obj.contains_key("error") {
-            return (None, Some(CLIENT_MCP_CLOSE_ATTACH_FAILED));
+/// Seam (documented, deliberately not wired further): there is no
+/// prompt-loop MCP caller in Rust yet (upstream originates
+/// `tools/call` from the agent loop via the core `Mcp` service's
+/// `callTool`, which resolves attached-vs-configured precedence,
+/// maps the SDK result to its `CallToolResult` shape, and surfaces
+/// tools to the model). [`client_mcp_call_tool`] is the relay such a
+/// caller will use; it returns the host's raw `tools/call` result.
+pub(crate) struct ClientMcpAttach {
+    /// Socket-registry id, shared with `CLIENT_MCP_SOCKETS`.
+    #[allow(dead_code)]
+    id: u64,
+    name: String,
+    directory: String,
+    outbound: mpsc::UnboundedSender<String>,
+    pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>>,
+    next_id: std::sync::atomic::AtomicU64,
+    closed: std::sync::atomic::AtomicBool,
+    negotiated: Mutex<Option<ClientMcpNegotiated>>,
+    tools: Mutex<Vec<serde_json::Value>>,
+    startup_timeout: Duration,
+    catalog_timeout: Duration,
+    // Read only by the relay seam below until a prompt-loop caller exists.
+    #[allow(dead_code)]
+    execution_timeout: Duration,
+}
+
+impl ClientMcpAttach {
+    fn new(id: u64, name: String, directory: String, outbound: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            id,
+            name,
+            directory,
+            outbound,
+            pending: Mutex::new(HashMap::new()),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            negotiated: Mutex::new(None),
+            tools: Mutex::new(Vec::new()),
+            startup_timeout: CLIENT_MCP_STARTUP_TIMEOUT,
+            catalog_timeout: CLIENT_MCP_CATALOG_TIMEOUT,
+            execution_timeout: CLIENT_MCP_ATTACHED_EXECUTION_TIMEOUT,
         }
-        return (None, None);
-    };
-    match method {
-        "initialize" => {
-            let valid = req
-                .pointer("/params/protocolVersion")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|version| !version.is_empty());
-            if !valid {
-                return (None, Some(CLIENT_MCP_CLOSE_ATTACH_FAILED));
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Negotiated session state, `None` until `initialize` succeeds.
+    #[allow(dead_code)]
+    pub(crate) fn negotiated(&self) -> Option<ClientMcpNegotiated> {
+        lock(&self.negotiated).clone()
+    }
+
+    /// Cached remote tool definitions from the latest `tools/list`
+    /// (raw tool objects that passed upstream's minimal validation:
+    /// object with a non-empty string `name` and an object
+    /// `inputSchema`).
+    #[allow(dead_code)]
+    pub(crate) fn tools_snapshot(&self) -> Vec<serde_json::Value> {
+        lock(&self.tools).clone()
+    }
+
+    fn send_value(&self, value: &serde_json::Value) -> bool {
+        !self.is_closed() && self.outbound.send(value.to_string()).is_ok()
+    }
+
+    fn notify(&self, method: &str, params: Option<serde_json::Value>) {
+        let mut frame = serde_json::json!({"jsonrpc": "2.0", "method": method});
+        if let Some(params) = params {
+            frame["params"] = params;
+        }
+        let _ = self.send_value(&frame);
+    }
+
+    /// Send one server-initiated JSON-RPC request and await its
+    /// correlated result (`Err` on a JSON-RPC error reply, timeout,
+    /// or disconnect). Ids are numbers allocated from 1 per attach,
+    /// so `initialize` is id 1 and the first `tools/list` id 2.
+    async fn request_with_timeout(&self, method: &str, params: serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
+        if self.is_closed() {
+            return Err("client MCP connection closed".to_string());
+        }
+        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        lock(&self.pending).insert(id.to_string(), tx);
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        if !self.send_value(&request) {
+            lock(&self.pending).remove(&id.to_string());
+            return Err("client MCP connection closed".to_string());
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => {
+                lock(&self.pending).remove(&id.to_string());
+                Err("client MCP connection closed".to_string())
             }
-            *initialized = true;
-            (mcp_rpc_reply(req), None)
+            Err(_) => {
+                lock(&self.pending).remove(&id.to_string());
+                Err(format!("timed out after {timeout:?} awaiting client MCP {method} response"))
+            }
         }
-        _ if !*initialized && method.starts_with("tools/") => (None, Some(CLIENT_MCP_CLOSE_ATTACH_FAILED)),
-        _ => (mcp_rpc_reply(req), None),
+    }
+
+    /// Legacy handshake, mirroring upstream core's MCP client for an
+    /// attached transport: send `initialize`
+    /// (`protocolVersion` [`CLIENT_MCP_PROTOCOL_VERSION`],
+    /// capabilities `{elicitation: {form, url}, roots}` — the
+    /// elicitation handler is always passed for attached clients in
+    /// upstream's service, and roots are declared unless disabled,
+    /// which attach never does — and `clientInfo`
+    /// [`CLIENT_MCP_CLIENT_NAME`]/[`CLIENT_MCP_CLIENT_VERSION`]),
+    /// require the host's chosen version to be a supported legacy
+    /// version, store the negotiated session, send
+    /// `notifications/initialized`, then `tools/list` (paginated)
+    /// and cache the definitions.
+    pub(crate) async fn handshake(&self) -> Result<(), String> {
+        let result = self
+            .request_with_timeout(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": CLIENT_MCP_PROTOCOL_VERSION,
+                    "capabilities": {"elicitation": {"form": {}, "url": {}}, "roots": {}},
+                    "clientInfo": {"name": CLIENT_MCP_CLIENT_NAME, "version": CLIENT_MCP_CLIENT_VERSION},
+                }),
+                self.startup_timeout,
+            )
+            .await?;
+        let protocol_version = result
+            .get("protocolVersion")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if !CLIENT_MCP_SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol_version.as_str()) {
+            return Err(format!("Server's protocol version is not supported: {protocol_version}"));
+        }
+        *lock(&self.negotiated) = Some(ClientMcpNegotiated {
+            protocol_version,
+            capabilities: result.get("capabilities").cloned().unwrap_or_else(|| serde_json::json!({})),
+            server_info: result.get("serverInfo").cloned().unwrap_or_else(|| serde_json::json!({})),
+            instructions: result.get("instructions").and_then(serde_json::Value::as_str).map(str::to_string),
+        });
+        self.notify("notifications/initialized", None);
+        self.list_tools().await?;
+        Ok(())
+    }
+
+    /// `tools/list` with `nextCursor` pagination (the SDK follows
+    /// cursors the same way). Malformed tool entries are dropped
+    /// like upstream's connection layer (non-object, missing/empty
+    /// `name`, or non-object `inputSchema`); the survivors replace
+    /// the cached definitions.
+    async fn list_tools(&self) -> Result<Vec<serde_json::Value>, String> {
+        let mut tools: Vec<serde_json::Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..100 {
+            let params = match &cursor {
+                Some(cursor) => serde_json::json!({"cursor": cursor}),
+                None => serde_json::json!({}),
+            };
+            let result = self.request_with_timeout("tools/list", params, self.catalog_timeout).await?;
+            let Some(page) = result.get("tools").and_then(serde_json::Value::as_array) else {
+                return Err("client MCP tools/list result missing tools array".to_string());
+            };
+            for tool in page {
+                let valid = tool.is_object()
+                    && tool
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|name| !name.is_empty())
+                    && tool.get("inputSchema").is_some_and(serde_json::Value::is_object);
+                if valid {
+                    tools.push(tool.clone());
+                }
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(serde_json::Value::as_str)
+                .filter(|next| !next.is_empty())
+                .map(str::to_string);
+            if cursor.is_none() {
+                let mut cached = lock(&self.tools);
+                *cached = tools.clone();
+                return Ok(tools);
+            }
+        }
+        Err("client MCP tools/list pagination exceeded 100 pages".to_string())
+    }
+
+    /// Relay one `tools/call` to this attached host and return its
+    /// raw result. `params` is `{name, arguments}` plus, only when a
+    /// session id is given, `_meta: {"ai.opencode/sessionID": ...}`
+    /// (upstream `callTool` stamps it conditionally the same way).
+    /// Like upstream's per-connection `callTool`, this sends
+    /// unconditionally: deciding whether an attached host owns a
+    /// tool name (its listing vs a configured server) is the future
+    /// `Mcp.callTool` caller's precedence logic, not this relay's.
+    /// An unlisted tool therefore surfaces as the host's own
+    /// JSON-RPC error (the client host mirror answers `-32602`).
+    #[allow(dead_code)]
+    pub(crate) async fn call_tool(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let mut params = serde_json::json!({"name": tool, "arguments": args});
+        if let Some(session_id) = session_id {
+            params["_meta"] = serde_json::json!({CLIENT_MCP_SESSION_ID_META_KEY: session_id});
+        }
+        self.request_with_timeout("tools/call", params, self.execution_timeout).await
+    }
+
+    /// Feed one inbound frame's JSON value into the session:
+    /// responses resolve their pending request (a JSON-RPC `error`
+    /// becomes that request's `Err`), requests *from* the host are
+    /// answered (`roots/list` with this attach's directory as a
+    /// `file://` root, `ping` with `{}`, anything else `-32601` —
+    /// there is no elicitation UI seam in Rust yet, so
+    /// `elicitation/create` takes the unknown-method path), and
+    /// `notifications/tools/list_changed` triggers a re-list. All
+    /// other notifications are ignored; non-objects are ignored
+    /// (upstream's socket transport likewise keeps the connection
+    /// open on an unparseable frame).
+    pub(crate) fn deliver(self: &Arc<Self>, value: serde_json::Value) {
+        let Some(obj) = value.as_object() else {
+            return;
+        };
+        if let Some(method) = obj.get("method").and_then(serde_json::Value::as_str) {
+            if let Some(id) = obj.get("id") {
+                let frame = match method {
+                    "roots/list" => serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"roots": [{"uri": client_mcp_file_uri(&self.directory)}]},
+                    }),
+                    "ping" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+                    _ => serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32601, "message": format!("Method not found: {method}")},
+                    }),
+                };
+                let _ = self.send_value(&frame);
+            } else if method == "notifications/tools/list_changed" {
+                let attach = self.clone();
+                tokio::spawn(async move {
+                    let _ = attach.list_tools().await;
+                });
+            }
+            return;
+        }
+        let Some(id) = obj.get("id") else {
+            return;
+        };
+        let Some(tx) = lock(&self.pending).remove(&id.to_string()) else {
+            return;
+        };
+        let result = match obj.get("error") {
+            Some(error) => Err(client_mcp_rpc_error(error)),
+            None => Ok(obj.get("result").cloned().unwrap_or(serde_json::Value::Null)),
+        };
+        let _ = tx.send(result);
+    }
+
+    /// Mark the session closed and fail every pending request with
+    /// `reason` (disconnect path). Later requests fail immediately.
+    pub(crate) fn fail_all(&self, reason: &str) {
+        self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+        let pending = std::mem::take(&mut *lock(&self.pending));
+        for (_, tx) in pending {
+            let _ = tx.send(Err(reason.to_string()));
+        }
     }
 }
 
-/// Run the client-MCP JSON-RPC loop over an established WebSocket until
-/// either side ends. The socket is registered in the live-socket
-/// registry for its whole lifetime ([`close_all_client_mcp`] /
-/// [`client_mcp_socket_count`]) and unregistered on exit. Each
-/// text/binary frame is parsed as one JSON-RPC value and answered via
-/// [`mcp_rpc_reply_state`] when a reply is owed; invalid JSON and
-/// notifications are silently ignored. A lifecycle violation from
-/// [`mcp_rpc_reply_state`] (invalid or rejected initialize, `tools/*`
-/// before initialize) closes the socket with 1011, and a registry
-/// close request (e.g. reload, 1012) closes it with that code. Close,
-/// receive error, or a failed send ends the loop silently.
-pub async fn client_mcp_ws_handler(mut ws: WebSocket) {
+fn client_mcp_rpc_error(error: &serde_json::Value) -> String {
+    match (error.get("code"), error.get("message").and_then(serde_json::Value::as_str)) {
+        (Some(code), Some(message)) => format!("client MCP error {code}: {message}"),
+        (Some(code), None) => format!("client MCP error {code}"),
+        _ => "client MCP error response".to_string(),
+    }
+}
+
+/// `file://` URI for a directory, mirroring upstream's
+/// `pathToFileURL(directory).href` root answer. Percent-encodes the
+/// characters that cannot appear raw in a URI path; an empty
+/// directory yields `file:///`.
+fn client_mcp_file_uri(directory: &str) -> String {
+    let mut uri = String::from("file://");
+    if !directory.starts_with('/') {
+        uri.push('/');
+    }
+    for ch in directory.chars() {
+        match ch {
+            ' ' | '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' | '?' | '#' => {
+                uri.push_str(&format!("%{:02X}", ch as u32));
+            }
+            ch if (ch as u32) < 0x20 || (ch as u32) == 0x7f => {
+                uri.push_str(&format!("%{:02X}", ch as u32));
+            }
+            ch => uri.push(ch),
+        }
+    }
+    uri
+}
+
+/// Live attached hosts keyed by `(directory, name)` — the attach
+/// registry behind [`client_mcp_attach_tools`] and
+/// [`client_mcp_call_tool`]. An attach registers only after its
+/// handshake + `tools/list` succeed (upstream registers the entry
+/// the same way, after `connect` + `tools()`), and deregisters on
+/// socket end. A second attach under the same key shadows the
+/// first (latest wins); upstream stacks attaches per name with
+/// fallback to the previous entry on close — that stack/fallback
+/// is a remaining gap here (the shadowed socket stays connected,
+/// it just stops serving the registry).
+static CLIENT_MCP_ATTACHES: std::sync::LazyLock<Mutex<HashMap<(String, String), Arc<ClientMcpAttach>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn register_client_mcp_attach(attach: Arc<ClientMcpAttach>) {
+    let mut registry = lock(&*CLIENT_MCP_ATTACHES);
+    // A disconnect may have won the race while the handshake was in
+    // flight; never resurrect a closed session into the registry.
+    if attach.is_closed() {
+        return;
+    }
+    registry.insert((attach.directory.clone(), attach.name.clone()), attach);
+}
+
+fn unregister_client_mcp_attach(attach: &Arc<ClientMcpAttach>) {
+    let mut registry = lock(&*CLIENT_MCP_ATTACHES);
+    let key = (attach.directory.clone(), attach.name.clone());
+    if registry.get(&key).is_some_and(|current| Arc::ptr_eq(current, attach)) {
+        registry.remove(&key);
+    }
+}
+
+/// The live attach registered for `(directory, name)`, if any.
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn client_mcp_attach_for(directory: &str, name: &str) -> Option<Arc<ClientMcpAttach>> {
+    lock(&*CLIENT_MCP_ATTACHES).get(&(directory.to_string(), name.to_string())).cloned()
+}
+
+/// Cached tool definitions of the attach registered for
+/// `(directory, name)`; `None` when no host is attached there.
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn client_mcp_attach_tools(directory: &str, name: &str) -> Option<Vec<serde_json::Value>> {
+    client_mcp_attach_for(directory, name).map(|attach| attach.tools_snapshot())
+}
+
+/// Relay seam for a future internal MCP caller (prompt loop /
+/// `Mcp.callTool` equivalent): send `tools/call` for `tool` to the
+/// host attached as `name` in `directory` and return its raw
+/// `tools/call` result. Upstream precedence — an attached client's
+/// tools shadow a configured server of the same name, and an
+/// attached client owns its name outright — belongs to that future
+/// caller, which decides whether to call this at all; this fn only
+/// resolves the attached host and fails if it is not attached.
+#[allow(dead_code)]
+pub(crate) async fn client_mcp_call_tool(
+    directory: &str,
+    name: &str,
+    tool: &str,
+    args: Option<&serde_json::Value>,
+    session_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let attach = client_mcp_attach_for(directory, name).ok_or_else(|| format!("client MCP '{name}' is not attached in {directory}"))?;
+    let empty = serde_json::json!({});
+    attach.call_tool(tool, args.unwrap_or(&empty), session_id).await
+}
+
+/// Run one attached client-MCP host over an established WebSocket
+/// until either side ends: this peer is the MCP client and speaks
+/// first. On connect the session sends `initialize`, awaits the
+/// host's result (error, unsupported version, or timeout is an
+/// attach failure: the socket closes 1011, upstream's
+/// `CloseEvent(1011, "attach failed")`), sends
+/// `notifications/initialized`, then `tools/list`; on success the
+/// attach registers in the `(directory, name)` tool registry. The
+/// socket stays registered in the live-socket close registry for
+/// its whole lifetime, so a reload close (1012) lands even
+/// mid-handshake. Inbound text/binary frames are parsed as one
+/// JSON-RPC value each and fed to the session (invalid JSON is
+/// ignored, connection stays open); outbound session frames are
+/// sent as text. On exit the session fails all pending requests
+/// and deregisters its tools.
+pub async fn client_mcp_ws_handler_named(mut ws: WebSocket, name: String, directory: String) {
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
-    let socket_id = register_client_mcp_socket(close_tx);
-    let mut initialized = false;
+    let socket_id = register_client_mcp_socket(close_tx.clone());
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
+    let attach = Arc::new(ClientMcpAttach::new(socket_id, name, directory, outbound_tx));
+    // The handshake runs concurrently with the frame loop below:
+    // `request_with_timeout` awaits the correlated reply while this
+    // loop feeds inbound frames into the session.
+    {
+        let attach = attach.clone();
+        tokio::spawn(async move {
+            match attach.handshake().await {
+                Ok(()) => register_client_mcp_attach(attach),
+                Err(error) => {
+                    tracing::warn!("client MCP attach failed for {}: {error}", attach.name);
+                    attach.fail_all("client MCP attach failed");
+                    let _ = close_tx.send(CLIENT_MCP_CLOSE_ATTACH_FAILED);
+                }
+            }
+        });
+    }
     loop {
         tokio::select! {
             biased;
@@ -3156,40 +5546,24 @@ pub async fn client_mcp_ws_handler(mut ws: WebSocket) {
                 }
                 break;
             }
+            outbound = outbound_rx.recv() => {
+                let Some(outbound) = outbound else { break };
+                if ws.send(Message::Text(outbound.into())).await.is_err() {
+                    break;
+                }
+            }
             message = ws.next() => {
                 let Some(message) = message else { break };
                 let Ok(message) = message else { break };
                 match message {
                     Message::Text(text) => {
-                        let parsed = serde_json::from_str::<serde_json::Value>(&text.to_string()).ok();
-                        let (reply, close_code) = match parsed {
-                            Some(req) => mcp_rpc_reply_state(&req, &mut initialized),
-                            None => (None, None),
-                        };
-                        if let Some(reply) = reply {
-                            if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        if let Some(code) = close_code {
-                            let _ = ws.send(client_mcp_close_frame(code)).await;
-                            break;
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                            attach.deliver(value);
                         }
                     }
                     Message::Binary(bytes) => {
-                        let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-                        let (reply, close_code) = match parsed {
-                            Some(req) => mcp_rpc_reply_state(&req, &mut initialized),
-                            None => (None, None),
-                        };
-                        if let Some(reply) = reply {
-                            if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        if let Some(code) = close_code {
-                            let _ = ws.send(client_mcp_close_frame(code)).await;
-                            break;
+                        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                            attach.deliver(value);
                         }
                     }
                     Message::Ping(payload) => {
@@ -3203,6 +5577,8 @@ pub async fn client_mcp_ws_handler(mut ws: WebSocket) {
             }
         }
     }
+    attach.fail_all("client MCP connection closed");
+    unregister_client_mcp_attach(&attach);
     unregister_client_mcp_socket(socket_id);
 }
 
@@ -3266,172 +5642,287 @@ mod export_import_mcp_tests {
             Some(replay.to_vec())
         );
     }
-
-    #[test]
-    fn mcp_rpc_reply_table() {
-        let cases: Vec<(serde_json::Value, Option<serde_json::Value>)> = vec![
-            (
-                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}}}),
-                Some(
-                    serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode-rust", "version": "0.1.0"}}}),
-                ),
-            ),
-            (
-                serde_json::json!({"jsonrpc": "2.0", "id": "abc", "method": "initialize", "params": {}}),
-                Some(
-                    serde_json::json!({"jsonrpc": "2.0", "id": "abc", "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode-rust", "version": "0.1.0"}}}),
-                ),
-            ),
-            (serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), None),
-            (
-                serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
-                Some(serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {}})),
-            ),
-            (
-                serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
-                Some(serde_json::json!({"jsonrpc": "2.0", "id": 3, "result": {"tools": []}})),
-            ),
-            (
-                serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "frobnicate"}),
-                Some(serde_json::json!({"jsonrpc": "2.0", "id": 4, "error": {"code": -32601, "message": "Method not found: frobnicate"}})),
-            ),
-            (
-                serde_json::json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}}),
-                None,
-            ),
-            (serde_json::json!({"jsonrpc": "2.0", "id": 9, "result": {}}), None),
-            (serde_json::json!(["not", "an", "object"]), None),
-            (serde_json::json!({"jsonrpc": "2.0", "id": 5}), None),
-        ];
-        for (req, expected) in cases {
-            assert_eq!(mcp_rpc_reply(&req), expected, "request: {req}");
-        }
-    }
 }
 
 #[cfg(test)]
 mod client_mcp_lifecycle_tests {
     use super::*;
 
-    fn valid_initialize() -> serde_json::Value {
-        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}}})
+    fn fake_attach(name: &str, directory: &str, startup_timeout: Duration) -> (Arc<ClientMcpAttach>, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let mut attach = ClientMcpAttach::new(0, name.to_string(), directory.to_string(), tx);
+        attach.startup_timeout = startup_timeout;
+        attach.catalog_timeout = Duration::from_secs(2);
+        attach.execution_timeout = Duration::from_secs(2);
+        (Arc::new(attach), rx)
     }
 
-    #[test]
-    fn initialize_without_protocol_version_closes_1011() {
-        let invalid = [
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ""}}),
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 123}}),
-            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": null}}),
-        ];
-        for req in &invalid {
-            let mut initialized = false;
-            assert_eq!(
-                mcp_rpc_reply_state(req, &mut initialized),
-                (None, Some(CLIENT_MCP_CLOSE_ATTACH_FAILED)),
-                "invalid initialize must close 1011 with no reply: {req}"
+    async fn recv_frame(rx: &mut mpsc::UnboundedReceiver<String>) -> serde_json::Value {
+        let text = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("outbound frame within timeout")
+            .expect("outbound channel open");
+        serde_json::from_str(&text).expect("outbound frame is JSON")
+    }
+
+    fn reply_result(attach: &Arc<ClientMcpAttach>, id: &serde_json::Value, result: serde_json::Value) {
+        attach.deliver(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+
+    /// Drive one server-initiated handshake as the fake host:
+    /// `initialize` (id 1) -> result -> `notifications/initialized`
+    /// -> `tools/list` (id 2) -> result. Mirrors upstream's
+    /// `connectClient` recording host.
+    async fn drive_handshake(attach: &Arc<ClientMcpAttach>, rx: &mut mpsc::UnboundedReceiver<String>, tools: serde_json::Value) {
+        let hs_attach = attach.clone();
+        let hs = tokio::spawn(async move { hs_attach.handshake().await });
+
+        let init = recv_frame(rx).await;
+        assert_eq!(init["method"], "initialize", "server speaks first: {init}");
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["params"]["protocolVersion"], "2025-11-25");
+        assert_eq!(
+            init["params"]["clientInfo"],
+            serde_json::json!({"name": "opencode", "version": "unknown"})
+        );
+        assert_eq!(init["params"]["capabilities"]["roots"], serde_json::json!({}));
+        assert!(init["params"]["capabilities"]["elicitation"].is_object());
+        reply_result(
+            attach,
+            &init["id"],
+            serde_json::json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "test-client", "version": "1.0.0"},
+            }),
+        );
+
+        let initialized = recv_frame(rx).await;
+        assert_eq!(initialized["method"], "notifications/initialized", "{initialized}");
+        assert!(initialized.get("id").is_none(), "notification carries no id: {initialized}");
+
+        let list = recv_frame(rx).await;
+        assert_eq!(list["method"], "tools/list", "{list}");
+        assert_eq!(list["id"], 2);
+        reply_result(attach, &list["id"], serde_json::json!({"tools": tools}));
+
+        let result = tokio::time::timeout(Duration::from_secs(3), hs)
+            .await
+            .expect("handshake task finishes")
+            .expect("handshake task ok");
+        assert_eq!(result, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn server_initiated_handshake_lists_tools_call_relays_and_disconnect_deregisters() {
+        let directory = "/tmp/opencode-client-mcp-unit-1";
+        let name = "unithost1";
+        let (attach, mut rx) = fake_attach(name, directory, Duration::from_secs(2));
+        assert!(client_mcp_attach_tools(directory, name).is_none(), "nothing attached yet");
+
+        drive_handshake(
+            &attach,
+            &mut rx,
+            serde_json::json!([
+                {"name": "open_terminal", "description": "Open a terminal", "inputSchema": {"type": "object"}},
+                {"name": "", "inputSchema": {"type": "object"}},
+                {"name": "broken"},
+            ]),
+        )
+        .await;
+
+        // Negotiated session stored from the initialize result.
+        let negotiated = attach.negotiated().expect("handshake negotiated a session");
+        assert_eq!(negotiated.protocol_version, "2025-11-25");
+        assert_eq!(negotiated.server_info["name"], "test-client");
+
+        // Handler-equivalent registration after a successful handshake.
+        register_client_mcp_attach(attach.clone());
+        let cached = client_mcp_attach_tools(directory, name).expect("registry populated after handshake");
+        assert_eq!(
+            cached,
+            vec![serde_json::json!({"name": "open_terminal", "description": "Open a terminal", "inputSchema": {"type": "object"}})],
+            "malformed tool entries dropped, valid def cached verbatim"
+        );
+
+        // Host-initiated requests: roots/list and ping answered,
+        // unknown methods take -32601.
+        attach.deliver(serde_json::json!({"jsonrpc": "2.0", "id": 99, "method": "roots/list"}));
+        let roots = recv_frame(&mut rx).await;
+        assert_eq!(roots["id"], 99);
+        assert_eq!(roots["result"]["roots"][0]["uri"], "file:///tmp/opencode-client-mcp-unit-1");
+        attach.deliver(serde_json::json!({"jsonrpc": "2.0", "id": 100, "method": "ping"}));
+        let ping = recv_frame(&mut rx).await;
+        assert_eq!(ping["result"], serde_json::json!({}));
+        attach.deliver(serde_json::json!({"jsonrpc": "2.0", "id": 101, "method": "frobnicate"}));
+        let unknown = recv_frame(&mut rx).await;
+        assert_eq!(unknown["error"]["code"], -32601);
+
+        // tools/call relay through the registry seam: the host sees
+        // params.name/arguments and `_meta` session id, and its raw
+        // result comes back to the caller.
+        let call_args = serde_json::json!({"screen": "main"});
+        let call =
+            tokio::spawn(
+                async move { client_mcp_call_tool(directory, name, "open_terminal", Some(&call_args), Some("ses_client_mcp")).await },
             );
-            assert!(!initialized, "rejected initialize must not mark initialized: {req}");
-            assert_eq!(CLIENT_MCP_CLOSE_ATTACH_FAILED, 1011);
+        let call_frame = recv_frame(&mut rx).await;
+        assert_eq!(call_frame["method"], "tools/call", "{call_frame}");
+        assert_eq!(call_frame["id"], 3);
+        assert_eq!(call_frame["params"]["name"], "open_terminal");
+        assert_eq!(call_frame["params"]["arguments"], serde_json::json!({"screen": "main"}));
+        assert_eq!(call_frame["params"]["_meta"]["ai.opencode/sessionID"], "ses_client_mcp");
+        reply_result(
+            &attach,
+            &call_frame["id"],
+            serde_json::json!({"content": [{"type": "text", "text": "opened"}]}),
+        );
+        let relayed = tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .expect("relay task finishes")
+            .expect("relay task ok");
+        assert_eq!(relayed, Ok(serde_json::json!({"content": [{"type": "text", "text": "opened"}]})));
+
+        // An unlisted tool is still sent (precedence is the future
+        // caller's logic, upstream Connection.callTool parity) and
+        // the host's -32602 Unknown tool error surfaces verbatim.
+        // No session id given, so no `_meta` is stamped.
+        let unknown_call = tokio::spawn(client_mcp_call_tool(directory, name, "nope", None, None));
+        let unknown_frame = recv_frame(&mut rx).await;
+        assert_eq!(unknown_frame["method"], "tools/call", "{unknown_frame}");
+        assert_eq!(unknown_frame["id"], 4);
+        assert_eq!(unknown_frame["params"]["name"], "nope");
+        assert_eq!(unknown_frame["params"]["arguments"], serde_json::json!({}));
+        assert!(
+            unknown_frame["params"].get("_meta").is_none(),
+            "no session id -> no _meta: {unknown_frame}"
+        );
+        attach.deliver(
+            serde_json::json!({"jsonrpc": "2.0", "id": unknown_frame["id"], "error": {"code": -32602, "message": "Unknown tool: nope"}}),
+        );
+        let unknown_tool = tokio::time::timeout(Duration::from_secs(3), unknown_call)
+            .await
+            .expect("unknown-tool relay settles")
+            .expect("unknown-tool relay task ok");
+        assert!(
+            unknown_tool
+                .as_ref()
+                .is_err_and(|err| err.contains("-32602") && err.contains("Unknown tool: nope")),
+            "host -32602 must surface to the caller, got {unknown_tool:?}"
+        );
+
+        // notifications/tools/list_changed triggers a re-list and
+        // replaces the cached definitions.
+        attach.deliver(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+        let relist = recv_frame(&mut rx).await;
+        assert_eq!(relist["method"], "tools/list", "{relist}");
+        reply_result(
+            &attach,
+            &relist["id"],
+            serde_json::json!({"tools": [
+                {"name": "open_terminal", "description": "Open v2", "inputSchema": {"type": "object"}},
+                {"name": "close_terminal", "inputSchema": {"type": "object"}},
+            ]}),
+        );
+        let mut refreshed = false;
+        for _ in 0..200 {
+            let names: Vec<String> = attach
+                .tools_snapshot()
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
+                .collect();
+            if names == ["open_terminal", "close_terminal"] {
+                refreshed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // Stateless compat fn is unchanged: it still defaults a missing
-        // protocolVersion instead of rejecting (see mcp_rpc_reply_table).
-        let compat = mcp_rpc_reply(&invalid[0]).expect("compat reply");
-        assert_eq!(compat["result"]["protocolVersion"], "2024-11-05");
+        assert!(refreshed, "list_changed must refresh the cached tools");
+
+        // Disconnect: a pending relay fails, the registry entry is
+        // dropped, and later calls fail immediately.
+        let pending = tokio::spawn(client_mcp_call_tool(directory, name, "close_terminal", None, None));
+        let pending_frame = recv_frame(&mut rx).await;
+        assert_eq!(pending_frame["method"], "tools/call", "{pending_frame}");
+        attach.fail_all("client MCP connection closed");
+        unregister_client_mcp_attach(&attach);
+        let pending_result = tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .expect("pending relay settles")
+            .expect("pending relay task ok");
+        assert_eq!(pending_result, Err("client MCP connection closed".to_string()));
+        assert!(client_mcp_attach_tools(directory, name).is_none(), "disconnect deregisters tools");
+        let after_close = client_mcp_call_tool(directory, name, "open_terminal", None, None).await;
+        assert!(
+            after_close.as_ref().is_err_and(|err| err.contains("is not attached")),
+            "got {after_close:?}"
+        );
     }
 
-    #[test]
-    fn valid_initialize_then_tools_list_and_call_do_not_close() {
-        let mut initialized = false;
-        let (reply, close) = mcp_rpc_reply_state(&valid_initialize(), &mut initialized);
-        assert_eq!(close, None);
-        assert!(initialized, "valid initialize marks the socket initialized");
-        assert_eq!(
-            reply,
-            Some(
-                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode-rust", "version": "0.1.0"}}})
-            )
+    #[tokio::test]
+    async fn initialize_rejected_by_host_fails_handshake() {
+        // Upstream client-mcp.test.ts:286-314 shape: the host answers
+        // the server's initialize with JSON-RPC error -32603; the
+        // handshake fails (the handler maps this to close 1011).
+        let (attach, mut rx) = fake_attach("unithost2", "/tmp/opencode-client-mcp-unit-2", Duration::from_secs(2));
+        let hs_attach = attach.clone();
+        let hs = tokio::spawn(async move { hs_attach.handshake().await });
+        let init = recv_frame(&mut rx).await;
+        assert_eq!(init["method"], "initialize");
+        attach.deliver(serde_json::json!({"jsonrpc": "2.0", "id": init["id"], "error": {"code": -32603, "message": "not today"}}));
+        let result = tokio::time::timeout(Duration::from_secs(3), hs)
+            .await
+            .expect("handshake task finishes")
+            .expect("handshake task ok");
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.contains("-32603") && err.contains("not today")),
+            "host rejection must fail the handshake, got {result:?}"
         );
-
-        let tools_list = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}});
-        assert_eq!(
-            mcp_rpc_reply_state(&tools_list, &mut initialized),
-            (Some(serde_json::json!({"jsonrpc": "2.0", "id": 3, "result": {"tools": []}})), None),
-            "tools/list after initialize is answered, not closed"
-        );
-
-        // tools/call after initialize does not close either; execution
-        // is the server->client direction upstream, so the compat
-        // -32601 answer is preserved.
-        let tools_call = serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "open_terminal"}});
-        assert_eq!(
-            mcp_rpc_reply_state(&tools_call, &mut initialized),
-            (
-                Some(serde_json::json!({"jsonrpc": "2.0", "id": 4, "error": {"code": -32601, "message": "Method not found: tools/call"}})),
-                None
-            )
-        );
-        assert!(initialized);
+        assert!(attach.negotiated().is_none(), "rejected initialize stores no session");
+        assert_eq!(CLIENT_MCP_CLOSE_ATTACH_FAILED, 1011);
     }
 
-    #[test]
-    fn tools_before_initialize_close_1011() {
-        for method in ["tools/call", "tools/list"] {
-            let mut initialized = false;
-            let req = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": {}});
-            assert_eq!(
-                mcp_rpc_reply_state(&req, &mut initialized),
-                (None, Some(1011)),
-                "{method} before initialize must close 1011 with no reply"
-            );
-            assert!(!initialized);
-            // The pure fn does not latch closed: a later valid
-            // initialize still succeeds (the handler closes the socket
-            // on Some(close_code), so this is unreachable over the wire).
-            let (reply, close) = mcp_rpc_reply_state(&valid_initialize(), &mut initialized);
-            assert_eq!(close, None);
-            assert!(reply.is_some());
-            assert!(initialized);
-        }
+    #[tokio::test]
+    async fn initialize_unsupported_protocol_version_fails_handshake() {
+        let (attach, mut rx) = fake_attach("unithost3", "/tmp/opencode-client-mcp-unit-3", Duration::from_secs(2));
+        let hs_attach = attach.clone();
+        let hs = tokio::spawn(async move { hs_attach.handshake().await });
+        let init = recv_frame(&mut rx).await;
+        reply_result(
+            &attach,
+            &init["id"],
+            serde_json::json!({
+                "protocolVersion": "1999-01-01",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "test-client", "version": "1.0.0"},
+            }),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(3), hs)
+            .await
+            .expect("handshake task finishes")
+            .expect("handshake task ok");
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.contains("protocol version is not supported: 1999-01-01")),
+            "unsupported version must fail, got {result:?}"
+        );
+        assert!(attach.negotiated().is_none());
     }
 
-    #[test]
-    fn error_response_before_initialize_closes_1011_upstream_rejection() {
-        // Upstream client-mcp.test.ts:286-314 shape: the peer answers
-        // initialize with JSON-RPC error -32603 "not today" and the
-        // server closes the socket 1011.
-        let rejected = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "not today"}});
-        let mut initialized = false;
-        assert_eq!(mcp_rpc_reply_state(&rejected, &mut initialized), (None, Some(1011)));
-        assert!(!initialized);
-
-        // Result responses are never a rejection, and an error response
-        // after initialize is ignored (no reply, no close).
-        let ok_response = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}});
-        assert_eq!(mcp_rpc_reply_state(&ok_response, &mut initialized), (None, None));
-        initialized = true;
-        assert_eq!(mcp_rpc_reply_state(&rejected, &mut initialized), (None, None));
-    }
-
-    #[test]
-    fn ping_and_unknown_method_before_initialize_keep_compat_replies() {
-        let mut initialized = false;
-        let ping = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
-        assert_eq!(
-            mcp_rpc_reply_state(&ping, &mut initialized),
-            (Some(serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {}})), None)
+    #[tokio::test]
+    async fn initialize_timeout_fails_handshake() {
+        let (attach, _rx) = fake_attach("unithost4", "/tmp/opencode-client-mcp-unit-4", Duration::from_millis(100));
+        let result = tokio::time::timeout(Duration::from_secs(3), attach.handshake())
+            .await
+            .expect("handshake settles on timeout");
+        assert!(
+            result.as_ref().is_err_and(|err| err.contains("timed out")),
+            "silent host must fail on the startup timeout, got {result:?}"
         );
-        let unknown = serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "frobnicate"});
-        assert_eq!(
-            mcp_rpc_reply_state(&unknown, &mut initialized),
-            (
-                Some(serde_json::json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32601, "message": "Method not found: frobnicate"}})),
-                None
-            )
-        );
-        assert!(!initialized, "ping/unknown do not initialize the socket");
+        assert_eq!(CLIENT_MCP_CLOSE_ATTACH_FAILED, 1011);
     }
 
     #[test]
