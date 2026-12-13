@@ -38,6 +38,32 @@ supersedes the `fce2b00` numbers in "Round 18 final"; the A/B per-file
 Real column below is historical (r3/r4/r7-end) and is not re-dated, while
 the C rows carry the r19 C-run. See "Round 19 re-verification" at the end.
 
+**Round 42 current state (2026-12-13, HEAD `a29c5a5`; supersedes the
+Round-19 `Latest:` totals above for runner counts — dated sections
+below kept as records):** ported official suites **342 active / 0 fail /
+10 pending** (CI run 49136948079 on `a8a8651` success, `gh run view`
+verified this round; bot block at `0f12f86` 342/342; recomputed here
+by anchored grep over `tests/official_*.rs`: 352
+`#[test]`/`#[tokio::test]` attrs − 10 `^\s*#\[ignore\b` = 342, breakdown
+5 `official_events` + 2 `official_experimental` + 3 `official_mcp`).
+Upstream runners (recorded ledgers, not re-run this round): **A 57/57
+(22 files)** incl. `persistent-pty` 7 gated (r26), `process` 4 gated
+(joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot) and
+`browser-tunnel` 2 gated (r42); **B 42/42 (13 files)**; **C 36/36
+(15 files)**. Method: `scripts/official-full.sh --check` OK (69 embedded
+= 69 on disk) and its computed table — **49 runnable-unique, 20 NOT-RUN**
+(runner mentions A 22 / B 13 / C 15 / NOT-RUN 20 = 70 because `model`
+is in both A and B); the `process` (r41) + `browser-tunnel` (r42) exits
+move the r36 ledger from 22 NOT-RUN / 47 runnable to 20 / 49. File
+counts grep-verified against `FILES=` in `scripts/upstream-{a,b,c}.sh`
+(22/13/15); C per-file passes sum to 36 in the cached
+`~/.cache/opencode-rust/upstream-c.json`. `machine-link` remains
+NOT-RUN: the r41 probe (`docs/r41-machine-link.md`, ungated shim-only
+10 pass / 15 fail) is bun-shim evidence, not a runner exit. Master-table
+rows for `browser-tunnel`, `flag-channel`, `persistent-pty*`, `process`
+and `pty-socket*` updated to this state below; all other rows and the
+dated Round-18/19/21-22 sections are unchanged records.
+
 ## Round-8 totals (headline)
 
 | Run / surface | Pass | Fail | Denominator | Fully-pass files | Note |
@@ -60,7 +86,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `artifact.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_experimental.rs` (ignored-only) | PASS · ignored-only port |
 | `auth.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
 | `automation.test.ts` | A | 0 pass / 3 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
-| `browser-tunnel.test.ts` | C (+WS/SSE) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
+| `browser-tunnel.test.ts` | C (+WS/SSE) | 2 pass / 0 fail — PASS (upstream-a gated r42) | `official_pty.rs` (active ticket-gate legs) + `official_experimental.rs` (active refused-without-plugin) | PASS (gated; shim + Rust RPC/gateway) |
 | `client-mcp.test.ts` | C (+WS) | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
 | `codemode-api.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_mcp.rs` (ignored-only) | PASS · ignored-only port |
 | `config.test.ts` | A | 2 pass / 7 fail — FAIL (r4 latest; r3 was 0/9) | `official_config.rs` (active) | FAIL |
@@ -70,7 +96,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `event-feed.test.ts` | C | Not run | `official_events.rs` (active + ignored) | Not run |
 | `fetch-option.test.ts` | C | Not run | `official_pty.rs` (context only, no case ported) | Not run · no case ported |
 | `fetch.test.ts` | C | 5 pass / 9 fail — FAIL (B-run r7-end; supersedes r4 spot-check 3/11) | `official_pty.rs` (ignored-only; PTY ticket checks) | FAIL (partial) |
-| `flag-channel.test.ts` | C | Not run | — none | Not run · no Rust port |
+| `flag-channel.test.ts` | C | Not run | `official_config.rs` (active Rust-native port: `flag_channel_endpoint_defaults_*`, `flag_channel_media_blob_*`) + `official_events.rs` (active media-flag leg) | Not run · active port (r36 class (c)) |
 | `flag.test.ts` | C | 4 pass / 1 fail — FAIL (B-run r7-end) | `official_config.rs` (active, shape only) | FAIL |
 | `fs.test.ts` | C | 1 pass / 4 fail — FAIL (B-run r7-end) | `official_config.rs` (active + ignored) | FAIL |
 | `generate.test.ts` | C | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_events.rs` (active error-shapes + ignored) | FAIL |
@@ -89,12 +115,12 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `options.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `permission-duplicate-id.test.ts` | A | 1 pass / 0 fail — PASS (r3) | `official_security.rs` (active) | PASS |
 | `permission-saved.test.ts` | A | 1 pass / 0 fail — PASS (r3) | `official_security.rs` (active) | PASS |
-| `persistent-pty-handoff.test.ts` | C | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
-| `persistent-pty.test.ts` | C (+WS) | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
-| `process.test.ts` | C (+WS/SSE) | Not run | `official_pty.rs` (context only, no case ported) | Not run · no case ported |
+| `persistent-pty-handoff.test.ts` | C | Not run | `official_pty.rs` (active handoff mirrors) | Not run · active mirrors |
+| `persistent-pty.test.ts` | C (+WS) | 7 pass / 0 fail — PASS (upstream-a gated r26) | `official_pty.rs` (active) | PASS (gated) |
+| `process.test.ts` | C (+WS/SSE) | 4 pass / 0 fail — PASS (upstream-a gated; joined r41, gated evidence r33 — T2/T4 Rust-served, T1/T3 vacuous TS-boot) | `official_security.rs` (active raw-target-guard legs; `official_pty.rs` header context only for this file) | PASS (gated, 2 legs vacuous) |
 | `provider.test.ts` | C | 1 pass / 0 fail — PASS (C-run r21) | `official_providers.rs` (active shapes; plugin pending via shim) | PASS |
-| `pty-socket.property.test.ts` | C | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
-| `pty-socket.test.ts` | C | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
+| `pty-socket.property.test.ts` | C | Not run | `official_pty.rs` (active property leg) + `official_pty_socket.rs` (active, in 12-test suite) | Not run · active mirrors |
+| `pty-socket.test.ts` | C | Not run | `official_pty.rs` (active wire legs) + `official_pty_socket.rs` (active, in 12-test suite) | Not run · active mirrors |
 | `pty-transport.test.ts` | B | 2 pass / 0 fail — PASS (B-run r7-end) | `official_pty.rs` (ignored-only) | PASS · ignored-only port |
 | `push-routes.test.ts` | A | 2 pass / 0 fail — PASS (r3) | `official_experimental.rs` (active stub + ignored) | PASS |
 | `remote-access.test.ts` | C | 3 pass / 0 fail — PASS (C-run r19) | `official_security.rs` (active pair-policy test) | PASS · Rust-served HTTP + upstream process leg |
@@ -126,7 +152,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `workerd-machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `workerd.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `worktree.test.ts` | C | 6 pass / 0 fail — PASS (C-run r19) | `official_pty.rs` (active) | PASS |
-| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r19): 44 pass / 0 fail (44 tests, 19 files); B (r19): 42 pass / 0 fail (42 tests, 13 files); C (r23): 25 pass / 0 fail (25 tests, 11 files); routes 212/212 registered** | **66 files with a ported case; +2 context-only (`fetch-option`, `process`); 1 none (`flag-channel`)** | **A fully-pass 19/19; B fully-pass 13/13; C fully-pass 11/11 (`artifact`, `codemode-api`, `job`, `provider`, `remote-access`, `rpc-handler-errors`, `session-shell`, `vcs`, `video-generate`, `voice`, `worktree`)** |
+| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r42): 57 pass / 0 fail (57 tests, 22 files); B: 42 pass / 0 fail (42 tests, 13 files); C: 36 pass / 0 fail (36 tests, 15 files); routes 212/212 registered** | Port tally superseded — see Round-42 summary above (`flag-channel` and `process` now have active ports; full recount not redone this round) | **A fully-pass 22/22; B fully-pass 13/13; C fully-pass 15/15 (upstream-c FILES)** |
 
 ## Totals reconciliation (evidence vs brief)
 
@@ -181,6 +207,9 @@ the Real column and Total row from it — do not carry the 27 forward.
   in `tests/official_*.rs` headers/section comments; the only files
   with no case port are `flag-channel` (absent) and `fetch-option` /
   `process` (header states context-only in `official_pty.rs`).
+  (Historical at Round-8 writing: `flag-channel` and `process` gained
+  active ports later — see the Round-42 summary and updated master
+  rows above.)
 - Real-result sums checked by re-adding the Round-3 table and the
   Round-4 overrides listed above. No tests were run for this doc.
 - Round-8: B-run per-file pass/fail in the 13 refreshed rows re-summed by
