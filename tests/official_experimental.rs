@@ -1448,34 +1448,22 @@ fn machine_routes_ignored() {
     assert!(!body.contains("\"type\":\"online\""), "machine list must not claim online: {body}");
 }
 
-/// C: replaced workspace driver — `machine-workspace-routes.test.ts:18-51`
-/// (`Environment.makeMemoryDriver` + `WorkspaceDriver.node.replace`
-/// registry with a broken provider) behind machine file read/list.
-/// First failing assertion (verified round 14 vs the existing
-/// binary): reading `<wrk_id>:/workspace/a.txt` must be 200 with
-/// body `hello workspace` (`machine-workspace-routes.test.ts:65-72`,
-/// after `workspaces.create({provider:"disk"})`); the Rust read
-/// now delegates `wrk_…` prefixes to
-/// `machine_workspace::global().resolve` (`machine_resolve` in
-/// `src/routes_misc.rs`), which answers this unregistered id with
-/// 404 `MachineNotFoundError` "No workspace named wrk_test123".
-/// `WorkspaceRegistry::create` exists (`src/machine_workspace.rs`)
-/// but has no route or startup caller, no config key seeds it
-/// (verified: `machine.workspaces`/`workspaces` entries in the
-/// served `opencode.json` are ignored, read still 404 even with
-/// the file on disk), and this port body itself neither creates
-/// the workspace nor writes `workspace/a.txt` — upstream creates
-/// it in-process via the injected driver registry, not over
-/// HTTP/config. Seed patch for main: at startup in `src/main.rs`,
-/// seed `machine_workspace::global().create(...)` from a new
-/// `machine.workspaces` config array (`{name|id, directory,
-/// provider?}` — the exact `create` body shape; relative
-/// directories resolved against the served directory), and have
-/// this port write that config plus `<directory>/workspace/a.txt`
-/// before reading; seeding alone (no file) would only downgrade
-/// the failure to 404 `FileNotFoundError`. The memory/broken
-/// injected-driver cases (`WorkspaceDriver.node.replace`) remain
-/// class C regardless.
+/// C-partial (disk provider) + A slice (workspace seed): the upstream
+/// fixture injects a memory `WorkspaceDriver` and creates the workspace
+/// in-process (`machine-workspace-routes.test.ts:18-51,65-72`), then
+/// reads `<wrk_id>:/workspace/a.txt` as `hello workspace`.
+/// This port seeds the disk-provider registry from the served
+/// directory's `machine.workspaces` config (`src/main.rs` startup,
+/// `{name|id, directory, provider?}`; relative directories resolve
+/// against the served directory), writes the file, restarts, and reads
+/// it through the machine file route. The registry is also now exposed
+/// over HTTP (`POST/GET /api/experimental/machine/workspace`,
+/// `GET …/workspace/{name}` — `machine_workspace_*` handlers in
+/// `src/routes_misc.rs`, gated like the other machine routes); the
+/// create-based lifecycle is covered by `machine_workspace_crud`
+/// below. The memory/broken injected-driver cases
+/// (`WorkspaceDriver.node.replace`, 503 `ServiceUnavailableError` on
+/// connect failure) remain class C.
 #[test]
 fn machine_workspace_routes_active() {
     let mut server = start_server();
@@ -1499,9 +1487,89 @@ fn machine_workspace_routes_active() {
     assert_eq!(
         status, 200,
         "workspace file read must be 200 (machine-workspace-routes.test.ts:65-72), \
-         got {status} with body {body} (unregistered workspace, machine_workspace registry empty)"
+         got {status} with body {body} (workspace seed missing, registry empty)"
     );
     assert_eq!(body, "hello workspace", "workspace file contents");
+}
+
+/// A slice — workspace management routes over the disk registry:
+/// create (`POST /api/experimental/machine/workspace`), then the
+/// created `wrk_…` id resolves through the machine file read, lists,
+/// gets by id, and 404s for an unknown id; create errors (duplicate
+/// id, invalid name) and the `experimental.machines` gate are pinned
+/// too. Upstream exercises the same registry in-process through
+/// `Workspace.Service` (`machine-workspace-routes.test.ts:60-72`);
+/// this route surface is the Rust shim's local disk-provider equivalent.
+#[test]
+fn machine_workspace_crud() {
+    let server = start_server();
+    let root = server.directory.join("wsroot");
+    std::fs::create_dir_all(&root).expect("workspace root");
+    std::fs::write(root.join("a.txt"), "crud workspace").expect("workspace file");
+    let root_str = root.display().to_string();
+
+    // Create; the reply carries the info record under `data`.
+    let create_body = format!("{{\"name\":\"wrk_crud123\",\"directory\":\"{root_str}\",\"provider\":\"disk\"}}");
+    let (status, body) = http_request("POST", server.port, "/api/experimental/machine/workspace", Some(&create_body));
+    assert_eq!(status, 200, "workspace create body: {body}");
+    assert_contains(&body, "\"data\":{", "workspace create data envelope");
+    assert_contains(&body, "\"id\":\"wrk_crud123\"", "workspace create id");
+    assert_contains(&body, &format!("\"directory\":\"{root_str}\""), "workspace create directory");
+
+    // Duplicate id and an invalid (non-`wrk_`) name are rejected.
+    let (status, body) = http_request("POST", server.port, "/api/experimental/machine/workspace", Some(&create_body));
+    assert_eq!(status, 409, "workspace duplicate create body: {body}");
+    assert_contains(&body, "\"ConflictError\"", "workspace duplicate create tag");
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        "/api/experimental/machine/workspace",
+        Some(&format!("{{\"name\":\"nope\",\"directory\":\"{root_str}\"}}")),
+    );
+    assert_eq!(status, 400, "workspace invalid name body: {body}");
+    assert_contains(&body, "\"InvalidRequestError\"", "workspace invalid name tag");
+
+    // The registered id resolves through the machine file read route.
+    let (status, body) = http_request(
+        "GET",
+        server.port,
+        "/api/experimental/machine/file/read?path=wrk_crud123:/a.txt",
+        None,
+    );
+    assert_eq!(status, 200, "workspace file read body: {body}");
+    assert_eq!(body, "crud workspace", "workspace file contents");
+
+    // List contains the id; get by id returns its info.
+    let (status, body) = http_request("GET", server.port, "/api/experimental/machine/workspace", None);
+    assert_eq!(status, 200, "workspace list body: {body}");
+    assert_contains(&body, "\"data\":[", "workspace list data envelope");
+    assert_contains(&body, "\"id\":\"wrk_crud123\"", "workspace list contains created id");
+    let (status, body) = http_request("GET", server.port, "/api/experimental/machine/workspace/wrk_crud123", None);
+    assert_eq!(status, 200, "workspace get body: {body}");
+    assert_contains(&body, "\"id\":\"wrk_crud123\"", "workspace get id");
+    assert_contains(&body, &format!("\"directory\":\"{root_str}\""), "workspace get directory");
+
+    // Unknown id is the upstream workspace 404.
+    let (status, body) = http_request("GET", server.port, "/api/experimental/machine/workspace/wrk_missing", None);
+    assert_eq!(status, 404, "workspace get unknown body: {body}");
+    assert_contains(&body, "\"MachineNotFoundError\"", "workspace get unknown tag");
+
+    // Disabling experimental.machines gates all three routes.
+    write_dir_config(&server, "{\"experimental\":{\"machines\":false}}");
+    for (label, method, path, payload) in [
+        ("list", "GET", "/api/experimental/machine/workspace", None),
+        (
+            "create",
+            "POST",
+            "/api/experimental/machine/workspace",
+            Some(format!("{{\"name\":\"wrk_gated\",\"directory\":\"{root_str}\"}}")),
+        ),
+        ("get", "GET", "/api/experimental/machine/workspace/wrk_crud123", None),
+    ] {
+        let (status, body) = http_request(method, server.port, path, payload.as_deref());
+        assert_eq!(status, 403, "workspace {label} gated body: {body}");
+        assert_contains(&body, "\"ForbiddenError\"", "workspace gated tag");
+    }
 }
 
 /// C-partial, ported black-box: `options.test.ts:1-42` is a direct

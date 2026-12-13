@@ -9,19 +9,29 @@ use std::time::Duration;
 
 const MAX_OUTPUT_BYTES: usize = 100_000;
 const MAX_GREP_LINES: usize = 200;
-const MAX_GLOB_RESULTS: usize = 200;
-/// Upstream shell tool timeout is milliseconds (default 2 minutes);
-/// `0` means no deadline.
+/// Upstream `FileSystem.DEFAULT_SEARCH_LIMIT` for `glob`.
+const MAX_GLOB_RESULTS: usize = 100;
+/// Upstream shell tool timeout is milliseconds (default 2 minutes); a
+/// direct foreground `0` falls back to the default.
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
-const DEFAULT_WEBFETCH_TIMEOUT_MS: u64 = 30_000;
+/// Upstream `webfetch` timeouts are seconds (default 30, max 120).
+const DEFAULT_WEBFETCH_TIMEOUT_SECS: u64 = 30;
+const MAX_WEBFETCH_TIMEOUT_SECS: u64 = 120;
+/// Upstream `ReadToolFileSystem.MAX_READ_BYTES`, `TAIL_LINES`, and
+/// `EXCERPT_CHARS`.
+const MAX_READ_BYTES: usize = 50 * 1024;
+const TAIL_LINES: usize = 100;
+const EXCERPT_CHARS: usize = 2_000;
 const DEFAULT_READ_LIMIT: usize = 2_000;
+/// Upstream `webfetch.MAX_RESPONSE_BYTES` / `MAX_MARKDOWN_BYTES`.
+const MAX_WEBFETCH_BYTES: usize = 5 * 1024 * 1024;
 
 pub fn tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "read".into(),
-            description: "Read a file".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"filePath":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["filePath"]}),
+            description: "Read the contents of a file or directory. Supports text files, images, and PDFs. Each text line is prefixed by its 1-based line number as `<line>: <content>`. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"filePath":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["filePath"]}),
         },
         ToolDef {
             name: "write".into(),
@@ -40,13 +50,13 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "grep".into(),
-            description: "Search file contents by regex".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}),
+            description: "Search file contents using ripgrep's regular expression syntax or literal text matching. Narrow searches with `path` or `include`. Returns matching file paths, line numbers, and line previews.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"},"literal":{"type":"boolean"},"caseSensitive":{"type":"boolean"},"limit":{"type":"integer"}},"required":["pattern"]}),
         },
         ToolDef {
             name: "glob".into(),
-            description: "Find files by glob pattern".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}),
+            description: "Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\").".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"hidden":{"type":"boolean"},"limit":{"type":"integer"}},"required":["pattern"]}),
         },
         ToolDef {
             name: "list".into(),
@@ -55,8 +65,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "webfetch".into(),
-            description: "Fetch content from a URL and extract readable text. Use this tool to retrieve web pages; format can be markdown (default), text, or raw html.".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"url":{"type":"string"},"format":{"type":"string","enum":["markdown","text","html"],"default":"markdown"},"timeout":{"type":"integer"}},"required":["url"]}),
+            description: "Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default. Use a more targeted tool when one is available. This tool is read-only.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"url":{"type":"string"},"format":{"type":"string","enum":["markdown","text","html"],"default":"markdown"},"timeout":{"type":"integer","description":"Optional timeout in seconds (default 30, maximum 120)","minimum":1,"maximum":120}},"required":["url"]}),
         },
         ToolDef {
             name: "websearch".into(),
@@ -636,6 +646,27 @@ fn cap_bytes(s: &str, max: usize) -> String {
     format!("{}\n(truncated)", &s[..end])
 }
 
+/// Truncate at `max` bytes on a char boundary without a marker, matching
+/// upstream `webfetch` conversion caps.
+fn cap_bytes_plain(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn human_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
 fn cap_lines(text: &str, max: usize) -> String {
     text.lines().take(max).collect::<Vec<_>>().join("\n")
 }
@@ -645,9 +676,14 @@ fn is_excluded_dir(name: &str) -> bool {
     matches!(name, "target" | ".git" | "node_modules")
 }
 
-/// Sorted recursive walk, skipping excluded dirs. Callback returns false to stop.
-/// Returns false if the walk was stopped early.
-fn walk(dir: &Path, f: &mut impl FnMut(&Path) -> bool) -> bool {
+fn is_hidden_name(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+/// Sorted recursive walk, skipping excluded dirs and (when `skip_hidden`)
+/// hidden entries. Callback returns false to stop. Returns false if the
+/// walk was stopped early.
+fn walk(dir: &Path, skip_hidden: bool, f: &mut impl FnMut(&Path) -> bool) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return true;
     };
@@ -655,12 +691,17 @@ fn walk(dir: &Path, f: &mut impl FnMut(&Path) -> bool) -> bool {
     entries.sort_by(|a, b| a.path().cmp(&b.path()));
     for entry in entries {
         let p = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if skip_hidden && is_hidden_name(&name) {
+            continue;
+        }
         if p.is_dir() {
-            let excluded = p.file_name().and_then(|n| n.to_str()).map(is_excluded_dir).unwrap_or(false);
+            let excluded = is_excluded_dir(&name);
             if excluded {
                 continue;
             }
-            if !walk(&p, f) {
+            if !walk(&p, skip_hidden, f) {
                 return false;
             }
         } else if !f(&p) {
@@ -723,15 +764,22 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
     if cmd.trim().is_empty() {
         return "Error: command is required".to_string();
     }
-    let mut child = match Command::new("bash")
+    let mut command = Command::new("bash");
+    command
         .arg("-c")
         .arg(cmd)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-    {
+        // Upstream shell plugin exports these for tool commands
+        // (`plugin/shell.ts:568-571`); `AI_AGENT` keeps an existing value.
+        .env("AGENT", "1")
+        .env("OPENCODE", "1");
+    if std::env::var_os("AI_AGENT").is_none() {
+        command.env("AI_AGENT", "opencode");
+    }
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => return format!("Error: {e}"),
     };
@@ -760,7 +808,9 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
         let _ = tx.send(result);
     });
 
-    // `timeout_ms == 0` means wait until the command exits (upstream semantics).
+    // `timeout_ms == 0` means wait until the command exits at this
+    // layer; `execute` maps a direct foreground `0` to the default
+    // timeout before calling, matching upstream (`plugin/shell.ts:498`).
     let outcome = if timeout_ms == 0 {
         match rx.recv() {
             Ok(v) => Ok(v),
@@ -923,31 +973,61 @@ fn glob_matches(pattern: &str, path: &Path, root: &Path) -> bool {
     glob_match(pat, file_name)
 }
 
-fn grep_fallback(root: &Path, pat: &str) -> String {
+fn grep_fallback(root: &Path, pat: &str, include: Option<&str>, case_sensitive: bool, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let needle = if case_sensitive { pat.to_string() } else { pat.to_lowercase() };
     let mut out = Vec::new();
-    let _ = walk(root, &mut |p| {
+    let include_root = if root.is_file() { root.parent().unwrap_or(root) } else { root };
+    let mut scan = |p: &Path| {
+        if let Some(include) = include
+            && !glob_matches(include, p, include_root)
+        {
+            return true;
+        }
         // `read_to_string` rejects most binary files; the NUL check covers
         // the rest (NUL is valid UTF-8 but marks binary content).
         if let Ok(contents) = std::fs::read_to_string(p) {
             if !contents.contains('\0') {
                 for (i, line) in contents.lines().enumerate() {
-                    if line.contains(pat) {
+                    let haystack = if case_sensitive { line.to_string() } else { line.to_lowercase() };
+                    if haystack.contains(&needle) {
                         out.push(format!("{}:{}:{}", p.display(), i + 1, line));
-                        if out.len() >= MAX_GREP_LINES {
+                        if out.len() >= limit {
                             return false;
                         }
                     }
                 }
             }
         }
-        out.len() < MAX_GREP_LINES
-    });
+        true
+    };
+    if root.is_file() {
+        scan(root);
+    } else {
+        let _ = walk(root, true, &mut scan);
+    }
     out.join("\n")
 }
 
-/// Integer-or-float millisecond timeout argument (truncated toward zero),
-/// mirroring the `bash` tool's tolerance for fractional JSON numbers.
-fn timeout_ms_arg(args: &Value, key: &str) -> Option<u64> {
+fn format_grep_output(raw: &str, limit: usize) -> String {
+    let total = raw.lines().filter(|line| !line.trim().is_empty()).count();
+    if total == 0 {
+        return "No matches found".to_string();
+    }
+    let mut text = cap_lines(raw, limit);
+    if total > limit {
+        text.push_str(&format!(
+            "\n\n(Results are truncated: showing first {limit} results. Consider using a more specific path or pattern.)"
+        ));
+    }
+    text
+}
+
+/// Integer-or-float timeout argument (truncated toward zero), tolerating
+/// fractional JSON numbers for `bash` milliseconds and `webfetch` seconds.
+fn timeout_number_arg(args: &Value, key: &str) -> Option<u64> {
     u64_arg(args, key).or_else(|| {
         args.get(key)
             .and_then(|v| v.as_f64())
@@ -1118,13 +1198,13 @@ fn strip_html(input: &str) -> String {
 //   `ByteRange`); those callers can reuse `parse_range_header` /
 //   [`resolve_range_header`] here instead of duplicating the grammar.
 // * `webfetch` tool: `run_webfetch` below uses `content_type_kind` /
-//   [`unsupported_content_type_error`] via `convert_webfetch_body`.
+//   [`webfetch_content_type_error`] via `convert_webfetch_body`.
 //   `text/html` is deliberately NOT rejected there: `format=text` /
 //   `markdown` strip it and `format=html` returns it raw (existing
-//   behaviour/tests). Only `Binary` kinds get the typed
-//   `UnsupportedContentType: …` error. `Html` rejection belongs to
-//   callers that cannot render markup (e.g. a media route), which can
-//   match on `ContentKind::Html` themselves.
+//   behaviour/tests). Only `Binary` kinds are rejected, with upstream's
+//   `Unsupported fetched image/file content type: …` wording. `Html`
+//   rejection belongs to callers that cannot render markup (e.g. a media
+//   route), which can match on `ContentKind::Html` themselves.
 
 /// Coarse classification of a response media type. Parameters
 /// (`; charset=…`) and case are ignored; see [`content_type_kind`].
@@ -1173,6 +1253,7 @@ pub fn content_type_kind(ct: &str) -> ContentKind {
 /// (`<missing>` when no media type is present), else `None`. In
 /// particular `text/html` yields `None` here — see the module note
 /// above on why `webfetch` must not reject it.
+#[allow(dead_code)]
 pub fn unsupported_content_type_error(ct: &str) -> Option<String> {
     if content_type_kind(ct) == ContentKind::Binary {
         let media = ct.split(';').next().unwrap_or("").trim();
@@ -1289,8 +1370,23 @@ fn split_webfetch_content_type(raw: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Convert a fetched body for `webfetch`, or return the typed
-/// `UnsupportedContentType: …` error for non-textual media types.
+/// `webfetch` media-type error, using upstream's model-facing strings
+/// (`plugin/webfetch.ts:169-173`): images (except SVG, which is textual)
+/// are called out separately from other non-text files.
+fn webfetch_content_type_error(ct: &str) -> Option<String> {
+    let media = media_type_of(ct);
+    let shown = if media.is_empty() { "<missing>" } else { media.as_str() };
+    if media.starts_with("image/") && media != "image/svg+xml" && media != "image/vnd.fastbidsheet" {
+        return Some(format!("Unsupported fetched image content type: {shown}"));
+    }
+    if content_type_kind(ct) == ContentKind::Binary {
+        return Some(format!("Unsupported fetched file content type: {shown}"));
+    }
+    None
+}
+
+/// Convert a fetched body for `webfetch`, or return the typed error for
+/// non-textual media types.
 /// With a present `Content-Type`: `Html` is stripped unless
 /// `format == "html"` (raw), `Text`/`Json` pass through untouched
 /// (no tag/entity stripping of non-HTML), `Binary` is rejected.
@@ -1300,7 +1396,7 @@ fn convert_webfetch_body(body: &str, format: &str, content_type: &str) -> Result
     if content_type.trim().is_empty() {
         return Ok(if format == "html" { body.to_string() } else { strip_html(body) });
     }
-    if let Some(err) = unsupported_content_type_error(content_type) {
+    if let Some(err) = webfetch_content_type_error(content_type) {
         return Err(err);
     }
     Ok(match content_type_kind(content_type) {
@@ -1312,15 +1408,25 @@ fn convert_webfetch_body(body: &str, format: &str, content_type: &str) -> Result
             }
         }
         ContentKind::Text | ContentKind::Json => body.to_string(),
-        ContentKind::Binary => unreachable!("rejected by unsupported_content_type_error above"),
+        ContentKind::Binary => unreachable!("rejected by webfetch_content_type_error above"),
     })
 }
 
-fn run_webfetch(url: &str, format: &str, timeout_ms: u64) -> String {
-    // `timeout` is milliseconds upstream; curl's `--max-time` is seconds
-    // (fractional values accepted). A timeout of 0 falls back to the default.
-    let effective_ms = if timeout_ms == 0 { DEFAULT_WEBFETCH_TIMEOUT_MS } else { timeout_ms };
-    let secs = format!("{}", effective_ms as f64 / 1000.0);
+fn webfetch_accept(format: &str) -> &'static str {
+    match format {
+        "markdown" => "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1",
+        "text" => "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1",
+        _ => "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1",
+    }
+}
+
+fn run_webfetch(url: &str, format: &str, timeout_secs: u64) -> String {
+    // Upstream `webfetch` timeout is seconds (`plugin/webfetch.ts:15-16,22`).
+    let effective_secs = if timeout_secs == 0 {
+        DEFAULT_WEBFETCH_TIMEOUT_SECS
+    } else {
+        timeout_secs.min(MAX_WEBFETCH_TIMEOUT_SECS)
+    };
     // `-w` appends the final response's Content-Type behind a
     // sentinel marker (see `split_webfetch_content_type`); curl
     // reports the last redirect's type.
@@ -1328,7 +1434,15 @@ fn run_webfetch(url: &str, format: &str, timeout_ms: u64) -> String {
     let output = Command::new("curl")
         .arg("-fsSL")
         .arg("--max-time")
-        .arg(&secs)
+        .arg(effective_secs.to_string())
+        .arg("--max-filesize")
+        .arg(MAX_WEBFETCH_BYTES.to_string())
+        .arg("-A")
+        .arg("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OpenCode-User/1.0; +https://opencode.ai")
+        .arg("-H")
+        .arg(format!("Accept: {}", webfetch_accept(format)))
+        .arg("-H")
+        .arg("Accept-Language: en-US,en;q=0.9")
         .arg("-w")
         .arg(&trailer)
         .arg(url)
@@ -1341,19 +1455,29 @@ fn run_webfetch(url: &str, format: &str, timeout_ms: u64) -> String {
         Ok(o) if o.status.success() => {
             let raw = lossy(&o.stdout);
             let (body, content_type) = split_webfetch_content_type(&raw);
-            // Binary media (pdf, images, …) is rejected with the typed
-            // `UnsupportedContentType: …` string instead of lossy
-            // tag-stripping token soup; html/text/json are accepted.
+            // Upstream caps the fetched body at MAX_RESPONSE_BYTES
+            // (html-markdown.ts:50) and rejects binary media before
+            // conversion; `text/html` is accepted for every format.
+            if body.len() > MAX_WEBFETCH_BYTES {
+                return format!("Error: Response too large (exceeds {MAX_WEBFETCH_BYTES} byte limit)");
+            }
             match convert_webfetch_body(body, format, content_type.unwrap_or("")) {
-                Ok(converted) => cap_bytes(&converted, MAX_OUTPUT_BYTES),
+                Ok(converted) => cap_bytes_plain(&converted, MAX_WEBFETCH_BYTES),
                 Err(e) => format!("Error: {e}"),
             }
         }
         Ok(o) => {
+            let code = o.status.code().unwrap_or(-1);
+            if code == 63 {
+                return format!("Error: Response too large (exceeds {MAX_WEBFETCH_BYTES} byte limit)");
+            }
+            if code == 28 {
+                return "Error: Request timed out".to_string();
+            }
             let err = lossy(&o.stderr);
             let err = err.trim();
             if err.is_empty() {
-                format!("Error: curl failed with exit code {}", o.status.code().unwrap_or(-1))
+                format!("Error: curl failed with exit code {code}")
             } else {
                 format!("Error: {err}")
             }
@@ -1564,6 +1688,7 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
             // Offset is a signed Int upstream (`read-filesystem.ts:184-185`):
             // 0 behaves as 1, negative counts back from the end of a file,
             // and past-the-end falls back to the file's tail.
+            let offset_given = i64_arg(args, "offset").is_some();
             let requested = i64_arg(args, "offset").unwrap_or(1);
             let path = resolve(cwd, file_path);
             let resource = resource_name(cwd, &path, file_path);
@@ -1595,13 +1720,20 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
                     .take(limit)
                     .map(|(name, is_dir)| if *is_dir { format!("{name}/") } else { name.clone() })
                     .collect();
-                let mut out = selected.join("\n");
+                // Upstream `toModelContent` (read.ts:399-409): a header
+                // naming the entry range, then one entry per line.
+                let mut out = if selected.is_empty() {
+                    format!("Read directory {file_path}, 0 entries")
+                } else {
+                    format!("Read directory {file_path}, entries {start}-{}", start + selected.len() - 1)
+                };
+                for entry in &selected {
+                    out.push('\n');
+                    out.push_str(entry);
+                }
                 if start - 1 + selected.len() < total {
                     let next = start + selected.len();
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    out.push_str(&format!("[Output truncated. Continue reading with offset: {next}]"));
+                    out.push_str(&format!("\n[Output truncated. Continue reading with offset: {next}]"));
                 }
                 return out;
             }
@@ -1635,59 +1767,96 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
                         if requested > 0 && (requested as usize) <= total {
                             start_idx = requested as usize - 1;
                             end_idx = (start_idx + limit).min(total);
-                            consumed = line_ends[end_idx - 1];
                         } else if requested > 0 {
                             // Past the end: the last lines, at most
                             // min(limit, 100) of them (`read-filesystem.ts:
                             // 326`, TAIL_LINES), scanning the whole file.
                             past_end = true;
-                            let tail_count = provided_limit.unwrap_or(100).min(100);
+                            let tail_count = provided_limit.unwrap_or(TAIL_LINES).min(TAIL_LINES);
                             start_idx = total.saturating_sub(tail_count);
                             end_idx = total;
                             consumed = bytes.len();
                         } else if requested < 0 {
-                            let start = (total as i64 + 1 + requested).max(1) as usize;
+                            let start = (total as i64).saturating_add(1).saturating_add(requested).max(1) as usize;
                             start_idx = start - 1;
                             end_idx = (start_idx + limit).min(total);
-                            consumed = line_ends[end_idx - 1];
                         } else {
                             // requested == 0 behaves as 1.
                             start_idx = 0;
                             end_idx = limit.min(total);
-                            consumed = line_ends[end_idx - 1];
                         }
-                    }
-
-                    // NUL at or after `consumed` (past the selected page)
-                    // does not make the read binary; NUL within the
-                    // scanned region does (`read-filesystem.ts:345`).
-                    if bytes.iter().position(|b| *b == 0).is_some_and(|p| p < consumed) {
-                        return format!("Cannot read binary file: {resource}");
+                    } else if requested > 0 && offset_given {
+                        // An empty file reports an explicitly past-end offset.
+                        past_end = true;
                     }
 
                     let mut selected: Vec<&str> = lines[start_idx..end_idx].to_vec();
-                    // Local byte cap: forward pages drop trailing lines,
-                    // past-end tails drop earliest lines so the last
-                    // lines stay visible (upstream trims tails likewise).
+                    // Upstream caps a page at `MAX_READ_BYTES` of content:
+                    // forward pages drop trailing lines, past-end tails
+                    // drop earliest lines so the last lines stay visible.
                     let joined_len = |sel: &[&str]| sel.iter().map(|l| l.len()).sum::<usize>() + sel.len().saturating_sub(1);
                     if past_end {
-                        while selected.len() > 1 && joined_len(&selected) > MAX_OUTPUT_BYTES {
+                        while selected.len() > 1 && joined_len(&selected) > MAX_READ_BYTES {
                             selected.remove(0);
                             start_idx += 1;
                         }
                     } else {
-                        while selected.len() > 1 && joined_len(&selected) > MAX_OUTPUT_BYTES {
+                        while selected.len() > 1 && joined_len(&selected) > MAX_READ_BYTES {
                             selected.pop();
                         }
                     }
                     let end_idx = start_idx + selected.len();
-                    let mut out = cap_bytes(&selected.join("\n"), MAX_OUTPUT_BYTES);
-                    if end_idx < total {
-                        let next = end_idx + 1;
-                        if !out.is_empty() {
-                            out.push('\n');
+                    // Recompute the NUL watermark from the final page:
+                    // lines dropped by the byte cap are not scanned.
+                    if !past_end && end_idx > 0 {
+                        consumed = line_ends[end_idx - 1];
+                    }
+
+                    // NUL within the scanned region rejects the page
+                    // (`read-filesystem.ts:345`).
+                    if bytes.iter().position(|b| *b == 0).is_some_and(|p| p < consumed) {
+                        return format!("Cannot read binary file: {resource}");
+                    }
+
+                    let past_suffix = if past_end {
+                        format!(
+                            " (offset {requested} is past the end; the file has {total} {})",
+                            if total == 1 { "line" } else { "lines" }
+                        )
+                    } else {
+                        String::new()
+                    };
+                    // Upstream `toModelContent` (read.ts:411-437): a header
+                    // with the line range, then `N: content` per line.
+                    // A single line larger than a page is shown as a
+                    // 2,000-character excerpt instead of being truncated
+                    // mid-content.
+                    if selected.len() == 1 && selected[0].len() > MAX_READ_BYTES {
+                        let number = start_idx + 1;
+                        let excerpt: String = selected[0].chars().take(EXCERPT_CHARS).collect();
+                        let mut out = format!(
+                            "Read file {file_path}, line {number}{past_suffix}\n\
+                             {number}: [line {number} is {}; only its first 2,000 characters are shown below]\n\
+                             {excerpt}",
+                            human_bytes(selected[0].len())
+                        );
+                        if number < total {
+                            out.push_str(&format!("\n[Output truncated. Continue reading with offset: {}]", number + 1));
                         }
-                        out.push_str(&format!("[Output truncated. Continue reading with offset: {next}]"));
+                        return out;
+                    }
+                    if selected.is_empty() {
+                        return format!("Read file {file_path}, 0 lines{past_suffix}");
+                    }
+                    let start_line = start_idx + 1;
+                    let end_line = start_idx + selected.len();
+                    let mut out = format!("Read file {file_path}, lines {start_line}-{end_line}{past_suffix}");
+                    for (index, line) in selected.iter().enumerate() {
+                        out.push('\n');
+                        out.push_str(&format!("{}: {line}", start_line + index));
+                    }
+                    if end_idx < total {
+                        out.push_str(&format!("\n[Output truncated. Continue reading with offset: {}]", end_idx + 1));
                     }
                     out
                 }
@@ -1870,15 +2039,11 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
                 Ok(p) => p,
                 Err(e) => return e,
             };
-            // Timeout is milliseconds upstream (0 = no deadline); tolerate a
-            // fractional JSON number by truncating toward zero.
-            let timeout_ms = u64_arg(args, "timeout")
-                .or_else(|| {
-                    args.get("timeout")
-                        .and_then(|v| v.as_f64())
-                        .filter(|f| f.is_finite() && *f >= 0.0)
-                        .map(|f| f as u64)
-                })
+            // Timeout is milliseconds upstream; tolerate a fractional JSON
+            // number by truncating toward zero. A direct foreground `0`
+            // falls back to the default (`plugin/shell.ts:498`).
+            let timeout_ms = timeout_number_arg(args, "timeout")
+                .filter(|ms| *ms > 0)
                 .unwrap_or(DEFAULT_BASH_TIMEOUT_MS);
             run_bash(&cmd, &effective_cwd, timeout_ms)
         }
@@ -1905,44 +2070,102 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
             let Some(pat) = non_empty_str_arg(args, "pattern") else {
                 return "Error: pattern is required".to_string();
             };
-            let root = resolve(cwd, non_empty_str_arg(args, "path").unwrap_or("."));
+            let given_root = non_empty_str_arg(args, "path").unwrap_or(".");
+            let root = resolve(cwd, given_root);
+            if !root.exists() {
+                return format!("Search path does not exist: {given_root}");
+            }
+            if !root.is_dir() {
+                return format!("Search path is not a directory: {given_root}");
+            }
+            let hidden = bool_arg(args, "hidden");
+            let limit = usize_arg(args, "limit").unwrap_or(MAX_GLOB_RESULTS);
+            if limit == 0 {
+                return "No files found".to_string();
+            }
             let mut out = Vec::new();
-            let _ = walk(&root, &mut |p| {
+            let mut truncated = false;
+            let _ = walk(&root, !hidden, &mut |p| {
                 if glob_matches(pat, p, &root) {
-                    out.push(p.display().to_string());
+                    if out.len() < limit {
+                        out.push(p.display().to_string());
+                    } else {
+                        truncated = true;
+                        return false;
+                    }
                 }
-                out.len() < MAX_GLOB_RESULTS
+                true
             });
             out.sort();
             out.dedup();
-            out.join("\n")
+            if out.is_empty() {
+                return "No files found".to_string();
+            }
+            let mut text = out.join("\n");
+            if truncated {
+                text.push_str(&format!(
+                    "\n\n(Results are truncated: showing first {} results. Consider using a more specific path or pattern.)",
+                    out.len()
+                ));
+            }
+            text
         }
         "grep" => {
             let Some(pat) = non_empty_str_arg(args, "pattern") else {
                 return "Error: pattern is required".to_string();
             };
             let root = resolve(cwd, non_empty_str_arg(args, "path").unwrap_or("."));
+            if !root.exists() {
+                return format!("Search path does not exist: {}", non_empty_str_arg(args, "path").unwrap_or("."));
+            }
+            let include = non_empty_str_arg(args, "include");
+            let literal = bool_arg(args, "literal");
+            let case_sensitive = args.get("caseSensitive").and_then(|v| v.as_bool()).unwrap_or(true);
+            let limit = usize_arg(args, "limit").unwrap_or(100);
+            if limit == 0 {
+                return "No matches found".to_string();
+            }
             // Delegate to rg when available (fast, low mem, regex, skips
             // binary files by default); std walk fallback is literal-match.
-            let rg = Command::new("rg")
-                .args([
-                    "--line-number",
-                    "--max-count",
-                    "100",
-                    "--glob",
-                    "!**/target/**",
-                    "--glob",
-                    "!**/.git/**",
-                    "--glob",
-                    "!**/node_modules/**",
-                    "--",
-                ])
-                .arg(pat)
-                .arg(&root)
-                .output();
+            let mut rg = Command::new("rg");
+            rg.args([
+                "--line-number",
+                "--max-count",
+                &limit.to_string(),
+                "--glob",
+                "!**/target/**",
+                "--glob",
+                "!**/.git/**",
+                "--glob",
+                "!**/node_modules/**",
+            ]);
+            if let Some(include) = include {
+                rg.arg("--glob").arg(include);
+            }
+            if literal {
+                rg.arg("--fixed-strings");
+            }
+            if !case_sensitive {
+                rg.arg("--ignore-case");
+            }
+            rg.arg("--").arg(pat).arg(&root);
+            let rg = rg.output();
             match rg {
-                Ok(o) => cap_lines(&lossy(&o.stdout), MAX_GREP_LINES),
-                Err(_) => grep_fallback(&root, pat),
+                Ok(o) => {
+                    let raw = lossy(&o.stdout);
+                    if raw.trim().is_empty() {
+                        let err = lossy(&o.stderr);
+                        if !err.trim().is_empty() && !o.status.success() {
+                            return format!("Error: {}", err.trim());
+                        }
+                        return "No matches found".to_string();
+                    }
+                    format_grep_output(&raw, limit.min(MAX_GREP_LINES))
+                }
+                Err(_) => {
+                    let raw = grep_fallback(&root, pat, include, case_sensitive, limit.min(MAX_GREP_LINES));
+                    format_grep_output(&raw, limit.min(MAX_GREP_LINES))
+                }
             }
         }
         "webfetch" => {
@@ -1964,8 +2187,11 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
             if !matches!(format_owned.as_str(), "markdown" | "text" | "html") {
                 return format!("Error: invalid format '{format_owned}' (expected markdown, text, or html)");
             }
-            let timeout_ms = timeout_ms_arg(args, "timeout").unwrap_or(DEFAULT_WEBFETCH_TIMEOUT_MS);
-            run_webfetch(url, &format_owned, timeout_ms)
+            let timeout_secs = timeout_number_arg(args, "timeout").unwrap_or(DEFAULT_WEBFETCH_TIMEOUT_SECS);
+            if timeout_secs == 0 || timeout_secs > MAX_WEBFETCH_TIMEOUT_SECS {
+                return format!("Error: timeout must be between 1 and {MAX_WEBFETCH_TIMEOUT_SECS} seconds");
+            }
+            run_webfetch(url, &format_owned, timeout_secs)
         }
         "websearch" => {
             let Some(query_raw) = non_empty_str_arg(args, "query") else {
@@ -2276,10 +2502,13 @@ mod tests {
         let out = execute("write", &json!({"filePath": "a.txt", "content": "line1\nline2\nline3\n"}), &dir);
         assert_eq!(out, "Created file successfully: a.txt");
 
-        assert_eq!(execute("read", &json!({"filePath": "a.txt"}), &dir), "line1\nline2\nline3");
+        assert_eq!(
+            execute("read", &json!({"filePath": "a.txt"}), &dir),
+            "Read file a.txt, lines 1-3\n1: line1\n2: line2\n3: line3"
+        );
         assert_eq!(
             execute("read", &json!({"filePath": "a.txt", "offset": 2, "limit": 1}), &dir),
-            "line2\n[Output truncated. Continue reading with offset: 3]"
+            "Read file a.txt, lines 2-2\n2: line2\n[Output truncated. Continue reading with offset: 3]"
         );
         assert!(
             execute("read", &json!({}), &dir).contains("filePath is required"),
@@ -2305,33 +2534,41 @@ mod tests {
         // Offset 0 behaves as 1.
         assert_eq!(
             execute("read", &json!({"filePath": "lines.txt", "offset": 0, "limit": 1}), &dir),
-            "one\n[Output truncated. Continue reading with offset: 2]"
+            "Read file lines.txt, lines 1-1\n1: one\n[Output truncated. Continue reading with offset: 2]"
         );
         // Negative offset counts back from the end.
-        assert_eq!(execute("read", &json!({"filePath": "lines.txt", "offset": -2}), &dir), "four\nfive");
+        assert_eq!(
+            execute("read", &json!({"filePath": "lines.txt", "offset": -2}), &dir),
+            "Read file lines.txt, lines 4-5\n4: four\n5: five"
+        );
         assert_eq!(
             execute("read", &json!({"filePath": "lines.txt", "offset": -50}), &dir),
-            "one\ntwo\nthree\nfour\nfive"
+            "Read file lines.txt, lines 1-5\n1: one\n2: two\n3: three\n4: four\n5: five"
+        );
+        // Extreme negative offsets saturate instead of overflowing.
+        assert_eq!(
+            execute("read", &json!({"filePath": "lines.txt", "offset": i64::MIN, "limit": 1}), &dir),
+            "Read file lines.txt, lines 1-1\n1: one\n[Output truncated. Continue reading with offset: 2]"
         );
         assert_eq!(
             execute("read", &json!({"filePath": "lines.txt", "offset": -4, "limit": 2}), &dir),
-            "two\nthree\n[Output truncated. Continue reading with offset: 4]"
+            "Read file lines.txt, lines 2-3\n2: two\n3: three\n[Output truncated. Continue reading with offset: 4]"
         );
         // Past-the-end offset returns the last `limit` lines.
         assert_eq!(
             execute("read", &json!({"filePath": "lines.txt", "offset": 9, "limit": 2}), &dir),
-            "four\nfive"
+            "Read file lines.txt, lines 4-5 (offset 9 is past the end; the file has 5 lines)\n4: four\n5: five"
         );
         // `path` is accepted as an alias for `filePath`.
         assert_eq!(
             execute("read", &json!({"path": "lines.txt", "offset": 2, "limit": 1}), &dir),
-            "two\n[Output truncated. Continue reading with offset: 3]"
+            "Read file lines.txt, lines 2-2\n2: two\n[Output truncated. Continue reading with offset: 3]"
         );
         // A selected trailing blank line is preserved before continuation.
         write_fixture(&dir, "blank.txt", "alpha\n\nomega\n");
         assert_eq!(
             execute("read", &json!({"filePath": "blank.txt", "limit": 2}), &dir),
-            "alpha\n\n[Output truncated. Continue reading with offset: 3]"
+            "Read file blank.txt, lines 1-2\n1: alpha\n2: \n[Output truncated. Continue reading with offset: 3]"
         );
         // Default page is capped at 2000 lines with a continuation marker.
         let big: Vec<String> = (1..=2001).map(|n| n.to_string()).collect();
@@ -2341,7 +2578,8 @@ mod tests {
             page.ends_with("[Output truncated. Continue reading with offset: 2001]"),
             "{page:.80}…"
         );
-        assert!(page.contains("\n2000"), "line 2000 must be in the first page");
+        assert!(page.starts_with("Read file big.txt, lines 1-2000\n"), "{page:.80}…");
+        assert!(page.contains("\n2000: 2000"), "line 2000 must be in the first page");
         cleanup(&dir);
     }
 
@@ -2359,28 +2597,121 @@ mod tests {
         std::fs::write(dir.join("nul-after.txt"), b"one\n\x00\n").expect("write nul-after");
         assert_eq!(
             execute("read", &json!({"filePath": "nul-after.txt", "limit": 1}), &dir),
-            "one\n[Output truncated. Continue reading with offset: 2]"
+            "Read file nul-after.txt, lines 1-1\n1: one\n[Output truncated. Continue reading with offset: 2]"
         );
         // Malformed UTF-8 decodes lossily; a binary-sounding extension
         // does not matter when the content is plain text.
         std::fs::write(dir.join("malformed.txt"), [0x68u8, 0x69, 0x80]).expect("write malformed");
-        assert_eq!(execute("read", &json!({"filePath": "malformed.txt"}), &dir), "hi\u{FFFD}");
+        assert_eq!(
+            execute("read", &json!({"filePath": "malformed.txt"}), &dir),
+            "Read file malformed.txt, lines 1-1\n1: hi\u{FFFD}"
+        );
         write_fixture(&dir, "notes.docx", "plain text");
-        assert_eq!(execute("read", &json!({"filePath": "notes.docx"}), &dir), "plain text");
+        assert_eq!(
+            execute("read", &json!({"filePath": "notes.docx"}), &dir),
+            "Read file notes.docx, lines 1-1\n1: plain text"
+        );
 
         // Directory reads list entries (directories first), paged, and
         // reject negative offsets with the upstream message.
         write_fixture(&dir, "src/b.txt", "x");
         write_fixture(&dir, "src/a.txt", "x");
         std::fs::create_dir_all(dir.join("src/subdir")).expect("create subdir");
-        assert_eq!(execute("read", &json!({"filePath": "src"}), &dir), "subdir/\na.txt\nb.txt");
+        assert_eq!(
+            execute("read", &json!({"filePath": "src"}), &dir),
+            "Read directory src, entries 1-3\nsubdir/\na.txt\nb.txt"
+        );
         assert_eq!(
             execute("read", &json!({"filePath": "src", "offset": 2, "limit": 1}), &dir),
-            "a.txt\n[Output truncated. Continue reading with offset: 3]"
+            "Read directory src, entries 2-2\na.txt\n[Output truncated. Continue reading with offset: 3]"
         );
         assert_eq!(
             execute("read", &json!({"filePath": "src", "offset": -1}), &dir),
             "A negative offset only works for files, and src is a directory"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn read_serialization_matches_upstream_cases() {
+        let dir = temp_root("read-upstream-cases");
+        let cases: &[(&str, &str, serde_json::Value, &str)] = &[
+            (
+                "gif.txt",
+                "GIF8 is text",
+                json!({}),
+                "Read file gif.txt, lines 1-1\n1: GIF8 is text",
+            ),
+            (
+                "blank.txt",
+                "alpha\n\nomega\n",
+                json!({"limit": 2}),
+                "Read file blank.txt, lines 1-2\n1: alpha\n2: \n[Output truncated. Continue reading with offset: 3]",
+            ),
+            (
+                "trailing.txt",
+                "alpha\n\n",
+                json!({"limit": 2}),
+                "Read file trailing.txt, lines 1-2\n1: alpha\n2: ",
+            ),
+            ("empty.txt", "", json!({}), "Read file empty.txt, 0 lines"),
+            ("newline.txt", "\n", json!({"limit": 1}), "Read file newline.txt, lines 1-1\n1: "),
+            (
+                "offsets.txt",
+                "one\ntwo\nthree\nfour\nfive\n",
+                json!({"offset": -3}),
+                "Read file offsets.txt, lines 3-5\n3: three\n4: four\n5: five",
+            ),
+        ];
+        for (name, content, page, expected) in cases {
+            write_fixture(&dir, name, content);
+            let mut args = page.clone();
+            args["filePath"] = json!(name);
+            assert_eq!(&execute("read", &args, &dir), expected, "case {name}");
+        }
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn read_empty_past_end_oversized_and_byte_cap() {
+        let dir = temp_root("read-pages");
+
+        write_fixture(&dir, "empty.txt", "");
+        assert_eq!(
+            execute("read", &json!({"filePath": "empty.txt"}), &dir),
+            "Read file empty.txt, 0 lines"
+        );
+        assert_eq!(
+            execute("read", &json!({"filePath": "empty.txt", "offset": 5}), &dir),
+            "Read file empty.txt, 0 lines (offset 5 is past the end; the file has 0 lines)"
+        );
+
+        // A line larger than one page is excerpted, not silently cut.
+        let huge = "z".repeat(60 * 1024);
+        write_fixture(&dir, "huge.txt", &huge);
+        let out = execute("read", &json!({"filePath": "huge.txt"}), &dir);
+        assert!(
+            out.starts_with("Read file huge.txt, line 1\n1: [line 1 is 60 KB; only its first 2,000 characters are shown below]\n"),
+            "{out:.120}…"
+        );
+        assert_eq!(out.matches('z').count(), 2_000, "excerpt must be 2,000 chars");
+
+        // The 50 KB content cap stops at a line boundary and points at
+        // the next unread line (each line is 101 bytes with its newline).
+        let many: Vec<String> = (1..=600).map(|n| format!("{n:0>100}")).collect();
+        write_fixture(&dir, "many.txt", &(many.join("\n") + "\n"));
+        let page = execute("read", &json!({"filePath": "many.txt"}), &dir);
+        assert!(page.starts_with("Read file many.txt, lines 1-"), "{page:.80}…");
+        assert!(
+            page.ends_with("[Output truncated. Continue reading with offset: 507]"),
+            "{page:.80}…"
+        );
+
+        // CRLF content is numbered without the carriage return.
+        std::fs::write(dir.join("crlf.txt"), b"one\r\ntwo\r\n").expect("write crlf");
+        assert_eq!(
+            execute("read", &json!({"filePath": "crlf.txt"}), &dir),
+            "Read file crlf.txt, lines 1-2\n1: one\n2: two"
         );
         cleanup(&dir);
     }
@@ -2680,6 +3011,33 @@ mod tests {
 
         let exact = execute("glob", &json!({"pattern": "b.txt"}), &dir);
         assert_eq!(exact, dir.join("b.txt").display().to_string());
+
+        // Hidden entries are skipped unless `hidden` is true, and `limit`
+        // bounds the result count.
+        write_fixture(&dir, ".hidden.rs", "fn h() {}\n");
+        write_fixture(&dir, ".hidden/c.rs", "fn c() {}\n");
+        let visible = execute("glob", &json!({"pattern": "**/*.rs"}), &dir);
+        assert!(!visible.contains(".hidden"), "{visible}");
+        let hidden = execute("glob", &json!({"pattern": "**/*.rs", "hidden": true}), &dir);
+        assert!(hidden.contains(".hidden.rs"), "{hidden}");
+        assert!(hidden.contains(".hidden/c.rs"), "{hidden}");
+        let limited = execute("glob", &json!({"pattern": "**/*.rs", "limit": 1}), &dir);
+        assert!(limited.starts_with(&dir.join("a.rs").display().to_string()), "{limited}");
+        assert!(
+            limited.contains("(Results are truncated: showing first 1 results. Consider using a more specific path or pattern.)"),
+            "{limited}"
+        );
+        assert_eq!(execute("glob", &json!({"pattern": "*.nope"}), &dir), "No files found");
+        assert_eq!(
+            execute("glob", &json!({"pattern": "*", "path": "missing"}), &dir),
+            "Search path does not exist: missing"
+        );
+
+        // A non-directory search root is rejected with the upstream text.
+        assert_eq!(
+            execute("glob", &json!({"pattern": "*", "path": "a.rs"}), &dir),
+            "Search path is not a directory: a.rs"
+        );
         cleanup(&dir);
     }
 
@@ -2687,11 +3045,36 @@ mod tests {
     fn grep_finds_text_and_skips_target() {
         let dir = temp_root("grep");
         write_fixture(&dir, "a.txt", "needle here\nother\n");
+        write_fixture(&dir, "b.rs", "needle in rust\n");
         write_fixture(&dir, "target/b.txt", "needle in target\n");
 
         let out = execute("grep", &json!({"pattern": "needle"}), &dir);
         assert!(out.contains("needle here"), "{out}");
         assert!(!out.contains("target"), "{out}");
+
+        // `include` narrows files like ripgrep's --glob.
+        let only_rs = execute("grep", &json!({"pattern": "needle", "include": "*.rs"}), &dir);
+        assert!(only_rs.contains("b.rs"), "{only_rs}");
+        assert!(!only_rs.contains("a.txt"), "{only_rs}");
+
+        // Literal matching treats regex metacharacters as text, and
+        // caseSensitive=false folds case.
+        write_fixture(&dir, "literal.txt", "a.b needle\nA.B NEEDLE\n");
+        let literal = execute(
+            "grep",
+            &json!({"pattern": "a.b", "path": "literal.txt", "literal": true, "caseSensitive": false}),
+            &dir,
+        );
+        assert!(literal.contains("a.b needle"), "{literal}");
+        assert!(literal.contains("A.B NEEDLE"), "{literal}");
+
+        assert_eq!(execute("grep", &json!({"pattern": "absent"}), &dir), "No matches found");
+        assert_eq!(
+            execute("grep", &json!({"pattern": "needle", "path": "missing"}), &dir),
+            "Search path does not exist: missing"
+        );
+        let truncated = execute("grep", &json!({"pattern": "needle", "limit": 1}), &dir);
+        assert!(truncated.contains("Results are truncated: showing first 1 results"), "{truncated}");
         cleanup(&dir);
     }
 
@@ -2701,6 +3084,15 @@ mod tests {
         let out = execute("bash", &json!({"command": "echo hello"}), &dir);
         assert!(out.contains("hello"), "{out}");
         assert!(out.contains("(exit 0)"), "{out}");
+        // Upstream shell plugin exports AGENT/OPENCODE and defaults AI_AGENT.
+        let env = execute(
+            "bash",
+            &json!({"command": "printf '%s|%s|%s' \"$AGENT\" \"$OPENCODE\" \"$AI_AGENT\""}),
+            &dir,
+        );
+        assert!(env.contains("1|1|"), "{env}");
+        let ai_agent = env.split('|').nth(2).unwrap_or("").trim_end();
+        assert!(!ai_agent.is_empty(), "{env}");
         cleanup(&dir);
     }
 
@@ -2778,9 +3170,10 @@ mod tests {
     }
 
     #[test]
-    fn bash_timeout_zero_means_no_deadline_and_ms_units() {
+    fn bash_timeout_zero_falls_back_to_default_and_uses_ms_units() {
         let dir = temp_root("bash-timeout-zero");
-        // timeout 0 = no deadline upstream: a quick command just completes.
+        // A direct foreground timeout 0 falls back to the default upstream:
+        // a quick command still just completes.
         let out = execute("bash", &json!({"command": "echo done", "timeout": 0}), &dir);
         assert!(out.contains("done"), "{out}");
         assert!(out.contains("(exit 0)"), "{out}");
@@ -2931,12 +3324,17 @@ mod tests {
 
     /// Serve `body` once on an ephemeral port (std only) and return its URL.
     fn serve_webfetch_once(status: u16, body: &str) -> String {
+        serve_webfetch_once_with_type(status, body, "text/html")
+    }
+
+    fn serve_webfetch_once_with_type(status: u16, body: &str, content_type: &str) -> String {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind webfetch test server");
         let addr = listener.local_addr().expect("webfetch test server addr");
         let body = body.to_owned();
+        let content_type = content_type.to_owned();
         thread::spawn(move || {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
@@ -2962,7 +3360,7 @@ mod tests {
                 _ => "Status",
             };
             let response = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes());
@@ -3000,10 +3398,24 @@ mod tests {
     fn webfetch_html_returns_raw_markup() {
         let dir = temp_root("webfetch-html");
         let url = serve_webfetch_once(200, WEBFETCH_FIXTURE_HTML);
-        let out = execute("webfetch", &json!({"url": url, "format": "html", "timeout": 5000}), &dir);
+        let out = execute("webfetch", &json!({"url": url, "format": "html", "timeout": 5}), &dir);
         assert!(out.contains("<h1>Hello &amp; welcome</h1>"), "{out}");
         assert!(out.contains("<script>"), "{out}");
         assert!(out.contains("SCRIPTSECRET"), "{out}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn webfetch_rejects_image_and_non_text_content_types() {
+        let dir = temp_root("webfetch-types");
+
+        let url = serve_webfetch_once_with_type(200, "png", "image/png");
+        let out = execute("webfetch", &json!({"url": url, "format": "text"}), &dir);
+        assert_eq!(out, "Error: Unsupported fetched image content type: image/png");
+
+        let url = serve_webfetch_once_with_type(200, "%PDF", "application/pdf");
+        let out = execute("webfetch", &json!({"url": url}), &dir);
+        assert_eq!(out, "Error: Unsupported fetched file content type: application/pdf");
         cleanup(&dir);
     }
 
@@ -3032,6 +3444,16 @@ mod tests {
         assert!(
             execute("webfetch", &json!({"url": "http://127.0.0.1/", "format": "pdf"}), &dir).contains("invalid format"),
             "bad format must be reported"
+        );
+        assert!(
+            execute("webfetch", &json!({"url": "http://127.0.0.1/", "timeout": 0}), &dir)
+                .contains("timeout must be between 1 and 120 seconds"),
+            "zero timeout must be rejected"
+        );
+        assert!(
+            execute("webfetch", &json!({"url": "http://127.0.0.1/", "timeout": 121}), &dir)
+                .contains("timeout must be between 1 and 120 seconds"),
+            "excessive timeout must be rejected"
         );
 
         let defs = tool_defs();
@@ -3593,10 +4015,14 @@ mod range_content_type_tests {
         let json = "{\"a\": \"<tag> &amp;\"}\n";
         assert_eq!(convert_webfetch_body(json, "markdown", "application/json"), Ok(json.to_string()));
         assert_eq!(convert_webfetch_body("a < b\n", "text", "text/plain"), Ok("a < b\n".to_string()));
-        // Binary is rejected with the typed error string.
+        // Binary is rejected with the upstream webfetch error string.
         assert_eq!(
             convert_webfetch_body("\u{0}bytes", "text", "application/pdf"),
-            Err("UnsupportedContentType: application/pdf".to_string())
+            Err("Unsupported fetched file content type: application/pdf".to_string())
+        );
+        assert_eq!(
+            convert_webfetch_body("png", "text", "image/png"),
+            Err("Unsupported fetched image content type: image/png".to_string())
         );
         // No header: legacy behaviour for header-less servers.
         assert_eq!(convert_webfetch_body(html, "text", ""), Ok("Hello & welcome".to_string()));

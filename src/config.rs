@@ -289,11 +289,91 @@ fn push_config_directory(out: &mut Vec<Value>, seen: &mut HashSet<PathBuf>, dir:
     }
 }
 
+/// Platform system configuration directory (upstream
+/// `ConfigDiscovery.systemDirectory`): `/etc/opencode` on Linux,
+/// `/Library/Application Support/opencode` on macOS,
+/// `C:\ProgramData\opencode` on Windows. `OPENCODE_RUST_SYSTEM_CONFIG_DIR`
+/// overrides it (tests, embedded deployments).
+pub fn system_config_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("OPENCODE_RUST_SYSTEM_CONFIG_DIR") {
+        if !dir.is_empty() {
+            return Some(absolutize_path(Path::new(&dir)));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(PathBuf::from("/Library/Application Support/opencode"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(PathBuf::from(r"C:\ProgramData\opencode"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Some(PathBuf::from("/etc/opencode"))
+    }
+}
+
+fn push_raw_config_file(out: &mut Vec<Value>, seen: &mut HashSet<PathBuf>, file: &Path) {
+    if !seen.insert(file.to_path_buf()) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&strip_jsonc(&text)) else {
+        return;
+    };
+    if parsed.is_object() {
+        out.push(parsed);
+    }
+}
+
+fn push_raw_config_directory(out: &mut Vec<Value>, seen: &mut HashSet<PathBuf>, dir: &Path) {
+    for name in ["opencode.jsonc", "opencode.json"] {
+        push_raw_config_file(out, seen, &dir.join(name));
+    }
+}
+
+/// Raw config documents in upstream load order (lowest precedence first):
+/// system directory, global config directory, direct project files
+/// root -> `directory`, then each present `.opencode` directory in the same
+/// order. Unlike [`config_documents`] these are unnormalized (managed policy
+/// reads `policies`/`experimental.policies` verbatim) and exclude directory
+/// entries. Used by [`crate::routes_misc::policy_match_effect`], whose
+/// earliest-loaded matching document wins (upstream `ManagedPolicy`).
+pub fn policy_documents(directory: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    if let Some(system) = system_config_dir().filter(|dir| dir.is_dir()) {
+        push_raw_config_directory(&mut out, &mut seen, &system);
+    }
+    push_raw_config_directory(&mut out, &mut seen, &resolved_global_config_dir());
+    let start = absolutize_path(Path::new(directory));
+    let chain = ancestor_chain(&start.display().to_string());
+    for dir in &chain {
+        for name in ["opencode.jsonc", "opencode.json"] {
+            push_raw_config_file(&mut out, &mut seen, &dir.join(name));
+        }
+    }
+    for dir in &chain {
+        let project_dir = dir.join(".opencode");
+        if project_dir.is_dir() {
+            push_raw_config_directory(&mut out, &mut seen, &project_dir);
+        }
+    }
+    out
+}
+
 fn config_documents_in(directory: &str, global_dir: &Path) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    // Lowest precedence: the global config directory (documents, then its
-    // directory entry, mirroring upstream `loadDirectory`).
+    // Lowest precedence: the platform system directory, then the global
+    // config directory (documents, then the directory entry, mirroring
+    // upstream `loadDirectory`; absent system directories emit nothing).
+    if let Some(system) = system_config_dir().filter(|dir| dir.is_dir()) {
+        push_config_directory(&mut out, &mut seen, &system, true);
+    }
     push_config_directory(&mut out, &mut seen, global_dir, true);
     // Direct documents root -> cwd, then `.opencode` documents root -> cwd
     // (same order as `load`); file paths already emitted (global files seen

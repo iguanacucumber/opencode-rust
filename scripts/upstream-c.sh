@@ -38,6 +38,11 @@
 # also get RUST_BIN=$BIN, so shim dedicated spawns (per make/serveRoutes
 # with config.directory) use the same binary as the shared server.
 #
+# remote-access: the shim forwards HttpServerRequest.remoteAddress as a
+# test-only peer header (RUST_SHIM_TRUST_PEER=1 below; the Rust child trusts
+# it only with OPENCODE_RUST_TRUST_PEER_HEADER=1). Cookie/session signing is
+# native Rust parity (ServerAuth.issueSession/verifySession).
+#
 # session-shell and voice rely on shim intercepts landing in parallel:
 # session-shell via NO_EXECUTION_PLANE env detection
 # (OPENCODE_RUST_NO_EXECUTION_PLANE, manufacturing the asserted 503s) and
@@ -75,6 +80,8 @@ export RUST_SHIM_CHANNEL
 PORT="${RUST_TEST_PORT:-14321}"
 BASE="http://127.0.0.1:$PORT"
 export RUST_TEST_URL="$BASE"
+# Test-only peer spoof for remote-access.test.ts (see note above).
+export RUST_SHIM_TRUST_PEER=1
 UPSTREAM_DIR="${UPSTREAM_DIR:-/tmp/opencode/upstream}"
 SERVER_DIR="${UPSTREAM_SERVER_DIR:-$UPSTREAM_DIR/packages/server}"
 RUN_DATE="$(date '+%Y-%m-%d %H:%M %Z')"
@@ -89,6 +96,7 @@ FILES=(
 	artifact
 	codemode-api
 	job
+	remote-access
 	session-shell
 	vcs
 	video-generate

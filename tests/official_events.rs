@@ -65,6 +65,8 @@
 //! media served, blob-only unreferenced media 404 in both variants).
 //! `event_lag_overflow_fails_only_slow_subscriber` flipped active after
 //! three local passes (~27s+ each; host-buffer caveat in its doc).
+//! Round 19 retuned its trigger to 8 MB stall + 4300 flood (3/3 passes,
+//! 13.0s/15.3s/31.1s vs the 20 MB + 5200 baseline's 38.2s/41.0s/45.0s).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -1371,11 +1373,11 @@ fn event_types_filter() {
 /// after >20k publishes and then only if OS buffer autotuning cooperates
 /// — not deterministic at reasonable cost. Stall the slow stream
 /// first instead: space extension frames carry the written value
-/// verbatim, so 20 writes of 1 MB (just under the 1 MiB space-write
-/// cap) offer ~20 MB to a socket nobody reads; the SSE task blocks on
+/// verbatim, so 8 writes of 1 MB (just under the 1 MiB space-write
+/// cap) offer ~8 MB to a socket nobody reads; the SSE task blocks on
 /// the socket write (send buffer + peer window + hyper channel fill,
 /// observed ~4 MB on this host) and stops polling its broadcast
-/// receiver. Then publishing 5200 `credential.switched` events
+/// receiver. Then publishing 4300 `credential.switched` events
 /// (>4096 capacity, while a reading fast subscriber on a thread keeps
 /// up) must lag the slow receiver: when drained, its stream ends
 /// (chunked terminator or EOF) without the post-overflow sentinel,
@@ -1388,10 +1390,14 @@ fn event_types_filter() {
 /// portable-deterministic — plain `session.created` publishes are
 /// drained into socket buffers (5,001 delivered intact in probing, no
 /// lag), so the stall relies on OS send-buffer autotuning caps being
-/// below the ~20 MB offered (4 MiB `tcp_wmem` max on the probe host)
+/// below the ~8 MB offered (4 MiB `tcp_wmem` max on the probe host)
 /// plus a settle sleep for the SSE task to block. On a host with
 /// larger `tcp_wmem` caps this may need the stall raised; a
 /// buffer-independent trigger would be preferable upstream parity.
+/// Round 19 cost cut: 20 MB + 5200 posts -> 8 MB + 4300 posts and a
+/// 2s -> 1s settle; 3/3 passes at 31.1s/15.3s/13.0s vs the baseline's
+/// 38.2s/41.0s/45.0s (same HEAD binary; 4300 still leaves a 204-event
+/// margin past the 4096 ring because the stalled task consumes none).
 #[test]
 fn event_lag_overflow_fails_only_slow_subscriber() {
     use std::sync::Arc;
@@ -1415,15 +1421,18 @@ fn event_lag_overflow_fails_only_slow_subscriber() {
     let sub = post_json(server.port, "/api/experimental/space/subscribe", &sub_body);
     assert_eq!(sub.status, 204, "lag space subscribe body: {}", sub.body);
 
-    // Stall: ~20 MB of space extension frames into the unread socket.
+    // Stall: 8 MB of space extension frames into the unread socket.
+    // The probe host caps `tcp_wmem` at 4 MiB, so 8 MB still exceeds
+    // socket + hyper buffering (Round 19 cost cut; the previous 20 MB
+    // was 5x the observed fill).
     let big_value = "x".repeat(1_000_000);
-    for i in 0..20 {
+    for i in 0..8 {
         let body = format!(r#"{{"changes":[{{"space":"s1","key":"k{i}","value":"{big_value}"}}]}}"#);
         let resp = post_json(server.port, "/api/experimental/space/write", &body);
         assert_eq!(resp.status, 200, "lag stall space write {i} body: {}", resp.body);
     }
     // Let the SSE task copy into kernel/hyper buffers and block on write.
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(Duration::from_secs(1));
 
     // Fast subscriber: raw reader thread keeps its socket drained.
     let mut fast = connect_sse(server.port, "/api/event");
@@ -1471,7 +1480,9 @@ fn event_lag_overflow_fails_only_slow_subscriber() {
     };
 
     // Overflow the 4096 ring while slow is stalled on its socket write.
-    const FLOOD: usize = 5200;
+    // 4300 leaves a 204-event margin past `SUBSCRIBER_CAPACITY`; the
+    // slow task consumed nothing after blocking on the stall frame.
+    const FLOOD: usize = 4300;
     for i in 0..FLOOD {
         let resp = post_json(
             server.port,
