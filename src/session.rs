@@ -210,8 +210,28 @@ impl std::error::Error for SessionError {}
 /// (`{err:#}`), so context-wrapped failures (`update_info`'s
 /// `"persist session"`) still carry the rusqlite full-disk text
 /// that `types::db_error_message` maps to `"Storage is full"`.
+/// Propagation stays FULL-only by design (r28-2/r33 §3): the
+/// code→message mapping in `types` covers every storage code for
+/// sites that already propagate, but extending *propagation* to
+/// e.g. transient `SQLITE_BUSY` would flip memory-first callers to
+/// 500s — a product decision, not done here.
 fn storage_full_error(err: &anyhow::Error) -> Option<SessionError> {
     crate::storage::is_storage_full(err).then(|| SessionError::Storage(format!("{err:#}")))
+}
+
+/// Lock `m`, recovering the inner value if a previous holder
+/// panicked while holding it (poisoned mutex) instead of cascading
+/// that panic to every later caller. Same pattern `routes_misc`
+/// already uses tree-wide (`unwrap_or_else(|e| e.into_inner())`,
+/// r33 §1.2). The recovered state may be mid-mutation if the
+/// panicking holder was interrupted mid-write; that is accepted
+/// here because these maps/sets/connection mirror durable DB
+/// state (re-derivable on reload) and the alternative — panic on
+/// every subsequent request until restart (dev/test profile) — is
+/// strictly worse. In release (`panic = "abort"`) the first panic
+/// aborts the process regardless, so this is inert there.
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Message types accepted by the `type` filter of
@@ -683,16 +703,6 @@ impl Engine {
         }
     }
 
-    pub fn create_session(&self, agent: Option<String>, model: Option<Value>, title: Option<String>) -> Value {
-        self.create_session_with(CreateSessionInput {
-            agent,
-            model,
-            title,
-            ..Default::default()
-        })
-        .expect("create_session without a parent cannot fail with NotFound or storage-full")
-    }
-
     /// Create a session. With `parent_id`, the parent must exist (otherwise
     /// [`SessionError::NotFound`]) and the child inherits the parent's
     /// location (and `directory`), agent, model, metadata and permissions
@@ -778,7 +788,7 @@ impl Engine {
                 return Err(storage_err);
             }
         }
-        self.sessions.lock().unwrap().insert(
+        lock_unpoisoned(&self.sessions).insert(
             id.clone(),
             SessionState {
                 info: info.clone(),
@@ -803,11 +813,11 @@ impl Engine {
     /// DB-only sessions `load_or_get` cannot see (archived rows are hidden
     /// from `Db::list_sessions`). No-op when the session is in memory.
     fn ensure_loaded(&self, id: &str, info: &Value) {
-        if self.sessions.lock().unwrap().contains_key(id) {
+        if lock_unpoisoned(&self.sessions).contains_key(id) {
             return;
         }
         let messages = self.db.list_messages(id).unwrap_or_default();
-        self.sessions.lock().unwrap().entry(id.to_string()).or_insert(SessionState {
+        lock_unpoisoned(&self.sessions).entry(id.to_string()).or_insert(SessionState {
             info: info.clone(),
             messages,
         });
@@ -815,7 +825,7 @@ impl Engine {
     }
 
     pub fn get(&self, id: &str) -> Option<Value> {
-        self.sessions.lock().unwrap().get(id).map(|s| s.info.clone())
+        lock_unpoisoned(&self.sessions).get(id).map(|s| s.info.clone())
     }
 
     /// Whether the session exists in memory or in the DB (`find_info`).
@@ -834,7 +844,7 @@ impl Engine {
     /// archived when `time.archived` is present and non-null.
     pub fn list_filtered(&self, parent: ParentFilter<'_>, archived: Option<bool>) -> Vec<Value> {
         // memory first, then db-only sessions
-        let mut out: Vec<Value> = self.sessions.lock().unwrap().values().map(|s| s.info.clone()).collect();
+        let mut out: Vec<Value> = lock_unpoisoned(&self.sessions).values().map(|s| s.info.clone()).collect();
         let have: std::collections::HashSet<String> = out
             .iter()
             .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()))
@@ -873,14 +883,14 @@ impl Engine {
     /// already removed (partial delete, surfaced as the 500).
     pub fn delete(&self, id: &str) -> Result<bool, SessionError> {
         let children: Vec<String> = {
-            let guard = self.sessions.lock().unwrap();
+            let guard = lock_unpoisoned(&self.sessions);
             guard
                 .values()
                 .filter(|s| s.info.get("parentID").and_then(|v| v.as_str()) == Some(id))
                 .filter_map(|s| s.info.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()))
                 .collect()
         };
-        let existed = self.sessions.lock().unwrap().contains_key(id) || self.db.get_session(id).ok().flatten().is_some();
+        let existed = lock_unpoisoned(&self.sessions).contains_key(id) || self.db.get_session(id).ok().flatten().is_some();
         if !existed {
             return Ok(false);
         }
@@ -890,10 +900,10 @@ impl Engine {
                 return Err(storage_err);
             }
         }
-        self.sessions.lock().unwrap().remove(id);
-        self.cancelled.lock().unwrap().remove(id);
-        self.running.lock().unwrap().remove(id);
-        self.inbox.lock().unwrap().remove(id);
+        lock_unpoisoned(&self.sessions).remove(id);
+        lock_unpoisoned(&self.cancelled).remove(id);
+        lock_unpoisoned(&self.running).remove(id);
+        lock_unpoisoned(&self.inbox).remove(id);
         for child in &children {
             self.delete(child)?;
         }
@@ -901,7 +911,7 @@ impl Engine {
     }
 
     pub fn messages(&self, id: &str) -> Vec<Value> {
-        let ram = { self.sessions.lock().unwrap().get(id).map(|s| s.messages.clone()) };
+        let ram = { lock_unpoisoned(&self.sessions).get(id).map(|s| s.messages.clone()) };
         let db_msgs = self.db.list_messages(id).unwrap_or_default();
         match ram {
             None => db_msgs,
@@ -1050,7 +1060,7 @@ impl Engine {
             .filter_map(|(_, m)| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
         let mut next_rowid = out.last().map(|(r, _)| *r).unwrap_or(0);
-        if let Some(state) = self.sessions.lock().unwrap().get(session_id) {
+        if let Some(state) = lock_unpoisoned(&self.sessions).get(session_id) {
             for m in &state.messages {
                 match m.get("id").and_then(|v| v.as_str()) {
                     Some(id) if !seen.insert(id.to_string()) => {}
@@ -1066,7 +1076,7 @@ impl Engine {
 
     fn db_messages_with_rowids(&self, session_id: &str) -> Vec<(i64, Value)> {
         let result = (|| -> rusqlite::Result<Vec<(i64, Value)>> {
-            let conn = self.db.conn.lock().unwrap();
+            let conn = lock_unpoisoned(&self.db.conn);
             let mut stmt = conn.prepare("SELECT rowid, id, data_json FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
             let rows = stmt.query_map([session_id], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
@@ -1113,7 +1123,7 @@ impl Engine {
     /// Load `(info, messages)` from memory, falling back to the DB and
     /// populating memory so DB-only sessions are visible to `get`/`messages`.
     fn load_or_get(&self, id: &str) -> anyhow::Result<(Value, Vec<Value>)> {
-        if let Some(s) = self.sessions.lock().unwrap().get(id) {
+        if let Some(s) = lock_unpoisoned(&self.sessions).get(id) {
             return Ok((s.info.clone(), s.messages.clone()));
         }
         let info = self
@@ -1124,7 +1134,7 @@ impl Engine {
             .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id))
             .context("session not found")?;
         let messages = self.db.list_messages(id).unwrap_or_default();
-        self.sessions.lock().unwrap().insert(
+        lock_unpoisoned(&self.sessions).insert(
             id.to_string(),
             SessionState {
                 info: info.clone(),
@@ -1169,7 +1179,7 @@ impl Engine {
         for m in &copied {
             self.db.insert_message(&new_id, m).context("persist forked message")?;
         }
-        self.sessions.lock().unwrap().insert(
+        lock_unpoisoned(&self.sessions).insert(
             new_id.clone(),
             SessionState {
                 info: info.clone(),
@@ -1797,7 +1807,7 @@ impl Engine {
         touch_updated(&mut info);
         self.db.upsert_session(&info).context("persist session")?;
         {
-            let mut guard = self.sessions.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.sessions);
             match guard.get_mut(id) {
                 Some(s) => s.info = info.clone(),
                 None => {
@@ -1959,7 +1969,7 @@ impl Engine {
         // layer's own purge, and recursive children reach this same
         // path, so their stores drain too. A failed move never reaches
         // here, so its pending items survive.
-        self.inbox.lock().unwrap().remove(id);
+        lock_unpoisoned(&self.inbox).remove(id);
         // Auxiliary cleanup after the move itself persisted: logged
         // only (incl. SQLITE_FULL), like the other post-commit blob /
         // ref releases — the move has already taken effect in DB+RAM.
@@ -2015,7 +2025,7 @@ impl Engine {
         if rows.is_empty() {
             return;
         }
-        let mut guard = self.inbox.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.inbox);
         let items = guard.entry(id.to_string()).or_default();
         for row in &rows {
             let Some(item) = InboxItem::from_wire(row) else { continue };
@@ -2090,9 +2100,9 @@ impl Engine {
                     return Err(storage_err);
                 }
             }
-            self.inbox.lock().unwrap().entry(id.to_string()).or_default().push(item.clone());
+            lock_unpoisoned(&self.inbox).entry(id.to_string()).or_default().push(item.clone());
         } else {
-            self.inbox.lock().unwrap().entry(id.to_string()).or_default().push(item.clone());
+            lock_unpoisoned(&self.inbox).entry(id.to_string()).or_default().push(item.clone());
             if let Err(e) = self.db.insert_inbox(&item.to_wire()) {
                 tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
             }
@@ -2108,9 +2118,7 @@ impl Engine {
     /// an empty queue. Backs `GET /api/session/{sessionID}/inbox`.
     pub fn list_inbox(&self, id: &str) -> Vec<Value> {
         self.ensure_inbox_loaded(id);
-        self.inbox
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.inbox)
             .get(id)
             .map(|items| items.iter().map(InboxItem::to_wire).collect())
             .unwrap_or_default()
@@ -2120,9 +2128,7 @@ impl Engine {
     /// session `id` (delivered/cancelled items are gone).
     pub fn get_inbox(&self, id: &str, inbox_id: &str) -> Option<InboxItem> {
         self.ensure_inbox_loaded(id);
-        self.inbox
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.inbox)
             .get(id)
             .and_then(|items| items.iter().find(|i| i.id == inbox_id).cloned())
     }
@@ -2158,7 +2164,7 @@ impl Engine {
     fn cancel_inbox_inner(&self, id: &str, inbox_id: &str, checked: bool) -> Result<bool, SessionError> {
         self.ensure_inbox_loaded(id);
         let removed = {
-            let mut guard = self.inbox.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.inbox);
             match guard.get_mut(id) {
                 Some(items) => match items.iter().position(|i| i.id == inbox_id) {
                     Some(pos) => Some(items.remove(pos)),
@@ -2212,7 +2218,7 @@ impl Engine {
         self.ensure_inbox_loaded(id);
         let delivery = normalize_inbox_delivery(delivery);
         let found = {
-            let mut guard = self.inbox.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.inbox);
             guard
                 .get_mut(id)
                 .and_then(|items| items.iter_mut().find(|i| i.id == inbox_id))
@@ -2243,7 +2249,7 @@ impl Engine {
     fn take_next_user_inbox(&self, id: &str) -> Option<InboxItem> {
         self.ensure_inbox_loaded(id);
         let popped = {
-            let mut guard = self.inbox.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.inbox);
             let items = guard.get_mut(id)?;
             let pos = items.iter().position(|i| i.kind == "user")?;
             Some(items.remove(pos))
@@ -2521,7 +2527,7 @@ impl Engine {
             let mut refs_removed = true;
             if !owned_mids.is_empty() {
                 let result = {
-                    let conn = self.db.conn.lock().unwrap();
+                    let conn = lock_unpoisoned(&self.db.conn);
                     let mut res = Ok(());
                     for mid in &owned_mids {
                         if let Err(e) = conn.execute(
@@ -2612,13 +2618,13 @@ impl Engine {
                     if let Some(obj) = msg.as_object_mut() {
                         obj.insert(
                             "error".to_string(),
-                            serde_json::json!({"type": "error", "message": crate::types::db_error_message(&e.to_string())}),
+                            serde_json::json!({"type": "error", "message": crate::types::db_error_message_for_anyhow(&e)}),
                         );
                     }
                 }
             }
         }
-        if let Some(s) = self.sessions.lock().unwrap().get_mut(session_id) {
+        if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(session_id) {
             s.messages.push(msg);
         }
         Ok(())
@@ -2788,9 +2794,9 @@ impl Engine {
         files: Vec<Value>,
         trace_headers: Vec<(String, String)>,
     ) -> anyhow::Result<Value> {
-        self.running.lock().unwrap().insert(session_id.to_string());
+        lock_unpoisoned(&self.running).insert(session_id.to_string());
         let result = self.run_prompt_inner(session_id, text, files, &trace_headers).await;
-        self.running.lock().unwrap().remove(session_id);
+        lock_unpoisoned(&self.running).remove(session_id);
         result
     }
 
@@ -2801,7 +2807,7 @@ impl Engine {
         direct_files: Vec<Value>,
         trace_headers: &[(String, String)],
     ) -> anyhow::Result<Value> {
-        self.cancelled.lock().unwrap().remove(session_id);
+        lock_unpoisoned(&self.cancelled).remove(session_id);
         let info = self.get(session_id).context("session not found")?;
         let agent = info.get("agent").and_then(|v| v.as_str()).unwrap_or("build").to_string();
         let (pid, mid) = {
@@ -2946,7 +2952,7 @@ impl Engine {
         let mut length_streak: usize = 0;
 
         for step in 0..max_steps {
-            if self.cancelled.lock().unwrap().contains(session_id) {
+            if lock_unpoisoned(&self.cancelled).contains(session_id) {
                 break;
             }
             let mut msgs = self.to_chat(session_id);
@@ -2979,7 +2985,7 @@ impl Engine {
             let mut stream_err: Option<anyhow::Error> = None;
             let mut interrupted = false;
             while let Some(ev) = stream.next().await {
-                if self.cancelled.lock().unwrap().contains(session_id) {
+                if lock_unpoisoned(&self.cancelled).contains(session_id) {
                     interrupted = true;
                     break;
                 }
@@ -3030,7 +3036,7 @@ impl Engine {
             }
             let streamed_at = now_ms();
 
-            if interrupted || self.cancelled.lock().unwrap().contains(session_id) {
+            if interrupted || lock_unpoisoned(&self.cancelled).contains(session_id) {
                 let mut tool_parts = Vec::new();
                 for call in ordered_tool_calls(&mut calls) {
                     tool_parts.push(tool_error_part(
@@ -3200,7 +3206,7 @@ impl Engine {
                     && call.parse_error.is_none()
                     && !call.name.is_empty()
                     && !cancelled_during_tools
-                    && !self.cancelled.lock().unwrap().contains(session_id)
+                    && !lock_unpoisoned(&self.cancelled).contains(session_id)
                 {
                     // Attached MCP tools assert under their mapped name
                     // with `resources: ["*"]`/`save: ["*"]` (upstream
@@ -3318,7 +3324,7 @@ impl Engine {
                         now_ms(),
                         false,
                     )
-                } else if cancelled_during_tools || self.cancelled.lock().unwrap().contains(session_id) {
+                } else if cancelled_during_tools || lock_unpoisoned(&self.cancelled).contains(session_id) {
                     cancelled_during_tools = true;
                     tool_error_part(
                         &call.id,
@@ -3350,7 +3356,7 @@ impl Engine {
                         Some(session_id),
                     )
                     .await;
-                    if self.cancelled.lock().unwrap().contains(session_id) {
+                    if lock_unpoisoned(&self.cancelled).contains(session_id) {
                         cancelled_during_tools = true;
                         tool_error_part(
                             &call.id,
@@ -4339,7 +4345,7 @@ async fn wait_permission_reply(
 ) -> PermissionWaitOutcome {
     let deadline = permission_timeout_from_env().map(|timeout| Instant::now() + timeout);
     loop {
-        if cancelled.lock().unwrap().contains(session_id) {
+        if lock_unpoisoned(&cancelled).contains(session_id) {
             return PermissionWaitOutcome::Interrupted;
         }
         if let Some(reply) = rx.borrow().clone() {
@@ -4455,7 +4461,7 @@ impl Engine {
             .ok_or_else(|| SessionError::MessageNotFound(message_id.clone()))?;
         let kept: Vec<Value> = durable[..=boundary].to_vec();
         self.truncate_messages_after(id, &durable, boundary)?;
-        if let Some(state) = self.sessions.lock().unwrap().get_mut(id) {
+        if let Some(state) = lock_unpoisoned(&self.sessions).get_mut(id) {
             state.messages = kept;
         }
         let committed = self.set_revert_state(id, None)?;
@@ -4525,7 +4531,7 @@ impl Engine {
             .collect();
         let mut full: Option<SessionError> = None;
         {
-            let conn = self.db.conn.lock().unwrap();
+            let conn = lock_unpoisoned(&self.db.conn);
             let seq: Option<i64> = conn
                 .query_row(
                     "SELECT rowid FROM messages WHERE session_id = ?1 AND id = ?2",
@@ -5036,7 +5042,7 @@ impl Engine {
     /// but which has not exited yet reports not running). Unknown or
     /// idle sessions report `false`.
     pub fn is_running(&self, id: &str) -> bool {
-        self.running.lock().unwrap().contains(id) && !self.cancelled.lock().unwrap().contains(id)
+        lock_unpoisoned(&self.running).contains(id) && !lock_unpoisoned(&self.cancelled).contains(id)
     }
 }
 
@@ -5623,7 +5629,12 @@ mod tests {
     }
 
     fn created_id(engine: &Engine) -> String {
-        let info = engine.create_session(None, None, Some("usage test".to_string()));
+        let info = engine
+            .create_session_with(CreateSessionInput {
+                title: Some("usage test".to_string()),
+                ..Default::default()
+            })
+            .expect("test session create (no parent, uncapped DB)");
         info["id"].as_str().unwrap().to_string()
     }
 
@@ -5645,6 +5656,21 @@ mod tests {
         ));
         assert!(storage_full_error(&anyhow::anyhow!("session not found")).is_none());
         assert!(storage_full_error(&anyhow::anyhow!("database is locked")).is_none());
+    }
+
+    /// Mutex-poison sweep (r33 §1.2): a panic while holding
+    /// `sessions` must not cascade — `lock_unpoisoned` recovers the
+    /// guard and engine reads keep working afterwards.
+    #[test]
+    fn lock_unpoisoned_recovers_poisoned_sessions_mutex() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = engine.sessions.lock().unwrap();
+            panic!("poison the sessions mutex on purpose");
+        }));
+        assert!(lock_unpoisoned(&engine.sessions).contains_key(&id));
+        assert!(engine.get(&id).is_some(), "engine reads survive a poisoned sessions mutex");
     }
 
     /// r28-2: synchronous create under SQLITE_FULL propagates
