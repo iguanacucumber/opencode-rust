@@ -94,16 +94,17 @@ Caveats: sequential loopback `curl` including per-request curl process spawn; th
 ## Official test suite pass rate
 
 <!-- OFFICIAL-TESTS:START -->
-### Official test suite pass rate: **100.0%** (253/253 active tests pass, 14 pending)
+### Official test suite pass rate: **100.0%** (266/266 active tests pass, 12 pending)
 
 _Auto-updated by CI (`official-tests` workflow) on 2026-12-13. Suites port upstream `packages/server/test` (v2.5.1) black-box; real upstream `bun test` A-class results are in `docs/upstream-shim.md`._
 
 | Suite | Pass | Fail | Pending |
 |---|---:|---:|---:|
 | official_config | 15 | 0 | 0 |
-| official_events | 41 | 0 | 7 |
-| official_experimental | 23 | 0 | 4 |
+| official_events | 48 | 0 | 6 |
+| official_experimental | 24 | 0 | 3 |
 | official_mcp | 31 | 0 | 3 |
+| official_permissions | 3 | 0 | 0 |
 | official_providers | 8 | 0 | 0 |
 | official_pty | 52 | 0 | 0 |
 | official_r10 | 3 | 0 | 0 |
@@ -111,9 +112,9 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-13. Suites port upstr
 | official_r10c | 2 | 0 | 0 |
 | official_security | 22 | 0 | 0 |
 | official_session | 10 | 0 | 0 |
-| official_session2 | 37 | 0 | 0 |
-| official_session_stream | 5 | 0 | 0 |
-| **Total** | **253** | **0** | **14** |
+| official_session2 | 38 | 0 | 0 |
+| official_session_stream | 6 | 0 | 0 |
+| **Total** | **266** | **0** | **12** |
 <!-- OFFICIAL-TESTS:END -->
 
 ## Limitations
