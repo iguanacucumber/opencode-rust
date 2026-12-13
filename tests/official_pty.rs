@@ -3094,6 +3094,583 @@ fn browser_tunnel_ws_without_ticket_but_credentialed_is_403() {
     assert_contains(&body, "\"_tag\":\"ForbiddenError\"", "browser tunnel credentialed _tag");
 }
 
+// --- browser tunnel RPC (round 36-2): ticket/grant/legacy relays ---
+//
+// Upstream `Browser.Definition` (`plugin-browser/src/rpc.ts:750-781`,
+// id `experimental.browser`): `tunnel.ticket{sessionID,connectionID,
+// protocol:1}` -> `{ticket,expiresIn,protocol:1,path}` (:724-729,761-765);
+// `tunnel.grant{…,target,ports?}` -> void (:766-770, egress-policy
+// grant `egress-policy.ts:195-219`); legacy `tunnel.open/read/write/
+// close` (:771-778 over `tunnel.ts:31-197` direct TCP per attachment).
+// Rust-alone slice: `tunnel.ticket` registers the attachment (see
+// `rpc_call` docs in routes_misc.rs) and emits `attached` there.
+
+fn browser_rpc(port: u16, method: &str, input_json: &str) -> (u16, String) {
+    http_post(
+        port,
+        &format!("/api/rpc/experimental.browser/{method}"),
+        &format!("{{\"input\":{input_json}}}"),
+    )
+}
+
+fn browser_ticket(port: u16, session_id: &str, connection_id: &str) -> String {
+    let (status, body) = browser_rpc(
+        port,
+        "tunnel.ticket",
+        &format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"protocol\":1}}"),
+    );
+    assert_eq!(status, 200, "tunnel.ticket body: {body}");
+    assert_contains(&body, "\"expiresIn\":30", "ticket expiresIn (30s TTL)");
+    assert_contains(&body, "\"protocol\":1", "ticket protocol");
+    assert_contains(&body, "\"path\":\"/api/experimental/browser/tunnel\"", "ticket path");
+    extract_field(&body, "ticket")
+}
+
+/// Raw-bytes variant of `ws_recv_frame` (StreamWire payloads and
+/// close codes are not valid lossy UTF-8).
+fn ws_recv_frame_bytes(stream: &mut TcpStream, timeout: Duration) -> Option<(u8, Vec<u8>)> {
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).ok()?;
+    let opcode = head[0] & 0x0f;
+    let masked = head[1] & 0x80 != 0;
+    let len = match head[1] & 0x7f {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as u64
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext)
+        }
+        low => low as u64,
+    };
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).ok()?;
+    }
+    let mut payload = vec![0u8; len as usize];
+    stream.read_exact(&mut payload).ok()?;
+    if masked {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+    Some((opcode, payload))
+}
+
+/// `StreamWire` frame (`stream-wire.ts:37-47,115-131`): 10-byte
+/// header `[version=1, type, streamID u32 BE, len u32 BE]`.
+fn mux_frame(frame_type: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![1u8, frame_type];
+    frame.extend_from_slice(&stream_id.to_be_bytes());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn mux_open_frame(stream_id: u32, host: &str, port: u16, initial_window: u32) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&port.to_be_bytes());
+    payload.extend_from_slice(&initial_window.to_be_bytes());
+    payload.extend_from_slice(host.as_bytes());
+    mux_frame(1, stream_id, &payload) // OPEN=1
+}
+
+/// Local TCP echo server (upstream test's `Bun.listen` echo,
+/// `browser-tunnel.test.ts:54-67`): echoes bytes until EOF.
+fn spawn_tcp_echo_server() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("echo listener");
+    let port = listener.local_addr().expect("echo addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut conn) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match conn.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if conn.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn browser_rpc_ticket_upgrades_and_echoes_over_egress_mux() {
+    let server = start_server();
+    let (session_id, connection_id) = ("ses_rpc_ticket", "conn_rpc_ticket");
+    let ticket = browser_ticket(server.port, session_id, connection_id);
+    let echo_port = spawn_tcp_echo_server();
+    let dir = server.directory.display().to_string();
+    let path = format!("/api/experimental/browser/tunnel?location[directory]={dir}");
+    let headers = [
+        format!("x-opencode-browser-ticket: {ticket}"),
+        format!("x-opencode-browser-session: {session_id}"),
+        format!("x-opencode-browser-connection: {connection_id}"),
+        "x-opencode-browser-protocol: 1".to_owned(),
+    ];
+    let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+    let (mut ws, _status_line) = ws_connect(server.port, &path, &header_refs);
+
+    // OPEN{1, 127.0.0.1:echo, 4096} -> OPENED{1} (test :189-197).
+    ws_send_binary(&mut ws, &mux_open_frame(1, "127.0.0.1", echo_port, 4096));
+    let (opcode, payload) = ws_recv_frame_bytes(&mut ws, Duration::from_secs(5)).expect("OPENED frame");
+    assert_eq!(opcode, 2, "binary frame opcode");
+    assert_eq!(payload[1], 2, "OPENED frame type");
+    assert_eq!(u32::from_be_bytes(payload[2..6].try_into().unwrap()), 1, "OPENED streamID");
+
+    // DATA[120] -> echo DATA[120] (test :198-199); a WINDOW_UPDATE
+    // credit frame may arrive first.
+    ws_send_binary(&mut ws, &mux_frame(3, 1, &[120])); // DATA=3
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (opcode, payload) = ws_recv_frame_bytes(&mut ws, Duration::from_secs(5)).expect("DATA echo frame");
+        assert_eq!(opcode, 2, "binary frame opcode");
+        if payload[1] == 3 {
+            assert_eq!(u32::from_be_bytes(payload[2..6].try_into().unwrap()), 1, "DATA streamID");
+            assert_eq!(&payload[10..], &[120], "echoed DATA payload");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no DATA echo before deadline");
+    }
+    ws_send_close(&mut ws);
+}
+
+#[test]
+fn browser_rpc_second_ticket_mints_and_second_upgrade_supersedes_first_4001() {
+    let server = start_server();
+    let (session_id, connection_id) = ("ses_rpc_replace", "conn_rpc_replace");
+    let first_ticket = browser_ticket(server.port, session_id, connection_id);
+    let dir = server.directory.display().to_string();
+    let path = format!("/api/experimental/browser/tunnel?location[directory]={dir}");
+    let ticket_headers = |ticket: &str| {
+        vec![
+            format!("x-opencode-browser-ticket: {ticket}"),
+            format!("x-opencode-browser-session: {session_id}"),
+            format!("x-opencode-browser-connection: {connection_id}"),
+            "x-opencode-browser-protocol: 1".to_owned(),
+        ]
+    };
+    let headers = ticket_headers(&first_ticket);
+    let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+    let (mut ws, _status_line) = ws_connect(server.port, &path, &header_refs);
+
+    // Upstream `tunnel.ticket` only mints for the live attachment
+    // (`connection.ts:357-410`) — r37: no re-registration. A
+    // second upgrade supersedes the first mux, closing it 4001
+    // "superseded" (`connection.ts:379-383`); attachment-level
+    // replacement (4002) is driven by `attach`, covered below.
+    let second_ticket = browser_ticket(server.port, session_id, connection_id);
+    assert_ne!(second_ticket, first_ticket, "each mint is a fresh ticket");
+    let headers = ticket_headers(&second_ticket);
+    let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+    let (_ws2, _status_line) = ws_connect(server.port, &path, &header_refs);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let close_code = loop {
+        let (opcode, payload) = ws_recv_frame_bytes(&mut ws, Duration::from_secs(5)).expect("supersede close frame");
+        if opcode == 8 {
+            break if payload.len() >= 2 {
+                u16::from_be_bytes([payload[0], payload[1]])
+            } else {
+                1005
+            };
+        }
+        assert!(Instant::now() < deadline, "first socket never closed 4001");
+    };
+    assert_eq!(close_code, 4001, "superseded close code (CLOSE_ATTACHMENT_CLOSED)");
+}
+
+#[test]
+fn browser_rpc_ticket_emits_attached_control_event() {
+    let server = start_server();
+    // Subscribe to SSE first (raw chunked stream; substring scan).
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("sse connect");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("sse timeout");
+    stream
+        .write_all(format!("GET /api/event HTTP/1.1\r\nHost: {HOST}:{}\r\n\r\n", server.port).as_bytes())
+        .expect("sse request");
+    let mut received = String::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !received.contains("server.connected") && Instant::now() < deadline {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => received.push_str(&String::from_utf8_lossy(&buf[..n])),
+        }
+    }
+    assert_contains(&received, "server.connected", "sse seed before ticket RPC");
+
+    let _ticket = browser_ticket(server.port, "ses_rpc_attached", "conn_rpc_attached");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !received.contains("rpc.experimental.browser.control") && Instant::now() < deadline {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => received.push_str(&String::from_utf8_lossy(&buf[..n])),
+        }
+    }
+    assert_contains(&received, "\"type\":\"attached\"", "attached control type");
+    assert_contains(&received, "\"connectionID\":\"conn_rpc_attached\"", "attached connectionID");
+    assert_contains(
+        &received,
+        "\"capabilities\":[\"tunnel.ws.v1\"]",
+        "attached capabilities (stream enabled)",
+    );
+}
+
+#[test]
+fn browser_rpc_legacy_open_read_write_close_roundtrip() {
+    let server = start_server();
+    let (session_id, connection_id) = ("ses_rpc_legacy", "conn_rpc_legacy");
+    let echo_port = spawn_tcp_echo_server();
+    let target = format!("{{\"host\":\"127.0.0.1\",\"port\":{echo_port}}}");
+
+    // No attachment yet: upstream liveAttachment failure shape
+    // (connection.ts:257 declared `unavailable` with data {}).
+    let (status, body) = browser_rpc(
+        server.port,
+        "tunnel.open",
+        &format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"target\":{target}}}"),
+    );
+    assert_eq!(status, 400, "legacy open without attachment body: {body}");
+    assert_contains(&body, "\"_tag\":\"RpcError\"", "no-attachment _tag");
+    assert_contains(&body, "\"type\":\"unavailable\"", "no-attachment type");
+    assert_contains(&body, "Browser attachment is unavailable", "no-attachment message");
+    assert_contains(&body, "\"data\":{}", "no-attachment declared data");
+
+    // Invalid input: missing attachment fields (core rpc.ts:117-119).
+    let (status, body) = browser_rpc(server.port, "tunnel.ticket", "{}");
+    assert_eq!(status, 400, "ticket invalid input body: {body}");
+    assert_contains(&body, "\"type\":\"rpc.invalid_input\"", "ticket invalid_input type");
+
+    // Register via ticket, then grant (void output omitted -> {}).
+    let _ticket = browser_ticket(server.port, session_id, connection_id);
+    let (status, body) = browser_rpc(
+        server.port,
+        "tunnel.grant",
+        &format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"target\":{target}}}"),
+    );
+    assert_eq!(status, 200, "tunnel.grant body: {body}");
+    assert_eq!(body.trim(), "{}", "grant void output is bare {{}}");
+
+    // Protected management port cannot be granted (egress-policy.ts:212-214).
+    let (status, body) = browser_rpc(
+        server.port,
+        "tunnel.grant",
+        &format!(
+            "{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"target\":{{\"host\":\"127.0.0.1\",\"port\":22}}}}"
+        ),
+    );
+    assert_eq!(status, 400, "grant protected port body: {body}");
+    assert_contains(&body, "\"type\":\"unavailable\"", "grant protected type");
+    assert_contains(&body, "Cannot grant protected management port 22.", "grant protected message");
+
+    // Legacy roundtrip (upstream test 2 shape, :241-246).
+    let (status, body) = browser_rpc(
+        server.port,
+        "tunnel.open",
+        &format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"target\":{target}}}"),
+    );
+    assert_eq!(status, 200, "tunnel.open body: {body}");
+    let tunnel_id = extract_field(&body, "output");
+    let tunnel = format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"tunnelID\":\"{tunnel_id}\"");
+    let (status, body) = browser_rpc(server.port, "tunnel.write", &format!("{tunnel},\"data\":\"eA==\"}}"));
+    assert_eq!(status, 200, "tunnel.write body: {body}");
+    let (status, body) = browser_rpc(server.port, "tunnel.read", &format!("{tunnel}}}"));
+    assert_eq!(status, 200, "tunnel.read body: {body}");
+    assert_contains(&body, "\"data\":\"eA==\"", "legacy read echoes x base64");
+    assert_contains(&body, "\"eof\":false", "legacy read not eof");
+
+    // Policy-checked legacy open: management port blocked (test 1 :201-209 shape).
+    let (status, body) = browser_rpc(
+        server.port,
+        "tunnel.open",
+        &format!(
+            "{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"target\":{{\"host\":\"127.0.0.1\",\"port\":22}}}}"
+        ),
+    );
+    assert_eq!(status, 400, "legacy open protected port body: {body}");
+    assert_contains(&body, "\"type\":\"unavailable\"", "legacy protected type");
+    assert_contains(&body, "blocked", "legacy protected message contains blocked");
+
+    let (status, body) = browser_rpc(server.port, "tunnel.close", &format!("{tunnel}}}"));
+    assert_eq!(status, 200, "tunnel.close body: {body}");
+    let (status, body) = browser_rpc(server.port, "tunnel.read", &format!("{tunnel}}}"));
+    assert_eq!(status, 400, "read after close body: {body}");
+    assert_contains(&body, "Browser tunnel is closed or unknown.", "read after close message");
+
+    // Unknown method on the known id keeps rpc.unavailable
+    // (`attach` itself is implemented since r37, covered below).
+    let (status, body) = browser_rpc(
+        server.port,
+        "bogus.method",
+        &format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"version\":4}}"),
+    );
+    assert_eq!(status, 400, "unknown method body: {body}");
+    assert_contains(&body, "\"type\":\"rpc.unavailable\"", "unknown method unavailable type");
+    assert_contains(
+        &body,
+        "\"message\":\"RPC is unavailable: experimental.browser\"",
+        "unknown method message",
+    );
+}
+
+// --- browser plugin list + attach/state/command/result (round 37-1) ---
+//
+// Upstream: the builtin list always carries `opencode.browser`
+// (`internal.ts:270`; both browser-tunnel tests poll for its id,
+// `browser-tunnel.test.ts:95-100`) with `Plugin.Info` shape
+// `{id, source:{type:"builtin"}, features:{server:true},
+// state:{status:"active"}}` (`schema/plugin.ts:51-56`,
+// `core/plugin.ts:306-313` slotInfo default). `attach`
+// (`rpc.ts:753-755`, `connection.ts:268-327`) parks until
+// closed/replaced and emits the `attached` control after the
+// permission sync (Rust has no sync to wait on — emission at
+// registration, documented divergence in `rpc_call`); a following
+// `tunnel.ticket` only mints (`connection.ts:357-410`). `state`
+// publishes browser state (`rpc.ts:758`), `command` fetches the
+// parked `Command` (`rpc.ts:759`), `result` settles it
+// (`rpc.ts:760`); the Rust-alone parking input is an optional
+// `command` payload simulating the internal `request.started` spill.
+
+#[test]
+fn browser_plugin_list_contains_opencode_browser() {
+    let server = start_server();
+    let (status, body) = http_get(server.port, "/api/plugin");
+    assert_eq!(status, 200, "GET /api/plugin body: {body}");
+    assert_contains(&body, "\"id\":\"opencode.browser\"", "plugin list browser id");
+    assert_contains(&body, "\"source\":{\"type\":\"builtin\"}", "plugin list browser source");
+    assert_contains(
+        &body,
+        "\"features\":{\"server\":true}",
+        "plugin list browser features (slotInfo default)",
+    );
+    assert_contains(&body, "\"state\":{\"status\":\"active\"}", "plugin list browser state");
+    assert_contains(
+        &body,
+        &server.directory.display().to_string(),
+        "plugin list location.directory value",
+    );
+}
+
+/// Create a real session (attach validates existence/location,
+/// `connection.ts:270-274`) and return its id.
+fn browser_create_session(port: u16) -> String {
+    let (status, body) = http_post(port, "/api/session", "{}");
+    assert_eq!(status, 200, "session create body: {body}");
+    extract_field(&body, "id")
+}
+
+/// POST `payload` without waiting for the response head: the
+/// parked `attach` RPC answers only on close/replacement. The
+/// thread reads until the response completes (or gives up at 30s).
+fn browser_rpc_background(port: u16, path: &str, payload: &str) -> std::thread::JoinHandle<(u16, String)> {
+    let path = path.to_owned();
+    let payload = payload.to_owned();
+    std::thread::spawn(move || {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else {
+            return (0, String::new());
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        if stream.write_all(request.as_bytes()).is_err() {
+            return (0, String::new());
+        }
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if response_complete(&raw) {
+                break;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        parse_response(&raw).unwrap_or_else(|_| (0, String::from_utf8_lossy(&raw).into_owned()))
+    })
+}
+
+/// Read SSE chunks into `received` until `needle` appears.
+fn browser_sse_until(stream: &mut TcpStream, received: &mut String, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut buf = [0u8; 4096];
+    while !received.contains(needle) && Instant::now() < deadline {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => received.push_str(&String::from_utf8_lossy(&buf[..n])),
+        }
+    }
+    assert_contains(received, needle, "browser SSE needle");
+}
+
+#[test]
+fn browser_rpc_attach_ticket_ws_command_result_and_replacement() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let session_id = browser_create_session(server.port);
+    let connection_id = "conn_attach_1";
+
+    // SSE first (upstream `attachBrowser` subscribes before
+    // attach, browser-tunnel.test.ts:109-121).
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port));
+    let mut sse = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("sse connect");
+    sse.set_read_timeout(Some(Duration::from_secs(5))).expect("sse timeout");
+    sse.write_all(format!("GET /api/event HTTP/1.1\r\nHost: {HOST}:{}\r\n\r\n", server.port).as_bytes())
+        .expect("sse request");
+    let mut received = String::new();
+    browser_sse_until(&mut sse, &mut received, "server.connected");
+
+    // Park a command before any attachment registers (bounded
+    // pre-attach queue; delivered at attach registration).
+    let (status, body) = browser_rpc(
+        server.port,
+        "command",
+        &format!(
+            "{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"requestID\":\"req-early\",\
+             \"command\":{{\"action\":{{\"type\":\"tabs.list\"}},\"files\":[]}}}}"
+        ),
+    );
+    assert_eq!(status, 200, "park command pre-attach body: {body}");
+    assert_eq!(body.trim(), "{}", "park command ack is bare {{}}");
+
+    // Attach parks in the background; `attached` control +
+    // capabilities arrive at registration (test :122-137).
+    let attach_path = format!("/api/rpc/experimental.browser/attach?location[directory]={dir}");
+    let attach_payload = format!("{{\"input\":{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"version\":4}}}}");
+    let first_attach = browser_rpc_background(server.port, &attach_path, &attach_payload);
+    browser_sse_until(&mut sse, &mut received, "\"type\":\"attached\"");
+    assert_contains(&received, &format!("\"connectionID\":\"{connection_id}\""), "attached connectionID");
+    assert_contains(
+        &received,
+        "\"capabilities\":[\"tunnel.ws.v1\"]",
+        "attached capabilities (stream enabled default)",
+    );
+    // The pre-attach command is delivered (control emitted) on attach.
+    browser_sse_until(&mut sse, &mut received, "\"type\":\"command\"");
+    assert_contains(&received, "\"requestID\":\"req-early\"", "command control requestID");
+
+    // state publish: attached pair accepted, unknown pair unavailable.
+    let (status, body) = browser_rpc(
+        server.port,
+        "state",
+        &format!(
+            "{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\
+             \"state\":{{\"tabs\":[],\"focusedTabID\":null}}}}"
+        ),
+    );
+    assert_eq!(status, 200, "state publish body: {body}");
+    let (status, body) = browser_rpc(
+        server.port,
+        "state",
+        &format!(
+            "{{\"sessionID\":\"{session_id}\",\"connectionID\":\"nope\",\
+             \"state\":{{\"tabs\":[],\"focusedTabID\":null}}}}"
+        ),
+    );
+    assert_eq!(status, 400, "state unknown attachment body: {body}");
+    assert_contains(&body, "\"message\":\"Browser is unavailable.\"", "state unavailable message");
+
+    // command fetch returns the parked Command (peek).
+    let (status, body) = browser_rpc(
+        server.port,
+        "command",
+        &format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"requestID\":\"req-early\"}}"),
+    );
+    assert_eq!(status, 200, "command fetch body: {body}");
+    assert_contains(&body, "\"tabs.list\"", "fetched command action type");
+
+    // result settles: pending drops, re-fetch is unavailable.
+    let (status, body) = browser_rpc(
+        server.port,
+        "result",
+        &format!(
+            "{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"requestID\":\"req-early\",\
+             \"outcome\":{{\"type\":\"success\",\"result\":{{\"value\":{{\"tabs\":[]}},\"files\":[]}}}}}}"
+        ),
+    );
+    assert_eq!(status, 200, "result settle body: {body}");
+    let (status, body) = browser_rpc(
+        server.port,
+        "command",
+        &format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"requestID\":\"req-early\"}}"),
+    );
+    assert_eq!(status, 400, "command fetch after settle body: {body}");
+    assert_contains(
+        &body,
+        "\"message\":\"Browser request is no longer available.\"",
+        "settled command unavailable message",
+    );
+
+    // ticket mints for the attached pair and upgrades over WS to an
+    // OPENED echo exchange (test :139-199 shape, condensed).
+    let ticket = browser_ticket(server.port, &session_id, connection_id);
+    let echo_port = spawn_tcp_echo_server();
+    let path = format!("/api/experimental/browser/tunnel?location[directory]={dir}");
+    let headers = [
+        format!("x-opencode-browser-ticket: {ticket}"),
+        format!("x-opencode-browser-session: {session_id}"),
+        format!("x-opencode-browser-connection: {connection_id}"),
+        "x-opencode-browser-protocol: 1".to_owned(),
+    ];
+    let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+    let (mut ws, _status_line) = ws_connect(server.port, &path, &header_refs);
+    ws_send_binary(&mut ws, &mux_open_frame(1, "127.0.0.1", echo_port, 4096));
+    let (opcode, payload) = ws_recv_frame_bytes(&mut ws, Duration::from_secs(5)).expect("OPENED frame");
+    assert_eq!(opcode, 2, "binary opcode");
+    assert_eq!(payload[1], 2, "OPENED frame type");
+    assert_eq!(u32::from_be_bytes(payload[2..6].try_into().unwrap()), 1, "OPENED streamID");
+
+    // Replacement attach (new connectionID, same session) closes
+    // the first socket 4002 + resolves the first attach
+    // "replaced" (test :211-216).
+    let replacement_payload = format!("{{\"input\":{{\"sessionID\":\"{session_id}\",\"connectionID\":\"replacement\",\"version\":4}}}}");
+    let _replacement_attach = browser_rpc_background(server.port, &attach_path, &replacement_payload);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let close_code = loop {
+        let (opcode, payload) = ws_recv_frame_bytes(&mut ws, Duration::from_secs(5)).expect("replacement close frame");
+        if opcode == 8 {
+            break if payload.len() >= 2 {
+                u16::from_be_bytes([payload[0], payload[1]])
+            } else {
+                1005
+            };
+        }
+        assert!(Instant::now() < deadline, "first socket never closed 4002");
+    };
+    assert_eq!(close_code, 4002, "replacement close code (CLOSE_ATTACHMENT_REPLACED)");
+    let (status, body) = first_attach.join().expect("first attach thread");
+    assert_eq!(status, 200, "first attach resolved body: {body}");
+    assert_contains(&body, "\"output\":\"replaced\"", "first attach outcome replaced");
+    // The replacement attach stays parked (its thread detaches;
+    // the server child is reaped at test end).
+}
+
 // --- Persistent PTY pre-attach output capture (round 23-14) ---
 //
 // Upstream (`persistent-pty.test.ts` `waitForText`, :718-732): output

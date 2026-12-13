@@ -3265,6 +3265,139 @@ fn machine_file_ticket_mint_requires_password_auth() {
     assert_contains(&body, "\"UnauthorizedError\"", "forged machine ticket tag");
 }
 
+/// R36 T7 regression (`docs/r36-machine-routes.md` §3): upstream
+/// `machine-routes.test.ts` "without a password a file ticket is the
+/// plain read URL" expects the mint URL built with WHATWG
+/// `URLSearchParams` form-encoding (`gpu%3A%7E%2Fa+b.png`), not
+/// `encodeURIComponent` semantics (`gpu%3A~%2Fa%20b.png`). Pins the
+/// producer string exactly (no-password plain URL, password ticket
+/// URL, and the `wrk_…` workspace variant), and the consumer side:
+/// form-encoded (`+`/`%7E`), producer, and legacy (`%20`/`~`) queries
+/// all decode to the same path (the ticket HMAC binds the decoded
+/// text), for `<machine>:~/…` and `<wrk_id>:/…` paths naming a file
+/// with a space and a tilde in its name.
+#[test]
+fn machine_file_ticket_url_form_encoding_parity() {
+    // No password: mint returns the plain read URL (T7 shape).
+    {
+        let server = start_server();
+        write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+        let (status, body) = http_request_auth(
+            "POST",
+            server.port,
+            "/api/experimental/machine",
+            Some("{\"name\":\"gpu\",\"reach\":[{\"type\":\"url\",\"url\":\"https://gpu.test\"}]}"),
+            Some(AUTH),
+        );
+        assert_eq!(status, 200, "machine add for encoding test body: {body}");
+        std::fs::write(server.directory.join("a b.png"), "space name\n").expect("write space-name file");
+        std::fs::write(server.directory.join("a b~c.png"), "tilde name\n").expect("write tilde-name file");
+
+        let mint_url = |path: &str| -> String {
+            let mint_body = format!("{{\"path\":{}}}", serde_json_string(path));
+            let (status, body) = http_request("POST", server.port, "/api/experimental/machine/file/ticket", Some(&mint_body));
+            assert_eq!(status, 200, "mint {path} body: {body}");
+            json_string_after(&body, "\"url\":\"")
+        };
+
+        // Producer: exact upstream strings.
+        let url = mint_url("gpu:~/a b.png");
+        assert_eq!(
+            url, "/api/experimental/machine/file/read?path=gpu%3A%7E%2Fa+b.png",
+            "T7 plain ticket url"
+        );
+        let tilde_url = mint_url("gpu:~/a b~c.png");
+        assert_eq!(
+            tilde_url, "/api/experimental/machine/file/read?path=gpu%3A%7E%2Fa+b%7Ec.png",
+            "tilde-name ticket url"
+        );
+
+        // Producer URL reads back.
+        let (status, body) = http_request("GET", server.port, &tilde_url, None);
+        assert_eq!(status, 200, "producer-url read body: {body}");
+        assert_eq!(body, "tilde name\n", "producer-url read contents");
+
+        // Consumer: form-encoded and legacy component-encoded queries
+        // decode to the same machine path (`~/` expands to the served
+        // directory; a mid-name `~` stays literal).
+        for (encoded, expected) in [
+            ("gpu%3A%7E%2Fa+b.png", "space name\n"),
+            ("gpu%3A~%2Fa%20b.png", "space name\n"),
+            ("gpu%3A%7E%2Fa+b%7Ec.png", "tilde name\n"),
+            ("gpu%3A~%2Fa%20b~c.png", "tilde name\n"),
+        ] {
+            let read_path = format!("/api/experimental/machine/file/read?path={encoded}");
+            let (status, body) = http_request("GET", server.port, &read_path, None);
+            assert_eq!(status, 200, "read {encoded} body: {body}");
+            assert_eq!(body, expected, "read {encoded} contents");
+        }
+
+        // Workspace prefix: same producer encoding, same decoding.
+        let root_str = server.directory.display().to_string();
+        let create_body = format!("{{\"name\":\"wrk_enc123\",\"directory\":\"{root_str}\",\"provider\":\"disk\"}}");
+        let (status, body) = http_request("POST", server.port, "/api/experimental/machine/workspace", Some(&create_body));
+        assert_eq!(status, 200, "workspace create for encoding test body: {body}");
+        let url = mint_url("wrk_enc123:/a b~c.png");
+        assert_eq!(
+            url, "/api/experimental/machine/file/read?path=wrk_enc123%3A%2Fa+b%7Ec.png",
+            "workspace ticket url"
+        );
+        for read_path in [url.as_str(), "/api/experimental/machine/file/read?path=wrk_enc123%3A%2Fa%20b~c.png"] {
+            let (status, body) = http_request("GET", server.port, read_path, None);
+            assert_eq!(status, 200, "workspace read {read_path} body: {body}");
+            assert_eq!(body, "tilde name\n", "workspace read {read_path} contents");
+        }
+    }
+
+    // Password: the ticket rides after the form-encoded path, reads
+    // alone, and binds the decoded path text under either encoding.
+    {
+        let server = start_server_with_password("secret");
+        write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+        let (status, body) = http_request_auth(
+            "POST",
+            server.port,
+            "/api/experimental/machine",
+            Some("{\"name\":\"gpu\",\"reach\":[{\"type\":\"url\",\"url\":\"https://gpu.test\"}]}"),
+            Some(AUTH),
+        );
+        assert_eq!(status, 200, "machine add for password encoding test body: {body}");
+        std::fs::write(server.directory.join("a b.png"), "ticketed space name\n").expect("write space-name file");
+
+        let mint_body = format!("{{\"path\":{}}}", serde_json_string("gpu:~/a b.png"));
+        let (status, body) = http_request_auth(
+            "POST",
+            server.port,
+            "/api/experimental/machine/file/ticket",
+            Some(&mint_body),
+            Some(AUTH),
+        );
+        assert_eq!(status, 200, "password mint body: {body}");
+        let url = json_string_after(&body, "\"url\":\"");
+        assert!(
+            url.starts_with("/api/experimental/machine/file/read?path=gpu%3A%7E%2Fa+b.png&ticket="),
+            "password ticket url form-encoded: {url}"
+        );
+        assert!(
+            !url.contains("%20") && !url.contains('~'),
+            "no component encoding in ticket url: {url}"
+        );
+        let ticket = url
+            .split_once("&ticket=")
+            .unwrap_or_else(|| panic!("password ticket url carries no ticket: {url}"))
+            .1
+            .to_string();
+        assert!(!ticket.is_empty(), "password ticket url carries an empty ticket: {url}");
+
+        for encoded in ["gpu%3A%7E%2Fa+b.png", "gpu%3A~%2Fa%20b.png"] {
+            let read_path = format!("/api/experimental/machine/file/read?path={encoded}&ticket={ticket}");
+            let (status, body) = http_request("GET", server.port, &read_path, None);
+            assert_eq!(status, 200, "ticket read {encoded} body: {body}");
+            assert_eq!(body, "ticketed space name\n", "ticket read {encoded} contents");
+        }
+    }
+}
+
 /// Minimal JSON string escaping for building the ticket-mint body.
 fn serde_json_string(value: &str) -> String {
     let mut out = String::from("\"");

@@ -2462,13 +2462,70 @@ async fn rewrite_empty_500(resp: axum::response::Response, route: &str) -> axum:
     }
 }
 
+/// Axum `Json` extractor rejections surface as bare plain-text 400s
+/// (`"Failed to parse the request body as JSON: …"`). Upstream request
+/// decoding failures are the JSON `InvalidRequestError{kind:"Payload"}`
+/// shape (`schema-error.test.ts:50-52`). Rewrite exactly that
+/// rejection class at this boundary — status, content-type
+/// `text/plain`, and the axum prefix — buffering at most 8 KiB.
+/// Axum stamps no content-length at middleware stage (same as in
+/// `rewrite_empty_500`), so length cannot gate this: bodies that
+/// advertise >8 KiB pass through untouched, unknown-length bodies
+/// are buffered to the cap (the rejection itself is a short string).
+/// Every other 400 (mapped JSON errors, handler plain-text bodies)
+/// is reconstructed byte-identical.
+async fn rewrite_json_rejection(resp: axum::response::Response) -> axum::response::Response {
+    use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+    if resp.status() != StatusCode::BAD_REQUEST {
+        return resp;
+    }
+    let plain_text = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/plain"));
+    let advertised_too_big = resp
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|len| len > 8192);
+    if !plain_text || advertised_too_big {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    match axum::body::to_bytes(body, 8192).await {
+        Ok(bytes) if bytes.starts_with(b"Failed to parse the request body as JSON") => (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                "request body must be a JSON object",
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response(),
+        Ok(bytes) => axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                "request body must be a JSON object",
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response(),
+    }
+}
+
 /// Outermost defect layer (upstream `middleware/defect-response.ts`
 /// analogue), registered after `cors_and_site_middleware` so it wraps
 /// it and every handler: caught panics and empty 500s become the
 /// generic `UnknownError` body, logged as `request failed` with the
 /// `ref` plus the redacted route — never the panic payload, request
 /// body, or query credentials. Handlers' own mapped errors are
-/// already systematic and pass through untouched.
+/// already systematic and pass through untouched. Axum `Json`
+/// extractor rejections are likewise rewritten to the upstream
+/// decoding shape (`InvalidRequestError{kind:"Payload"}`).
 async fn defect_response_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let route = defect_redacted_route(req.method(), req.uri());
     let resp = match catch_defect(next.run(req)).await {
@@ -2478,7 +2535,7 @@ async fn defect_response_middleware(req: axum::extract::Request, next: axum::mid
             return defect_unknown_error_response(&ref_id);
         }
     };
-    rewrite_empty_500(resp, &route).await
+    rewrite_json_rejection(rewrite_empty_500(resp, &route).await).await
 }
 
 #[cfg(test)]
@@ -2556,6 +2613,39 @@ mod defect_middleware_tests {
         let ok = (StatusCode::OK, Json(json!({"a": 1}))).into_response();
         let resp = rewrite_empty_500(ok, "GET /x").await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn json_rejection_becomes_invalid_request_payload() {
+        // Axum `Json` extractor rejection shape (plain-text 400) becomes
+        // the upstream decoding body; other 400s pass through intact.
+        let rejection = (
+            StatusCode::BAD_REQUEST,
+            "Failed to parse the request body as JSON: key must be a string at line 1 column 2",
+        )
+            .into_response();
+        let resp = rewrite_json_rejection(rejection).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["_tag"], "InvalidRequestError");
+        assert_eq!(body["kind"], "Payload");
+        assert!(body.get("ref").is_none(), "decoding 400 carries no defect ref: {body}");
+
+        // Handler plain-text 400 (different prefix) is reconstructed.
+        let plain = (StatusCode::BAD_REQUEST, "some handler text").into_response();
+        let resp = rewrite_json_rejection(plain).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes), "some handler text");
+
+        // Mapped JSON 400 untouched.
+        let mapped = (StatusCode::BAD_REQUEST, Json(json!({"_tag": "InvalidRequestError"}))).into_response();
+        let resp = rewrite_json_rejection(mapped).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["_tag"], "InvalidRequestError");
+        assert!(body.get("kind").is_none(), "mapped body must not gain a kind: {body}");
     }
 }
 
