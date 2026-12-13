@@ -3630,15 +3630,18 @@ fn persistent_pty_root_terminal_survives_server_sigkill_and_readopted() {
 
 // --- Real initial winsize for sized persistent creates (R29-4) ---
 //
-// `docs/r29-winsize.md` §10 option b1: when `script` + a fd-closing
-// wrapper (python3, else perl) are on PATH, a persistent create's
-// cols/rows become the child's real initial winsize (inner
-// `stty cols/rows` before `exec` inside `script`); the wrapper
-// closes inherited fds >2 before exec'ing `script`, so no ancestor
-// flock copy reaches the long-lived child. Post-spawn resize stays
-// record-only. Without the chain the create still records its size
-// and the child is a stdio pipe, so the stty leg is gated on the
-// chain being present in the *server's* PATH (inherited here).
+// `docs/r29-winsize.md` §10 option b1 + `docs/r30-winsize.md`
+// option d: a persistent create's cols/rows become the child's real
+// initial winsize. Preferred path is a directly opened PTY pair
+// (`portable-pty` master retained by the hub): the dependency's
+// `pre_exec` closes inherited fds >2 before exec'ing the command,
+// so no ancestor flock copy reaches the long-lived child, and
+// post-spawn resize is a real ioctl (legs below). Without a master
+// spawn the `script`+fd-closing-wrapper chain gives the same
+// initial winsize/fd hygiene with record-only resize; without that
+// chain either, the create still records its size and the child is
+// a stdio pipe, so the stty leg is gated on `stty` being present in
+// the *server's* PATH (inherited here).
 
 /// Whether `program` resolves to an executable file on this test
 /// process's PATH (the server inherits the same PATH).
@@ -3699,7 +3702,7 @@ fn proc_children(ppid: u32) -> Vec<u32> {
 #[cfg(target_os = "linux")]
 #[test]
 fn persistent_pty_create_size_is_real_initial_winsize_and_fds_scrubbed() {
-    if !path_program_present("script") || !(path_program_present("python3") || path_program_present("perl")) {
+    if !path_program_present("stty") {
         return;
     }
     let server = start_server();
@@ -3719,30 +3722,30 @@ fn persistent_pty_create_size_is_real_initial_winsize_and_fds_scrubbed() {
     // the PTY printed "<rows> <cols>" before exec'ing cat.
     wait_for_snapshot_text(server.port, &id, "37 123");
 
-    // Fd hygiene: neither the direct child (`script`, the Info pid)
-    // nor its command child (`cat`) may hold an inherited ancestor
-    // fd — under the flock-wrapped test run that is the harness
-    // lock copy, which would otherwise block later flock runs
-    // forever. Entry counts stay at the small stdio/pty complement.
+    // Fd hygiene: the direct child (the Info pid — the command
+    // itself on the master path, `script` on the fallback chain)
+    // nor any of its children may hold an inherited ancestor fd —
+    // under the flock-wrapped test run that is the harness lock
+    // copy, which would otherwise block later flock runs forever.
+    // Entry counts stay at the small stdio/pty complement.
     let info_path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
     let (status, body) = http_get(server.port, &info_path);
     assert_eq!(status, 200, "GET {info_path} body: {body}");
-    let script_pid = extract_u64_field(&body, "pid") as u32;
-    assert!(script_pid > 0, "sized create pid is the script child: {body}");
+    let child_pid = extract_u64_field(&body, "pid") as u32;
+    assert!(child_pid > 0, "sized create pid is a live direct child: {body}");
 
-    let script_fds = proc_fd_targets(script_pid);
+    let child_fds = proc_fd_targets(child_pid);
     assert!(
-        script_fds.len() <= 8,
-        "script child fd count is the small stdio/pty complement (got {}): {script_fds:?}",
-        script_fds.len()
+        child_fds.len() <= 8,
+        "direct child fd count is the small stdio/pty complement (got {}): {child_fds:?}",
+        child_fds.len()
     );
     assert!(
-        script_fds.iter().all(|target| !target.contains("cargo-bench.lock")),
-        "script child holds no harness flock copy: {script_fds:?}"
+        child_fds.iter().all(|target| !target.contains("cargo-bench.lock")),
+        "direct child holds no harness flock copy: {child_fds:?}"
     );
 
-    let children = proc_children(script_pid);
-    assert!(!children.is_empty(), "script child {script_pid} has its command child");
+    let children = proc_children(child_pid);
     for child_pid in &children {
         let child_fds = proc_fd_targets(*child_pid);
         assert!(
@@ -3755,6 +3758,102 @@ fn persistent_pty_create_size_is_real_initial_winsize_and_fds_scrubbed() {
             "command child {child_pid} holds no harness flock copy: {child_fds:?}"
         );
     }
+
+    let (status, body) = http_delete(server.port, &info_path);
+    assert_eq!(status, 204, "DELETE {info_path} body: {body}");
+}
+
+// --- Real post-spawn resize (R30-4, `docs/r30-winsize.md` option d) ---
+//
+// Upstream `pty-transport.test.ts:98-100`: resize to {rows:31,
+// cols:93}, send "size\n", expect the child to report "31 93".
+// Delivery channels differ by surface in this port: the ordinary
+// transport carries resize as a WS JSON frame (`parse_resize` in
+// `ws_handler`; the HTTP `pty.update` route is still a shape stub
+// in `routes_misc.rs`, outside this round's files), while the
+// persistent surface uses HTTP `persistent_update` ->
+// `PtyHub::resize` -> `PtyHandle::set_size`. Both now perform a
+// real `TIOCSWINSZ` on master-backed spawns, which the loop child
+// (`while read; do stty size; done`) observes directly. On fallback
+// spawns (no master) resize stays record-only and these legs fail
+// by design — that is the pinned divergence they exist to catch.
+
+/// Ordinary transport leg: WS resize frame -> running child reports
+/// the new winsize via `stty size` (`31 93` after 93x31).
+#[test]
+fn ordinary_pty_resize_frame_changes_child_winsize() {
+    if !path_program_present("stty") {
+        return;
+    }
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let create = format!(
+        "{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"while IFS= read -r l; do stty size; done\"],\"cwd\":\"{dir}\",\"title\":\"resize-leg\"}}"
+    );
+    let (status, body) = http_post(server.port, "/api/pty", &create);
+    assert_eq!(status, 200, "POST /api/pty (resize leg) body: {body}");
+    let id = extract_field(&body, "id");
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+
+    // Initial winsize is the ws_handler spawn size (80x24).
+    ws_send_text(&mut stream, "x\n");
+    let received = ws_recv_until(&mut stream, "24 80", Duration::from_secs(5));
+    assert!(received.contains("24 80"), "initial winsize observed by child: {received:?}");
+
+    // Resize frame: applied as a real ioctl, never forwarded to stdin.
+    ws_send_text(&mut stream, "{\"cols\":93,\"rows\":31}");
+    ws_send_text(&mut stream, "y\n");
+    let received = ws_recv_until(&mut stream, "31 93", Duration::from_secs(5));
+    assert!(received.contains("31 93"), "post-resize winsize observed by child: {received:?}");
+    assert!(
+        !received.contains("{\"cols\""),
+        "resize frame was not forwarded to the shell stdin: {received:?}"
+    );
+    drop(stream);
+}
+
+/// Persistent leg: HTTP `persistent_update` size -> hub resize ->
+/// running child reports the new winsize via `stty size` when fed
+/// another line over the attached socket.
+#[test]
+fn persistent_pty_update_resize_changes_child_winsize() {
+    if !path_program_present("stty") {
+        return;
+    }
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_persistent_pty_with_script(server.port, &dir, "while IFS= read -r l; do stty size; done", "winsize-resize");
+    let ticket = mint_persistent_connect_ticket(server.port, &id);
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    // Wait for the attach handshake before sending (early input is
+    // dropped by design, R28-1).
+    let received = ws_recv_until(&mut stream, "attached", Duration::from_secs(5));
+    assert!(received.contains("attached"), "attach handshake received: {received:?}");
+
+    ws_send_text(&mut stream, "x\n");
+    let received = ws_recv_until(&mut stream, "24 80", Duration::from_secs(5));
+    assert!(
+        received.contains("24 80"),
+        "initial winsize observed by persistent child: {received:?}"
+    );
+
+    let info_path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_put(server.port, &info_path, "{\"size\":{\"cols\":93,\"rows\":31}}");
+    assert_eq!(status, 200, "PUT {info_path} resize body: {body}");
+    assert_contains(&body, "\"cols\":93", "persistent resize records cols");
+    assert_contains(&body, "\"rows\":31", "persistent resize records rows");
+
+    ws_send_text(&mut stream, "y\n");
+    let received = ws_recv_until(&mut stream, "31 93", Duration::from_secs(5));
+    assert!(
+        received.contains("31 93"),
+        "post-resize winsize observed by persistent child: {received:?}"
+    );
+    ws_send_close(&mut stream);
+    drop(stream);
 
     let (status, body) = http_delete(server.port, &info_path);
     assert_eq!(status, 204, "DELETE {info_path} body: {body}");

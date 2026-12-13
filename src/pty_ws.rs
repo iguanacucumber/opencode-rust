@@ -29,18 +29,23 @@
 //! `4404`/`1012`, and ticket-gated attach. This module is a stdio shell
 //! reached through pipes, so none of that holds:
 //!
-//! - Initial winsize can be real, post-spawn resize cannot: when the
-//!   util-linux `script` + fd-scrubbing wrapper chain is available
-//!   (see [`spawn_terminal_clean`] / the spawn section below), a sized
-//!   hub spawn and the classic [`ws_handler`] spawn run on a real PTY
-//!   slave whose initial size is set by an inner `stty cols/rows`
-//!   prefix before `exec`. This process still holds no master/slave fd,
-//!   so there is no `TIOCSWINSZ` after spawn: resize *messages* (HTTP
-//!   `pty.update` handled by the future route layer through
-//!   [`PtyHub::resize`], or a JSON text frame such as
-//!   `{"cols":120,"rows":40}` arriving here) are only **recorded** as a
-//!   [`TerminalSize`] on the handle / in `ws_handler`; programs never
-//!   see a post-spawn window-size change.
+//! - Winsize is real (initial *and* post-spawn) on the master-backed
+//!   path: sized hub spawns ([`spawn_terminal_clean`]) and the classic
+//!   [`ws_handler`] spawn prefer a directly opened PTY pair via the
+//!   `portable-pty` dependency (see the spawn section below; the
+//!   dependency's unix `pre_exec` closes inherited fds >2 in the
+//!   child, so this crate's `#![forbid(unsafe_code)]` and the flock
+//!   fd hygiene both hold). This process holds the master fd, so a
+//!   later resize *message* (HTTP persistent `pty.update` through
+//!   [`PtyHub::resize`] / [`PtyHandle::set_size`], an attach
+//!   `control`/`resize`, or a JSON text frame such as
+//!   `{"cols":120,"rows":40}` arriving here) performs a real
+//!   `TIOCSWINSZ` and the running program observes the new size
+//!   (plus `SIGWINCH`). On the fallback paths (no master spawn: the
+//!   util-linux `script` + fd-scrubbing wrapper chain, whose initial
+//!   winsize is set by an inner `stty cols/rows` prefix before
+//!   `exec`, or plain stdio pipes) no master fd is held, so resize
+//!   stays **recorded-only** as a [`TerminalSize`].
 //! - Line discipline (`isatty() == true`, kernel echo, canonical
 //!   input, ONLCR) holds only on that real-PTY path. On the stdio
 //!   fallback the shell is non-interactive: no prompt, no echo of
@@ -80,7 +85,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -103,11 +108,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Recorded terminal size. Named at create, it becomes the child's
-/// real initial winsize on the `script`+wrapper spawn path (see
-/// [`spawn_terminal_clean`]); with a stdio shell it is bookkeeping
-/// only, and post-spawn changes are always record-only — nothing
-/// performs a later PTY window-size ioctl (see the module-level
-/// limitations).
+/// real initial winsize on the master-backed spawn path (see
+/// [`spawn_terminal_clean`]) and, on that path, post-spawn changes
+/// are applied with a real PTY window-size ioctl; on the
+/// `script`+wrapper fallback only the initial size is real and
+/// post-spawn changes are record-only, and with a stdio shell the
+/// size is bookkeeping only (see the module-level limitations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalSize {
     /// Columns (`cols` / `columns` in resize messages).
@@ -137,6 +143,35 @@ fn effective_size(size: TerminalSize) -> TerminalSize {
     TerminalSize {
         cols: if size.cols == 0 { default.cols } else { size.cols },
         rows: if size.rows == 0 { default.rows } else { size.rows },
+    }
+}
+
+/// Shared handle to an opened PTY master (`portable-pty`): `resize`
+/// takes `&self`, but the trait object is only `Send` (the unix
+/// implementation guards its writer-taken flag with a `RefCell`), so
+/// the master sits behind a `Mutex` for cross-thread sharing.
+type MasterPtyHandle = Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>;
+
+/// [`TerminalSize`] as a `portable-pty` size (pixel dimensions 0).
+fn pty_size(size: TerminalSize) -> portable_pty::PtySize {
+    portable_pty::PtySize {
+        rows: size.rows,
+        cols: size.cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+/// Apply a real window-size change to an opened PTY master
+/// (`TIOCSWINSZ`; the child also receives `SIGWINCH`). A zero
+/// dimension falls back to the [`TerminalSize`] default, matching
+/// spawn. Failures are logged and swallowed: callers treat resize as
+/// record-plus-best-effort-ioctl, exactly as the record-only paths
+/// behave.
+fn master_resize(master: &MasterPtyHandle, size: TerminalSize) {
+    let size = effective_size(size);
+    if let Err(err) = lock(master).resize(pty_size(size)) {
+        tracing::warn!("pty_ws: master winsize resize to {}x{} failed: {err}", size.cols, size.rows);
     }
 }
 
@@ -199,7 +234,7 @@ fn spawn_child_env(cmd: &[String], cwd: &Path, capture_output: bool, env: &[(Str
     command.spawn()
 }
 
-fn kill_and_wait(child: &mut Child) {
+fn kill_and_wait(child: &mut (dyn portable_pty::Child + Send + Sync)) {
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -364,14 +399,20 @@ pub struct PtyHandle {
     pub cmd: Vec<String>,
     /// Working directory the child was spawned in.
     pub cwd: PathBuf,
-    child: Arc<Mutex<Child>>,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
+    stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    /// Opened PTY master for master-backed spawns: post-spawn
+    /// [`PtyHandle::set_size`] performs a real `TIOCSWINSZ` through
+    /// it. `None` on the `script`/stdio fallback paths (record-only
+    /// resize there).
+    master: Option<MasterPtyHandle>,
     size: Arc<Mutex<TerminalSize>>,
     /// Captured stdout/stderr ring, fed by reader threads from spawn
     /// (independent of any socket attach) and shared by all clones.
     output: Arc<Mutex<OutputBuffer>>,
-    /// Number of reader threads draining this child's pipes (0 when the
-    /// child was spawned without captured output).
+    /// Number of reader threads draining this child's output streams
+    /// (merged PTY stream on the master/`script` paths, stdout+stderr
+    /// pipes on the stdio path; 0 when spawned without captured output).
     output_readers: u32,
     /// Upstream-connect attachment/controller state (see
     /// [`HandleAttachState`]); shared by all clones of this handle.
@@ -461,20 +502,59 @@ fn attach_promote_latest_locked(state: &mut HandleAttachState) -> Option<String>
 }
 
 impl PtyHandle {
-    /// Create a handle for a spawned child with the create-time
-    /// recorded size (the child's real initial winsize when spawned
-    /// via the sized hub path; zero dimensions fall back to 80x24).
+    /// Create a handle for a spawned stdio/`script` child (a plain
+    /// [`Child`]) with the create-time recorded size (zero dimensions
+    /// fall back to 80x24). Such children have no PTY master, so
+    /// post-spawn resize is record-only.
     pub(crate) fn new_with_size(id: String, cmd: Vec<String>, cwd: PathBuf, mut child: Child, size: TerminalSize) -> Self {
-        let pid = child.id();
-        let stdin = child.stdin.take();
-        let output = Arc::new(Mutex::new(OutputBuffer::with_capacity(PERSISTENT_REPLAY_CAPACITY_BYTES)));
-        let mut output_readers = 0u32;
+        let stdin = child.stdin.take().map(|stdin| Box::new(stdin) as Box<dyn Write + Send>);
+        let mut readers: Vec<Box<dyn Read + Send>> = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            spawn_buffer_reader(stdout, Arc::clone(&output));
-            output_readers += 1;
+            readers.push(Box::new(stdout));
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_buffer_reader(stderr, Arc::clone(&output));
+            readers.push(Box::new(stderr));
+        }
+        Self::from_parts(id, cmd, cwd, Box::new(child), stdin, readers, size, None)
+    }
+
+    /// Create a handle for a [`TerminalChild`] from
+    /// [`spawn_terminal_clean`] (master-backed on unix when the
+    /// master spawn succeeded): the child's stdin/stdout are the
+    /// trait-object writer/reader and the opened master is retained
+    /// so [`PtyHandle::set_size`] performs a real winsize ioctl.
+    pub(crate) fn new_with_terminal(id: String, cmd: Vec<String>, cwd: PathBuf, term: TerminalChild, size: TerminalSize) -> Self {
+        let mut readers: Vec<Box<dyn Read + Send>> = Vec::new();
+        if let Some(stdout) = term.stdout {
+            readers.push(stdout);
+        }
+        if let Some(stderr) = term.stderr {
+            readers.push(stderr);
+        }
+        Self::from_parts(id, cmd, cwd, term.child, term.stdin, readers, size, term.master)
+    }
+
+    /// Shared constructor: one buffer-reader thread per output
+    /// stream (two pipes on the stdio path, one merged PTY stream on
+    /// the master/`script` paths), the child boxed behind the
+    /// `portable-pty` [`portable_pty::Child`] trait (implemented for
+    /// `std::process::Child`, so both paths share kill/wait logic).
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        id: String,
+        cmd: Vec<String>,
+        cwd: PathBuf,
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        stdin: Option<Box<dyn Write + Send>>,
+        readers: Vec<Box<dyn Read + Send>>,
+        size: TerminalSize,
+        master: Option<MasterPtyHandle>,
+    ) -> Self {
+        let pid = child.process_id().unwrap_or(0);
+        let output = Arc::new(Mutex::new(OutputBuffer::with_capacity(PERSISTENT_REPLAY_CAPACITY_BYTES)));
+        let mut output_readers = 0u32;
+        for reader in readers {
+            spawn_buffer_reader(reader, Arc::clone(&output));
             output_readers += 1;
         }
         Self {
@@ -484,6 +564,7 @@ impl PtyHandle {
             cwd,
             child: Arc::new(Mutex::new(child)),
             stdin: Arc::new(Mutex::new(stdin)),
+            master,
             size: Arc::new(Mutex::new(effective_size(size))),
             output,
             output_readers,
@@ -492,19 +573,25 @@ impl PtyHandle {
     }
 
     /// Last recorded terminal size (the create size, default 80x24;
-    /// post-spawn resize is record-only).
+    /// on master-backed handles, the last size applied to the child).
     #[must_use]
     pub fn size(&self) -> TerminalSize {
         *lock(&self.size)
     }
 
-    /// Record a new terminal size and return the previous one. No ioctl
-    /// is performed: this process holds no PTY master fd, so a stdio
-    /// shell has no window size to change and a `script`-backed child
-    /// never sees a post-spawn resize. Only the create-time size
-    /// (set at spawn) is real winsize.
+    /// Record a new terminal size and return the previous one. On a
+    /// master-backed handle (directly opened PTY) the new size is
+    /// also applied to the running child with a real `TIOCSWINSZ`
+    /// (best-effort: ioctl failures are logged, the record stands).
+    /// On the `script`/stdio fallback paths this process holds no
+    /// PTY master fd, so only the create-time size (set at spawn) is
+    /// real winsize and post-spawn changes stay record-only.
     pub fn set_size(&self, size: TerminalSize) -> TerminalSize {
-        std::mem::replace(&mut *lock(&self.size), size)
+        let previous = std::mem::replace(&mut *lock(&self.size), size);
+        if let Some(master) = &self.master {
+            master_resize(master, size);
+        }
+        previous
     }
 
     /// `true` while the direct child has not exited.
@@ -592,6 +679,18 @@ impl PtyHandle {
         snapshot_text(&self.retained_output())
     }
 
+    /// Atomic `(text, output)` snapshot under one lock: callers that
+    /// report both must not read them in two separate locked passes
+    /// (a reader-thread append between the reads would pair new text
+    /// with a stale zero tail).
+    #[must_use]
+    pub fn snapshot_text_and_output(&self) -> (String, serde_json::Value) {
+        let buf = lock(&self.output);
+        let text = snapshot_text(&buf.retained());
+        let output = serde_json::json!({ "head": buf.oldest(), "tail": buf.total });
+        (text, output)
+    }
+
     /// Shell-set title parsed from OSC 0/2 sequences in the captured
     /// output (upstream daemon `osc_title`), if any. Cleared when the
     /// shell emits an empty OSC 0/2 title.
@@ -604,7 +703,13 @@ impl PtyHandle {
     /// running, after signal death, or when unpollable).
     #[must_use]
     pub fn exit_code(&self) -> Option<i32> {
-        lock(&self.child).try_wait().ok().flatten().and_then(|status| status.code())
+        lock(&self.child).try_wait().ok().flatten().and_then(|status| {
+            if status.signal().is_some() {
+                None
+            } else {
+                i32::try_from(status.exit_code()).ok()
+            }
+        })
     }
 
     /// Foreground process name for this terminal. On Linux this walks
@@ -809,9 +914,12 @@ impl PtyHandle {
         self.output_readers > 0 && lock(&self.output).eof_readers >= self.output_readers
     }
 
-    /// Close stdin, then SIGKILL the direct child and reap it.
-    /// Idempotent: killing an already-exited child succeeds. Only the
-    /// direct child is signalled (no process-group kill).
+    /// Close stdin, then terminate the direct child and reap it.
+    /// Termination goes through the `portable-pty` `Child::kill`
+    /// contract for a `std` child: `SIGHUP`, a brief grace poll, then
+    /// `SIGKILL` if still running. Idempotent: killing an
+    /// already-exited child succeeds. Only the direct child is
+    /// signalled (no process-group kill).
     pub fn kill(&self) -> io::Result<()> {
         {
             let mut stdin = lock(&self.stdin);
@@ -1031,31 +1139,38 @@ impl PtyHub {
             ));
         }
         // Sized creates go through `spawn_terminal_clean`: reader
-        // threads in `PtyHandle::new_with_size` drain both pipes into
-        // the replay ring from spawn. When `script`+wrapper are
-        // present the child runs on a real PTY at the requested
-        // initial winsize (`stty cols/rows; exec …` inside `script`),
-        // and the wrapper closes every inherited fd >2 before exec,
-        // so no ancestor flock (or other harness fd) copy survives
-        // into the long-lived child. That fd hygiene is what makes
-        // this safe where a bare `script` hub child deadlocked later
-        // flock-wrapped cargo runs (it held the lock description
-        // forever as an orphan: its pty master never sees stdin EOF).
-        // Without the chain, `spawn_terminal_clean` falls back to the
-        // stdio spawn below, preserving the spawn-failure contract
-        // (missing program/cwd -> `Err`, nothing inserted). Unsized
-        // creates keep that stdio spawn unconditionally (the ordinary
-        // `pty_create` registration child has no size and no output
-        // consumer; `docs/r29-winsize.md` §10 step 2).
-        let (child, recorded_size) = match size {
+        // threads in `PtyHandle::new_with_terminal` drain the output
+        // stream(s) into the replay ring from spawn. On unix the
+        // clean spawn prefers a directly opened PTY pair
+        // (`portable-pty`): the child runs on a real PTY slave at the
+        // requested initial winsize, the handle keeps the master so
+        // post-spawn resize is a real ioctl, and the dependency's
+        // `pre_exec` closes every inherited fd >2 before exec (its
+        // `/dev/fd` scan), so no ancestor flock (or other harness fd)
+        // copy survives into the long-lived child. That fd hygiene
+        // is what makes this safe where a bare `script` hub child
+        // deadlocked later flock-wrapped cargo runs (it held the
+        // lock description forever as an orphan: its pty master
+        // never sees stdin EOF). When the master spawn is
+        // unavailable, `spawn_terminal_clean` falls back to the
+        // `script`+fd-closing-wrapper chain (real initial winsize,
+        // record-only resize), then to the stdio spawn, preserving
+        // the spawn-failure contract (missing program/cwd -> `Err`,
+        // nothing inserted). Unsized creates keep that stdio spawn
+        // unconditionally (the ordinary `pty_create` registration
+        // child has no size and no output consumer;
+        // `docs/r29-winsize.md` §10 step 2).
+        let handle = match size {
             Some(size) => {
                 let size = effective_size(size);
                 let term = spawn_terminal_clean(&cmd, &cwd, size.cols, size.rows, env)?;
-                (term.child, size)
+                PtyHandle::new_with_terminal(id.clone(), cmd, cwd, term, size)
             }
-            None => (spawn_child_env(&cmd, &cwd, true, env)?, TerminalSize::default()),
+            None => {
+                let child = spawn_child_env(&cmd, &cwd, true, env)?;
+                PtyHandle::new_with_size(id.clone(), cmd, cwd, child, TerminalSize::default())
+            }
         };
-        let handle = PtyHandle::new_with_size(id.clone(), cmd, cwd, child, recorded_size);
         sessions.insert(id.clone(), handle);
         Ok(id)
     }
@@ -1081,9 +1196,10 @@ impl PtyHub {
         }
     }
 
-    /// Record a terminal size for a session (post-spawn record-only,
-    /// no ioctl; only the create-time size is real winsize on the
-    /// `script`+wrapper path). Returns `false` when the id is unknown.
+    /// Record a terminal size for a session and, on master-backed
+    /// handles, apply it to the running child with a real winsize
+    /// ioctl (see [`PtyHandle::set_size`]). Returns `false` when the
+    /// id is unknown.
     pub fn resize(&self, id: &str, size: TerminalSize) -> bool {
         match self.get(id) {
             Some(handle) => {
@@ -1187,7 +1303,7 @@ where
     });
 }
 
-fn spawn_stdin_writer(mut stdin: ChildStdin, mut input_rx: mpsc::Receiver<Vec<u8>>) {
+fn spawn_stdin_writer(mut stdin: Box<dyn Write + Send>, mut input_rx: mpsc::Receiver<Vec<u8>>) {
     std::thread::spawn(move || {
         while let Some(bytes) = input_rx.blocking_recv() {
             if stdin.write_all(&bytes).is_err() {
@@ -1285,7 +1401,8 @@ fn normal_close_frame() -> Message {
 /// Spawns `cmd` (empty = [`DEFAULT_SHELL`]) in `cwd` with piped
 /// stdin/stdout/stderr. Text and binary input frames are written to the
 /// child's stdin in arrival order — except a JSON resize frame
-/// recognised by [`parse_resize`], which is only recorded. stdout and
+/// recognised by [`parse_resize`], which is recorded and, on a
+/// master-backed spawn, applied with a real winsize ioctl. stdout and
 /// stderr chunks are forwarded as text/binary frames. On WebSocket
 /// close/error, output EOF (child exit), or a broken stdin pipe, the
 /// loop ends, a close frame is attempted, and the child is killed and
@@ -1299,31 +1416,51 @@ fn normal_close_frame() -> Message {
 pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
     let socket_id = register_pty_socket(close_tx);
-    let mut child = match spawn_terminal(&cmd, &cwd, 80, 24) {
-        Ok(tc) => tc.child,
-        Err(err) => {
-            tracing::warn!("pty_ws: failed to spawn {cmd:?} in {}: {err}", cwd.display());
-            let _ = ws
-                .send(Message::Text(format!("pty_ws: failed to spawn shell: {err}\n").into()))
-                .await;
-            let _ = ws.send(Message::Close(None)).await;
-            unregister_pty_socket(socket_id);
-            return;
+    // Prefer a directly opened PTY master (real post-spawn resize,
+    // fd-scrubbed child via the dependency's `pre_exec`); fall back
+    // to the `script`/stdio spawn when the master spawn is
+    // unavailable (non-unix, `openpty` failure).
+    let term = match spawn_terminal_master(&cmd, &cwd, 80, 24, &[]) {
+        Ok(term) => term,
+        Err(master_err) => {
+            tracing::debug!(
+                "pty_ws: master pty spawn unavailable for {cmd:?} in {}: {master_err}; falling back to script/stdio spawn",
+                cwd.display()
+            );
+            match spawn_terminal(&cmd, &cwd, 80, 24) {
+                Ok(term) => term,
+                Err(err) => {
+                    tracing::warn!("pty_ws: failed to spawn {cmd:?} in {}: {err}", cwd.display());
+                    let _ = ws
+                        .send(Message::Text(format!("pty_ws: failed to spawn shell: {err}\n").into()))
+                        .await;
+                    let _ = ws.send(Message::Close(None)).await;
+                    unregister_pty_socket(socket_id);
+                    return;
+                }
+            }
         }
     };
-
-    let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+    let mut child = term.child;
+    let master = term.master;
+    let Some(stdin) = term.stdin else {
         let _ = ws.send(Message::Close(None)).await;
         unregister_pty_socket(socket_id);
-        kill_and_wait(&mut child);
+        kill_and_wait(&mut *child);
         return;
     };
 
     let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(OUTPUT_CHANNEL_CAPACITY);
-    spawn_reader(stdout, output_tx.clone());
-    spawn_reader(stderr, output_tx);
+    if let Some(stdout) = term.stdout {
+        spawn_reader(stdout, output_tx.clone());
+    }
+    if let Some(stderr) = term.stderr {
+        spawn_reader(stderr, output_tx.clone());
+    }
+    drop(output_tx);
     // Each reader thread owns a sender clone: output_rx reaches EOF
-    // only once both threads have finished (child exited / pipes closed).
+    // only once every reader thread has finished (child exited /
+    // streams closed).
     let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(INPUT_CHANNEL_CAPACITY);
     spawn_stdin_writer(stdin, input_rx);
 
@@ -1355,8 +1492,11 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
                         let text = text.to_string();
                         if let Some(size) = parse_resize(&text) {
                             last_size = size;
+                            if let Some(master) = &master {
+                                master_resize(master, size);
+                            }
                             tracing::debug!(
-                                "pty_ws: recorded resize cols={} rows={} (no ioctl; stdio shell)",
+                                "pty_ws: resize cols={} rows={} (real ioctl on master-backed spawn, record-only otherwise)",
                                 size.cols,
                                 size.rows
                             );
@@ -1402,7 +1542,7 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
     // is reaped (prompt after SIGKILL, barring an uninterruptible sleep).
     let _ = tokio::task::spawn_blocking(move || {
         let mut child = child;
-        kill_and_wait(&mut child);
+        kill_and_wait(&mut *child);
     })
     .await;
 }
@@ -3546,7 +3686,6 @@ impl PersistentDaemon {
     /// later create restarts the listener in the same directory
     /// (upstream's same-id daemon respawn after `shutdown`).
     pub fn shutdown(&self) {
-        self.running.store(false, std::sync::atomic::Ordering::Release);
         *lock(&self.ticket) = None;
         // Detached mode: daemon-owned terminals die with the daemon
         // (upstream `pty.shutdown` stops the daemon process).
@@ -3563,6 +3702,13 @@ impl PersistentDaemon {
             }
         }
         let _ = std::fs::remove_file(&self.registration.socket);
+        // Flip `running` last: the detached daemon's main thread
+        // parks on this flag (`run_pty_daemon`) and process exit on
+        // main-thread return would truncate a shutdown still
+        // killing terminals / removing the registration (R30-4:
+        // the portable-pty kill grace widened that window past the
+        // park poll).
+        self.running.store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// (Re)write `service.json` with our pid and bind the unix socket
@@ -5866,11 +6012,13 @@ mod attach_tests {
 //
 // Limitations (script path):
 //
-// - No resize after spawn: this process holds no fd for the pty slave,
-//   so there is nothing to `TIOCSWINSZ` later. A later resize is only
-//   recorded (see [`PtyHub::resize`] / [`PersistentPtyHub::resize`] /
-//   [`parse_resize`]) and the running program never sees it. True
-//   post-spawn resize needs a directly opened pty (`openpty`/`forkpty`).
+// - No resize after spawn on this path: this process holds no fd for
+//   the pty slave, so there is nothing to `TIOCSWINSZ` later. A later
+//   resize is only recorded (see [`PtyHub::resize`] /
+//   [`parse_resize`]) and the running program never sees it. Real
+//   post-spawn resize lives on the master-backed path below
+//   ([`spawn_terminal_master`]), which the hub and classic spawns
+//   prefer; this `script` path is their fallback.
 // - The argv is joined into one string for `script`'s shell with POSIX
 //   single-quoting ([`shell_quote`]). `exec` means shell builtins,
 //   aliases and functions are unavailable (PATH lookup applies), and a
@@ -5901,23 +6049,63 @@ mod attach_tests {
 // is exactly the existing stdio fallback ([`spawn_child_env`] with
 // captured output): separate piped stdout/stderr, `isatty() ==
 // false`, no line discipline, and cols/rows recorded on the handle
-// only. Post-spawn resize stays record-only on every path.
+// only. Post-spawn resize is record-only on the `script`/stdio
+// paths; sized hub spawns and the classic handler prefer the
+// master-backed [`spawn_terminal_master`] above, where resize is a
+// real `TIOCSWINSZ` through the retained master.
 
-/// A child spawned by [`spawn_terminal`]: the direct `Child` (the
-/// `script` process on the real-PTY path, the command itself on the
-/// stdio fallback) plus whether it drives the command through a real
-/// pseudo-terminal. Stdio is piped on both paths, so the caller drains
-/// `child.stdout` (the merged terminal stream on the PTY path) and
-/// writes `child.stdin` exactly as with `spawn_child`.
-#[derive(Debug)]
+/// A child spawned by the terminal spawn helpers: the direct child
+/// behind the `portable-pty` [`portable_pty::Child`] trait (the
+/// `script` process on the `script` path, the command itself on the
+/// master and stdio paths) plus its stdin/stdout/stderr streams as
+/// trait objects and, on the master path, the opened PTY master.
+/// Stdio is piped on the fallback paths, so the caller drains
+/// `stdout`/`stderr` (the merged terminal stream on the PTY paths)
+/// and writes `stdin` exactly as with `spawn_child`.
 pub struct TerminalChild {
-    /// Direct child process. On the `script` path this is `script`
-    /// itself; the command runs as its child on the pty slave.
-    pub child: Child,
-    /// `true` when the command runs on a real PTY slave allocated by
-    /// util-linux `script`; `false` for the stdio-pipe fallback.
+    /// Direct child process (see the type docs for which process
+    /// that is per path).
+    pub child: Box<dyn portable_pty::Child + Send + Sync>,
+    /// Child stdin writer: the master writer on the master path
+    /// (dropping it sends the slave an EOF sequence), the stdin pipe
+    /// otherwise.
+    pub stdin: Option<Box<dyn Write + Send>>,
+    /// Child stdout reader: the merged terminal stream on PTY paths,
+    /// the stdout pipe on the stdio fallback.
+    pub stdout: Option<Box<dyn Read + Send>>,
+    /// Child stderr reader (stdio fallback only; `None` on PTY
+    /// paths, where stderr merges into the terminal stream).
+    pub stderr: Option<Box<dyn Read + Send>>,
+    /// Opened PTY master on the master path — retained so callers
+    /// can perform post-spawn winsize changes; `None` otherwise.
+    pub master: Option<MasterPtyHandle>,
+    /// `true` when the command runs on a real PTY slave (master path
+    /// or util-linux `script`); `false` for the stdio-pipe fallback.
     #[allow(dead_code)]
     pub is_real_pty: bool,
+}
+
+impl std::fmt::Debug for TerminalChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalChild")
+            .field("child", &self.child)
+            .field("has_master", &self.master.is_some())
+            .field("is_real_pty", &self.is_real_pty)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Box a plain `std` child (from the `script`/stdio spawns) into a
+/// [`TerminalChild`], taking its piped streams as trait objects.
+fn terminal_child_from_std(mut child: Child, is_real_pty: bool) -> TerminalChild {
+    TerminalChild {
+        stdin: child.stdin.take().map(|stdin| Box::new(stdin) as Box<dyn Write + Send>),
+        stdout: child.stdout.take().map(|stdout| Box::new(stdout) as Box<dyn Read + Send>),
+        stderr: child.stderr.take().map(|stderr| Box::new(stderr) as Box<dyn Read + Send>),
+        child: Box::new(child),
+        master: None,
+        is_real_pty,
+    }
 }
 
 /// Alias matching the `ChildProcess` name used for this return type in
@@ -6027,7 +6215,7 @@ pub fn spawn_terminal(cmd: &[String], cwd: &Path, cols: u16, rows: u16) -> Resul
             .spawn();
         match spawned {
             Ok(child) => {
-                return Ok(TerminalChild { child, is_real_pty: true });
+                return Ok(terminal_child_from_std(child, true));
             }
             Err(err) => {
                 tracing::warn!(
@@ -6039,9 +6227,87 @@ pub fn spawn_terminal(cmd: &[String], cwd: &Path, cols: u16, rows: u16) -> Resul
         }
     }
     match spawn_child(cmd, cwd, true) {
-        Ok(child) => Ok(TerminalChild { child, is_real_pty: false }),
+        Ok(child) => Ok(terminal_child_from_std(child, false)),
         Err(err) => Err(format!("spawn_terminal: failed to spawn {cmd:?} in {}: {err}", cwd.display())),
     }
+}
+
+/// Spawn `cmd` (empty = [`DEFAULT_SHELL`]) in `cwd` on a directly
+/// opened PTY pair, via the `portable-pty` dependency (the upstream
+/// process-daemon's mechanism, `master.resize`): `openpty` creates
+/// master/slave at the requested initial winsize, the slave becomes
+/// the child's stdio and controlling terminal (the dependency's
+/// `pre_exec` does `setsid` + `TIOCSCTTY` and closes every inherited
+/// fd >2 via its `/dev/fd` scan — the fd hygiene safe std cannot do
+/// in this crate, contained in the dependency's `unsafe`), and the
+/// returned [`TerminalChild`] retains the master so post-spawn
+/// resize is a real `TIOCSWINSZ`. `env` entries override the
+/// inherited environment, exactly as [`spawn_child_env`].
+///
+/// Unix-only in effect: the non-unix stub returns
+/// `ErrorKind::Unsupported` so callers fall back to
+/// [`spawn_terminal`]. Errors are `io::Error` (dependency errors
+/// stringified); on failure after the child spawned it is killed
+/// and reaped before returning, so no orphan leaks.
+#[cfg(unix)]
+pub(crate) fn spawn_terminal_master(
+    cmd: &[String],
+    cwd: &Path,
+    cols: u16,
+    rows: u16,
+    env: &[(String, String)],
+) -> io::Result<TerminalChild> {
+    let (program, args) = command_parts(cmd);
+    let size = effective_size(TerminalSize::new(cols, rows));
+    let pair = portable_pty::native_pty_system()
+        .openpty(pty_size(size))
+        .map_err(|err| io::Error::other(format!("openpty: {err}")))?;
+    let mut builder = portable_pty::CommandBuilder::new(&program);
+    builder.args(&args);
+    builder.cwd(cwd);
+    for (key, value) in env {
+        builder.env(key, value);
+    }
+    let mut child = pair
+        .slave
+        .spawn_command(builder)
+        .map_err(|err| io::Error::other(format!("spawn_command {program:?}: {err}")))?;
+    let stdout = match pair.master.try_clone_reader() {
+        Ok(reader) => reader,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(format!("master try_clone_reader: {err}")));
+        }
+    };
+    let stdin = match pair.master.take_writer() {
+        Ok(writer) => writer,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(format!("master take_writer: {err}")));
+        }
+    };
+    Ok(TerminalChild {
+        child,
+        stdin: Some(stdin),
+        stdout: Some(stdout),
+        stderr: None,
+        master: Some(Arc::new(Mutex::new(pair.master))),
+        is_real_pty: true,
+    })
+}
+
+/// Non-unix stub for [`spawn_terminal_master`] (see its docs).
+#[cfg(not(unix))]
+pub(crate) fn spawn_terminal_master(
+    _cmd: &[String],
+    _cwd: &Path,
+    _cols: u16,
+    _rows: u16,
+    _env: &[(String, String)],
+) -> io::Result<TerminalChild> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "master pty spawn is unix-only"))
 }
 
 // ---------------------------------------------------------------------------
@@ -6207,15 +6473,24 @@ fn program_spawn_error(program: &str, env: &[(String, String)]) -> Option<io::Er
 /// Spawn `cmd` (empty = [`DEFAULT_SHELL`]) in `cwd` for a long-lived
 /// hub terminal, with `env` entries applied to the child.
 ///
-/// Clean chain: when util-linux `script` and an fd-closing wrapper
+/// Preferred path (unix): a directly opened PTY pair via
+/// [`spawn_terminal_master`] — the command runs on a real PTY slave
+/// at the requested initial winsize, the returned direct child is
+/// the command itself, the master is retained for real post-spawn
+/// resize, and the dependency's `pre_exec` closes every inherited
+/// fd >2 (notably any ancestor flock copy, which safe std cannot
+/// close in this crate).
+///
+/// Clean chain (fallback when the master spawn is unavailable):
+/// when util-linux `script` and an fd-closing wrapper
 /// (python3, else perl — see [`fd_wrapper_specs`]) are on `PATH`,
 /// spawn the wrapper with piped stdio; it closes every inherited
-/// fd >2 (notably any ancestor flock copy, which safe std cannot
-/// close) and execs `script -qec <inner> /dev/null`, where `<inner>`
+/// fd >2 and execs `script -qec <inner> /dev/null`, where `<inner>`
 /// is `stty cols <cols> rows <rows>; exec <joined cmd>` (see
 /// `script_command`). The command runs on a real PTY slave at the
 /// requested initial winsize; the returned direct child is `script`
 /// (same pid through the wrapper exec) and `is_real_pty` is `true`.
+/// Post-spawn resize is record-only on this path (no master held).
 ///
 /// Fallback: with no `script`, no wrapper, or every wrapper spawn
 /// failing, spawn the command directly with piped stdio — exactly
@@ -6232,6 +6507,24 @@ pub(crate) fn spawn_terminal_clean(
     env: &[(String, String)],
 ) -> io::Result<TerminalChild> {
     let (program, args) = command_parts(cmd);
+    // Master-backed spawn first (unix): preflight preserves the
+    // missing-program `Err` contract exactly, and any master failure
+    // falls through to the script/stdio chain below.
+    #[cfg(unix)]
+    {
+        if let Some(err) = program_spawn_error(&program, env) {
+            return Err(err);
+        }
+        match spawn_terminal_master(cmd, cwd, cols, rows, env) {
+            Ok(term) => return Ok(term),
+            Err(err) => {
+                tracing::warn!(
+                    "pty_ws: failed to spawn master pty for {cmd:?} in {}: {err}; falling back to script/stdio chain",
+                    cwd.display()
+                );
+            }
+        }
+    }
     if let Some(script) = find_on_path("script") {
         let inner = script_command(&program, &args, cols, rows);
         let specs = fd_wrapper_specs(&script, &inner);
@@ -6241,7 +6534,7 @@ pub(crate) fn spawn_terminal_clean(
             }
             for spec in &specs {
                 match build_wrapper_command(spec, cwd, env).spawn() {
-                    Ok(child) => return Ok(TerminalChild { child, is_real_pty: true }),
+                    Ok(child) => return Ok(terminal_child_from_std(child, true)),
                     Err(err) => {
                         tracing::warn!(
                             "pty_ws: failed to spawn fd-closing wrapper {} for {cmd:?} in {}: {err}; trying next fallback",
@@ -6254,7 +6547,7 @@ pub(crate) fn spawn_terminal_clean(
         }
     }
     match spawn_child_env(cmd, cwd, true, env) {
-        Ok(child) => Ok(TerminalChild { child, is_real_pty: false }),
+        Ok(child) => Ok(terminal_child_from_std(child, false)),
         Err(err) => Err(err),
     }
 }
@@ -6271,13 +6564,30 @@ mod spawn_terminal_tests {
     /// Close stdin, drain stdout to EOF and reap. Asserts the child
     /// exited successfully; returns `(is_real_pty, lossy stdout)`.
     fn collect_output(mut term: TerminalChild) -> (bool, String) {
-        drop(term.child.stdin.take());
-        let mut stdout = term.child.stdout.take().expect("stdout is piped");
+        drop(term.stdin.take());
+        let mut stdout = term.stdout.take().expect("stdout is piped");
         let mut out = Vec::new();
         stdout.read_to_end(&mut out).expect("read child stdout");
         let status = term.child.wait().expect("wait for child");
         assert!(status.success(), "child exited with {status}");
         (term.is_real_pty, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Accumulate reader-thread chunks into `acc` until `needle`
+    /// appears or the 5s deadline passes; returns whether it appeared.
+    fn recv_until_contains(rx: &std::sync::mpsc::Receiver<Vec<u8>>, acc: &mut String, needle: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !acc.contains(needle) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(bytes) => acc.push_str(&String::from_utf8_lossy(&bytes)),
+                Err(_) => break,
+            }
+        }
+        acc.contains(needle)
     }
 
     #[test]
@@ -6317,7 +6627,7 @@ mod spawn_terminal_tests {
         // An interactive default shell may ignore stdin EOF when `script`
         // owns the PTY (CI util-linux builds do), so never block reading it
         // to EOF: reap explicitly. Spawn success is the behaviour under test.
-        drop(term.child.stdin.take());
+        drop(term.stdin.take());
         let _ = term.child.kill();
         let _ = term.child.wait();
     }
@@ -6421,7 +6731,7 @@ mod spawn_terminal_tests {
             let child = build_wrapper_command(perl_spec, &terminal_cwd(), &[])
                 .spawn()
                 .expect("spawn perl wrapper");
-            let (_, output) = collect_output(TerminalChild { child, is_real_pty: true });
+            let (_, output) = collect_output(terminal_child_from_std(child, true));
             assert!(output.contains("33 111"), "perl wrapper path sets winsize: {output:?}");
             // First line is the stty size; fd numbers follow it.
             let fds: Vec<u32> = output.lines().skip(1).filter_map(|line| line.trim().parse().ok()).collect();
@@ -6472,6 +6782,119 @@ mod spawn_terminal_tests {
             }
         }
         assert!(hub.kill(&id));
+    }
+
+    /// Post-spawn resize is real on the master path: the child loop
+    /// prints `stty size` per input line; after a master resize to
+    /// 93x31 it must report `31 93` (the upstream pty-transport leg
+    /// shape) where the initial line reported `24 80`.
+    #[test]
+    fn spawn_terminal_master_resize_is_observed_by_child() {
+        #[cfg(not(unix))]
+        return;
+        #[cfg(unix)]
+        {
+            let cmd = vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "while IFS= read -r l; do stty size; done".to_owned(),
+            ];
+            let mut term = match spawn_terminal_master(&cmd, &terminal_cwd(), 80, 24, &[]) {
+                Ok(term) => term,
+                Err(err) => {
+                    eprintln!("master spawn unavailable in this environment: {err}");
+                    return;
+                }
+            };
+            assert!(term.is_real_pty, "master path must report a real PTY");
+            let master = term.master.clone().expect("master retained for resize");
+            let mut stdin = term.stdin.take().expect("master writer");
+            let mut stdout = term.stdout.take().expect("master reader");
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 1024];
+                loop {
+                    match stdout.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(buffer[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let mut received = String::new();
+            stdin.write_all(b"x\n").expect("write line");
+            stdin.flush().expect("flush line");
+            assert!(
+                recv_until_contains(&rx, &mut received, "24 80"),
+                "initial winsize observed: {received:?}"
+            );
+            master_resize(&master, TerminalSize::new(93, 31));
+            stdin.write_all(b"y\n").expect("write line after resize");
+            stdin.flush().expect("flush line after resize");
+            assert!(
+                recv_until_contains(&rx, &mut received, "31 93"),
+                "post-spawn winsize observed after master resize: {received:?}"
+            );
+            drop(stdin);
+            let _ = term.child.kill();
+            let _ = term.child.wait();
+        }
+    }
+
+    /// Hub form of the same leg: a sized create's `set_size` (the
+    /// path HTTP persistent `pty.update` → `PtyHub::resize` takes)
+    /// reaches the running child when the master spawn succeeded.
+    #[test]
+    fn hub_set_size_resize_is_observed_by_child() {
+        #[cfg(not(unix))]
+        return;
+        #[cfg(unix)]
+        {
+            let hub = PtyHub::new();
+            let cmd = vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "while IFS= read -r l; do stty size; done".to_owned(),
+            ];
+            let id = match hub.create_with_id_size("pty_resize_live".to_owned(), cmd, terminal_cwd(), TerminalSize::new(80, 24)) {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("sized hub create unavailable in this environment: {err}");
+                    return;
+                }
+            };
+            let handle = hub.get(&id).expect("registered");
+            if handle.master.is_none() {
+                // Fallback env without a master spawn: resize is
+                // record-only there by design; the master unit test
+                // above pins the ioctl itself.
+                assert!(hub.kill(&id));
+                return;
+            }
+            let wait_contains = |needle: &str| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let retained = String::from_utf8_lossy(&handle.retained_output()).into_owned();
+                    if retained.contains(needle) {
+                        return retained;
+                    }
+                    assert!(Instant::now() < deadline, "hub child never reported {needle:?}: {retained:?}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            handle.write_input(b"x\n").expect("write line to hub child");
+            assert!(wait_contains("24 80").contains("24 80"), "initial winsize in ring");
+            handle.set_size(TerminalSize::new(93, 31));
+            handle.write_input(b"y\n").expect("write line after resize");
+            assert!(
+                wait_contains("31 93").contains("31 93"),
+                "post-spawn winsize in ring after set_size"
+            );
+            assert!(hub.kill(&id));
+        }
     }
 }
 

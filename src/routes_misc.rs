@@ -7225,10 +7225,21 @@ async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<St
     // text comes from the live hub handle's captured ring, falling back
     // to a persistent-store-only (imported) session's ring when no hub
     // handle exists. Checkpoint likewise from the persistent store.
-    if let Some(info) = persistent_find(&s, &id) {
+    if let Some(mut info) = persistent_find(&s, &id) {
         let local = s.pty_persistent.snapshot(&id);
-        let text = match s.pty_hub.get(&id) {
-            Some(h) => h.snapshot_text(),
+        let hub_handle = s.pty_hub.get(&id);
+        let text = match &hub_handle {
+            // Atomic text+offsets: persistent_find built info before
+            // this read, so replace its output with the same locked
+            // snapshot the text came from (a reader append between
+            // separate reads would pair new text with a stale tail).
+            Some(h) => {
+                let (text, output) = h.snapshot_text_and_output();
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("output".to_string(), output);
+                }
+                text
+            }
             None => local
                 .as_ref()
                 .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_owned))

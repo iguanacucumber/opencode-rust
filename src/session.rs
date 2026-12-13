@@ -1733,7 +1733,12 @@ impl Engine {
     /// carry); the HTTP layer maps it onto `Session.Inbox.Compaction`
     /// for `POST /api/session/{sessionID}/compact`. Earlier messages
     /// are kept; consumers reading the active context start at this
-    /// message (see [`Engine::context_messages`]).
+    /// message (see [`Engine::context_messages`]). On success this
+    /// also enqueues a pending `compaction` inbox item (upstream
+    /// `SessionInbox.admitCompaction`: payload `{}`, delivery
+    /// `steer`, at most one pending compaction per session), so
+    /// `GET /api/session/{id}/inbox` lists it alongside synthetic
+    /// admissions (upstream `session-admit-location.test.ts`).
     pub fn compact(&self, id: &str) -> Result<Value, SessionError> {
         let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
         self.ensure_loaded(id, &info);
@@ -1765,6 +1770,16 @@ impl Engine {
         self.push_message_checked(id, msg.clone())?;
         self.bus.session_event("session.compaction", id, msg.clone());
         self.record_event(id, "session.compaction", &msg);
+        // Admit the pending compaction barrier upstream's runner would
+        // settle (payload `{}`, delivery `steer`); a second compact
+        // while one is still pending does not enqueue another.
+        let pending_compaction = self
+            .list_inbox(id)
+            .iter()
+            .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("compaction"));
+        if !pending_compaction {
+            self.enqueue(id, "compaction", serde_json::json!({}), "steer");
+        }
         Ok(msg)
     }
 
@@ -2350,6 +2365,7 @@ impl Engine {
             };
             let Some(resolved) = resolved else { continue };
 
+            let mut stored_here = false;
             let (hash, bytes_len, mime) = match resolved {
                 Resolved::Bytes(bytes, uri_mime) => {
                     let mime = mime_in.or(uri_mime).unwrap_or_else(|| "application/octet-stream".to_string());
@@ -2358,6 +2374,7 @@ impl Engine {
                         tracing::error!("failed to store blob {hash} (mime {mime}) for session {session_id} message {message_id}: {e}");
                         return Err(e).context(format!("store blob {hash} for session {session_id} message {message_id}"));
                     }
+                    stored_here = true;
                     (hash, Some(bytes.len() as u64), mime)
                 }
                 Resolved::Ref(hash) => {
@@ -2373,7 +2390,30 @@ impl Engine {
                 }
             };
 
-            let _ = self.db.add_ref(&hash, session_id, message_id);
+            // Ref bookkeeping must not fail the externalize (upstream
+            // `save` writes blob+ref in one tx; here a split failure
+            // leaves the blob stored but unreferenced). Log it, and
+            // best-effort delete a blob this call just stored when
+            // nothing references or catalogues it (`delete_blob` needs
+            // no schema change). Pre-existing/shared/catalogued blobs
+            // are kept; a failed check (e.g. list_catalog under
+            // SQLITE_FULL) assumes catalogued and also keeps it.
+            if let Err(e) = self.db.add_ref(&hash, session_id, message_id) {
+                tracing::error!("failed to record blob {hash} reference for session {session_id} message {message_id}: {e}");
+                let catalogued = self
+                    .db
+                    .list_catalog()
+                    .map(|rows| {
+                        rows.iter()
+                            .any(|row| row.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str()))
+                    })
+                    .unwrap_or(true);
+                if stored_here && !catalogued && !self.db.blob_referenced(&hash) {
+                    if let Err(de) = self.db.delete_blob(&hash) {
+                        tracing::error!("failed to remove unreferenced blob {hash} for session {session_id} message {message_id}: {de}");
+                    }
+                }
+            }
             let mut part = serde_json::json!({
                 "type": "file",
                 "media": hash,
@@ -5336,6 +5376,17 @@ mod tests {
             assert_eq!(page.len(), 1, "type={ty}");
         }
 
+        // `compact` also admits a pending compaction inbox item
+        // (upstream payload `{}`, delivery `steer`); a second compact
+        // while one is pending does not enqueue a duplicate.
+        let inbox = engine.list_inbox(&id);
+        assert_eq!(inbox.len(), 1, "inbox={inbox:?}");
+        assert_eq!(inbox[0]["type"], serde_json::json!("compaction"));
+        assert_eq!(inbox[0]["payload"], serde_json::json!({}));
+        assert_eq!(inbox[0]["delivery"], serde_json::json!("steer"));
+        engine.compact(&id).unwrap();
+        assert_eq!(engine.list_inbox(&id).len(), 1);
+
         // Admission still requires the session itself to exist.
         assert!(engine.add_synthetic("ses_nope", "x".to_string()).is_err());
         let err = engine.compact("ses_nope").unwrap_err();
@@ -6665,6 +6716,47 @@ mod tests {
         let err = engine.externalize_attachments("ses_test", "msg_test", &files).unwrap_err();
         assert!(!crate::storage::is_storage_full(&err), "{err:#}");
         assert!(format!("{err:#}").contains("store blob"), "{err:#}");
+    }
+
+    /// r30-3: an `add_ref` failure (dropped `blob_refs`) does not fail
+    /// externalize: the ref part is still returned, and the blob this
+    /// call just stored (unreferenced, uncatalogued) is cleaned up.
+    #[test]
+    fn externalize_add_ref_failure_logs_and_cleans_up() {
+        let engine = engine_at(".");
+        engine.db.conn.lock().unwrap().execute_batch("DROP TABLE blob_refs").unwrap();
+        let files = serde_json::json!([{"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"}])
+            .as_array()
+            .unwrap()
+            .clone();
+        let refs = engine.externalize_attachments("ses_test", "msg_test", &files).unwrap();
+        assert_eq!(refs.len(), 1);
+        let hash = crate::storage::sha256_hex(b"hello");
+        assert_eq!(refs[0]["uri"], serde_json::json!(format!("media:{hash}")));
+        assert!(
+            matches!(engine.db.get_blob(&hash), Ok(None)),
+            "newly stored unreferenced blob removed"
+        );
+    }
+
+    /// r30-3: cleanup must not delete a catalogued blob whose hash
+    /// matches, even when `add_ref` fails.
+    #[test]
+    fn externalize_add_ref_failure_keeps_catalogued_blob() {
+        let engine = engine_at(".");
+        let hash = crate::storage::sha256_hex(b"hello");
+        engine.db.put_catalog("blob_cat_r303", &hash, "text/plain", 5, None).unwrap();
+        engine.db.conn.lock().unwrap().execute_batch("DROP TABLE blob_refs").unwrap();
+        let files = serde_json::json!([{"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"}])
+            .as_array()
+            .unwrap()
+            .clone();
+        let refs = engine.externalize_attachments("ses_test", "msg_test", &files).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(
+            engine.db.get_blob(&hash).unwrap(),
+            Some((b"hello".to_vec(), "text/plain".to_string()))
+        );
     }
 
     fn durable_ids(engine: &Engine, id: &str) -> Vec<String> {
