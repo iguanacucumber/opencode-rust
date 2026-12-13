@@ -2104,9 +2104,13 @@ fn persistent_pty_reads_latest_controlled_terminal_with_line_counts() {
     }
 
     // Connect (non-observer) -> this terminal becomes the latest read.
+    // Wait for the `attached` frame: selection is recorded before it is
+    // sent, so this is the deterministic sync point (the 101 alone races
+    // the handler task on loaded CI runners).
     let ticket = mint_persistent_connect_ticket(server.port, &id);
     let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}/connect?ticket={ticket}");
-    let (_stream, _) = ws_connect(server.port, &path, &[]);
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    let _ = ws_recv_until(&mut stream, "attached", Duration::from_secs(5));
     let (status, body) = http_get(server.port, &read_path);
     assert_eq!(status, 200, "GET {read_path} after connect body: {body}");
     assert_contains(&body, &format!("\"ptyID\":\"{id}\""), "terminal read ptyID after connect");
@@ -2124,7 +2128,8 @@ fn persistent_pty_reads_latest_controlled_terminal_with_line_counts() {
     let (second, _body, _list_path) = create_persistent_pty(server.port, &dir);
     let ticket = mint_persistent_connect_ticket(server.port, &second);
     let path = format!("{PERSISTENT_PTY_COLLECTION}/{second}/connect?ticket={ticket}");
-    let (_stream, _) = ws_connect(server.port, &path, &[]);
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    let _ = ws_recv_until(&mut stream, "attached", Duration::from_secs(5));
     let (status, body) = http_get(server.port, &read_path);
     assert_eq!(status, 200, "GET {read_path} after second connect body: {body}");
     assert_contains(&body, &format!("\"ptyID\":\"{second}\""), "terminal read latest ptyID");
@@ -2568,8 +2573,9 @@ fn handoff_keeps_scripts_saved_by_successful_handoff() {
 /// hanging daemon handoff and clears the signal. Adapted body: the
 /// simulated prepare delay (`OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS`)
 /// stands in for the hanging daemon and the env timeout is the explicit
-/// cap. Upstream pins the rejection message ("handoff preparation
-/// timed out") and the cleared signal in-process; the HTTP status is
+/// cap. Upstream pins the rejection message ("process daemon handoff
+/// preparation timed out", factory persistent-pty-handoff.ts:60) and
+/// the cleared signal in-process; the HTTP status is
 /// not pinned upstream, so the spec's 503 `ServiceUnavailableError`
 /// shape for this op is asserted here.
 #[test]
@@ -2586,8 +2592,12 @@ fn handoff_caps_slow_daemon_and_clears_signal_on_timeout() {
     assert_contains(&body, "\"_tag\":\"ServiceUnavailableError\"", "timeout error _tag");
     assert_contains(
         &body,
-        "\"message\":\"handoff preparation timed out\"",
-        "timeout error message (upstream :105)",
+        "\"message\":\"process daemon handoff preparation timed out\"",
+        "timeout error message (upstream :105, factory :60)",
+    );
+    assert!(
+        !body.contains("\"message\":\"handoff preparation timed out\""),
+        "timeout message must be the upstream exact string, not the shortened form: {body}"
     );
     assert!(
         elapsed < Duration::from_secs(3),
@@ -2717,8 +2727,12 @@ fn handoff_caps_by_default_when_code_mode_prepared_scripts() {
     assert_contains(&body, "\"_tag\":\"ServiceUnavailableError\"", "default-cap timeout error _tag");
     assert_contains(
         &body,
-        "\"message\":\"handoff preparation timed out\"",
-        "default-cap timeout message (upstream :157)",
+        "\"message\":\"process daemon handoff preparation timed out\"",
+        "default-cap timeout message (upstream :157, factory :60)",
+    );
+    assert!(
+        !body.contains("\"message\":\"handoff preparation timed out\""),
+        "timeout message must be the upstream exact string, not the shortened form: {body}"
     );
     assert!(
         elapsed < Duration::from_secs(3),
@@ -2739,10 +2753,10 @@ fn handoff_caps_by_default_when_code_mode_prepared_scripts() {
 /// completed run is cached (`cachedInvalidateWithTTL`), so a second POST
 /// returns the same `{handoff: null}` without re-running — wire-visible
 /// as `handoffRuns` staying 1 across two requests (upstream `calls == 1`)
-/// with the signal active. Divergence: true concurrency is not driven
-/// (serial same-port harness; the handler also runs synchronously under
-/// the state lock with no await, so concurrent polls collapse the same
-/// way), and the daemon-call count maps to the local run counter.
+/// with the signal active. Divergence: this leg is serial (post-completion
+/// cache); genuinely concurrent in-flight joining is driven by
+/// `handoff_single_flights_truly_concurrent_requests` below, and the
+/// daemon-call count maps to the local run counter.
 #[test]
 fn handoff_single_flights_concurrent_requests() {
     let server = start_server();
@@ -2765,6 +2779,118 @@ fn handoff_single_flights_concurrent_requests() {
     let (status, body) = http_get(server.port, &path);
     assert_eq!(status, 200, "GET {path} body: {body}");
     assert_contains(&body, "\"handoffRuns\":1", "info run counter still one");
+}
+
+/// Upstream: persistent-pty-handoff.test.ts:170 — concurrent requests are
+/// single-flighted (`Deferred`-gated daemon, `calls == 1`). Round-32 real
+/// body: both POSTs are genuinely in flight at once against a 1.5 s
+/// simulated prepare (no cap), so the second caller must join the first
+/// run and wait for its outcome — wire-visible as both elapsed times
+/// covering the full delay (the old mark-cached-before-run shape answered
+/// the follower instantly), both bodies sharing `handoffRuns: 1`, and
+/// the signal active. Divergence: daemon-call count maps to the local
+/// run counter; upstream's non-null handoff object is not fabricated.
+#[test]
+fn handoff_single_flights_truly_concurrent_requests() {
+    let server = start_server_with_handoff_env("1500", None);
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let port = server.port;
+    let first_path = handoff_path.clone();
+    let first = std::thread::spawn(move || {
+        let started = Instant::now();
+        let (status, body) = http_post(port, &first_path, "{}");
+        (started.elapsed(), status, body)
+    });
+    let second_path = handoff_path.clone();
+    let second = std::thread::spawn(move || {
+        let started = Instant::now();
+        let (status, body) = http_post(port, &second_path, "{}");
+        (started.elapsed(), status, body)
+    });
+    let (elapsed1, status1, body1) = first.join().expect("first concurrent handoff thread");
+    let (elapsed2, status2, body2) = second.join().expect("second concurrent handoff thread");
+
+    assert_eq!(status1, 200, "first concurrent POST {handoff_path} body: {body1}");
+    assert_eq!(status2, 200, "second concurrent POST {handoff_path} body: {body2}");
+    for (elapsed, body) in [(&elapsed1, &body1), (&elapsed2, &body2)] {
+        assert_contains(body, "\"handoff\":null", "concurrent handoff result shared");
+        assert_contains(body, "\"handoffRuns\":1", "one shared run for both concurrent callers");
+        assert_contains(body, "\"handoffInFlight\":true", "signal active after shared run");
+        assert!(
+            *elapsed >= Duration::from_millis(1200) && *elapsed < Duration::from_secs(5),
+            "concurrent caller must wait out the in-flight run, elapsed {elapsed:?}, body: {body}"
+        );
+    }
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} body: {body}");
+    assert_contains(&body, "\"handoffRuns\":1", "info run counter still one after concurrent run");
+}
+
+/// Upstream: persistent-pty-handoff.test.ts:105/157 + :170 — a timed-out
+/// shared run fails every concurrent caller with the upstream exact
+/// message, and the failure-path reset runs once. Round-32 real body:
+/// two genuinely concurrent POSTs against a 5 s simulated prepare capped
+/// at 1.5 s; the follower joins the in-flight run instead of receiving
+/// the old premature cached success, so both answer 503 after the cap
+/// with `"process daemon handoff preparation timed out"` (factory :60),
+/// `handoffRuns` stays 1, and exactly one discard/reset is counted.
+#[test]
+fn handoff_concurrent_callers_share_timeout_and_upstream_message() {
+    let server = start_server_with_handoff_env("5000", Some("1500"));
+    let dir = server.directory.display().to_string();
+    let (id, _body, _list_path) = create_persistent_pty(server.port, &dir);
+    let handoff_path = format!("{PERSISTENT_PTY_COLLECTION}/handoff");
+
+    let port = server.port;
+    let first_path = handoff_path.clone();
+    let first = std::thread::spawn(move || {
+        let started = Instant::now();
+        let (status, body) = http_post(port, &first_path, "{}");
+        (started.elapsed(), status, body)
+    });
+    let second_path = handoff_path.clone();
+    let second = std::thread::spawn(move || {
+        let started = Instant::now();
+        let (status, body) = http_post(port, &second_path, "{}");
+        (started.elapsed(), status, body)
+    });
+    let (elapsed1, status1, body1) = first.join().expect("first concurrent handoff thread");
+    let (elapsed2, status2, body2) = second.join().expect("second concurrent handoff thread");
+
+    assert_eq!(status1, 503, "first concurrent POST {handoff_path} (capped) body: {body1}");
+    assert_eq!(status2, 503, "second concurrent POST {handoff_path} (capped) body: {body2}");
+    for (elapsed, body) in [(&elapsed1, &body1), (&elapsed2, &body2)] {
+        assert_contains(&body, "\"_tag\":\"ServiceUnavailableError\"", "shared timeout error _tag");
+        assert_contains(
+            body,
+            "\"message\":\"process daemon handoff preparation timed out\"",
+            "shared timeout message (upstream factory :60)",
+        );
+        assert!(
+            !body.contains("\"message\":\"handoff preparation timed out\""),
+            "timeout message must be the upstream exact string, not the shortened form: {body}"
+        );
+        assert!(
+            *elapsed >= Duration::from_millis(1200) && *elapsed < Duration::from_secs(5),
+            "concurrent caller must wait for the capped shared run, elapsed {elapsed:?}, body: {body}"
+        );
+    }
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after shared timeout body: {body}");
+    assert_contains(
+        &body,
+        "\"handoffInFlight\":false",
+        "signal cleared by the single failure-path reset",
+    );
+    assert_contains(&body, "\"handoffRuns\":1", "capped shared run counted once");
+    assert_contains(&body, "\"handoffDiscards\":1", "failure-path reset discarded exactly once");
 }
 
 /// Upstream: persistent-pty-handoff.test.ts:197 — shutdown clears the

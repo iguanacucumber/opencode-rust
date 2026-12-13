@@ -7586,10 +7586,12 @@ async fn persistent_connect(
 
 // --- persistent-pty handoff signal (upstream persistent-pty-handoff.ts) ---
 // Server-global "being replaced" signal (ServerHandoff, TTL 120 s): set
-// first by POST handoff whether or not a daemon exists, a completed run
-// is cached single-flight-style until TTL/reset, and reset (upstream
-// failure path and shutdown share it) clears the signal, then discards
-// saved scripts, then invalidates the cache — in that order. This server
+// first by POST handoff whether or not a daemon exists, concurrent POSTs
+// share the one in-flight run (upstream `cachedInvalidateWithTTL(run,
+// ServerHandoff.TTL)`, persistent-pty-handoff.ts:70 — the result is
+// cached only once the run settles), and reset (upstream failure path
+// and shutdown share it) clears the signal, then discards saved
+// scripts, then invalidates the cache — in that order. This server
 // has no daemon and no Code Mode saved-script store wired in this
 // section, so the daemon step answers `{handoff: null}` (upstream's
 // no-daemon success — not an error, not a fabricated ticket) and
@@ -7602,14 +7604,24 @@ struct HandoffSignalState {
     runs: u64,
     discards: u64,
     saved_scripts: Vec<String>,
+    /// The one in-flight run, if any: followers subscribe to this watch
+    /// channel and share its settled outcome (upstream
+    /// `cachedInvalidateWithTTL` sharing one run, :70). Held only while
+    /// the run is pending — never for a completed (cached) result.
+    in_flight: Option<HandoffFlight>,
 }
 
+#[derive(Clone)]
 struct HandoffSnapshot {
     in_flight: bool,
     saved_scripts: Vec<String>,
     runs: u64,
     discards: u64,
 }
+
+/// Shared handle to an in-flight run's outcome channel (`Ok(snapshot)`
+/// on success, `Err(())` on the run's timeout/failure path).
+type HandoffFlight = Arc<tokio::sync::watch::Sender<Option<Result<HandoffSnapshot, ()>>>>;
 
 static HANDOFF_SIGNAL: std::sync::LazyLock<Mutex<HandoffSignalState>> = std::sync::LazyLock::new(|| {
     Mutex::new(HandoffSignalState {
@@ -7618,6 +7630,7 @@ static HANDOFF_SIGNAL: std::sync::LazyLock<Mutex<HandoffSignalState>> = std::syn
         runs: 0,
         discards: 0,
         saved_scripts: Vec::new(),
+        in_flight: None,
     })
 });
 
@@ -7629,6 +7642,13 @@ const HANDOFF_TTL_MS: i64 = 120_000;
 /// request budget (one second) unless an explicit timeout overrides it.
 const HANDOFF_DEFAULT_CAP_MS: u64 = 1_000;
 
+/// Upstream timeout error text (`persistent-pty-handoff.ts:60`:
+/// `new PersistentPty.UnavailableError({ message: "process daemon
+/// handoff preparation timed out" })` inside the run's
+/// `Effect.timeoutOrElse`); surfaced here as the 503
+/// `ServiceUnavailableError` body for this route.
+const HANDOFF_TIMEOUT_MESSAGE: &str = "process daemon handoff preparation timed out";
+
 fn lock_handoff() -> MutexGuard<'static, HandoffSignalState> {
     HANDOFF_SIGNAL.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -7638,6 +7658,8 @@ fn handoff_expire_locked(state: &mut HandoffSignalState, now_ms: i64) {
         state.active_until_ms = 0;
         state.cached = false;
         state.saved_scripts.clear();
+        // An in-flight run is not cancelled by signal expiry: a later
+        // caller still joins it instead of starting a second run.
     }
 }
 
@@ -7666,27 +7688,140 @@ fn handoff_reset_locked(state: &mut HandoffSignalState) {
     state.saved_scripts.clear();
     state.discards += 1;
     state.cached = false;
+    // Detach any in-flight run so the next POST starts a fresh one;
+    // callers already holding that flight still receive its outcome.
+    state.in_flight = None;
 }
 
-/// POST handoff run: a completed (cached, unexpired) run is returned
-/// without re-running the prepare/daemon steps (single-flight/cache);
-/// otherwise begin the signal first, then the (here no-op) prepare step,
-/// then the absent daemon answers `{handoff: null}`.
-fn handoff_begin_or_cached() -> HandoffSnapshot {
+/// Role of one POST caller w.r.t. the shared handoff run.
+enum HandoffBegin {
+    /// A previously completed run's result, still within TTL: returned
+    /// without re-running (upstream cache hit, :70).
+    Cached(HandoffSnapshot),
+    /// This caller owns the run and must settle it via
+    /// `handoff_complete_success` / `handoff_complete_timeout`.
+    Leader(HandoffFlight),
+    /// A run is already in flight: this caller waits for and shares
+    /// that run's outcome instead of starting a second one (upstream
+    /// concurrent requests single-flight, test :170 `calls == 1`).
+    Follower(HandoffFlight),
+}
+
+/// Begin (or join) the shared POST handoff run. Mirrors upstream run
+/// order (`persistent-pty-handoff.ts:44-70`): `begin()` the signal
+/// first (`:46`), then prepare/daemon run *outside* the lock, and the
+/// result enters the cache only after the run succeeds
+/// (`cachedInvalidateWithTTL(run, ServerHandoff.TTL)` `:70` caches the
+/// settled run). The previous mark-cached-before-run shape returned a
+/// premature success to callers arriving mid-run even when that run
+/// later timed out.
+fn handoff_begin() -> HandoffBegin {
     let now_ms = crate::types::now_ms();
     let mut state = lock_handoff();
     handoff_expire_locked(&mut state, now_ms);
-    if !state.cached {
-        state.active_until_ms = now_ms + HANDOFF_TTL_MS;
-        state.runs += 1;
-        // Prepare step: no Code Mode saved-script store in this server,
-        // so nothing is saved (upstream prepare only reports scripts it
-        // saved) and `saved_scripts` remains empty. Daemon step: no
-        // daemon/owner connection here, so upstream answers
-        // `{handoff: null}` — a success, and the signal stays active.
-        state.cached = true;
+    if let Some(flight) = &state.in_flight {
+        return HandoffBegin::Follower(flight.clone());
     }
-    handoff_snapshot_of(&state, now_ms)
+    if state.cached {
+        return HandoffBegin::Cached(handoff_snapshot_of(&state, now_ms));
+    }
+    state.active_until_ms = now_ms + HANDOFF_TTL_MS;
+    state.runs += 1;
+    // Prepare step is the caller's (no Code Mode saved-script store in
+    // this server, so nothing is saved and `saved_scripts` remains
+    // empty); daemon step: no daemon/owner connection here, so
+    // upstream answers `{handoff: null}` — a success, and the signal
+    // stays active. `cached` is deliberately NOT set here: it is set
+    // by `handoff_complete_success` once the run has actually run.
+    let (tx, _rx) = tokio::sync::watch::channel(None);
+    let flight: HandoffFlight = Arc::new(tx);
+    state.in_flight = Some(flight.clone());
+    HandoffBegin::Leader(flight)
+}
+
+fn handoff_flight_is_current(state: &HandoffSignalState, flight: &HandoffFlight) -> bool {
+    state.in_flight.as_ref().is_some_and(|current| Arc::ptr_eq(current, flight))
+}
+
+/// Settle the shared run as succeeded: cache the result (now, after the
+/// run — upstream `:70`), detach the flight, and publish the outcome
+/// snapshot to every follower. A flight detached by a shutdown reset
+/// mid-run does not resurrect the cache.
+fn handoff_complete_success(flight: &HandoffFlight) -> HandoffSnapshot {
+    let now_ms = crate::types::now_ms();
+    let snap = {
+        let mut state = lock_handoff();
+        handoff_expire_locked(&mut state, now_ms);
+        if handoff_flight_is_current(&state, flight) {
+            state.cached = true;
+            state.in_flight = None;
+        }
+        handoff_snapshot_of(&state, now_ms)
+    };
+    let _ = flight.send(Some(Ok(snap.clone())));
+    snap
+}
+
+/// Settle the shared run as timed out: run the failure-path reset
+/// (upstream `onExit` -> `reset`, `:68` — signal cleared, scripts
+/// discarded, cache invalidated) once, then publish the failure to
+/// every follower so no caller observes a premature success.
+fn handoff_complete_timeout(flight: &HandoffFlight) {
+    {
+        let mut state = lock_handoff();
+        if handoff_flight_is_current(&state, flight) {
+            handoff_reset_locked(&mut state);
+        }
+    }
+    let _ = flight.send(Some(Err(())));
+}
+
+/// Wait for the shared run's outcome (success snapshot or timed-out).
+async fn handoff_wait_flight(flight: &HandoffFlight) -> Result<HandoffSnapshot, ()> {
+    let mut rx = flight.subscribe();
+    match rx.wait_for(|outcome| outcome.is_some()).await {
+        Ok(outcome) => outcome.clone().unwrap_or(Err(())),
+        // Sender dropped before settling: unreachable while the leader
+        // holds its flight handle, treated as a failed run.
+        Err(_) => Err(()),
+    }
+}
+
+/// Simulated prepare latency (`OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS`,
+/// test injection only; default 0).
+fn handoff_prepare_delay_ms() -> u64 {
+    std::env::var("OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The run's timeout cap: explicit `OPENCODE_RUST_HANDOFF_TIMEOUT_MS`
+/// when set, else upstream's default once Code Mode prepared scripts
+/// (`OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS` > 0 selects the 1 s
+/// `HANDOFF_DEFAULT_CAP_MS`); no scripts means no cap (upstream `:50`).
+fn handoff_cap_ms() -> Option<u64> {
+    let prepared_scripts: usize = std::env::var("OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    std::env::var("OPENCODE_RUST_HANDOFF_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .or(if prepared_scripts > 0 { Some(HANDOFF_DEFAULT_CAP_MS) } else { None })
+}
+
+/// The 503 timeout error response (upstream message constant above).
+fn handoff_timeout_response() -> axum::response::Response {
+    err_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::types::err_body(
+            "ServiceUnavailableError",
+            HANDOFF_TIMEOUT_MESSAGE,
+            vec![("service", json!("opencode-pty"))],
+        ),
+    )
+    .into_response()
 }
 
 async fn persistent_shutdown(State(s): State<crate::AppState>) -> StatusCode {
@@ -7774,57 +7909,63 @@ async fn persistent_handoff(State(s): State<crate::AppState>) -> impl IntoRespon
         }
         let _ = s.pty_persistent.import_state(&rows);
     }
-    let runs_before = handoff_snapshot().runs;
-    let snap = handoff_begin_or_cached();
-    // Simulated slow prepare/daemon step (test injection, upstream
-    // persistent-pty-handoff.test.ts:105/120/138/157 budget matrix):
-    // fresh runs only (a cached run re-runs nothing, single-flight above).
-    // `OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS` (default 0) is the
-    // simulated latency. The cap is `OPENCODE_RUST_HANDOFF_TIMEOUT_MS`
-    // when set, else upstream's default once Code Mode prepared scripts:
-    // `OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS` (default 0) > 0 selects
-    // the 1 s `HANDOFF_DEFAULT_CAP_MS`; no scripts means no cap. Exceeding
-    // the cap fails the run with the upstream "handoff preparation timed
-    // out" message and runs the failure-path reset (signal cleared,
-    // scripts discarded, cache invalidated).
-    if snap.runs > runs_before {
-        let delay_ms: u64 = std::env::var("OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0);
-        if delay_ms > 0 {
-            let prepared_scripts: usize = std::env::var("OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(0);
-            let explicit_cap_ms: Option<u64> = std::env::var("OPENCODE_RUST_HANDOFF_TIMEOUT_MS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok());
-            let cap_ms = explicit_cap_ms.or(if prepared_scripts > 0 { Some(HANDOFF_DEFAULT_CAP_MS) } else { None });
-            let delay = std::time::Duration::from_millis(delay_ms);
-            let timed_out = match cap_ms {
-                Some(cap) => tokio::time::timeout(std::time::Duration::from_millis(cap), tokio::time::sleep(delay))
-                    .await
-                    .is_err(),
-                None => {
-                    tokio::time::sleep(delay).await;
-                    false
+    // Shared single-flight run (upstream `cachedInvalidateWithTTL(run,
+    // ServerHandoff.TTL)`, persistent-pty-handoff.ts:70): a completed
+    // run is served from cache, a concurrent caller joins the in-flight
+    // run and shares its outcome, and only the leader executes the
+    // prepare/daemon step. Simulated slow prepare/daemon step (test
+    // injection, upstream persistent-pty-handoff.test.ts:105/120/138/157
+    // budget matrix): `OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS` (default
+    // 0) is the simulated latency, capped per `handoff_cap_ms`.
+    // Exceeding the cap fails the whole run with the upstream
+    // "process daemon handoff preparation timed out" message (:60) and
+    // runs the failure-path reset (signal cleared, scripts discarded,
+    // cache invalidated).
+    let snap = match handoff_begin() {
+        HandoffBegin::Cached(snap) => snap,
+        HandoffBegin::Leader(flight) => {
+            // Upstream timeout wraps the daemon step inside the shared
+            // run itself (`timeoutOrElse`, :52-63), so this leader's cap
+            // runs from the run's start.
+            let delay_ms = handoff_prepare_delay_ms();
+            if delay_ms > 0 {
+                let delay = std::time::Duration::from_millis(delay_ms);
+                let timed_out = match handoff_cap_ms() {
+                    Some(cap) => tokio::time::timeout(std::time::Duration::from_millis(cap), tokio::time::sleep(delay))
+                        .await
+                        .is_err(),
+                    None => {
+                        tokio::time::sleep(delay).await;
+                        false
+                    }
+                };
+                if timed_out {
+                    handoff_complete_timeout(&flight);
+                    return handoff_timeout_response();
                 }
+            }
+            handoff_complete_success(&flight)
+        }
+        HandoffBegin::Follower(flight) => {
+            // Join the in-flight run: wait for its shared outcome. The
+            // follower's own cap runs from this join point; with the
+            // leader's in-run cap (from run start) the leader's timeout
+            // settles the flight first, so a follower whose own cap
+            // expires here simply reports the timeout for itself while
+            // the leader still owns the reset.
+            let outcome = match handoff_cap_ms() {
+                Some(cap) => match tokio::time::timeout(std::time::Duration::from_millis(cap), handoff_wait_flight(&flight)).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(()),
+                },
+                None => handoff_wait_flight(&flight).await,
             };
-            if timed_out {
-                handoff_reset_locked(&mut lock_handoff());
-                return err_status(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    crate::types::err_body(
-                        "ServiceUnavailableError",
-                        "handoff preparation timed out",
-                        vec![("service", json!("opencode-pty"))],
-                    ),
-                )
-                .into_response();
+            match outcome {
+                Ok(snap) => snap,
+                Err(()) => return handoff_timeout_response(),
             }
         }
-    }
+    };
     // R24-3 upstream-exact mode (daemon root or handoff directory
     // configured): upstream `endpoint.handoff` returns the bare
     // `{handoff}` object — `null` when no daemon owner exists (never
@@ -12132,7 +12273,32 @@ async fn browser_tunnel(req: axum::extract::Request) -> impl IntoResponse {
 }
 
 async fn machine_link_upgrade(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(|socket| crate::tunnel_ws::machine_link_ws(socket))
+    // Snapshot the pending invite secrets for the Noise XX link
+    // handshake (`tunnel_ws::MachineLinkResponder`): an unknown
+    // worker key is admitted only with a live invite secret byte-equal
+    // to one whose invite has not expired; paired-key reconnects are
+    // not persisted by this store yet (see `MachineLinkConfig`).
+    // Secrets are copied out of `lock_machines` before the upgrade so
+    // no store lock is held across the socket's life.
+    let config = {
+        let invites = lock_machines()
+            .iter()
+            .filter_map(|rec| {
+                let secret = crate::tunnel_ws::decode_link_secret_b64url(&rec.invite_secret)?;
+                Some(crate::tunnel_ws::LinkInviteSecret {
+                    machine: rec.name.clone(),
+                    secret,
+                    expires_ms: rec.invite_expires,
+                })
+            })
+            .collect::<Vec<_>>();
+        crate::tunnel_ws::MachineLinkConfig {
+            home_seed: crate::tunnel_ws::process_machine_link_seed(),
+            invites,
+            paired: Vec::new(),
+        }
+    };
+    ws.on_upgrade(|socket| crate::tunnel_ws::machine_link_ws_with_config(socket, config))
 }
 
 async fn job_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
@@ -12406,7 +12572,10 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
     }
     let expires = crate::types::now_ms() + 300_000;
     let secret = base64url(&random_bytes(32));
-    let home = base64url(&random_bytes(32));
+    // Home identity is the server's one persistent seed (shared with
+    // the link handler via `machine::home_seed`), never per-add random:
+    // a real worker checks it against link message 2 after restart.
+    let home = crate::machine::home_b64url();
     let join_payload = json!({"v": 1, "home": home, "secret": secret, "expires": expires, "reach": reach_arr});
     let join = format!("ocjoin_{}", base64url(join_payload.to_string().as_bytes()));
     if join.len() > 4096 {

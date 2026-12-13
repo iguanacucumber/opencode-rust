@@ -1085,6 +1085,10 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> any
     let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return Ok(());
     };
+    // r32-4: hashes stored + refs inserted by this call, for the
+    // late-failure orphan sweep on the `put_blob` error returns.
+    let mut stored_blobs: Vec<String> = Vec::new();
+    let mut added_refs: Vec<(String, String)> = Vec::new();
     for msg in messages.iter_mut() {
         let mid = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if let Some(files) = msg.get_mut("files").and_then(|v| v.as_array_mut()) {
@@ -1105,9 +1109,19 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> any
                 // failure (`save` orDie); mirror externalize_attachments.
                 if let Err(e) = s.engine.db.put_blob(&hash, &bytes, &mime) {
                     tracing::error!("failed to store blob {hash} (mime {mime}) for session {info_id} message {mid}: {e}");
+                    s.engine.sweep_import_blobs(&info_id, &stored_blobs, &added_refs);
                     return Err(e).context(format!("store blob {hash} for session {info_id} message {mid}"));
                 }
-                let _ = s.engine.db.add_ref(&hash, &info_id, &mid);
+                if !stored_blobs.contains(&hash) {
+                    stored_blobs.push(hash.clone());
+                }
+                // r32-4: record the ref via the shared helper — logs
+                // with hash/session/message context and cleans an
+                // unreferenced just-stored blob on failure, never
+                // aborts (two-step put+ref divergence documented there).
+                if s.engine.record_import_blob_ref(&hash, &info_id, &mid) {
+                    added_refs.push((hash.clone(), mid.clone()));
+                }
                 if let Some(obj) = file.as_object_mut() {
                     obj.remove("data");
                     obj.insert("uri".to_string(), json!(format!("media:{hash}")));
@@ -1167,9 +1181,15 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> any
                         let hash = crate::storage::sha256_hex(&bytes);
                         if let Err(e) = s.engine.db.put_blob(&hash, &bytes, &mime) {
                             tracing::error!("failed to store blob {hash} (mime {mime}) for session {info_id} message {mid}: {e}");
+                            s.engine.sweep_import_blobs(&info_id, &stored_blobs, &added_refs);
                             return Err(e).context(format!("store blob {hash} for session {info_id} message {mid}"));
                         }
-                        let _ = s.engine.db.add_ref(&hash, &info_id, &mid);
+                        if !stored_blobs.contains(&hash) {
+                            stored_blobs.push(hash.clone());
+                        }
+                        if s.engine.record_import_blob_ref(&hash, &info_id, &mid) {
+                            added_refs.push((hash.clone(), mid.clone()));
+                        }
                         if let Some(obj) = item.as_object_mut() {
                             obj.insert("uri".to_string(), json!(format!("media:{hash}")));
                         }
@@ -1661,6 +1681,13 @@ pub fn is_api_path(path: &str) -> bool {
 /// the CORS middleware answers it with 204 first.
 async fn fallback(req: axum::extract::Request) -> impl IntoResponse {
     let path = req.uri().path().to_owned();
+    // Raw-target guard (see `cors_and_site_middleware`): a malformed
+    // origin-form target that matched no route is a 404, never the SPA
+    // shell. Matched handlers keep their own response (e.g. fs-read
+    // confinement for a `..` wildcard segment).
+    if req.extensions().get::<MalformedRawTarget>().is_some() {
+        return unknown_api_route_response(&path);
+    }
     if is_api_path(&path) {
         return (
             StatusCode::NOT_FOUND,
@@ -1965,6 +1992,160 @@ fn is_cross_site_api_request(
         .is_some_and(|origin| !is_allowed_request_origin(origin, host, extra_origins))
 }
 
+/// Marker set by `cors_and_site_middleware` on malformed origin-form
+/// targets so `fallback` answers 404 instead of the SPA shell.
+#[derive(Clone, Copy)]
+struct MalformedRawTarget;
+
+/// The fallback's unknown-API-route 404 body, shared with the
+/// raw-target guard's short-circuit response.
+fn unknown_api_route_response(path: &str) -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(crate::types::err_body(
+            "NotFoundError",
+            &format!("Unknown API route: {path}"),
+            Vec::new(),
+        )),
+    )
+        .into_response()
+}
+
+/// Upstream `unauthorizedResponse` (`middleware/authorization.ts:74-79`):
+/// 401 `UnauthorizedError`, challenged only for non-browser clients and
+/// page navigations.
+fn unauthorized_response(req: &axum::extract::Request) -> axum::response::Response {
+    let mut resp = (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"_tag": "UnauthorizedError", "message": "Authentication required"})),
+    )
+        .into_response();
+    let mode = req.headers().get("sec-fetch-mode").and_then(|v| v.to_str().ok());
+    if mode.is_none() || mode == Some("navigate") {
+        resp.headers_mut().insert(
+            "www-authenticate",
+            axum::http::HeaderValue::from_static("Basic realm=\"Secure Area\""),
+        );
+    }
+    resp
+}
+
+/// Credential check shared by the `/api` auth gate and the raw-target
+/// guard: an `auth_token` query credential wins over the Basic header,
+/// and a pairing session cookie also authorizes.
+fn request_credential_authorized(
+    req: &axum::extract::Request,
+    pw: &str,
+    pairing: &pairing::PairingStore,
+    cookie_header: Option<&str>,
+    host_header: Option<&str>,
+    origin_header: Option<&str>,
+) -> bool {
+    let query_token = req
+        .uri()
+        .query()
+        .map(parse_raw_query)
+        .and_then(|pairs| query_one(&pairs, "auth_token"))
+        .filter(|v| !v.is_empty());
+    let by_credential = match &query_token {
+        Some(token) => b64_decode(token.trim())
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .and_then(|decoded| decoded.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
+            .is_some_and(|(u, p)| credential_authorized(&u, &p, pw, pairing)),
+        None => req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(decode_basic_credential)
+            .is_some_and(|(u, p)| credential_authorized(&u, &p, pw, pairing)),
+    };
+    by_credential || crate::pairing::session_cookie_authorized(cookie_header, host_header, origin_header, pw)
+}
+
+/// Raw request-target classification mirroring upstream
+/// `process.ts:347-354` `rawRequestURL`: it returns `undefined` (target
+/// untrusted, dispatch requires auth, else the app router 404s it) when
+/// the target does not start `/`, starts `//`, the pre-`?` pathname
+/// contains `[;#\\]`, or any segment is a `.`/`..`/`%2e`-form. Two
+/// further upstream-equivalent rejections are layered on top for forms
+/// hyper would otherwise normalize into a clean route: absolute-form
+/// (scheme/authority present — `uri().path()` looks clean) and
+/// asterisk-form (`*`). Malformed percent-encoding in the pathname is
+/// rejected too (upstream `URL.parse` tolerates it, but no clean
+/// origin-form carries it and the fs handlers cannot confine it).
+/// The http crate already rejects literal control bytes and relative
+/// targets at parse time (400 before middleware) and truncates any
+/// `#fragment`, so those checks here are belt-and-braces only.
+fn raw_target_text(uri: &axum::http::Uri) -> &str {
+    uri.path_and_query().map_or_else(|| uri.path(), |pq| pq.as_str())
+}
+
+/// Absolute-form, authority-form, and asterisk-form targets (and any
+/// other target not starting `/`): never clean origin-form, and axum
+/// may route them by their normalized path, so the middleware
+/// short-circuits them before routing.
+fn is_non_origin_form_target(uri: &axum::http::Uri) -> bool {
+    if uri.scheme().is_some() || uri.authority().is_some() {
+        return true;
+    }
+    let target = raw_target_text(uri);
+    target == "*" || !target.starts_with('/')
+}
+
+/// Whether one path segment is a dot segment in any form upstream
+/// rejects: 1-2 units of `.` or `%2e` (case-insensitive), nothing else
+/// (`...` and `%2e%2e%2e` are ordinary segments upstream too).
+fn is_dot_segment(segment: &str) -> bool {
+    let mut rest = segment;
+    let mut units = 0usize;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('.') {
+            rest = r;
+        } else if rest.get(..3).is_some_and(|head| head.eq_ignore_ascii_case("%2e")) {
+            rest = &rest[3..];
+        } else {
+            return false;
+        }
+        units += 1;
+        if units > 2 {
+            return false;
+        }
+    }
+    units == 1 || units == 2
+}
+
+/// Whether the pathname carries a `%` not followed by two hex digits.
+fn has_malformed_percent(pathname: &str) -> bool {
+    let bytes = pathname.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Malformed origin-form targets: `//`-prefixed, `[;#\\]` or a control
+/// byte in the pre-`?` pathname, malformed percent-encoding there, or
+/// a dot segment. Query contents never make a target malformed.
+fn is_malformed_origin_path(uri: &axum::http::Uri) -> bool {
+    let target = raw_target_text(uri);
+    if !target.starts_with('/') || target.starts_with("//") {
+        return true;
+    }
+    let pathname = target.split('?').next().unwrap_or(target);
+    pathname.contains([';', '#', '\\'])
+        || pathname.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || has_malformed_percent(pathname)
+        || pathname.split('/').any(is_dot_segment)
+}
+
 async fn cors_and_site_middleware(
     State(s): State<AppState>,
     req: axum::extract::Request,
@@ -2047,45 +2228,16 @@ async fn cors_and_site_middleware(
         if (path_now == "/api" || path_now.starts_with("/api/")) && !path_now.starts_with("/auth/") && !is_preflight_now && !ticket_exempt {
             // Upstream credential source: an `auth_token` query value
             // (itself the base64 credential) wins over the Basic header.
-            let query_token = req
-                .uri()
-                .query()
-                .map(parse_raw_query)
-                .and_then(|pairs| query_one(&pairs, "auth_token"))
-                .filter(|v| !v.is_empty());
-            let authorized = match &query_token {
-                Some(token) => b64_decode(token.trim())
-                    .and_then(|raw| String::from_utf8(raw).ok())
-                    .and_then(|decoded| decoded.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
-                    .is_some_and(|(u, p)| credential_authorized(&u, &p, pw, &s.pairing)),
-                None => req
-                    .headers()
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(decode_basic_credential)
-                    .is_some_and(|(u, p)| credential_authorized(&u, &p, pw, &s.pairing)),
-            } || crate::pairing::session_cookie_authorized(
+            let authorized = request_credential_authorized(
+                &req,
+                pw,
+                &s.pairing,
                 cookie_header.as_deref(),
                 host_header.as_deref(),
                 origin_header.as_deref(),
-                pw,
             );
             if !authorized {
-                let mut resp = (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"_tag": "UnauthorizedError", "message": "Authentication required"})),
-                )
-                    .into_response();
-                // Upstream only challenges non-browser clients and page
-                // navigations (a fetch from a browser page gets no prompt).
-                let mode = req.headers().get("sec-fetch-mode").and_then(|v| v.to_str().ok());
-                if mode.is_none() || mode == Some("navigate") {
-                    resp.headers_mut().insert(
-                        "www-authenticate",
-                        axum::http::HeaderValue::from_static("Basic realm=\"Secure Area\""),
-                    );
-                }
-                return resp;
+                return unauthorized_response(&req);
             }
         }
     }
@@ -2127,6 +2279,51 @@ async fn cors_and_site_middleware(
         return builder
             .body(axum::body::Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    // Raw request-target guard (upstream `process.ts` dispatch on
+    // `rawRequestURL`): a target that is not clean origin-form must
+    // authenticate like any API request — a `ticket` in its query does
+    // not exempt it, since the ticket checks key on the parsed URL the
+    // guard just rejected — and, once authorized (or with no password
+    // configured), must not fall through to a route or the SPA shell.
+    // Placed after the cross-site check and CORS preflight handling so
+    // cross-site `//api/...` stays 403 and preflights stay 204, matching
+    // upstream layering (`RequestSite` + CORS wrap `dispatch`).
+    // Non-origin forms short-circuit here because axum would route them
+    // by their normalized path (absolute-form `http://host/api/info`
+    // matches the `/api/info` route). Malformed origin-form targets are
+    // marked instead: `fallback` 404s them, while a matched handler
+    // (e.g. fs-read confinement on a `..` wildcard) keeps its response.
+    let mut req = req;
+    if is_non_origin_form_target(req.uri()) {
+        if let Some(pw) = &s.password {
+            if !request_credential_authorized(
+                &req,
+                pw,
+                &s.pairing,
+                cookie_header.as_deref(),
+                host_header.as_deref(),
+                origin_header.as_deref(),
+            ) {
+                return unauthorized_response(&req);
+            }
+        }
+        return unknown_api_route_response(req.uri().path());
+    }
+    if is_malformed_origin_path(req.uri()) {
+        if let Some(pw) = &s.password {
+            if !request_credential_authorized(
+                &req,
+                pw,
+                &s.pairing,
+                cookie_header.as_deref(),
+                host_header.as_deref(),
+                origin_header.as_deref(),
+            ) {
+                return unauthorized_response(&req);
+            }
+        }
+        req.extensions_mut().insert(MalformedRawTarget);
     }
     let mut resp = next.run(req).await;
     if let Some(o) = &origin {
@@ -2512,6 +2709,82 @@ mod tests {
         assert!(is_cross_site_api_request(&nav, &get, "http://127.0.0.1:4096/api/path?x=1", &[]));
     }
 
+    /// Upstream `process.ts:347-354` `rawRequestURL` matrix (T4 legs in
+    /// `process.test.ts:287-320`) plus the non-origin forms it rejects
+    /// by the leading-`/` check. Parsed through the real `http::Uri`
+    /// hyper hands the middleware, so parser-truncated forms (the
+    /// `#fragment` case) assert their normalized classification.
+    #[test]
+    fn raw_target_classification_matches_upstream() {
+        let uri = |s: &str| s.parse::<axum::http::Uri>().unwrap();
+        let clean = |s: &str| {
+            let u = uri(s);
+            assert!(!is_non_origin_form_target(&u), "non-origin: {s}");
+            assert!(!is_malformed_origin_path(&u), "malformed: {s}");
+        };
+        let malformed = |s: &str| {
+            let u = uri(s);
+            assert!(!is_non_origin_form_target(&u), "non-origin: {s}");
+            assert!(is_malformed_origin_path(&u), "not malformed: {s}");
+        };
+        let non_origin = |s: &str| {
+            let u = uri(s);
+            assert!(is_non_origin_form_target(&u), "not non-origin: {s}");
+        };
+
+        // Clean origin-form, including valid percent-encoding, `;`/`\`
+        // in the query only, and segments upstream's regex leaves alone
+        // (`...`, `%2e%2e%2e` are 3 dot-units, not 1-2).
+        for s in [
+            "/",
+            "/api/info",
+            "/api/info?ticket=1&path=gpu%3A%2Fetc%2Fpasswd",
+            "/api/info?x=;\\/../",
+            "/api/provider/%41%42",
+            "/x/.../y",
+            "/x/%2e%2e%2e/y",
+            "/api/fs/read/a/hello.txt",
+        ] {
+            clean(s);
+        }
+        // The http crate truncates `#fragment` at parse time, so this
+        // reaches the middleware as the clean path (documented parser
+        // normalization, like the 400s for literal control bytes).
+        clean("/api/info#frag");
+
+        // Upstream T4 legs + siblings: `//` prefix, `[;#\\]` in the
+        // pathname, dot segments in every encoding, malformed `%`.
+        for s in [
+            "//api/info",
+            "//a:b/api/info",
+            "///api/info",
+            "/api/experimental/machine/file/read;path=gpu%3A%2Fetc%2Fpasswd&a=/../read?ticket=1",
+            "/api\\info",
+            "/\\api/info",
+            "/foo\\bar",
+            "/foo;bar",
+            "/./api/info",
+            "/../api/info",
+            "/x/../api/info",
+            "/x/%2e/api/info",
+            "/x/%2E%2E/api/info",
+            "/x/.%2e/api/info",
+            "/x/%2e./api/info",
+            "/x/%2e%2e/api/experimental/machine/file/read?ticket=1",
+            "/foo%zz",
+            "/foo%2",
+            "/foo%",
+            "/api/%zz",
+        ] {
+            malformed(s);
+        }
+
+        // Absolute-form, asterisk-form, authority-form.
+        for s in ["http://127.0.0.1:4096/api/info", "http://example.com/nope", "*", "127.0.0.1:4096"] {
+            non_origin(s);
+        }
+    }
+
     #[test]
     fn basic_credential_decode_edges() {
         // `opencode:secret`, canonical btoa form.
@@ -2659,6 +2932,154 @@ mod tests {
         let mut body = json!({"info": {"id": "ses_imp"}, "messages": [{"id": "msg_1", "content": [{"type": "tool", "state": {"content": [{"uri": "data:text/plain;base64,aGVsbG8=", "mime": "text/plain"}]}}]}]});
         let err = externalize_import_messages(&state, &mut body, &root.display().to_string()).unwrap_err();
         assert!(format!("{err:#}").contains("store blob"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r32-4a: an `add_ref` failure (dropped `blob_refs`, r30 pattern)
+    /// in import externalize does not abort: the file is still
+    /// rewritten to a `media:` ref, and the just-stored blob (now
+    /// unreferenced + uncatalogued) is removed. Both sites behave
+    /// the same.
+    #[test]
+    fn import_externalize_add_ref_failure_logs_and_cleans_up() {
+        let hash = crate::storage::sha256_hex(b"hello");
+        let (state, root) = import_externalize_state("addreffiles");
+        state.engine.db.conn.lock().unwrap().execute_batch("DROP TABLE blob_refs").unwrap();
+        let mut body =
+            json!({"info": {"id": "ses_imp"}, "messages": [{"id": "msg_1", "files": [{"data": "aGVsbG8=", "mime": "text/plain"}]}]});
+        externalize_import_messages(&state, &mut body, &root.display().to_string()).unwrap();
+        let file = &body["messages"][0]["files"][0];
+        assert_eq!(file["uri"], json!(format!("media:{hash}")));
+        assert_eq!(file["bytes"], json!(5));
+        assert!(file.get("data").is_none());
+        assert!(
+            matches!(state.engine.db.get_blob(&hash), Ok(None)),
+            "just-stored unreferenced blob removed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (state, root) = import_externalize_state("addreftool");
+        state.engine.db.conn.lock().unwrap().execute_batch("DROP TABLE blob_refs").unwrap();
+        let mut body = json!({"info": {"id": "ses_imp"}, "messages": [{"id": "msg_1", "content": [{"type": "tool", "state": {"content": [{"uri": "data:text/plain;base64,aGVsbG8=", "mime": "text/plain"}]}}]}]});
+        externalize_import_messages(&state, &mut body, &root.display().to_string()).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0]["state"]["content"][0]["uri"],
+            json!(format!("media:{hash}"))
+        );
+        assert!(
+            matches!(state.engine.db.get_blob(&hash), Ok(None)),
+            "just-stored unreferenced blob removed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r32-4a: the `add_ref`-failure cleanup must not delete a
+    /// catalogued blob whose hash matches (same guard as r30).
+    #[test]
+    fn import_externalize_add_ref_failure_keeps_catalogued_blob() {
+        let (state, root) = import_externalize_state("addrefcat");
+        let hash = crate::storage::sha256_hex(b"hello");
+        state
+            .engine
+            .db
+            .put_catalog("blob_cat_imp_r32", &hash, "text/plain", 5, None)
+            .unwrap();
+        state.engine.db.conn.lock().unwrap().execute_batch("DROP TABLE blob_refs").unwrap();
+        let mut body =
+            json!({"info": {"id": "ses_imp"}, "messages": [{"id": "msg_1", "files": [{"data": "aGVsbG8=", "mime": "text/plain"}]}]});
+        externalize_import_messages(&state, &mut body, &root.display().to_string()).unwrap();
+        assert_eq!(body["messages"][0]["files"][0]["uri"], json!(format!("media:{hash}")));
+        assert_eq!(
+            state.engine.db.get_blob(&hash).unwrap(),
+            Some((b"hello".to_vec(), "text/plain".to_string())),
+            "catalogued blob kept"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r32-4b: a late `put_blob` failure (trigger aborts the second
+    /// insert) sweeps the blob stored earlier in the same import:
+    /// its row is deleted and this call's ref is rolled back.
+    #[test]
+    fn import_externalize_late_failure_removes_earlier_stored_blob() {
+        let (state, root) = import_externalize_state("latefail");
+        let world = crate::storage::sha256_hex(b"world");
+        state
+            .engine
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_world BEFORE INSERT ON blobs WHEN NEW.hash = '{world}' \
+             BEGIN SELECT RAISE(ABORT, 'forced late failure'); END"
+            ))
+            .unwrap();
+        let mut body = json!({"info": {"id": "ses_imp"}, "messages": [
+            {"id": "msg_1", "files": [{"data": "aGVsbG8=", "mime": "text/plain"}]},
+            {"id": "msg_2", "files": [{"data": "d29ybGQ=", "mime": "text/plain"}]}
+        ]});
+        let err = externalize_import_messages(&state, &mut body, &root.display().to_string()).unwrap_err();
+        assert!(format!("{err:#}").contains("store blob"), "{err:#}");
+        let hello = crate::storage::sha256_hex(b"hello");
+        assert!(matches!(state.engine.db.get_blob(&hello), Ok(None)), "earlier stored blob swept");
+        assert!(matches!(state.engine.db.get_blob(&world), Ok(None)), "failed blob never stored");
+        assert_eq!(state.engine.db.refcount(&hello).unwrap(), 0, "this-call ref rolled back");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r32-4b: the late-failure sweep preserves a blob referenced by
+    /// another session and a catalogued blob (bytes kept, catalog
+    /// intact); only this call's refs are rolled back.
+    #[test]
+    fn import_externalize_late_failure_preserves_shared_and_catalogued() {
+        let (state, root) = import_externalize_state("latekeep");
+        let hello = crate::storage::sha256_hex(b"hello");
+        let cat = crate::storage::sha256_hex(b"catdata");
+        state.engine.db.put_blob(&hello, b"hello", "text/plain").unwrap();
+        state.engine.db.add_ref(&hello, "ses_other", "msg_keep").unwrap();
+        state.engine.db.put_blob(&cat, b"catdata", "text/plain").unwrap();
+        state
+            .engine
+            .db
+            .put_catalog("blob_cat_imp_late", &cat, "text/plain", 7, None)
+            .unwrap();
+        let world = crate::storage::sha256_hex(b"world");
+        state
+            .engine
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_world BEFORE INSERT ON blobs WHEN NEW.hash = '{world}' \
+             BEGIN SELECT RAISE(ABORT, 'forced late failure'); END"
+            ))
+            .unwrap();
+        let mut body = json!({"info": {"id": "ses_imp"}, "messages": [
+            {"id": "msg_1", "files": [
+                {"data": "aGVsbG8=", "mime": "text/plain"},
+                {"data": "Y2F0ZGF0YQ==", "mime": "text/plain"}
+            ]},
+            {"id": "msg_2", "files": [{"data": "d29ybGQ=", "mime": "text/plain"}]}
+        ]});
+        let err = externalize_import_messages(&state, &mut body, &root.display().to_string()).unwrap_err();
+        assert!(format!("{err:#}").contains("store blob"), "{err:#}");
+        assert_eq!(
+            state.engine.db.get_blob(&hello).unwrap(),
+            Some((b"hello".to_vec(), "text/plain".to_string())),
+            "shared blob preserved"
+        );
+        assert_eq!(
+            state.engine.db.get_blob(&cat).unwrap(),
+            Some((b"catdata".to_vec(), "text/plain".to_string())),
+            "catalogued blob preserved"
+        );
+        let refs = state.engine.db.refs_for_blob(&hello).unwrap();
+        assert_eq!(refs.len(), 1, "only the pre-existing ref remains: {refs:?}");
+        assert_eq!(refs[0]["sessionID"], json!("ses_other"));
+        assert_eq!(state.engine.db.refcount(&cat).unwrap(), 0, "this-call ref rolled back");
+        assert!(state.engine.db.get_catalog("blob_cat_imp_late").unwrap().is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

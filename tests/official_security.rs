@@ -1168,3 +1168,230 @@ fn handler_policy_missing_message_exact_body() {
         resp.body
     );
 }
+
+// --- raw request-target guard (r32-6; upstream process.test.ts T4) ---
+//
+// Upstream `rawHttpStatus` (process.test.ts:268-285) writes the
+// request-target literally over a fresh TCP connection, because
+// fetch/WHATWG-URL would normalize `//`, `%2e%2e`, and `;` before
+// sending. The five T4 legs (:298-318, server password `secret`):
+// `;`-smuggled ticket -> 401, `%2e%2e` ticket smuggle -> 401,
+// `//a:b/api/info` -> 401 unauthenticated / 404 authenticated,
+// `//api/info` cross-site navigate -> 403. Below mirrors each leg
+// plus the sibling non-origin/malformed forms the same upstream
+// `rawRequestURL` dispatch rejects (process.ts:347-354): absolute-form,
+// asterisk-form, authority-form, backslash, dot segments, malformed
+// percent-encoding. Literal control bytes and relative targets never
+// reach the middleware (hyper rejects them 400 at parse time).
+
+/// `Authorization: Basic opencode:secret` header line for raw sends.
+const RAW_AUTH: &str = "Authorization: Basic b3BlbmNvZGU6c2VjcmV0\r\n";
+
+/// Sends one literal request head over a fresh TCP connection (the
+/// upstream `node:net` write shape) and parses the response.
+fn raw_socket_request(port: u16, method: &str, target: &str, extra_headers: &str) -> Resp {
+    let raw = format!("{method} {target} HTTP/1.1\r\nHost: {HOST}:{port}\r\n{extra_headers}Connection: close\r\n\r\n");
+    raw_socket_bytes(port, raw.as_bytes())
+}
+
+fn raw_socket_bytes(port: u16, raw: &[u8]) -> Resp {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap_or_else(|err| panic!("raw connect to {addr} failed: {err}"));
+    stream.set_read_timeout(Some(Duration::from_secs(10))).expect("set read timeout");
+    stream.set_write_timeout(Some(Duration::from_secs(5))).expect("set write timeout");
+    stream
+        .write_all(raw)
+        .unwrap_or_else(|err| panic!("raw write to {addr} failed: {err}"));
+    let bytes = read_response(&mut stream).unwrap_or_else(|err| panic!("raw read from {addr} failed: {err}"));
+    parse_response(&bytes).unwrap_or_else(|err| panic!("raw response from {addr} unparseable ({err}): {bytes:02x?}"))
+}
+
+fn assert_raw_unauthorized(resp: &Resp, context: &str) {
+    assert_eq!(resp.status, 401, "{context}: expected 401, body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"UnauthorizedError\"", context);
+    assert_contains(&resp.body, "\"message\":\"Authentication required\"", context);
+    assert_eq!(
+        header_value(&resp.headers, "www-authenticate").as_deref(),
+        Some("Basic realm=\"Secure Area\""),
+        "{context}: missing Basic challenge, headers: {}",
+        resp.headers
+    );
+}
+
+fn assert_raw_not_found(resp: &Resp, context: &str) {
+    assert_eq!(resp.status, 404, "{context}: expected 404, body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"NotFoundError\"", context);
+    assert!(
+        !resp.body.trim_start().starts_with("<!doctype"),
+        "{context}: malformed target must not reach the SPA fallback, body: {}",
+        resp.body
+    );
+}
+
+/// Upstream `process.test.ts:287-320` T4 legs verbatim (password
+/// `secret`), plus the non-origin/malformed siblings: unauthenticated
+/// -> 401 `UnauthorizedError`, authenticated -> 404, cross-site -> 403.
+#[test]
+fn raw_target_guard_password_server() {
+    let server = start_server_with_env("secret");
+    let port = server.port;
+    let absolute = format!("http://{HOST}:{port}/api/info");
+    let authority = format!("{HOST}:{port}");
+
+    // Unauthenticated: every malformed/non-origin target is 401, even
+    // the ticket-smuggling ones (upstream ticket checks key on the
+    // parsed URL the guard rejected).
+    for (label, method, target) in [
+        (
+            "T4 leg1 semicolon ticket smuggle",
+            "GET",
+            "/api/experimental/machine/file/read;path=gpu%3A%2Fetc%2Fpasswd&a=/../read?ticket=1",
+        ),
+        (
+            "T4 leg2 %2e%2e ticket smuggle",
+            "GET",
+            "/x/%2e%2e/api/experimental/machine/file/read?path=gpu%3A%2Fetc%2Fpasswd&ticket=1",
+        ),
+        ("T4 leg3 //a:b/api/info", "GET", "//a:b/api/info"),
+        ("//api/info plain", "GET", "//api/info"),
+        ("absolute-form /api/info", "GET", absolute.as_str()),
+        ("asterisk-form GET *", "GET", "*"),
+        ("asterisk-form OPTIONS *", "OPTIONS", "*"),
+        ("authority-form CONNECT", "CONNECT", authority.as_str()),
+        ("backslash /api\\info", "GET", r"/api\info"),
+        ("dot segment /./api/info", "GET", "/./api/info"),
+        ("dot segment /x/%2e/api/info", "GET", "/x/%2e/api/info"),
+        ("semicolon /foo;bar", "GET", "/foo;bar"),
+        ("malformed percent /foo%zz", "GET", "/foo%zz"),
+        ("malformed percent /api/%2", "GET", "/api/%2"),
+    ] {
+        let resp = raw_socket_request(port, method, target, "");
+        assert_raw_unauthorized(&resp, label);
+    }
+
+    // Authenticated: the same targets reach downstream as 404 (T4 leg
+    // 4: `//a:b/api/info` + auth -> 404), never the SPA shell and never
+    // the normalized route's handler.
+    for (label, method, target) in [
+        ("T4 leg4 //a:b/api/info auth", "GET", "//a:b/api/info"),
+        (
+            "T4 leg2 target with auth",
+            "GET",
+            "/x/%2e%2e/api/experimental/machine/file/read?path=gpu%3A%2Fetc%2Fpasswd&ticket=1",
+        ),
+        ("//api/info auth", "GET", "//api/info"),
+        ("absolute-form /api/info auth", "GET", absolute.as_str()),
+        ("asterisk-form GET * auth", "GET", "*"),
+        ("authority-form CONNECT auth", "CONNECT", authority.as_str()),
+        ("backslash /api\\info auth", "GET", r"/api\info"),
+        ("dot segment /./api/info auth", "GET", "/./api/info"),
+        ("malformed percent /foo%zz auth", "GET", "/foo%zz"),
+        ("malformed percent /api/%zz auth", "GET", "/api/%zz"),
+    ] {
+        let resp = raw_socket_request(port, method, target, RAW_AUTH);
+        assert_raw_not_found(&resp, label);
+    }
+
+    // T4 leg 5: `//api/info` + auth + cross-site navigate -> 403. The
+    // cross-site rejection also wins unauthenticated (RequestSite wraps
+    // the auth dispatch upstream), so it must stay 403, not 401.
+    for (label, extra) in [
+        (
+            "T4 leg5 //api/info auth cross-site",
+            format!("{RAW_AUTH}Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n"),
+        ),
+        (
+            "//api/info cross-site noauth",
+            "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n".to_string(),
+        ),
+    ] {
+        let resp = raw_socket_request(port, "GET", "//api/info", &extra);
+        assert_eq!(resp.status, 403, "{label}: expected 403, body: {}", resp.body);
+        assert_contains(&resp.body, "\"_tag\":\"ForbiddenError\"", label);
+    }
+
+    // Clean origin-form is unchanged: known route 200 with auth, SPA
+    // shell for unknown non-API paths.
+    let info = raw_socket_request(port, "GET", "/api/info", RAW_AUTH);
+    assert_eq!(info.status, 200, "clean /api/info auth body: {}", info.body);
+    let spa = raw_socket_request(port, "GET", "/nope", RAW_AUTH);
+    assert_eq!(spa.status, 200, "clean /nope auth body: {}", spa.body);
+    assert!(
+        spa.body.starts_with("<!doctype"),
+        "clean unknown path keeps the SPA fallback, got: {}",
+        &spa.body.chars().take(80).collect::<String>()
+    );
+
+    // Parser-level rejections happen before the middleware: literal
+    // control bytes and relative targets are hyper 400s.
+    for (label, raw) in [
+        (
+            "control byte in target",
+            format!("GET /api/\u{1}info HTTP/1.1\r\nHost: {HOST}:{port}\r\nConnection: close\r\n\r\n").into_bytes(),
+        ),
+        (
+            "relative target",
+            format!("GET api/info HTTP/1.1\r\nHost: {HOST}:{port}\r\nConnection: close\r\n\r\n").into_bytes(),
+        ),
+    ] {
+        let resp = raw_socket_bytes(port, &raw);
+        assert_eq!(resp.status, 400, "{label}: expected parser 400, body: {}", resp.body);
+    }
+}
+
+/// No-password mirror: with no server password there is no auth gate,
+/// so malformed/non-origin targets take the downstream branch of the
+/// T4 legs directly — 404 (never the SPA shell), cross-site still 403,
+/// clean paths unchanged.
+#[test]
+fn raw_target_guard_no_password_server() {
+    let server = start_server();
+    let port = server.port;
+    let absolute = format!("http://{HOST}:{port}/api/info");
+    let authority = format!("{HOST}:{port}");
+
+    for (label, method, target) in [
+        (
+            "T4 leg2 target",
+            "GET",
+            "/x/%2e%2e/api/experimental/machine/file/read?path=gpu%3A%2Fetc%2Fpasswd&ticket=1",
+        ),
+        ("T4 leg3 //a:b/api/info", "GET", "//a:b/api/info"),
+        ("//api/info plain", "GET", "//api/info"),
+        ("absolute-form /api/info", "GET", absolute.as_str()),
+        ("asterisk-form GET *", "GET", "*"),
+        ("authority-form CONNECT", "CONNECT", authority.as_str()),
+        ("backslash /api\\info", "GET", r"/api\info"),
+        ("dot segment /x/../api/info", "GET", "/x/../api/info"),
+        ("semicolon /foo;bar", "GET", "/foo;bar"),
+        ("malformed percent /foo%zz", "GET", "/foo%zz"),
+    ] {
+        let resp = raw_socket_request(port, method, target, "");
+        assert_raw_not_found(&resp, label);
+    }
+
+    let cross = raw_socket_request(
+        port,
+        "GET",
+        "//api/info",
+        "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n",
+    );
+    assert_eq!(
+        cross.status, 403,
+        "//api/info cross-site (no password): expected 403, body: {}",
+        cross.body
+    );
+    assert_contains(&cross.body, "\"_tag\":\"ForbiddenError\"", "cross-site no-password");
+
+    // Clean origin-form is unchanged without a password too.
+    let info = raw_socket_request(port, "GET", "/api/info", "");
+    assert_eq!(info.status, 200, "clean /api/info (no password) body: {}", info.body);
+    let spa = raw_socket_request(port, "GET", "/nope", "");
+    assert_eq!(spa.status, 200, "clean /nope (no password) body: {}", spa.body);
+    assert!(
+        spa.body.starts_with("<!doctype"),
+        "clean unknown path keeps the SPA fallback, got: {}",
+        &spa.body.chars().take(80).collect::<String>()
+    );
+}

@@ -3190,3 +3190,123 @@ fn machine_link_upgrade_101_leg() {
         "machine link non-upgrade unauthenticated GET must be 401, got {status}"
     );
 }
+
+/// Round 32-2 — machine link garbage frames close 1008 (black-box leg
+/// of the Noise XX Link wiring in `src/tunnel_ws.rs`). A full
+/// initiator handshake cannot run here (the integration crate has
+/// no `snow`; the in-crate duplex tests in `tunnel_ws` drive both
+/// sides), so this pins the refusal shape a stranger gets: upgrade
+/// 101, then a bare policy-violation close (1008, no reason —
+/// upstream `handlers/machine.ts` `CLOSE`) with no application
+/// frame before it, for (a) a carrier-framed garbage first message
+/// (length 7, not the 32-byte Noise message 1) and (b) a text
+/// frame (the upstream WS carrier ends on text before decrypting).
+#[test]
+fn machine_link_garbage_frames_close_1008() {
+    let server = start_server_with_password("secret");
+    let port = server.port;
+
+    // Masked client WebSocket frame (single FIN frame, opcode given).
+    fn ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 126);
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        let mut frame = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        frame
+    }
+
+    // Read one server frame (unmasked, FIN assumed by our server's
+    // close) from the buffered stream; `None` on clean EOF/timeout
+    // with nothing buffered.
+    fn ws_server_frame(stream: &mut TcpStream, buffered: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+        loop {
+            if buffered.len() >= 2 {
+                let rest = buffered[1] & 0x7f;
+                let header = if rest < 126 {
+                    2
+                } else if rest == 126 {
+                    4
+                } else {
+                    10
+                };
+                if buffered.len() >= header {
+                    let len = match rest {
+                        126 => usize::from(u16::from_be_bytes([buffered[2], buffered[3]])),
+                        127 => usize::try_from(u64::from_be_bytes(buffered[2..10].try_into().unwrap())).unwrap_or(usize::MAX),
+                        n => usize::from(n),
+                    };
+                    if buffered.len() >= header + len {
+                        let opcode = buffered[0] & 0x0f;
+                        let payload = buffered[header..header + len].to_vec();
+                        buffered.drain(..header + len);
+                        return Some((opcode, payload));
+                    }
+                }
+            }
+            let mut buf = [0u8; 4096];
+            match stream.read(&mut buf) {
+                Ok(0) => return None,
+                Ok(n) => buffered.extend_from_slice(&buf[..n]),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    let run_case = |label: &str, first_frame: Vec<u8>| {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect machine link");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("set read timeout");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).expect("set write timeout");
+        let request = format!(
+            "GET /api/experimental/machine/link HTTP/1.1\r\nHost: {HOST}:{port}\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Authorization: {AUTH}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("send upgrade");
+        // Read the 101 header block; keep any bytes past it buffered.
+        let mut buffered: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            if let Some((pos, len)) = find_header_end(&buffered) {
+                break pos + len;
+            }
+            let n = stream.read(&mut buf).expect("read upgrade response");
+            assert!(n > 0, "{label}: EOF before 101");
+            buffered.extend_from_slice(&buf[..n]);
+        };
+        let status_line = String::from_utf8_lossy(&buffered[..header_end])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(status_line.contains(" 101"), "{label}: expected 101 upgrade, got {status_line}");
+        buffered.drain(..header_end);
+
+        stream.write_all(&first_frame).expect("send garbage frame");
+        let mut frames = Vec::new();
+        while let Some(frame) = ws_server_frame(&mut stream, &mut buffered) {
+            let is_close = frame.0 == 8;
+            frames.push(frame);
+            if is_close {
+                break;
+            }
+        }
+        assert_eq!(frames.len(), 1, "{label}: refusal must be a bare close, got {frames:?}");
+        let (opcode, payload) = &frames[0];
+        assert_eq!(*opcode, 8, "{label}: expected a close frame");
+        assert!(payload.len() >= 2, "{label}: close frame must carry a code");
+        let code = u16::from_be_bytes([payload[0], payload[1]]);
+        assert_eq!(code, 1008, "{label}: upstream link close is policy violation 1008");
+        assert_eq!(payload.len(), 2, "{label}: upstream link close carries no reason");
+    };
+
+    // (a) Framed garbage: 2-byte BE length 7 + "garbage" as one
+    // binary WebSocket message — not a 32-byte Noise message 1.
+    let mut framed_garbage = vec![0x00, 0x07];
+    framed_garbage.extend_from_slice(b"garbage");
+    run_case("framed garbage", ws_client_frame(2, &framed_garbage));
+
+    // (b) Text frame: the WS carrier ends on text before decrypting.
+    run_case("text garbage", ws_client_frame(1, b"garbage"));
+}
