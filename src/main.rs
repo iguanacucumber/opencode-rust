@@ -570,6 +570,9 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
             Json(json!({"_tag": "SessionNotFoundError", "sessionID": id})),
         )
             .into_response(),
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
     }
 }
@@ -600,11 +603,16 @@ async fn get_session(State(s): State<AppState>, Path(id): Path<String>) -> impl 
 }
 
 async fn delete_session(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    if s.engine.delete(&id) {
-        routes_misc::purge_session_interactions(&id);
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response()
+    match s.engine.delete(&id) {
+        Ok(true) => {
+            routes_misc::purge_session_interactions(&id);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response(),
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response(),
     }
 }
 
@@ -627,6 +635,9 @@ async fn patch_session(State(s): State<AppState>, Path(id): Path<String>, Json(b
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(session::SessionError::NotFound(id)) => {
             (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError", "sessionID": id}))).into_response()
+        }
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
     }
@@ -655,6 +666,9 @@ async fn session_revert_stage(State(s): State<AppState>, Path(id): Path<String>,
             ),
         )
             .into_response(),
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
     }
 }
@@ -667,6 +681,9 @@ async fn session_revert_clear(State(s): State<AppState>, Path(id): Path<String>)
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &sid)),
         )
             .into_response(),
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
     }
 }
@@ -686,6 +703,9 @@ async fn session_revert_commit(State(s): State<AppState>, Path(id): Path<String>
             ),
         )
             .into_response(),
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
     }
 }
@@ -709,6 +729,9 @@ async fn session_move(State(s): State<AppState>, Path(id): Path<String>, Json(bo
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &mid)),
         )
             .into_response(),
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
+        }
         Err(e @ (session::SessionError::DirMissing(_) | session::SessionError::NotDir(_))) => {
             (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response()
         }
@@ -797,6 +820,9 @@ async fn session_synthetic(State(s): State<AppState>, Path(id): Path<String>, Js
             }}))
             .into_response()
         }
+        Err(e) if crate::storage::is_storage_full(&e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response()
+        }
         Err(_) => (
             StatusCode::NOT_FOUND,
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
@@ -850,31 +876,39 @@ async fn session_inbox_patch(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer");
-    if s.engine.patch_inbox(&id, &inbox_id, delivery) {
-        let item = s
-            .engine
-            .list_inbox(&id)
-            .into_iter()
-            .find(|i| i.get("id").and_then(|v| v.as_str()) == Some(inbox_id.as_str()));
-        Json(json!({"data": item})).into_response()
-    } else {
-        (
+    match s.engine.patch_inbox_checked(&id, &inbox_id, delivery) {
+        Ok(true) => {
+            let item = s
+                .engine
+                .list_inbox(&id)
+                .into_iter()
+                .find(|i| i.get("id").and_then(|v| v.as_str()) == Some(inbox_id.as_str()));
+            Json(json!({"data": item})).into_response()
+        }
+        Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(crate::types::err_body("InvalidRequestError", "inbox item not found", vec![])),
         )
-            .into_response()
+            .into_response(),
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response(),
     }
 }
 
 async fn session_inbox_delete(State(s): State<AppState>, Path((id, inbox_id)): Path<(String, String)>) -> impl IntoResponse {
-    if s.engine.cancel_inbox(&id, &inbox_id) {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        (
+    match s.engine.cancel_inbox_checked(&id, &inbox_id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(crate::types::err_body("InvalidRequestError", "inbox item not found", vec![])),
         )
-            .into_response()
+            .into_response(),
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response(),
     }
 }
 
@@ -931,7 +965,8 @@ async fn session_prompt(
             .get(&id)
             .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
             .unwrap_or_else(|| s.directory.clone());
-        if crate::config::experimental_media_blob(&sess_dir) {
+        let media_blob_on = crate::config::experimental_media_blob(&sess_dir);
+        if media_blob_on {
             for f in files {
                 let Some(hash) = f
                     .get("uri")
@@ -965,12 +1000,43 @@ async fn session_prompt(
                 }
             }
         }
-        // Pending input keeps media as refs (upstream); run_prompt
-        // re-externalizes refs as pass-throughs into the stored message.
-        let refs = s.engine.externalize_attachments(&id, &item_id, files);
-        payload["files"] = json!(refs);
+        if media_blob_on {
+            // Pending input keeps media as refs (upstream); run_prompt
+            // re-externalizes refs as pass-throughs into the stored message.
+            // A blob-store failure propagates instead of enqueueing
+            // pending input minus the failed file (upstream `save`
+            // orDie → defect 500; `{e:#}` keeps the SQLITE_FULL text
+            // `db_error_body` maps to "Storage is full").
+            let refs = match s.engine.externalize_attachments(&id, &item_id, files) {
+                Ok(refs) => refs,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(crate::types::db_error_body(&format!("{e:#}"))),
+                    )
+                        .into_response();
+                }
+            };
+            payload["files"] = json!(refs);
+        } else {
+            // Flag off (upstream `blob.ts:329`): input unchanged — inline
+            // data stays inline and already-stored `media:` refs stay
+            // refs; only new externalization is gated.
+            payload["files"] = json!(files);
+        }
     }
-    let item = s.engine.enqueue_with_id(&id, &item_id, "user", payload, delivery);
+    // Synchronous enqueue: SQLITE_FULL surfaces as the upstream
+    // defect 500 (r27-defect leg 1) instead of a 200 inbox item; no
+    // execution is spawned and nothing is queued in that case.
+    let item = match s.engine.enqueue_with_id_checked(&id, &item_id, "user", payload, delivery) {
+        Ok(item) => item,
+        Err(session::SessionError::Storage(m)) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response();
+        }
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response();
+        }
+    };
     let wire = item.to_wire();
     // resume:false enqueues pending input without waking execution
     // (upstream SessionExecution.wake gate; media inbox cases rely on it).
@@ -1162,11 +1228,7 @@ async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> i
             )),
         )
             .into_response(),
-        Err(storage::ImportError::Storage(m)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(crate::types::err_body("UnknownError", &m, vec![])),
-        )
-            .into_response(),
+        Err(storage::ImportError::Storage(m)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response(),
     }
 }
 
@@ -1191,11 +1253,7 @@ async fn session_export(
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(crate::types::err_body("UnknownError", &e.to_string(), vec![])),
-        )
-            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response(),
     }
 }
 
@@ -1222,6 +1280,9 @@ async fn session_fork(State(s): State<AppState>, Path(id): Path<String>) -> impl
             s.engine.db.upsert_session(&info).ok();
             Json(json!({"data": crate::types::session_info_wire(&info)})).into_response()
         }
+        Err(e) if crate::storage::is_storage_full(&e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response()
+        }
         Err(_) => (
             StatusCode::NOT_FOUND,
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
@@ -1241,7 +1302,11 @@ async fn session_switch_agent(State(s): State<AppState>, Path(id): Path<String>,
         )
             .into_response();
     }
-    let _ = s.engine.switch_agent(&id, json!(agent));
+    if let Err(e) = s.engine.switch_agent(&id, json!(agent)) {
+        if crate::storage::is_storage_full(&e) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response();
+        }
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1256,7 +1321,11 @@ async fn session_switch_model(State(s): State<AppState>, Path(id): Path<String>,
         )
             .into_response();
     }
-    let _ = s.engine.switch_model(&id, model.clone());
+    if let Err(e) = s.engine.switch_model(&id, model.clone()) {
+        if crate::storage::is_storage_full(&e) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response();
+        }
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1279,6 +1348,9 @@ async fn session_compact(State(s): State<AppState>, Path(id): Path<String>) -> i
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &mid)),
         )
             .into_response(),
+        Err(session::SessionError::Storage(m)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
     }
 }

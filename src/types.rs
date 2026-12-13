@@ -191,7 +191,7 @@ pub fn err_body(tag: &str, message: &str, extra: Vec<(&str, Value)>) -> Value {
         map.insert(key.into(), value);
     }
     if tag == "UnknownError" && !map.contains_key("ref") {
-        map.insert("ref".into(), Value::String(gen_id("err")));
+        map.insert("ref".into(), Value::String(error_ref()));
     }
     Value::Object(map)
 }
@@ -200,8 +200,8 @@ pub fn err_body(tag: &str, message: &str, extra: Vec<(&str, Value)>) -> Value {
 /// (`^err_[0-9a-f]{8}$`), minted by `failedMessageDecode`
 /// (`handlers/session-error.ts`). Randomness mirrors [`gen_id`]
 /// (`/dev/urandom` bytes mixed with time + a process counter); only the
-/// low 32 bits are rendered. Additive helper only: [`err_body`]'s
-/// auto-`ref` for `UnknownError` is unchanged.
+/// low 32 bits are rendered. [`err_body`]'s auto-`ref` for
+/// `UnknownError` uses this, as do explicit-ref call sites.
 pub fn error_ref() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CTR: AtomicU64 = AtomicU64::new(0);
@@ -215,6 +215,29 @@ pub fn error_ref() -> String {
         a.wrapping_mul(1099511628211) ^ (*b as u64)
     });
     format!("err_{:08x}", (mix & 0xffff_ffff) as u32)
+}
+
+/// Map a propagating DB/storage error's text to the upstream
+/// storage-failure message. Only SQLITE_FULL is mapped here:
+/// rusqlite's `"database or disk is full"` (primary code 13;
+/// `storage::ImportError::Storage` already stringifies the error,
+/// so the code is matched on the message text) becomes upstream's
+/// `"Storage is full"`. All other messages pass through unchanged.
+/// Swallowed write sites (log-only) must not use this.
+pub fn db_error_message(message: &str) -> String {
+    if message.contains("database or disk is full") {
+        "Storage is full".to_string()
+    } else {
+        message.to_string()
+    }
+}
+
+/// `500 UnknownError` body for a propagating DB/storage error:
+/// `{_tag, message: db_error_message(message), ref}` (auto-`ref`
+/// via [`err_body`]). Use at propagating DB error mappings only
+/// (e.g. session import), never at swallowed log-only write sites.
+pub fn db_error_body(message: &str) -> Value {
+    err_body("UnknownError", &db_error_message(message), vec![])
 }
 
 /// `failedMessageDecode` response body (upstream
@@ -1167,6 +1190,47 @@ mod tests {
                 "expected 8 lowercase hex after err_: {r}"
             );
         }
+    }
+
+    #[test]
+    fn err_body_unknown_error_auto_ref_matches_upstream_shape() {
+        for _ in 0..64 {
+            let v = err_body("UnknownError", "boom", vec![]);
+            let r = v["ref"].as_str().expect("auto ref");
+            assert_eq!(r.len(), 12, "{r}");
+            assert!(r.starts_with("err_"), "{r}");
+            assert!(
+                r[4..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "expected 8 lowercase hex after err_: {r}"
+            );
+        }
+        // Non-UnknownError tags get no auto-ref.
+        let v = err_body("InvalidRequestError", "bad", vec![]);
+        assert!(v.get("ref").is_none());
+    }
+
+    #[test]
+    fn db_error_message_maps_sqlite_full_only() {
+        assert_eq!(db_error_message("database or disk is full"), "Storage is full");
+        // Wrapped/embedded rusqlite text still maps.
+        assert_eq!(db_error_message("failed: database or disk is full (13)"), "Storage is full");
+        assert_eq!(db_error_message("no such table: sessions"), "no such table: sessions");
+        assert_eq!(db_error_message("database is locked"), "database is locked");
+    }
+
+    #[test]
+    fn db_error_body_storage_full_shape() {
+        let v = db_error_body("database or disk is full");
+        assert_eq!(keys(&v), BTreeSet::from(["_tag", "message", "ref"]));
+        assert_eq!(v["_tag"], "UnknownError");
+        assert_eq!(v["message"], "Storage is full");
+        let r = v["ref"].as_str().expect("ref");
+        assert_eq!(r.len(), 12, "{r}");
+        assert!(r.starts_with("err_"), "{r}");
+        assert!(r[4..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{r}");
+        // Non-full messages pass through unchanged.
+        let v = db_error_body("boom");
+        assert_eq!(v["message"], "boom");
     }
 
     #[test]

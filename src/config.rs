@@ -5060,14 +5060,79 @@ pub fn media_blob_in(info: &Value) -> bool {
     media_blob_value(info).unwrap_or(false)
 }
 
-fn experimental_media_blob_in(directory: &str, global_dir: &Path) -> bool {
+/// The raw `experimental.all_flags` value of one config `info` value, when
+/// it is a boolean; `None` when absent or of any other type.
+fn experimental_all_flags_value(info: &Value) -> Option<bool> {
+    info.pointer("/experimental/all_flags").and_then(Value::as_bool)
+}
+
+/// Pure fallback for `media_blob` when no merged config sets the flag
+/// explicitly: mirrors the `media_blob` leg of [`resolve_feature_flags`]
+/// with no per-flag config entry — `OPENCODE_FLAGS` explicit `media_blob`,
+/// then the `all` wildcard, then config `all_flags`, then the build-channel
+/// default. `media_blob` is in neither [`FLAG_OPT_IN_ONLY`] nor
+/// [`FLAG_LOCAL_ONLY`], so the wildcard/`all_flags` legs apply and the
+/// channel leg is on exactly for `local`/`dev` ([`flag_on_by_default`]);
+/// the opt-in/local-only checks stay explicit so this remains a mirror of
+/// the resolver, not a hard-coded channel switch. The env token
+/// `all_flags` is *not* special here (unknown key, as in the resolver);
+/// the config wildcard arrives as the `all_flags` parameter. No I/O.
+fn media_blob_default_for_channel(channel: &str, flags_env: Option<&str>, all_flags: bool) -> bool {
+    if FLAG_LOCAL_ONLY.contains(&"media_blob") && !flag_on_by_default(channel) {
+        return false;
+    }
+    let env = parse_flag_overrides(flags_env);
+    if let Some(value) = env.get("media_blob") {
+        return *value;
+    }
+    if env.get(FLAG_WILDCARD) == Some(&true) && !FLAG_OPT_IN_ONLY.contains(&"media_blob") {
+        return true;
+    }
+    if all_flags && !FLAG_OPT_IN_ONLY.contains(&"media_blob") {
+        return true;
+    }
+    flag_on_by_default(channel) && !FLAG_OPT_IN_ONLY.contains(&"media_blob")
+}
+
+/// `OPENCODE_RUST_MEDIA_BLOB` override value, when it parses as one:
+/// trimmed `1`/`true` on, `0`/`false` off; anything else (including unset)
+/// falls through to config. Pure; reading the env var lives in
+/// [`experimental_media_blob`].
+fn media_blob_env_override(value: Option<&str>) -> Option<bool> {
+    match value?.trim() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// [`experimental_media_blob`] with the channel/`OPENCODE_FLAGS` resolution
+/// inputs injected (production passes [`flag_channel`] and the
+/// `OPENCODE_FLAGS` env var; tests pass explicit values). `channel` and
+/// `flags_env` are consulted only when neither the project chain nor the
+/// global config sets `experimental.media_blob` explicitly — see
+/// [`experimental_media_blob`] for the full precedence.
+fn experimental_media_blob_in(directory: &str, global_dir: &Path, channel: &str, flags_env: Option<&str>) -> bool {
     if !Path::new(directory).is_absolute() {
         return false;
     }
-    if let Some(v) = media_blob_value(&base_config_for(directory)) {
+    let project = base_config_for(directory);
+    if let Some(v) = media_blob_value(&project) {
         return v;
     }
-    media_blob_value(&base_config_for(&global_dir.display().to_string())).unwrap_or(false)
+    let global = base_config_for(&global_dir.display().to_string());
+    if let Some(v) = media_blob_value(&global) {
+        return v;
+    }
+    // No explicit boolean anywhere: fall back to the channel-resolved
+    // default (env flags, then config `all_flags`, then channel). A
+    // project `all_flags: false` masks a global `true` (first explicit
+    // wins, as for `media_blob` itself); `all_flags: false` alone is not
+    // a kill switch — the fallback still applies the channel default.
+    let all_flags = experimental_all_flags_value(&project)
+        .or_else(|| experimental_all_flags_value(&global))
+        .unwrap_or(false);
+    media_blob_default_for_channel(channel, flags_env, all_flags)
 }
 
 /// Whether `experimental.media_blob` is enabled in `directory`'s merged raw
@@ -5076,37 +5141,52 @@ fn experimental_media_blob_in(directory: &str, global_dir: &Path) -> bool {
 /// location's project `opencode.json` while the server's global config
 /// leaves it off, and media is externalized for that session).
 ///
-/// Resolution, lowest to highest precedence: the global config directory
-/// ([`resolved_global_config_dir`] — env override, shim heuristic, else
-/// `$XDG_CONFIG_HOME/opencode` / `~/.config/opencode`, the same directory
-/// [`config_documents`] puts at the bottom), then the anchored ancestor
-/// chain of `directory` ([`base_config_for`]). The first explicit boolean
-/// found wins, so an explicit `false` in the project cannot be re-enabled
-/// by the global config; a non-boolean value (invalid per schema, see
-/// [`media_blob_in`]) counts as absent and falls through. Relative/empty
-/// `directory` returns `false` without consulting anything (no cwd reads);
-/// pass the session's absolute location directory.
+/// Resolution, highest precedence first:
 ///
-/// Scope limits versus upstream `Flag.enabled("media_blob")`: this reads
-/// merged raw config only (deep-merge semantics, as tasked) — it does not
-/// apply `OPENCODE_FLAGS`, `experimental.all_flags`, the build-channel
-/// default (on for local/dev in `Flag.resolve`), or upstream's
-/// highest-document-with-`experimental` selection rule. Callers needing
-/// full flag resolution should reuse `resolve_feature_flags` instead of
-/// expecting those layers here.
+/// 1. `OPENCODE_RUST_MEDIA_BLOB` (`1`/`true`/`0`/`false`, see
+///    [`media_blob_env_override`]): authoritative over on-disk config,
+///    since a second instance over the same directory must not inherit a
+///    previous instance's materialized content file.
+/// 2. The first explicit boolean in merged raw config: the anchored
+///    ancestor chain of `directory` ([`base_config_for`]), then the global
+///    config directory ([`resolved_global_config_dir`] — env override,
+///    shim heuristic, else `$XDG_CONFIG_HOME/opencode` /
+///    `~/.config/opencode`, the same directory [`config_documents`] puts
+///    at the bottom). An explicit project `false` cannot be re-enabled by
+///    the global config or by any layer below; a non-boolean value
+///    (invalid per schema, see [`media_blob_in`]) counts as absent.
+/// 3. Channel-resolved default ([`media_blob_default_for_channel`], the
+///    `media_blob` leg of `resolve_feature_flags`): `OPENCODE_FLAGS`
+///    explicit `media_blob`, then its `all` wildcard, then config
+///    `experimental.all_flags` (project chain, then global; `false` is
+///    not a kill switch), then the build channel ([`flag_channel`]:
+///    `OPENCODE_RUST_CHANNEL`, else `RUST_SHIM_CHANNEL`, else `dev`) —
+///    on for `local`/`dev`, off for `latest`/`beta`/anything else, so an
+///    *unset* channel resolves on, matching upstream `Flag.resolve` for
+///    a source-built binary (see `flag_channel`).
+///
+/// Relative/empty `directory` returns `false` from the config/fallback
+/// layers without consulting them (no cwd reads; the layer-1 env override
+/// above still applies, as before); pass the session's absolute location
+/// directory.
+///
+/// Scope limit versus upstream `Flag.enabled("media_blob")`: layer 2
+/// keeps this port's merged-raw-config, first-explicit-wins semantics
+/// (deep merge) ahead of `OPENCODE_FLAGS`, where upstream's
+/// `Flag.resolve` puts the env layer first and selects only the
+/// highest-priority document carrying an `experimental` block. Within
+/// layer 3 the ordering above is upstream's.
 pub fn experimental_media_blob(directory: &str) -> bool {
     // Instance-level env override (shim forwards config.content's
     // experimental.media_blob): authoritative over on-disk config, since
     // a second instance over the same directory must not inherit a
     // previous instance's materialized content file.
-    if let Ok(v) = std::env::var("OPENCODE_RUST_MEDIA_BLOB") {
-        match v.trim() {
-            "1" | "true" => return true,
-            "0" | "false" => return false,
-            _ => {}
-        }
+    if let Some(v) = media_blob_env_override(std::env::var("OPENCODE_RUST_MEDIA_BLOB").ok().as_deref()) {
+        return v;
     }
-    experimental_media_blob_in(directory, &resolved_global_config_dir())
+    let channel = flag_channel();
+    let flags_env = std::env::var("OPENCODE_FLAGS").ok();
+    experimental_media_blob_in(directory, &resolved_global_config_dir(), &channel, flags_env.as_deref())
 }
 
 /// Non-empty string at `ptr` in `info`, if any.
@@ -5308,20 +5388,23 @@ mod round10_config_tests {
     #[test]
     fn experimental_media_blob_in_follows_project_config_per_location() {
         // Mirrors media.test.ts second case: flag only in the project's
-        // config; the (empty) global leaves it off for other directories.
+        // config; the (empty) global leaves it off for other directories
+        // on a `latest` channel (on `dev` the channel default enables it;
+        // see `experimental_media_blob_in_channel_default_when_unset`).
         let base = r10_temp_root("media");
         let global = base.join("global");
         let project = base.join("project");
         std::fs::create_dir_all(&global).unwrap();
         r10_write(&project.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
-        assert!(experimental_media_blob_in(&project.display().to_string(), &global));
-        assert!(!experimental_media_blob_in(&global.display().to_string(), &global));
+        assert!(experimental_media_blob_in(&project.display().to_string(), &global, "latest", None));
+        assert!(!experimental_media_blob_in(&global.display().to_string(), &global, "latest", None));
 
         // Explicit project `false` (in .opencode) overrides an ancestor
-        // `true`, and the global fallback cannot re-enable it.
+        // `true`, and neither the global fallback nor the `dev` channel
+        // default can re-enable it.
         r10_write(&base.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
         r10_write(&project.join(".opencode/opencode.json"), r#"{"experimental":{"media_blob":false}}"#);
-        assert!(!experimental_media_blob_in(&project.display().to_string(), &global));
+        assert!(!experimental_media_blob_in(&project.display().to_string(), &global, "dev", None));
 
         // Global fallback: no project/ancestor value, global sets it.
         let lone = base.join("lone");
@@ -5335,22 +5418,176 @@ mod round10_config_tests {
         let lone2 = base2.join("lone");
         std::fs::create_dir_all(&lone2).unwrap();
         r10_write(&global2.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
-        assert!(experimental_media_blob_in(&lone2.display().to_string(), &global2));
-        assert!(experimental_media_blob_in(&lone.display().to_string(), &global));
+        assert!(experimental_media_blob_in(&lone2.display().to_string(), &global2, "latest", None));
+        assert!(experimental_media_blob_in(&lone.display().to_string(), &global, "latest", None));
 
         // A non-boolean project value counts as absent and falls through.
         r10_write(&lone2.join("opencode.json"), r#"{"experimental":{"media_blob":{}}}"#);
-        assert!(experimental_media_blob_in(&lone2.display().to_string(), &global2));
+        assert!(experimental_media_blob_in(&lone2.display().to_string(), &global2, "latest", None));
 
         // Anchored contract: relative/empty directories never enable it,
-        // even with a global fallback present. The public entry points
-        // share the guard, so these are deterministic regardless of the
-        // shim global heuristic.
-        assert!(!experimental_media_blob_in("project", &global2));
+        // even with a global fallback present or a fallback that would
+        // resolve on (`dev` + `all`). The public entry points share the
+        // guard, so these are deterministic regardless of the shim global
+        // heuristic.
+        assert!(!experimental_media_blob_in("project", &global2, "dev", Some("all")));
         assert!(!experimental_media_blob("project"));
         assert!(!experimental_media_blob(""));
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn media_blob_default_for_channel_mirrors_resolve_feature_flags() {
+        // Truth table read from `resolve_feature_flags` (`media_blob` is
+        // neither opt-in-only nor local-only): channel default on exactly
+        // for `local`/`dev`; unset channel resolves to `dev` upstream of
+        // this fn (`flag_channel_from`), so it resolves on.
+        assert!(media_blob_default_for_channel("dev", None, false));
+        assert!(media_blob_default_for_channel("local", None, false));
+        assert!(!media_blob_default_for_channel("latest", None, false));
+        assert!(!media_blob_default_for_channel("beta", None, false));
+        assert!(!media_blob_default_for_channel("prod", None, false));
+        assert!(media_blob_default_for_channel(&flag_channel_from(None, None), None, false));
+        assert!(media_blob_default_for_channel(
+            &flag_channel_from(Some(""), Some("  ")),
+            None,
+            false
+        ));
+        assert!(!media_blob_default_for_channel(
+            &flag_channel_from(Some("latest"), Some("dev")),
+            None,
+            false
+        ));
+
+        // `OPENCODE_FLAGS` legs: explicit beats the `all` wildcard, which
+        // beats `all_flags` and the channel default; `-all` is no kill
+        // switch, and the env token `all_flags` is an unknown no-op.
+        assert!(media_blob_default_for_channel("latest", Some("media_blob"), false));
+        assert!(!media_blob_default_for_channel("dev", Some("-media_blob"), false));
+        assert!(!media_blob_default_for_channel("dev", Some("-media_blob,all"), false));
+        assert!(!media_blob_default_for_channel("dev", Some("all,-media_blob"), false));
+        assert!(media_blob_default_for_channel("latest", Some("all"), false));
+        assert!(media_blob_default_for_channel("dev", Some("-all"), false));
+        assert!(!media_blob_default_for_channel("latest", Some("-all"), false));
+        assert!(!media_blob_default_for_channel("latest", Some("all_flags"), false));
+        assert!(media_blob_default_for_channel("latest", Some(" media_blob ,unknown_flag "), false));
+
+        // Config `all_flags` leg: enables on any channel when set, loses
+        // to an explicit env `-media_blob`, and `false` changes nothing.
+        assert!(media_blob_default_for_channel("latest", None, true));
+        assert!(!media_blob_default_for_channel("latest", Some("-media_blob"), true));
+        assert!(media_blob_default_for_channel("dev", None, false));
+
+        // Exhaustive mirror check against the resolver itself (with the
+        // `all_flags` wildcard supplied as a config document).
+        for channel in ["local", "dev", "latest", "beta", "prod", ""] {
+            for flags_env in [
+                None,
+                Some("media_blob"),
+                Some("-media_blob"),
+                Some("all"),
+                Some("-all"),
+                Some("all_flags"),
+                Some("-media_blob,all"),
+                Some("unknown_flag"),
+            ] {
+                for all_flags in [false, true] {
+                    let entries: Vec<Value> = if all_flags {
+                        vec![json!({"type": "document", "info": {"experimental": {"all_flags": true}}})]
+                    } else {
+                        Vec::new()
+                    };
+                    let resolved = resolve_feature_flags(&entries, channel, flags_env);
+                    assert_eq!(
+                        media_blob_default_for_channel(channel, flags_env, all_flags),
+                        resolved["media_blob"].as_bool().unwrap(),
+                        "channel={channel:?} flags_env={flags_env:?} all_flags={all_flags}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn media_blob_env_override_parsing_falls_through_on_garbage() {
+        // `OPENCODE_RUST_MEDIA_BLOB` leg of `experimental_media_blob`,
+        // isolated as a pure parser (edition 2024 / `unsafe_code =
+        // "forbid"` rules out in-process `set_var` tests).
+        assert_eq!(media_blob_env_override(Some("1")), Some(true));
+        assert_eq!(media_blob_env_override(Some("true")), Some(true));
+        assert_eq!(media_blob_env_override(Some(" true ")), Some(true));
+        assert_eq!(media_blob_env_override(Some("0")), Some(false));
+        assert_eq!(media_blob_env_override(Some("false")), Some(false));
+        assert_eq!(media_blob_env_override(Some(" false ")), Some(false));
+        assert_eq!(media_blob_env_override(Some("yes")), None);
+        assert_eq!(media_blob_env_override(Some("2")), None);
+        assert_eq!(media_blob_env_override(Some("")), None);
+        assert_eq!(media_blob_env_override(None), None);
+    }
+
+    #[test]
+    fn experimental_media_blob_in_channel_default_when_unset() {
+        // No explicit `media_blob` in the project chain or the global
+        // config: the channel/`OPENCODE_FLAGS`/`all_flags` fallback in
+        // `media_blob_default_for_channel` decides. Explicit config, when
+        // present, still wins over the whole fallback.
+        let base = r10_temp_root("media-channel");
+        let global = base.join("global");
+        let project = base.join("project");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let dir = project.display().to_string();
+        let g = global.as_path();
+
+        // Unset everywhere: upstream channel truth table.
+        assert!(experimental_media_blob_in(&dir, g, "dev", None));
+        assert!(experimental_media_blob_in(&dir, g, "local", None));
+        assert!(!experimental_media_blob_in(&dir, g, "latest", None));
+        assert!(!experimental_media_blob_in(&dir, g, "beta", None));
+        assert!(experimental_media_blob_in(&dir, g, &flag_channel_from(None, None), None));
+
+        // Fallback env legs (no config explicit anywhere).
+        assert!(experimental_media_blob_in(&dir, g, "latest", Some("media_blob")));
+        assert!(!experimental_media_blob_in(&dir, g, "dev", Some("-media_blob")));
+        assert!(experimental_media_blob_in(&dir, g, "latest", Some("all")));
+
+        // Fallback config `all_flags` leg.
+        r10_write(&project.join("opencode.json"), r#"{"experimental":{"all_flags":true}}"#);
+        assert!(experimental_media_blob_in(&dir, g, "latest", None));
+        assert!(!experimental_media_blob_in(&dir, g, "latest", Some("-media_blob")));
+        r10_write(&project.join("opencode.json"), r#"{"experimental":{"all_flags":false}}"#);
+        assert!(
+            experimental_media_blob_in(&dir, g, "dev", None),
+            "all_flags:false is not a kill switch"
+        );
+        assert!(!experimental_media_blob_in(&dir, g, "latest", None));
+
+        // Explicit project values win over the entire fallback, in both
+        // directions: `false` beats `dev`/`all`, `true` beats
+        // `latest`/`-media_blob`.
+        r10_write(
+            &project.join("opencode.json"),
+            r#"{"experimental":{"media_blob":false,"all_flags":true}}"#,
+        );
+        assert!(!experimental_media_blob_in(&dir, g, "dev", None));
+        assert!(!experimental_media_blob_in(&dir, g, "latest", Some("all")));
+        r10_write(&project.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
+        assert!(experimental_media_blob_in(&dir, g, "latest", None));
+        assert!(experimental_media_blob_in(&dir, g, "dev", Some("-media_blob")));
+
+        // Global explicit value (project back to `{}`) still beats the
+        // channel fallback; a non-boolean project value counts as absent
+        // and drops through to the fallback.
+        r10_write(&project.join("opencode.json"), r#"{}"#);
+        r10_write(&global.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#);
+        assert!(experimental_media_blob_in(&dir, g, "latest", None));
+        r10_write(&global.join("opencode.json"), r#"{}"#);
+        r10_write(&project.join("opencode.json"), r#"{"experimental":{"media_blob":{}}}"#);
+        assert!(experimental_media_blob_in(&dir, g, "dev", None));
+        assert!(!experimental_media_blob_in(&dir, g, "latest", None));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
