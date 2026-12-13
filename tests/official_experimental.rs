@@ -2307,3 +2307,334 @@ fn workerd_machine_link_ignored() {
          (src/routes_misc.rs:9271); first assertion workerd-machine-link.test.ts:133-150 unreachable"
     );
 }
+
+// ---------------------------------------------------------------------
+// Round 19 auth fixes: active integration tests for the machine-file
+// ticket mint gate, the stateless session-cookie HMAC, and the
+// credential create/activate contract.
+// ---------------------------------------------------------------------
+
+/// `GET` with arbitrary extra request headers (cookie/origin probes).
+fn http_request_with_headers(port: u16, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+    try_http_request_with_headers("GET", port, path, None, headers).unwrap_or_else(|err| panic!("GET {path} with headers failed: {err}"))
+}
+
+fn try_http_request_with_headers(
+    method: &str,
+    port: u16,
+    path: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> std::io::Result<(u16, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let payload = body.unwrap_or("");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: application/json\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if body.is_some() {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+
+    stream.write_all(request.as_bytes())?;
+    let raw = read_response(&mut stream)?;
+    parse_response(&raw)
+}
+
+/// Std-only base64 encode for building dynamic Basic credentials.
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// JSON object containing exactly `"id":"<id>"`, brace-matched so nested
+/// `value` objects do not truncate the entry.
+fn json_object_for_id<'a>(body: &'a str, id: &str) -> &'a str {
+    let marker = format!("\"id\":\"{id}\"");
+    let pos = body.find(&marker).unwrap_or_else(|| panic!("id {id:?} not found in body: {body}"));
+    let start = body[..pos]
+        .rfind('{')
+        .unwrap_or_else(|| panic!("no object start before id {id:?} in body: {body}"));
+    let bytes = body.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &byte) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &body[start..=i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated object for id {id:?} in body: {body}")
+}
+
+fn credential_active(body: &str, id: &str) -> bool {
+    let entry = json_object_for_id(body, id);
+    let pos = entry
+        .find("\"active\":")
+        .unwrap_or_else(|| panic!("no active flag for id {id:?} in body: {body}"));
+    entry[pos + "\"active\":".len()..].trim_start().starts_with("true")
+}
+
+/// R19 G1 regression: `POST /api/experimental/machine/file/ticket` is a
+/// ticket *mint*, not a ticket-bearing read, so the password gate must
+/// apply. With `OPENCODE_RUST_PASSWORD` set an unauthenticated mint
+/// (even with a `?ticket=` query) is 401; Basic `opencode:<password>`
+/// mints a path-bound URL whose ticket alone reads the file; a tampered
+/// ticket is 401. `experimental.machines` is enabled through the served
+/// directory config (checked after auth, like the management routes).
+#[test]
+fn machine_file_ticket_mint_requires_password_auth() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine",
+        Some("{\"name\":\"buildbox\",\"reach\":[{\"type\":\"url\",\"url\":\"https://buildbox.test\"}]}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "machine add for ticket test body: {body}");
+
+    let target = server.directory.join("ticket-target.txt");
+    std::fs::write(&target, "served through a file ticket\n").expect("write ticket target file");
+    let machine_path = format!("buildbox:{}", target.display());
+    let mint_body = format!("{{\"path\":{}}}", serde_json_string(&machine_path));
+
+    // No Authorization: the global gate must reject before the handler can
+    // mint, including when a bogus ticket query is supplied.
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        "/api/experimental/machine/file/ticket?ticket=fake",
+        Some(&mint_body),
+    );
+    assert_eq!(status, 401, "unauthenticated machine ticket mint body: {body}");
+    assert_contains(&body, "\"UnauthorizedError\"", "machine ticket mint unauthenticated tag");
+
+    // Authenticated mint returns a data.url carrying a ticket.
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/file/ticket",
+        Some(&mint_body),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "authenticated machine ticket mint body: {body}");
+    assert_contains(&body, "\"data\":", "machine ticket mint data envelope");
+    let url = json_string_after(&body, "\"url\":\"");
+    assert!(
+        url.starts_with("/api/experimental/machine/file/read?path="),
+        "machine ticket url shape: {url}"
+    );
+    let (_read_path, ticket) = url
+        .split_once("&ticket=")
+        .unwrap_or_else(|| panic!("machine ticket url carries no ticket: {url}"));
+    assert!(!ticket.is_empty(), "machine ticket url carries an empty ticket: {url}");
+
+    // The ticket alone reads the file (route-scoped exemption).
+    let (status, body) = http_request("GET", server.port, &url, None);
+    assert_eq!(status, 200, "machine ticket read body: {body}");
+    assert_eq!(body, "served through a file ticket\n", "machine ticket reads the bound file");
+
+    // Tampering with the ticket value is rejected.
+    let (prefix, _ticket) = url
+        .split_once("&ticket=")
+        .unwrap_or_else(|| panic!("machine ticket url has no ticket: {url}"));
+    let forged = format!("{prefix}&ticket=ticket_forged");
+    let (status, body) = http_request("GET", server.port, &forged, None);
+    assert_eq!(status, 401, "forged machine ticket read body: {body}");
+    assert_contains(&body, "\"UnauthorizedError\"", "forged machine ticket tag");
+}
+
+/// Minimal JSON string escaping for building the ticket-mint body.
+fn serde_json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Upstream `ServerAuth.issueSession/verifySession` parity: the fixed
+/// known token for password `"secret"` with `now=1700000000000` is
+/// `1734560000.42tuv47MVJQOmaTt47F5r9ARnpsGGCyWjVJe1ngW5js`. The
+/// port-scoped cookie authenticates `GET /api/info`; a same-host
+/// `Origin` is accepted, a different-origin cookie is 401, a tampered
+/// signature is 401, a cookie scoped to another port is 401, and the
+/// session token is also accepted in the Basic password position
+/// (`opencode:<token>`).
+#[test]
+fn session_cookie_hmac_auth_matches_upstream() {
+    const TOKEN: &str = "1734560000.42tuv47MVJQOmaTt47F5r9ARnpsGGCyWjVJe1ngW5js";
+
+    let server = start_server_with_password("secret");
+    let cookie = format!("opencode_session_{}={TOKEN}", server.port);
+
+    let (status, body) = http_request_with_headers(server.port, "/api/info", &[("cookie", &cookie)]);
+    assert_eq!(status, 200, "session cookie /api/info body: {body}");
+
+    let same_origin = format!("http://127.0.0.1:{}", server.port);
+    let (status, body) = http_request_with_headers(server.port, "/api/info", &[("cookie", &cookie), ("origin", &same_origin)]);
+    assert_eq!(status, 200, "same-origin session cookie /api/info body: {body}");
+
+    let (status, body) = http_request_with_headers(server.port, "/api/info", &[("cookie", &cookie), ("origin", "http://127.0.0.1:1")]);
+    assert_eq!(status, 401, "cross-origin session cookie /api/info body: {body}");
+    assert_contains(&body, "\"UnauthorizedError\"", "cross-origin session cookie tag");
+
+    let tampered = format!("{}x", &TOKEN[..TOKEN.len() - 1]);
+    let tampered_cookie = format!("opencode_session_{}={tampered}", server.port);
+    let (status, body) = http_request_with_headers(server.port, "/api/info", &[("cookie", &tampered_cookie)]);
+    assert_eq!(status, 401, "tampered session cookie /api/info body: {body}");
+
+    let other_port_cookie = format!("opencode_session_1={TOKEN}");
+    let (status, body) = http_request_with_headers(server.port, "/api/info", &[("cookie", &other_port_cookie)]);
+    assert_eq!(status, 401, "wrong-port session cookie /api/info body: {body}");
+
+    let basic = format!("Basic {}", base64_encode(format!("opencode:{TOKEN}").as_bytes()));
+    let (status, body) = http_request_with_headers(server.port, "/api/info", &[("authorization", &basic)]);
+    assert_eq!(status, 200, "session token as Basic password /api/info body: {body}");
+}
+
+/// Credential create/activate contract (round 19 fixes): omitted label
+/// defaults to `"default"`, a duplicate explicit id is 409
+/// `ConflictError`, `activate:false` with an existing credential for the
+/// same integration stays inactive, activating an unknown id is a
+/// no-op, and an activation clears the selection only for the target's
+/// own integration.
+#[test]
+fn credential_create_activation_scoped_to_integration() {
+    let server = start_server();
+    let path = "/api/credential";
+
+    // First credential for int-a: default label and active selection.
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        path,
+        Some("{\"id\":\"cred_a1\",\"integrationID\":\"int-a\",\"value\":{\"type\":\"key\",\"key\":\"key-a1\"}}"),
+    );
+    assert_eq!(status, 200, "credential create a1 body: {body}");
+    assert_contains(&body, "\"id\":\"cred_a1\"", "credential create a1 id");
+    assert_contains(&body, "\"label\":\"default\"", "credential create default label");
+    assert!(credential_active(&body, "cred_a1"), "first credential is active: {body}");
+
+    // Duplicate explicit id -> 409 ConflictError.
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        path,
+        Some("{\"id\":\"cred_a1\",\"integrationID\":\"int-a\",\"value\":{\"type\":\"key\",\"key\":\"duplicate\"}}"),
+    );
+    assert_eq!(status, 409, "duplicate credential id body: {body}");
+    assert_contains(&body, "\"ConflictError\"", "duplicate credential id tag");
+    assert_contains(&body, "\"resource\":\"cred_a1\"", "duplicate credential id resource");
+
+    // activate:false on the same integration keeps the new row inactive.
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        path,
+        Some(
+            "{\"id\":\"cred_a2\",\"integrationID\":\"int-a\",\"label\":\"second\",\"activate\":false,\
+             \"value\":{\"type\":\"key\",\"key\":\"key-a2\"}}",
+        ),
+    );
+    assert_eq!(status, 200, "credential create a2 body: {body}");
+    assert_contains(&body, "\"label\":\"second\"", "credential create a2 label");
+    assert!(
+        !credential_active(&body, "cred_a2"),
+        "activate:false credential stays inactive: {body}"
+    );
+
+    let (status, body) = http_request("GET", server.port, path, None);
+    assert_eq!(status, 200, "credential list after a2 body: {body}");
+    assert!(credential_active(&body, "cred_a1"), "a1 remains selected: {body}");
+    assert!(!credential_active(&body, "cred_a2"), "a2 stays inactive: {body}");
+
+    // A second integration gets its own active credential.
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        path,
+        Some("{\"id\":\"cred_b1\",\"integrationID\":\"int-b\",\"label\":\"b\",\"value\":{\"type\":\"key\",\"key\":\"key-b1\"}}"),
+    );
+    assert_eq!(status, 200, "credential create b1 body: {body}");
+    assert!(credential_active(&body, "cred_b1"), "first int-b credential is active: {body}");
+
+    // Activating an unknown id is a silent no-op: all selections stay.
+    let (status, body) = http_request("POST", server.port, "/api/credential/cred_missing/activate", Some(""));
+    assert_eq!(status, 204, "unknown credential activate body: {body}");
+
+    let (status, body) = http_request("GET", server.port, path, None);
+    assert_eq!(status, 200, "credential list after unknown activate body: {body}");
+    assert!(
+        credential_active(&body, "cred_a1"),
+        "a1 selection unchanged by unknown activate: {body}"
+    );
+    assert!(
+        !credential_active(&body, "cred_a2"),
+        "a2 still inactive after unknown activate: {body}"
+    );
+    assert!(
+        credential_active(&body, "cred_b1"),
+        "b1 selection unchanged by unknown activate: {body}"
+    );
+
+    // Activating a2 switches only int-a; int-b keeps b1 selected.
+    let (status, body) = http_request("POST", server.port, "/api/credential/cred_a2/activate", Some(""));
+    assert_eq!(status, 204, "credential a2 activate body: {body}");
+
+    let (status, body) = http_request("GET", server.port, path, None);
+    assert_eq!(status, 200, "credential list after a2 activate body: {body}");
+    assert!(!credential_active(&body, "cred_a1"), "a1 deselected by a2 activation: {body}");
+    assert!(credential_active(&body, "cred_a2"), "a2 selected by activation: {body}");
+    assert!(credential_active(&body, "cred_b1"), "b1 unaffected by int-a activation: {body}");
+}

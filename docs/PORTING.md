@@ -88,9 +88,10 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
 
 ## Round 19 status (2026-12-13)
 
-Snapshot at round 19 (landing window rounds 10–18; docs-only pass, no code
-edited). Upstream A/B/C results marked "recorded" were measured before the
-`/tmp` harness loss and are not re-run here; see the ledger caveats below.
+Snapshot at round 19 (landing window rounds 10–18 plus the r19 auth fixes).
+The A/B/C matrix was re-run on 2026-12-13 after the harness was rebuilt from
+upstream `v2.5.1` (`d98c6c1`) + `bun install`; it supersedes the `fce2b00`
+numbers. No Rust/upstream suite was run for this docs pass.
 
 ### Architecture
 
@@ -205,36 +206,36 @@ stores (see Limitations).
   `automations` table and load at startup. Due work is ticked lazily on
   list/get/run — there is no background scheduler thread.
 
-### Verified numbers (recorded)
+### Verified numbers (re-verified 2026-12-13)
 
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **244/244 active pass, 0 fail, 14 pending** | `README.md` pass-rate block (updated 2026-12-13); pending = 14 `#[ignore]` anchors in `tests/official_*.rs` |
-| Upstream A | **44/44 pass, 0 fail** | recorded result JSON for 19 files (`automation`, `config`, `heap-dump`, `session-*`, …) |
-| Upstream B | **42/42 pass, 0 fail** | recorded result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
-| Upstream C-partial | **20/20 pass, 0 fail** | 8 files: `artifact` 1, `codemode-api` 1, `job` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 20 cases, not 20 C files |
+| Rust ported official suites | **252/252 active pass, 0 fail, 14 pending** | `tests/official_*.rs`; 244 + 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) in round 19; pending = 14 `#[ignore]` anchors; CI pass-rate block recomputes next run |
+| Upstream A | **44/44 pass, 0 fail** | re-verified result JSON for 19 files (`automation`, `config`, `heap-dump`, `session-*`, …) |
+| Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
+| Upstream C-partial | **23/23 pass, 0 fail** | 9 files: `artifact` 1, `codemode-api` 1, `job` 1, `remote-access` 3, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 23 cases, not 23 C files |
 | Live provider smokes | **PASS** | Go: `opencode-go/deepseek-v4.1-flash` → `smoke-ok` persisted (the first candidate `glm-5.2` was rejected as not included in the account's Go plan). OpenRouter: `openrouter/meta/muse-ember-1.1:free` → `smoke-ok` persisted. Both manual and key-gated. |
 | Release bench, idle | **22.6 MiB (23,142 KiB)** | prior recorded release run, binary 9,951,864 B; ~59 ms spawn→first `/api/info`, ~3 ms `/api/model` |
 
 What these numbers do **not** mean:
 
-- **Harness provenance:** the A/B/C numbers were recorded at `fce2b00`
-  (2026-12-13) with the upstream checkout plus shim patches under
-  `/tmp/opencode/upstream` (tmpfs). A host restart wiped that tree; the
-  results above are the last real-suite measurements until the checkout is
-  re-cloned and every documented shim patch is reapplied. The ported Rust
-  suites and the Rust code are unaffected. The harness was being re-cloned at
-  the time of this status pass, so do not present A/B/C as freshly re-run.
+- **Harness provenance:** the A/B/C numbers were re-run on 2026-12-13 after
+  the tmpfs loss, with a fresh upstream `v2.5.1` (`d98c6c1`) clone,
+  `bun install`, and the shim patches under `/tmp/opencode/upstream`
+  (shim v15). They supersede the `fce2b00` numbers. The ported Rust
+  suites and the Rust code are unaffected by the harness itself.
 - **22.6 MiB is the bench's pre-refresh sample**, taken 0.2 s after ready and
   before the background catalog refresh. The round-19 release re-run measured
   26.8 MiB at the same instant and ~108.4 MiB after refresh settles
   (`docs/PERF.md`, Round 19-6). Quote 22.6 MiB only as the startup-phase
   figure, never as steady idle RSS; the loaded TS server is not a like-for-like
   baseline either.
-- **C 20/20 is a runner ledger, not the strict C tally.** It is 20 passing
-  cases across 8 files; several are shim-assisted (createRoutes forwarder,
-  Job/voice/artifact service intercepts). The strict C classification remains
+- **C 23/23 is a runner ledger, not the strict C tally.** It is 23 passing
+  cases across 9 files; several are shim-assisted (createRoutes forwarder,
+  Job/voice/artifact service intercepts). `remote-access` is 2 Rust-served
+  HTTP tests plus one upstream `ServerProcess.start` policy leg, because the
+  C runner leaves `RUST_SHIM_PROCESS` unset. The strict C classification remains
   4 Yes / 8 Partial / 37 No of 49 C files unless a future round recounts it
   from Rust-served evidence.
 - **B 42/42 is shim-assisted.** The last structural B blocker in r17 was
@@ -260,7 +261,7 @@ What these numbers do **not** mean:
    recommends implementing the dependency-free 2-byte carrier first; even then
    `machine-iroh.test.ts` does not go green, so do not claim machine-Iroh
    parity.
-4. **30 upstream C files are NOT-RUN.** They need in-process TS/`createRoutes`
+4. **29 upstream C files are NOT-RUN.** They need in-process TS/`createRoutes`
    graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh,
    native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host.
    `scripts/official-full.sh` lists the per-file reason; this is separate from
@@ -282,7 +283,7 @@ What these numbers do **not** mean:
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 244-test figure is hermetic and excludes these.
+   `docs/r17-video.md`). The 252-test figure is hermetic and excludes these.
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
    cache, `ps` instantaneous RSS; no peak/leak measurement. The 22.6 MiB
    pre-refresh number is not comparable to the loaded TS baseline or to
@@ -300,11 +301,11 @@ What these numbers do **not** mean:
 - Route count from `docs/route-coverage.md` (212 registered / 0 missing; 176
   `.route` registrations, 231 method bindings, 18 extra routes).
 - Pending count re-checked at HEAD with the anchored attribute grep:
-  14 = 7 events + 4 experimental + 3 mcp. README pass-rate block supplies
-  244 active / 0 fail.
+  14 = 7 events + 4 experimental + 3 mcp. The three round-19 auth regressions
+  are active, so the ported suite is 252 active / 0 fail.
 - A/B/C sums from the cached result JSONs: A 44/44 across 19 files, B 42/42
-  across 13 files, C 20/20 across 8 files. Harness provenance and limits as in
-  `docs/UPSTREAM-TESTS.md` "Round 18 final".
+  across 13 files, C 23/23 across 9 files. Harness provenance and limits as in
+  `docs/UPSTREAM-TESTS.md` "Round 19 re-verification".
 - Live smoke lines re-read from the recorded smoke outputs (Go:
   `deepseek-v4.1-flash` → `smoke-ok`; OpenRouter:
   `meta/muse-ember-1.1:free` → `smoke-ok`).

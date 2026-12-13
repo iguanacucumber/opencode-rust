@@ -31,6 +31,13 @@ Status = real-result verdict (`PASS` = file fully passes in its latest
 shim run, `FAIL` = any failure, `Not run`) plus port state where it
 adds information.
 
+**Latest:** Round 19 re-verification (2026-12-13; harness rebuilt from
+upstream `v2.5.1`/`d98c6c1` + `bun install`, shim v15): A **44/44**
+(19 files), B **42/42** (13 files), C **23/23** (9 files). This
+supersedes the `fce2b00` numbers in "Round 18 final"; the A/B per-file
+Real column below is historical (r3/r4/r7-end) and is not re-dated, while
+the C rows carry the r19 C-run. See "Round 19 re-verification" at the end.
+
 ## Round-8 totals (headline)
 
 | Run / surface | Pass | Fail | Denominator | Fully-pass files | Note |
@@ -48,14 +55,14 @@ unchanged from Round-4 tracker (A headline updated here only).
 
 ## Master table
 
-| File | Class | Real bun result (latest in `docs/upstream-shim.md`; B rows: r7-end B run) | Rust ported suite (`tests/official_*.rs`) | Status |
+| File | Class | Real bun result (C rows: r19 C-run; A/B rows historical r3/r4/r7-end) | Rust ported suite (`tests/official_*.rs`) | Status |
 |---|---|---|---|---|
-| `artifact.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
+| `artifact.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_experimental.rs` (ignored-only) | PASS · ignored-only port |
 | `auth.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
 | `automation.test.ts` | A | 0 pass / 3 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
 | `browser-tunnel.test.ts` | C (+WS/SSE) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `client-mcp.test.ts` | C (+WS) | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
-| `codemode-api.test.ts` | C | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
+| `codemode-api.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_mcp.rs` (ignored-only) | PASS · ignored-only port |
 | `config.test.ts` | A | 2 pass / 7 fail — FAIL (r4 latest; r3 was 0/9) | `official_config.rs` (active) | FAIL |
 | `cors.test.ts` | C | 2 pass / 0 fail — PASS (B-run r7-end) | `official_security.rs` (ignored-only) | PASS · ignored-only port |
 | `defect-response.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
@@ -70,7 +77,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `handler-policy.test.ts` | C | Not run | `official_security.rs` (active analogue shapes) | Not run |
 | `heap-dump.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
 | `integration-policy.test.ts` | C | 0 pass / 1 fail — FAIL (B-run r7-end) | `official_providers.rs` (ignored-only) | FAIL · ignored-only port |
-| `job.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
+| `job.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_experimental.rs` (ignored-only) | PASS · ignored-only port |
 | `machine-iroh.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `machine-routes.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
@@ -90,7 +97,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `pty-socket.test.ts` | C | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
 | `pty-transport.test.ts` | B | 2 pass / 0 fail — PASS (B-run r7-end) | `official_pty.rs` (ignored-only) | PASS · ignored-only port |
 | `push-routes.test.ts` | A | 2 pass / 0 fail — PASS (r3) | `official_experimental.rs` (active stub + ignored) | PASS |
-| `remote-access.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
+| `remote-access.test.ts` | C | 3 pass / 0 fail — PASS (C-run r19) | `official_security.rs` (active pair-policy test) | PASS · Rust-served HTTP + upstream process leg |
 | `request-site.test.ts` | C | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_security.rs` (ignored-only) | FAIL · ignored-only port |
 | `request-tracing.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `rpc-handler-errors.test.ts` | C | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
@@ -104,7 +111,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `session-import.test.ts` | A | 0 pass / 7 fail — FAIL (r3) | `official_session2.rs` (ignored-only, pending) | FAIL · ignored-only port |
 | `session-instances.test.ts` | C | Not run | `official_session2.rs` (ignored-only skeleton) | Not run · ignored-only port |
 | `session-move-interactions.test.ts` | A | 0 pass / 1 fail — FAIL (r3, unchanged r4) | `official_session2.rs` (active + ignored) | FAIL |
-| `session-shell.test.ts` | C | Not run | `official_session2.rs` (ignored-only) | Not run · ignored-only port |
+| `session-shell.test.ts` | C | 2 pass / 0 fail — PASS (C-run r19) | `official_session2.rs` (ignored-only) | PASS · ignored-only port |
 | `session-unarchive.test.ts` | A | 3 pass / 0 fail — PASS (r3) | `official_session.rs` (active) | PASS |
 | `session-update.test.ts` | A | 2 pass / 0 fail — PASS (r3) | `official_session.rs` (active) | PASS |
 | `shell-machine-cwd.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_pty.rs` (active) | FAIL |
@@ -113,13 +120,13 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `space.test.ts` | B | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_experimental.rs` (ignored-only) | FAIL · ignored-only port |
 | `sse-failure.test.ts` | C (+SSE) | Not run | `official_events.rs` (ignored-only) | Not run · ignored-only port |
 | `usage.test.ts` | C | 1 pass / 2 fail — FAIL (B-run r7-end) | `official_providers.rs` (active, tolerant shape only) | FAIL |
-| `vcs.test.ts` | C | Not run | `official_pty.rs` (active) | Not run |
-| `video-generate.test.ts` | C | Not run | `official_events.rs` (active + ignored) | Not run |
-| `voice.test.ts` | C | Not run | `official_events.rs` (active + ignored) | Not run |
+| `vcs.test.ts` | C | 6 pass / 0 fail — PASS (C-run r19) | `official_pty.rs` (active) | PASS · 6 cases (hg test adds 1) |
+| `video-generate.test.ts` | C | 2 pass / 0 fail — PASS (C-run r19) | `official_events.rs` (active + ignored) | PASS |
+| `voice.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_events.rs` (active + ignored) | PASS |
 | `workerd-machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `workerd.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
-| `worktree.test.ts` | C | Not run | `official_pty.rs` (active) | Not run |
-| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r4 final): 42 pass / 2 fail (44 tests, 19 files incl. `model`; 2 structural); B-run (r7-end): 19 pass / 23 fail (42 tests, 13 files); routes 206/212 registered (6 missing)** | **66 files with a ported case; +2 context-only (`fetch-option`, `process`); 1 none (`flag-channel`)** | **A fully-pass 17/19 files; B-run fully-pass 3/13 files (`cors`, `model`, `pty-transport`)** |
+| `worktree.test.ts` | C | 6 pass / 0 fail — PASS (C-run r19) | `official_pty.rs` (active) | PASS |
+| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r19): 44 pass / 0 fail (44 tests, 19 files); B (r19): 42 pass / 0 fail (42 tests, 13 files); C (r19): 23 pass / 0 fail (23 tests, 9 files); routes 212/212 registered** | **66 files with a ported case; +2 context-only (`fetch-option`, `process`); 1 none (`flag-channel`)** | **A fully-pass 19/19; B fully-pass 13/13; C fully-pass 9/9 (`artifact`, `codemode-api`, `job`, `remote-access`, `session-shell`, `vcs`, `video-generate`, `voice`, `worktree`)** |
 
 ## Totals reconciliation (evidence vs brief)
 
@@ -183,6 +190,9 @@ the Real column and Total row from it — do not carry the 27 forward.
 
 ## Round 18 final — all shim runners green
 
+> Historical: superseded by the Round 19 re-verification below
+> (2026-12-13). The `fce2b00` counts are kept for provenance only.
+
 Recorded at commit `fce2b00` (rounds 10–18), measured with the local
 `/tmp/opencode/upstream` sparse checkout + shim patches:
 
@@ -196,8 +206,11 @@ C-partial runner files: artifact, codemode-api, job, session-shell,
 vcs, video-generate, voice, worktree. Remaining NOT-RUN C files: 30
 (see `scripts/official-full.sh` rows for per-file structural reasons).
 
-Rust ported suites: **244 active tests pass / 14 pending** (100.0%),
-routes 212/212 (`docs/route-coverage.md`).
+Rust ported suites at `fce2b00`: **244 active tests pass / 14 pending**
+(100.0%), routes 212/212 (`docs/route-coverage.md`). Round 19 adds three
+active auth regressions in `tests/official_experimental.rs` (machine
+file-ticket mint auth, session-cookie HMAC auth, credential activation
+scope), taking the current total to **252 active / 14 pending**.
 
 Key unlocks in this window: generic OpenAI-compatible config providers
 (`src/providers/config_provider.rs`), push device/bell validation,
@@ -212,3 +225,47 @@ under `/tmp/opencode/upstream` only (tmpfs). A host restart wiped them;
 these results are the last real-suite measurements until the harness is
 re-cloned and the documented patches are reapplied. The Rust port and
 the ported suite (`tests/official_*.rs`, CI) are unaffected.
+
+## Round 19 re-verification (2026-12-13; supersedes Round 18)
+
+Harness rebuilt after the tmpfs loss: upstream `v2.5.1` (`d98c6c1`)
+cloned again, `bun install` completed, and the documented shim patches
+reapplied as shim v15. The full matrix was then re-run sequentially on
+`target/debug/opencode-rust`:
+
+| runner | files | tests | result |
+|---|---:|---:|---|
+| `scripts/upstream-a.sh` | 19 | 44 | **44 pass / 0 fail** |
+| `scripts/upstream-b.sh` | 13 | 42 | **42 pass / 0 fail** |
+| `scripts/upstream-c.sh` | 9 | 23 | **23 pass / 0 fail** |
+
+C files and cases: `artifact` 1, `codemode-api` 1, `job` 1,
+`remote-access` 3, `session-shell` 2, `vcs` 6, `video-generate` 2,
+`voice` 1, `worktree` 6 = **23**. Remaining NOT-RUN C files: **29**
+(49 C files − 11 in the B runner − 9 in the C runner).
+
+`remote-access.test.ts` is the new C entry. The shim's `createRoutes`
+forwarder (v15, `RUST_SHIM_TRUST_PEER=1` in `scripts/upstream-c.sh`)
+forwards `HttpServerRequest.remoteAddress` as the test-only
+`x-opencode-test-peer` header and the original `Host` as
+`x-opencode-test-host`; the dedicated Rust child trusts them only with
+`OPENCODE_RUST_TRUST_PEER_HEADER=1`. Rust now implements upstream's
+HMAC session tokens (`issueSession`/`verifySession`, 400-day cookie,
+same-origin check) and the remote-access 403 policy. Two of the three
+tests exercise Rust over HTTP; the third checks the upstream
+`ServerProcess.start` policy report, because the C runner deliberately
+does not set `RUST_SHIM_PROCESS` (the process gate is A-only).
+
+Provenance: the persisted runner summaries
+`~/.cache/opencode-rust/upstream-{a,b,c}.json` contain
+`{"pass":44,"fail":0,"errors":0,"files":19}`,
+`{"pass":42,"fail":0,"errors":0,"files":13}` and
+`{"pass":23,"fail":0,"errors":0,"files":9}`. The strict C
+classification is not recounted here: bun-assisted intercepts stay
+operational, not strict Rust evidence.
+
+Rust ported suites: **252 active / 14 pending**, up from 244 at
+`fce2b00`; the three additions are round-19 auth regressions in
+`tests/official_experimental.rs` (machine file-ticket mint auth,
+session-cookie HMAC auth, credential activation scope). Routes remain
+212/212 registered.

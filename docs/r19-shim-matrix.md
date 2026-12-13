@@ -3,8 +3,8 @@
 Round 19, subagent H6. **Owns only this file. No code edits, no tests run.**
 Sources are read-only:
 
-- Runner file lists: `scripts/upstream-a.sh:51-71` (19),
-  `scripts/upstream-b.sh:69-83` (13), `scripts/upstream-c.sh:77-86` (8).
+- Runner file lists: `scripts/upstream-a.sh:74-94` (19),
+  `scripts/upstream-b.sh:80-94` (13), `scripts/upstream-c.sh:95-105` (9).
 - Upstream test sources: `/tmp/opencode/upstream/packages/server/test/<file>.test.ts`
   at `d98c6c18` (`release: v2.5.1`), restored/pristine. All `<file>.test.ts:<line>`
   references below are those files; fixture/source refs use their upstream paths.
@@ -15,7 +15,7 @@ Sources are read-only:
   and expected counts needed to catch a missing layer.
 
 Two ledgers must not be merged: **runner green** (A 19 files/44 tests, B 13/42,
-C 8/20) is operational; **strict Rust evidence** remains A 18 / B 2 / C 49 with
+C 9/23) is operational; **strict Rust evidence** remains A 18 / B 2 / C 49 with
 C = 4 Yes / 8 Partial / 37 No. A green row marked `bun`, `partial`, or `gated`
 below is not proof that Rust answered every assertion.
 
@@ -55,7 +55,8 @@ call sites. `SF` and `SF+` are `packages/server/src/fetch.ts:22-29,91-93`;
 channel, `v4` option->env, `v5` flags/CORS/probe, `v6a` UsageLimits, `v6b` OAuth,
 `v7` config materialization/media/cwd, `v8a` Generate, `v8b` SessionExecution,
 `v9` video, `v10` SdkPlugins/VCS/worktree, `v11a` artifact, `v11b` session-shell,
-`v11c` voice, `v12` Job, `v13` `createRoutes` forwarder, `v14` space SSE.
+`v11c` voice, `v12` Job, `v13` `createRoutes` forwarder, `v14` space SSE,
+`v15` trusted peer/host forwarder.
 `P3` = the `src/process.ts` `RUST_SHIM_PROCESS` gate; `FD` = the `startServer`
 fd-hold proxy required by `fs.test.ts` test 4. Definitions and acceptance commands
 are in `docs/r19-harness-restore.md` §2-§4.
@@ -77,15 +78,15 @@ probe (authenticated probe when `P` is present; bare 401 also counts as ready).
 |---|---:|---:|---:|---|
 | `scripts/upstream-a.sh` | 19 | 44 | 270 | 44 pass / 0 fail |
 | `scripts/upstream-b.sh` | 13 | 42 | 351 | 42 pass / 0 fail |
-| `scripts/upstream-c.sh` | 8 | 20 (21 with `hg`) | 160 | 20 pass / 0 fail |
-| **Rows** | **40** | **106** | **781** | `model` runs in both A and B; **39 distinct files** |
+| `scripts/upstream-c.sh` | 9 | 23 (24 with `hg`) | 172 | 23 pass / 0 fail |
+| **Rows** | **41** | **109** | **793** | `model` runs in both A and B; **40 distinct files** |
 
 `T` is the runner denominator, not `it.live(` text sites:
 
 - `session-import.test.ts` has six `it.live` sites plus a two-iteration
   `forEach` at `:178-197`; the runner reports **7** tests. A 44 includes the +1.
 - `vcs.test.ts` has six unconditional tests and one `describeHg` test at
-  `:169-172`, skipped when `hg` is absent; C's 20 uses **6**, with `hg` it is 21.
+  `:169-172`, skipped when `hg` is absent; C's 23 uses **6**, with `hg` it is 24.
 - `worktree.test.ts` defines a local `live` helper at `:12`; the file has **6**
   tests, not 7.
 - `pty-transport.test.ts` has **2** tests; both are skipped on win32
@@ -95,7 +96,7 @@ Static `expect(` counts are coverage ceilings. Measured counts are higher where
 loops repeat (e.g. `fetch` static 72 -> 103 measured in `docs/r11-structural.md`
 §4.1; `media` 38 -> 44; `heap-dump` 19 -> 21 in `docs/r10-heap-shim.md`).
 Use `T` for pass/fail totals and `E` only to spot a file that stopped early.
-C's 160 includes the conditional Hg test's sites; with `hg` absent those asserts
+C's 172 includes the conditional Hg test's sites; with `hg` absent those asserts
 do not execute.
 
 ## 2. Canonical shim surface
@@ -107,7 +108,7 @@ do not execute.
 | `SR` | Same dedicated/forwarded handler as `SF`; `fetch(URL)` and `fetch(URL, init)`; `pluginsLoaded` no-op; fake `LocationServiceMap` context; v10 SdkPlugins wrapper. | `test/fixture/routes.ts:23-37`; `model:26-32`; `artifact:93-102`; `vcs:117-154` |
 | `SS` | `mkdir -p` config dir, dedicated child with fixture password `"secret"` / version `"test-version"`, `{base, headers}` with Basic auth, Scope stop, shared fallback. `FD` proxy is separate. | `test/fixture/server.ts:5-20`; users: `config:32`, `fs:36`, `mcp-route:10`, `request-site:15`, `vcs:72`, `worktree:22` |
 | `SP` | Gate `RUST_SHIM_PROCESS=1`; ineligible on transform/remoteURLs/non-loopback/explicit port/relative DB/no Scope; `:memory:` is eligible; return upstream shape `{address, shutdown, remoteAccessDenied, updateAvailable, updated}`; Scope finalizer stop. | `src/process.ts:56-64`; `automation:286-296`; `push-routes:15-25`; `pty-transport:21-30` |
-| `CR` (v13) | Return a Layer providing a fake `HttpRouter` that forwards to Rust; fake `LocationServiceMap`, `CodeModeApi.fetch` (`opencode:///api/...` -> `POST /api/codemode/fetch`), `Permission`, `SdkPlugins`; bypass with the real upstream routes during `ServerProcess.start` TS fallback. | `integration-policy:13-43`; `codemode-api:27-57,85` |
+| `CR` (v13) | Return a Layer providing a fake `HttpRouter` that forwards to Rust; fake `LocationServiceMap`, `CodeModeApi.fetch` (`opencode:///api/...` -> `POST /api/codemode/fetch`), `Permission`, `SdkPlugins`; bypass with the real upstream routes during `ServerProcess.start` TS fallback. Under `RUST_SHIM_TRUST_PEER=1` (v15), forward the peer as `x-opencode-test-peer` and the original `Host` as `x-opencode-test-host`. | `integration-policy:13-43`; `codemode-api:27-57,85`; `remote-access:20-36` |
 | Fixtures | `interactions.ts` content-only options; `mcp-starts.cjs`; `worktree-plugin`/`worktree-delegate`; git/tmpdir helpers. | `interactions:3-9,24-67`; `fs:29`; `worktree:180-182,257-260` |
 | WS/SSE | `ServerProcess` returns the Rust origin, so `pty-transport` upgrades **directly to Rust**; no upgrade forwarding is needed on that path. The forwarded `SF`/`SR`/`SS` paths are plain HTTP and must stream SSE (`/api/event`) with abort/destroy-on-close; they must not buffer. | `pty-transport:55,164`; `space:26,50-62`; `fetch:326-412` (HTTP ticket checks only) |
 
@@ -160,13 +161,14 @@ not inherited from the harness.
 | `session-diff` | 1/6 | `SF@55` | `V@57`; `D@58`; `M@59` | `SessionExecution@65` (`deps:[Bus.node]`) | raw handler `:71-79` | v2, v8b | bun |
 | `model` | 1/6 | `SR@26` | `M@27`; `D@28` | - | `pluginsLoaded@32` | v2 | yes |
 
-## 5. Matrix — C runner (8 files, 20 tests / 21 with `hg`)
+## 5. Matrix — C runner (9 files, 23 tests / 24 with `hg`)
 
 | File | T/E | Entry | Options -> env | Overrides/context | Fixtures/transport | Layers | Evidence |
 |---|---:|---|---|---|---|---|---|
 | `artifact` | 1/24 | `SR@93` | `V@94`; `B@95`; `D@96` | `Context.get(server.context, LocationServiceMap)@237`; `pluginsLoaded@102` | JS plugin `:29-75`, config `:79-83`; artifacts CRUD `:104-229` | v2, v11a + fake context | bun |
 | `codemode-api` | 1/3 | `CR@27` | `V@28`; `M@29`; `D@30`; `P@33` | `Context.get@36,53,56`; `CodeModeApi@56-57` | `CodeModeTool` `:58-83`; service provide `:85` | v13 | yes after v13 |
 | `job` | 1/10 | `SF@38` | `V@40`; `B@41`; `D@42` | `Job@46` (`deps:[Database.node]`); `Deferred@48` | fake job service; sessions `:51-53` | v2, v12 | bun |
+| `remote-access` | 3/12 | `CR@20`; `SP@85` | `P@21`; `M@22`; `D@25`; peer/host via `RUST_SHIM_TRUST_PEER` | `HttpServerRequest.remoteAddress@33-35`; `ServerAuth.issueSession@13` | cookie/token `:13-15`; raw requests `:38-51`; policy `:54-80` | v13, v15 + Rust auth/remote-access | yes (2 HTTP; test 3 upstream `SP`) |
 | `session-shell` | 2/6 | `SF+@20,54` | `V@22,56`; `M@23,57`; `R` | `CrossSpawnSpawner@13`; `EnvironmentHost@14` | raw handler `:29-35,64-68` | v2, v11b | yes (env-gated) |
 | `vcs` | 6 (7 hg)/43 | `SR@19,88,117,176`; `SS@72,225`; `SF@279` | `D@21,90,120,178,282`; `M`; `P/V` only via `SS` | `SdkPlugins@125-151,288-313`; `pluginsLoaded@25,47,154,182,189` | git helper `:14`; `hg` gate `:169-172` | v2, v3, v10 | partial |
 | `video-generate` | 2/34 | `SF@36` | `V@38`; `B@39`; `D@41` | `Global@50`; `Generate@51` | blob/Range/ETag; restart `:112` | v2, v9 | bun |
@@ -184,6 +186,7 @@ individual tests.
 |---|---|---|---|---|
 | `OPENCODE_FLAGS` | `Flag.Overrides` in `SF` (`v5`) and `serveRoutes`; `startServer` inherits harness env | `flag` only (`:20-26,60-70`) | `flag.test.ts:60` title and both on/off cases | `flag` 4/1: `full_codemode` override not seen |
 | `RUST_SHIM_OAUTH=1` | Runner default B/C (`upstream-b.sh:58`, `upstream-c.sh:65`); v6b bun stub | `fetch` tests `:446-488` (3 tests) | `occupy(1455/1457)` `:448,461,474`; `/cancel`, redirect URI `:453,455` | `fetch` 12/2: OAuth poll timeouts |
+| `RUST_SHIM_TRUST_PEER=1` | C runner (`upstream-c.sh:84`); v15 `createRoutes` forwarder sets `x-opencode-test-peer`/`x-opencode-test-host`; the dedicated child then gets `OPENCODE_RUST_TRUST_PEER_HEADER=1` (`fetch.ts:334-336`) | `remote-access` (`:33-35,59-68`) | peer/host header forward + Rust `request_peer_remote`/`effective_host` | spoofed peer ignored (always loopback); remote-access 403 legs and origin/host cookie checks fail |
 | `OPENCODE_RUST_PASSWORD` | `options.password` -> child env (`v4`) | direct: `automation` test 3 `:289`, `heap-dump:17`, `push-routes:16`, `shell-machine-cwd:14`, `space:52,335`, `pty-transport:24,142`, `fetch:211,278`; fixture: `config`, `fs`, `mcp-route`, `request-site`, `vcs` (`SS` tests), `worktree`, `automation` test 2; v13: `integration-policy:14`, `codemode-api:33` | `fetch:213-219` expects 401 then Basic 200; `space:52` unauthorized legs | 401s not enforced; if the env is set but the readiness probe is unauthenticated, 10 s then shared fallback |
 | `OPENCODE_RUST_VERSION` | `options.app.version` -> child env (`v4`) | all `V` rows in the matrices; exact assertion only `fetch:227` (`"test-version"`), fixture supplies `"test-version"` for `SS` rows | `fetch:227`; `env-secret:27` (`1.0.0`) | `/api/info.version` mismatch; fetch auth test fails at `:227` |
 | `OPENCODE_RUST_CHANNEL` | `options.app.channel` -> child env; `RUST_SHIM_CHANNEL=dev` only for fallback/shared | `flag:21` (`dev`/`latest`), `env-secret:27` (`latest`) | `flag:35-58` dev/release defaults; `env-secret:42-47` release gate | flag default subtests and env-secret gate fail |
@@ -282,6 +285,11 @@ individual tests.
 - **`voice` returns a `wss://` URL but opens no socket.** The asserted catalog,
   SDP answer, and token come entirely from the closed `Voice` fake (`:87`);
   v11c must answer in bun (`:89-168`). Do not add a WS proxy for it.
+- **`remote-access` mixes Rust HTTP and an upstream process leg.** Tests 1–2
+  build `createRoutes` inside the test and reach Rust through the v15
+  peer/host headers; test 3 calls `ServerProcess.start`, and C leaves
+  `RUST_SHIM_PROCESS` unset, so it reports the policy from the upstream TS
+  server. Do not cite the 3/3 as three Rust HTTP tests.
 - **`cors` and `request-site` test 2 are in-process/vacuous.** `cors` imports the
   unit directly (`:2`); `request-site:75` calls `RequestSite.rejected` directly.
   Their green says nothing about Rust. `request-site` test 1 is the real
@@ -317,6 +325,7 @@ layer present" is the per-file `T` count in §3-§5.
 | `v12` Job | `job` | timeout at `Deferred.await(captured)` (`:48`) |
 | `v13` `createRoutes` forwarder | `integration-policy`, `codemode-api` | 0/1 each: TS `createRoutes` is the SUT / `opencode://` self-route missing |
 | `v14` SSE destroy-on-close | `space` | 1/1: reconnect race `stream_not_found` |
+| `v15` peer/host forwarder | `remote-access` | 2/1 or 0/3: spoofed peer stays loopback / original `Host` missing; set `RUST_SHIM_TRUST_PEER=1` (child `OPENCODE_RUST_TRUST_PEER_HEADER=1`) |
 | `P3` process gate | `automation` test 3, `push-routes`, `pty-transport` (when Rust-evidence desired) | automation 2/1; push/pty run TS and are vacuous |
 | `FD` fd proxy | `fs` test 4 | 3/2 at `fs.test.ts:405` (`Expected: 1, Received: 0`) |
 | `SR` fake context / plugin wrapper | `artifact`, `vcs` | `Context.get` throws or fake provider ids unregistered |
@@ -327,8 +336,8 @@ layer present" is the per-file `T` count in §3-§5.
 
 1. Per-layer targeted runs are in `docs/r19-harness-restore.md` §4.15. Run them
    sequentially from `packages/server`; never from the upstream root.
-2. A full run must match the §1 totals: A `44/0`, B `42/0`, C `20/0`
-   (or `21/0` when `hg` is installed), with zero harness errors.
+2. A full run must match the §1 totals: A `44/0`, B `42/0`, C `23/0`
+   (or `24/0` when `hg` is installed), with zero harness errors.
 3. With `RUST_SHIM_DEBUG=1`, every directory/password file must show a dedicated
    spawn line and **no** `falling back to` line. A green file reached through the
    shared server is not evidence for that file's isolation-sensitive asserts.
@@ -348,11 +357,12 @@ layer present" is the per-file `T` count in §3-§5.
 
 ## 10. Source anchors
 
-- Runner lists/env: `scripts/upstream-a.sh:40,51-71,223-232,498`;
-  `scripts/upstream-b.sh:56-58,69-83,238-246,523`;
-  `scripts/upstream-c.sh:63-65,77-86,241-249,526`.
-- Upstream harness: `packages/server/src/fetch.ts:22-29,91-93`;
+- Runner lists/env: `scripts/upstream-a.sh:56,74-94,234-250,502`;
+  `scripts/upstream-b.sh:60-67,80-94,236-251,527`;
+  `scripts/upstream-c.sh:74,84,95-105,247-256,523`.
+- Upstream harness: `packages/server/src/fetch.ts:22-29,91-93,334-336`;
   `packages/server/src/process.ts:56-64`;
+  `packages/server/src/routes.ts:177-187`;
   `packages/server/test/fixture/server.ts:5-20`;
   `packages/server/test/fixture/routes.ts:13-37`;
   `packages/server/test/fixture/interactions.ts:3-9,24-67`.

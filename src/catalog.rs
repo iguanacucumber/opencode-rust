@@ -117,17 +117,37 @@ fn default_capabilities() -> Value {
     json!({"tools":true,"input":["text","image"],"output":["text"],"temperature":true})
 }
 
+/// Read-only field view over a raw models.dev model object.
+///
+/// Implemented both by [`Value`] (the in-memory payload parser) and by
+/// [`RawModel`] (the streaming parser), so both paths share one field
+/// interpretation and synthesis implementation.
+trait RawFields {
+    fn field(&self, key: &str) -> Option<&Value>;
+    fn is_object(&self) -> bool;
+}
+
+impl RawFields for Value {
+    fn field(&self, key: &str) -> Option<&Value> {
+        self.get(key)
+    }
+
+    fn is_object(&self) -> bool {
+        Value::is_object(self)
+    }
+}
+
 /// Capabilities for a live model: an explicit `capabilities` value is kept
 /// as-is; otherwise synthesize one from the native models.dev fields
 /// (`tool_call`, `temperature`, `reasoning`, `attachment`, `modalities`)
 /// when present, falling back to the curated default.
-fn capabilities_for(raw: &Value) -> Value {
-    if let Some(capabilities) = raw.get("capabilities").filter(|v| !v.is_null()) {
+fn capabilities_for(raw: &impl RawFields) -> Value {
+    if let Some(capabilities) = raw.field("capabilities").filter(|v| !v.is_null()) {
         return capabilities.clone();
     }
     let mut capabilities = Map::new();
     let mut insert_bool = |key: &str, field: &str| {
-        if let Some(value) = raw.get(field).and_then(Value::as_bool) {
+        if let Some(value) = raw.field(field).and_then(Value::as_bool) {
             capabilities.insert(key.to_owned(), json!(value));
         }
     };
@@ -135,7 +155,7 @@ fn capabilities_for(raw: &Value) -> Value {
     insert_bool("temperature", "temperature");
     insert_bool("reasoning", "reasoning");
     insert_bool("attachment", "attachment");
-    if let Some(modalities) = raw.get("modalities") {
+    if let Some(modalities) = raw.field("modalities") {
         for side in ["input", "output"] {
             if let Some(value) = modalities.get(side).filter(|v| !v.is_null()) {
                 capabilities.insert(side.to_owned(), value.clone());
@@ -168,9 +188,9 @@ fn string_values(value: Option<&Value>) -> Vec<String> {
 /// shape; `efforts` accepted as the plural spelling, entry `type` may be
 /// absent), else a config-shaped `reasoning: {effort:[...]}` object, else a
 /// top-level `efforts:[...]` array.
-fn explicit_efforts(raw: &Value) -> Vec<String> {
+fn explicit_efforts(raw: &impl RawFields) -> Vec<String> {
     for key in ["reasoning_options", "reasoningOptions"] {
-        if let Some(options) = raw.get(key).and_then(Value::as_array) {
+        if let Some(options) = raw.field(key).and_then(Value::as_array) {
             for option in options {
                 let is_effort = option.get("type").and_then(Value::as_str).is_none_or(|t| t == "effort");
                 if is_effort && option.get("values").is_some() {
@@ -182,27 +202,27 @@ fn explicit_efforts(raw: &Value) -> Vec<String> {
             }
         }
     }
-    if let Some(reasoning) = raw.get("reasoning").filter(|v| v.is_object()) {
+    if let Some(reasoning) = raw.field("reasoning").filter(|v| v.is_object()) {
         let efforts = string_values(reasoning.get("effort").or_else(|| reasoning.get("efforts")));
         if !efforts.is_empty() {
             return efforts;
         }
     }
-    string_values(raw.get("efforts"))
+    string_values(raw.field("efforts"))
 }
 
-fn has_reasoning_options(raw: &Value) -> bool {
+fn has_reasoning_options(raw: &impl RawFields) -> bool {
     ["reasoning_options", "reasoningOptions"]
         .iter()
-        .any(|key| raw.get(*key).and_then(Value::as_array).is_some_and(|o| !o.is_empty()))
+        .any(|key| raw.field(key).and_then(Value::as_array).is_some_and(|o| !o.is_empty()))
 }
 
-fn is_reasoning(raw: &Value) -> bool {
-    match raw.get("reasoning") {
+fn is_reasoning(raw: &impl RawFields) -> bool {
+    match raw.field("reasoning") {
         Some(Value::Bool(enabled)) => *enabled,
         Some(Value::Object(reasoning)) => reasoning.get("supported").and_then(Value::as_bool).unwrap_or(false),
         _ => raw
-            .get("capabilities")
+            .field("capabilities")
             .and_then(|c| c.get("reasoning"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
@@ -216,8 +236,8 @@ fn is_reasoning(raw: &Value) -> bool {
 /// are declared (`toggle`/`budget_tokens` — no effort values to derive and
 /// none invented); else the default effort set for reasoning models, and
 /// `[]` for non-reasoning models.
-fn variants_for(raw: &Value) -> Vec<Value> {
-    if let Some(variants) = raw.get("variants").and_then(Value::as_array).filter(|v| !v.is_empty()) {
+fn variants_for(raw: &impl RawFields) -> Vec<Value> {
+    if let Some(variants) = raw.field("variants").and_then(Value::as_array).filter(|v| !v.is_empty()) {
         let variants: Vec<Value> = variants.iter().filter(|v| v.is_object()).cloned().collect();
         if !variants.is_empty() {
             return variants;
@@ -236,16 +256,18 @@ fn variants_for(raw: &Value) -> Vec<Value> {
     Vec::new()
 }
 
-fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &Value) -> Option<ModelInfo> {
-    raw.as_object()?;
+fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &impl RawFields) -> Option<ModelInfo> {
+    if !raw.is_object() {
+        return None;
+    }
     let id = raw
-        .get("id")
+        .field("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .or_else(|| key.filter(|s| !s.is_empty()))
         .map(|s| s.to_owned())?;
     let name = raw
-        .get("name")
+        .field("name")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map_or_else(|| id.clone(), |s| s.to_owned());
@@ -254,13 +276,13 @@ fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &Value) -> 
         model_id: id,
         provider_id: provider.provider_id.to_owned(),
         model_type: raw
-            .get("type")
+            .field("type")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("chat")
             .to_owned(),
         family: raw
-            .get("family")
+            .field("family")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_owned()),
@@ -270,8 +292,8 @@ fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &Value) -> 
         headers: provider.headers.clone(),
         capabilities: capabilities_for(raw),
         variants: variants_for(raw),
-        cost: raw.get("cost").filter(|v| !v.is_null()).cloned(),
-        limit: raw.get("limit").filter(|v| !v.is_null()).cloned(),
+        cost: raw.field("cost").filter(|v| !v.is_null()).cloned(),
+        limit: raw.field("limit").filter(|v| !v.is_null()).cloned(),
         enabled: true,
         status: Some("active".to_owned()),
     })
@@ -281,7 +303,11 @@ fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &Value) -> 
 /// `openrouter` providers. Missing fields are tolerated: the model id
 /// falls back to the map key, the name falls back to the id, and
 /// `family`/`cost`/`limit` become `None` when absent.
+///
+/// Live refreshes use the streaming [`parse_models_dev_bytes`] path; this
+/// `Value` entry point is retained as the reference parser and test oracle.
 #[must_use]
+#[allow(dead_code)]
 pub fn parse_models_dev(v: &Value) -> Vec<ModelInfo> {
     let Some(providers) = v.as_object() else {
         return Vec::new();
@@ -300,6 +326,448 @@ pub fn parse_models_dev(v: &Value) -> Vec<ModelInfo> {
         }
     }
     models
+}
+
+/// One supported provider's parsed models while streaming, kept in payload
+/// map-key order until the provider's `models` value is complete.
+#[derive(Default)]
+struct ProviderBucket {
+    entries: Vec<(String, ModelInfo)>,
+    /// Set for object-shaped `models` maps: models.dev order is irrelevant,
+    /// the `Value` parser sees a `BTreeMap` and would emit sorted keys.
+    sort_by_key: bool,
+}
+
+/// Parse a models.dev payload without materializing a [`Value`] tree for
+/// the ~328 unneeded providers.
+///
+/// The top-level visitor matches the two supported provider ids and hands
+/// their `models` object/array to the same [`to_model_info`] synthesis as
+/// [`parse_models_dev`]; every other provider (and every unread model
+/// field) is skipped with [`serde::de::IgnoredAny`]. Output order matches
+/// the `Value` parser: `supported_providers` order, object-shaped model
+/// maps sorted by key, arrays in document order.
+fn parse_models_dev_bytes(bytes: &[u8]) -> Result<Vec<ModelInfo>, serde_json::Error> {
+    serde_json::from_slice::<ModelsDevCatalog>(bytes).map(|catalog| catalog.0)
+}
+
+struct ModelsDevCatalog(Vec<ModelInfo>);
+
+impl<'de> serde::Deserialize<'de> for ModelsDevCatalog {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ModelsDevVisitor)
+    }
+}
+
+struct ModelsDevVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ModelsDevVisitor {
+    type Value = ModelsDevCatalog;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a models.dev provider map")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let providers = supported_providers();
+        let mut buckets: Vec<ProviderBucket> = providers.iter().map(|_| ProviderBucket::default()).collect();
+        while let Some(provider_id) = map.next_key::<String>()? {
+            if let Some(index) = providers.iter().position(|provider| provider.provider_id == provider_id) {
+                map.next_value_seed(ProviderSeed {
+                    provider: &providers[index],
+                    bucket: &mut buckets[index],
+                })?;
+            } else {
+                // The other 328 providers: scan past without allocating.
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        let mut models = Vec::new();
+        for mut bucket in buckets {
+            if bucket.sort_by_key {
+                bucket.entries.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            models.extend(bucket.entries.into_iter().map(|(_, model)| model));
+        }
+        Ok(ModelsDevCatalog(models))
+    }
+
+    // Non-object payloads parse to nothing, as `parse_models_dev` does.
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(ModelsDevCatalog(Vec::new()))
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(ModelsDevCatalog(Vec::new()))
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(ModelsDevCatalog(Vec::new()))
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(ModelsDevCatalog(Vec::new()))
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(ModelsDevCatalog(Vec::new()))
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(ModelsDevCatalog(Vec::new()))
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(ModelsDevCatalog(Vec::new()))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(ModelsDevCatalog(Vec::new()))
+    }
+}
+
+struct ProviderSeed<'a> {
+    provider: &'a ProviderCatalog,
+    bucket: &'a mut ProviderBucket,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for ProviderSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ProviderVisitor {
+            provider: self.provider,
+            bucket: self.bucket,
+        })
+    }
+}
+
+struct ProviderVisitor<'a> {
+    provider: &'a ProviderCatalog,
+    bucket: &'a mut ProviderBucket,
+}
+
+impl<'de> serde::de::Visitor<'de> for ProviderVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a models.dev provider object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "models" {
+                map.next_value_seed(ModelsSeed {
+                    provider: self.provider,
+                    bucket: self.bucket,
+                })?;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    // A non-object provider carries no `models`; the `Value` parser's
+    // `get("models")` returns `None` for those shapes too.
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct ModelsSeed<'a> {
+    provider: &'a ProviderCatalog,
+    bucket: &'a mut ProviderBucket,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for ModelsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ModelsVisitor {
+            provider: self.provider,
+            bucket: self.bucket,
+        })
+    }
+}
+
+struct ModelsVisitor<'a> {
+    provider: &'a ProviderCatalog,
+    bucket: &'a mut ProviderBucket,
+}
+
+impl<'de> serde::de::Visitor<'de> for ModelsVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a models.dev models map or array")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        self.bucket.sort_by_key = true;
+        while let Some(key) = map.next_key::<String>()? {
+            let model = map.next_value_seed(ModelSeed {
+                provider: self.provider,
+                key: Some(&key),
+            })?;
+            if let Some(model) = model {
+                self.bucket.entries.push((key, model));
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while let Some(model) = seq.next_element_seed(ModelSeed {
+            provider: self.provider,
+            key: None,
+        })? {
+            if let Some(model) = model {
+                self.bucket.entries.push((String::new(), model));
+            }
+        }
+        Ok(())
+    }
+
+    // Any other `models` shape yields no models, matching the `Value`
+    // parser's catch-all arm.
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+}
+
+/// Raw model fields the live catalog reads; every other model key is
+/// skipped. Values stay as [`Value`] only for the small, recognized fields
+/// (the same ones `to_model_info` inspects), so no payload-sized tree is
+/// built.
+#[derive(Default)]
+struct RawModel {
+    id: Option<Value>,
+    name: Option<Value>,
+    model_type: Option<Value>,
+    family: Option<Value>,
+    capabilities: Option<Value>,
+    tool_call: Option<Value>,
+    temperature: Option<Value>,
+    attachment: Option<Value>,
+    modalities: Option<Value>,
+    reasoning: Option<Value>,
+    reasoning_options: Option<Value>,
+    reasoning_options_camel: Option<Value>,
+    efforts: Option<Value>,
+    variants: Option<Value>,
+    cost: Option<Value>,
+    limit: Option<Value>,
+}
+
+impl RawFields for RawModel {
+    fn field(&self, key: &str) -> Option<&Value> {
+        match key {
+            "id" => self.id.as_ref(),
+            "name" => self.name.as_ref(),
+            "type" => self.model_type.as_ref(),
+            "family" => self.family.as_ref(),
+            "capabilities" => self.capabilities.as_ref(),
+            "tool_call" => self.tool_call.as_ref(),
+            "temperature" => self.temperature.as_ref(),
+            "attachment" => self.attachment.as_ref(),
+            "modalities" => self.modalities.as_ref(),
+            "reasoning" => self.reasoning.as_ref(),
+            "reasoning_options" => self.reasoning_options.as_ref(),
+            "reasoningOptions" => self.reasoning_options_camel.as_ref(),
+            "efforts" => self.efforts.as_ref(),
+            "variants" => self.variants.as_ref(),
+            "cost" => self.cost.as_ref(),
+            "limit" => self.limit.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn is_object(&self) -> bool {
+        true
+    }
+}
+
+struct ModelSeed<'a> {
+    provider: &'a ProviderCatalog,
+    key: Option<&'a str>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for ModelSeed<'_> {
+    type Value = Option<ModelInfo>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ModelVisitor {
+            provider: self.provider,
+            key: self.key,
+        })
+    }
+}
+
+struct ModelVisitor<'a> {
+    provider: &'a ProviderCatalog,
+    key: Option<&'a str>,
+}
+
+impl<'de> serde::de::Visitor<'de> for ModelVisitor<'_> {
+    type Value = Option<ModelInfo>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a models.dev model object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut raw = RawModel::default();
+        while let Some(field) = map.next_key::<String>()? {
+            match field.as_str() {
+                "id" => raw.id = Some(map.next_value()?),
+                "name" => raw.name = Some(map.next_value()?),
+                "type" => raw.model_type = Some(map.next_value()?),
+                "family" => raw.family = Some(map.next_value()?),
+                "capabilities" => raw.capabilities = Some(map.next_value()?),
+                "tool_call" => raw.tool_call = Some(map.next_value()?),
+                "temperature" => raw.temperature = Some(map.next_value()?),
+                "attachment" => raw.attachment = Some(map.next_value()?),
+                "modalities" => raw.modalities = Some(map.next_value()?),
+                "reasoning" => raw.reasoning = Some(map.next_value()?),
+                "reasoning_options" => raw.reasoning_options = Some(map.next_value()?),
+                "reasoningOptions" => raw.reasoning_options_camel = Some(map.next_value()?),
+                "efforts" => raw.efforts = Some(map.next_value()?),
+                "variants" => raw.variants = Some(map.next_value()?),
+                "cost" => raw.cost = Some(map.next_value()?),
+                "limit" => raw.limit = Some(map.next_value()?),
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(to_model_info(self.provider, self.key, &raw))
+    }
+
+    // Non-object model entries are skipped, like `to_model_info`'s object
+    // check on a `Value`.
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
 }
 
 fn config_settings(provider: &Value, model: &Value) -> Value {
@@ -455,14 +923,14 @@ pub fn merge_models(mut models: Vec<ModelInfo>, extra: Vec<ModelInfo>) -> Vec<Mo
 }
 
 async fn fetch_live_models() -> anyhow::Result<Vec<ModelInfo>> {
-    let value = crate::http_client()
+    let body = crate::http_client()
         .get(MODELS_DEV_URL)
         .send()
         .await?
         .error_for_status()?
-        .json::<Value>()
+        .bytes()
         .await?;
-    Ok(parse_models_dev(&value))
+    Ok(parse_models_dev_bytes(&body)?)
 }
 
 /// Fetch the live catalog from models.dev, filtered to `opencode-go` and
@@ -528,6 +996,135 @@ mod tests {
             .iter()
             .find(|m| m.id == id)
             .unwrap_or_else(|| panic!("model {id} not found in {models:?}"))
+    }
+
+    #[test]
+    fn streaming_parse_matches_value_parse() {
+        let payloads = [
+            json!({
+                "opencode-go": {"models": {
+                    "go-full": {
+                        "id": "go-full",
+                        "name": "Go Full",
+                        "family": "go-family",
+                        "cost": {"input": 1, "output": 2},
+                        "limit": {"context": 128000, "output": 4096},
+                        "capabilities": {"tools": true, "temperature": false}
+                    },
+                    "go-min": {"id": "go-min", "name": "Go Min"}
+                }},
+                "openrouter": {"models": {
+                    "vendor/model-a": {
+                        "name": "Model A",
+                        "family": "family-a",
+                        "cost": {"input": 0.5, "output": 1.5},
+                        "limit": {"context": 200000},
+                        "tool_call": true,
+                        "temperature": true,
+                        "attachment": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "unknown_field": {"deep": [1, 2, {"x": true}]}
+                    },
+                    "vendor/model-b": {"id": "vendor/model-b"}
+                }},
+                "anthropic": {"models": {"claude-x": {"id": "claude-x", "name": "Claude X"}}}
+            }),
+            json!({
+                "opencode-go": {"models": {
+                    "muse-ember-1.1-free": {
+                        "id": "muse-ember-1.1-free",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh", "max"]}]
+                    },
+                    "toggle-only": {
+                        "id": "toggle-only",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "toggle"}]
+                    },
+                    "explicit": {
+                        "id": "explicit",
+                        "reasoning": true,
+                        "variants": [{"id": "custom", "settings": {"reasoning": {"effort": "high"}}}]
+                    }
+                }},
+                "openrouter": {"models": {
+                    "cfg-effort": {"id": "cfg-effort", "reasoning": {"supported": true, "effort": ["low", "high"]}},
+                    "no-reasoning-field": {"id": "no-reasoning-field"}
+                }}
+            }),
+            json!({
+                "opencode-go": {"models": [
+                    {"id": "arr-1", "name": "Array One"},
+                    {"name": "No id, no key"}
+                ]},
+                "openrouter": {"models": "nope"}
+            }),
+            json!({
+                "openrouter": {"models": {"a": null, "b": 42, "real-key": {"id": "", "name": "Real"}}}
+            }),
+            json!({"opencode-go": {"models": "nope"}}),
+            json!({"opencode-go": {}}),
+            json!({"opencode-go": {"models": []}}),
+            json!({}),
+            json!({"opencode-go": null, "openrouter": 42}),
+            json!({"unknown": {"models": {"x": {"id": "x"}}}}),
+            Value::Null,
+            json!([]),
+        ];
+        for payload in payloads {
+            let bytes = serde_json::to_vec(&payload).expect("serialize payload");
+            assert_eq!(
+                parse_models_dev_bytes(&bytes).expect("streaming parse"),
+                parse_models_dev(&payload),
+                "streaming/value parse mismatch for {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_parse_preserves_value_model_ordering() {
+        // Raw document order: openrouter before opencode-go, unsorted model
+        // keys. The Value parser emits supported-provider order with sorted
+        // map keys; the streaming parser must match.
+        let bytes = br#"{
+            "openrouter": {"models": {"zzz": {"id": "zzz"}, "aaa": {"id": "aaa"}}},
+            "opencode-go": {"models": {"m2": {"id": "m2"}, "m1": {"id": "m1"}}},
+            "unknown": {"models": {"x": {"id": "x"}}}
+        }"#;
+        let models = parse_models_dev_bytes(bytes).expect("streaming parse");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2", "aaa", "zzz"]);
+        let value: Value = serde_json::from_slice(bytes).expect("value parse");
+        assert_eq!(models, parse_models_dev(&value));
+    }
+
+    #[test]
+    fn models_body_keeps_sorted_value_key_order() {
+        let models = fallback_models();
+        let body = models_body(&models, "/tmp/catalog-test");
+        let parsed: Value = serde_json::from_str(&body).expect("body parses");
+        assert_eq!(parsed["location"]["directory"], "/tmp/catalog-test");
+        assert_eq!(parsed["data"].as_array().expect("data array").len(), models.len());
+        // Top-level keys and per-model keys are sorted because the body is
+        // built through `Value`; this is the historical wire byte order.
+        assert!(
+            body.starts_with("{\"data\":[{\"capabilities\":"),
+            "unexpected body prefix: {}",
+            &body[..40.min(body.len())]
+        );
+        assert_eq!(parsed["data"][0], serde_json::to_value(&models[0]).unwrap());
+    }
+
+    #[test]
+    #[ignore = "temporary r19-m11 real-payload parity probe"]
+    fn tmp_real_models_dev_payload_parity() {
+        let bytes = std::fs::read("/tmp/opencode/models-dev-r19m11.json").expect("fixture");
+        let value: Value = serde_json::from_slice(&bytes).expect("value parse");
+        let value_models = parse_models_dev(&value);
+        let streamed = parse_models_dev_bytes(&bytes).expect("streaming parse");
+        assert_eq!(streamed.len(), value_models.len());
+        assert_eq!(streamed, value_models);
+        eprintln!("real payload parity: {} models", streamed.len());
     }
 
     #[test]
@@ -898,6 +1495,17 @@ pub fn next_refresh_delay(attempt: u32, base_secs: u64) -> std::time::Duration {
     std::time::Duration::from_secs(scaled.min(REFRESH_FAILURE_CAP_SECS))
 }
 
+/// Pre-serialized `/api/model` response body:
+/// `{"data":[…],"location":{"directory":…}}`.
+///
+/// Goes through [`json!`] deliberately: conversion to [`Value`] sorts each
+/// model object's keys, and that sorted order is the historical wire byte
+/// order. A borrowed `#[derive(Serialize)]` struct would emit `ModelInfo`
+/// fields in declaration order instead and change the response bytes.
+fn models_body(models: &[ModelInfo], location_dir: &str) -> String {
+    serde_json::to_string(&json!({"location": {"directory": location_dir}, "data": models})).unwrap_or_default()
+}
+
 /// Refresh the live catalog forever, sleeping between attempts.
 ///
 /// Loops the one-shot spawn previously inlined in `main`: snapshot
@@ -943,11 +1551,11 @@ pub async fn refresh_loop(
             tokio::time::sleep(next_refresh_delay(0, REFRESH_FAILURE_BASE_SECS)).await;
             continue;
         }
-        let snapshot = registry.models_snapshot();
-        match tokio::time::timeout(REFRESH_TIMEOUT, refresh(&snapshot)).await {
+        let existing_len = registry.models.read().map(|g| g.len()).unwrap_or(0);
+        match tokio::time::timeout(REFRESH_TIMEOUT, refresh(&[])).await {
             // refresh() falls back to the 3-model curated set on fetch error;
             // never let that clobber a larger live/disk catalog.
-            Ok(models) if models.len() > 3 || snapshot.len() <= 3 => {
+            Ok(models) if models.len() > 3 || existing_len <= 3 => {
                 consecutive_failures = 0;
                 let cfg = crate::config::load(&directory).raw;
                 let extra = config_models(&cfg);
@@ -959,11 +1567,21 @@ pub async fn refresh_loop(
                 if !discovered.is_empty() {
                     tracing::debug!(models = discovered.len(), "refreshed config provider models");
                 }
-                let merged = registry.models_snapshot();
-                save_cached_models(&merged);
-                let body = serde_json::to_string(&json!({"location": {"directory": &location_dir}, "data": merged})).unwrap_or_default();
-                if let Ok(mut g) = cache.write() {
-                    *g = body;
+                // Serialize the disk cache and `/api/model` body from one
+                // read guard: no second full catalog clone per refresh.
+                // The `json!` wrapper keeps the exact wire bytes (its object
+                // keys, including each `ModelInfo`, serialize sorted).
+                let (cache_contents, body) = match registry.models.read() {
+                    Ok(g) => (serde_json::to_string(&*g).unwrap_or_default(), models_body(&g, &location_dir)),
+                    Err(_) => (String::new(), String::new()),
+                };
+                if !cache_contents.is_empty() {
+                    write_cached_contents(&cache_path(), &cache_contents);
+                }
+                if !body.is_empty() {
+                    if let Ok(mut g) = cache.write() {
+                        *g = body;
+                    }
                 }
             }
             Ok(_) => {
@@ -1075,6 +1693,10 @@ pub fn load_cached_from(path: &std::path::Path) -> Vec<ModelInfo> {
 }
 
 /// Save `models` to the disk cache at [`cache_path`] (see [`save_cached_to`]).
+///
+/// Refresh writes through [`write_cached_contents`] from a live registry
+/// guard instead; this remains the cache API for callers holding a slice.
+#[allow(dead_code)]
 pub fn save_cached_models(models: &[ModelInfo]) {
     save_cached_to(&cache_path(), models);
 }
@@ -1088,10 +1710,18 @@ static CACHE_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// never truncates an existing cache. Any error (unwritable directory,
 /// rename failure, …) is swallowed and the temp file removed — caching
 /// must never break catalog refresh.
+#[allow(dead_code)]
 pub fn save_cached_to(path: &std::path::Path, models: &[ModelInfo]) {
     let Ok(contents) = serde_json::to_string(models) else {
         return;
     };
+    write_cached_contents(path, &contents);
+}
+
+/// Write already-serialized cache `contents` to `path`, best-effort and
+/// atomically (temp file in the same directory, then rename). See
+/// [`save_cached_to`].
+fn write_cached_contents(path: &std::path::Path, contents: &str) {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         if std::fs::create_dir_all(parent).is_err() {

@@ -9,20 +9,22 @@
 # refreshed by docs/r10-cclass.md (C Yes/Partial/No post-shim runnability)
 # and docs/r11-structural.md (media Partial->Yes*, usage Partial*).
 # artifact/session-shell/voice moved to C-partial upstream-c after r16/r17
-# verified passes (1/1, 2/2, 1/1).
+# verified passes (1/1, 2/2, 1/1); remote-access joined upstream-c in r19
+# after the v15 trust-peer forwarder + native session tokens (3/3).
 #
 # Runner assignment (actual delegate FILES lists, not class alone):
 #   A files -> upstream-a        (18 A; upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
-#   C-partial six -> upstream-c  (artifact, session-shell, vcs,
-#                                 video-generate, voice, worktree)
+#   C-runner nine -> upstream-c  (artifact, codemode-api, job, remote-access,
+#                                 session-shell, vcs, video-generate, voice,
+#                                 worktree)
 #   other runnable C in upstream-b.sh FILES -> upstream-b
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; cors, integration-policy =
 #      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
-#   remaining C -> NOT-RUN       (30 files, structural reason per row)
+#   remaining C -> NOT-RUN       (29 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 70 for 69 files (39 unique runnable + 30 NOT-RUN).
+# runner mentions total 70 for 69 files (40 unique runnable + 29 NOT-RUN).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -98,7 +100,7 @@ ROWS=(
 	"pty-socket.test.ts|C|NOT-RUN|Direct runPtySocket handler with in-memory fake Socket + Queue (r10 No)"
 	"pty-transport.test.ts|B|upstream-b|Black-box PTY create/token HTTP + real WebSocket connect replay/resize (official B; r10 notes ServerProcess.start path vacuous)"
 	"push-routes.test.ts|A|upstream-a|Real HTTP fetch to ServerProcess.start; ECDH client-side key minting only"
-	"remote-access.test.ts|C|NOT-RUN|createRoutes; peer spoof via HttpServerRequest updateService; direct ServerAuth.issueSession (r10 No)"
+	"remote-access.test.ts|C|upstream-c|Shim createRoutes forwards remoteAddress/host via test-only headers; native HMAC session cookies + remote-access policy (r19 3/3)"
 	"request-site.test.ts|C|upstream-b|Test 1 black-box via startServer; test 2 direct RequestSite.rejected unit vacuous (r10 Partial)"
 	"request-tracing.test.ts|C|NOT-RUN|Custom Tracer.make span parentage assertions; direct withoutParentSpan (r10 No)"
 	"rpc-handler-errors.test.ts|C|NOT-RUN|createEmbeddedRoutes + SdkPlugins Plugin.define RPC registration (r10 No)"
@@ -140,9 +142,9 @@ usage() {
 	printf '  --check        verify embedded list matches upstream test dir if present\n'
 	printf '  -h, --help     this help (exit 0; delegate --help via --run-a/--run-b/--run-c exits 2 per delegate convention)\n'
 	printf 'env: UPSTREAM_DIR (default /tmp/opencode/upstream) for --check; delegate env inherited unchanged\n'
-	printf 'mapping: A -> upstream-a, B -> upstream-b, C-partial six (artifact, session-shell, vcs,\n'
-	printf '         video-generate, voice, worktree) -> upstream-c, other runnable C in upstream-b.sh\n'
-	printf '         FILES -> upstream-b, remaining C -> NOT-RUN structural\n'
+	printf 'mapping: A -> upstream-a, B -> upstream-b, C-runner nine (artifact, codemode-api, job,\n'
+	printf '         remote-access, session-shell, vcs, video-generate, voice, worktree) -> upstream-c,\n'
+	printf '         other runnable C in upstream-b.sh FILES -> upstream-b, remaining C -> NOT-RUN structural\n'
 	printf 'exit: 0 ok, 1 --check mismatch, 2 usage/setup; --run-* exit codes are the delegate'\''s (via exec)\n'
 }
 
@@ -217,7 +219,8 @@ print_table() {
 
 	printf 'official-full: upstream server tests (embedded list, no tests run)\n'
 	printf 'sources: docs/official-classification.md + docs/r10-cclass.md (+ r11-structural.md;\n'
-	printf '         artifact/session-shell/voice reclassified by r16/r17 upstream-c passes)\n'
+	printf '         artifact/session-shell/voice reclassified by r16/r17 upstream-c passes;\n'
+	printf '         remote-access added by r19 v15 trust-peer + native session parity)\n'
 	printf 'list: derived from /tmp/opencode/upstream/packages/server/test/*.test.ts at script-author time (%s embedded)\n' "$total"
 	printf '\n'
 	printf '## Counts\n'
@@ -233,8 +236,8 @@ print_table() {
 	printf 'Runner mentions: upstream-a %s files, upstream-b %s files, upstream-c %s files, NOT-RUN %s files.\n' \
 		"$n_arun" "$n_brun" "$n_crun" "$n_notrun"
 	printf 'Note: model.test.ts is in both upstream-a.sh and upstream-b.sh FILES (counted in both mentions);\n'
-	printf '      C-partial six artifact/session-shell/vcs/video-generate/voice/worktree -> upstream-c;\n'
-	printf '      remaining C -> NOT-RUN.\n'
+	printf '      C-runner nine artifact/codemode-api/job/remote-access/session-shell/vcs/\n'
+	printf '      video-generate/voice/worktree -> upstream-c; remaining C -> NOT-RUN.\n'
 	printf '\n'
 	printf '## Per-file classification (%s)\n' "$total"
 	printf '\n'

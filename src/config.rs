@@ -4085,6 +4085,281 @@ mod tests {
         assert!(normalize_config(&json!(["not", "an", "object"])).is_none());
     }
 
+    /// Round-19 managed policy layering. The crate is edition 2024 with
+    /// `unsafe_code = "forbid"`, so `std::env::set_var` cannot be called
+    /// in-process. The env-override cases run as an ignored child test with
+    /// its own environment (race-free, no production test seams).
+    const LAYERING_CHILD: &str = "config::tests::policy_layering_child";
+
+    struct LayeringDirs {
+        base: PathBuf,
+        system: PathBuf,
+        global: PathBuf,
+        project: PathBuf,
+    }
+
+    impl LayeringDirs {
+        fn new(tag: &str) -> Self {
+            let base = temp_skills_root(tag);
+            let system = base.join("system");
+            let global = base.join("global");
+            let project = base.join("project");
+            for dir in [&system, &global, &project] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            Self {
+                base,
+                system,
+                global,
+                project,
+            }
+        }
+
+        fn run_child(&self, case: &str) {
+            self.run_child_with_system(case, &self.system);
+        }
+
+        fn run_child_with_system(&self, case: &str, system: &Path) {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", LAYERING_CHILD, "--ignored", "--test-threads", "1"])
+                .env("OPENCODE_RUST_SYSTEM_CONFIG_DIR", system)
+                .env("OPENCODE_RUST_GLOBAL_CONFIG_DIR", &self.global)
+                .env("R19_LAYER_CASE", case)
+                .env("R19_LAYER_PROJECT", &self.project)
+                .output()
+                .expect("spawn policy layering child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "child {case} failed\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            assert!(
+                stdout.contains("1 passed"),
+                "child {case} did not run\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+    }
+
+    impl Drop for LayeringDirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    #[ignore = "spawned by policy/config layering tests with controlled config dirs"]
+    fn policy_layering_child() {
+        let Ok(case) = std::env::var("R19_LAYER_CASE") else {
+            return;
+        };
+        let project = std::env::var("R19_LAYER_PROJECT").expect("R19_LAYER_PROJECT");
+        let system = std::env::var("OPENCODE_RUST_SYSTEM_CONFIG_DIR").expect("system config dir");
+        let global = std::env::var("OPENCODE_RUST_GLOBAL_CONFIG_DIR").expect("global config dir");
+        let effect = |action: &str, resource: &str| crate::routes_misc::policy_match_effect(&project, action, resource);
+        let shaped = |entries: &[Value]| -> Vec<(String, String)> {
+            entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["type"].as_str().unwrap_or_default().to_string(),
+                        entry["path"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        };
+        match case.as_str() {
+            // Earliest-loaded document wins: system deny beats project allow.
+            "system_deny" => {
+                let docs = policy_documents(&project);
+                assert_eq!(docs.len(), 2, "docs: {docs:?}");
+                assert_eq!(docs[0]["policies"][0]["effect"], json!("deny"));
+                assert_eq!(docs[1]["policies"][0]["effect"], json!("allow"));
+                assert_eq!(effect("provider.use", "*").as_deref(), Some("deny"));
+            }
+            // Global deny beats project allow with the env-overridden dir.
+            "global_deny" => {
+                let docs = policy_documents(&project);
+                assert_eq!(docs.len(), 2, "docs: {docs:?}");
+                assert_eq!(docs[0]["policies"][0]["effect"], json!("deny"));
+                assert_eq!(docs[1]["policies"][0]["effect"], json!("allow"));
+                assert_eq!(effect("provider.use", "*").as_deref(), Some("deny"));
+            }
+            // A present system dir contributes its document and directory
+            // entry below the global dir, which sits below the project.
+            "config_documents_system_entry" => {
+                let entries = config_documents(&project);
+                assert_eq!(
+                    shaped(&entries),
+                    vec![
+                        (
+                            "document".to_string(),
+                            Path::new(&system).join("opencode.json").display().to_string(),
+                        ),
+                        ("directory".to_string(), system.clone()),
+                        (
+                            "document".to_string(),
+                            Path::new(&global).join("opencode.json").display().to_string(),
+                        ),
+                        ("directory".to_string(), global.clone()),
+                        (
+                            "document".to_string(),
+                            Path::new(&project).join("opencode.json").display().to_string(),
+                        ),
+                    ],
+                    "entries: {entries:?}"
+                );
+                assert_eq!(entries[0]["info"]["shell"], json!("system-shell"));
+                assert_eq!(entries[2]["info"]["shell"], json!("global-shell"));
+                assert_eq!(entries[4]["info"]["shell"], json!("project-shell"));
+            }
+            // An absent system dir emits neither a document nor a directory.
+            "config_documents_absent_system" => {
+                assert_eq!(system_config_dir(), Some(PathBuf::from(&system)));
+                let entries = config_documents(&project);
+                let system_doc = Path::new(&system).join("opencode.json").display().to_string();
+                assert!(
+                    entries.iter().all(|entry| entry["path"] != json!(system_doc)),
+                    "entries: {entries:?}"
+                );
+                assert_eq!(
+                    shaped(&entries),
+                    vec![
+                        (
+                            "document".to_string(),
+                            Path::new(&global).join("opencode.json").display().to_string(),
+                        ),
+                        ("directory".to_string(), global.clone()),
+                        (
+                            "document".to_string(),
+                            Path::new(&project).join("opencode.json").display().to_string(),
+                        ),
+                    ],
+                    "entries: {entries:?}"
+                );
+                assert_eq!(entries[0]["info"]["shell"], json!("global-shell"));
+            }
+            other => panic!("unknown layering case: {other}"),
+        }
+    }
+
+    #[test]
+    fn policy_system_directory_deny_beats_project_allow() {
+        let dirs = LayeringDirs::new("policy-system-deny");
+        write_at(
+            &dirs.system.join("opencode.json"),
+            r#"{"policies":[{"action":"provider.use","resource":"*","effect":"deny"}]}"#,
+        );
+        write_at(
+            &dirs.project.join("opencode.json"),
+            r#"{"policies":[{"action":"provider.use","resource":"*","effect":"allow"}]}"#,
+        );
+        dirs.run_child("system_deny");
+    }
+
+    #[test]
+    fn policy_global_directory_deny_beats_project_allow() {
+        let dirs = LayeringDirs::new("policy-global-deny");
+        write_at(
+            &dirs.global.join("opencode.json"),
+            r#"{"policies":[{"action":"provider.use","resource":"*","effect":"deny"}]}"#,
+        );
+        write_at(
+            &dirs.project.join("opencode.json"),
+            r#"{"policies":[{"action":"provider.use","resource":"*","effect":"allow"}]}"#,
+        );
+        dirs.run_child("global_deny");
+    }
+
+    #[test]
+    fn config_documents_includes_present_system_directory() {
+        let dirs = LayeringDirs::new("cfgdocs-system-present");
+        write_at(&dirs.system.join("opencode.json"), r#"{"shell":"system-shell"}"#);
+        write_at(&dirs.global.join("opencode.json"), r#"{"shell":"global-shell"}"#);
+        write_at(&dirs.project.join("opencode.json"), r#"{"shell":"project-shell"}"#);
+        dirs.run_child("config_documents_system_entry");
+    }
+
+    #[test]
+    fn config_documents_absent_system_directory_adds_nothing() {
+        let dirs = LayeringDirs::new("cfgdocs-system-absent");
+        write_at(&dirs.global.join("opencode.json"), r#"{"shell":"global-shell"}"#);
+        write_at(&dirs.project.join("opencode.json"), r#"{"shell":"project-shell"}"#);
+        dirs.run_child_with_system("config_documents_absent_system", &dirs.base.join("missing-system"));
+    }
+
+    fn policy_effect_in_project(tag: &str, config: &str, action: &str, resource: &str) -> Option<String> {
+        let project = temp_skills_root(tag);
+        write_at(&project.join("opencode.json"), config);
+        let effect = crate::routes_misc::policy_match_effect(&project.display().to_string(), action, resource);
+        let _ = std::fs::remove_dir_all(&project);
+        effect
+    }
+
+    #[test]
+    fn policy_project_document_last_rule_wins_allow_then_deny() {
+        let effect = policy_effect_in_project(
+            "policy-last-deny",
+            r#"{"policies":[
+                {"action":"round19.project.last-rule","resource":"*","effect":"allow"},
+                {"action":"round19.project.last-rule","resource":"*","effect":"deny"}
+            ]}"#,
+            "round19.project.last-rule",
+            "*",
+        );
+        assert_eq!(effect.as_deref(), Some("deny"));
+    }
+
+    #[test]
+    fn policy_project_document_last_rule_wins_deny_then_allow() {
+        let effect = policy_effect_in_project(
+            "policy-last-allow",
+            r#"{"policies":[
+                {"action":"round19.project.last-rule","resource":"*","effect":"deny"},
+                {"action":"round19.project.last-rule","resource":"*","effect":"allow"}
+            ]}"#,
+            "round19.project.last-rule",
+            "*",
+        );
+        assert_eq!(effect.as_deref(), Some("allow"));
+    }
+
+    #[test]
+    fn policy_legacy_experimental_policies_are_honored() {
+        let effect = policy_effect_in_project(
+            "policy-legacy-only",
+            r#"{"experimental":{"policies":[{"action":"round19.legacy.only","resource":"*","effect":"deny"}]}}"#,
+            "round19.legacy.only",
+            "*",
+        );
+        assert_eq!(effect.as_deref(), Some("deny"));
+    }
+
+    #[test]
+    fn policy_native_policies_follow_legacy_within_document() {
+        let effect = policy_effect_in_project(
+            "policy-legacy-then-native-deny",
+            r#"{
+                "experimental":{"policies":[{"action":"round19.legacy.order","resource":"*","effect":"allow"}]},
+                "policies":[{"action":"round19.legacy.order","resource":"*","effect":"deny"}]
+            }"#,
+            "round19.legacy.order",
+            "*",
+        );
+        assert_eq!(effect.as_deref(), Some("deny"));
+    }
+
+    #[test]
+    fn policy_native_allow_overrides_legacy_deny_within_document() {
+        let effect = policy_effect_in_project(
+            "policy-legacy-then-native-allow",
+            r#"{
+                "experimental":{"policies":[{"action":"round19.legacy.order","resource":"*","effect":"deny"}]},
+                "policies":[{"action":"round19.legacy.order","resource":"*","effect":"allow"}]
+            }"#,
+            "round19.legacy.order",
+            "*",
+        );
+        assert_eq!(effect.as_deref(), Some("allow"));
+    }
+
     fn flag_doc(experimental: Value) -> Value {
         json!({"type": "document", "path": "/x/opencode.json", "info": {"experimental": experimental}})
     }

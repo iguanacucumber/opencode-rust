@@ -402,7 +402,9 @@ fn recorded_file_ops(m: &Value) -> Vec<(&str, String, &Value)> {
         if !matches!(name, "write" | "edit") {
             continue;
         }
-        let Some(input) = part.get("input") else { continue };
+        let Some(input) = part.pointer("/state/input").filter(|v| v.is_object()).or_else(|| part.get("input")) else {
+            continue;
+        };
         let Some(file) = input
             .get("filePath")
             .or_else(|| input.get("path"))
@@ -2156,22 +2158,90 @@ impl Engine {
                     }
                 }
                 "assistant" => {
-                    let text = m.pointer("/content/0/text").and_then(|v| v.as_str()).unwrap_or("");
-                    let mut cm = ChatMessage::text("assistant", text.to_string());
+                    let mut texts: Vec<String> = Vec::new();
+                    let mut calls: Vec<Value> = Vec::new();
+                    let mut results: Vec<(String, String, String)> = Vec::new();
                     if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
-                        let calls: Vec<Value> = parts
-                            .iter()
-                            .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("tool"))
-                            .map(|p| {
-                                serde_json::json!({"id": p.get("id"), "type":"function",
-                                "function":{"name": p.get("name"), "arguments": p.get("input").map(|i| i.to_string()).unwrap_or_default()}})
-                            })
-                            .collect();
-                        if !calls.is_empty() {
-                            cm.tool_calls = Some(Value::Array(calls));
+                        for part in parts {
+                            match part.get("type").and_then(|t| t.as_str()) {
+                                Some("text") => {
+                                    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                                        if !text.is_empty() {
+                                            texts.push(text.to_string());
+                                        }
+                                    }
+                                }
+                                Some("tool") => {
+                                    let id = part.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let name = part.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let input = part
+                                        .pointer("/state/input")
+                                        .filter(|v| v.is_object())
+                                        .or_else(|| part.get("input"))
+                                        .cloned()
+                                        .unwrap_or_else(|| serde_json::json!({}));
+                                    let arguments = match &input {
+                                        Value::String(raw) => raw.clone(),
+                                        other => other.to_string(),
+                                    };
+                                    calls.push(serde_json::json!({
+                                        "id": id,
+                                        "type": "function",
+                                        "function": {"name": name, "arguments": arguments},
+                                    }));
+                                    let status = part
+                                        .pointer("/state/status")
+                                        .or_else(|| part.get("status"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let result = match status {
+                                        "completed" | "succeeded" | "success" | "done" | "finished" => {
+                                            let content = part
+                                                .pointer("/state/content")
+                                                .and_then(|v| v.as_array())
+                                                .map(|items| {
+                                                    items
+                                                        .iter()
+                                                        .filter_map(|item| {
+                                                            item.get("text")
+                                                                .and_then(|v| v.as_str())
+                                                                .or_else(|| item.get("uri").and_then(|v| v.as_str()))
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                        .join("\n")
+                                                })
+                                                .unwrap_or_default();
+                                            Some(content)
+                                        }
+                                        "error" | "failed" | "errored" => Some(
+                                            part.pointer("/state/error/message")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("Tool execution failed")
+                                                .to_string(),
+                                        ),
+                                        _ => None,
+                                    };
+                                    if let Some(result) = result {
+                                        results.push((id, name, result));
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
-                    out.push(cm);
+                    let mut cm = ChatMessage::text("assistant", texts.join("\n"));
+                    if !calls.is_empty() {
+                        cm.tool_calls = Some(Value::Array(calls));
+                    }
+                    if !texts.is_empty() || cm.tool_calls.is_some() {
+                        out.push(cm);
+                    }
+                    for (id, name, text) in results {
+                        let mut tm = ChatMessage::text("tool", text);
+                        tm.tool_call_id = Some(id);
+                        tm.name = Some(name);
+                        out.push(tm);
+                    }
                 }
                 "tool" => {
                     let text = m.pointer("/content/0/text").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -2307,6 +2377,7 @@ impl Engine {
         let max_steps = max_steps_from_env();
         let system = system_prompt(&self.directory);
         let mut last_assistant = Value::Null;
+        let mut length_streak: usize = 0;
 
         for step in 0..max_steps {
             if self.cancelled.lock().unwrap().contains(session_id) {
@@ -2316,6 +2387,8 @@ impl Engine {
             if !system.is_empty() {
                 msgs.insert(0, ChatMessage::text("system", system.clone()));
             }
+            let started = now_ms();
+            let assistant_id = gen_id("msg");
             let mut stream = match provider.stream_chat(&model, &msgs, &tool_defs, session_id, trace_headers).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -2328,17 +2401,36 @@ impl Engine {
             let mut reasoning_out = String::new();
             let mut calls: HashMap<usize, (String, String, String)> = HashMap::new(); // idx -> (id,name,args)
             let mut usage = Value::Null;
+            let mut finish_raw: Option<String> = None;
+            let mut block_order: Vec<&'static str> = Vec::new();
+            let mut first_token_at: Option<i64> = None;
             let mut stream_err: Option<anyhow::Error> = None;
+            let mut interrupted = false;
             while let Some(ev) = stream.next().await {
+                if self.cancelled.lock().unwrap().contains(session_id) {
+                    interrupted = true;
+                    break;
+                }
                 match ev {
                     Ok(StreamEvent::TextDelta(t)) => {
+                        if !block_order.contains(&"text") {
+                            block_order.push("text");
+                        }
+                        first_token_at.get_or_insert_with(now_ms);
                         text_out.push_str(&t);
-                        self.bus
-                            .session_event("session.text.delta", session_id, serde_json::json!({"delta": t}));
-                        self.record_event(session_id, "session.text.delta", &serde_json::json!({"delta": t}));
+                        let data = serde_json::json!({"assistantMessageID": assistant_id, "ordinal": 0, "delta": t});
+                        self.bus.session_event("session.text.delta", session_id, data.clone());
+                        self.record_event(session_id, "session.text.delta", &data);
                     }
                     Ok(StreamEvent::ReasoningDelta(t)) => {
+                        if !block_order.contains(&"reasoning") {
+                            block_order.push("reasoning");
+                        }
+                        first_token_at.get_or_insert_with(now_ms);
                         reasoning_out.push_str(&t);
+                        let data = serde_json::json!({"assistantMessageID": assistant_id, "ordinal": 0, "delta": t});
+                        self.bus.session_event("session.reasoning.delta", session_id, data.clone());
+                        self.record_event(session_id, "session.reasoning.delta", &data);
                     }
                     Ok(StreamEvent::ToolCallDelta {
                         index,
@@ -2346,91 +2438,606 @@ impl Engine {
                         name,
                         args_delta,
                     }) => {
-                        let e = calls.entry(index).or_insert_with(|| (String::new(), String::new(), String::new()));
-                        if let Some(i) = id {
-                            e.0 = i;
+                        if !block_order.contains(&"tool") {
+                            block_order.push("tool");
                         }
-                        if let Some(n) = name {
-                            e.1 = n;
-                        }
-                        e.2.push_str(&args_delta);
+                        first_token_at.get_or_insert_with(now_ms);
+                        merge_tool_call_delta(&mut calls, index, id, name, &args_delta);
                     }
                     Ok(StreamEvent::Usage(u)) => usage = u,
-                    Ok(StreamEvent::Done { .. }) => {}
+                    Ok(StreamEvent::Done { finish_reason }) => {
+                        if let Some(reason) = finish_reason {
+                            finish_raw = Some(reason);
+                        }
+                    }
                     Err(e) => {
                         stream_err = Some(e);
                         break;
                     }
                 }
             }
+            let streamed_at = now_ms();
+
+            if interrupted || self.cancelled.lock().unwrap().contains(session_id) {
+                let mut tool_parts = Vec::new();
+                for call in ordered_tool_calls(&mut calls) {
+                    tool_parts.push(tool_error_part(
+                        &call.id,
+                        &call.name,
+                        serde_json::json!({}),
+                        "aborted",
+                        "Tool execution interrupted",
+                        started,
+                        now_ms(),
+                        false,
+                    ));
+                }
+                let content = assistant_content(&block_order, &reasoning_out, &text_out, tool_parts);
+                let assistant = assistant_message(
+                    &assistant_id,
+                    session_id,
+                    &agent,
+                    &pid,
+                    &mid,
+                    "error",
+                    finish_raw.as_deref(),
+                    content,
+                    &usage,
+                    started,
+                    first_token_at,
+                    Some((streamed_at, now_ms())),
+                    Some(serde_json::json!({"type": "aborted", "message": "Step interrupted"})),
+                );
+                self.push_message(session_id, assistant.clone());
+                return Ok(assistant);
+            }
+
             if let Some(e) = stream_err {
                 let e = e.context(format!("provider stream failed at step {} for session {session_id}", step + 1));
-                self.push_provider_error(session_id, &agent, &pid, &mid, &e);
-                return Err(e);
+                let text = format!("{e:#}");
+                // A provider-side argument validation error means the args
+                // were cut off (e.g. finish=length with truncated JSON): the
+                // stream still settles so the continuation logic below can
+                // persist the incomplete tool part and continue. Fall
+                // through with finish_raw="length" instead of aborting the
+                // turn; other transport errors return Err as before.
+                let cut_off_by_length =
+                    text.contains("arguments are not valid JSON") && finish_raw.as_deref() == Some("length") && !calls.is_empty();
+                if !cut_off_by_length {
+                    let mut tool_parts = Vec::new();
+                    for call in ordered_tool_calls(&mut calls) {
+                        tool_parts.push(tool_error_part(
+                            &call.id,
+                            &call.name,
+                            serde_json::json!({}),
+                            "aborted",
+                            "Tool execution interrupted",
+                            started,
+                            now_ms(),
+                            false,
+                        ));
+                    }
+                    let content = assistant_content(&block_order, &reasoning_out, &text_out, tool_parts);
+                    let assistant = assistant_message(
+                        &assistant_id,
+                        session_id,
+                        &agent,
+                        &pid,
+                        &mid,
+                        "error",
+                        finish_raw.as_deref(),
+                        content,
+                        &usage,
+                        started,
+                        first_token_at,
+                        Some((streamed_at, now_ms())),
+                        Some(serde_json::json!({"type": "provider.transport", "message": text})),
+                    );
+                    self.push_message(session_id, assistant.clone());
+                    self.bus.session_event("session.execution.failed", session_id, assistant.clone());
+                    self.record_event(session_id, "session.execution.failed", &assistant);
+                    return Err(e);
+                }
+                // Cut off by length: fall through. Canonical finish resolves
+                // to "length" and the length branch below settles the
+                // truncated calls as tool.input-incomplete errors plus a
+                // synthetic continuation.
             }
 
-            let mut content: Vec<Value> = Vec::new();
-            if !reasoning_out.is_empty() {
-                content.push(serde_json::json!({"type":"reasoning","text":reasoning_out}));
-            }
-            if !text_out.is_empty() {
-                content.push(serde_json::json!({"type":"text","text":text_out}));
-            }
-            let mut ordered: Vec<_> = calls.into_iter().collect();
-            ordered.sort_by_key(|(i, _)| *i);
-            // (id, name, args, parse_error) — malformed args are surfaced to the
+            // (id, name, input, parse_error) — malformed args are surfaced to the
             // model as a tool error, never executed as empty-object arguments.
-            let mut call_list: Vec<(String, String, Value, Option<String>)> = Vec::new();
-            for (_, (cid, name, args)) in ordered {
-                let (aval, perr) = match serde_json::from_str::<Value>(&args) {
-                    Ok(v) => (v, None),
-                    Err(e) => (serde_json::json!({}), Some(format!("invalid tool arguments: {e}: {args}"))),
+            let mut call_list: Vec<ParsedToolCall> = Vec::new();
+            for call in ordered_tool_calls(&mut calls) {
+                let (input, parse_error) = match serde_json::from_str::<Value>(&call.args) {
+                    Ok(Value::Object(map)) => (Value::Object(map), None),
+                    Ok(other) => (
+                        other,
+                        Some(format!(
+                            "The tool input must be a JSON object, so the call was not executed: {}",
+                            call.args
+                        )),
+                    ),
+                    Err(e) => (
+                        serde_json::json!({}),
+                        Some(format!(
+                            "The tool input could not be parsed as JSON, so the call was not executed. Reissue the call with valid JSON arguments ({e}): {}",
+                            call.args
+                        )),
+                    ),
                 };
-                let id = if cid.is_empty() { gen_id("call") } else { cid };
-                call_list.push((id, name, aval, perr));
-            }
-            for (cid, name, aval, _) in &call_list {
-                content.push(serde_json::json!({"type":"tool","id":cid,"name":name,"input":aval,"state":{"status":"pending"}}));
+                call_list.push(ParsedToolCall {
+                    id: call.id,
+                    name: call.name,
+                    input,
+                    parse_error,
+                });
             }
 
-            let assistant = serde_json::json!({
-                "id": gen_id("msg"), "sessionID": session_id, "role": "assistant",
-                "type": "assistant",
-                "finish": if call_list.is_empty() { "stop" } else { "tool-calls" },
-                "agent": agent, "model": {"id": mid, "providerID": pid},
-                "content": content, "cost": 0,
-                "tokens": {"input": usage.get("prompt_tokens").cloned().unwrap_or(serde_json::json!(0)),
-                           "output": usage.get("completion_tokens").cloned().unwrap_or(serde_json::json!(0))},
-                "time": {"created": now_ms(), "completed": now_ms()}
-            });
+            let finish = canonical_finish_reason(finish_raw.as_deref(), !call_list.is_empty());
+            let provider_error = if finish == "content-filter" {
+                Some(serde_json::json!({
+                    "type": "provider.content-filter",
+                    "message": "Provider blocked the response",
+                }))
+            } else if finish == "unknown" {
+                Some(serde_json::json!({
+                    "type": "provider.invalid-output",
+                    "message": "The provider response ended with an unknown finish reason.",
+                }))
+            } else {
+                None
+            };
+
+            // Only a completed turn may execute local tools. Truncated or filtered
+            // responses settle their calls as failures, matching upstream.
+            let execute_tools = finish == "stop" || finish == "tool-calls";
+            let mut tool_parts: Vec<Value> = Vec::new();
+            let mut successful_calls: Vec<(String, String, Value, String)> = Vec::new();
+            let mut failed_calls: Vec<(String, String, Value, Value)> = Vec::new();
+            let mut cancelled_during_tools = false;
+            for call in &call_list {
+                let input = if call.input.is_object() {
+                    call.input.clone()
+                } else {
+                    serde_json::json!({})
+                };
+                let part = if finish == "length" {
+                    tool_error_part(
+                        &call.id,
+                        &call.name,
+                        input,
+                        "tool.input-incomplete",
+                        LENGTH_TOOL_CONTINUATION,
+                        started,
+                        now_ms(),
+                        false,
+                    )
+                } else if let Some(error) = &provider_error {
+                    tool_error_part(
+                        &call.id,
+                        &call.name,
+                        input,
+                        error["type"].as_str().unwrap_or("error"),
+                        error["message"].as_str().unwrap_or("Provider failed"),
+                        started,
+                        now_ms(),
+                        false,
+                    )
+                } else if !execute_tools {
+                    tool_error_part(
+                        &call.id,
+                        &call.name,
+                        input,
+                        "aborted",
+                        "Tool execution interrupted",
+                        started,
+                        now_ms(),
+                        false,
+                    )
+                } else if let Some(parse_error) = &call.parse_error {
+                    tool_error_part(
+                        &call.id,
+                        &call.name,
+                        serde_json::json!({}),
+                        "tool.input-json",
+                        parse_error,
+                        started,
+                        now_ms(),
+                        false,
+                    )
+                } else if call.name.is_empty() {
+                    tool_error_part(
+                        &call.id,
+                        "",
+                        input,
+                        "tool.input-json",
+                        "The tool call is missing a tool name, so it was not executed.",
+                        started,
+                        now_ms(),
+                        false,
+                    )
+                } else if cancelled_during_tools || self.cancelled.lock().unwrap().contains(session_id) {
+                    cancelled_during_tools = true;
+                    tool_error_part(
+                        &call.id,
+                        &call.name,
+                        input,
+                        "aborted",
+                        "Tool execution interrupted",
+                        started,
+                        now_ms(),
+                        false,
+                    )
+                } else {
+                    let result = tools::execute(&call.name, &call.input, &cwd);
+                    successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), result.clone()));
+                    completed_tool_part(&call.id, &call.name, input, &result, started, now_ms())
+                };
+                if part["state"]["status"].as_str() == Some("error") {
+                    let error = part["state"]["error"].clone();
+                    failed_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), error));
+                }
+                tool_parts.push(part);
+            }
+
+            let mut assistant_error = provider_error;
+            if cancelled_during_tools {
+                assistant_error = Some(serde_json::json!({"type": "aborted", "message": "Step interrupted"}));
+            }
+            let content = assistant_content(&block_order, &reasoning_out, &text_out, tool_parts);
+            let assistant = assistant_message(
+                &assistant_id,
+                session_id,
+                &agent,
+                &pid,
+                &mid,
+                &finish,
+                finish_raw.as_deref(),
+                content,
+                &usage,
+                started,
+                first_token_at,
+                Some((streamed_at, now_ms())),
+                assistant_error,
+            );
             self.push_message(session_id, assistant.clone());
-            last_assistant = assistant;
+            last_assistant = assistant.clone();
 
+            for (cid, name, _input, result) in &successful_calls {
+                let data = serde_json::json!({
+                    "assistantMessageID": assistant_id,
+                    "id": cid,
+                    "name": name,
+                    "content": [{"type": "text", "text": result}],
+                    "executed": false,
+                });
+                self.bus.session_event("session.tool.success", session_id, data.clone());
+                self.record_event(session_id, "session.tool.success", &data);
+            }
+            for (cid, name, _input, error) in &failed_calls {
+                let data = serde_json::json!({
+                    "assistantMessageID": assistant_id,
+                    "id": cid,
+                    "name": name,
+                    "error": error,
+                    "executed": false,
+                });
+                self.bus.session_event("session.tool.failed", session_id, data.clone());
+                self.record_event(session_id, "session.tool.failed", &data);
+            }
+
+            if finish == "content-filter" {
+                return Err(anyhow::anyhow!("Provider blocked the response"));
+            }
+            if finish == "unknown" {
+                return Err(anyhow::anyhow!("The provider response ended with an unknown finish reason."));
+            }
+            if cancelled_during_tools {
+                return Ok(assistant);
+            }
+            if finish == "length" {
+                length_streak += 1;
+                if length_streak >= 3 {
+                    return Err(anyhow::anyhow!(
+                        "Response still truncated after two output token limit continuations"
+                    ));
+                }
+                if step + 1 < max_steps {
+                    self.add_synthetic(session_id, LENGTH_CONTINUATION.to_string())?;
+                    continue;
+                }
+                break;
+            }
+            length_streak = 0;
             if call_list.is_empty() {
                 break;
             }
-            for (cid, name, aval, perr) in &call_list {
-                let result = match perr {
-                    Some(e) => format!("Error: {e}"),
-                    None => tools::execute(name, aval, &cwd),
-                };
-                let tool_msg = serde_json::json!({
-                    "id": gen_id("msg"), "sessionID": session_id, "role": "tool",
-                    "content": [{"type":"tool-result","id":cid,"name":name,"text":result,"input":aval}],
-                    "time": {"created": now_ms()}
-                });
-                self.push_message(session_id, tool_msg);
-                self.bus
-                    .session_event("session.tool.success", session_id, serde_json::json!({"tool": name, "callID": cid}));
-                self.record_event(
-                    session_id,
-                    "session.tool.success",
-                    &serde_json::json!({"tool": name, "callID": cid}),
-                );
+            if !execute_tools {
+                break;
             }
         }
         Ok(last_assistant)
     }
+}
+
+/// Upstream synthetic prompt for a response cut by the output token limit.
+const LENGTH_CONTINUATION: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
+
+/// Call-side continuation text persisted on a tool part cut off by `length`.
+const LENGTH_TOOL_CONTINUATION: &str = "The tool call was not executed because the output token limit (stop reason: length) was reached before you could complete the arguments. Break large payloads into smaller tool calls and reissue the call with complete arguments.";
+
+struct AccumulatedToolCall {
+    id: String,
+    name: String,
+    args: String,
+}
+
+struct ParsedToolCall {
+    id: String,
+    name: String,
+    input: Value,
+    parse_error: Option<String>,
+}
+
+/// Merge one indexed OpenAI tool-call delta into the accumulator. IDs and
+/// names may be repeated by providers; a later cumulative value wins, and a
+/// genuine fragment is appended so split names still assemble.
+fn merge_tool_call_delta(
+    calls: &mut HashMap<usize, (String, String, String)>,
+    index: usize,
+    id: Option<String>,
+    name: Option<String>,
+    args_delta: &str,
+) {
+    let entry = calls.entry(index).or_insert_with(|| (String::new(), String::new(), String::new()));
+    if let Some(id) = id.filter(|value| !value.is_empty()) {
+        if entry.0.is_empty() || id.starts_with(&entry.0) {
+            entry.0 = id;
+        } else if !entry.0.ends_with(&id) {
+            entry.0.push_str(&id);
+        }
+    }
+    if let Some(name) = name.filter(|value| !value.is_empty()) {
+        if entry.1.is_empty() || name.starts_with(&entry.1) {
+            entry.1 = name;
+        } else if !entry.1.ends_with(&name) {
+            entry.1.push_str(&name);
+        }
+    }
+    entry.2.push_str(args_delta);
+}
+
+fn ordered_tool_calls(calls: &mut HashMap<usize, (String, String, String)>) -> Vec<AccumulatedToolCall> {
+    let mut ordered: Vec<_> = std::mem::take(calls).into_iter().collect();
+    ordered.sort_by_key(|(index, _)| *index);
+    ordered
+        .into_iter()
+        .map(|(_, (id, name, args))| AccumulatedToolCall {
+            id: if id.is_empty() { gen_id("call") } else { id },
+            name,
+            args,
+        })
+        .collect()
+}
+
+/// Upstream `FinishReason`: provider spellings collapse to the canonical
+/// `stop` / `length` / `tool-calls` / `content-filter` / `error` / `unknown`.
+fn canonical_finish_reason(raw: Option<&str>, has_tool_calls: bool) -> String {
+    let canonical = match raw.map(str::to_ascii_lowercase).as_deref() {
+        Some("stop" | "end") => {
+            if has_tool_calls {
+                "tool-calls"
+            } else {
+                "stop"
+            }
+        }
+        Some("length" | "max_tokens" | "model_context_window_exceeded") => "length",
+        Some("tool_calls" | "tool-calls" | "function_call") => "tool-calls",
+        Some("content_filter" | "content-filter" | "sensitive") => "content-filter",
+        Some("error" | "network_error") => "error",
+        Some(_) => "unknown",
+        None => {
+            if has_tool_calls {
+                "tool-calls"
+            } else {
+                "stop"
+            }
+        }
+    };
+    canonical.to_string()
+}
+
+/// Normalize a provider usage payload to upstream `TokenUsage.Info`.
+///
+/// OpenAI chat reports inclusive `prompt_tokens` / `completion_tokens` with
+/// cached-input and reasoning subsets; Anthropic reports non-cached
+/// `input_tokens` plus explicit cache fields. Both end up as non-cached
+/// input, visible output, reasoning, and cache read/write counts.
+fn token_usage_from_provider(usage: &Value) -> Value {
+    let zero = || serde_json::json!(0);
+    if !usage.is_object() {
+        return serde_json::json!({
+            "input": zero(), "output": zero(), "reasoning": zero(),
+            "cache": {"read": zero(), "write": zero()}
+        });
+    }
+    let uint = |value: &Value| -> Option<u64> {
+        value
+            .as_u64()
+            .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
+            .or_else(|| value.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64))
+    };
+    let field = |keys: &[&str]| -> Option<u64> { keys.iter().find_map(|key| usage.get(*key).and_then(uint)) };
+    let nested = |path: &[&str]| -> Option<u64> {
+        let mut value = usage;
+        for key in path {
+            value = value.get(*key)?;
+        }
+        uint(value)
+    };
+    if usage.get("cache").is_some_and(Value::is_object) {
+        return serde_json::json!({
+            "input": field(&["input"]).unwrap_or(0),
+            "output": field(&["output"]).unwrap_or(0),
+            "reasoning": field(&["reasoning"]).unwrap_or(0),
+            "cache": {
+                "read": usage.pointer("/cache/read").and_then(uint).unwrap_or(0),
+                "write": usage.pointer("/cache/write").and_then(uint).unwrap_or(0),
+            }
+        });
+    }
+    let prompt = field(&["prompt_tokens", "input_tokens", "inputTokens"]);
+    let completion = field(&["completion_tokens", "output_tokens", "outputTokens"]);
+    let cache_read = nested(&["prompt_tokens_details", "cached_tokens"])
+        .or_else(|| nested(&["input_tokens_details", "cached_tokens"]))
+        .or_else(|| {
+            field(&[
+                "prompt_cache_hit_tokens",
+                "cached_tokens",
+                "cache_read_input_tokens",
+                "cacheReadInputTokens",
+            ])
+        })
+        .unwrap_or(0);
+    let cache_write = nested(&["prompt_tokens_details", "cache_write_tokens"])
+        .or_else(|| {
+            field(&[
+                "cache_created_input_tokens",
+                "cache_creation_input_tokens",
+                "cache_write_input_tokens",
+                "cacheWriteInputTokens",
+            ])
+        })
+        .unwrap_or(0);
+    let reasoning = nested(&["completion_tokens_details", "reasoning_tokens"])
+        .or_else(|| nested(&["output_tokens_details", "thinking_tokens"]))
+        .or_else(|| field(&["reasoning_tokens", "reasoningTokens", "thinking_tokens"]))
+        .unwrap_or(0);
+    let explicit_non_cached = field(&["nonCachedInputTokens", "non_cached_input_tokens"]);
+    let inclusive_prompt =
+        usage.get("prompt_tokens").is_some() || usage.get("promptTokens").is_some() || usage.get("inputTokens").is_some();
+    let input = explicit_non_cached.unwrap_or_else(|| {
+        let prompt = prompt.unwrap_or(0);
+        if inclusive_prompt {
+            prompt.saturating_sub(cache_read).saturating_sub(cache_write)
+        } else {
+            // Anthropic-style `input_tokens` is already the non-cached count.
+            prompt
+        }
+    });
+    let total = field(&["total_tokens", "totalTokens"]);
+    let output = match (completion, total) {
+        (Some(completion), Some(total))
+            if reasoning > 0 && total == prompt.unwrap_or(0).saturating_add(completion).saturating_add(reasoning) =>
+        {
+            // Reasoning is counted beside `completion_tokens`; visible output is unchanged.
+            completion
+        }
+        (Some(completion), _) => completion.saturating_sub(reasoning),
+        (None, _) => 0,
+    };
+    serde_json::json!({
+        "input": input,
+        "output": output,
+        "reasoning": reasoning,
+        "cache": {"read": cache_read, "write": cache_write},
+    })
+}
+
+fn assistant_content(block_order: &[&str], reasoning: &str, text: &str, mut tool_parts: Vec<Value>) -> Vec<Value> {
+    let mut content = Vec::new();
+    let mut reasoning_part = (!reasoning.is_empty()).then(|| serde_json::json!({"type": "reasoning", "text": reasoning}));
+    let mut text_part = (!text.is_empty()).then(|| serde_json::json!({"type": "text", "text": text}));
+    for block in block_order {
+        match *block {
+            "reasoning" => content.extend(reasoning_part.take()),
+            "text" => content.extend(text_part.take()),
+            "tool" => content.append(&mut tool_parts),
+            _ => {}
+        }
+    }
+    // Deltas always register their block; these guards only cover malformed
+    // streams whose first event was dropped by a provider adapter.
+    content.extend(reasoning_part);
+    content.extend(text_part);
+    content.append(&mut tool_parts);
+    content
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assistant_message(
+    id: &str,
+    session_id: &str,
+    agent: &str,
+    provider_id: &str,
+    model_id: &str,
+    finish: &str,
+    raw_finish: Option<&str>,
+    content: Vec<Value>,
+    usage: &Value,
+    created: i64,
+    first_token: Option<i64>,
+    streamed_completed: Option<(i64, i64)>,
+    error: Option<Value>,
+) -> Value {
+    let mut time = serde_json::json!({"created": created});
+    if let Some(first_token) = first_token {
+        time["firstToken"] = serde_json::json!(first_token);
+    }
+    if let Some((streamed, completed)) = streamed_completed {
+        time["streamed"] = serde_json::json!(streamed);
+        time["completed"] = serde_json::json!(completed);
+    }
+    let mut message = serde_json::json!({
+        "id": id, "sessionID": session_id, "role": "assistant",
+        "type": "assistant",
+        "finish": finish,
+        "agent": agent, "model": {"id": model_id, "providerID": provider_id},
+        "content": content, "cost": 0,
+        "tokens": token_usage_from_provider(usage),
+        "time": time,
+    });
+    if let Some(raw) = raw_finish {
+        message["rawFinish"] = serde_json::json!(raw);
+    }
+    if let Some(error) = error {
+        message["error"] = error;
+    }
+    message
+}
+
+fn completed_tool_part(id: &str, name: &str, input: Value, result: &str, created: i64, completed: i64) -> Value {
+    serde_json::json!({
+        "type": "tool",
+        "id": id,
+        "name": name,
+        "state": {
+            "status": "completed",
+            "input": input,
+            "content": [{"type": "text", "text": result}],
+        },
+        "time": {"created": created, "ran": completed, "completed": completed},
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tool_error_part(id: &str, name: &str, input: Value, error_type: &str, message: &str, created: i64, completed: i64, ran: bool) -> Value {
+    let input = if input.is_object() { input } else { serde_json::json!({}) };
+    let mut time = serde_json::json!({"created": created, "completed": completed});
+    if ran {
+        time["ran"] = serde_json::json!(completed);
+    }
+    serde_json::json!({
+        "type": "tool",
+        "id": id,
+        "name": name,
+        "state": {
+            "status": "error",
+            "input": input,
+            "error": {"type": error_type, "message": message},
+        },
+        "time": time,
+    })
 }
 
 /// Direction baked into a message cursor token.
@@ -2748,7 +3355,7 @@ fn message_char_estimate(m: &Value) -> u64 {
     }
     if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
         for part in parts {
-            if let Some(input) = part.get("input") {
+            if let Some(input) = part.pointer("/state/input").or_else(|| part.get("input")) {
                 chars += input.to_string().len() as u64;
             }
         }
@@ -5392,5 +5999,102 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Upstream `FinishReason`: provider spellings collapse to canonical values;
+    /// `stop` with tool calls is `tool-calls`, and no finish falls back by calls.
+    #[test]
+    fn finish_reason_mapping_matches_upstream() {
+        assert_eq!(canonical_finish_reason(Some("stop"), false), "stop");
+        assert_eq!(canonical_finish_reason(Some("stop"), true), "tool-calls");
+        assert_eq!(canonical_finish_reason(Some("end"), false), "stop");
+        assert_eq!(canonical_finish_reason(Some("tool_calls"), false), "tool-calls");
+        assert_eq!(canonical_finish_reason(Some("function_call"), false), "tool-calls");
+        assert_eq!(canonical_finish_reason(Some("length"), true), "length");
+        assert_eq!(canonical_finish_reason(Some("max_tokens"), false), "length");
+        assert_eq!(canonical_finish_reason(Some("model_context_window_exceeded"), false), "length");
+        assert_eq!(canonical_finish_reason(Some("content_filter"), false), "content-filter");
+        assert_eq!(canonical_finish_reason(Some("sensitive"), false), "content-filter");
+        assert_eq!(canonical_finish_reason(Some("network_error"), false), "error");
+        assert_eq!(canonical_finish_reason(Some("something_new"), false), "unknown");
+        assert_eq!(canonical_finish_reason(None, false), "stop");
+        assert_eq!(canonical_finish_reason(None, true), "tool-calls");
+    }
+
+    /// OpenAI inclusive usage becomes upstream `TokenUsage.Info`: input minus
+    /// cached, visible output minus reasoning, and cache read/write counts.
+    #[test]
+    fn provider_usage_maps_openai_and_anthropic_shapes() {
+        let openai = token_usage_from_provider(&serde_json::json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 7,
+            "total_tokens": 17,
+            "prompt_tokens_details": {"cached_tokens": 2},
+            "completion_tokens_details": {"reasoning_tokens": 3}
+        }));
+        assert_eq!(
+            openai,
+            serde_json::json!({
+                "input": 8,
+                "output": 4,
+                "reasoning": 3,
+                "cache": {"read": 2, "write": 0}
+            })
+        );
+
+        // DeepSeek cache-hit spelling, reasoning already separate from output.
+        let deepseek = token_usage_from_provider(&serde_json::json!({
+            "prompt_tokens": 9,
+            "completion_tokens": 4,
+            "total_tokens": 16,
+            "prompt_cache_hit_tokens": 5,
+            "completion_tokens_details": {"reasoning_tokens": 1}
+        }));
+        assert_eq!(deepseek["input"], serde_json::json!(4));
+        assert_eq!(deepseek["output"], serde_json::json!(3));
+        assert_eq!(deepseek["cache"]["read"], serde_json::json!(5));
+
+        // Anthropic `input_tokens` is already non-cached; cache fields stay separate.
+        let anthropic = token_usage_from_provider(&serde_json::json!({
+            "input_tokens": 4,
+            "output_tokens": 6,
+            "cache_read_input_tokens": 7,
+            "cache_creation_input_tokens": 2,
+            "output_tokens_details": {"thinking_tokens": 2}
+        }));
+        assert_eq!(
+            anthropic,
+            serde_json::json!({
+                "input": 4,
+                "output": 4,
+                "reasoning": 2,
+                "cache": {"read": 7, "write": 2}
+            })
+        );
+
+        assert_eq!(
+            token_usage_from_provider(&serde_json::json!(null)),
+            serde_json::json!({
+                "input": 0, "output": 0, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}
+            })
+        );
+    }
+
+    /// Indexed deltas merge per call, keep argument order, and assemble a name
+    /// split across chunks without duplicating a repeated cumulative value.
+    #[test]
+    fn split_tool_deltas_merge_indexes_and_fragments() {
+        let mut calls: HashMap<usize, (String, String, String)> = HashMap::new();
+        merge_tool_call_delta(&mut calls, 1, Some("call_b".into()), Some("wr".into()), "{\"path\":");
+        merge_tool_call_delta(&mut calls, 0, Some("call_a".into()), Some("read".into()), "{\"filePath\":\"a\"}");
+        merge_tool_call_delta(&mut calls, 1, Some("call_b".into()), Some("ite".into()), "\"b\"}");
+        merge_tool_call_delta(&mut calls, 1, None, Some("write".into()), "");
+        let ordered = ordered_tool_calls(&mut calls);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!((ordered[0].id.as_str(), ordered[0].name.as_str()), ("call_a", "read"));
+        assert_eq!((ordered[1].id.as_str(), ordered[1].name.as_str()), ("call_b", "write"));
+        assert_eq!(ordered[1].args, "{\"path\":\"b\"}");
+        assert!(calls.is_empty(), "ordered calls consume the accumulator");
     }
 }

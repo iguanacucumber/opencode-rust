@@ -80,37 +80,63 @@ async fn pair_connect(State(s): State<AppState>, Path(code): Path<String>, heade
     if !pairing::pair_allowed_by_policy(&Value::Array(config::policy_documents(&s.directory))) {
         return (StatusCode::FORBIDDEN, Json(pairing::pair_policy_denied_body())).into_response();
     }
+    let browser = pairing::is_browser_navigation(headers.get("accept").and_then(|v| v.to_str().ok()));
     match s.pairing.redeem(&code) {
-        Ok(session) => Json(session).into_response(),
-        // Upstream maps every failed redeem (unknown, expired, or already
-        // used) to 401; browser navigations (Accept: text/html) get the
-        // same status with a plain-text body instead of the JSON error.
-        Err(_) => {
-            let browser = headers
-                .get("accept")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|accept| accept.contains("text/html"));
-            if browser {
-                axum::response::Response::builder()
-                    .status(StatusCode::UNAUTHORIZED)
-                    .header("content-type", "text/plain; charset=utf-8")
-                    .body(axum::body::Body::from(
-                        "This pairing link expired or was already used. Run `opencode pair` to get a new one.",
-                    ))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-            } else {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(crate::types::err_body(
-                        "UnauthorizedError",
-                        "Pairing link expired or already used",
-                        vec![],
-                    )),
-                )
-                    .into_response()
+        Ok(session) => {
+            if !browser {
+                return Json(session).into_response();
             }
+            // Upstream `ServerAuth.issueSession` yields no token when the
+            // server has no password, so the browser still gets 401 (the
+            // code is consumed either way).
+            let Some(password) = s.password.as_deref().filter(|pw| !pw.is_empty()) else {
+                return pair_connect_failed(true);
+            };
+            let token = pairing::issue_session(password, crate::types::now_ms());
+            let host = effective_host_from_headers(&headers);
+            pair_connect_redirect(&pairing::session_set_cookie(host.as_deref(), &token))
         }
+        // Upstream maps every failed redeem (unknown, expired, or already
+        // used) to 401; browser navigations get a plain-text body, API
+        // clients the JSON `UnauthorizedError`.
+        Err(_) => pair_connect_failed(browser),
     }
+}
+
+/// Failed `/auth/connect/{code}` response: upstream's plain-text 401 for
+/// browser navigations, JSON `UnauthorizedError` 401 otherwise.
+fn pair_connect_failed(browser: bool) -> axum::response::Response {
+    if browser {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            pairing::BROWSER_CONNECT_FAILED_MESSAGE,
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(crate::types::err_body(
+                "UnauthorizedError",
+                pairing::API_CONNECT_FAILED_MESSAGE,
+                vec![],
+            )),
+        )
+            .into_response()
+    }
+}
+
+/// Successful pairing-link navigation: upstream `HttpServerResponse.redirect("/")`
+/// (302, `Location: /`) carrying the session cookie.
+fn pair_connect_redirect(cookie: &str) -> axum::response::Response {
+    let mut response = StatusCode::FOUND.into_response();
+    response
+        .headers_mut()
+        .insert(axum::http::header::LOCATION, axum::http::HeaderValue::from_static("/"));
+    if let Ok(value) = axum::http::HeaderValue::from_str(cookie) {
+        response.headers_mut().insert(axum::http::header::SET_COOKIE, value);
+    }
+    response
 }
 
 async fn info(State(s): State<AppState>) -> impl IntoResponse {
@@ -1622,12 +1648,18 @@ fn is_websocket_upgrade(req: &axum::extract::Request) -> bool {
 /// the real forwarded request; trusted only under the same env as the peer
 /// header (`OPENCODE_RUST_TRUST_PEER_HEADER=1`, C-runner only).
 fn effective_host(req: &axum::extract::Request) -> Option<String> {
+    effective_host_from_headers(req.headers())
+}
+
+/// Header-only form of [`effective_host`] for handlers that receive a
+/// `HeaderMap` (e.g. `/auth/connect/{code}` picking the cookie name).
+fn effective_host_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
     if std::env::var("OPENCODE_RUST_TRUST_PEER_HEADER").is_ok_and(|v| v == "1") {
-        if let Some(host) = req.headers().get("x-opencode-test-host").and_then(|v| v.to_str().ok()) {
+        if let Some(host) = headers.get("x-opencode-test-host").and_then(|v| v.to_str().ok()) {
             return Some(host.to_string());
         }
     }
-    req.headers().get("host").and_then(|v| v.to_str().ok()).map(str::to_owned)
+    headers.get("host").and_then(|v| v.to_str().ok()).map(str::to_owned)
 }
 
 fn request_peer_remote(req: &axum::extract::Request) -> bool {
