@@ -14,10 +14,12 @@
 # provider joined upstream-c in r21 via the shim pending-plugin registry (1/1);
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
-# persistent-pty joined upstream-a in r26 (7/7 gated).
+# persistent-pty joined upstream-a in r26 (7/7 gated);
+# process joined upstream-a in r41 (r33 4/4 gated; T2 pairing + T4 raw
+# Rust-served, T1 transform + T3 remoteURLs vacuous TS-boot).
 #
 # Runner assignment (actual delegate FILES lists, not class alone):
-#   A files -> upstream-a        (18 A + persistent-pty (C file, r26); upstream-a.sh also runs `model`)
+#   A files -> upstream-a        (18 A + persistent-pty/process (C files, r26/r41); upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
 #   C-runner fifteen -> upstream-c (artifact, client-mcp, codemode-api, job, machine-workspace-routes, provider,
 #                                 remote-access, rpc-handler-errors, schema-error, session-admit-location, session-shell, vcs,
@@ -26,9 +28,9 @@
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; cors, integration-policy =
 #      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
-#   remaining C -> NOT-RUN       (22 files, structural reason per row)
+#   remaining C -> NOT-RUN       (21 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 70 for 69 files (47 unique runnable + 22 NOT-RUN; 20+13+15+22).
+# runner mentions total 70 for 69 files (48 unique runnable + 21 NOT-RUN; 21+13+15+21).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -98,7 +100,7 @@ ROWS=(
 	"permission-saved.test.ts|A|upstream-a|Client/handler HTTP only; Schema assertion-side"
 	"persistent-pty-handoff.test.ts|C|NOT-RUN|Direct makePersistentPtyHandoff + core PersistentPty + TestClock; no HTTP (r10 No)"
 	"persistent-pty.test.ts|C|upstream-a|ServerProcess shim forwards pty root/handoff to Rust daemon; attach framing/selection/title parity (r26 7/7 gated)"
-	"process.test.ts|C|NOT-RUN|ServerProcess.start frontend-transform callback SUT; direct ServerAuth; raw node:net smuggling (r10 No)"
+	"process.test.ts|C|upstream-a|ServerProcess shim dedicated spawn; T2 pairing + T4 raw ticket smuggling Rust-served, T1 transform + T3 remoteURLs vacuous TS-boot by eligibility design (r33 4/4 gated)"
 	"provider.test.ts|C|upstream-c|Shim createRoutes fake SdkPlugins pending registry + provider pending filter; Rust config provider served (r21 1/1)"
 	"pty-socket.property.test.ts|C|NOT-RUN|Direct runPtySocket with fake Effect Socket; fast-check property test (r10 No)"
 	"pty-socket.test.ts|C|NOT-RUN|Direct runPtySocket handler with in-memory fake Socket + Queue (r10 No)"
@@ -227,7 +229,7 @@ print_table() {
 	printf '         remote-access added by r19 v15 trust-peer + native session parity;\n'
 	printf '         provider added r21 shim pending-plugin registry, upstream-c 1/1;\n'
 	printf '         rpc r23, workspace r24, client-mcp r26, schema-error r27, admit r30 upstream-c;\n'
-	printf '         persistent-pty r26 upstream-a)\n'
+	printf '         persistent-pty r26 upstream-a; process r41 upstream-a gated 4/4, 2 legs vacuous TS-boot)\n'
 	printf 'list: derived from /tmp/opencode/upstream/packages/server/test/*.test.ts at script-author time (%s embedded)\n' "$total"
 	printf '\n'
 	printf '## Counts\n'
