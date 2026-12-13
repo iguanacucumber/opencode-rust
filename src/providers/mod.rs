@@ -1,3 +1,4 @@
+pub mod config_provider;
 pub mod go;
 pub mod openrouter;
 
@@ -457,7 +458,7 @@ pub fn build_registry_with_config(cfg: &Value) -> Registry {
 
 /// Parse an OpenAI-style SSE byte stream into normalized StreamEvents.
 /// Handles `data: {...}` lines, `[DONE]`, text/reasoning/tool_call deltas, usage.
-fn parse_sse_text(text: &str) -> Vec<anyhow::Result<crate::types::StreamEvent>> {
+pub(crate) fn parse_sse_text(text: &str) -> Vec<anyhow::Result<crate::types::StreamEvent>> {
     let mut events: Vec<anyhow::Result<crate::types::StreamEvent>> = Vec::new();
     for line in text.lines() {
         let Some(data) = line.strip_prefix("data:") else { continue };
@@ -580,6 +581,20 @@ impl Registry {
         }
     }
     pub fn merge_config(&mut self, cfg: &Value) {
+        // Config-defined providers are catalogued below; qualifying
+        // OpenAI-compatible entries also need a `Provider` impl or
+        // `generate_text`/session dispatch answers "provider not
+        // registered". Upsert by id so repeated merges are idempotent and a
+        // later config can retarget a provider.
+        for provider in config_provider::collect_config_providers(cfg) {
+            let id = provider.id.clone();
+            let provider: Arc<dyn Provider> = Arc::new(provider);
+            if let Some(existing) = self.providers.iter_mut().find(|existing| existing.id() == id) {
+                *existing = provider;
+            } else {
+                self.providers.push(provider);
+            }
+        }
         for info in config_provider_infos(cfg) {
             if let Some(existing) = self.infos.iter_mut().find(|existing| existing.id == info.id) {
                 *existing = info;

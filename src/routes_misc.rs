@@ -6211,6 +6211,11 @@ static HANDOFF_SIGNAL: std::sync::LazyLock<Mutex<HandoffSignalState>> = std::syn
 /// Upstream `ServerHandoff.TTL` / daemon ticket lifetime: 120 s.
 const HANDOFF_TTL_MS: i64 = 120_000;
 
+/// Upstream `PTY_TIMEOUT` (`persistent-pty-handoff.ts`): when Code Mode
+/// prepared scripts, daemon preparation gets this much of the client's
+/// request budget (one second) unless an explicit timeout overrides it.
+const HANDOFF_DEFAULT_CAP_MS: u64 = 1_000;
+
 fn lock_handoff() -> MutexGuard<'static, HandoffSignalState> {
     HANDOFF_SIGNAL.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -6347,23 +6352,30 @@ async fn persistent_handoff(State(s): State<crate::AppState>) -> impl IntoRespon
     let runs_before = handoff_snapshot().runs;
     let snap = handoff_begin_or_cached();
     // Simulated slow prepare/daemon step (test injection, upstream
-    // persistent-pty-handoff.test.ts:105/120/138 budget matrix): fresh
-    // runs only (a cached run re-runs nothing, single-flight above).
+    // persistent-pty-handoff.test.ts:105/120/138/157 budget matrix):
+    // fresh runs only (a cached run re-runs nothing, single-flight above).
     // `OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS` (default 0) is the
-    // simulated latency; `OPENCODE_RUST_HANDOFF_TIMEOUT_MS` (absent =
-    // uncapped) caps it — exceeding the cap fails the run with the
-    // upstream "handoff preparation timed out" message and runs the
-    // failure-path reset (signal cleared, scripts discarded, cache
-    // invalidated).
+    // simulated latency. The cap is `OPENCODE_RUST_HANDOFF_TIMEOUT_MS`
+    // when set, else upstream's default once Code Mode prepared scripts:
+    // `OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS` (default 0) > 0 selects
+    // the 1 s `HANDOFF_DEFAULT_CAP_MS`; no scripts means no cap. Exceeding
+    // the cap fails the run with the upstream "handoff preparation timed
+    // out" message and runs the failure-path reset (signal cleared,
+    // scripts discarded, cache invalidated).
     if snap.runs > runs_before {
         let delay_ms: u64 = std::env::var("OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
         if delay_ms > 0 {
-            let cap_ms: Option<u64> = std::env::var("OPENCODE_RUST_HANDOFF_TIMEOUT_MS")
+            let prepared_scripts: usize = std::env::var("OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let explicit_cap_ms: Option<u64> = std::env::var("OPENCODE_RUST_HANDOFF_TIMEOUT_MS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok());
+            let cap_ms = explicit_cap_ms.or(if prepared_scripts > 0 { Some(HANDOFF_DEFAULT_CAP_MS) } else { None });
             let delay = std::time::Duration::from_millis(delay_ms);
             let timed_out = match cap_ms {
                 Some(cap) => tokio::time::timeout(std::time::Duration::from_millis(cap), tokio::time::sleep(delay))
@@ -11170,11 +11182,22 @@ fn parse_bell(parsed: &Value) -> Result<Value, axum::response::Response> {
         let Some(until) = until.as_i64() else {
             return Err(bad_request("until must be an integer"));
         };
+        if until <= crate::types::now_ms() {
+            return Err(bad_request("until must be in the future"));
+        }
         if let Some(obj) = bell.as_object_mut() {
             obj.insert("until".to_string(), json!(until));
         }
     }
     Ok(bell)
+}
+
+/// Upstream push bells reject subagent (child) sessions.
+fn push_session_is_child(s: &crate::AppState, session_id: &str) -> bool {
+    s.engine
+        .get(session_id)
+        .map(|info| info.get("parentID").and_then(|v| v.as_str()).is_some())
+        .unwrap_or(false)
 }
 
 async fn push_get() -> impl IntoResponse {
@@ -11210,8 +11233,35 @@ async fn push_settings_set(body: axum::body::Bytes) -> impl IntoResponse {
     Json(json!({"data": settings})).into_response()
 }
 
-async fn push_device_register(Path(device_id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, c) in b.iter().enumerate() {
+        let dash = matches!(i, 8 | 13 | 18 | 23);
+        if dash {
+            if *c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn push_device_register(State(s): State<crate::AppState>, Path(device_id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
+    if !is_uuid(&device_id) {
+        return bad_request("device id must be a UUID").into_response();
+    }
+    if let Some(cb) = parsed.get("callbackURL").and_then(|v| v.as_str()) {
+        if !cb.starts_with("https://") {
+            return bad_request("callbackURL must be an https URL").into_response();
+        }
+    }
+    let _ = &s;
     let callback = parsed.get("callbackURL").and_then(|v| v.as_str());
     let expires_at = parsed.get("expiresAt").and_then(|v| v.as_i64());
     let public_key = parsed.get("publicKey").and_then(|v| v.as_str());
@@ -11318,12 +11368,15 @@ async fn push_device_update(Path(device_id): Path<String>, body: axum::body::Byt
     Json(json!({"data": device.clone()})).into_response()
 }
 
-async fn push_device_session_set(Path((device_id, session_id)): Path<(String, String)>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn push_device_session_set(State(s): State<crate::AppState>, Path((device_id, session_id)): Path<(String, String)>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let bell = match parse_bell(&parsed) {
         Ok(b) => b,
         Err(resp) => return resp.into_response(),
     };
+    if push_session_is_child(&s, &session_id) {
+        return bad_request("push bells are not supported for subagent sessions").into_response();
+    }
     let mut guard = lock_push_devices();
     let Some(device) = guard
         .iter_mut()
@@ -11354,12 +11407,15 @@ async fn push_device_session_remove(Path((device_id, session_id)): Path<(String,
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn push_session_set(Path(session_id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn push_session_set(State(s): State<crate::AppState>, Path(session_id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let bell = match parse_bell(&parsed) {
         Ok(b) => b,
         Err(resp) => return resp.into_response(),
     };
+    if push_session_is_child(&s, &session_id) {
+        return bad_request("push bells are not supported for subagent sessions").into_response();
+    }
     let mut guard = lock_push_sessions();
     match guard
         .iter_mut()
