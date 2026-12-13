@@ -25,7 +25,7 @@ fn err_body(status: StatusCode, tag: &str, message: String) -> (StatusCode, Json
     // heap/config sites pass it explicitly; this shared helper must not
     // drop it for fs handler failures.
     let extra = if tag == "UnknownError" {
-        vec![("ref", json!(crate::types::gen_id("err")))]
+        vec![("ref", json!(crate::types::error_ref()))]
     } else {
         Vec::new()
     };
@@ -2539,7 +2539,7 @@ async fn config_patch(body: axum::body::Bytes) -> impl IntoResponse {
             let message = format!("Failed to write config: {}", filepath.display());
             return err_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                crate::types::err_body("UnknownError", &message, vec![("ref", json!(crate::types::gen_id("err")))]),
+                crate::types::err_body("UnknownError", &message, vec![("ref", json!(crate::types::error_ref()))]),
             )
             .into_response();
         }
@@ -2549,7 +2549,7 @@ async fn config_patch(body: axum::body::Bytes) -> impl IntoResponse {
         let message = format!("Failed to write config: {e}");
         return err_status(
             StatusCode::INTERNAL_SERVER_ERROR,
-            crate::types::err_body("UnknownError", &message, vec![("ref", json!(crate::types::gen_id("err")))]),
+            crate::types::err_body("UnknownError", &message, vec![("ref", json!(crate::types::error_ref()))]),
         )
         .into_response();
     }
@@ -4381,7 +4381,7 @@ async fn heap_dump(headers: HeaderMap, Query(q): Query<HashMap<String, String>>)
         };
         return err_status(
             StatusCode::INTERNAL_SERVER_ERROR,
-            crate::types::err_body("UnknownError", &message, vec![("ref", json!(crate::types::gen_id("err")))]),
+            crate::types::err_body("UnknownError", &message, vec![("ref", json!(crate::types::error_ref()))]),
         )
         .into_response();
     }
@@ -4430,7 +4430,7 @@ async fn heap_dump(headers: HeaderMap, Query(q): Query<HashMap<String, String>>)
         let message = format!("Failed to write heap snapshot: EIO: {e}, open '{}'", directory.display());
         return err_status(
             StatusCode::INTERNAL_SERVER_ERROR,
-            crate::types::err_body("UnknownError", &message, vec![("ref", json!(crate::types::gen_id("err")))]),
+            crate::types::err_body("UnknownError", &message, vec![("ref", json!(crate::types::error_ref()))]),
         )
         .into_response();
     }
@@ -6070,6 +6070,12 @@ async fn pty_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -
     if let Some(items) = args.as_array() {
         cmd.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)));
     }
+    // Deliberately unsized (stdio, recorded 80x24): this registration
+    // child has no size field in the ordinary create shape and no
+    // output consumer (`pty_connect` spawns its own script-backed
+    // child). Sized persistent/daemon creates thread create size
+    // through `create_with_id_size`/`create_with_id_env_size` instead
+    // (docs/r29-winsize.md §10 step 2).
     let _ = s.pty_hub.create_with_id(id.clone(), cmd, PathBuf::from(cwd));
     Json(located(&s.directory, pty_shape(&id, cwd, title, command, args, "running"))).into_response()
 }
@@ -6826,7 +6832,15 @@ async fn persistent_create_impl(s: &crate::AppState, session_from_path: Option<S
     for _ in 0..16 {
         let n = PERSISTENT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = format!("pty_persistent_{n}");
-        match s.pty_hub.create_with_id(id.clone(), cmd.clone(), cwd_path.clone()) {
+        // Sized spawn (R29-4): create cols/rows become the child's
+        // real initial winsize when the script+wrapper chain is
+        // present, and are recorded on the handle either way.
+        match s.pty_hub.create_with_id_size(
+            id.clone(),
+            cmd.clone(),
+            cwd_path.clone(),
+            crate::pty_ws::TerminalSize::new(cols, rows),
+        ) {
             Ok(id) => {
                 spawned_id = Some(id);
                 break;

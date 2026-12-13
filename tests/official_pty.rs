@@ -3627,3 +3627,135 @@ fn persistent_pty_root_terminal_survives_server_sigkill_and_readopted() {
         let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
     }
 }
+
+// --- Real initial winsize for sized persistent creates (R29-4) ---
+//
+// `docs/r29-winsize.md` §10 option b1: when `script` + a fd-closing
+// wrapper (python3, else perl) are on PATH, a persistent create's
+// cols/rows become the child's real initial winsize (inner
+// `stty cols/rows` before `exec` inside `script`); the wrapper
+// closes inherited fds >2 before exec'ing `script`, so no ancestor
+// flock copy reaches the long-lived child. Post-spawn resize stays
+// record-only. Without the chain the create still records its size
+// and the child is a stdio pipe, so the stty leg is gated on the
+// chain being present in the *server's* PATH (inherited here).
+
+/// Whether `program` resolves to an executable file on this test
+/// process's PATH (the server inherits the same PATH).
+fn path_program_present(program: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(path_var) = std::env::var_os("PATH") else { return false };
+        std::env::split_paths(&path_var).any(|dir| {
+            let candidate = dir.join(program);
+            candidate.is_file() && candidate.metadata().is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = program;
+        false
+    }
+}
+
+/// Symlink targets of every entry in `/proc/<pid>/fd` (Linux).
+#[cfg(target_os = "linux")]
+fn proc_fd_targets(pid: u32) -> Vec<String> {
+    let dir = format!("/proc/{pid}/fd");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .map(|target| target.display().to_string())
+        .collect()
+}
+
+/// Direct children of `ppid` from `/proc/*/stat` (Linux).
+#[cfg(target_os = "linux")]
+fn proc_children(ppid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut children = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else { continue };
+        let mut fields = stat[close + 1..].split_whitespace();
+        let _state = fields.next();
+        if fields.next().and_then(|v| v.parse::<u32>().ok()) == Some(ppid) {
+            children.push(pid);
+        }
+    }
+    children.sort_unstable();
+    children
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn persistent_pty_create_size_is_real_initial_winsize_and_fds_scrubbed() {
+    if !path_program_present("script") || !(path_program_present("python3") || path_program_present("perl")) {
+        return;
+    }
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let path = persistent_pty_spec_collection();
+    let create = format!(
+        "{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"stty size; exec cat\"],\"cwd\":\"{dir}\",\"sessionID\":\"{PERSISTENT_PTY_SESSION_ID}\",\"title\":\"winsize\",\"env\":{{}},\"size\":{{\"cols\":123,\"rows\":37}}}}"
+    );
+    let (status, body) = http_post(server.port, &path, &create);
+    assert_eq!(status, 200, "POST {path} sized create body: {body}");
+    let id = extract_field(&body, "id");
+    assert!(id.starts_with("pty_persistent_"), "persistent id prefix: {id}");
+    assert_contains(&body, "\"cols\":123", "sized create records cols");
+    assert_contains(&body, "\"rows\":37", "sized create records rows");
+
+    // The child observed the real initial winsize: `stty size` inside
+    // the PTY printed "<rows> <cols>" before exec'ing cat.
+    wait_for_snapshot_text(server.port, &id, "37 123");
+
+    // Fd hygiene: neither the direct child (`script`, the Info pid)
+    // nor its command child (`cat`) may hold an inherited ancestor
+    // fd — under the flock-wrapped test run that is the harness
+    // lock copy, which would otherwise block later flock runs
+    // forever. Entry counts stay at the small stdio/pty complement.
+    let info_path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &info_path);
+    assert_eq!(status, 200, "GET {info_path} body: {body}");
+    let script_pid = extract_u64_field(&body, "pid") as u32;
+    assert!(script_pid > 0, "sized create pid is the script child: {body}");
+
+    let script_fds = proc_fd_targets(script_pid);
+    assert!(
+        script_fds.len() <= 8,
+        "script child fd count is the small stdio/pty complement (got {}): {script_fds:?}",
+        script_fds.len()
+    );
+    assert!(
+        script_fds.iter().all(|target| !target.contains("cargo-bench.lock")),
+        "script child holds no harness flock copy: {script_fds:?}"
+    );
+
+    let children = proc_children(script_pid);
+    assert!(!children.is_empty(), "script child {script_pid} has its command child");
+    for child_pid in &children {
+        let child_fds = proc_fd_targets(*child_pid);
+        assert!(
+            child_fds.len() <= 6,
+            "command child {child_pid} fd count is the small stdio complement (got {}): {child_fds:?}",
+            child_fds.len()
+        );
+        assert!(
+            child_fds.iter().all(|target| !target.contains("cargo-bench.lock")),
+            "command child {child_pid} holds no harness flock copy: {child_fds:?}"
+        );
+    }
+
+    let (status, body) = http_delete(server.port, &info_path);
+    assert_eq!(status, 204, "DELETE {info_path} body: {body}");
+}

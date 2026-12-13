@@ -1064,3 +1064,107 @@ fn unknown_api_route_404() {
         &resp.body.chars().take(120).collect::<String>()
     );
 }
+
+// --- handler-policy parity completion (r27-4) ---
+//
+// Upstream `packages/server/test/handler-policy.test.ts` (43 lines) has
+// exactly two tests, importing `missingSession` + `failedMessageDecode`
+// from `../src/handlers/session-error`:
+//
+// 1. `missingSession` (`:8-19`): `Session.NotFoundError{sessionID}` maps
+//    to wire `SessionNotFoundError{sessionID, message: "Session not
+//    found: {sessionID}"}`. PORTED below as HTTP exact-body pins
+//    (`handler_policy_missing_session_exact_body`): the r23-fixed
+//    `types::not_found` special-case (`src/types.rs:257`) synthesizes
+//    that message on every `not_found(.., "sessionID", ..)` route, so
+//    the wire body is pinned byte-exact across three such routes.
+//    (Same helper unit-pinned in `types::not_found_session_exact_keys`
+//    and the diff seam `SessionDiffError::to_wire` in `src/session.rs`.)
+// 2. `failedMessageDecode` (`:21-43`): `Session.MessageDecodeError`
+//    maps to `UnknownError{message: "Unexpected server error...",
+//    ref: ^err_[0-9a-f]{8}$}` plus an error log line
+//    `"failed to decode session message"` annotated
+//    `{ref, sessionID, messageID}` (same ref in both). BLOCKED at the
+//    HTTP wire seam in this harness, honestly not faked: no production
+//    route surfaces `types::message_decode_error_body` (grep: only
+//    `types.rs`/`session.rs` tests + the `session::` re-export call
+//    it); the one wired decode site (`db_messages_with_rowids`,
+//    `src/session.rs:1031`) logs via `log_message_decode_failure` but
+//    preserves its infallible `Value::Null` fallback, so no
+//    `UnknownError` body ever reaches a client. Seeding a corrupt
+//    `data_json` row black-box is also infeasible here: integration
+//    tests have no rusqlite dev-dependency and no test in `tests/*`
+//    seeds sqlite directly (restart-on-same-DB is the only pattern).
+//    The feasible seam is the in-crate unit mirror already landed in
+//    r25 and re-verified this round: `session.rs`
+//    `handler_policy_parity_tests` (body exact, ref shape) +
+//    `types.rs` `message_decode_error_body_exact_keys_and_message` +
+//    `corrupt_stored_message_falls_back_to_null`. Residual gap: the
+//    upstream log-message/annotation equality asserts are NOT captured
+//    in Rust (no tracing subscriber in unit tests; the helper call is
+//    pinned only as presence/no-panic) — log capture remains blocked.
+//
+// Other `handlers/session-error.ts` exports, for completeness: the
+// upstream test file does not exercise them, but `missingMessage`
+// (`MessageNotFoundError{sessionID, messageID, message}`) has a live
+// HTTP seam and is pinned below
+// (`handler_policy_missing_message_exact_body`). `skillLoadFailed` and
+// `failedSnapshot` have no Rust analogue in `src/` (grep:
+// `SkillLoadError`/`skill_load`/`failed_snapshot` empty) and no wire
+// seam — blocked, documented, not ported.
+
+/// Upstream `handler-policy.test.ts:8-19` (`missingSession`,
+/// `handlers/session-error.ts:7-12`): unknown session -> 404 with the
+/// exact body `{"_tag":"SessionNotFoundError","message":"Session not
+/// found: {id}","sessionID":"{id}"}` (no envelope, no extra keys;
+/// `err_body` emits `_tag`/`message`/extra and both B-tree-sorted and
+/// insertion orders coincide here). Pinned on three independent
+/// `not_found`/`err_body` routes: session shell, revert-clear, and
+/// message-get (unknown-session check first).
+#[test]
+fn handler_policy_missing_session_exact_body() {
+    let server = start_server();
+    let id = "ses_missing_handler_policy";
+    let expected = format!("{{\"_tag\":\"SessionNotFoundError\",\"message\":\"Session not found: {id}\",\"sessionID\":\"{id}\"}}");
+
+    let shell = post(server.port, &format!("/api/session/{id}/shell"), "{}");
+    assert_eq!(shell.status, 404, "missing-session shell body: {}", shell.body);
+    assert_eq!(shell.body.trim(), expected, "missing-session shell exact body");
+
+    let revert = delete(server.port, &format!("/api/session/{id}/revert"));
+    assert_eq!(revert.status, 404, "missing-session revert-clear body: {}", revert.body);
+    assert_eq!(revert.body.trim(), expected, "missing-session revert-clear exact body");
+
+    let message_get = get(server.port, &format!("/api/session/{id}/message/msg_any"));
+    assert_eq!(message_get.status, 404, "missing-session message-get body: {}", message_get.body);
+    assert_eq!(message_get.body.trim(), expected, "missing-session message-get exact body");
+}
+
+/// `handlers/session-error.ts:18-24` (`missingMessage`, sibling export
+/// not exercised by `handler-policy.test.ts`): known session, unknown
+/// message -> 404 `MessageNotFoundError{sessionID, messageID, message:
+/// "Message not found: {messageID}"}` via the message-get route
+/// (`err_status` + `err_body`, bare, no `data` envelope). Field order
+/// is not pinned (sorted vs insertion order differ for `messageID`
+/// vs `sessionID`); the four fields and exact message are.
+#[test]
+fn handler_policy_missing_message_exact_body() {
+    let server = start_server();
+    let session = create_session(server.port);
+
+    let resp = get(server.port, &format!("/api/session/{session}/message/msg_missing_handler"));
+    assert_eq!(resp.status, 404, "missing-message body: {}", resp.body);
+    assert_contains(&resp.body, "\"_tag\":\"MessageNotFoundError\"", "missing message _tag");
+    assert_contains(&resp.body, &format!("\"sessionID\":\"{session}\""), "missing message sessionID");
+    assert_contains(&resp.body, "\"messageID\":\"msg_missing_handler\"", "missing message messageID");
+    assert_contains(
+        &resp.body,
+        "\"message\":\"Message not found: msg_missing_handler\"",
+        "missing message message",
+    );
+    assert!(
+        !resp.body.contains("\"data\""),
+        "missing message must be bare, no envelope: {}",
+        resp.body
+    );
+}

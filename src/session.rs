@@ -177,6 +177,14 @@ pub enum SessionError {
     MessageNotFound(String),
     /// `commit_revert` was called with no revert staged on the session.
     NoRevertStaged,
+    /// A synchronous DB write failed with `SQLITE_FULL`. Carries the
+    /// raw (rusqlite) message text; the HTTP layer maps it via
+    /// `types::db_error_body` to upstream's
+    /// `500 {"_tag":"UnknownError","message":"Storage is full","ref":…}`
+    /// defect shape (r27-defect §5.1-5.2, r28-2). Only `SQLITE_FULL`
+    /// is propagated this way; other DB errors keep the pre-existing
+    /// log-and-continue (memory-first) behaviour at these sites.
+    Storage(String),
 }
 
 impl std::fmt::Display for SessionError {
@@ -187,11 +195,24 @@ impl std::fmt::Display for SessionError {
             SessionError::NotDir(abs) => write!(f, "Not a directory: {abs}"),
             SessionError::MessageNotFound(id) => write!(f, "message not found: {id}"),
             SessionError::NoRevertStaged => write!(f, "no staged revert"),
+            SessionError::Storage(message) => write!(f, "{message}"),
         }
     }
 }
 
 impl std::error::Error for SessionError {}
+
+/// Map an anyhow DB error to [`SessionError::Storage`] iff it is
+/// `SQLITE_FULL` (see `storage::is_storage_full`); `None` otherwise,
+/// so callers keep their existing fallback (usually `NotFound` for
+/// `update_info` failures, whose only other failure mode is a
+/// missing session). The carried text is the full anyhow chain
+/// (`{err:#}`), so context-wrapped failures (`update_info`'s
+/// `"persist session"`) still carry the rusqlite full-disk text
+/// that `types::db_error_message` maps to `"Storage is full"`.
+fn storage_full_error(err: &anyhow::Error) -> Option<SessionError> {
+    crate::storage::is_storage_full(err).then(|| SessionError::Storage(format!("{err:#}")))
+}
 
 /// Message types accepted by the `type` filter of
 /// [`Engine::list_messages_page_ordered`]: upstream `SessionMessagesQuery.type`
@@ -669,7 +690,7 @@ impl Engine {
             title,
             ..Default::default()
         })
-        .expect("create_session without a parent cannot fail with NotFound")
+        .expect("create_session without a parent cannot fail with NotFound or storage-full")
     }
 
     /// Create a session. With `parent_id`, the parent must exist (otherwise
@@ -750,6 +771,12 @@ impl Engine {
         }
         if let Err(e) = self.db.upsert_session(&info) {
             tracing::error!("failed to persist session {id}: {e}");
+            // HTTP-synchronous create: SQLITE_FULL surfaces as a
+            // defect (500 UnknownError at the handler) instead of a
+            // memory-only session. No memory insert/event happens.
+            if let Some(storage_err) = storage_full_error(&e) {
+                return Err(storage_err);
+            }
         }
         self.sessions.lock().unwrap().insert(
             id.clone(),
@@ -837,8 +864,14 @@ impl Engine {
 
     /// Delete a session and, recursively, its children. The parent row is
     /// removed before its children, matching upstream `Session.remove`.
-    /// Returns whether the session existed (memory or DB).
-    pub fn delete(&self, id: &str) -> bool {
+    /// Returns whether the session existed (memory or DB). A
+    /// `SQLITE_FULL` failure of the DB delete is propagated as
+    /// [`SessionError::Storage`] before any memory removal (the HTTP
+    /// delete handler maps it to the 500 defect shape); other DB
+    /// errors keep the legacy log-and-continue. A child delete that
+    /// propagates `Storage` aborts the recursion after the parent was
+    /// already removed (partial delete, surfaced as the 500).
+    pub fn delete(&self, id: &str) -> Result<bool, SessionError> {
         let children: Vec<String> = {
             let guard = self.sessions.lock().unwrap();
             guard
@@ -849,19 +882,22 @@ impl Engine {
         };
         let existed = self.sessions.lock().unwrap().contains_key(id) || self.db.get_session(id).ok().flatten().is_some();
         if !existed {
-            return false;
+            return Ok(false);
         }
         if let Err(e) = self.db.delete_session(id) {
             tracing::error!("failed to delete session {id} from db: {e}");
+            if let Some(storage_err) = storage_full_error(&e) {
+                return Err(storage_err);
+            }
         }
         self.sessions.lock().unwrap().remove(id);
         self.cancelled.lock().unwrap().remove(id);
         self.running.lock().unwrap().remove(id);
         self.inbox.lock().unwrap().remove(id);
         for child in &children {
-            self.delete(child);
+            self.delete(child)?;
         }
-        true
+        Ok(true)
     }
 
     pub fn messages(&self, id: &str) -> Vec<Value> {
@@ -1726,7 +1762,7 @@ impl Engine {
                 msg["model"] = model.clone();
             }
         }
-        self.push_message(id, msg.clone());
+        self.push_message_checked(id, msg.clone())?;
         self.bus.session_event("session.compaction", id, msg.clone());
         self.record_event(id, "session.compaction", &msg);
         Ok(msg)
@@ -1819,10 +1855,16 @@ impl Engine {
                     }
                 }
             })
-            .map_err(|_| SessionError::NotFound(id.to_string()))?;
+            .map_err(|e| storage_full_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
         if let Some(want) = patch.get("archived").and_then(|v| v.as_bool()) {
             if let Err(e) = self.db.set_archived(id, want) {
                 tracing::error!("failed to persist archived={want} for session {id}: {e}");
+                // `update_info` above already persisted the info blob
+                // (incl. the archived stamp); a FULL here still
+                // surfaces as the 500 defect rather than a silent 204.
+                if let Some(storage_err) = storage_full_error(&e) {
+                    return Err(storage_err);
+                }
             }
         }
         Ok(info)
@@ -1894,7 +1936,7 @@ impl Engine {
                 info["location"] = serde_json::json!({"directory": dest_in});
                 info["directory"] = serde_json::json!(dest_in);
             })
-            .map_err(|_| SessionError::NotFound(id.to_string()))?;
+            .map_err(|e| storage_full_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
         // Source-location interactions do not follow the session: drop
         // pending inbox items admitted against the old location and
         // purge the route-layer form/permission stores for this id.
@@ -1903,6 +1945,9 @@ impl Engine {
         // path, so their stores drain too. A failed move never reaches
         // here, so its pending items survive.
         self.inbox.lock().unwrap().remove(id);
+        // Auxiliary cleanup after the move itself persisted: logged
+        // only (incl. SQLITE_FULL), like the other post-commit blob /
+        // ref releases — the move has already taken effect in DB+RAM.
         if let Err(e) = self.db.delete_inbox_for_session(id) {
             tracing::error!("failed to clear persisted inbox for moved session {id}: {e}");
         }
@@ -1925,7 +1970,11 @@ impl Engine {
             "synthetic": true,
             "time": {"created": now_ms()}
         });
-        self.push_message(id, msg.clone());
+        // Synchronous path (HTTP synthetic/shell): SQLITE_FULL
+        // propagates as an anyhow carrying the raw rusqlite text, so
+        // the handler can surface the 500 defect shape; the message
+        // is not kept in RAM in that case.
+        self.push_message_checked(id, msg.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         self.bus.session_event("session.synthetic", id, msg.clone());
         self.record_event(id, "session.synthetic", &msg);
         Ok(msg)
@@ -1977,6 +2026,38 @@ impl Engine {
     }
 
     pub fn enqueue_with_id(&self, id: &str, item_id: &str, kind: &str, payload: Value, delivery: &str) -> InboxItem {
+        // Legacy unchecked form: DB failures (incl. SQLITE_FULL) are
+        // logged and the item stays queued in RAM. HTTP prompt uses
+        // `enqueue_with_id_checked` so a full disk surfaces as the
+        // 500 defect instead (r27-defect leg 1).
+        self.enqueue_with_id_inner(id, item_id, kind, payload, delivery, false)
+            .unwrap_or_else(|_| unreachable!("unchecked enqueue never errs"))
+    }
+
+    /// Checked form of [`Engine::enqueue_with_id`]: on `SQLITE_FULL`
+    /// the item is neither queued in RAM nor emitted, and
+    /// [`SessionError::Storage`] is returned. Other DB errors keep
+    /// the legacy log-and-continue.
+    pub fn enqueue_with_id_checked(
+        &self,
+        id: &str,
+        item_id: &str,
+        kind: &str,
+        payload: Value,
+        delivery: &str,
+    ) -> Result<InboxItem, SessionError> {
+        self.enqueue_with_id_inner(id, item_id, kind, payload, delivery, true)
+    }
+
+    fn enqueue_with_id_inner(
+        &self,
+        id: &str,
+        item_id: &str,
+        kind: &str,
+        payload: Value,
+        delivery: &str,
+        checked: bool,
+    ) -> Result<InboxItem, SessionError> {
         self.ensure_inbox_loaded(id);
         let item = InboxItem {
             id: item_id.to_string(),
@@ -1986,14 +2067,25 @@ impl Engine {
             delivery: normalize_inbox_delivery(delivery),
             time_created: now_ms(),
         };
-        self.inbox.lock().unwrap().entry(id.to_string()).or_default().push(item.clone());
-        if let Err(e) = self.db.insert_inbox(&item.to_wire()) {
-            tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
+        if checked {
+            // Persist first so a SQLITE_FULL abort leaves no RAM item.
+            if let Err(e) = self.db.insert_inbox(&item.to_wire()) {
+                tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
+                if let Some(storage_err) = storage_full_error(&e) {
+                    return Err(storage_err);
+                }
+            }
+            self.inbox.lock().unwrap().entry(id.to_string()).or_default().push(item.clone());
+        } else {
+            self.inbox.lock().unwrap().entry(id.to_string()).or_default().push(item.clone());
+            if let Err(e) = self.db.insert_inbox(&item.to_wire()) {
+                tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
+            }
         }
         let data = serde_json::json!({"inboxID": item.id, "item": item.to_wire()});
         self.bus.session_event("session.inbox.enqueued", id, data.clone());
         self.record_event(id, "session.inbox.enqueued", &data);
-        item
+        Ok(item)
     }
 
     /// Pending inbox items for session `id`, oldest first, in wire
@@ -2034,6 +2126,21 @@ impl Engine {
     /// cancel — there the id becomes the delivered message id and the
     /// refs transfer to it, so it releases nothing.
     pub fn cancel_inbox(&self, id: &str, inbox_id: &str) -> bool {
+        self.cancel_inbox_inner(id, inbox_id, false)
+            .unwrap_or_else(|_| unreachable!("unchecked cancel never errs"))
+    }
+
+    /// Checked form of [`Engine::cancel_inbox`] for the HTTP handler:
+    /// a `SQLITE_FULL` failure of the persisted delete is returned as
+    /// [`SessionError::Storage`] (500 defect shape) instead of a
+    /// silent `true`. The RAM removal has already happened by then
+    /// (partial effect, surfaced as the 500); blob-ref release stays
+    /// logged-only auxiliary cleanup.
+    pub fn cancel_inbox_checked(&self, id: &str, inbox_id: &str) -> Result<bool, SessionError> {
+        self.cancel_inbox_inner(id, inbox_id, true)
+    }
+
+    fn cancel_inbox_inner(&self, id: &str, inbox_id: &str, checked: bool) -> Result<bool, SessionError> {
         self.ensure_inbox_loaded(id);
         let removed = {
             let mut guard = self.inbox.lock().unwrap();
@@ -2049,6 +2156,11 @@ impl Engine {
         if removed {
             if let Err(e) = self.db.delete_inbox(inbox_id) {
                 tracing::error!("failed to delete persisted inbox item {inbox_id} for session {id}: {e}");
+                if checked {
+                    if let Some(storage_err) = storage_full_error(&e) {
+                        return Err(storage_err);
+                    }
+                }
             }
             if let Err(e) = self.db.release_refs_for_message(id, inbox_id) {
                 tracing::error!("failed to release blob refs for cancelled inbox item {inbox_id} in session {id}: {e}");
@@ -2057,7 +2169,7 @@ impl Engine {
             self.bus.session_event("session.inbox.cancelled", id, data.clone());
             self.record_event(id, "session.inbox.cancelled", &data);
         }
-        removed
+        Ok(removed)
     }
 
     /// Minimal inbox patch: change a pending item's `delivery`
@@ -2068,6 +2180,20 @@ impl Engine {
     /// caller's job (the HTTP layer spawns `run_prompt`); this engine
     /// method only mutates the queued item.
     pub fn patch_inbox(&self, id: &str, inbox_id: &str, delivery: &str) -> bool {
+        self.patch_inbox_inner(id, inbox_id, delivery, false)
+            .unwrap_or_else(|_| unreachable!("unchecked patch never errs"))
+    }
+
+    /// Checked form of [`Engine::patch_inbox`] for the HTTP handler:
+    /// a `SQLITE_FULL` failure of the persisted delivery update is
+    /// returned as [`SessionError::Storage`] (500 defect shape). The
+    /// RAM delivery has already changed by then (partial effect,
+    /// surfaced as the 500).
+    pub fn patch_inbox_checked(&self, id: &str, inbox_id: &str, delivery: &str) -> Result<bool, SessionError> {
+        self.patch_inbox_inner(id, inbox_id, delivery, true)
+    }
+
+    fn patch_inbox_inner(&self, id: &str, inbox_id: &str, delivery: &str, checked: bool) -> Result<bool, SessionError> {
         self.ensure_inbox_loaded(id);
         let delivery = normalize_inbox_delivery(delivery);
         let found = {
@@ -2083,12 +2209,17 @@ impl Engine {
         if found {
             if let Err(e) = self.db.set_inbox_delivery(inbox_id, &delivery) {
                 tracing::error!("failed to persist delivery={delivery} for inbox item {inbox_id} in session {id}: {e}");
+                if checked {
+                    if let Some(storage_err) = storage_full_error(&e) {
+                        return Err(storage_err);
+                    }
+                }
             }
             let data = serde_json::json!({"inboxID": inbox_id, "delivery": delivery});
             self.bus.session_event("session.inbox.delivery.changed", id, data.clone());
             self.record_event(id, "session.inbox.delivery.changed", &data);
         }
-        found
+        Ok(found)
     }
 
     /// Pop the oldest pending `user` inbox item for session `id`
@@ -2158,10 +2289,20 @@ impl Engine {
     /// `files[]` entries and in tool `{type: "file", uri, mime, name}`
     /// content parts alike), `bytes` the decoded length (upstream
     /// user-file refs carry it), `name`/`source` only when the input
-    /// carried them. Failed blob stores are skipped rather than
-    /// emitting a ref to a missing blob.
-    pub fn externalize_attachments(&self, session_id: &str, message_id: &str, files: &[Value]) -> Vec<Value> {
-        let _ = (session_id, message_id);
+    /// carried them. A failed blob store (`Db::put_blob`) is logged
+    /// with session/message context and propagated as an error —
+    /// never skipped silently and never kept inline, and no ref to
+    /// a missing blob is emitted. This mirrors upstream
+    /// `session/blob.ts`: `save()` inserts with `Effect.orDie`
+    /// (`blob.ts:322`) and `externalizePayload`/`externalize`
+    /// `yield* save(...)` with no catch (`blob.ts:333,345-352`), so
+    /// a storage failure defects the caller (HTTP prompt → the
+    /// defect layer's 500) instead of storing the message without
+    /// its file. Callers map the error through their existing
+    /// handling (prompt HTTP → `db_error_body` 500, whose
+    /// `SQLITE_FULL` message is `"Storage is full"`; async
+    /// `run_prompt` → `session.execution.failed`).
+    pub fn externalize_attachments(&self, session_id: &str, message_id: &str, files: &[Value]) -> anyhow::Result<Vec<Value>> {
         /// `media:<64 lowercase hex>` (bare hash in `media`) is an
         /// already-external ref; anything else is not a ref.
         fn media_ref_hash(value: &str) -> Option<&str> {
@@ -2213,8 +2354,9 @@ impl Engine {
                 Resolved::Bytes(bytes, uri_mime) => {
                     let mime = mime_in.or(uri_mime).unwrap_or_else(|| "application/octet-stream".to_string());
                     let hash = crate::storage::sha256_hex(&bytes);
-                    if self.db.put_blob(&hash, &bytes, &mime).is_err() {
-                        continue;
+                    if let Err(e) = self.db.put_blob(&hash, &bytes, &mime) {
+                        tracing::error!("failed to store blob {hash} (mime {mime}) for session {session_id} message {message_id}: {e}");
+                        return Err(e).context(format!("store blob {hash} for session {session_id} message {message_id}"));
                     }
                     (hash, Some(bytes.len() as u64), mime)
                 }
@@ -2249,7 +2391,7 @@ impl Engine {
             }
             out.push(part);
         }
-        out
+        Ok(out)
     }
 
     fn push_provider_error(&self, session_id: &str, agent: &str, pid: &str, mid: &str, err: &anyhow::Error) -> Value {
@@ -2268,20 +2410,65 @@ impl Engine {
         msg
     }
 
+    /// Persist an event row. Log-and-continue for every failure,
+    /// including `SQLITE_FULL` (r28-2 disposition): the bus event has
+    /// already been emitted in-RAM by every caller, so the event row
+    /// is an auxiliary projection, and several synchronous callers
+    /// (`update_info`, create) have already committed their primary
+    /// write before this point — propagating here would 500 a request
+    /// whose session/message already persisted. Documented divergence
+    /// from upstream's defect layer, which would fail the whole
+    /// request; the failure remains visible in the log (r20 G2).
     fn record_event(&self, session_id: &str, ty: &str, data: &Value) {
         if let Err(e) = self.db.insert_event(Some(session_id), ty, data) {
             tracing::error!("failed to persist event {ty} for session {session_id}: {e}");
         }
     }
 
+    /// Async prompt-loop message store: DB failures are logged and
+    /// execution continues memory-only (no HTTP response exists to
+    /// fail). On `SQLITE_FULL` the stored RAM copy is annotated with
+    /// `error: {type: "error", message: "Storage is full"}` — unless
+    /// the message already carries an `error` (provider-error
+    /// messages keep theirs) — so a client polling messages sees the
+    /// storage failure on the message instead of a silent success.
+    /// This is the clean seam available without restructuring the
+    /// prompt loop; the caller's own copy (used for the bus event)
+    /// is not annotated.
     fn push_message(&self, session_id: &str, msg: Value) {
+        let _ = self.push_message_inner(session_id, msg, false);
+    }
+
+    /// Synchronous-path message store (`compact`, `add_synthetic`):
+    /// on `SQLITE_FULL` the message is not kept in RAM and
+    /// [`SessionError::Storage`] is returned for the handler's 500.
+    /// Other DB errors keep the legacy log-and-continue.
+    fn push_message_checked(&self, session_id: &str, msg: Value) -> Result<(), SessionError> {
+        self.push_message_inner(session_id, msg, true)
+    }
+
+    fn push_message_inner(&self, session_id: &str, mut msg: Value, checked: bool) -> Result<(), SessionError> {
         if let Err(e) = self.db.insert_message(session_id, &msg) {
-            let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             tracing::error!("failed to persist message {msg_id} for session {session_id}: {e}");
+            if crate::storage::is_storage_full(&e) {
+                if checked {
+                    return Err(SessionError::Storage(e.to_string()));
+                }
+                if msg.get("error").is_none() {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.insert(
+                            "error".to_string(),
+                            serde_json::json!({"type": "error", "message": crate::types::db_error_message(&e.to_string())}),
+                        );
+                    }
+                }
+            }
         }
         if let Some(s) = self.sessions.lock().unwrap().get_mut(session_id) {
             s.messages.push(msg);
         }
+        Ok(())
     }
 
     fn to_chat(&self, session_id: &str) -> Vec<ChatMessage> {
@@ -2508,7 +2695,20 @@ impl Engine {
         // `files` for user messages and drops `content`).
         let mut all_files = inbox_files;
         all_files.extend(direct_files);
-        let file_refs = self.externalize_attachments(session_id, &user_id, &all_files);
+        let sess_dir = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
+        let media_blob_on = crate::config::experimental_media_blob(&sess_dir);
+        let file_refs = if media_blob_on {
+            // Blob-store failure propagates (upstream `save` orDie):
+            // no user message is stored without its files; the
+            // spawned caller surfaces `session.execution.failed`.
+            self.externalize_attachments(session_id, &user_id, &all_files)?
+        } else {
+            // Flag off (upstream `blob.ts:329` `externalizePayload`
+            // returns input unchanged): keep attachments inline
+            // verbatim — no blob row and no new ref; `media:` refs
+            // already stored stay refs.
+            all_files
+        };
         let mut content: Vec<Value> = vec![serde_json::json!({"type":"text","text": text})];
         content.extend(file_refs.clone());
         let mut user_msg = serde_json::json!({
@@ -2519,27 +2719,34 @@ impl Engine {
             "time": {"created": now_ms()}
         });
         if !file_refs.is_empty() {
-            user_msg["files"] = Value::Array(
-                file_refs
-                    .iter()
-                    .map(|r| {
-                        let mut entry = serde_json::Map::new();
-                        entry.insert("uri".to_string(), r.get("uri").cloned().unwrap_or(Value::Null));
-                        entry.insert(
-                            "mime".to_string(),
-                            r.get("mime")
-                                .cloned()
-                                .unwrap_or_else(|| serde_json::json!("application/octet-stream")),
-                        );
-                        for key in ["bytes", "name", "source"] {
-                            if let Some(v) = r.get(key) {
-                                entry.insert(key.to_string(), v.clone());
+            user_msg["files"] = if media_blob_on {
+                Value::Array(
+                    file_refs
+                        .iter()
+                        .map(|r| {
+                            let mut entry = serde_json::Map::new();
+                            entry.insert("uri".to_string(), r.get("uri").cloned().unwrap_or(Value::Null));
+                            entry.insert(
+                                "mime".to_string(),
+                                r.get("mime")
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!("application/octet-stream")),
+                            );
+                            for key in ["bytes", "name", "source"] {
+                                if let Some(v) = r.get(key) {
+                                    entry.insert(key.to_string(), v.clone());
+                                }
                             }
-                        }
-                        Value::Object(entry)
-                    })
-                    .collect(),
-            );
+                            Value::Object(entry)
+                        })
+                        .collect(),
+                )
+            } else {
+                // Inline-retained entries verbatim (upstream stored
+                // file as given): the ref mapping above would drop
+                // inline `data`/`url` payloads.
+                Value::Array(file_refs.clone())
+            };
         }
         self.push_message(session_id, user_msg);
         let delivered = serde_json::json!({"inboxID": user_id});
@@ -4094,7 +4301,7 @@ impl Engine {
             .position(|m| m.get("id").and_then(|v| v.as_str()) == Some(message_id.as_str()))
             .ok_or_else(|| SessionError::MessageNotFound(message_id.clone()))?;
         let kept: Vec<Value> = durable[..=boundary].to_vec();
-        self.truncate_messages_after(id, &durable, boundary);
+        self.truncate_messages_after(id, &durable, boundary)?;
         if let Some(state) = self.sessions.lock().unwrap().get_mut(id) {
             state.messages = kept;
         }
@@ -4122,9 +4329,15 @@ impl Engine {
                     }
                 }
             })
-            .map_err(|_| SessionError::NotFound(id.to_string()))?;
+            .map_err(|e| storage_full_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
         if let Err(e) = self.db.set_revert(id, revert) {
             tracing::error!("failed to persist revert state for session {id}: {e}");
+            // `update_info` above already persisted the info blob
+            // (incl. the revert value, coalesced); a FULL on the
+            // explicit mirror write still surfaces as the 500.
+            if let Some(storage_err) = storage_full_error(&e) {
+                return Err(storage_err);
+            }
         }
         Ok(info)
     }
@@ -4143,15 +4356,21 @@ impl Engine {
     /// failures are logged (the boundary `rowid` lookup itself stays
     /// best-effort: a missing row is the expected memory-only case,
     /// not an error), and ref release likewise logs and continues.
-    fn truncate_messages_after(&self, id: &str, durable: &[Value], boundary: usize) {
+    /// A `SQLITE_FULL` delete failure is propagated as
+    /// [`SessionError::Storage`] (first failure wins; blob-ref
+    /// release is then skipped, since the rows it counted on are
+    /// still present) so `commit_revert` surfaces the 500 before
+    /// touching memory.
+    fn truncate_messages_after(&self, id: &str, durable: &[Value], boundary: usize) -> Result<(), SessionError> {
         if boundary + 1 >= durable.len() {
-            return;
+            return Ok(());
         }
         let boundary_id = durable[boundary].get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let dropped_ids: Vec<String> = durable[boundary + 1..]
             .iter()
             .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
+        let mut full: Option<SessionError> = None;
         {
             let conn = self.db.conn.lock().unwrap();
             let seq: Option<i64> = conn
@@ -4168,6 +4387,9 @@ impl Engine {
                         rusqlite::params![id, seq],
                     ) {
                         tracing::error!("failed to truncate messages after rowid {seq} for session {id}: {e}");
+                        if full.is_none() {
+                            full = storage_full_error(&anyhow::Error::new(e));
+                        }
                     }
                 }
                 None => {
@@ -4177,10 +4399,16 @@ impl Engine {
                             rusqlite::params![id, dropped.as_str()],
                         ) {
                             tracing::error!("failed to truncate message {dropped} for session {id}: {e}");
+                            if full.is_none() {
+                                full = storage_full_error(&anyhow::Error::new(e));
+                            }
                         }
                     }
                 }
             }
+        }
+        if let Some(storage_err) = full {
+            return Err(storage_err);
         }
         // `Db::release_refs_for_messages` takes the connection lock
         // itself, so it runs after the block above releases it.
@@ -4188,6 +4416,7 @@ impl Engine {
         if let Err(e) = self.db.release_refs_for_messages(id, &dropped_refs) {
             tracing::error!("failed to release blob refs of truncated messages for session {id}: {e}");
         }
+        Ok(())
     }
 }
 
@@ -5234,6 +5463,153 @@ mod tests {
         info["id"].as_str().unwrap().to_string()
     }
 
+    /// Cap the in-memory DB at its current page count (upstream
+    /// defect-response leg-1 trick): writes needing growth then fail
+    /// with `SQLITE_FULL`. Callers use oversized values so the write
+    /// really needs new overflow pages.
+    fn cap_db_at_current_size(engine: &Engine) {
+        let conn = engine.db.conn.lock().unwrap();
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        conn.execute_batch(&format!("PRAGMA max_page_count = {pages}")).unwrap();
+    }
+
+    #[test]
+    fn storage_full_error_maps_only_full() {
+        assert!(matches!(
+            storage_full_error(&anyhow::anyhow!("database or disk is full")),
+            Some(SessionError::Storage(_))
+        ));
+        assert!(storage_full_error(&anyhow::anyhow!("session not found")).is_none());
+        assert!(storage_full_error(&anyhow::anyhow!("database is locked")).is_none());
+    }
+
+    /// r28-2: synchronous create under SQLITE_FULL propagates
+    /// `SessionError::Storage` (handler maps it via `db_error_body`
+    /// to the 500 `UnknownError`/"Storage is full" shape) and leaves
+    /// no session in RAM or DB.
+    #[test]
+    fn storage_full_create_propagates() {
+        let engine = engine_at(".");
+        cap_db_at_current_size(&engine);
+        let err = engine
+            .create_session_with(CreateSessionInput {
+                title: Some("x".repeat(200_000)),
+                ..Default::default()
+            })
+            .unwrap_err();
+        match &err {
+            SessionError::Storage(m) => {
+                assert!(m.contains("database or disk is full"), "{m}");
+                let body = crate::types::db_error_body(m);
+                assert_eq!(body["_tag"], "UnknownError");
+                assert_eq!(body["message"], "Storage is full");
+                let r = body["ref"].as_str().unwrap();
+                assert_eq!(r.len(), 12, "{r}");
+                assert!(
+                    r.starts_with("err_") && r[4..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                    "{r}"
+                );
+            }
+            other => panic!("expected Storage, got {other:?}"),
+        }
+        assert!(engine.list().is_empty());
+    }
+
+    /// r28-2: synchronous patch under SQLITE_FULL propagates
+    /// `Storage` (previously collapsed to `NotFound`/404 via
+    /// `update_info`'s error mapping).
+    #[test]
+    fn storage_full_patch_propagates_not_notfound() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        cap_db_at_current_size(&engine);
+        let err = engine
+            .patch_session(&id, &serde_json::json!({"metadata": {"blob": "x".repeat(200_000)}}))
+            .unwrap_err();
+        assert!(matches!(err, SessionError::Storage(_)), "{err:?}");
+    }
+
+    /// r28-2: checked prompt enqueue under SQLITE_FULL propagates
+    /// and queues nothing (the HTTP prompt handler turns this into
+    /// the leg-1 500).
+    #[test]
+    fn storage_full_enqueue_checked_propagates() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        cap_db_at_current_size(&engine);
+        let err = engine
+            .enqueue_with_id_checked(&id, "msg_full", "user", serde_json::json!({"text": "x".repeat(200_000)}), "steer")
+            .unwrap_err();
+        assert!(matches!(err, SessionError::Storage(_)), "{err:?}");
+        assert!(engine.list_inbox(&id).is_empty());
+    }
+
+    /// r28-2: async `push_message` under SQLITE_FULL keeps the
+    /// message in RAM but annotates its `error` with the storage
+    /// failure; the checked form propagates and keeps nothing. A
+    /// pre-existing provider `error` is not overwritten.
+    #[test]
+    fn storage_full_push_message_annotates_async_copy() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        cap_db_at_current_size(&engine);
+        let big = "x".repeat(200_000);
+        let checked_msg = serde_json::json!({"id": "msg_checked", "sessionID": id, "role": "assistant", "type": "assistant", "content": [{"type": "text", "text": big}]});
+        let err = engine.push_message_checked(&id, checked_msg).unwrap_err();
+        assert!(matches!(err, SessionError::Storage(_)), "{err:?}");
+        assert!(engine.messages(&id).is_empty());
+
+        engine.push_message(
+            &id,
+            serde_json::json!({"id": "msg_async", "sessionID": id, "role": "user", "type": "user", "content": [{"type": "text", "text": big}]}),
+        );
+        let msgs = engine.messages(&id);
+        let stored = msgs
+            .iter()
+            .find(|m| m.get("id").and_then(|v| v.as_str()) == Some("msg_async"))
+            .expect("async copy kept");
+        assert_eq!(
+            stored.pointer("/error/message").and_then(|v| v.as_str()),
+            Some("Storage is full"),
+            "{stored}"
+        );
+
+        engine.push_message(
+            &id,
+            serde_json::json!({"id": "msg_provider", "sessionID": id, "role": "assistant", "type": "assistant", "error": {"type": "error", "message": "provider boom"}, "content": [{"type": "text", "text": big}]}),
+        );
+        let msgs = engine.messages(&id);
+        let stored = msgs
+            .iter()
+            .find(|m| m.get("id").and_then(|v| v.as_str()) == Some("msg_provider"))
+            .expect("provider copy kept");
+        assert_eq!(
+            stored.pointer("/error/message").and_then(|v| v.as_str()),
+            Some("provider boom"),
+            "{stored}"
+        );
+    }
+
+    /// r28-2: staging a revert whose boundary needs new pages under
+    /// SQLITE_FULL propagates `Storage` through `set_revert_state`.
+    #[test]
+    fn storage_full_stage_revert_propagates() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        let huge_id = format!("msg_{}", "y".repeat(100_000));
+        engine
+            .db
+            .insert_message(
+                &id,
+                &serde_json::json!({"id": huge_id, "sessionID": id, "role": "user", "type": "user", "content": []}),
+            )
+            .unwrap();
+        engine.ensure_loaded(&id, &engine.get(&id).unwrap());
+        cap_db_at_current_size(&engine);
+        let err = engine.stage_revert(&id, &huge_id).unwrap_err();
+        assert!(matches!(err, SessionError::Storage(_)), "{err:?}");
+    }
+
     /// `context_usage` returns exactly the required
     /// `SessionContextUsage.Info` fields, estimates tokens at
     /// chars/4 over the active epoch, and takes step/cache counts
@@ -5927,7 +6303,7 @@ mod tests {
         assert_eq!(remaining[1]["id"], serde_json::json!(third.id));
 
         // Deleting the session drops its pending inbox items.
-        assert!(engine.delete(&id));
+        assert!(engine.delete(&id).unwrap());
         assert!(engine.list_inbox(&id).is_empty());
     }
 
@@ -5946,17 +6322,19 @@ mod tests {
 
         let doomed = engine.enqueue(&id, "user", serde_json::json!({"text": "cancel me with media"}), "queue");
         // Externalize under the inbox id, as the prompt HTTP path does.
-        let refs = engine.externalize_attachments(
-            &id,
-            &doomed.id,
-            &serde_json::json!([
-                {"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"},
-                {"data": "c2hhcmVk", "mime": "image/png", "name": "shared.png"}
-            ])
-            .as_array()
-            .unwrap()
-            .clone(),
-        );
+        let refs = engine
+            .externalize_attachments(
+                &id,
+                &doomed.id,
+                &serde_json::json!([
+                    {"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"},
+                    {"data": "c2hhcmVk", "mime": "image/png", "name": "shared.png"}
+                ])
+                .as_array()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
         assert_eq!(refs.len(), 2);
         let solo = crate::storage::sha256_hex(b"hello");
         let shared = crate::storage::sha256_hex(b"shared");
@@ -5997,14 +6375,16 @@ mod tests {
         // Consuming (not cancelling) an item keeps its refs: they now
         // belong to the delivered message under the same id.
         let delivered = engine.enqueue(&id, "user", serde_json::json!({"text": "deliver me"}), "queue");
-        engine.externalize_attachments(
-            &id,
-            &delivered.id,
-            &serde_json::json!([{"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"}])
-                .as_array()
-                .unwrap()
-                .clone(),
-        );
+        engine
+            .externalize_attachments(
+                &id,
+                &delivered.id,
+                &serde_json::json!([{"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"}])
+                    .as_array()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
         let (message_id, _, _) = engine.next_user_message(&id, "fallback".to_string());
         assert_eq!(message_id, delivered.id);
         assert_eq!(engine.db.refcount(&solo).unwrap(), 1);
@@ -6171,7 +6551,7 @@ mod tests {
         .as_array()
         .unwrap()
         .clone();
-        let refs = engine.externalize_attachments("ses_test", "msg_test", &files);
+        let refs = engine.externalize_attachments("ses_test", "msg_test", &files).unwrap();
         assert_eq!(refs.len(), 3);
 
         let hello_hash = crate::storage::sha256_hex(b"hello");
@@ -6217,7 +6597,7 @@ mod tests {
         .as_array()
         .unwrap()
         .clone();
-        let refs = engine.externalize_attachments("ses_test", "msg_test", &files);
+        let refs = engine.externalize_attachments("ses_test", "msg_test", &files).unwrap();
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0]["media"], serde_json::json!(crate::storage::sha256_hex(b"hello")));
         assert_eq!(refs[0]["mime"], serde_json::json!("application/octet-stream"));
@@ -6235,7 +6615,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        let refs = engine.externalize_attachments("ses_test", "msg_test", &files);
+        let refs = engine.externalize_attachments("ses_test", "msg_test", &files).unwrap();
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0]["media"], serde_json::json!(hash));
         assert_eq!(refs[0]["uri"], serde_json::json!(format!("media:{hash}")));
@@ -6243,6 +6623,48 @@ mod tests {
         assert_eq!(refs[0]["name"], serde_json::json!("again.png"));
         assert!(refs[0].get("bytes").is_none());
         assert!(engine.db.list_blob_hashes().unwrap().is_empty());
+    }
+
+    /// r29-2: a `put_blob` failure under `SQLITE_FULL` propagates
+    /// out of `externalize_attachments` (upstream `save` `orDie`)
+    /// instead of silently dropping the file: the error chain
+    /// still carries the rusqlite full-disk text the HTTP prompt
+    /// handler maps via `db_error_body` to the 500 "Storage is
+    /// full" defect shape, and no blob row is left behind.
+    #[test]
+    fn externalize_blob_storage_full_propagates() {
+        let engine = engine_at(".");
+        cap_db_at_current_size(&engine);
+        // "eHh4" decodes to "xxx"; repeated, it needs new pages
+        // the capped DB cannot provide.
+        let files = serde_json::json!([{"data": "eHh4".repeat(50_000), "mime": "text/plain", "name": "big.txt"}])
+            .as_array()
+            .unwrap()
+            .clone();
+        let err = engine.externalize_attachments("ses_test", "msg_test", &files).unwrap_err();
+        assert!(crate::storage::is_storage_full(&err), "{err:#}");
+        let body = crate::types::db_error_body(&format!("{err:#}"));
+        assert_eq!(body["_tag"], "UnknownError");
+        assert_eq!(body["message"], "Storage is full");
+        let big_hash = crate::storage::sha256_hex("xxx".repeat(50_000).as_bytes());
+        assert!(matches!(engine.db.get_blob(&big_hash), Ok(None)), "no blob row left behind");
+    }
+
+    /// r29-2: any other `put_blob` failure (here: dropped `blobs`
+    /// table, a non-FULL error) also propagates, with context,
+    /// rather than silently skipping the file — upstream `save`
+    /// `orDie`s on every DB error, not only `SQLITE_FULL`.
+    #[test]
+    fn externalize_blob_failure_propagates() {
+        let engine = engine_at(".");
+        engine.db.conn.lock().unwrap().execute_batch("DROP TABLE blobs").unwrap();
+        let files = serde_json::json!([{"data": "aGVsbG8=", "mime": "text/plain", "name": "hi.txt"}])
+            .as_array()
+            .unwrap()
+            .clone();
+        let err = engine.externalize_attachments("ses_test", "msg_test", &files).unwrap_err();
+        assert!(!crate::storage::is_storage_full(&err), "{err:#}");
+        assert!(format!("{err:#}").contains("store blob"), "{err:#}");
     }
 
     fn durable_ids(engine: &Engine, id: &str) -> Vec<String> {

@@ -1225,9 +1225,13 @@ fn blob_create_hello_media_then_content_roundtrip_200() {
 /// with base64 `"hello"` -> 200; following via the messages list, the
 /// user content (stringified) contains a 64-hex media hash. Tolerant
 /// by design: any 64-hex substring qualifies, not a pinned hash.
+/// Served with `experimental.media_blob:true` explicitly (upstream
+/// `media.test.ts:70` fixture sets the flag on the same way): prompt
+/// externalization is flag-gated, so an unset config-gated server
+/// keeps the file inline and stores no referenced blob.
 #[test]
 fn prompt_files_attachment_stores_referenced_media_blob() {
-    let server = start_server();
+    let server = start_server_with_config(Some(r#"{"experimental":{"media_blob":true}}"#));
     let session_id = create_session(server.port);
 
     let prompt = post_prompt_hello_file(server.port, &session_id);
@@ -1252,9 +1256,12 @@ fn prompt_files_attachment_stores_referenced_media_blob() {
 /// sha256(`"hello"`)), prompt the same bytes as a file attachment as
 /// an additional reference for referenced-only serving, then
 /// GET `/api/experimental/media/{sha256}` -> 200 with body `"hello"`.
+/// Flag explicitly on: the prompt reference that makes the seeded
+/// blob referenced-only-servable only materializes when prompt
+/// externalization is enabled for the session location.
 #[test]
 fn media_get_seeded_hello_blob_by_sha256_hash_200_hello() {
-    let server = start_server();
+    let server = start_server_with_config(Some(r#"{"experimental":{"media_blob":true}}"#));
     let session_id = create_session(server.port);
 
     let created = post_blob_raw(server.port, &session_id, "hello", "text/plain");
@@ -2494,10 +2501,11 @@ fn media_invalid_hash_400() {
 /// `mime:"image/png"` — prompt externalization stores the blob and records
 /// the reference `media_get` requires (referenced-only serving: a
 /// blob-only seed reads 404). Prompt mime wins over the blob claim, so both
-/// seed steps use `image/png`.
+/// seed steps use `image/png`. Flag explicitly on so the prompt
+/// externalization recording the reference actually runs.
 #[test]
 fn media_stored_blob_headers_and_304() {
-    let server = start_server();
+    let server = start_server_with_config(Some(r#"{"experimental":{"media_blob":true}}"#));
     let session_id = create_session(server.port);
 
     let created = post_blob_raw(server.port, &session_id, "hello", "image/png");
@@ -2622,12 +2630,15 @@ fn media_capability_gated_refs() {
 ///   `files:[{uri:"media:<unref>"}]` is rejected 400
 ///   `InvalidRequestError` ("media reference is not available",
 ///   `session_prompt` guard) and the blob stays 404;
-/// - flag off (explicit `false`): header alone is not enough —
-///   `keep_refs` needs flag && capability, so files hydrate inline.
-/// Both variants: prompt-referenced hello serves 200 from the media
-/// route, blob-only unreferenced media 404s — serving is
-/// referenced-only regardless of the flag (`media_get` in
-/// `routes_misc.rs` never consults it).
+/// - flag off (explicit `false`): prompt externalization is gated
+///   off (upstream `blob.ts:329` returns input unchanged), so the
+///   prompt payload itself and the stored message keep hello inline
+///   (`data`, despite the capability header), the prompt records no
+///   reference, and the blob-only hello seed stays unserved (404).
+/// Media serving itself is referenced-only regardless of the flag
+/// (`media_get` in `routes_misc.rs` never consults it): flag on, the
+/// prompt-referenced hello serves 200; blob-only unreferenced media
+/// 404s in both variants.
 #[test]
 fn media_project_flag_serves_only_referenced_blobs() {
     let cap: &[(&str, &str)] = &[("X-OpenCode-Capabilities", "experimental-media-uri")];
@@ -2652,6 +2663,16 @@ fn media_project_flag_serves_only_referenced_blobs() {
             "project-flag prompt externalize (on={flag_on}) body: {}",
             prompt.body
         );
+        if !flag_on {
+            // Gated off at ingestion: the queued prompt payload keeps
+            // the inline file as given, no `media:` ref minted.
+            assert_contains(&prompt.body, "\"data\":\"aGVsbG8=\"", "flag off prompt payload keeps inline data");
+            assert!(
+                !prompt.body.contains(&format!("\"uri\":\"media:{HELLO_SHA256}\"")),
+                "flag off prompt payload must not externalize to media: ref: {}",
+                prompt.body
+            );
+        }
 
         // Capability header in both variants; the project flag decides.
         let needle = if flag_on {
@@ -2677,7 +2698,7 @@ fn media_project_flag_serves_only_referenced_blobs() {
             assert_contains(
                 &messages.body,
                 "\"data\":\"aGVsbG8=\"",
-                "flag off hydrates inline data despite capability",
+                "flag off keeps inline data despite capability",
             );
             assert!(
                 !messages.body.contains(&format!("\"uri\":\"media:{HELLO_SHA256}\"")),
@@ -2686,14 +2707,20 @@ fn media_project_flag_serves_only_referenced_blobs() {
             );
         }
 
-        // Referenced-only serving in both variants.
-        let media = http_request(server.port, "GET", &format!("/api/experimental/media/{HELLO_SHA256}"), None);
-        assert_eq!(
-            media.status, 200,
-            "project-flag referenced media (on={flag_on}) body: {}",
-            media.body
-        );
-        assert_eq!(media.body, "hello", "project-flag referenced media bytes");
+        // Referenced-only serving: flag on, the prompt reference
+        // makes hello servable; flag off, the prompt externalized
+        // nothing, so the blob-only hello seed is still unreferenced.
+        if flag_on {
+            let media = http_request(server.port, "GET", &format!("/api/experimental/media/{HELLO_SHA256}"), None);
+            assert_eq!(
+                media.status, 200,
+                "project-flag referenced media (on={flag_on}) body: {}",
+                media.body
+            );
+            assert_eq!(media.body, "hello", "project-flag referenced media bytes");
+        } else {
+            assert_media_not_found(server.port, HELLO_SHA256);
+        }
         assert_media_not_found(server.port, UNREF_SHA256);
 
         if flag_on {
@@ -2708,6 +2735,54 @@ fn media_project_flag_serves_only_referenced_blobs() {
             assert_media_not_found(server.port, UNREF_SHA256);
         }
     }
+}
+
+/// Round 27 flag gate (upstream `blob.ts:329` + `flag-channel.test.ts`
+/// latest-channel shape): with `experimental.media_blob:false`
+/// explicitly in the project config, a prompt carrying an inline
+/// image file does NOT externalize — no referenced blob is minted
+/// (media route 404s the content hash) and both the queued prompt
+/// payload and the stored user message keep the inline `data`.
+/// The flag-true twin is pinned by
+/// `prompt_files_attachment_stores_referenced_media_blob` /
+/// `media_capability_gated_refs` (explicit `true` config, mirroring
+/// upstream `media.test.ts` fixtures).
+#[test]
+fn media_flag_off_prompt_keeps_inline_and_mints_no_blob() {
+    let server = start_server_with_config(Some(r#"{"experimental":{"media_blob":false}}"#));
+    let session_id = create_session(server.port);
+
+    let prompt = post_json(
+        server.port,
+        &format!("/api/session/{session_id}/prompt"),
+        r#"{"text":"look","files":[{"mime":"image/png","data":"aGVsbG8=","name":"shot.png"}]}"#,
+    );
+    assert_eq!(prompt.status, 200, "flag-off prompt body: {}", prompt.body);
+    assert_contains(
+        &prompt.body,
+        "\"data\":\"aGVsbG8=\"",
+        "flag-off prompt payload keeps inline image data",
+    );
+    assert!(
+        !prompt.body.contains(&format!("\"uri\":\"media:{HELLO_SHA256}\"")),
+        "flag-off prompt payload must not mint a media: ref: {}",
+        prompt.body
+    );
+
+    // Capability header alone cannot resurrect a ref: stored message
+    // files stay inline under it while the project flag is false.
+    let cap: &[(&str, &str)] = &[("X-OpenCode-Capabilities", "experimental-media-uri")];
+    let messages = poll_messages_until(server.port, &session_id, cap, "\"data\":\"aGVsbG8=\"", Duration::from_secs(3));
+    assert_eq!(messages.status, 200, "flag-off messages body: {}", messages.body);
+    assert!(
+        !messages.body.contains(&format!("\"uri\":\"media:{HELLO_SHA256}\"")),
+        "flag-off stored message must not expose a media: ref: {}",
+        messages.body
+    );
+
+    // No blob row / ref minted by the prompt: the content hash is
+    // not servable (missing and unreferenced read identically).
+    assert_media_not_found(server.port, HELLO_SHA256);
 }
 
 /// ACTIVE Round 3 (expected red until routes_misc lands; notes B1).

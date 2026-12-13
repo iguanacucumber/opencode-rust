@@ -29,15 +29,23 @@
 //! `4404`/`1012`, and ticket-gated attach. This module is a stdio shell
 //! reached through pipes, so none of that holds:
 //!
-//! - No PTY ioctl: there is no `TIOCSWINSZ`, so cols/rows cannot resize
-//!   anything. Resize *messages* (HTTP `pty.update` handled by the future
-//!   route layer through [`PtyHub::resize`], or a JSON text frame such as
+//! - Initial winsize can be real, post-spawn resize cannot: when the
+//!   util-linux `script` + fd-scrubbing wrapper chain is available
+//!   (see [`spawn_terminal_clean`] / the spawn section below), a sized
+//!   hub spawn and the classic [`ws_handler`] spawn run on a real PTY
+//!   slave whose initial size is set by an inner `stty cols/rows`
+//!   prefix before `exec`. This process still holds no master/slave fd,
+//!   so there is no `TIOCSWINSZ` after spawn: resize *messages* (HTTP
+//!   `pty.update` handled by the future route layer through
+//!   [`PtyHub::resize`], or a JSON text frame such as
 //!   `{"cols":120,"rows":40}` arriving here) are only **recorded** as a
-//!   [`TerminalSize`] on the handle / in `ws_handler`; programs never see
-//!   a window-size change.
-//! - No line discipline: the shell is non-interactive. No prompt, no
-//!   echo of typed input by the kernel, no line editing, and control
-//!   bytes are literal input — `0x03` (Ctrl-C) does not raise SIGINT and
+//!   [`TerminalSize`] on the handle / in `ws_handler`; programs never
+//!   see a post-spawn window-size change.
+//! - Line discipline (`isatty() == true`, kernel echo, canonical
+//!   input, ONLCR) holds only on that real-PTY path. On the stdio
+//!   fallback the shell is non-interactive: no prompt, no echo of
+//!   typed input by the kernel, no line editing, and control bytes
+//!   are literal input — `0x03` (Ctrl-C) does not raise SIGINT and
 //!   `0x1a` (Ctrl-Z) does not suspend. Programs also see
 //!   `isatty() == false`, so many buffer their output or disable colour
 //!   and paging.
@@ -68,7 +76,7 @@
 //! file intentionally does not touch `main.rs` or `routes_misc.rs`.
 
 use axum::extract::ws::{Message, WebSocket};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -94,9 +102,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-/// Recorded terminal size. With a stdio shell this is bookkeeping only:
-/// nothing performs the PTY window-size ioctl, so the child never
-/// observes a resize (see the module-level limitations).
+/// Recorded terminal size. Named at create, it becomes the child's
+/// real initial winsize on the `script`+wrapper spawn path (see
+/// [`spawn_terminal_clean`]); with a stdio shell it is bookkeeping
+/// only, and post-spawn changes are always record-only — nothing
+/// performs a later PTY window-size ioctl (see the module-level
+/// limitations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalSize {
     /// Columns (`cols` / `columns` in resize messages).
@@ -116,6 +127,16 @@ impl TerminalSize {
 impl Default for TerminalSize {
     fn default() -> Self {
         Self { cols: 80, rows: 24 }
+    }
+}
+
+/// Effective size for spawn/record: a zero dimension falls back to the
+/// [`TerminalSize`] default (80x24), matching `script_command`.
+fn effective_size(size: TerminalSize) -> TerminalSize {
+    let default = TerminalSize::default();
+    TerminalSize {
+        cols: if size.cols == 0 { default.cols } else { size.cols },
+        rows: if size.rows == 0 { default.rows } else { size.rows },
     }
 }
 
@@ -418,11 +439,19 @@ fn attach_broadcast_locked(state: &mut HandleAttachState, event: &serde_json::Va
 }
 
 fn attach_promote_latest_locked(state: &mut HandleAttachState) -> Option<String> {
-    let best = state
+    let Some(best) = state
         .subscribers
         .iter()
         .max_by_key(|(_, sub)| sub.last_control)
-        .map(|(id, _)| id.clone())?;
+        .map(|(id, _)| id.clone())
+    else {
+        // No survivors (e.g. sole-controller detach): clear the stale
+        // controller, mirroring upstream `controller = promote_latest(..)`
+        // -> `None`, so the next non-takeover controller attach is granted
+        // instead of refused forever behind a phantom controller.
+        state.controller = None;
+        return None;
+    };
     if let Some(sub) = state.subscribers.get_mut(&best) {
         sub.controller = true;
         sub.last_control = state.generation;
@@ -432,7 +461,10 @@ fn attach_promote_latest_locked(state: &mut HandleAttachState) -> Option<String>
 }
 
 impl PtyHandle {
-    pub(crate) fn new(id: String, cmd: Vec<String>, cwd: PathBuf, mut child: Child) -> Self {
+    /// Create a handle for a spawned child with the create-time
+    /// recorded size (the child's real initial winsize when spawned
+    /// via the sized hub path; zero dimensions fall back to 80x24).
+    pub(crate) fn new_with_size(id: String, cmd: Vec<String>, cwd: PathBuf, mut child: Child, size: TerminalSize) -> Self {
         let pid = child.id();
         let stdin = child.stdin.take();
         let output = Arc::new(Mutex::new(OutputBuffer::with_capacity(PERSISTENT_REPLAY_CAPACITY_BYTES)));
@@ -452,21 +484,25 @@ impl PtyHandle {
             cwd,
             child: Arc::new(Mutex::new(child)),
             stdin: Arc::new(Mutex::new(stdin)),
-            size: Arc::new(Mutex::new(TerminalSize::default())),
+            size: Arc::new(Mutex::new(effective_size(size))),
             output,
             output_readers,
             attach: Arc::new(Mutex::new(HandleAttachState::default())),
         }
     }
 
-    /// Last recorded terminal size (default 80x24; resize is record-only).
+    /// Last recorded terminal size (the create size, default 80x24;
+    /// post-spawn resize is record-only).
     #[must_use]
     pub fn size(&self) -> TerminalSize {
         *lock(&self.size)
     }
 
     /// Record a new terminal size and return the previous one. No ioctl
-    /// is performed: a stdio shell has no window size to change.
+    /// is performed: this process holds no PTY master fd, so a stdio
+    /// shell has no window size to change and a `script`-backed child
+    /// never sees a post-spawn resize. Only the create-time size
+    /// (set at spawn) is real winsize.
     pub fn set_size(&self, size: TerminalSize) -> TerminalSize {
         std::mem::replace(&mut *lock(&self.size), size)
     }
@@ -705,13 +741,14 @@ impl PtyHandle {
         if size_changed {
             drop(state);
             self.set_size(TerminalSize::new(cols, rows));
+            let checkpoint_base64 = snapshot_checkpoint_base64(&self.snapshot_text());
             let mut state = lock(&self.attach);
             let resized = serde_json::json!({
                 "type": "resized",
                 "cols": cols,
                 "rows": rows,
                 "generation": state.generation,
-                "checkpoint_base64": "",
+                "checkpoint_base64": checkpoint_base64,
             });
             attach_broadcast_locked(&mut state, &resized);
         }
@@ -734,13 +771,14 @@ impl PtyHandle {
             }
         }
         self.set_size(TerminalSize::new(cols, rows));
+        let checkpoint_base64 = snapshot_checkpoint_base64(&self.snapshot_text());
         let mut state = lock(&self.attach);
         let resized = serde_json::json!({
             "type": "resized",
             "cols": cols,
             "rows": rows,
             "generation": state.generation,
-            "checkpoint_base64": "",
+            "checkpoint_base64": checkpoint_base64,
         });
         attach_broadcast_locked(&mut state, &resized);
         Ok(())
@@ -922,7 +960,21 @@ impl PtyHub {
         }
     }
 
-    /// Spawn `cmd` in `cwd` under a caller-chosen `id`.
+    /// Like [`PtyHub::create`] with an explicit create-time
+    /// [`TerminalSize`] (see [`PtyHub::create_with_id_env_size`]).
+    pub fn create_with_size(&self, cmd: Vec<String>, cwd: PathBuf, size: TerminalSize) -> io::Result<String> {
+        loop {
+            let id = crate::types::gen_id("pty");
+            match self.create_with_id_size(id, cmd.clone(), cwd.clone(), size) {
+                Ok(id) => return Ok(id),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Spawn `cmd` in `cwd` under a caller-chosen `id` (stdio pipes,
+    /// recorded size 80x24).
     ///
     /// Fails with `InvalidInput` for an empty id and `AlreadyExists` for
     /// a duplicate id (checked before spawning, so no child leaks).
@@ -930,9 +982,42 @@ impl PtyHub {
         self.create_with_id_env(id, cmd, cwd, &[])
     }
 
+    /// Like [`PtyHub::create_with_id`] with a create-time size.
+    pub fn create_with_id_size(&self, id: String, cmd: Vec<String>, cwd: PathBuf, size: TerminalSize) -> io::Result<String> {
+        self.create_with_id_env_size(id, cmd, cwd, &[], size)
+    }
+
     /// Like [`PtyHub::create_with_id`], with explicit extra environment
     /// entries for the child (daemon-owned `create_pty`).
     pub fn create_with_id_env(&self, id: String, cmd: Vec<String>, cwd: PathBuf, env: &[(String, String)]) -> io::Result<String> {
+        self.create_with_id_env_inner(id, cmd, cwd, env, None)
+    }
+
+    /// Like [`PtyHub::create_with_id_env`] with an explicit create-time
+    /// [`TerminalSize`]: the size is recorded on the handle and, when
+    /// the `script`+wrapper chain is available, becomes the child's
+    /// real initial winsize ([`spawn_terminal_clean`]). Without the
+    /// chain the child is a stdio pipe and the size is record-only.
+    /// Post-spawn resize stays record-only either way.
+    pub fn create_with_id_env_size(
+        &self,
+        id: String,
+        cmd: Vec<String>,
+        cwd: PathBuf,
+        env: &[(String, String)],
+        size: TerminalSize,
+    ) -> io::Result<String> {
+        self.create_with_id_env_inner(id, cmd, cwd, env, Some(size))
+    }
+
+    fn create_with_id_env_inner(
+        &self,
+        id: String,
+        cmd: Vec<String>,
+        cwd: PathBuf,
+        env: &[(String, String)],
+        size: Option<TerminalSize>,
+    ) -> io::Result<String> {
         if id.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "pty id must not be empty"));
         }
@@ -945,19 +1030,32 @@ impl PtyHub {
                 format!("pty session already exists: {id}"),
             ));
         }
-        // Captured stdio pipes (not null, and not the `script` PTY):
-        // reader threads in `PtyHandle::new` drain both pipes into the
-        // replay ring from spawn. The stdio path also preserves the
-        // spawn-failure contract (missing program/cwd -> `Err`, nothing
-        // inserted) and direct-child kill semantics. A `script`-PTY hub
-        // child would be an immortal orphan when the server dies (its
-        // pty master never sees stdin EOF, and it inherits ancestor
-        // fds such as a harness flock) — observed deadlocking later
-        // flock-wrapped cargo runs; a stdio child's stdin pipe EOFs on
-        // server death instead. Real-PTY fidelity for hub children is
-        // future work once spawning can close inherited fds.
-        let child = spawn_child_env(&cmd, &cwd, true, env)?;
-        let handle = PtyHandle::new(id.clone(), cmd, cwd, child);
+        // Sized creates go through `spawn_terminal_clean`: reader
+        // threads in `PtyHandle::new_with_size` drain both pipes into
+        // the replay ring from spawn. When `script`+wrapper are
+        // present the child runs on a real PTY at the requested
+        // initial winsize (`stty cols/rows; exec …` inside `script`),
+        // and the wrapper closes every inherited fd >2 before exec,
+        // so no ancestor flock (or other harness fd) copy survives
+        // into the long-lived child. That fd hygiene is what makes
+        // this safe where a bare `script` hub child deadlocked later
+        // flock-wrapped cargo runs (it held the lock description
+        // forever as an orphan: its pty master never sees stdin EOF).
+        // Without the chain, `spawn_terminal_clean` falls back to the
+        // stdio spawn below, preserving the spawn-failure contract
+        // (missing program/cwd -> `Err`, nothing inserted). Unsized
+        // creates keep that stdio spawn unconditionally (the ordinary
+        // `pty_create` registration child has no size and no output
+        // consumer; `docs/r29-winsize.md` §10 step 2).
+        let (child, recorded_size) = match size {
+            Some(size) => {
+                let size = effective_size(size);
+                let term = spawn_terminal_clean(&cmd, &cwd, size.cols, size.rows, env)?;
+                (term.child, size)
+            }
+            None => (spawn_child_env(&cmd, &cwd, true, env)?, TerminalSize::default()),
+        };
+        let handle = PtyHandle::new_with_size(id.clone(), cmd, cwd, child, recorded_size);
         sessions.insert(id.clone(), handle);
         Ok(id)
     }
@@ -983,8 +1081,9 @@ impl PtyHub {
         }
     }
 
-    /// Record a terminal size for a session (record-only, no ioctl).
-    /// Returns `false` when the id is unknown.
+    /// Record a terminal size for a session (post-spawn record-only,
+    /// no ioctl; only the create-time size is real winsize on the
+    /// `script`+wrapper path). Returns `false` when the id is unknown.
     pub fn resize(&self, id: &str, size: TerminalSize) -> bool {
         match self.get(id) {
             Some(handle) => {
@@ -1167,6 +1266,16 @@ fn pty_close_frame(code: u16) -> Message {
     Message::Close(Some(axum::extract::ws::CloseFrame {
         code,
         reason: reason.into(),
+    }))
+}
+
+/// Normal-closure frame sent after a terminal `exited` event
+/// (upstream `runPtySocket` queues `CloseEvent(1000)` on end: code
+/// 1000, empty reason).
+fn normal_close_frame() -> Message {
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: 1000,
+        reason: "".into(),
     }))
 }
 
@@ -1442,6 +1551,10 @@ fn attached_effective_title(info: &serde_json::Value, shell_title: Option<String
 /// only this socket (promoting the next controller): the hub child
 /// and its ring survive. The socket is registered in the
 /// live-socket registry for reload closes (1012) like [`ws_handler`].
+/// Input arriving before the attach handshake completes is dropped
+/// (upstream `onMessage` drops pre-attach input); after the `exited`
+/// frame the socket closes 1000 with an empty reason, and a clean
+/// client close is echoed by flushing tungstenite's queued reply.
 pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: PersistentAttachParams) {
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
     let socket_id = register_pty_socket(close_tx);
@@ -1523,11 +1636,44 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
         "endOffset": range.end_offset,
     });
     let mut last_offset = range.end_offset;
-    let mut send_failed = ws.send(ws_text_json(&attached_frame)).await.is_err();
-    if !send_failed && !range.bytes.is_empty() {
+
+    // Drop input that arrived before the attach completed (upstream
+    // `onMessage` drops input while `attachment` is unset,
+    // `handlers/persistent-pty.ts:285`; upstream sets `attachment`
+    // when the subscribe returns, before the attached/replay frames
+    // stream): drain every frame already buffered at this point —
+    // a zero-timeout poll consumes at most the frames that arrived
+    // during the attach preparation above — without waiting for new
+    // ones, and before the `attached` frame is sent. Frames arriving
+    // after the drain (e.g. a client typing as soon as the replay
+    // binary lands, before `replay_complete`) reach the loop. A peer
+    // close seen here skips the sends and the main loop entirely
+    // (cleanup still echoes it, see below).
+    let mut client_close_received = false;
+    let mut ended_early = false;
+    loop {
+        match tokio::time::timeout(Duration::ZERO, ws.next()).await {
+            Ok(Some(Ok(Message::Close(_)))) => {
+                client_close_received = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(_))) | Ok(None) => {
+                ended_early = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    let mut send_failed = false;
+    if !client_close_received && !ended_early {
+        send_failed = ws.send(ws_text_json(&attached_frame)).await.is_err();
+    }
+    if !send_failed && !client_close_received && !ended_early && !range.bytes.is_empty() {
         send_failed = ws.send(Message::Binary(range.bytes.clone().into())).await.is_err();
     }
-    if !send_failed {
+    if !send_failed && !client_close_received && !ended_early {
         send_failed = ws.send(ws_text_json(&replay_complete)).await.is_err();
     }
     if send_failed {
@@ -1556,6 +1702,9 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
     let mut sent_close_frame = false;
     let mut exited_sent = false;
     'outer: loop {
+        if client_close_received || ended_early {
+            break;
+        }
         tokio::select! {
             biased;
             close_code = close_rx.recv() => {
@@ -1639,7 +1788,11 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
                         }
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) => {
+                        client_close_received = true;
+                        break;
+                    }
+                    None => break,
                     Some(Err(err)) => {
                         tracing::debug!("pty_ws: attached websocket receive ended: {err}");
                         break;
@@ -1716,7 +1869,17 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
         }
     }
     unregister_pty_socket(socket_id);
-    if !sent_close_frame {
+    if exited_sent {
+        // Normal closure after the `exited` frame (upstream queues
+        // `CloseEvent(1000)` on end).
+        let _ = ws.send(normal_close_frame()).await;
+    } else if client_close_received {
+        // Tungstenite queued its close echo (exact peer payload) when
+        // the peer's close frame was read; a further `send(Close)`
+        // would be refused as send-after-closing, so drive the queued
+        // echo onto the wire with a sink flush instead.
+        let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
+    } else if !sent_close_frame {
         let _ = ws.send(Message::Close(None)).await;
     }
     drop(input_tx);
@@ -2007,6 +2170,8 @@ mod tests {
         let _ = drain(&obs.events);
         let _ = drain(&ctrl.events);
 
+        handle.append_output(b"hello screen");
+
         // Observer control activity promotes it (generation bumps,
         // both subscribers see controller_changed, size recorded).
         handle.attach_control("obs", 90, 25).expect("observer control");
@@ -2025,10 +2190,13 @@ mod tests {
                 .any(|e| e["type"] == "controller_changed" && e["attachment_id"] == "obs"),
             "previous controller sees demotion broadcast: {ctrl_events:?}"
         );
+        let expected_checkpoint = base64_encode(b"hello screen");
         assert!(
-            ctrl_events
-                .iter()
-                .any(|e| e["type"] == "resized" && e["cols"] == 90 && e["rows"] == 25)
+            ctrl_events.iter().any(|e| e["type"] == "resized"
+                && e["cols"] == 90
+                && e["rows"] == 25
+                && e["checkpoint_base64"].as_str() == Some(expected_checkpoint.as_str())),
+            "resized checkpoint is base64(snapshot text) approximation: {ctrl_events:?}"
         );
 
         // Detaching the controller re-promotes the latest-control
@@ -2514,8 +2682,10 @@ impl PersistentPtyHub {
     /// [`snapshot_text`] of the retained ring (lossy UTF-8, ANSI escape
     /// sequences stripped, carriage-return handling applied; see the
     /// snapshot-text section at the end of this file) and `checkpoint` is
-    /// the stored checkpoint string (empty when none was set). `None` for
-    /// an unknown id.
+    /// the stored checkpoint string when one was set, otherwise
+    /// `base64(snapshot_text)` — a documented approximation, NOT
+    /// serialized VT/ghostty state (empty only when the text is empty).
+    /// `None` for an unknown id.
     ///
     /// This store is local-only: it serves sessions registered here
     /// (`create`/`import_state`). Route-layer persistent terminals live
@@ -2526,10 +2696,12 @@ impl PersistentPtyHub {
         let sessions = lock(&self.sessions);
         sessions.get(id).map(|session| {
             let retained: Vec<u8> = session.buffer.iter().copied().collect();
+            let text = snapshot_text(&retained);
+            let checkpoint = session.checkpoint.clone().unwrap_or_else(|| snapshot_checkpoint_base64(&text));
             serde_json::json!({
                 "info": session.info_value(),
-                "text": snapshot_text(&retained),
-                "checkpoint": session.checkpoint.clone().unwrap_or_default(),
+                "text": text,
+                "checkpoint": checkpoint,
                 "cursor": { "x": 0, "y": 0 },
             })
         })
@@ -2743,6 +2915,20 @@ pub fn persistent_daemon_dir_name() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let hex = |range: std::ops::Range<usize>| b[range].iter().map(|x| format!("{x:02x}")).collect::<String>();
     format!("{}-{}-{}-{}-{}", hex(0..4), hex(4..6), hex(6..8), hex(8..10), hex(10..16))
+}
+
+/// Checkpoint payload for `resized` frames and snapshots: base64 of
+/// the snapshot text. Documented approximation — NOT serialized
+/// VT/ghostty screen state (stdio-pipe children have no emulator);
+/// upstream assertions check only that the wire value is a base64
+/// string decoding to non-empty bytes when the screen has content.
+/// Empty text yields `""` (base64 of empty).
+fn snapshot_checkpoint_base64(text: &str) -> String {
+    if text.is_empty() {
+        String::new()
+    } else {
+        base64_encode(text.as_bytes())
+    }
 }
 
 /// Standard base64 (with padding) encoding, for protocol-9
@@ -3201,10 +3387,19 @@ impl PersistentDaemon {
         for _ in 0..64 {
             let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let string_id = format!("pty_persistent_{id}");
-            match self.hub.create_with_id_env(string_id.clone(), cmd.clone(), cwd_path.clone(), &env) {
+            // Sized at spawn (real initial winsize via the
+            // fd-scrubbing wrapper chain when present); the handle's
+            // recorded size is already `cols`/`rows`, no post-hoc
+            // `set_size` needed.
+            match self.hub.create_with_id_env_size(
+                string_id.clone(),
+                cmd.clone(),
+                cwd_path.clone(),
+                &env,
+                TerminalSize::new(cols, rows),
+            ) {
                 Ok(_) => {
                     let handle = self.hub.get(&string_id).ok_or_else(|| "terminal vanished after spawn".to_owned())?;
-                    handle.set_size(TerminalSize::new(cols, rows));
                     let terminal = DaemonTerminal {
                         id,
                         handle,
@@ -3259,11 +3454,7 @@ impl PersistentDaemon {
         // No ghostty screen state exists in this stdio daemon; the
         // snapshot text stands in as the checkpoint payload (non-empty
         // whenever the screen has content, as upstream tests assert).
-        let checkpoint_base64 = if text.is_empty() {
-            String::new()
-        } else {
-            base64_encode(text.as_bytes())
-        };
+        let checkpoint_base64 = snapshot_checkpoint_base64(&text);
         serde_json::json!({
             "type": "snapshot",
             "process": terminal.process_value(),
@@ -4763,10 +4954,11 @@ pub async fn ws_handler_daemon(
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(24);
         let mut attached_done = false;
-        let mut pending_inputs: Vec<(serde_json::Value, bool)> = Vec::new();
         let mut pending_outputs: Vec<Vec<u8>> = Vec::new();
         let mut pending_events: Vec<serde_json::Value> = Vec::new();
         let mut sent_close_frame = false;
+        let mut exited_sent = false;
+        let mut client_close_received = false;
         'outer: loop {
             tokio::select! {
                 biased;
@@ -4781,51 +4973,56 @@ pub async fn ws_handler_daemon(
                     match message {
                         Some(Ok(Message::Text(text))) => {
                             let text = text.to_string();
-                            let converted: Option<(serde_json::Value, bool)> = if params.framed_input {
+                            let converted: Option<serde_json::Value> = if params.framed_input {
                                 let bytes = text.into_bytes();
                                 parse_framed_input(&bytes).map(|(ty, cols, rows)| {
                                     if ty == 0 {
-                                        (serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows}), true)
+                                        serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows})
                                     } else {
-                                        (serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])}), true)
+                                        serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])})
                                     }
                                 })
                             } else if let Some(size) = parse_resize(&text) {
-                                Some((serde_json::json!({"op": "resize", "id": daemon_id, "attachment_id": params.attachment_id, "cols": size.cols, "rows": size.rows}), true))
+                                Some(serde_json::json!({"op": "resize", "id": daemon_id, "attachment_id": params.attachment_id, "cols": size.cols, "rows": size.rows}))
                             } else {
-                                Some((serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": fallback_cols, "rows": fallback_rows, "data_base64": base64_encode(text.as_bytes())}), true))
+                                Some(serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": fallback_cols, "rows": fallback_rows, "data_base64": base64_encode(text.as_bytes())}))
                             };
-                            let Some((req, select)) = converted else { continue };
+                            let Some(req) = converted else { continue };
                             if attached_done {
                                 persistent_select(&params.session_id, &pty_id);
                                 if input_tx.send(req).await.is_err() { break; }
-                            } else {
-                                pending_inputs.push((req, select));
                             }
+                            // else: drop pre-attach input (upstream
+                            // `onMessage` drops input arriving before
+                            // `attachment` is set).
                         }
                         Some(Ok(Message::Binary(bytes))) => {
                             let bytes = bytes.to_vec();
-                            let converted: Option<(serde_json::Value, bool)> = if params.framed_input {
+                            let converted: Option<serde_json::Value> = if params.framed_input {
                                 parse_framed_input(&bytes).map(|(ty, cols, rows)| {
                                     if ty == 0 {
-                                        (serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows}), true)
+                                        serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows})
                                     } else {
-                                        (serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])}), true)
+                                        serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])})
                                     }
                                 })
                             } else {
-                                Some((serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": fallback_cols, "rows": fallback_rows, "data_base64": base64_encode(&bytes)}), true))
+                                Some(serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": fallback_cols, "rows": fallback_rows, "data_base64": base64_encode(&bytes)}))
                             };
-                            let Some((req, select)) = converted else { continue };
+                            let Some(req) = converted else { continue };
                             if attached_done {
                                 persistent_select(&params.session_id, &pty_id);
                                 if input_tx.send(req).await.is_err() { break; }
-                            } else {
-                                pending_inputs.push((req, select));
                             }
+                            // else: drop pre-attach input (see the
+                            // text branch above).
                         }
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Ok(Message::Close(_))) => {
+                            client_close_received = true;
+                            break;
+                        }
+                        None => break,
                         Some(Err(_)) => break,
                     }
                 }
@@ -4878,17 +5075,14 @@ pub async fn ws_handler_daemon(
                             for bytes in pending_outputs.drain(..) {
                                 if ws.send(Message::Binary(bytes.into())).await.is_err() { break 'outer; }
                             }
-                            for (req, select) in pending_inputs.drain(..) {
-                                if select {
-                                    persistent_select(&session, &pty_id);
-                                }
-                                if input_tx.send(req).await.is_err() { break 'outer; }
-                            }
                             let queued_events: Vec<serde_json::Value> = pending_events.drain(..).collect();
                             for event in queued_events {
                                 let is_exited = event.get("type").and_then(|v| v.as_str()) == Some("exited");
                                 if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() { break 'outer; }
-                                if is_exited { break 'outer; }
+                                if is_exited {
+                                    exited_sent = true;
+                                    break 'outer;
+                                }
                             }
                         }
                         Some(BridgeMsg::Output(bytes)) => {
@@ -4906,6 +5100,7 @@ pub async fn ws_handler_daemon(
                             let is_exited = event.get("type").and_then(|v| v.as_str()) == Some("exited");
                             if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() { break; }
                             if is_exited {
+                                exited_sent = true;
                                 // Visible exit: upstream core removes the
                                 // terminal (daemon terminate + local meta).
                                 let _ = daemon_request_once(&registration, &serde_json::json!({"op": "terminate", "id": daemon_id}));
@@ -4918,7 +5113,16 @@ pub async fn ws_handler_daemon(
             }
         }
         unregister_pty_socket(socket_id);
-        if !sent_close_frame {
+        if exited_sent {
+            // Normal closure after the `exited` frame (upstream queues
+            // `CloseEvent(1000)` on end).
+            let _ = ws.send(normal_close_frame()).await;
+        } else if client_close_received {
+            // Drive tungstenite's queued close echo (exact peer
+            // payload) onto the wire; a `send(Close)` here would be
+            // refused as send-after-closing. See `ws_handler_attached`.
+            let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
+        } else if !sent_close_frame {
             let _ = ws.send(Message::Close(None)).await;
         }
         drop(input_tx);
@@ -5321,7 +5525,17 @@ mod persistent_tests {
         keys.sort_unstable();
         assert_eq!(keys, vec!["checkpoint", "cursor", "info", "text"]);
         assert_eq!(snapshot["text"], "hello \u{fffd} world");
-        assert_eq!(snapshot["checkpoint"], "", "no checkpoint set yet");
+        // No stored checkpoint: documented approximation
+        // base64(snapshot_text) (NOT VT state), non-empty with content.
+        assert_eq!(
+            snapshot["checkpoint"],
+            base64_encode(snapshot["text"].as_str().expect("text").as_bytes()),
+            "no checkpoint stored: base64(snapshot text) approximation"
+        );
+        assert!(
+            base64_decode(snapshot["checkpoint"].as_str().expect("checkpoint")).is_some_and(|bytes| !bytes.is_empty()),
+            "checkpoint decodes to non-empty bytes"
+        );
         assert_eq!(snapshot["cursor"], serde_json::json!({ "x": 0, "y": 0 }));
 
         let info = &snapshot["info"];
@@ -5672,15 +5886,22 @@ mod attach_tests {
 //   stdio paths above.
 //
 // This primitive is wired into `ws_handler` (fresh per-connection
-// child). Persistent hub children (`PtyHub::create_with_id`) use
-// captured stdio pipes instead: a `script` hub child orphaned by
-// server death never sees stdin EOF on its pty master and inherits
-// ancestor fds (observed holding a harness flock indefinitely).
-// When `script` is absent the
-// behaviour is exactly the existing stdio fallback ([`spawn_child`]
-// with captured output): separate piped stdout/stderr, `isatty() ==
-// false`, no line discipline, and cols/rows recorded nowhere in the
-// child (they are dropped on this path).
+// child, direct `script` as before). Sized persistent hub children
+// (`PtyHub::create_with_id_env_size`, threaded from the persistent
+// and daemon-owned creates) use [`spawn_terminal_clean`] instead:
+// a one-shot python3/perl wrapper enumerates `/proc/self/fd`,
+// closes every fd >2 (collect-then-close), then `execv`s `script`
+// (same pid; the wrapper image is gone). That fd hygiene is the
+// point — a bare `script` hub child orphaned by server death never
+// sees stdin EOF on its pty master and would inherit ancestor fds
+// such as a harness flock indefinitely (observed deadlocking later
+// flock-wrapped cargo runs); the wrapped child receives no such
+// copy, so an orphan terminal can leak compute but can never block
+// a flock. When `script` or both wrappers are absent the behaviour
+// is exactly the existing stdio fallback ([`spawn_child_env`] with
+// captured output): separate piped stdout/stderr, `isatty() ==
+// false`, no line discipline, and cols/rows recorded on the handle
+// only. Post-spawn resize stays record-only on every path.
 
 /// A child spawned by [`spawn_terminal`]: the direct `Child` (the
 /// `script` process on the real-PTY path, the command itself on the
@@ -5823,6 +6044,221 @@ pub fn spawn_terminal(cmd: &[String], cwd: &Path, cols: u16, rows: u16) -> Resul
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fd-scrubbing wrapper spawn for long-lived hub children (R29-4, option
+// b1 in `docs/r29-winsize.md` §6/§10): safe std cannot close unknown
+// inherited fds (`pre_exec`/`from_raw_fd` are `unsafe`, forbidden by
+// `#![forbid(unsafe_code)]`), so a one-shot external interpreter does
+// it instead — enumerate `/proc/self/fd`, close every fd >2
+// (collect-then-close, so the enumeration itself is not invalidated),
+// then `execv` `script` with the unchanged `stty cols/rows; exec …`
+// inner command. The wrapper execs into `script` (same pid, wrapper
+// image gone, no proxy process, no per-byte cost); stdio pipes stay
+// on fds 0/1/2. Chain per spawn: python3 (`-I` isolated mode ignores
+// `PYTHONPATH`/`PYTHON*` env a caller controls; `PYTHONWARNINGS` is
+// also removed) -> perl (core `POSIX` only; `PERL5OPT`/`PERLLIB`/
+// `PERL5LIB` removed, since `PERL5OPT` injection would otherwise run
+// caller code in the wrapper) -> stdio fallback.
+
+/// Python3 fd-closing wrapper source (`python3 -I -c SRC <script> …`;
+/// with `-c`, `sys.argv[1:]` is `[script, -qec, inner, /dev/null]`).
+const PYTHON_FD_CLOSE_WRAPPER: &str = r#"import os, sys
+if len(sys.argv) < 2:
+    sys.exit(127)
+try:
+    fds = [int(x) for x in os.listdir("/proc/self/fd")]
+except OSError:
+    try:
+        fds = [int(x) for x in os.listdir("/dev/fd")]
+    except OSError:
+        fds = range(3, min(os.sysconf("SC_OPEN_MAX"), 65536))
+for fd in fds:
+    if fd > 2:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+os.execv(sys.argv[1], sys.argv[1:])
+"#;
+
+/// Perl fd-closing wrapper source (`perl -e SRC <script> …`; `@ARGV`
+/// is `[script, -qec, inner, /dev/null]`, core modules only).
+const PERL_FD_CLOSE_WRAPPER: &str = r#"use POSIX ();
+my @fds;
+for my $d ("/proc/self/fd", "/dev/fd") {
+  if (opendir(my $dh, $d)) {
+    @fds = map { /^(\d+)$/ ? $1 : () } readdir($dh);
+    closedir $dh;
+    last if @fds;
+  }
+}
+if (!@fds) { @fds = 3 .. 1023; }
+for my $fd (@fds) { POSIX::close($fd) if $fd > 2; }
+my $script = shift @ARGV;
+exec { $script } $script, @ARGV;
+exit 127;
+"#;
+
+/// One fd-closing wrapper candidate: interpreter path, full argv
+/// (starting with the script arguments), and env vars to remove from
+/// the wrapper (and thus the exec'd child) after applying the
+/// caller's env entries.
+struct WrapperSpec {
+    program: PathBuf,
+    args: Vec<String>,
+    remove_env: &'static [&'static str],
+}
+
+/// Wrapper candidates for `script …`, in preference order: python3
+/// (`-I -c`), then perl (`-e`). Empty when neither interpreter is on
+/// `PATH` (the caller then takes the stdio fallback).
+fn fd_wrapper_specs(script: &Path, inner: &str) -> Vec<WrapperSpec> {
+    let script_arg = script.to_string_lossy().into_owned();
+    let mut specs = Vec::new();
+    if let Some(python3) = find_on_path("python3") {
+        specs.push(WrapperSpec {
+            program: python3,
+            args: vec![
+                "-I".to_owned(),
+                "-c".to_owned(),
+                PYTHON_FD_CLOSE_WRAPPER.to_owned(),
+                script_arg.clone(),
+                "-qec".to_owned(),
+                inner.to_owned(),
+                "/dev/null".to_owned(),
+            ],
+            remove_env: &["PYTHONWARNINGS"],
+        });
+    }
+    if let Some(perl) = find_on_path("perl") {
+        specs.push(WrapperSpec {
+            program: perl,
+            args: vec![
+                "-e".to_owned(),
+                PERL_FD_CLOSE_WRAPPER.to_owned(),
+                script_arg,
+                "-qec".to_owned(),
+                inner.to_owned(),
+                "/dev/null".to_owned(),
+            ],
+            remove_env: &["PERL5OPT", "PERLLIB", "PERL5LIB"],
+        });
+    }
+    specs
+}
+
+/// Build the piped-stdio `Command` for one wrapper spec in `cwd`:
+/// caller env entries first, then the spec's removals (so caller env
+/// cannot reintroduce wrapper-affecting variables).
+fn build_wrapper_command(spec: &WrapperSpec, cwd: &Path, env: &[(String, String)]) -> Command {
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    for key in spec.remove_env {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// Preflight mirroring what the stdio spawn would report for a
+/// missing/non-executable program: the `script` path otherwise masks
+/// it as the inner shell's exit-127 output (the hub spawn-failure
+/// contract — missing program/cwd -> `Err`, nothing inserted —
+/// must be preserved on the sized path). `PATH` search honours a
+/// caller-env `PATH` override, exactly as the child's exec would.
+/// `None` when the program resolves to an executable file.
+fn program_spawn_error(program: &str, env: &[(String, String)]) -> Option<io::Error> {
+    if program.contains('/') {
+        let path = Path::new(program);
+        if is_executable_file(path) {
+            return None;
+        }
+        return Some(io::Error::new(
+            if path.exists() {
+                io::ErrorKind::PermissionDenied
+            } else {
+                io::ErrorKind::NotFound
+            },
+            format!("failed to execute program {program:?}"),
+        ));
+    }
+    let path_var: Option<std::ffi::OsString> = env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| std::env::var_os("PATH"));
+    if find_on_path_in(program, path_var.as_deref()).is_none() {
+        return Some(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("failed to execute program {program:?}: No such file or directory"),
+        ));
+    }
+    None
+}
+
+/// Spawn `cmd` (empty = [`DEFAULT_SHELL`]) in `cwd` for a long-lived
+/// hub terminal, with `env` entries applied to the child.
+///
+/// Clean chain: when util-linux `script` and an fd-closing wrapper
+/// (python3, else perl — see [`fd_wrapper_specs`]) are on `PATH`,
+/// spawn the wrapper with piped stdio; it closes every inherited
+/// fd >2 (notably any ancestor flock copy, which safe std cannot
+/// close) and execs `script -qec <inner> /dev/null`, where `<inner>`
+/// is `stty cols <cols> rows <rows>; exec <joined cmd>` (see
+/// `script_command`). The command runs on a real PTY slave at the
+/// requested initial winsize; the returned direct child is `script`
+/// (same pid through the wrapper exec) and `is_real_pty` is `true`.
+///
+/// Fallback: with no `script`, no wrapper, or every wrapper spawn
+/// failing, spawn the command directly with piped stdio — exactly
+/// `spawn_child_env` with captured output — and report
+/// `is_real_pty == false`; cols/rows then have no effect on the
+/// child (callers record them). A missing program is an `Err` on
+/// every path (preflighted before the `script` chain can mask it
+/// as exit-127 output).
+pub(crate) fn spawn_terminal_clean(
+    cmd: &[String],
+    cwd: &Path,
+    cols: u16,
+    rows: u16,
+    env: &[(String, String)],
+) -> io::Result<TerminalChild> {
+    let (program, args) = command_parts(cmd);
+    if let Some(script) = find_on_path("script") {
+        let inner = script_command(&program, &args, cols, rows);
+        let specs = fd_wrapper_specs(&script, &inner);
+        if !specs.is_empty() {
+            if let Some(err) = program_spawn_error(&program, env) {
+                return Err(err);
+            }
+            for spec in &specs {
+                match build_wrapper_command(spec, cwd, env).spawn() {
+                    Ok(child) => return Ok(TerminalChild { child, is_real_pty: true }),
+                    Err(err) => {
+                        tracing::warn!(
+                            "pty_ws: failed to spawn fd-closing wrapper {} for {cmd:?} in {}: {err}; trying next fallback",
+                            spec.program.display(),
+                            cwd.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    match spawn_child_env(cmd, cwd, true, env) {
+        Ok(child) => Ok(TerminalChild { child, is_real_pty: false }),
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod spawn_terminal_tests {
     use super::*;
@@ -5916,6 +6352,126 @@ mod spawn_terminal_tests {
             assert!(is_executable_file(&script), "found script is executable: {script:?}");
         }
         assert!(find_on_path("opencode-rust-no-such-program-pty-ws").is_none());
+    }
+
+    /// Whether the clean chain (`script` + at least one wrapper) is
+    /// available on this host right now.
+    fn clean_chain_available() -> bool {
+        find_on_path("script").is_some_and(|script| !fd_wrapper_specs(&script, "true").is_empty())
+    }
+
+    #[test]
+    fn spawn_terminal_clean_sets_winsize_before_exec() {
+        if !clean_chain_available() {
+            return;
+        }
+        let term = spawn_terminal_clean(&["stty".to_owned(), "size".to_owned()], &terminal_cwd(), 123, 37, &[]).expect("spawn stty size");
+        let (is_real_pty, output) = collect_output(term);
+        assert!(is_real_pty, "clean chain must report a real PTY");
+        assert!(
+            output.contains("37 123"),
+            "stty size reports <rows> <cols> set by the stty prefix: {output:?}"
+        );
+    }
+
+    /// Fd hygiene of the wrapper chain: the command lists its own
+    /// `/proc/self/fd`; only the standard streams plus `ls`'s own
+    /// directory fd (the lowest free number, 3) may appear. Any
+    /// inherited ancestor fd (e.g. a test-harness flock copy opened
+    /// in this process's ancestry) would show up here if the wrapper
+    /// failed to close it.
+    #[test]
+    fn spawn_terminal_clean_closes_inherited_fds() {
+        #[cfg(not(target_os = "linux"))]
+        return;
+        #[cfg(target_os = "linux")]
+        {
+            let chain = clean_chain_available();
+            let cmd = vec!["/bin/sh".to_owned(), "-c".to_owned(), "ls -1 /proc/self/fd".to_owned()];
+            let term = spawn_terminal_clean(&cmd, &terminal_cwd(), 80, 24, &[]).expect("spawn fd lister");
+            let (is_real_pty, output) = collect_output(term);
+            assert_eq!(is_real_pty, chain, "is_real_pty matches clean-chain presence");
+            let fds: Vec<u32> = output.split_whitespace().filter_map(|token| token.parse().ok()).collect();
+            assert!(!fds.is_empty(), "fd lister produced fd numbers: {output:?}");
+            assert!(
+                fds.iter().all(|fd| *fd <= 3),
+                "only stdio + ls's own dir fd may remain (got {fds:?} from {output:?})"
+            );
+        }
+    }
+
+    /// The perl fallback spec (last in the chain) must close fds and
+    /// exec `script` exactly like the python3 primary.
+    #[test]
+    fn perl_fd_wrapper_sets_winsize_and_closes_fds() {
+        #[cfg(not(target_os = "linux"))]
+        return;
+        #[cfg(target_os = "linux")]
+        {
+            let Some(script) = find_on_path("script") else { return };
+            let inner = script_command("/bin/sh", &["-c".to_owned(), "stty size; ls -1 /proc/self/fd".to_owned()], 111, 33);
+            let specs = fd_wrapper_specs(&script, &inner);
+            let Some(perl_spec) = specs
+                .iter()
+                .find(|spec| spec.program.file_name().and_then(|name| name.to_str()) == Some("perl"))
+            else {
+                return;
+            };
+            assert_eq!(perl_spec.remove_env, &["PERL5OPT", "PERLLIB", "PERL5LIB"], "perl env scrub list");
+            let child = build_wrapper_command(perl_spec, &terminal_cwd(), &[])
+                .spawn()
+                .expect("spawn perl wrapper");
+            let (_, output) = collect_output(TerminalChild { child, is_real_pty: true });
+            assert!(output.contains("33 111"), "perl wrapper path sets winsize: {output:?}");
+            // First line is the stty size; fd numbers follow it.
+            let fds: Vec<u32> = output.lines().skip(1).filter_map(|line| line.trim().parse().ok()).collect();
+            assert!(
+                fds.iter().all(|fd| *fd <= 3),
+                "perl wrapper closed inherited fds (got {fds:?} from {output:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_terminal_clean_missing_program_is_not_found() {
+        // Preflight (clean path) and stdio spawn (fallback path) must
+        // both keep the spawn-failure contract: `Err(NotFound)`, so
+        // hub callers insert nothing — never a masked exit-127 entry.
+        let err = spawn_terminal_clean(&["/nonexistent/pty-ws-no-such-program".to_owned()], &terminal_cwd(), 80, 24, &[])
+            .expect_err("missing program must fail to spawn");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "missing program kind: {err:?}");
+        let err = spawn_terminal_clean(&["opencode-rust-no-such-program-pty-ws".to_owned()], &terminal_cwd(), 80, 24, &[])
+            .expect_err("missing bare program must fail to spawn");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "missing bare program kind: {err:?}");
+    }
+
+    /// Sized hub creates record the create size and (clean chain
+    /// present) the child's `stty size` output lands in the ring.
+    #[test]
+    fn hub_sized_create_records_size_and_real_winsize() {
+        let hub = PtyHub::new();
+        let id = hub
+            .create_with_id_size(
+                "pty_sized".to_owned(),
+                vec!["stty".to_owned(), "size".to_owned()],
+                terminal_cwd(),
+                TerminalSize::new(123, 37),
+            )
+            .expect("sized create");
+        let handle = hub.get(&id).expect("registered");
+        assert_eq!(handle.size(), TerminalSize::new(123, 37), "create size recorded on handle");
+        if clean_chain_available() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let retained = String::from_utf8_lossy(&handle.retained_output()).into_owned();
+                if retained.contains("37 123") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "hub child never reported winsize 37 123: {retained:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(hub.kill(&id));
     }
 }
 

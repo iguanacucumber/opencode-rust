@@ -132,6 +132,26 @@ fn storage_error(error: rusqlite::Error) -> ImportError {
     ImportError::Storage(error.to_string())
 }
 
+/// Whether `err` is a `SQLITE_FULL` failure (primary code 13,
+/// extended codes masked with `& 0xff`, mirroring upstream
+/// `storage-failure.ts`). Typed check first: walk the anyhow chain
+/// for a `rusqlite::Error` whose primary code is `DatabaseFull`.
+/// Falls back to rusqlite's message text (`"database or disk is
+/// full"`), which is also what survives anyhow context wrapping in
+/// `format!("{err:#}")`. Additive helper for the session layer's
+/// synchronous-write propagation (r28-2); existing callers and the
+/// `ImportError::Storage(String)` path are unchanged.
+pub fn is_storage_full(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(re) = cause.downcast_ref::<rusqlite::Error>() {
+            if matches!(re.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull)) {
+                return true;
+            }
+        }
+    }
+    format!("{err:#}").contains("database or disk is full")
+}
+
 /// Upstream `isSettled`: an assistant without `time.completed`, and a
 /// `shell`/`compaction` still `running`, are dropped by import and export.
 fn is_settled(message: &Value) -> bool {
@@ -2396,6 +2416,26 @@ mod tests {
 
     fn message_ids(msgs: &[Value]) -> Vec<&str> {
         msgs.iter().filter_map(|m| m.get("id").and_then(|v| v.as_str())).collect()
+    }
+
+    /// `is_storage_full` recognises a real `SQLITE_FULL` (typed code
+    /// 13 via `PRAGMA max_page_count` on an in-memory DB, r28-2) and
+    /// rejects other rusqlite failures; the text fallback covers
+    /// context-wrapped errors.
+    #[test]
+    fn is_storage_full_detects_sqlite_full() {
+        let db = Db::in_memory().unwrap();
+        db.conn.lock().unwrap().execute_batch("PRAGMA max_page_count = 1").unwrap();
+        let big = "x".repeat(200_000);
+        let err = db.put_blob("hash", big.as_bytes(), "text/plain").unwrap_err();
+        assert!(is_storage_full(&err), "{err:#}");
+        // Non-full rusqlite failure: missing table.
+        let err = db.conn.lock().unwrap().execute_batch("INSERT INTO nope VALUES (1)").unwrap_err();
+        let err = anyhow::Error::new(err);
+        assert!(!is_storage_full(&err), "{err:#}");
+        // Text fallback (context-wrapped) and negatives.
+        assert!(is_storage_full(&anyhow::anyhow!("persist session: database or disk is full")));
+        assert!(!is_storage_full(&anyhow::anyhow!("database is locked")));
     }
 
     #[test]

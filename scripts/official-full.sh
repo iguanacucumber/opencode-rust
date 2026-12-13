@@ -16,16 +16,16 @@
 # Runner assignment (actual delegate FILES lists, not class alone):
 #   A files -> upstream-a        (18 A; upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
-#   C-runner thirteen -> upstream-c (artifact, client-mcp, codemode-api, job, machine-workspace-routes, provider,
-#                                 remote-access, rpc-handler-errors, session-shell, vcs,
+#   C-runner fourteen -> upstream-c (artifact, client-mcp, codemode-api, job, machine-workspace-routes, provider,
+#                                 remote-access, rpc-handler-errors, schema-error, session-shell, vcs,
 #                                 video-generate, voice, worktree)
 #   other runnable C in upstream-b.sh FILES -> upstream-b
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; cors, integration-policy =
 #      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
-#   remaining C -> NOT-RUN       (24 files, structural reason per row)
+#   remaining C -> NOT-RUN       (23 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 74 for 69 files (45 unique runnable + 24 NOT-RUN).
+# runner mentions total 70 for 69 files (46 unique runnable + 23 NOT-RUN; 20+13+14+23).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -105,7 +105,7 @@ ROWS=(
 	"request-site.test.ts|C|upstream-b|Test 1 black-box via startServer; test 2 direct RequestSite.rejected unit vacuous (r10 Partial)"
 	"request-tracing.test.ts|C|NOT-RUN|Custom Tracer.make span parentage assertions; direct withoutParentSpan (r10 No)"
 	"rpc-handler-errors.test.ts|C|upstream-c|Shim fake SdkPlugins rpc.register capture + executor defect mapping; unregistered forwards to Rust (r23 2/2)"
-	"schema-error.test.ts|C|NOT-RUN|Fake Generate returns 42 to force response-encoding failure via node.replace (r10 No)"
+	"schema-error.test.ts|C|upstream-c|Shim captured Fake Generate non-string result synthesizes upstream UnknownError encoding failure (r27 1/1)"
 	"service-status.test.ts|C|NOT-RUN|Direct Status.make state-machine unit; no HTTP (r10 No)"
 	"session-admit-location.test.ts|C|NOT-RUN|createEmbeddedRoutes over core layer graph with replacements (r10 No)"
 	"session-create.test.ts|A|upstream-a|HTTP create/read via ServerFetch handler; schema decode assertion-side"
@@ -143,8 +143,8 @@ usage() {
 	printf '  --check        verify embedded list matches upstream test dir if present\n'
 	printf '  -h, --help     this help (exit 0; delegate --help via --run-a/--run-b/--run-c exits 2 per delegate convention)\n'
 	printf 'env: UPSTREAM_DIR (default /tmp/opencode/upstream) for --check; delegate env inherited unchanged\n'
-	printf 'mapping: A -> upstream-a, B -> upstream-b, C-runner eleven (artifact, codemode-api, job,\n'
-	printf '         provider, remote-access, rpc-handler-errors, session-shell, vcs, video-generate, voice, worktree) -> upstream-c,\n'
+	printf 'mapping: A -> upstream-a, B -> upstream-b, C-runner fourteen (artifact, client-mcp, codemode-api, job, machine-workspace-routes,\n'
+	printf '         provider, remote-access, rpc-handler-errors, schema-error, session-shell, vcs, video-generate, voice, worktree) -> upstream-c,\n'
 	printf '         other runnable C in upstream-b.sh FILES -> upstream-b, remaining C -> NOT-RUN structural\n'
 	printf 'exit: 0 ok, 1 --check mismatch, 2 usage/setup; --run-* exit codes are the delegate'\''s (via exec)\n'
 }
@@ -238,7 +238,7 @@ print_table() {
 	printf 'Runner mentions: upstream-a %s files, upstream-b %s files, upstream-c %s files, NOT-RUN %s files.\n' \
 		"$n_arun" "$n_brun" "$n_crun" "$n_notrun"
 	printf 'Note: model.test.ts is in both upstream-a.sh and upstream-b.sh FILES (counted in both mentions);\n'
-	printf '      C-runner thirteen artifact/client-mcp/codemode-api/job/machine-workspace-routes/provider/remote-access/rpc-handler-errors/session-shell/vcs/\n'
+	printf '      C-runner fourteen artifact/client-mcp/codemode-api/job/machine-workspace-routes/provider/remote-access/rpc-handler-errors/schema-error/session-shell/vcs/\n'
 	printf '      video-generate/voice/worktree -> upstream-c; remaining C -> NOT-RUN.\n'
 	printf '\n'
 	printf '## Per-file classification (%s)\n' "$total"
