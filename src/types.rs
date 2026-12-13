@@ -217,19 +217,98 @@ pub fn error_ref() -> String {
     format!("err_{:08x}", (mix & 0xffff_ffff) as u32)
 }
 
+/// Upstream storage-failure message for a SQLite primary result
+/// code (upstream `packages/core/src/database/storage-failure.ts`;
+/// see `docs/r27-defect.md` §1). Extended codes are masked with
+/// `& 0xff`, mirroring upstream: e.g. `SQLITE_BUSY_SNAPSHOT`
+/// (`5 | (5 << 8)`) still maps via primary code 5. Codes with no
+/// upstream storage message return `None` (callers fall back to the
+/// raw message).
+pub fn storage_failure_message_for_code(code: i32) -> Option<&'static str> {
+    match code & 0xff {
+        5 | 6 => Some("Storage is in use by another process"),
+        8 => Some("Storage is read-only"),
+        10 => Some("Storage couldn't be read or written"),
+        11 | 26 => Some("Storage is damaged"),
+        13 => Some("Storage is full"),
+        14 => Some("Storage couldn't be opened"),
+        _ => None,
+    }
+}
+
+/// Same mapping keyed by rusqlite's typed primary code
+/// (`rusqlite::Error::sqlite_error_code`, which already reports the
+/// primary code). Single table in
+/// [`storage_failure_message_for_code`]; this only translates the
+/// enum variant to its primary code.
+pub fn storage_failure_message(code: rusqlite::ErrorCode) -> Option<&'static str> {
+    use rusqlite::ErrorCode::*;
+    let primary = match code {
+        DatabaseBusy => 5,
+        DatabaseLocked => 6,
+        ReadOnly => 8,
+        SystemIoFailure => 10,
+        DatabaseCorrupt => 11,
+        DiskFull => 13,
+        CannotOpen => 14,
+        NotADatabase => 26,
+        _ => return None,
+    };
+    storage_failure_message_for_code(primary)
+}
+
 /// Map a propagating DB/storage error's text to the upstream
-/// storage-failure message. Only SQLITE_FULL is mapped here:
-/// rusqlite's `"database or disk is full"` (primary code 13;
-/// `storage::ImportError::Storage` already stringifies the error,
-/// so the code is matched on the message text) becomes upstream's
-/// `"Storage is full"`. All other messages pass through unchanged.
-/// Swallowed write sites (log-only) must not use this.
+/// storage-failure message. This is the *text fallback* for errors
+/// that have already been stringified and lost their typed code
+/// (e.g. `storage::ImportError::Storage(String)`): canonical
+/// rusqlite/sqlite3 message texts are matched per primary code —
+/// `13 "database or disk is full"`, `5/6 "database (table) is
+/// locked"`, `8 "attempt to write a readonly database"`,
+/// `10 "disk I/O error"`, `11 "database disk image is malformed"`,
+/// `26 "file is not a database"`, `14 "unable to open database
+/// file"`. All other messages pass through unchanged. Prefer the
+/// typed [`db_error_message_for_anyhow`] wherever the original
+/// error value is still available. Swallowed write sites
+/// (log-only) must not use this.
 pub fn db_error_message(message: &str) -> String {
     if message.contains("database or disk is full") {
         "Storage is full".to_string()
+    } else if message.contains("database table is locked") || message.contains("database is locked") {
+        "Storage is in use by another process".to_string()
+    } else if message.contains("attempt to write a readonly database") {
+        "Storage is read-only".to_string()
+    } else if message.contains("disk I/O error") {
+        "Storage couldn't be read or written".to_string()
+    } else if message.contains("database disk image is malformed") || message.contains("file is not a database") {
+        "Storage is damaged".to_string()
+    } else if message.contains("unable to open database file") {
+        "Storage couldn't be opened".to_string()
     } else {
         message.to_string()
     }
+}
+
+/// Typed variant of [`db_error_message`]: walk the anyhow chain for
+/// a `rusqlite::Error` and map its primary code
+/// (`sqlite_error_code`) via [`storage_failure_message`]. Falls
+/// back to the text mapping over the rendered chain
+/// (`{err:#}`) when no cause carries a mapped code (stringified
+/// errors, non-DB errors).
+pub fn db_error_message_for_anyhow(err: &anyhow::Error) -> String {
+    for cause in err.chain() {
+        if let Some(re) = cause.downcast_ref::<rusqlite::Error>() {
+            if let Some(mapped) = re.sqlite_error_code().and_then(storage_failure_message) {
+                return mapped.to_string();
+            }
+        }
+    }
+    db_error_message(&format!("{err:#}"))
+}
+
+/// Typed `500 UnknownError` body for a propagating DB/storage
+/// error value; see [`db_error_message_for_anyhow`].
+pub fn db_error_body_for_anyhow(err: &anyhow::Error) -> Value {
+    err_body("UnknownError", &db_error_message_for_anyhow(err), vec![])
 }
 
 /// `500 UnknownError` body for a propagating DB/storage error:
@@ -1210,12 +1289,175 @@ mod tests {
     }
 
     #[test]
-    fn db_error_message_maps_sqlite_full_only() {
+    fn db_error_message_maps_storage_codes_by_text() {
         assert_eq!(db_error_message("database or disk is full"), "Storage is full");
         // Wrapped/embedded rusqlite text still maps.
         assert_eq!(db_error_message("failed: database or disk is full (13)"), "Storage is full");
+        assert_eq!(db_error_message("database is locked"), "Storage is in use by another process");
+        assert_eq!(db_error_message("database table is locked"), "Storage is in use by another process");
+        assert_eq!(db_error_message("attempt to write a readonly database"), "Storage is read-only");
+        assert_eq!(db_error_message("disk I/O error"), "Storage couldn't be read or written");
+        assert_eq!(db_error_message("database disk image is malformed"), "Storage is damaged");
+        assert_eq!(db_error_message("file is not a database"), "Storage is damaged");
+        assert_eq!(db_error_message("unable to open database file"), "Storage couldn't be opened");
+        // Non-storage messages pass through unchanged.
         assert_eq!(db_error_message("no such table: sessions"), "no such table: sessions");
-        assert_eq!(db_error_message("database is locked"), "database is locked");
+        assert_eq!(db_error_message("boom"), "boom");
+    }
+
+    #[test]
+    fn storage_failure_message_for_code_table_and_extended_masking() {
+        use rusqlite::ErrorCode::*;
+        // Primary-code table (upstream storage-failure.ts).
+        assert_eq!(storage_failure_message_for_code(5), Some("Storage is in use by another process"));
+        assert_eq!(storage_failure_message_for_code(6), Some("Storage is in use by another process"));
+        assert_eq!(storage_failure_message_for_code(8), Some("Storage is read-only"));
+        assert_eq!(storage_failure_message_for_code(10), Some("Storage couldn't be read or written"));
+        assert_eq!(storage_failure_message_for_code(11), Some("Storage is damaged"));
+        assert_eq!(storage_failure_message_for_code(26), Some("Storage is damaged"));
+        assert_eq!(storage_failure_message_for_code(13), Some("Storage is full"));
+        assert_eq!(storage_failure_message_for_code(14), Some("Storage couldn't be opened"));
+        // Extended codes mask to primary (& 0xff): SQLITE_BUSY_SNAPSHOT
+        // is 5 | (5 << 8), SQLITE_FULL_RETRY-ish 13 | (1 << 8).
+        assert_eq!(
+            storage_failure_message_for_code(5 | (5 << 8)),
+            Some("Storage is in use by another process")
+        );
+        assert_eq!(storage_failure_message_for_code(13 | (1 << 8)), Some("Storage is full"));
+        assert_eq!(storage_failure_message_for_code(26 | (2 << 8)), Some("Storage is damaged"));
+        // Unmapped primaries stay None (raw-message fallback upstream).
+        for code in [0, 1, 7, 9, 12, 19, 25] {
+            assert_eq!(storage_failure_message_for_code(code), None, "code {code}");
+        }
+        // Typed rusqlite variants map to the same table.
+        assert_eq!(storage_failure_message(DatabaseBusy), Some("Storage is in use by another process"));
+        assert_eq!(
+            storage_failure_message(DatabaseLocked),
+            Some("Storage is in use by another process")
+        );
+        assert_eq!(storage_failure_message(ReadOnly), Some("Storage is read-only"));
+        assert_eq!(
+            storage_failure_message(SystemIoFailure),
+            Some("Storage couldn't be read or written")
+        );
+        assert_eq!(storage_failure_message(DatabaseCorrupt), Some("Storage is damaged"));
+        assert_eq!(storage_failure_message(NotADatabase), Some("Storage is damaged"));
+        assert_eq!(storage_failure_message(DiskFull), Some("Storage is full"));
+        assert_eq!(storage_failure_message(CannotOpen), Some("Storage couldn't be opened"));
+        assert_eq!(storage_failure_message(ConstraintViolation), None);
+        assert_eq!(storage_failure_message(Unknown), None);
+    }
+
+    #[test]
+    fn db_error_body_for_anyhow_maps_real_rusqlite_codes() {
+        use anyhow::Context as _;
+        use rusqlite::ErrorCode::*;
+        fn temp_db(tag: &str) -> std::path::PathBuf {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static CTR: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "opencode-rust-types-{}-{}-{}.db",
+                tag,
+                std::process::id(),
+                CTR.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_file(&p);
+            p
+        }
+        fn cleanup(p: &std::path::Path) {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
+            }
+        }
+        fn mapped(err: rusqlite::Error) -> String {
+            // Exercise the typed walk over a context-wrapped chain,
+            // the shape session/storage layers actually hand us.
+            let wrapped = anyhow::Error::new(err).context("persist session");
+            db_error_message_for_anyhow(&wrapped)
+        }
+
+        // SQLITE_READONLY (8): query_only pragma rejects the write.
+        {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE t (x TEXT); PRAGMA query_only = ON;").unwrap();
+            let err = conn.execute("INSERT INTO t VALUES ('x')", []).unwrap_err();
+            assert_eq!(err.sqlite_error_code(), Some(ReadOnly), "{err}");
+            assert_eq!(mapped(err), "Storage is read-only");
+        }
+        // SQLITE_CANTOPEN (14): parent directory does not exist.
+        {
+            let path = std::env::temp_dir().join(format!("opencode-rust-no-such-dir-{}/db.sqlite", std::process::id()));
+            let err = match rusqlite::Connection::open(&path) {
+                Err(e) => e,
+                Ok(conn) => conn.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0)).unwrap_err(),
+            };
+            assert_eq!(err.sqlite_error_code(), Some(CannotOpen), "{err}");
+            assert_eq!(mapped(err), "Storage couldn't be opened");
+        }
+        // SQLITE_NOTADB (26) / SQLITE_CORRUPT (11): garbage file body.
+        // (Either primary maps to "Storage is damaged" upstream; which
+        // one SQLite reports depends on where the garbage lands.)
+        {
+            let path = temp_db("notadb");
+            std::fs::write(&path, vec![0x5a; 4096]).unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let err = conn
+                .query_row("SELECT name FROM sqlite_master", [], |r| r.get::<_, String>(0))
+                .unwrap_err();
+            assert!(
+                matches!(err.sqlite_error_code(), Some(NotADatabase | DatabaseCorrupt)),
+                "{err} code={:?}",
+                err.sqlite_error_code()
+            );
+            assert_eq!(mapped(err), "Storage is damaged");
+            drop(conn);
+            cleanup(&path);
+        }
+        // SQLITE_BUSY (5): exclusive lock held by a second connection.
+        {
+            let path = temp_db("busy");
+            let holder = rusqlite::Connection::open(&path).unwrap();
+            holder.execute_batch("CREATE TABLE t (x TEXT)").unwrap();
+            holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            let writer = rusqlite::Connection::open(&path).unwrap();
+            writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let err = writer.execute("INSERT INTO t VALUES ('x')", []).unwrap_err();
+            assert_eq!(err.sqlite_error_code(), Some(DatabaseBusy), "{err}");
+            assert_eq!(mapped(err), "Storage is in use by another process");
+            let _ = holder.execute_batch("ROLLBACK");
+            drop(writer);
+            drop(holder);
+            cleanup(&path);
+        }
+        // SQLITE_FULL (13): max_page_count capped at current size
+        // (the upstream leg-1 trick), oversized insert needs new pages.
+        {
+            let path = temp_db("full");
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('seed')")
+                .unwrap();
+            let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            conn.execute_batch(&format!("PRAGMA max_page_count = {pages}")).unwrap();
+            let err = conn.execute("INSERT INTO t VALUES (?1)", ["x".repeat(200_000)]).unwrap_err();
+            assert_eq!(err.sqlite_error_code(), Some(DiskFull), "{err}");
+            assert_eq!(mapped(err), "Storage is full");
+            drop(conn);
+            cleanup(&path);
+        }
+        // Body shape over the typed path + non-DB fallback.
+        {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE t (x TEXT); PRAGMA query_only = ON;").unwrap();
+            let err = conn.execute("INSERT INTO t VALUES ('x')", []).unwrap_err();
+            let body = db_error_body_for_anyhow(&anyhow::Error::new(err));
+            assert_eq!(body["_tag"], "UnknownError");
+            assert_eq!(body["message"], "Storage is read-only");
+            assert!(body["ref"].as_str().is_some_and(|r| r.starts_with("err_")));
+            let plain = anyhow::anyhow!("database or disk is full");
+            assert_eq!(db_error_message_for_anyhow(&plain), "Storage is full");
+            let other = anyhow::anyhow!("boom");
+            assert_eq!(db_error_message_for_anyhow(&other), "boom");
+        }
     }
 
     #[test]
