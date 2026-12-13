@@ -6191,16 +6191,39 @@ fn pty_not_found(id: &str) -> axum::response::Response {
     )
 }
 
+/// Effective terminal title: user title, then the shell-set OSC
+/// title captured from output, then the create title (upstream
+/// daemon `refresh_title` precedence).
+fn persistent_effective_title(user_title: &Option<String>, shell_title: Option<String>, create_title: &str) -> String {
+    user_title
+        .clone()
+        .filter(|t| !t.is_empty())
+        .or(shell_title)
+        .unwrap_or_else(|| create_title.to_owned())
+}
+
 fn persistent_info(s: &crate::AppState, meta: &PersistentMeta) -> Value {
-    let (pid, status, output) = match s.pty_hub.get(&meta.id) {
+    let handle = s.pty_hub.get(&meta.id).or_else(|| meta.handle.clone());
+    let (pid, status, output) = match &handle {
         Some(h) => (h.pid, h.status(), h.output_value()),
         // Imported meta (no live handle in this process): report the
         // pid recorded at create (R24-3), status exited.
         None => (meta.pid, "exited", json!({"head": 0, "tail": 0})),
     };
+    let (cols, rows) = handle
+        .as_ref()
+        .map(|h| {
+            let size = h.size();
+            (size.cols, size.rows)
+        })
+        .unwrap_or((meta.cols, meta.rows));
+    let foreground = handle
+        .as_ref()
+        .and_then(|h| h.foreground_process())
+        .map_or(Value::Null, |name| json!(name));
     let mut info = json!({
         "id": meta.id,
-        "title": meta.user_title.clone().unwrap_or_else(|| meta.create_title.clone()),
+        "title": persistent_effective_title(&meta.user_title, handle.as_ref().and_then(|h| h.shell_title()), &meta.create_title),
         "command": meta.command,
         "args": meta.args,
         "cwd": meta.cwd,
@@ -6208,8 +6231,8 @@ fn persistent_info(s: &crate::AppState, meta: &PersistentMeta) -> Value {
         "pid": pid,
         "sessionID": meta.session_id,
         "userTitle": meta.user_title,
-        "foregroundProcess": Value::Null,
-        "size": {"cols": meta.cols, "rows": meta.rows},
+        "foregroundProcess": foreground,
+        "size": {"cols": cols, "rows": rows},
         "output": output,
     });
     // R24-3: upstream `PersistentPty.Info` (schema/persistent-pty.ts)
@@ -6269,11 +6292,11 @@ fn daemon_process_value(m: &PersistentMeta) -> Value {
         "started_at": m.created_ms.max(0),
         "exited_at": Value::Null,
         "pty": {
-            "title": m.user_title.clone().unwrap_or_else(|| m.create_title.clone()),
+            "title": persistent_effective_title(&m.user_title, m.handle.as_ref().and_then(|h| h.shell_title()), &m.create_title),
             "user_title": m.user_title,
-            "foreground_process": Value::Null,
-            "cols": m.cols,
-            "rows": m.rows,
+            "foreground_process": m.handle.as_ref().and_then(|h| h.foreground_process()),
+            "cols": m.handle.as_ref().map_or(m.cols, |h| h.size().cols),
+            "rows": m.handle.as_ref().map_or(m.rows, |h| h.size().rows),
         },
     })
 }
@@ -6324,11 +6347,18 @@ pub(crate) fn persistent_daemon_get(id: u64) -> Option<Value> {
 pub(crate) fn persistent_daemon_snapshot(id: u64) -> Option<Value> {
     let meta = persistent_daemon_find_meta(id)?;
     let text = meta.handle.as_ref().map_or_else(String::new, |h| h.snapshot_text());
+    // No ghostty screen state in this stdio server; the snapshot text
+    // stands in as the checkpoint payload (non-empty with content).
+    let checkpoint_base64 = if text.is_empty() {
+        String::new()
+    } else {
+        crate::pty_ws::base64_encode(text.as_bytes())
+    };
     Some(json!({
         "type": "snapshot",
         "process": daemon_process_value(&meta),
         "text": text,
-        "checkpoint_base64": "",
+        "checkpoint_base64": checkpoint_base64,
         "cursor_x": 0,
         "cursor_y": 0,
     }))
@@ -6778,6 +6808,11 @@ async fn persistent_create_impl(s: &crate::AppState, session_from_path: Option<S
         };
         let info = daemon_process_to_info(&process);
         persist_pty_meta(s, &meta);
+        s.bus.publish(s.bus.envelope(
+            "persistent-pty.added",
+            None,
+            json!({"sessionID": meta.session_id, "terminal": info.clone()}),
+        ));
         {
             let mut guard = lock_persistent();
             if !guard.iter().any(|m| m.id == id) {
@@ -6842,6 +6877,11 @@ async fn persistent_create_impl(s: &crate::AppState, session_from_path: Option<S
     };
     let info = persistent_info(s, &meta);
     persist_pty_meta(s, &meta);
+    s.bus.publish(s.bus.envelope(
+        "persistent-pty.added",
+        None,
+        json!({"sessionID": meta.session_id, "terminal": info.clone()}),
+    ));
     lock_persistent().push(meta);
     Json(json!({"data": info})).into_response()
 }
@@ -6945,7 +6985,23 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
                         return pty_not_found(&id);
                     }
                     if let Some((cols, rows)) = size_opt {
-                        let _ = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "resize", "id": num, "cols": cols, "rows": rows}));
+                        // Forward the caller's attachment (upstream core
+                        // resize authorizes against it) and record the
+                        // session selection on success (core `command`).
+                        let attachment_value = parsed
+                            .get("attachmentID")
+                            .and_then(|v| v.as_str())
+                            .map(|a| json!(a))
+                            .unwrap_or(Value::Null);
+                        let resize_resp = crate::pty_ws::daemon_request_once(
+                            &reg,
+                            &json!({"op": "resize", "id": num, "attachment_id": attachment_value, "cols": cols, "rows": rows}),
+                        );
+                        if resize_resp.as_ref().and_then(|r| r.get("type")).and_then(|v| v.as_str()) == Some("ok") {
+                            if let Some(group_id) = resp.pointer("/process/group_id").and_then(|v| v.as_str()) {
+                                crate::pty_ws::persistent_select(group_id, &id);
+                            }
+                        }
                     }
                     if let Some(new_title) = &title_patch {
                         let title_value = new_title.as_ref().map_or(Value::Null, |t| json!(t));
@@ -6954,7 +7010,16 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
                     if let Some(fresh) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "get", "id": num})) {
                         if let Some(process) = fresh.get("process") {
                             adopt_daemon_process(&s, process);
-                            return Json(json!({"data": daemon_process_to_info(process)})).into_response();
+                            let info = daemon_process_to_info(process);
+                            if title_patch.is_some() {
+                                let session_id = info.get("sessionID").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                                s.bus.publish(s.bus.envelope(
+                                    "persistent-pty.updated",
+                                    None,
+                                    json!({"sessionID": session_id, "terminal": info.clone()}),
+                                ));
+                            }
+                            return Json(json!({"data": info})).into_response();
                         }
                     }
                     return pty_not_found(&id);
@@ -6975,10 +7040,19 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
         Ok(None) => {}
         Ok(Some((cols, rows))) => {
             s.pty_hub.resize(&id, crate::pty_ws::TerminalSize::new(cols, rows));
-            let mut guard = lock_persistent();
-            if let Some(m) = guard.iter_mut().find(|m| m.id == id) {
-                m.cols = cols;
-                m.rows = rows;
+            let mut selected_session: Option<String> = None;
+            {
+                let mut guard = lock_persistent();
+                if let Some(m) = guard.iter_mut().find(|m| m.id == id) {
+                    m.cols = cols;
+                    m.rows = rows;
+                    selected_session = Some(m.session_id.clone());
+                }
+            }
+            // Upstream core resize marks the terminal as its session's
+            // current (selection for `terminal/read`).
+            if let Some(session_id) = selected_session {
+                crate::pty_ws::persistent_select(&session_id, &id);
             }
         }
     }
@@ -6989,6 +7063,7 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
         Some(Value::String(t)) => Some(if t.is_empty() { None } else { Some(t.clone()) }),
         Some(_) => return payload_error("title must be a string or null").into_response(),
     };
+    let renamed = title_patch.is_some();
     if let Some(new_title) = title_patch {
         let mut guard = lock_persistent();
         if let Some(m) = guard.iter_mut().find(|m| m.id == id) {
@@ -7028,7 +7103,17 @@ async fn persistent_update(State(s): State<crate::AppState>, Path(id): Path<Stri
         persist_pty_meta(&s, &meta);
     }
     match persistent_find(&s, &id) {
-        Some(info) => Json(json!({"data": info})).into_response(),
+        Some(info) => {
+            if renamed {
+                let session_id = info.get("sessionID").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                s.bus.publish(s.bus.envelope(
+                    "persistent-pty.updated",
+                    None,
+                    json!({"sessionID": session_id, "terminal": info.clone()}),
+                ));
+            }
+            Json(json!({"data": info})).into_response()
+        }
         None => pty_not_found(&id),
     }
 }
@@ -7041,17 +7126,23 @@ async fn persistent_delete(State(s): State<crate::AppState>, Path(id): Path<Stri
             if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
                 if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "terminate", "id": num})) {
                     let daemon_ok = resp.get("type").and_then(|v| v.as_str()) == Some("ok");
-                    let local_existed = {
+                    let removed_session = {
                         let mut guard = lock_persistent();
-                        let before = guard.len();
+                        let session = guard.iter().find(|m| m.id == id).map(|m| m.session_id.clone());
                         guard.retain(|m| m.id != id);
-                        guard.len() != before
+                        session
                     };
+                    let local_existed = removed_session.is_some();
                     s.pty_hub.kill(&id);
                     s.pty_persistent.kill(&id);
                     let _ = s.engine.db.delete_pty_state(&id);
                     PERSISTENT_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, v| v != &id);
                     if daemon_ok || local_existed {
+                        s.bus.publish(s.bus.envelope(
+                            "persistent-pty.removed",
+                            None,
+                            json!({"sessionID": removed_session.unwrap_or_default(), "ptyID": id}),
+                        ));
                         return StatusCode::NO_CONTENT.into_response();
                     }
                     return pty_not_found(&id);
@@ -7059,19 +7150,23 @@ async fn persistent_delete(State(s): State<crate::AppState>, Path(id): Path<Stri
             }
         }
     }
-    let existed = {
+    let removed_session = {
         let mut guard = lock_persistent();
-        let before = guard.len();
+        let session = guard.iter().find(|m| m.id == id).map(|m| m.session_id.clone());
         guard.retain(|m| m.id != id);
-        guard.len() != before
+        session
     };
-    if !existed {
+    let Some(removed_session) = removed_session else {
         return pty_not_found(&id);
-    }
+    };
     s.pty_hub.kill(&id);
     s.pty_persistent.kill(&id);
     let _ = s.engine.db.delete_pty_state(&id);
     PERSISTENT_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, v| v != &id);
+    s.bus.publish(
+        s.bus
+            .envelope("persistent-pty.removed", None, json!({"sessionID": removed_session, "ptyID": id})),
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -7092,8 +7187,18 @@ async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<St
                         let info = daemon_process_to_info(process);
                         let cursor_x = resp.get("cursor_x").and_then(|v| v.as_u64()).unwrap_or(0);
                         let cursor_y = resp.get("cursor_y").and_then(|v| v.as_u64()).unwrap_or(0);
+                        // Pass the daemon checkpoint through; fall back
+                        // to the snapshot text when the daemon sent none.
+                        let checkpoint_resp = resp.get("checkpoint_base64").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                        let checkpoint = if !checkpoint_resp.is_empty() {
+                            checkpoint_resp
+                        } else if !text.is_empty() {
+                            crate::pty_ws::base64_encode(text.as_bytes())
+                        } else {
+                            checkpoint_resp
+                        };
                         return Json(
-                            json!({"data": {"info": info, "text": text, "checkpoint": "", "cursor": {"x": cursor_x, "y": cursor_y}}}),
+                            json!({"data": {"info": info, "text": text, "checkpoint": checkpoint, "cursor": {"x": cursor_x, "y": cursor_y}}}),
                         )
                         .into_response();
                     }
@@ -7119,6 +7224,13 @@ async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<St
             .as_ref()
             .and_then(|v| v.get("checkpoint").and_then(|t| t.as_str()).map(str::to_owned))
             .unwrap_or_default();
+        // No stored screen checkpoint: the snapshot text stands in
+        // (non-empty whenever the screen has content).
+        let checkpoint = if checkpoint.is_empty() && !text.is_empty() {
+            crate::pty_ws::base64_encode(text.as_bytes())
+        } else {
+            checkpoint
+        };
         return Json(json!({"data": {"info": info, "text": text, "checkpoint": checkpoint, "cursor": {"x": 0, "y": 0}}})).into_response();
     }
     // No meta: preserve the persistent-store-only hit (imported
@@ -7147,86 +7259,139 @@ async fn persistent_read(
     Path(session_id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if let Some(raw) = q.get("lines") {
-        let valid = raw.parse::<i64>().is_ok_and(|n| (1..=65535).contains(&n)) && !raw.contains('.');
-        if !valid {
-            return payload_error("lines must be an integer between 1 and 65535").into_response();
+    let lines_param: Option<u64> = match q.get("lines") {
+        None => None,
+        Some(raw) => {
+            let valid = raw.parse::<i64>().is_ok_and(|n| (1..=65535).contains(&n)) && !raw.contains('.');
+            if !valid {
+                return payload_error("lines must be an integer between 1 and 65535").into_response();
+            }
+            raw.parse::<u64>().ok()
         }
-    }
-    // R25-2 root mode: resolve the session's current terminal on
-    // the daemon (local current-map is empty after a restart):
-    // newest `group_id == session` process, then its snapshot text.
+    };
+    // Upstream core `read`: the session's *selected* terminal only —
+    // set by controller attach or control/input/resize activity
+    // (`PersistentPty.current`), never by create/list/snapshot. No
+    // selection (or a stale selection naming a removed/another
+    // session's terminal) reads `null`.
+    let Some(pty_id) = crate::pty_ws::persistent_selected(&session_id) else {
+        return Json(json!({"data": Value::Null})).into_response();
+    };
+    let meta = {
+        let guard = lock_persistent();
+        guard
+            .iter()
+            .find(|m| m.id == pty_id && m.session_id == session_id)
+            .map(|m| PersistentMeta {
+                id: m.id.clone(),
+                session_id: m.session_id.clone(),
+                create_title: m.create_title.clone(),
+                user_title: m.user_title.clone(),
+                command: m.command.clone(),
+                args: m.args.clone(),
+                cwd: m.cwd.clone(),
+                cols: m.cols,
+                rows: m.rows,
+                pid: m.pid,
+                created_ms: m.created_ms,
+                handle: m.handle.clone(),
+            })
+    };
+    let Some(meta) = meta else {
+        crate::pty_ws::persistent_clear_selection(&session_id, &pty_id);
+        return Json(json!({"data": Value::Null})).into_response();
+    };
+
+    // Gather (title, cwd, foreground, cols, rows, full text): the
+    // detached daemon snapshot in root mode, the live hub handle
+    // locally.
+    let mut gathered: Option<(String, String, Value, u16, u16, String)> = None;
     if crate::pty_ws::persistent_pty_root_from_env().is_some() {
-        if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
-            if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "list", "mode": "pty"})) {
-                if let Some(processes) = resp.get("processes").and_then(|v| v.as_array()).cloned() {
-                    let newest = processes
-                        .iter()
-                        .filter(|p| p.get("group_id").and_then(|v| v.as_str()) == Some(session_id.as_str()))
-                        .max_by_key(|p| p.get("started_at").and_then(|v| v.as_u64()).unwrap_or(0));
-                    let Some(process) = newest else {
-                        return Json(json!({"data": Value::Null})).into_response();
-                    };
-                    let num = process.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                    adopt_daemon_process(&s, process);
-                    let pty_id = format!("pty_persistent_{num}");
-                    PERSISTENT_CURRENT
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(session_id.clone(), pty_id.clone());
-                    let text = match crate::pty_ws::daemon_request_once(&reg, &json!({"op": "snapshot", "id": num})) {
-                        Some(snap) => snap.get("text").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
-                        None => String::new(),
-                    };
-                    let pty = process.get("pty").cloned().unwrap_or(json!({}));
-                    let title = match pty.get("user_title") {
-                        Some(Value::String(t)) if !t.is_empty() => t.clone(),
-                        _ => pty.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
-                    };
-                    return Json(json!({"data": {
-                        "ptyID": pty_id,
-                        "title": title,
-                        "cwd": process.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
-                        "foregroundProcess": pty.get("foreground_process").cloned().unwrap_or(Value::Null),
-                        "screen": {
-                            "text": text,
-                            "cols": pty.get("cols").and_then(|v| v.as_u64()).unwrap_or(80),
-                            "rows": pty.get("rows").and_then(|v| v.as_u64()).unwrap_or(24),
-                            "cursor": {"x": 0, "y": 0},
-                        },
-                    }}))
-                    .into_response();
+        if let Some(num) = persistent_daemon_num(&pty_id) {
+            if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
+                if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "snapshot", "id": num})) {
+                    if let Some(process) = resp.get("process").cloned() {
+                        adopt_daemon_process(&s, &process);
+                        let info = daemon_process_to_info(&process);
+                        let cols = info.pointer("/size/cols").and_then(|v| v.as_u64()).unwrap_or(80);
+                        let rows = info.pointer("/size/rows").and_then(|v| v.as_u64()).unwrap_or(24);
+                        gathered = Some((
+                            info.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            info.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                            info.get("foregroundProcess").cloned().unwrap_or(Value::Null),
+                            u16::try_from(cols).unwrap_or(80),
+                            u16::try_from(rows).unwrap_or(24),
+                            resp.get("text").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                        ));
+                    }
                 }
             }
         }
     }
-    let current = PERSISTENT_CURRENT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&session_id)
-        .cloned();
-    let result = current.and_then(|pty_id| {
-        let guard = lock_persistent();
-        guard.iter().find(|m| m.id == pty_id).map(|m| {
-            let text = s
-                .pty_hub
-                .snapshot_text(&m.id)
-                .or_else(|| {
-                    s.pty_persistent
-                        .snapshot(&m.id)
-                        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_owned))
+    let (title, cwd, foreground, cols, rows, text) = match gathered {
+        Some(g) => g,
+        None => {
+            let handle = s.pty_hub.get(&meta.id).or_else(|| meta.handle.clone());
+            let text = match &handle {
+                Some(h) => h.snapshot_text(),
+                None => s
+                    .pty_persistent
+                    .snapshot(&meta.id)
+                    .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_owned))
+                    .unwrap_or_default(),
+            };
+            let (cols, rows) = handle
+                .as_ref()
+                .map(|h| {
+                    let size = h.size();
+                    (size.cols, size.rows)
                 })
-                .unwrap_or_default();
-            json!({
-                "ptyID": m.id,
-                "title": m.user_title.clone().unwrap_or_else(|| m.create_title.clone()),
-                "cwd": m.cwd,
-                "foregroundProcess": Value::Null,
-                "screen": {"text": text, "cols": m.cols, "rows": m.rows, "cursor": {"x": 0, "y": 0}},
-            })
-        })
-    });
-    Json(json!({"data": result})).into_response()
+                .unwrap_or((meta.cols, meta.rows));
+            (
+                persistent_effective_title(&meta.user_title, handle.as_ref().and_then(|h| h.shell_title()), &meta.create_title),
+                meta.cwd.clone(),
+                handle
+                    .as_ref()
+                    .and_then(|h| h.foreground_process())
+                    .map_or(Value::Null, |name| json!(name)),
+                cols,
+                rows,
+                text,
+            )
+        }
+    };
+
+    // Screen projection: the last `lines` physical lines of the
+    // snapshot text (terminal height when `lines` is omitted). The
+    // trailing empty segment after a final newline counts as a
+    // screen line, matching upstream's emulator rows.
+    let want = lines_param.unwrap_or(u64::from(rows.max(1))) as usize;
+    let split: Vec<&str> = text.split('\n').collect();
+    let screen_lines: &[&str] = if split.len() > want {
+        &split[split.len() - want..]
+    } else {
+        &split[..]
+    };
+    let screen_text = screen_lines.join("\n");
+    let cursor_x = screen_lines
+        .last()
+        .map(|line| line.chars().count())
+        .unwrap_or(0)
+        .min(usize::from(cols));
+    let cursor_y = screen_lines.len().saturating_sub(1);
+    Json(json!({"data": {
+        "ptyID": meta.id,
+        "title": title,
+        "cwd": cwd,
+        "foregroundProcess": foreground,
+        "screen": {
+            "text": screen_text,
+            "cols": cols,
+            "rows": rows,
+            "cursor": {"x": cursor_x, "y": cursor_y},
+        },
+    }}))
+    .into_response()
 }
 
 async fn persistent_connect_token(State(s): State<crate::AppState>, Path(id): Path<String>, headers: HeaderMap) -> impl IntoResponse {
@@ -7258,6 +7423,19 @@ async fn persistent_connect_token(State(s): State<crate::AppState>, Path(id): Pa
     }
     let ticket = s.pty_tickets.mint(&id);
     Json(json!({"data": {"ticket": ticket, "expires_in": crate::pty_ws::TICKET_TTL_SECS}})).into_response()
+}
+
+/// Upgrade then close 4404 `terminal unavailable` (upstream connect
+/// upgrades before the daemon attach can fail).
+async fn upgrade_terminal_unavailable(req: axum::extract::Request) -> axum::response::Response {
+    use axum::extract::FromRequestParts;
+    let (mut parts, _body) = req.into_parts();
+    match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => ws
+            .on_upgrade(|socket| crate::pty_ws::ws_handler_terminal_unavailable(socket))
+            .into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn persistent_connect(
@@ -7303,33 +7481,45 @@ async fn persistent_connect(
         .filter(|n| *n >= 0)
         .map(|n| n as u64)
         .unwrap_or(0);
+    // Upstream connect query: attachment_id (generated when absent),
+    // role (controller unless `observer`), takeover, input_protocol.
+    let attachment_id = q
+        .get("attachment_id")
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| crate::types::gen_id("attach"));
+    let role_controller = q.get("role").map(|r| r.as_str()) != Some("observer");
+    let takeover = q.get("takeover").map(|r| r.as_str()) == Some("true");
+    let framed_input = q.get("input_protocol").map(|r| r.as_str()) == Some("1");
     // R25-2 root mode: attach via the detached daemon's `subscribe`
     // stream (replay from cursor + live output; input/resize ride
-    // the same connection). Reachable-not-found -> 404 (ticket
-    // already consumed above, matching local ordering); unreachable
-    // daemon -> local hub attach below.
+    // the same connection). Reachable-not-found upgrades then closes
+    // 4404 (ticket already consumed above); unreachable daemon ->
+    // local hub attach below. Selection is recorded by the WS
+    // handlers on granted-controller attach / control-input activity.
     if crate::pty_ws::persistent_pty_root_from_env().is_some() {
         if let Some(num) = persistent_daemon_num(&id) {
             if let Some((_, reg)) = crate::pty_ws::daemon_registration_from_env() {
                 if let Some(resp) = crate::pty_ws::daemon_request_once(&reg, &json!({"op": "get", "id": num})) {
                     let Some(process) = resp.get("process").cloned() else {
-                        return pty_not_found(&id);
+                        return upgrade_terminal_unavailable(req).await;
                     };
                     adopt_daemon_process(&s, &process);
-                    if q.get("role").map(|r| r.as_str()) != Some("observer") {
-                        let group_id = process.get("group_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                        if !group_id.is_empty() {
-                            PERSISTENT_CURRENT
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(group_id, id.clone());
-                        }
-                    }
+                    let group_id = process.get("group_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    let params = crate::pty_ws::PersistentAttachParams {
+                        cursor,
+                        attachment_id,
+                        role_controller,
+                        takeover,
+                        framed_input,
+                        info: daemon_process_to_info(&process),
+                        session_id: group_id,
+                    };
                     use axum::extract::FromRequestParts;
                     let (mut parts, _body) = req.into_parts();
                     return match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
                         Ok(ws) => ws
-                            .on_upgrade(move |socket| crate::pty_ws::ws_handler_daemon(socket, reg, num, cursor))
+                            .on_upgrade(move |socket| crate::pty_ws::ws_handler_daemon(socket, reg, num, params))
                             .into_response(),
                         Err(e) => e.into_response(),
                     };
@@ -7338,24 +7528,24 @@ async fn persistent_connect(
         }
     }
     let Some(handle) = s.pty_hub.get(&id) else {
-        return pty_not_found(&id);
+        return upgrade_terminal_unavailable(req).await;
     };
-    // Controller activity selects this terminal as the session's current.
-    if q.get("role").map(|r| r.as_str()) != Some("observer") {
-        let session_id = lock_persistent()
-            .iter()
-            .find(|m| m.id == id)
-            .map(|m| m.session_id.clone())
-            .unwrap_or_default();
-        if !session_id.is_empty() {
-            PERSISTENT_CURRENT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(session_id, id.clone());
-        }
-    }
-    // Attach to the existing hub child at `cursor` (replay retained
-    // output, then live); disconnect detaches only the socket, the
+    let session_id = lock_persistent()
+        .iter()
+        .find(|m| m.id == id)
+        .map(|m| m.session_id.clone())
+        .unwrap_or_default();
+    let params = crate::pty_ws::PersistentAttachParams {
+        cursor,
+        attachment_id,
+        role_controller,
+        takeover,
+        framed_input,
+        info: persistent_find(&s, &id).unwrap_or(Value::Null),
+        session_id,
+    };
+    // Attach to the existing hub child at `cursor` (attached frame,
+    // replay, then live); disconnect detaches only the socket, the
     // persistent child survives (ws_handler_attached guarantee).
     // Manual upgrade extraction (like ordinary pty_connect) so the
     // guard/cursor checks above run before upgrade validation.
@@ -7363,7 +7553,7 @@ async fn persistent_connect(
     let (mut parts, _body) = req.into_parts();
     match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(ws) => ws
-            .on_upgrade(move |socket| crate::pty_ws::ws_handler_attached(socket, handle, cursor))
+            .on_upgrade(move |socket| crate::pty_ws::ws_handler_attached(socket, handle, params))
             .into_response(),
         Err(e) => e.into_response(),
     }

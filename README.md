@@ -6,7 +6,7 @@ Not affiliated with Anomaly / OpenCode.
 
 ## Status
 
-The V2 surface is registered end to end (**212/212** spec operations across 171 paths), the ported official suites are green (**292/292** active tests, 10 pending; three round-19 auth regressions and five session-stream tests added), and the upstream A/B/C runners were re-verified green on 2026-12-13 (**44/44**, **42/42**, **28/28**). Behavioral fidelity is narrower than route registration — see [Limitations](#limitations).
+The V2 surface is registered end to end (**212/212** spec operations across 171 paths), the ported official suites are green (**294/294** active tests, 10 pending; three round-19 auth regressions and five session-stream tests added), and the upstream A/B/C runners were re-verified green on 2026-12-13 (**51/51**, **42/42**, **34/34**). Behavioral fidelity is narrower than route registration — see [Limitations](#limitations).
 
 ## Quick start
 
@@ -63,17 +63,17 @@ Subsystems not listed here (config/agents/skills, events/SSE, filesystem, VCS/wo
 | Check | Result | Evidence |
 |---|---|---|
 | Spec route registration | **212/212** ops (0 missing) | `docs/route-coverage.md` |
-| Ported official suites | **292/292** active pass, 0 fail, **10 pending** | `tests/official_*.rs`; **292 active** incl. 3 round-19 auth tests + 5 session-stream tests (`official_session_stream.rs`: split/parallel tool calls, length continuation, content-filter, interrupt, stream error) added in round 19 (CI block recomputes next run) |
-| Upstream A runner | **44/44** pass (19 files) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
+| Ported official suites | **294/294** active pass, 0 fail, **10 pending** | `tests/official_*.rs`; **294 active** incl. 3 round-19 auth tests + 5 session-stream tests (`official_session_stream.rs`: split/parallel tool calls, length continuation, content-filter, interrupt, stream error) added in round 19 (CI block recomputes next run) |
+| Upstream A runner | **51/51** pass (20 files) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
 | Upstream B runner | **42/42** pass (13 files) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
-| Upstream C-partial runner | **28/28** pass (12 files, 28 cases) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
+| Upstream C-partial runner | **34/34** pass (13 files, 34 cases) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
 | Live provider smoke | **PASS** | Go `opencode-go/deepseek-v4.1-flash` and OpenRouter `openrouter/meta/muse-ember-1.1:free` both persisted an assistant `smoke-ok`; manual and key-gated |
 
 ### Harness provenance
 
 The A/B/C figures were re-run on 2026-12-13 after the tmpfs loss, using a fresh upstream `v2.5.1` (`d98c6c1`) clone plus `bun install` and the shim patches under `/tmp/opencode/upstream` (shim v15). They supersede the `fce2b00` numbers. The Rust port and `tests/official_*.rs` do not depend on the harness. Rebuild steps are in `docs/r19-harness-restore.md`.
 
-The C **28/28** is a runner ledger of 28 passing cases across 12 files, not the strict C classification (unchanged at 4 Yes / 8 Partial / 37 No; not recounted). Several runner passes are shim-assisted — the `createRoutes` forwarder, Job/voice/artifact service intercepts, and OAuth/video fakes answer in Bun. `remote-access` is 2 Rust-served HTTP tests plus one upstream `ServerProcess.start` policy leg (the process gate is A-only). Operationally green under the harness, but not proof that Rust alone served every assertion.
+The C **34/34** is a runner ledger of 34 passing cases across 13 files, not the strict C classification (unchanged at 4 Yes / 8 Partial / 37 No; not recounted). Several runner passes are shim-assisted — the `createRoutes` forwarder, Job/voice/artifact service intercepts, and OAuth/video fakes answer in Bun. `remote-access` is 2 Rust-served HTTP tests plus one upstream `ServerProcess.start` policy leg (the process gate is A-only). Operationally green under the harness, but not proof that Rust alone served every assertion.
 
 ## Performance
 
@@ -122,10 +122,10 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-13. Suites port upstr
 - **No JS plugin runtime.** Plugin routes and config shapes exist, but no plugin package is executed: `ctx.experimental.artifact.transform`/S3 providers, `Plugin.define` hooks, plugin tools, and `ctx.rpc.register` are absent. Plugin-backed artifact ports and the RPC-registry ported tests remain structural in Rust alone (the upstream `provider` and `rpc-handler-errors` suites pass via the local shim's fake plugin/RPC services, not Rust evidence); `browser-tunnel` remains structural.
 - **workerd deferred.** No `src/workerd.rs`, Durable-Object storage, or replacement service graph. The machine-link `WebSocketPair` port is still ignored.
 - **Iroh deferred.** No `iroh` dependency, endpoint lifecycle, Ed25519 home identity, Noise XX, Frames, Link hello/refusal, or machine driver. `MachineStore` is invite/ticket bookkeeping only; do not claim machine-Iroh parity.
-- **27 upstream C files are NOT-RUN.** They need in-process TS/`createRoutes` graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh, native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host. `scripts/official-full.sh` lists the per-file reason; this is separate from the 10 pending ported Rust tests.
+- **24 upstream C files are NOT-RUN.** They need in-process TS/`createRoutes` graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh, native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host. `scripts/official-full.sh` lists the per-file reason; this is separate from the 10 pending ported Rust tests.
 - **10 structural pending ported tests:** 5 in `official_events` (4 Effect/EventFeed/SSE TS-internal injections + live-xAI voice entitlement), 2 in `official_experimental` (Iroh, workerd machine link; space-store LayerNode remainder documented in the wire-leg test), 3 in `official_mcp` (plugin RPC registry; shim-covered upstream).
 - **Subsystem fidelity gaps:** persistent PTY has no live process behind `PersistentPtyHub` and no resize ioctl; machine routes still use a static duplicate store; space has no upstream DB/offline layer; automation has no background scheduler; artifact has only the local provider; config providers are OpenAI-compatible chat only. Sync tools and rusqlite calls still block the async prompt loop.
-- **Key-gated provider paths.** Live Go/OpenRouter smokes and live `generate_text` are manual and never CI. Voice is workspace-entitlement blocked (`docs/r17-voice.md`); the video lifecycle needs a fake provider (`docs/r17-video.md`). The 292-test figure is hermetic and excludes these.
+- **Key-gated provider paths.** Live Go/OpenRouter smokes and live `generate_text` are manual and never CI. Voice is workspace-entitlement blocked (`docs/r17-voice.md`); the video lifecycle needs a fake provider (`docs/r17-video.md`). The 294-test figure is hermetic and excludes these.
 - **Benchmark scope.** Single machine, single sequential run, warm catalog cache. Current steady idle RSS is 21.9 MiB release post Arc interning (415 models, 2026-12-13, `docs/PERF.md` Round 20 Arc interning); startup ~57 ms is the round-19 bench (Round 19-6) and may change slightly with the streaming parse (not re-benched). Pre-refresh and pre-fix RSS figures are historical only. See [Performance](#performance) caveats and `docs/PERF.md`.
 
 ## License

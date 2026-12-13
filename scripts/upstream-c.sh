@@ -94,6 +94,7 @@ fi
 # Alphabetical. session-shell/voice: see shim-intercept note in header.
 FILES=(
 	artifact
+	client-mcp
 	codemode-api
 	job
 	machine-workspace-routes
