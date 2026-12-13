@@ -7,6 +7,7 @@ mod location_tracker;
 mod machine;
 mod machine_carrier;
 mod machine_driver;
+mod machine_iroh;
 mod machine_noise;
 mod machine_wire;
 mod machine_workspace;
@@ -787,11 +788,12 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
         Ok(Ok((output, code))) => {
             let text = tools::session_shell_virtual_text(&command, &output, code);
             // Mirror session_synthetic's mapping for the same callee:
-            // SQLITE_FULL -> 500 db_error_body defect shape, any other
-            // error (session vanished) -> 404. Never silently 204.
+            // permanent storage failure (r43) -> 500 db_error_body
+            // defect shape, any other error (session vanished) ->
+            // 404. Never silently 204.
             match s.engine.add_synthetic(&id, text) {
                 Ok(_) => StatusCode::NO_CONTENT.into_response(),
-                Err(e) if crate::storage::is_storage_full(&e) => (
+                Err(e) if crate::storage::is_permanent_storage_error(&e) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(crate::types::db_error_body(&format!("{e:#}"))),
                 )
@@ -839,7 +841,7 @@ async fn session_synthetic(State(s): State<AppState>, Path(id): Path<String>, Js
             }}))
             .into_response()
         }
-        Err(e) if crate::storage::is_storage_full(&e) => {
+        Err(e) if crate::storage::is_permanent_storage_error(&e) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response()
         }
         Err(_) => (
@@ -1058,7 +1060,12 @@ async fn session_prompt(
         let run_text = text.clone();
         let trace = crate::providers::traceparent_headers(&headers);
         tokio::spawn(async move {
-            if let Err(e) = engine.run_prompt_with_trace(&sid, run_text, Vec::new(), trace).await {
+            // Supervised (r43): a panic in the detached prompt loop
+            // is caught inside `run_prompt_supervised` (logged
+            // session-id-only, `running` marker cleared) and
+            // surfaces here as a generic Err, so the existing
+            // `session.execution.failed` bus event still fires.
+            if let Err(e) = engine.run_prompt_supervised(&sid, run_text, Vec::new(), trace).await {
                 engine
                     .bus
                     .session_event("session.execution.failed", &sid, json!({"error": e.to_string()}));
@@ -1274,7 +1281,14 @@ async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> i
             )),
         )
             .into_response(),
-        Err(storage::ImportError::Storage(m)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response(),
+        // Typed code preserved by storage (r43) wins over the text
+        // fallback in `db_error_body_for_code`; `code: None` keeps
+        // the legacy text mapping.
+        Err(storage::ImportError::Storage { message, code }) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(crate::types::db_error_body_for_code(&message, code)),
+        )
+            .into_response(),
     }
 }
 
@@ -1326,7 +1340,7 @@ async fn session_fork(State(s): State<AppState>, Path(id): Path<String>) -> impl
             s.engine.db.upsert_session(&info).ok();
             Json(json!({"data": crate::types::session_info_wire(&info)})).into_response()
         }
-        Err(e) if crate::storage::is_storage_full(&e) => {
+        Err(e) if crate::storage::is_permanent_storage_error(&e) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response()
         }
         Err(_) => (
@@ -1349,7 +1363,7 @@ async fn session_switch_agent(State(s): State<AppState>, Path(id): Path<String>,
             .into_response();
     }
     if let Err(e) = s.engine.switch_agent(&id, json!(agent)) {
-        if crate::storage::is_storage_full(&e) {
+        if crate::storage::is_permanent_storage_error(&e) {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response();
         }
     }
@@ -1368,7 +1382,7 @@ async fn session_switch_model(State(s): State<AppState>, Path(id): Path<String>,
             .into_response();
     }
     if let Err(e) = s.engine.switch_model(&id, model.clone()) {
-        if crate::storage::is_storage_full(&e) {
+        if crate::storage::is_permanent_storage_error(&e) {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response();
         }
     }
@@ -2512,9 +2526,12 @@ fn defect_unknown_error_response(ref_id: &str) -> axum::response::Response {
 /// Poll `fut` under `catch_unwind`, returning the minted `err_` ref on
 /// panic. The panic payload is deliberately dropped unlogged: it can
 /// embed request data, and upstream's contract is a redacted cause.
-/// NOTE: release builds set `panic = "abort"` (`Cargo.toml`), where a
-/// panic aborts the process before this can catch it; the guard is
-/// effective in dev/test (unwind) builds only. See `docs/r33-defect.md`.
+/// Deliberately *ungated* (r43): this compiles under both
+/// `panic = "abort"` and `panic = "unwind"`. Under abort the catch
+/// simply never fires (the first panic aborts the process); under
+/// unwind — dev/test today, release when the profile flips — it
+/// becomes the generic `500 UnknownError` defect. See
+/// `docs/r33-defect.md`.
 async fn catch_defect<F>(fut: F) -> Result<axum::response::Response, String>
 where
     F: std::future::Future<Output = axum::response::Response>,
@@ -2683,6 +2700,62 @@ mod defect_middleware_tests {
         );
         assert_eq!(body["ref"], ref_id);
         assert!(!String::from_utf8_lossy(&bytes).contains("hunter2"));
+    }
+
+    /// r43: a panicking *handler* behind the real defect middleware
+    /// (test-only router/route) becomes the generic `500
+    /// UnknownError` — never the panic payload — and the composed
+    /// log line carries only the redacted route + the body's `ref`.
+    /// The `catch_unwind` is ungated: it pins identically under
+    /// dev/test (unwind) and compiles inert under release `abort`,
+    /// becoming active when the release profile flips to unwind.
+    #[tokio::test]
+    async fn handler_panic_behind_middleware_becomes_generic_unknown_error() {
+        async fn boom() -> axum::response::Response {
+            panic!("hunter2-handler-payload");
+        }
+        // Real server on an ephemeral port (test-only route behind
+        // the production middleware layer), driven by a raw HTTP
+        // request — no extra dev-dependencies.
+        let app = Router::new()
+            .route("/boom", get(boom))
+            .layer(axum::middleware::from_fn(defect_response_middleware));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        stream
+            .write_all(b"GET /boom?ticket=SECRET-T&foo=bar HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        server.abort();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 500"), "status line: {text}");
+        assert!(!text.contains("hunter2"), "panic payload must not leak: {text}");
+        assert!(!text.contains("SECRET-T"), "query secret must not leak: {text}");
+        let body: Value = serde_json::from_slice(text.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        assert_eq!(body["_tag"], "UnknownError");
+        assert_eq!(
+            body["message"],
+            "Server failed to handle the request. Check server logs for details."
+        );
+        let ref_id = body["ref"].as_str().unwrap().to_string();
+        assert!(ref_shape_ok(&ref_id), "ref shape: {ref_id}");
+
+        // Composed log line: route + ref only, credentials redacted.
+        let uri: axum::http::Uri = "/boom?ticket=SECRET-T&foo=bar".parse().unwrap();
+        let route = defect_redacted_route(&axum::http::Method::GET, &uri);
+        let line = format_defect_log_line(&route, &ref_id);
+        assert!(line.contains("request failed"), "{line}");
+        assert!(line.contains("GET /boom?ticket=REDACTED&foo=bar"), "{line}");
+        assert!(line.contains(&ref_id), "{line}");
+        assert!(!line.contains("SECRET-T"), "{line}");
+        assert!(!line.contains("hunter2"), "{line}");
     }
 
     #[tokio::test]
@@ -2984,6 +3057,15 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             catalog::refresh_loop(&reg, &cache, dir.clone(), dir).await;
         });
+    }
+
+    // Iroh machine-link serve loop: same machines gate as the WS
+    // link route (`routes_misc::machines_enabled` on the server
+    // directory); flag off → no loop, WS-only. Spawn is a no-op
+    // when the home endpoint cannot bind. (`state` moves into the
+    // router below, before the listener binds.)
+    if crate::routes_misc::machines_enabled(&state.directory) {
+        crate::tunnel_ws::spawn_machine_iroh_serve();
     }
 
     state.space_store.set_bus(state.bus.space_bus.clone());

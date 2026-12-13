@@ -5,13 +5,16 @@
 //! one `fs` envelope per call (`{type:"fs", req, call, ...}`), answered
 //! by `{type:"fs", req, ok:true, result}` / `{type:"fs", req, ok:false,
 //! error}`; `Bytes` fields are standard base64 strings (`wire.ts:9-26`).
-//! The spawn leg (`start`/`started`/`output`/...) is deliberately not
-//! typed here yet; unknown post-hello message types keep the echo
-//! stand-in in `tunnel_ws` (see the F-leg report). Correlation is by
-//! the embedded `req` (per-machine counter, `machine_driver`), never
-//! by message order.
+//! The spawn leg (`start`/`started`/`output`/`stdin`/`attach`/`kill`/
+//! `release`/`exit`, round43 Leg S) is typed below: home→worker builders
+//! return raw JSON values and worker→home messages parse through
+//! [`parse_process_reply`]. Correlation is by the embedded `req`
+//! (per-machine counter, `machine_driver`) for RPCs and by the
+//! home-minted process `id` for process messages, never by order.
 
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 /// `Frames.MAX_MESSAGE` (`frames.ts:30`): one application JSON message
@@ -258,6 +261,451 @@ pub fn update_request(req: u64, version: &str, mode: Option<&str>) -> Value {
         map.insert("mode".to_owned(), json!(mode));
     }
     obj
+}
+
+/// The signals a home can send to a worker process (`wire.ts:37-38`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Signal {
+    #[serde(rename = "SIGTERM")]
+    Sigterm,
+    #[serde(rename = "SIGKILL")]
+    Sigkill,
+    #[serde(rename = "SIGINT")]
+    Sigint,
+}
+
+impl Signal {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sigterm => "SIGTERM",
+            Self::Sigkill => "SIGKILL",
+            Self::Sigint => "SIGINT",
+        }
+    }
+}
+
+/// Which home request a worker `failed` answer refuses (`wire.ts:119`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FailRequest {
+    Start,
+    Attach,
+    Kill,
+}
+
+impl FailRequest {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Attach => "attach",
+            Self::Kill => "kill",
+        }
+    }
+}
+
+/// Which merged-stream half an `output` chunk belongs to (`wire.ts:127`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutStream {
+    Stdout,
+    Stderr,
+}
+
+impl OutStream {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// A worker→home process message (`wire.ts:114-139`), parsed by
+/// [`parse_process_reply`] and consumed by `machine_driver`'s
+/// `deliver_process`. `StdinReply` answers a `stdin` RPC (`ok:false`
+/// carries the worker's failure message, e.g. a broken pipe); the two
+/// `Exit*` variants carry the total merged `bytes` and are
+/// discriminated on `code` (`wire.ts:138-139`): `ExitCode` requires an
+/// integer `code` and no `signal` key, `ExitSignal` requires
+/// `code: null` plus a string `signal` (any string, not the closed
+/// [`Signal`] enum). `lines`/`outputError` are `optionalKey`
+/// (`wire.ts:57-60`): absent is fine, present must be `u64`/`String` —
+/// a present `null` is a decode failure, not `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessMsg {
+    Started {
+        id: String,
+        pid: u64,
+    },
+    Failed {
+        id: String,
+        request: FailRequest,
+        message: String,
+    },
+    Output {
+        id: String,
+        offset: u64,
+        stream: OutStream,
+        data: Vec<u8>,
+    },
+    StdinReply {
+        id: String,
+        req: u64,
+        ok: bool,
+        message: Option<String>,
+    },
+    ExitCode {
+        id: String,
+        bytes: u64,
+        code: i64,
+        lines: Option<u64>,
+        output_error: Option<String>,
+    },
+    ExitSignal {
+        id: String,
+        bytes: u64,
+        signal: String,
+        lines: Option<u64>,
+        output_error: Option<String>,
+    },
+}
+
+impl ProcessMsg {
+    /// The home-minted process id every variant names.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Started { id, .. }
+            | Self::Failed { id, .. }
+            | Self::Output { id, .. }
+            | Self::StdinReply { id, .. }
+            | Self::ExitCode { id, .. }
+            | Self::ExitSignal { id, .. } => id,
+        }
+    }
+}
+
+fn req_str(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
+}
+
+fn req_u64(value: &Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(Value::as_u64)
+}
+
+/// `optionalKey` u64: absent → `Some(None)`; present `u64` →
+/// `Some(Some(..))`; present `null` or wrong type → `None` (the whole
+/// message is rejected by [`parse_process_reply`], `wire.ts:57-60`).
+fn opt_u64(value: &Value, key: &str) -> Option<Option<u64>> {
+    match value.get(key) {
+        None => Some(None),
+        Some(v) => v.as_u64().map(Some),
+    }
+}
+
+/// Like [`opt_u64`] for strings (`optionalKey(String)` semantics).
+fn opt_str_strict(value: &Value, key: &str) -> Option<Option<String>> {
+    match value.get(key) {
+        None => Some(None),
+        Some(v) => v.as_str().map(ToOwned::to_owned).map(Some),
+    }
+}
+
+/// Lenient string lookup kept only for the `stdin` reply's `message`
+/// on `ok: true` (the upstream variant carries no `message` key at
+/// all, `wire.ts:130`): absent/`null` → `Some(None)`, wrong type →
+/// `None`.
+fn opt_str(value: &Value, key: &str) -> Option<Option<String>> {
+    match value.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => v.as_str().map(ToOwned::to_owned).map(Some),
+    }
+}
+
+/// Parse a worker→home message as a process message; `None` when it is
+/// not one or any required field is missing/wrong-typed (including bad
+/// base64 in `output.data`, an `exit` with both/neither/neither-shaped
+/// `code`/`signal`, and an `exit` whose `lines`/`outputError`
+/// `optionalKey` is present as `null`). Unmatched ids/reqs are the
+/// caller's drop decision, never a parse failure.
+#[must_use]
+pub fn parse_process_reply(value: &Value) -> Option<ProcessMsg> {
+    let id = req_str(value, "id")?;
+    match value.get("type").and_then(Value::as_str)? {
+        "started" => Some(ProcessMsg::Started {
+            id,
+            pid: req_u64(value, "pid")?,
+        }),
+        "failed" => {
+            let request = match value.get("request").and_then(Value::as_str)? {
+                "start" => FailRequest::Start,
+                "attach" => FailRequest::Attach,
+                "kill" => FailRequest::Kill,
+                _ => return None,
+            };
+            Some(ProcessMsg::Failed {
+                id,
+                request,
+                message: req_str(value, "message")?,
+            })
+        }
+        "output" => {
+            let stream = match value.get("stream").and_then(Value::as_str)? {
+                "stdout" => OutStream::Stdout,
+                "stderr" => OutStream::Stderr,
+                _ => return None,
+            };
+            let data = crate::pty_ws::base64_decode(value.get("data").and_then(Value::as_str)?)?;
+            Some(ProcessMsg::Output {
+                id,
+                offset: req_u64(value, "offset")?,
+                stream,
+                data,
+            })
+        }
+        "stdin" => {
+            let req = req_u64(value, "req")?;
+            let ok = value.get("ok").and_then(Value::as_bool)?;
+            // `ok:false` must carry the worker's message (`wire.ts:131-137`).
+            let message = if ok {
+                opt_str(value, "message")?
+            } else {
+                Some(req_str(value, "message")?)
+            };
+            Some(ProcessMsg::StdinReply { id, req, ok, message })
+        }
+        "exit" => {
+            // Two-variant union on `code` (`wire.ts:138-139`): an
+            // integer `code` with no `signal` key, or `code: null`
+            // with a string `signal`. Both/neither (including a
+            // missing `code` key) is a decode failure.
+            let bytes = req_u64(value, "bytes")?;
+            let lines = opt_u64(value, "lines")?;
+            let output_error = opt_str_strict(value, "outputError")?;
+            match value.get("code") {
+                Some(v) if !v.is_null() => {
+                    if value.get("signal").is_some() {
+                        return None;
+                    }
+                    Some(ProcessMsg::ExitCode {
+                        id,
+                        bytes,
+                        code: v.as_i64()?,
+                        lines,
+                        output_error,
+                    })
+                }
+                Some(Value::Null) => Some(ProcessMsg::ExitSignal {
+                    id,
+                    bytes,
+                    signal: req_str(value, "signal")?,
+                    lines,
+                    output_error,
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// What a `start` asks the worker to run (`wire.ts:214-222`): `env` is
+/// the call's env only (the server's env never crosses). `output_file`
+/// is omitted from the frame when `None` (`Schema.optionalKey`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpawnSpec {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+    pub stdin: bool,
+    pub output_file: Option<String>,
+}
+
+/// Worker stdin writes are chunked at 64 KiB (`driver.ts:33`, the
+/// worker refuses a larger stdin write).
+pub const STDIN_CHUNK: usize = 64 * 1024;
+
+/// The home→worker `start` frame (`wire.ts:214-222`); `outputFile`
+/// omitted when `None`.
+#[must_use]
+pub fn start_request(id: &str, spec: &SpawnSpec) -> Value {
+    let mut obj = json!({
+        "type": "start",
+        "id": id,
+        "argv": spec.argv,
+        "cwd": spec.cwd,
+        "env": spec.env,
+        "stdin": spec.stdin,
+    });
+    if let (Some(output_file), Some(map)) = (&spec.output_file, obj.as_object_mut()) {
+        map.insert("outputFile".to_owned(), json!(output_file));
+    }
+    obj
+}
+
+/// The home→worker `stdin` frame (`wire.ts:225`): `data` is standard
+/// base64, or JSON `null` for EOF (never replayed).
+#[must_use]
+pub fn stdin_request(id: &str, req: u64, data: Option<&[u8]>) -> Value {
+    match data {
+        Some(data) => json!({"type": "stdin", "id": id, "req": req, "data": crate::pty_ws::base64_encode(data)}),
+        None => json!({"type": "stdin", "id": id, "req": req, "data": null}),
+    }
+}
+
+/// The `attach` frame: resume output from byte `from` (`wire.ts:227`).
+#[must_use]
+pub fn attach_request(id: &str, from: u64) -> Value {
+    json!({"type": "attach", "id": id, "from": from})
+}
+
+/// The `kill` frame (`wire.ts:228`).
+#[must_use]
+pub fn kill_request(id: &str, signal: Signal) -> Value {
+    json!({"type": "kill", "id": id, "signal": signal.as_str()})
+}
+
+/// The `release` frame: sent once the home has the exit (`wire.ts:230`).
+#[must_use]
+pub fn release_request(id: &str) -> Value {
+    json!({"type": "release", "id": id})
+}
+
+/// A process the worker still holds, as its hello lists it
+/// (`wire.ts:69,91-97`): a three-variant union on `state` —
+/// `Running` carries neither `code` nor `signal`, `ExitedCode`
+/// requires an integer `code` and no `signal` key, `ExitedSignal`
+/// requires `code: null` plus a string `signal` (any string).
+/// Parsed by the wiring layer into this shape for
+/// `MachineDriver::on_connected`; any malformed entry refuses the
+/// whole hello (`Array` of the union, `link.ts:215-216`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListedProcess {
+    Running { id: String, pid: u64, bytes: u64 },
+    ExitedCode { id: String, pid: u64, bytes: u64, code: i64 },
+    ExitedSignal { id: String, pid: u64, bytes: u64, signal: String },
+}
+
+impl ListedProcess {
+    /// The home-minted process id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Running { id, .. } | Self::ExitedCode { id, .. } | Self::ExitedSignal { id, .. } => id,
+        }
+    }
+
+    /// The worker pid.
+    #[must_use]
+    pub const fn pid(&self) -> u64 {
+        match self {
+            Self::Running { pid, .. } | Self::ExitedCode { pid, .. } | Self::ExitedSignal { pid, .. } => *pid,
+        }
+    }
+
+    /// Total merged bytes the worker reports for the process.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        match self {
+            Self::Running { bytes, .. } | Self::ExitedCode { bytes, .. } | Self::ExitedSignal { bytes, .. } => *bytes,
+        }
+    }
+
+    /// The wire `state` literal (`"running"` / `"exited"`).
+    #[must_use]
+    pub const fn state(&self) -> &'static str {
+        match self {
+            Self::Running { .. } => "running",
+            Self::ExitedCode { .. } | Self::ExitedSignal { .. } => "exited",
+        }
+    }
+
+    /// Whether the worker still runs the process.
+    #[must_use]
+    pub const fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    /// The exit code, for [`Self::ExitedCode`] only.
+    #[must_use]
+    pub const fn code(&self) -> Option<i64> {
+        match self {
+            Self::ExitedCode { code, .. } => Some(*code),
+            Self::Running { .. } | Self::ExitedSignal { .. } => None,
+        }
+    }
+
+    /// The exit signal, for [`Self::ExitedSignal`] only.
+    #[must_use]
+    pub fn signal(&self) -> Option<&str> {
+        match self {
+            Self::ExitedSignal { signal, .. } => Some(signal),
+            Self::Running { .. } | Self::ExitedCode { .. } => None,
+        }
+    }
+}
+
+impl Serialize for ListedProcess {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value = match self {
+            Self::Running { id, pid, bytes } => json!({"id": id, "pid": pid, "bytes": bytes, "state": "running"}),
+            Self::ExitedCode { id, pid, bytes, code } => json!({"id": id, "pid": pid, "bytes": bytes, "state": "exited", "code": code}),
+            Self::ExitedSignal { id, pid, bytes, signal } => {
+                json!({"id": id, "pid": pid, "bytes": bytes, "state": "exited", "code": null, "signal": signal})
+            }
+        };
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ListedProcess {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        parse_listed_process(&value).ok_or_else(|| serde::de::Error::custom("malformed ListedProcess entry"))
+    }
+}
+
+/// Strict parse of one hello `processes[]` entry into
+/// [`ListedProcess`]; `None` on any missing/wrong-typed required
+/// field, a `code`/`signal` key the `state` variant does not carry,
+/// or any `state` other than `"running"`/`"exited"`.
+#[must_use]
+pub fn parse_listed_process(value: &Value) -> Option<ListedProcess> {
+    let id = req_str(value, "id")?;
+    let pid = req_u64(value, "pid")?;
+    let bytes = req_u64(value, "bytes")?;
+    match value.get("state").and_then(Value::as_str)? {
+        "running" => {
+            if value.get("code").is_some() || value.get("signal").is_some() {
+                return None;
+            }
+            Some(ListedProcess::Running { id, pid, bytes })
+        }
+        "exited" => match value.get("code") {
+            Some(v) if !v.is_null() => {
+                if value.get("signal").is_some() {
+                    return None;
+                }
+                Some(ListedProcess::ExitedCode {
+                    id,
+                    pid,
+                    bytes,
+                    code: v.as_i64()?,
+                })
+            }
+            Some(Value::Null) => Some(ListedProcess::ExitedSignal {
+                id,
+                pid,
+                bytes,
+                signal: req_str(value, "signal")?,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The `type` tag of a worker→home message (`None` when absent or not
@@ -596,5 +1044,267 @@ mod tests {
     #[test]
     fn max_message_matches_frames_constant() {
         assert_eq!(MAX_MESSAGE, 160 * 1024 * 1024);
+    }
+
+    #[test]
+    fn signal_failrequest_outstream_serde_exact() {
+        for (signal, wire) in [
+            (Signal::Sigterm, "SIGTERM"),
+            (Signal::Sigkill, "SIGKILL"),
+            (Signal::Sigint, "SIGINT"),
+        ] {
+            assert_eq!(signal.as_str(), wire);
+            assert_eq!(serde_json::to_value(signal).expect("encodes"), json!(wire));
+            assert_eq!(serde_json::from_value::<Signal>(json!(wire)).expect("parses"), signal);
+        }
+        assert!(serde_json::from_value::<Signal>(json!("TERM")).is_err());
+        for (request, wire) in [
+            (FailRequest::Start, "start"),
+            (FailRequest::Attach, "attach"),
+            (FailRequest::Kill, "kill"),
+        ] {
+            assert_eq!(request.as_str(), wire);
+            assert_eq!(serde_json::to_value(request).expect("encodes"), json!(wire));
+            assert_eq!(serde_json::from_value::<FailRequest>(json!(wire)).expect("parses"), request);
+        }
+        assert!(serde_json::from_value::<FailRequest>(json!("stop")).is_err());
+        for (stream, wire) in [(OutStream::Stdout, "stdout"), (OutStream::Stderr, "stderr")] {
+            assert_eq!(stream.as_str(), wire);
+            assert_eq!(serde_json::to_value(stream).expect("encodes"), json!(wire));
+            assert_eq!(serde_json::from_value::<OutStream>(json!(wire)).expect("parses"), stream);
+        }
+        assert!(serde_json::from_value::<OutStream>(json!("all")).is_err());
+    }
+
+    #[test]
+    fn process_reply_parse_all_variants() {
+        assert_eq!(
+            parse_process_reply(&json!({"type": "started", "id": "p1", "pid": 4242})),
+            Some(ProcessMsg::Started {
+                id: "p1".into(),
+                pid: 4242
+            })
+        );
+        assert_eq!(
+            parse_process_reply(&json!({"type": "failed", "id": "p1", "request": "attach", "message": "gone"})),
+            Some(ProcessMsg::Failed {
+                id: "p1".into(),
+                request: FailRequest::Attach,
+                message: "gone".into()
+            })
+        );
+        // b"hi" -> "aGk=" standard base64.
+        assert_eq!(
+            parse_process_reply(&json!({"type": "output", "id": "p1", "offset": 3, "stream": "stderr", "data": "aGk="})),
+            Some(ProcessMsg::Output {
+                id: "p1".into(),
+                offset: 3,
+                stream: OutStream::Stderr,
+                data: b"hi".to_vec()
+            })
+        );
+        assert_eq!(
+            parse_process_reply(&json!({"type": "stdin", "id": "p1", "req": 9, "ok": true})),
+            Some(ProcessMsg::StdinReply {
+                id: "p1".into(),
+                req: 9,
+                ok: true,
+                message: None
+            })
+        );
+        assert_eq!(
+            parse_process_reply(&json!({"type": "stdin", "id": "p1", "req": 9, "ok": false, "message": "Broken pipe"})),
+            Some(ProcessMsg::StdinReply {
+                id: "p1".into(),
+                req: 9,
+                ok: false,
+                message: Some("Broken pipe".into())
+            })
+        );
+        assert_eq!(
+            parse_process_reply(&json!({"type": "exit", "id": "p1", "bytes": 42, "code": 3})),
+            Some(ProcessMsg::ExitCode {
+                id: "p1".into(),
+                bytes: 42,
+                code: 3,
+                lines: None,
+                output_error: None
+            })
+        );
+        assert_eq!(
+            parse_process_reply(
+                &json!({"type": "exit", "id": "p1", "bytes": 42, "code": null, "signal": "SIGTERM", "lines": 7, "outputError": "disk"})
+            ),
+            Some(ProcessMsg::ExitSignal {
+                id: "p1".into(),
+                bytes: 42,
+                signal: "SIGTERM".into(),
+                lines: Some(7),
+                output_error: Some("disk".into())
+            })
+        );
+    }
+
+    #[test]
+    fn process_reply_parse_rejects_malformed() {
+        for value in [
+            json!({"type": "started", "id": "p1"}),            // no pid
+            json!({"type": "started", "pid": 1}),              // no id
+            json!({"type": "started", "id": "p1", "pid": -1}), // negative pid
+            json!({"type": "failed", "id": "p1", "request": "stop", "message": "x"}),
+            json!({"type": "failed", "id": "p1", "request": "start"}), // no message
+            json!({"type": "output", "id": "p1", "offset": 0, "stream": "all", "data": ""}),
+            json!({"type": "output", "id": "p1", "offset": 0, "stream": "stdout", "data": "!!!"}), // bad base64
+            json!({"type": "output", "id": "p1", "offset": 0, "stream": "stdout"}),                // no data
+            json!({"type": "stdin", "id": "p1", "req": 1, "ok": false}),                           // failure without message
+            json!({"type": "stdin", "id": "p1", "ok": true}),                                      // no req
+            json!({"type": "stdin", "id": "p1", "req": 1}),                                        // no ok
+            json!({"type": "exit", "id": "p1", "bytes": 1}),                                       // neither code nor signal
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": null}),                         // code:null without signal
+            json!({"type": "exit", "id": "p1", "bytes": 1, "signal": "SIGTERM"}),                  // signal without code key
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": 0, "signal": "SIGTERM"}),       // both code and signal
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": 0, "signal": null}),            // signal key on code variant
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": "0"}),                          // code wrong type
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": 1.5}),                          // code not an int
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": null, "signal": 9}),            // signal wrong type
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": 0, "lines": null}),             // optionalKey present null
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": 0, "outputError": null}),       // optionalKey present null
+            json!({"type": "exit", "id": "p1", "code": 0}),                                        // no bytes
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": 0, "lines": "many"}),
+            json!({"type": "exit", "id": "p1", "bytes": 1, "code": 0, "lines": -1}),
+            json!({"type": "fs", "req": 1, "ok": true, "result": null}), // RPC reply, not process
+            json!({"type": "ping"}),
+            json!({"id": "p1", "pid": 1}), // no type
+            Value::Null,
+        ] {
+            assert_eq!(parse_process_reply(&value), None, "must not parse: {value}");
+        }
+    }
+
+    #[test]
+    fn spawn_builders_wire_shapes_exact() {
+        let spec = SpawnSpec {
+            argv: vec!["/bin/echo".into(), "hi".into()],
+            cwd: "/work".into(),
+            env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+            stdin: true,
+            output_file: None,
+        };
+        assert_eq!(
+            start_request("p1", &spec),
+            json!({"type": "start", "id": "p1", "argv": ["/bin/echo", "hi"], "cwd": "/work", "env": {"A": "1"}, "stdin": true}),
+            "outputFile omitted when None"
+        );
+        let with_file = SpawnSpec {
+            output_file: Some("/out.log".into()),
+            ..spec.clone()
+        };
+        assert_eq!(
+            start_request("p1", &with_file),
+            json!({"type": "start", "id": "p1", "argv": ["/bin/echo", "hi"], "cwd": "/work", "env": {"A": "1"}, "stdin": true, "outputFile": "/out.log"})
+        );
+        assert_eq!(
+            stdin_request("p1", 7, Some(b"hi")),
+            json!({"type": "stdin", "id": "p1", "req": 7, "data": "aGk="})
+        );
+        assert_eq!(
+            stdin_request("p1", 8, None),
+            json!({"type": "stdin", "id": "p1", "req": 8, "data": null}),
+            "null data is EOF"
+        );
+        assert_eq!(attach_request("p1", 12), json!({"type": "attach", "id": "p1", "from": 12}));
+        assert_eq!(
+            kill_request("p1", Signal::Sigkill),
+            json!({"type": "kill", "id": "p1", "signal": "SIGKILL"})
+        );
+        assert_eq!(release_request("p1"), json!({"type": "release", "id": "p1"}));
+        assert_eq!(STDIN_CHUNK, 64 * 1024);
+    }
+
+    #[test]
+    fn listed_process_parse_and_serde() {
+        let running = json!({"id": "p1", "pid": 9, "bytes": 12, "state": "running"});
+        let parsed = parse_listed_process(&running).expect("running parses");
+        assert_eq!(
+            parsed,
+            ListedProcess::Running {
+                id: "p1".into(),
+                pid: 9,
+                bytes: 12
+            }
+        );
+        assert_eq!(parsed.id(), "p1");
+        assert_eq!(parsed.pid(), 9);
+        assert_eq!(parsed.bytes(), 12);
+        assert_eq!(parsed.state(), "running");
+        assert!(parsed.is_running());
+        assert_eq!(parsed.code(), None);
+        assert_eq!(parsed.signal(), None);
+        let exited_code = json!({"id": "p2", "pid": 10, "bytes": 3, "state": "exited", "code": -2});
+        let parsed_code = parse_listed_process(&exited_code).expect("exited-code parses");
+        assert_eq!(
+            parsed_code,
+            ListedProcess::ExitedCode {
+                id: "p2".into(),
+                pid: 10,
+                bytes: 3,
+                code: -2
+            }
+        );
+        assert_eq!(parsed_code.state(), "exited");
+        assert!(!parsed_code.is_running());
+        assert_eq!(parsed_code.code(), Some(-2));
+        assert_eq!(parsed_code.signal(), None);
+        let exited_signal = json!({"id": "p3", "pid": 11, "bytes": 4, "state": "exited", "code": null, "signal": "SIGINT"});
+        let parsed_signal = parse_listed_process(&exited_signal).expect("exited-signal parses");
+        assert_eq!(
+            parsed_signal,
+            ListedProcess::ExitedSignal {
+                id: "p3".into(),
+                pid: 11,
+                bytes: 4,
+                signal: "SIGINT".into()
+            }
+        );
+        assert_eq!(parsed_signal.signal(), Some("SIGINT"));
+        assert_eq!(parsed_signal.code(), None);
+        // Serde agrees both ways and round-trips the exact wire shapes.
+        for (value, expected) in [
+            (running.clone(), parsed.clone()),
+            (exited_code.clone(), parsed_code.clone()),
+            (exited_signal.clone(), parsed_signal.clone()),
+        ] {
+            let via_serde: ListedProcess = serde_json::from_value(value.clone()).expect("serde parses");
+            assert_eq!(via_serde, expected);
+            assert_eq!(serde_json::to_value(&expected).expect("serde encodes"), value);
+        }
+        for value in [
+            json!({"pid": 9, "bytes": 12, "state": "running"}),   // no id
+            json!({"id": "p1", "bytes": 12, "state": "running"}), // no pid
+            json!({"id": "p1", "pid": 9, "state": "running"}),    // no bytes
+            json!({"id": "p1", "pid": 9, "bytes": 12}),           // no state
+            json!({"id": "p1", "pid": -1, "bytes": 12, "state": "running"}),
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "running", "code": "x"}),
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "running", "code": 0}), // running carries no code
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "running", "code": null}),
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "running", "signal": "SIGTERM"}),
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "exited"}), // exited without code
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "exited", "signal": "SIGTERM"}), // no code key
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "exited", "code": "0"}),
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "exited", "code": null}), // signal missing
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "exited", "code": null, "signal": 9}),
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "exited", "code": 0, "signal": "SIGTERM"}), // both
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "exited", "code": 0, "signal": null}),
+            json!({"id": "p1", "pid": 9, "bytes": 12, "state": "done", "code": 0}), // unknown state
+            json!({"id": "p1", "pid": "nope", "bytes": 12, "state": "running"}),
+            Value::Null,
+            json!(42),
+        ] {
+            assert_eq!(parse_listed_process(&value), None, "must not parse: {value}");
+            assert!(
+                serde_json::from_value::<ListedProcess>(value.clone()).is_err(),
+                "serde must reject: {value}"
+            );
+        }
     }
 }
