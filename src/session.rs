@@ -177,13 +177,16 @@ pub enum SessionError {
     MessageNotFound(String),
     /// `commit_revert` was called with no revert staged on the session.
     NoRevertStaged,
-    /// A synchronous DB write failed with `SQLITE_FULL`. Carries the
-    /// raw (rusqlite) message text; the HTTP layer maps it via
+    /// A synchronous DB write failed with a *permanent* storage
+    /// error (r43 propagation table: `13 FULL`, `8 READONLY`,
+    /// `11 CORRUPT`, `26 NOTADB`, `14 CANTOPEN`). Carries the raw
+    /// (rusqlite) chain text; the HTTP layer maps it via
     /// `types::db_error_body` to upstream's
-    /// `500 {"_tag":"UnknownError","message":"Storage is full","ref":…}`
-    /// defect shape (r27-defect §5.1-5.2, r28-2). Only `SQLITE_FULL`
-    /// is propagated this way; other DB errors keep the pre-existing
-    /// log-and-continue (memory-first) behaviour at these sites.
+    /// `500 {"_tag":"UnknownError","message":"Storage …","ref":…}`
+    /// defect shape (r27-defect §5.1-5.2, r28-2 FULL leg, r43
+    /// generalization). Transient failures (`5 BUSY`, `6 LOCKED`,
+    /// `10 IOERR`) are never carried here — memory-first sites
+    /// swallow+log those instead (see `storage_permanent_error`).
     Storage(String),
 }
 
@@ -202,21 +205,52 @@ impl std::fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
-/// Map an anyhow DB error to [`SessionError::Storage`] iff it is
-/// `SQLITE_FULL` (see `storage::is_storage_full`); `None` otherwise,
-/// so callers keep their existing fallback (usually `NotFound` for
+/// Map an anyhow DB error to [`SessionError::Storage`] iff it is a
+/// *permanent* storage failure (r43 propagation table, see
+/// `storage::is_permanent_storage_error`); `None` otherwise, so
+/// callers keep their existing fallback (usually `NotFound` for
 /// `update_info` failures, whose only other failure mode is a
-/// missing session). The carried text is the full anyhow chain
-/// (`{err:#}`), so context-wrapped failures (`update_info`'s
-/// `"persist session"`) still carry the rusqlite full-disk text
-/// that `types::db_error_message` maps to `"Storage is full"`.
-/// Propagation stays FULL-only by design (r28-2/r33 §3): the
-/// code→message mapping in `types` covers every storage code for
-/// sites that already propagate, but extending *propagation* to
-/// e.g. transient `SQLITE_BUSY` would flip memory-first callers to
-/// 500s — a product decision, not done here.
-fn storage_full_error(err: &anyhow::Error) -> Option<SessionError> {
-    crate::storage::is_storage_full(err).then(|| SessionError::Storage(format!("{err:#}")))
+/// missing session).
+///
+/// Propagation table (r43, generalizing r28-2's FULL-only rule):
+///
+/// | class | codes | synchronous HTTP sites | async/detached sites |
+/// |---|---|---|---|
+/// | permanent | 13 FULL, 8 READONLY, 11 CORRUPT, 26 NOTADB, 14 CANTOPEN | propagate `Storage` → typed `500 UnknownError` (`types::db_error_body` over the chain text) | log only (`record_event` all codes; unchecked `push_message` keeps its FULL-only RAM annotation) |
+/// | transient | 5 BUSY, 6 LOCKED, 10 IOERR | swallow+log, memory-first fallthrough (pre-existing behaviour) | log only |
+/// | other | any other DB error | existing per-site fallback (usually `NotFound`) | log only |
+///
+/// Synchronous call sites using this helper: `create_session_with`,
+/// `delete`, `patch_session` (both writes), `move_session` (top
+/// level; moved children log+skip as before), checked inbox
+/// enqueue/cancel/patch, `push_message_checked` (via
+/// `push_message_inner`), `set_revert_state` (both writes) and
+/// `truncate_messages_after`. The carried text is the full anyhow
+/// chain (`{err:#}`), so context-wrapped failures (`update_info`'s
+/// `"persist session"`) still carry the rusqlite text that
+/// `types::db_error_message` maps to the upstream storage message.
+fn storage_permanent_error(err: &anyhow::Error) -> Option<SessionError> {
+    crate::storage::is_permanent_storage_error(err).then(|| SessionError::Storage(format!("{err:#}")))
+}
+
+/// `record_event` failure line (r43): event type, session id,
+/// primary storage `code`, its class (`permanent`/`transient`/
+/// `other`) and the static upstream message for the code. Pure
+/// formatter (like `main::format_defect_log_line`) so the pin test
+/// is deterministic without capturing `tracing` emits — and by
+/// construction it cannot leak the event payload, which never
+/// reaches this function.
+fn format_record_event_failure(ty: &str, session_id: &str, code: Option<i32>) -> String {
+    let class = crate::types::storage_code_class(code);
+    let message = code.and_then(crate::types::storage_failure_message_for_code).unwrap_or("other");
+    format!("failed to persist event {ty} for session {session_id} storage_code={code:?} class={class} storage_message={message}")
+}
+
+/// Detached-`run_prompt` panic line (r43): session id only — the
+/// panic payload is deliberately dropped unlogged (it can embed
+/// request/prompt data), mirroring `main::catch_defect`.
+fn format_run_prompt_panic_log_line(session_id: &str) -> String {
+    format!("run_prompt panicked session={session_id}")
 }
 
 /// Lock `m`, recovering the inner value if a previous holder
@@ -228,8 +262,9 @@ fn storage_full_error(err: &anyhow::Error) -> Option<SessionError> {
 /// here because these maps/sets/connection mirror durable DB
 /// state (re-derivable on reload) and the alternative — panic on
 /// every subsequent request until restart (dev/test profile) — is
-/// strictly worse. In release (`panic = "abort"`) the first panic
-/// aborts the process regardless, so this is inert there.
+/// strictly worse. Under `panic = "abort"` the first panic aborts
+/// the process regardless, so this is inert there; under
+/// `panic = "unwind"` it recovers as described.
 pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -781,10 +816,11 @@ impl Engine {
         }
         if let Err(e) = self.db.upsert_session(&info) {
             tracing::error!("failed to persist session {id}: {e}");
-            // HTTP-synchronous create: SQLITE_FULL surfaces as a
+            // HTTP-synchronous create: a permanent storage failure
+            // (r43 table) surfaces as a
             // defect (500 UnknownError at the handler) instead of a
             // memory-only session. No memory insert/event happens.
-            if let Some(storage_err) = storage_full_error(&e) {
+            if let Some(storage_err) = storage_permanent_error(&e) {
                 return Err(storage_err);
             }
         }
@@ -875,7 +911,7 @@ impl Engine {
     /// Delete a session and, recursively, its children. The parent row is
     /// removed before its children, matching upstream `Session.remove`.
     /// Returns whether the session existed (memory or DB). A
-    /// `SQLITE_FULL` failure of the DB delete is propagated as
+    /// permanent storage failure (r43) of the DB delete is propagated as
     /// [`SessionError::Storage`] before any memory removal (the HTTP
     /// delete handler maps it to the 500 defect shape); other DB
     /// errors keep the legacy log-and-continue. A child delete that
@@ -896,7 +932,7 @@ impl Engine {
         }
         if let Err(e) = self.db.delete_session(id) {
             tracing::error!("failed to delete session {id} from db: {e}");
-            if let Some(storage_err) = storage_full_error(&e) {
+            if let Some(storage_err) = storage_permanent_error(&e) {
                 return Err(storage_err);
             }
         }
@@ -1880,14 +1916,14 @@ impl Engine {
                     }
                 }
             })
-            .map_err(|e| storage_full_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
+            .map_err(|e| storage_permanent_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
         if let Some(want) = patch.get("archived").and_then(|v| v.as_bool()) {
             if let Err(e) = self.db.set_archived(id, want) {
                 tracing::error!("failed to persist archived={want} for session {id}: {e}");
                 // `update_info` above already persisted the info blob
-                // (incl. the archived stamp); a FULL here still
+                // (incl. the archived stamp); a permanent failure here still
                 // surfaces as the 500 defect rather than a silent 204.
-                if let Some(storage_err) = storage_full_error(&e) {
+                if let Some(storage_err) = storage_permanent_error(&e) {
                     return Err(storage_err);
                 }
             }
@@ -1961,7 +1997,7 @@ impl Engine {
                 info["location"] = serde_json::json!({"directory": dest_in});
                 info["directory"] = serde_json::json!(dest_in);
             })
-            .map_err(|e| storage_full_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
+            .map_err(|e| storage_permanent_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
         // Source-location interactions do not follow the session: drop
         // pending inbox items admitted against the old location and
         // purge the route-layer form/permission stores for this id.
@@ -1995,8 +2031,9 @@ impl Engine {
             "synthetic": true,
             "time": {"created": now_ms()}
         });
-        // Synchronous path (HTTP synthetic/shell): SQLITE_FULL
-        // propagates as an anyhow carrying the raw rusqlite text, so
+        // Synchronous path (HTTP synthetic/shell): a permanent
+        // storage failure (r43) propagates as an anyhow carrying
+        // the raw rusqlite text, so
         // the handler can surface the 500 defect shape; the message
         // is not kept in RAM in that case.
         self.push_message_checked(id, msg.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2059,8 +2096,8 @@ impl Engine {
             .unwrap_or_else(|_| unreachable!("unchecked enqueue never errs"))
     }
 
-    /// Checked form of [`Engine::enqueue_with_id`]: on `SQLITE_FULL`
-    /// the item is neither queued in RAM nor emitted, and
+    /// Checked form of [`Engine::enqueue_with_id`]: on a permanent
+    /// storage failure (r43) the item is neither queued in RAM nor emitted, and
     /// [`SessionError::Storage`] is returned. Other DB errors keep
     /// the legacy log-and-continue.
     pub fn enqueue_with_id_checked(
@@ -2093,10 +2130,10 @@ impl Engine {
             time_created: now_ms(),
         };
         if checked {
-            // Persist first so a SQLITE_FULL abort leaves no RAM item.
+            // Persist first so a permanent-failure abort leaves no RAM item.
             if let Err(e) = self.db.insert_inbox(&item.to_wire()) {
                 tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
-                if let Some(storage_err) = storage_full_error(&e) {
+                if let Some(storage_err) = storage_permanent_error(&e) {
                     return Err(storage_err);
                 }
             }
@@ -2152,7 +2189,7 @@ impl Engine {
     }
 
     /// Checked form of [`Engine::cancel_inbox`] for the HTTP handler:
-    /// a `SQLITE_FULL` failure of the persisted delete is returned as
+    /// a permanent storage failure (r43) of the persisted delete is returned as
     /// [`SessionError::Storage`] (500 defect shape) instead of a
     /// silent `true`. The RAM removal has already happened by then
     /// (partial effect, surfaced as the 500); blob-ref release stays
@@ -2178,7 +2215,7 @@ impl Engine {
             if let Err(e) = self.db.delete_inbox(inbox_id) {
                 tracing::error!("failed to delete persisted inbox item {inbox_id} for session {id}: {e}");
                 if checked {
-                    if let Some(storage_err) = storage_full_error(&e) {
+                    if let Some(storage_err) = storage_permanent_error(&e) {
                         return Err(storage_err);
                     }
                 }
@@ -2206,7 +2243,7 @@ impl Engine {
     }
 
     /// Checked form of [`Engine::patch_inbox`] for the HTTP handler:
-    /// a `SQLITE_FULL` failure of the persisted delivery update is
+    /// a permanent storage failure (r43) of the persisted delivery update is
     /// returned as [`SessionError::Storage`] (500 defect shape). The
     /// RAM delivery has already changed by then (partial effect,
     /// surfaced as the 500).
@@ -2231,7 +2268,7 @@ impl Engine {
             if let Err(e) = self.db.set_inbox_delivery(inbox_id, &delivery) {
                 tracing::error!("failed to persist delivery={delivery} for inbox item {inbox_id} in session {id}: {e}");
                 if checked {
-                    if let Some(storage_err) = storage_full_error(&e) {
+                    if let Some(storage_err) = storage_permanent_error(&e) {
                         return Err(storage_err);
                     }
                 }
@@ -2570,17 +2607,23 @@ impl Engine {
     }
 
     /// Persist an event row. Log-and-continue for every failure,
-    /// including `SQLITE_FULL` (r28-2 disposition): the bus event has
-    /// already been emitted in-RAM by every caller, so the event row
-    /// is an auxiliary projection, and several synchronous callers
-    /// (`update_info`, create) have already committed their primary
-    /// write before this point — propagating here would 500 a request
-    /// whose session/message already persisted. Documented divergence
-    /// from upstream's defect layer, which would fail the whole
-    /// request; the failure remains visible in the log (r20 G2).
+    /// including `SQLITE_FULL` (r28-2 disposition, reaffirmed r33,
+    /// pinned r43 by `record_event_failure_never_propagates`): the
+    /// bus event has already been emitted in-RAM by every caller, so
+    /// the event row is an auxiliary projection, and several
+    /// synchronous callers (`update_info`, create) have already
+    /// committed their primary write before this point — propagating
+    /// here would 500 a request whose session/message already
+    /// persisted. Documented divergence from upstream's defect layer,
+    /// which would fail the whole request; the failure remains
+    /// visible in the log (r20 G2). The log line carries only the
+    /// event type, session id, storage code/class and the static
+    /// upstream message class — never the event payload or raw
+    /// error text (`format_record_event_failure`).
     fn record_event(&self, session_id: &str, ty: &str, data: &Value) {
         if let Err(e) = self.db.insert_event(Some(session_id), ty, data) {
-            tracing::error!("failed to persist event {ty} for session {session_id}: {e}");
+            let code = crate::storage::primary_storage_code(&e);
+            tracing::error!("{}", format_record_event_failure(ty, session_id, code));
         }
     }
 
@@ -2599,9 +2642,10 @@ impl Engine {
     }
 
     /// Synchronous-path message store (`compact`, `add_synthetic`):
-    /// on `SQLITE_FULL` the message is not kept in RAM and
-    /// [`SessionError::Storage`] is returned for the handler's 500.
-    /// Other DB errors keep the legacy log-and-continue.
+    /// on a permanent storage failure (r43: 13/8/11/26/14) the
+    /// message is not kept in RAM and [`SessionError::Storage`] is
+    /// returned for the handler's 500. Transient and other DB errors
+    /// keep the legacy log-and-continue.
     fn push_message_checked(&self, session_id: &str, msg: Value) -> Result<(), SessionError> {
         self.push_message_inner(session_id, msg, true)
     }
@@ -2609,11 +2653,20 @@ impl Engine {
     fn push_message_inner(&self, session_id: &str, mut msg: Value, checked: bool) -> Result<(), SessionError> {
         if let Err(e) = self.db.insert_message(session_id, &msg) {
             let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            tracing::error!("failed to persist message {msg_id} for session {session_id}: {e}");
-            if crate::storage::is_storage_full(&e) {
+            let code = crate::storage::primary_storage_code(&e);
+            tracing::error!(
+                "failed to persist message {msg_id} for session {session_id} storage_code={code:?} class={}: {e}",
+                crate::types::storage_code_class(code)
+            );
+            if crate::storage::is_permanent_storage_error(&e) {
                 if checked {
-                    return Err(SessionError::Storage(e.to_string()));
+                    return Err(SessionError::Storage(format!("{e:#}")));
                 }
+            }
+            // Async (unchecked) path: behaviour unchanged in r43 —
+            // only the FULL leg annotates the RAM copy (see
+            // `push_message`); other permanent codes log only here.
+            if crate::storage::is_storage_full(&e) {
                 if msg.get("error").is_none() {
                     if let Some(obj) = msg.as_object_mut() {
                         obj.insert(
@@ -2798,6 +2851,36 @@ impl Engine {
         let result = self.run_prompt_inner(session_id, text, files, &trace_headers).await;
         lock_unpoisoned(&self.running).remove(session_id);
         result
+    }
+
+    /// Supervised [`Engine::run_prompt_with_trace`] for detached
+    /// (spawned) callers (r43): polls the prompt loop under
+    /// `catch_unwind` so a panic neither vanishes silently nor
+    /// strands the session in `running` (its cleanup is skipped by
+    /// the unwind). On panic: logs [`format_run_prompt_panic_log_line`]
+    /// (session id only, payload dropped), removes the `running`
+    /// marker, and returns a generic `Err` the caller's existing
+    /// failure handling surfaces (e.g. the HTTP prompt spawn emits
+    /// `session.execution.failed`). Non-panic results pass through
+    /// unchanged. Compiles under `panic = "abort"` too (the catch
+    /// simply never fires there; the process aborts on panic).
+    pub async fn run_prompt_supervised(
+        &self,
+        session_id: &str,
+        text: String,
+        files: Vec<Value>,
+        trace_headers: Vec<(String, String)>,
+    ) -> anyhow::Result<Value> {
+        use futures_util::FutureExt as _;
+        let fut = self.run_prompt_with_trace(session_id, text, files, trace_headers);
+        match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!("{}", format_run_prompt_panic_log_line(session_id));
+                lock_unpoisoned(&self.running).remove(session_id);
+                Err(anyhow::anyhow!("run_prompt panicked for session {session_id}"))
+            }
+        }
     }
 
     async fn run_prompt_inner(
@@ -4488,13 +4571,13 @@ impl Engine {
                     }
                 }
             })
-            .map_err(|e| storage_full_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
+            .map_err(|e| storage_permanent_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
         if let Err(e) = self.db.set_revert(id, revert) {
             tracing::error!("failed to persist revert state for session {id}: {e}");
             // `update_info` above already persisted the info blob
-            // (incl. the revert value, coalesced); a FULL on the
+            // (incl. the revert value, coalesced); a permanent failure on the
             // explicit mirror write still surfaces as the 500.
-            if let Some(storage_err) = storage_full_error(&e) {
+            if let Some(storage_err) = storage_permanent_error(&e) {
                 return Err(storage_err);
             }
         }
@@ -4515,7 +4598,7 @@ impl Engine {
     /// failures are logged (the boundary `rowid` lookup itself stays
     /// best-effort: a missing row is the expected memory-only case,
     /// not an error), and ref release likewise logs and continues.
-    /// A `SQLITE_FULL` delete failure is propagated as
+    /// A permanent storage failure (r43) delete failure is propagated as
     /// [`SessionError::Storage`] (first failure wins; blob-ref
     /// release is then skipped, since the rows it counted on are
     /// still present) so `commit_revert` surfaces the 500 before
@@ -4529,7 +4612,7 @@ impl Engine {
             .iter()
             .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
-        let mut full: Option<SessionError> = None;
+        let mut permanent: Option<SessionError> = None;
         {
             let conn = lock_unpoisoned(&self.db.conn);
             let seq: Option<i64> = conn
@@ -4546,8 +4629,8 @@ impl Engine {
                         rusqlite::params![id, seq],
                     ) {
                         tracing::error!("failed to truncate messages after rowid {seq} for session {id}: {e}");
-                        if full.is_none() {
-                            full = storage_full_error(&anyhow::Error::new(e));
+                        if permanent.is_none() {
+                            permanent = storage_permanent_error(&anyhow::Error::new(e));
                         }
                     }
                 }
@@ -4558,15 +4641,15 @@ impl Engine {
                             rusqlite::params![id, dropped.as_str()],
                         ) {
                             tracing::error!("failed to truncate message {dropped} for session {id}: {e}");
-                            if full.is_none() {
-                                full = storage_full_error(&anyhow::Error::new(e));
+                            if permanent.is_none() {
+                                permanent = storage_permanent_error(&anyhow::Error::new(e));
                             }
                         }
                     }
                 }
             }
         }
-        if let Some(storage_err) = full {
+        if let Some(storage_err) = permanent {
             return Err(storage_err);
         }
         // `Db::release_refs_for_messages` takes the connection lock
@@ -5649,13 +5732,134 @@ mod tests {
     }
 
     #[test]
-    fn storage_full_error_maps_only_full() {
-        assert!(matches!(
-            storage_full_error(&anyhow::anyhow!("database or disk is full")),
-            Some(SessionError::Storage(_))
-        ));
-        assert!(storage_full_error(&anyhow::anyhow!("session not found")).is_none());
-        assert!(storage_full_error(&anyhow::anyhow!("database is locked")).is_none());
+    fn storage_permanent_error_maps_only_permanent() {
+        // Permanent texts (r43 set incl. the r28-2 FULL leg).
+        for text in [
+            "database or disk is full",
+            "attempt to write a readonly database",
+            "database disk image is malformed",
+            "file is not a database",
+            "unable to open database file",
+        ] {
+            assert!(
+                matches!(
+                    storage_permanent_error(&anyhow::anyhow!("persist session: {text}")),
+                    Some(SessionError::Storage(_))
+                ),
+                "{text}"
+            );
+        }
+        // Transient + other texts never propagate from sync sites.
+        for text in [
+            "database is locked",
+            "database table is locked",
+            "disk I/O error",
+            "session not found",
+        ] {
+            assert!(storage_permanent_error(&anyhow::anyhow!("{text}")).is_none(), "{text}");
+        }
+        // Real SQLITE_READONLY (8) via query_only: typed walk, and
+        // the mapped HTTP body is the upstream storage message.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x TEXT); PRAGMA query_only = ON;").unwrap();
+        let err = anyhow::Error::new(conn.execute("INSERT INTO t VALUES ('x')", []).unwrap_err());
+        let mapped = storage_permanent_error(&err).unwrap();
+        match &mapped {
+            SessionError::Storage(m) => {
+                assert_eq!(crate::types::db_error_body(m)["message"], "Storage is read-only", "{m}");
+            }
+            other => panic!("expected Storage, got {other:?}"),
+        }
+    }
+
+    /// r43: synchronous create under a *permanent* non-FULL failure
+    /// (SQLITE_READONLY via `query_only`) propagates `Storage`
+    /// exactly like the r28-2 FULL leg, leaving no RAM session.
+    #[test]
+    fn storage_readonly_create_propagates() {
+        let engine = engine_at(".");
+        engine.db.conn.lock().unwrap().execute_batch("PRAGMA query_only = ON;").unwrap();
+        let err = engine
+            .create_session_with(CreateSessionInput {
+                title: Some("readonly create".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        match &err {
+            SessionError::Storage(m) => {
+                assert_eq!(crate::types::db_error_body(m)["message"], "Storage is read-only", "{m}");
+            }
+            other => panic!("expected Storage, got {other:?}"),
+        }
+        assert!(engine.list().is_empty());
+    }
+
+    /// r43 pin (r28-2/r33 decision): `record_event` never
+    /// propagates — under a capped (FULL) DB it returns normally
+    /// and persists no event row, so callers that already committed
+    /// their primary write are never 500'd by the auxiliary
+    /// projection. The failure line is built by
+    /// `format_record_event_failure` (code/class/message-class,
+    /// no payload by construction: the formatter never sees `data`).
+    #[test]
+    fn record_event_failure_never_propagates() {
+        let engine = engine_at(".");
+        let id = created_id(&engine);
+        cap_db_at_current_size(&engine);
+        // Must return normally (no Result to unwrap; a panic or
+        // propagation would fail this test) despite the FULL cap.
+        // Oversized payload, matching the other r28-2 FULL tests,
+        // so the insert genuinely needs new pages and fails.
+        engine.record_event(
+            &id,
+            "session.record_event_pin",
+            &serde_json::json!({"secret": format!("hunter2-payload-{}", "x".repeat(200_000))}),
+        );
+        let conn = engine.db.conn.lock().unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events WHERE type = 'session.record_event_pin'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "capped insert_event must persist nothing");
+        drop(conn);
+
+        // Formatter pin: code/class/message-class present, and the
+        // signature itself carries no payload slot to leak.
+        let line = format_record_event_failure("session.record_event_pin", &id, Some(13));
+        assert!(line.contains("storage_code=Some(13)"), "{line}");
+        assert!(line.contains("class=permanent"), "{line}");
+        assert!(line.contains("storage_message=Storage is full"), "{line}");
+        assert!(line.contains(&id), "{line}");
+        assert!(!line.contains("hunter2"), "{line}");
+        let transient = format_record_event_failure("session.x", "ses_1", Some(5));
+        assert!(transient.contains("class=transient"), "{transient}");
+        assert!(
+            transient.contains("storage_message=Storage is in use by another process"),
+            "{transient}"
+        );
+        let other = format_record_event_failure("session.x", "ses_1", None);
+        assert!(other.contains("class=other"), "{other}");
+    }
+
+    /// r43: the supervised detached-prompt wrapper passes
+    /// non-panic results through (here: the missing-session error)
+    /// and always clears `running`; the panic log line carries the
+    /// session id only. (The panic leg itself needs a panicking
+    /// provider seam to trigger end-to-end; it is the same
+    /// `catch_unwind` pattern `main`'s defect middleware pins.)
+    #[tokio::test]
+    async fn run_prompt_supervised_passthrough_clears_running() {
+        let engine = engine_at(".");
+        engine.record_event("ses_missing", "session.x", &serde_json::json!({}));
+        let err = engine
+            .run_prompt_supervised("ses_missing", "hi".to_string(), Vec::new(), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("session not found"), "{err:#}");
+        assert!(!engine.is_running("ses_missing"));
+        let line = format_run_prompt_panic_log_line("ses_1");
+        assert_eq!(line, "run_prompt panicked session=ses_1");
     }
 
     /// Mutex-poison sweep (r33 §1.2): a panic while holding

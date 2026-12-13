@@ -88,8 +88,13 @@ pub enum ImportError {
     ParentNotFound { parent_id: String },
     /// Payload failed validation before anything was written.
     Invalid { message: String },
-    /// SQLite/DB failure while checking or writing.
-    Storage(String),
+    /// SQLite/DB failure while checking or writing. `code` is the
+    /// rusqlite primary result code (extended codes masked with
+    /// `& 0xff`, e.g. `13` for `SQLITE_FULL`) when the underlying
+    /// `rusqlite::Error` carried one (r43 typed preservation);
+    /// `None` for non-rusqlite failures (e.g. a poisoned lock), where
+    /// the HTTP mapping falls back to the message-text table.
+    Storage { message: String, code: Option<i32> },
 }
 
 impl ImportError {
@@ -99,8 +104,23 @@ impl ImportError {
             ImportError::Conflict { .. } | ImportError::MessageConflict { .. } => 409,
             ImportError::ParentNotFound { .. } => 404,
             ImportError::Invalid { .. } => 400,
-            ImportError::Storage(_) => 500,
+            ImportError::Storage { .. } => 500,
         }
+    }
+
+    /// Primary SQLite code preserved on a `Storage` failure, if any
+    /// (see the variant docs). `None` for non-storage variants.
+    pub fn storage_error_code(&self) -> Option<i32> {
+        match self {
+            ImportError::Storage { code, .. } => *code,
+            _ => None,
+        }
+    }
+
+    /// Whether this is a permanent storage failure (r43 table:
+    /// `13/8/11/26/14`, see `types::is_permanent_storage_code`).
+    pub fn is_permanent_storage(&self) -> bool {
+        self.storage_error_code().is_some_and(crate::types::is_permanent_storage_code)
     }
 }
 
@@ -113,7 +133,7 @@ impl std::fmt::Display for ImportError {
             }
             ImportError::ParentNotFound { parent_id } => write!(f, "session not found: {parent_id}"),
             ImportError::Invalid { message } => write!(f, "{message}"),
-            ImportError::Storage(message) => write!(f, "{message}"),
+            ImportError::Storage { message, .. } => write!(f, "{message}"),
         }
     }
 }
@@ -128,28 +148,93 @@ fn invalid_message(index: usize, reason: String) -> ImportError {
     invalid(format!("[\"messages\"][{index}]: {reason}"))
 }
 
+/// Primary-code mapping for the rusqlite codes with an upstream
+/// storage-failure message (mirrors `types::storage_failure_message`'s
+/// variant table); unmapped variants return `None`.
+fn rusqlite_primary_code(code: rusqlite::ErrorCode) -> Option<i32> {
+    use rusqlite::ErrorCode::*;
+    Some(match code {
+        DatabaseBusy => 5,
+        DatabaseLocked => 6,
+        ReadOnly => 8,
+        SystemIoFailure => 10,
+        DatabaseCorrupt => 11,
+        DiskFull => 13,
+        CannotOpen => 14,
+        NotADatabase => 26,
+        _ => return None,
+    })
+}
+
 fn storage_error(error: rusqlite::Error) -> ImportError {
-    ImportError::Storage(error.to_string())
+    let code = error.sqlite_error_code().and_then(rusqlite_primary_code);
+    ImportError::Storage {
+        message: error.to_string(),
+        code,
+    }
+}
+
+/// Primary SQLite code (masked with `& 0xff`) for an anyhow DB
+/// failure, when it is one of the eight upstream storage-failure
+/// codes; `None` otherwise. Typed check first: walk the anyhow
+/// chain for a `rusqlite::Error` and translate its
+/// `sqlite_error_code`. Falls back to rusqlite's canonical message
+/// texts over the rendered chain (`{err:#}`) — `13 "database or
+/// disk is full"`, `6 "database table is locked"`, `5 "database is
+/// locked"`, `8 "attempt to write a readonly database"`, `10 "disk
+/// I/O error"`, `11 "database disk image is malformed"`, `26 "file
+/// is not a database"`, `14 "unable to open database file"` — which
+/// is also what survives anyhow context wrapping / stringification
+/// (e.g. a session chain rendered with `{err:#}`).
+pub fn primary_storage_code(err: &anyhow::Error) -> Option<i32> {
+    for cause in err.chain() {
+        if let Some(re) = cause.downcast_ref::<rusqlite::Error>() {
+            if let Some(code) = re.sqlite_error_code().and_then(rusqlite_primary_code) {
+                return Some(code);
+            }
+        }
+    }
+    let text = format!("{err:#}");
+    if text.contains("database or disk is full") {
+        Some(13)
+    } else if text.contains("database table is locked") {
+        Some(6)
+    } else if text.contains("database is locked") {
+        Some(5)
+    } else if text.contains("attempt to write a readonly database") {
+        Some(8)
+    } else if text.contains("disk I/O error") {
+        Some(10)
+    } else if text.contains("database disk image is malformed") {
+        Some(11)
+    } else if text.contains("file is not a database") {
+        Some(26)
+    } else if text.contains("unable to open database file") {
+        Some(14)
+    } else {
+        None
+    }
 }
 
 /// Whether `err` is a `SQLITE_FULL` failure (primary code 13,
 /// extended codes masked with `& 0xff`, mirroring upstream
-/// `storage-failure.ts`). Typed check first: walk the anyhow chain
-/// for a `rusqlite::Error` whose primary code is `DatabaseFull`.
-/// Falls back to rusqlite's message text (`"database or disk is
-/// full"`), which is also what survives anyhow context wrapping in
-/// `format!("{err:#}")`. Additive helper for the session layer's
-/// synchronous-write propagation (r28-2); existing callers and the
-/// `ImportError::Storage(String)` path are unchanged.
+/// `storage-failure.ts`). Kept for the FULL-specific seams (the
+/// async `push_message` RAM annotation); synchronous HTTP sites
+/// propagate on [`is_permanent_storage_error`] instead (r43).
+/// Additive helper from r28-2; the `ImportError::Storage` path now
+/// also preserves the typed code (r43).
 pub fn is_storage_full(err: &anyhow::Error) -> bool {
-    for cause in err.chain() {
-        if let Some(re) = cause.downcast_ref::<rusqlite::Error>() {
-            if matches!(re.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull)) {
-                return true;
-            }
-        }
-    }
-    format!("{err:#}").contains("database or disk is full")
+    primary_storage_code(err) == Some(13)
+}
+
+/// Whether `err` is a *permanent* storage failure (`13 FULL`,
+/// `8 READONLY`, `11 CORRUPT`, `26 NOTADB`, `14 CANTOPEN`; see
+/// `types::is_permanent_storage_code`). Transient failures
+/// (`5 BUSY`, `6 LOCKED`, `10 IOERR`) are deliberately excluded:
+/// memory-first sites swallow+log those (r43 propagation table,
+/// `session::storage_permanent_error`).
+pub fn is_permanent_storage_error(err: &anyhow::Error) -> bool {
+    primary_storage_code(err).is_some_and(crate::types::is_permanent_storage_code)
 }
 
 /// Upstream `isSettled`: an assistant without `time.completed`, and a
@@ -1280,7 +1365,10 @@ impl Db {
             time.insert("updated".to_string(), Value::from(now_ms()));
         }
 
-        let mut conn = self.conn.lock().map_err(|_| ImportError::Storage("db lock poisoned".to_string()))?;
+        let mut conn = self.conn.lock().map_err(|_| ImportError::Storage {
+            message: "db lock poisoned".to_string(),
+            code: None,
+        })?;
         let existing: Option<String> = conn
             .query_row("SELECT id FROM sessions WHERE id = ?1", [&id], |r| r.get(0))
             .optional()
@@ -2463,6 +2551,79 @@ mod tests {
         // Text fallback (context-wrapped) and negatives.
         assert!(is_storage_full(&anyhow::anyhow!("persist session: database or disk is full")));
         assert!(!is_storage_full(&anyhow::anyhow!("database is locked")));
+    }
+
+    /// r43: `primary_storage_code` / `is_permanent_storage_error`
+    /// classify real rusqlite failures (extended masked),
+    /// context-wrapped chains and stringified text; transient
+    /// codes (5/6/10) never classify permanent.
+    #[test]
+    fn permanent_storage_error_classifies_real_and_text_codes() {
+        // SQLITE_READONLY (8) via query_only — typed, permanent.
+        {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE t (x TEXT); PRAGMA query_only = ON;").unwrap();
+            let err = anyhow::Error::new(conn.execute("INSERT INTO t VALUES ('x')", []).unwrap_err()).context("persist session");
+            assert_eq!(primary_storage_code(&err), Some(8), "{err:#}");
+            assert!(is_permanent_storage_error(&err), "{err:#}");
+            assert!(!is_storage_full(&err), "{err:#}");
+        }
+        // SQLITE_CANTOPEN (14): parent directory does not exist.
+        {
+            let path = std::env::temp_dir().join(format!("opencode-rust-storage-no-such-dir-{}/db.sqlite", std::process::id()));
+            let err = match Connection::open(&path) {
+                Err(e) => anyhow::Error::new(e),
+                Ok(c) => anyhow::Error::new(c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0)).unwrap_err()),
+            };
+            assert_eq!(primary_storage_code(&err), Some(14), "{err:#}");
+            assert!(is_permanent_storage_error(&err), "{err:#}");
+        }
+        // Transient texts stay transient; unknown stays None.
+        assert_eq!(primary_storage_code(&anyhow::anyhow!("database is locked")), Some(5));
+        assert_eq!(primary_storage_code(&anyhow::anyhow!("database table is locked")), Some(6));
+        assert_eq!(primary_storage_code(&anyhow::anyhow!("disk I/O error")), Some(10));
+        assert!(!is_permanent_storage_error(&anyhow::anyhow!("database is locked")));
+        assert!(!is_permanent_storage_error(&anyhow::anyhow!("disk I/O error")));
+        assert_eq!(primary_storage_code(&anyhow::anyhow!("session not found")), None);
+        // Permanent texts: readonly / corrupt / notadb / cantopen.
+        for (text, code) in [
+            ("attempt to write a readonly database", 8),
+            ("database disk image is malformed", 11),
+            ("file is not a database", 26),
+            ("unable to open database file", 14),
+        ] {
+            let err = anyhow::anyhow!("persist: {text}");
+            assert_eq!(primary_storage_code(&err), Some(code), "{text}");
+            assert!(is_permanent_storage_error(&err), "{text}");
+        }
+    }
+
+    /// r43: `ImportError::Storage` preserves the rusqlite primary
+    /// code (instead of only the stringified message) so the HTTP
+    /// layer maps via `types::db_error_body_for_code`; the text
+    /// fallback still covers `code: None`.
+    #[test]
+    fn import_error_storage_preserves_rusqlite_code() {
+        let db = Db::in_memory().unwrap();
+        db.conn.lock().unwrap().execute_batch("PRAGMA query_only = ON;").unwrap();
+        let payload = serde_json::json!({"info": sample_session("ses_ro", 100), "messages": []});
+        let error = db.import_session_typed(&payload).unwrap_err();
+        assert_eq!(error.status_code(), 500, "{error:?}");
+        assert_eq!(error.storage_error_code(), Some(8), "{error:?}");
+        assert!(error.is_permanent_storage(), "{error:?}");
+        match &error {
+            ImportError::Storage { message, code } => {
+                assert_eq!(*code, Some(8), "{error:?}");
+                assert_eq!(
+                    crate::types::db_error_body_for_code(message, *code)["message"],
+                    "Storage is read-only",
+                    "{error:?}"
+                );
+            }
+            other => panic!("expected Storage, got {other:?}"),
+        }
+        // Non-storage variants carry no code.
+        assert_eq!(ImportError::Invalid { message: "x".into() }.storage_error_code(), None);
     }
 
     #[test]

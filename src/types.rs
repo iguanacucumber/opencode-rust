@@ -257,10 +257,41 @@ pub fn storage_failure_message(code: rusqlite::ErrorCode) -> Option<&'static str
     storage_failure_message_for_code(primary)
 }
 
+/// `true` iff the (extended-masked) primary code is a *permanent*
+/// storage failure — `13 FULL`, `8 READONLY`, `11 CORRUPT`,
+/// `26 NOTADB`, `14 CANTOPEN` (r43 propagation table). Retrying the
+/// same write without operator/storage intervention cannot succeed,
+/// so synchronous HTTP sites propagate these as the typed
+/// `500 UnknownError` defect. See `session::storage_permanent_error`
+/// for the per-site table.
+pub fn is_permanent_storage_code(code: i32) -> bool {
+    matches!(code & 0xff, 13 | 8 | 11 | 26 | 14)
+}
+
+/// `true` iff the (extended-masked) primary code is *transient* —
+/// `5 BUSY`, `6 LOCKED`, `10 IOERR` (r43). Memory-first synchronous
+/// sites swallow these (log-and-continue) rather than flipping a
+/// request whose in-memory state is already coherent to a 500.
+pub fn is_transient_storage_code(code: i32) -> bool {
+    matches!(code & 0xff, 5 | 6 | 10)
+}
+
+/// Log class for a primary storage code: `"permanent"`, `"transient"`
+/// or `"other"` (`None`/unmapped). For structured failure logs that
+/// must carry the code/class without leaking raw error payloads
+/// (e.g. `session::record_event`).
+pub fn storage_code_class(code: Option<i32>) -> &'static str {
+    match code {
+        Some(c) if is_permanent_storage_code(c) => "permanent",
+        Some(c) if is_transient_storage_code(c) => "transient",
+        _ => "other",
+    }
+}
+
 /// Map a propagating DB/storage error's text to the upstream
 /// storage-failure message. This is the *text fallback* for errors
 /// that have already been stringified and lost their typed code
-/// (e.g. `storage::ImportError::Storage(String)`): canonical
+/// (e.g. a session-layer `SessionError::Storage(String)` chain): canonical
 /// rusqlite/sqlite3 message texts are matched per primary code —
 /// `13 "database or disk is full"`, `5/6 "database (table) is
 /// locked"`, `8 "attempt to write a readonly database"`,
@@ -317,6 +348,18 @@ pub fn db_error_body_for_anyhow(err: &anyhow::Error) -> Value {
 /// (e.g. session import), never at swallowed log-only write sites.
 pub fn db_error_body(message: &str) -> Value {
     err_body("UnknownError", &db_error_message(message), vec![])
+}
+
+/// Code-aware variant of [`db_error_body`]: a recognised primary
+/// code (`storage_failure_message_for_code`, extended masked) wins
+/// over the text fallback; unknown/`None` codes fall back to
+/// [`db_error_message`]. For callers that preserved the typed code
+/// (e.g. `storage::ImportError::Storage { code, .. }`).
+pub fn db_error_body_for_code(message: &str, code: Option<i32>) -> Value {
+    if let Some(mapped) = code.and_then(storage_failure_message_for_code) {
+        return err_body("UnknownError", mapped, vec![]);
+    }
+    db_error_body(message)
 }
 
 /// `failedMessageDecode` response body (upstream
@@ -1346,6 +1389,43 @@ mod tests {
         assert_eq!(storage_failure_message(CannotOpen), Some("Storage couldn't be opened"));
         assert_eq!(storage_failure_message(ConstraintViolation), None);
         assert_eq!(storage_failure_message(Unknown), None);
+    }
+
+    #[test]
+    fn storage_code_classification_and_code_aware_body() {
+        // Permanent (r43 propagation set): 13/8/11/26/14, masked.
+        for code in [13, 8, 11, 26, 14, 13 | (1 << 8), 26 | (2 << 8)] {
+            assert!(is_permanent_storage_code(code), "code {code}");
+            assert!(!is_transient_storage_code(code), "code {code}");
+            assert_eq!(storage_code_class(Some(code)), "permanent", "code {code}");
+        }
+        // Transient: 5/6/10, masked.
+        for code in [5, 6, 10, 5 | (5 << 8)] {
+            assert!(is_transient_storage_code(code), "code {code}");
+            assert!(!is_permanent_storage_code(code), "code {code}");
+            assert_eq!(storage_code_class(Some(code)), "transient", "code {code}");
+        }
+        for code in [0, 1, 19, 25] {
+            assert_eq!(storage_code_class(Some(code)), "other", "code {code}");
+        }
+        assert_eq!(storage_code_class(None), "other");
+
+        // Typed code wins over (even misleading) text; unmapped
+        // codes fall back to the text mapping / passthrough.
+        let body = db_error_body_for_code("database is locked", Some(13));
+        assert_eq!(body["_tag"], "UnknownError");
+        assert_eq!(body["message"], "Storage is full");
+        assert!(body["ref"].as_str().unwrap().starts_with("err_"), "{body}");
+        assert_eq!(
+            db_error_body_for_code("database or disk is full", None)["message"],
+            "Storage is full"
+        );
+        assert_eq!(
+            db_error_body_for_code("attempt to write a readonly database", Some(19))["message"],
+            "Storage is read-only"
+        );
+        assert_eq!(db_error_body_for_code("boom", Some(19))["message"], "boom");
+        assert_eq!(db_error_body_for_code("boom", None)["message"], "boom");
     }
 
     #[test]
