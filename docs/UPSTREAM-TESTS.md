@@ -179,3 +179,36 @@ the Real column and Total row from it — do not carry the 27 forward.
 - Round-8: B-run per-file pass/fail in the 13 refreshed rows re-summed by
   script (19 pass / 23 fail / 42 tests, 3 fully-pass files); A 42+2=44 and
   routes 206+6=212 checked; non-B rows untouched. No tests were run.
+
+
+## Round 18 final — all shim runners green
+
+Recorded at commit `fce2b00` (rounds 10–18), measured with the local
+`/tmp/opencode/upstream` sparse checkout + shim patches:
+
+| runner | files | tests | result |
+|---|---:|---:|---|
+| `scripts/upstream-a.sh` | 19 | 44 | **44 pass / 0 fail** |
+| `scripts/upstream-b.sh` | 13 | 42 | **42 pass / 0 fail** |
+| `scripts/upstream-c.sh` | 8 | 20 | **20 pass / 0 fail** |
+
+C-partial runner files: artifact, codemode-api, job, session-shell,
+vcs, video-generate, voice, worktree. Remaining NOT-RUN C files: 30
+(see `scripts/official-full.sh` rows for per-file structural reasons).
+
+Rust ported suites: **244 active tests pass / 14 pending** (100.0%),
+routes 212/212 (`docs/route-coverage.md`).
+
+Key unlocks in this window: generic OpenAI-compatible config providers
+(`src/providers/config_provider.rs`), push device/bell validation,
+rusqlite 0.44 + MSRV 1.89, tokio feature trim; shim-side
+`src/routes.ts` createRoutes forwarder (integration-policy,
+codemode-api), `src/process.ts` ServerProcess gate (`RUST_SHIM_PROCESS=1`),
+Job/voice/artifact provider service intercepts, space proxy
+destroy-on-close, fs fd-hold fixture proxy.
+
+**Harness durability:** the upstream checkout and every shim patch live
+under `/tmp/opencode/upstream` only (tmpfs). A host restart wiped them;
+these results are the last real-suite measurements until the harness is
+re-cloned and the documented patches are reapplied. The Rust port and
+the ported suite (`tests/official_*.rs`, CI) are unaffected.
