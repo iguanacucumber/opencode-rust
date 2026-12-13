@@ -9,35 +9,45 @@
 //! expect — plugin `Browser.Definition` capabilities — is unreachable
 //! without the browser plugin RPC), so:
 //!
-//! - [`browser_tunnel_ws`] / [`machine_link_ws`] send nothing on
-//!   connect and then run a stub frame loop: text frames go through
-//!   the pure responders ([`browser_tunnel_respond`] /
-//!   [`machine_link_respond`]), binary frames are echoed verbatim,
-//!   ping/pong are ignored (tungstenite answers pings), and
-//!   close/EOF/error ends the loop. There is no `StreamWire` framing,
-//!   no `Link` handshake/keepalive state, and no plugin RPC behind
-//!   these sockets yet — a peer that completes the upgrade will be
-//!   talking to an echo stub, not a tunnel.
+//! - [`browser_tunnel_ws`] sends nothing on connect, then speaks
+//!   `StreamWire` via [`StreamMuxEchoSession`] (see the gateway
+//!   bullet below; its local target is loopback echo, not egress
+//!   TCP yet). [`machine_link_ws`] runs the Noise `Link` responder
+//!   below; the pure text responders ([`browser_tunnel_respond`] /
+//!   [`machine_link_respond`]) remain as test-pinned stub rules, no
+//!   longer on the browser-tunnel socket path. There is no plugin
+//!   RPC behind the browser socket yet.
 //! - Browser-tunnel ticket gating is pre-upgrade and route-owned:
 //!   `browser_tunnel` in `routes_misc.rs` classifies the
 //!   `x-opencode-browser-ticket` header with [`browser_tunnel_gate`]
-//!   before any `101`. No ticket can ever validate today (Rust has no
-//!   browser plugin host, ticket issuer, or attachment registry), so
-//!   every ticket is refused and the echo stub below is unreachable —
-//!   the same observable outcome as upstream with no registered
-//!   attachment, whose gateway `consumeTicket` misses and whose
-//!   handler answers bare `403` (`handlers/experimental/
-//!   browser-tunnel.ts:191-193`). The stub is kept for the future
-//!   gateway. The older caller-shaped [`ticket_gate`] /
-//!   [`browser_tunnel_ws_gated`] / [`machine_link_ws_gated`] helpers
-//!   (post-upgrade `4403` close on a present-but-invalid ticket)
-//!   remain for the machine-link slice; they are not the browser
-//!   tunnel route's gate.
+//!   before any `101`, after atomically consuming the ticket from
+//!   the process-wide [`BrowserTicketStore`] (upstream gateway
+//!   `core/src/experimental/browser-tunnel.ts:80-133`: 32-byte
+//!   base64url tickets, 30s TTL (`DEFAULT_TTL`, `:14`), full-match-
+//!   or-keep binding check, delete-on-success). Minting is
+//!   `pub(crate)` only ([`mint_browser_ticket`]) — without the
+//!   browser plugin host there is no RPC caller and no HTTP mint
+//!   route (upstream has none either), so black-box callers still
+//!   only ever see refusals (`401` no ticket/no credentials, `403`
+//!   handler-side / consume-miss, mirroring
+//!   `handlers/experimental/browser-tunnel.ts:166-193`). A consumed
+//!   ticket hands the socket to [`StreamMuxEchoSession`]: a
+//!   `StreamWire` mux over [`crate::tunnel_mux::Demux`] whose local
+//!   stream target is an echo loopback (OPEN→OPENED, DATA echoed
+//!   under window/credit accounting) standing in for upstream's
+//!   egress-policy TCP connect, which is not wired yet. The older
+//!   caller-shaped [`ticket_gate`] / [`browser_tunnel_ws_gated`] /
+//!   [`machine_link_ws_gated`] helpers (post-upgrade `4403` close
+//!   on a present-but-invalid ticket) remain for the machine-link
+//!   slice; they are not the browser tunnel route's gate.
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Close code for a present-but-invalid tunnel/link ticket (`4403`,
 /// private-use range; the task-specified stub code — upstream's exact
@@ -68,7 +78,6 @@ pub fn browser_ticket_present(ticket: Option<&str>) -> bool {
 }
 
 /// Pre-upgrade gate decision for `/api/experimental/browser/tunnel`.
-#[allow(dead_code)] // `Upgrade` awaits a future ticket issuer (see docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserTunnelGate {
     /// No usable ticket and no credentials: `401 UnauthorizedError`
@@ -76,11 +85,13 @@ pub enum BrowserTunnelGate {
     Unauthorized,
     /// Refuse the upgrade: `403 ForbiddenError`. Covers a missing/empty
     /// ticket from an already-credentialed caller (upstream handler,
-    /// `browser-tunnel.ts:166-169`) and every presented ticket today
-    /// (gateway consume miss, `:191-193`).
+    /// `browser-tunnel.ts:166-169`), a `?ticket=` query presentation,
+    /// and every presented ticket that does not consume (unknown,
+    /// expired, reused, or binding-mismatched — gateway consume
+    /// miss, `:191-193`, `core/.../browser-tunnel.ts:102-122`).
     Forbidden,
-    /// Ticket validated; upgrade and hand the socket to the stub.
-    /// Unreachable until a Rust ticket issuer/gateway exists.
+    /// Ticket atomically consumed; upgrade and hand the socket to
+    /// the mux session (`browser_tunnel_ws`).
     Upgrade,
 }
 
@@ -90,14 +101,15 @@ pub enum BrowserTunnelGate {
 /// header (the caller already passed, or can pass, credential auth):
 /// upstream's middleware answers credential-less, ticket-less upgrade
 /// attempts `401` itself when a password is set, and its handler
-/// answers ticket failures `403` for everyone who reaches it. A
-/// presented ticket never upgrades here — no issuer exists to have
-/// minted it, mirroring upstream's consume-miss `403` with no
-/// registered attachment (not a `503`: the handler and the protocol
+/// answers ticket failures `403` for everyone who reaches it.
+/// `ticket_valid` is the gateway consume outcome for a presented
+/// ticket (`false` for absent/empty/`?ticket=` presentations, which
+/// never reach the store): a consumed ticket upgrades, everything
+/// else is refused (not a `503`: the handler and the protocol
 /// endpoint, which declares only `ForbiddenError`, have no
 /// unavailable path for this route).
 #[must_use]
-pub fn browser_tunnel_gate(ticket: Option<&str>, has_credentials: bool) -> BrowserTunnelGate {
+pub fn browser_tunnel_gate(ticket: Option<&str>, has_credentials: bool, ticket_valid: bool) -> BrowserTunnelGate {
     if !browser_ticket_present(ticket) {
         return if has_credentials {
             BrowserTunnelGate::Forbidden
@@ -105,7 +117,309 @@ pub fn browser_tunnel_gate(ticket: Option<&str>, has_credentials: bool) -> Brows
             BrowserTunnelGate::Unauthorized
         };
     }
-    BrowserTunnelGate::Forbidden
+    if ticket_valid {
+        BrowserTunnelGate::Upgrade
+    } else {
+        BrowserTunnelGate::Forbidden
+    }
+}
+
+/// Pending browser-tunnel ticket TTL in seconds: upstream gateway
+/// `DEFAULT_TTL = Duration.seconds(30)`
+/// (`core/src/experimental/browser-tunnel.ts:14`; `expiresIn` is the
+/// rounded seconds, `:56`, expiry is `now + ttlMs` at issue, `:90`).
+#[allow(dead_code)]
+pub(crate) const BROWSER_TUNNEL_TICKET_TTL_SECS: u64 = 30;
+/// [`BROWSER_TUNNEL_TICKET_TTL_SECS`] as a [`Duration`].
+#[allow(dead_code)]
+pub(crate) const BROWSER_TUNNEL_TICKET_TTL: Duration = Duration::from_secs(BROWSER_TUNNEL_TICKET_TTL_SECS);
+/// Cap on simultaneously pending tickets: upstream
+/// `MAX_PENDING_TICKETS = 2_048` (`core/.../browser-tunnel.ts:15`);
+/// issue beyond it fails (`:85-87`).
+#[allow(dead_code)]
+pub(crate) const MAX_PENDING_BROWSER_TICKETS: usize = 2048;
+/// Ticket protocol version (`protocol/.../browser-tunnel.ts:11`).
+#[allow(dead_code)]
+pub(crate) const BROWSER_TUNNEL_PROTOCOL_VERSION: u32 = 1;
+
+/// Attachment binding a browser-tunnel ticket is minted for. The
+/// data half of upstream `TicketBinding` (`tunnel-host.ts:27-34`:
+/// location/session/connection/generation/protocol) minus
+/// `onUpgrade`, which needs the absent plugin host; the route
+/// handler instead hands a consumed socket to the local mux
+/// session. Each string field is optional in this slice because
+/// the future mint caller is the plugin RPC `tunnel.ticket`,
+/// which always binds all of them — `None` means "unbound on this
+/// dimension" for the consume match (see [`BrowserTicketStore`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct BrowserTicketBinding {
+    pub(crate) session_id: Option<String>,
+    pub(crate) connection_id: Option<String>,
+    pub(crate) location_directory: Option<String>,
+    pub(crate) generation: u64,
+    pub(crate) protocol: Option<u32>,
+}
+
+/// What a consume attempt presents (upstream `ConsumeInput`,
+/// `core/.../browser-tunnel.ts:23-29`, with the location reduced
+/// to its directory — the only field `sameLocation` compares
+/// besides `workspaceID`, `:49-51`, which this slice does not
+/// carry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BrowserTicketConsume<'a> {
+    pub(crate) session_id: Option<&'a str>,
+    pub(crate) connection_id: Option<&'a str>,
+    pub(crate) location_directory: Option<&'a str>,
+    pub(crate) protocol: Option<u32>,
+}
+
+fn browser_attachment_key(session_id: &str, connection_id: &str, generation: u64) -> String {
+    // Upstream `attachmentKey` (`core/.../browser-tunnel.ts:45-47`).
+    format!("{session_id}\0{connection_id}\0{generation}")
+}
+
+struct BrowserTicketEntry {
+    binding: BrowserTicketBinding,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct BrowserTicketInner {
+    tickets: HashMap<String, BrowserTicketEntry>,
+    by_attachment: HashMap<String, HashSet<String>>,
+}
+
+impl BrowserTicketInner {
+    /// Upstream `removeTicket` (`core/.../browser-tunnel.ts:62-72`):
+    /// drop from both indexes.
+    fn remove_ticket(&mut self, ticket: &str) -> Option<BrowserTicketEntry> {
+        let entry = self.tickets.remove(ticket)?;
+        let key = browser_attachment_key(
+            entry.binding.session_id.as_deref().unwrap_or(""),
+            entry.binding.connection_id.as_deref().unwrap_or(""),
+            entry.binding.generation,
+        );
+        if let Some(set) = self.by_attachment.get_mut(&key) {
+            set.remove(ticket);
+            if set.is_empty() {
+                self.by_attachment.remove(&key);
+            }
+        }
+        Some(entry)
+    }
+
+    /// Upstream `sweep` (`core/.../browser-tunnel.ts:74-78`):
+    /// expired entries (`expiresAt <= now`) are dropped.
+    fn sweep(&mut self, now: Instant) {
+        let expired: Vec<String> = self
+            .tickets
+            .iter()
+            .filter(|(_, entry)| entry.expires_at <= now)
+            .map(|(ticket, _)| ticket.clone())
+            .collect();
+        for ticket in expired {
+            self.remove_ticket(&ticket);
+        }
+    }
+}
+
+/// In-memory store of single-use browser-tunnel attachment
+/// tickets, mirroring the upstream gateway
+/// (`core/src/experimental/browser-tunnel.ts:53-133`) and the PTY
+/// analogue ([`crate::pty_ws::TicketStore`], incl. its injected-
+/// clock `*_at` test pattern):
+///
+/// - mint sweeps expired tickets, refuses at
+///   [`MAX_PENDING_BROWSER_TICKETS`], and issues a 32-byte random
+///   base64url ticket (`randomBytes(32).toString("base64url")`,
+///   `:88`) expiring [`BROWSER_TICKET_TTL`] later;
+/// - consume of an expired ticket removes it and misses (`:106-109`);
+/// - consume whose presented session/connection/location/protocol
+///   does not fully match the binding misses **without** removing
+///   the ticket (`:111-118`) — a field bound on the ticket must be
+///   presented and equal, an unbound (`None`) field accepts any
+///   presentation;
+/// - a full match removes the ticket atomically and returns the
+///   binding (`:119-121`): single-use, replay misses;
+/// - [`BrowserTicketStore::revoke_attachment`] drops every
+///   outstanding ticket of one attachment (`:124-133`).
+pub(crate) struct BrowserTicketStore {
+    inner: Mutex<BrowserTicketInner>,
+}
+
+impl Default for BrowserTicketStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BrowserTicketStore {
+    /// An empty ticket store (own lock; the process-wide store is
+    /// [`browser_ticket_store`]).
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(BrowserTicketInner::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BrowserTicketInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mint a ticket for `binding`, expiring
+    /// [`BROWSER_TUNNEL_TICKET_TTL`] from now; `None` at the
+    /// pending cap (upstream issue failure, `core/...:85-87`).
+    #[must_use]
+    pub(crate) fn mint(&self, binding: BrowserTicketBinding) -> Option<String> {
+        self.mint_at(binding, Instant::now())
+    }
+
+    /// Like [`BrowserTicketStore::mint`], but stamped at the
+    /// injected `now` (deterministic tests / clock injection).
+    #[must_use]
+    pub(crate) fn mint_at(&self, binding: BrowserTicketBinding, now: Instant) -> Option<String> {
+        let mut inner = self.lock();
+        inner.sweep(now);
+        if inner.tickets.len() >= MAX_PENDING_BROWSER_TICKETS {
+            return None;
+        }
+        let key = browser_attachment_key(
+            binding.session_id.as_deref().unwrap_or(""),
+            binding.connection_id.as_deref().unwrap_or(""),
+            binding.generation,
+        );
+        loop {
+            let ticket = random_browser_ticket();
+            if inner.tickets.contains_key(&ticket) {
+                continue;
+            }
+            inner.tickets.insert(
+                ticket.clone(),
+                BrowserTicketEntry {
+                    binding,
+                    expires_at: now + BROWSER_TUNNEL_TICKET_TTL,
+                },
+            );
+            inner.by_attachment.entry(key).or_default().insert(ticket.clone());
+            return Some(ticket);
+        }
+    }
+
+    /// Consume `ticket` against `input` at the current instant.
+    /// See the struct docs for the single-use / expired /
+    /// mismatch-keeps semantics.
+    pub(crate) fn consume(&self, ticket: &str, input: &BrowserTicketConsume<'_>) -> Option<BrowserTicketBinding> {
+        self.consume_at(ticket, input, Instant::now())
+    }
+
+    /// Like [`BrowserTicketStore::consume`], but evaluated at the
+    /// injected `now` (deterministic tests / clock injection).
+    pub(crate) fn consume_at(&self, ticket: &str, input: &BrowserTicketConsume<'_>, now: Instant) -> Option<BrowserTicketBinding> {
+        let mut inner = self.lock();
+        let entry = inner.tickets.get(ticket)?;
+        if entry.expires_at <= now {
+            inner.remove_ticket(ticket);
+            return None;
+        }
+        let binding = &entry.binding;
+        let bound_matches = |bound: &Option<String>, presented: Option<&str>| bound.is_none() || bound.as_deref() == presented;
+        if !bound_matches(&binding.session_id, input.session_id)
+            || !bound_matches(&binding.connection_id, input.connection_id)
+            || !bound_matches(&binding.location_directory, input.location_directory)
+            || !(binding.protocol.is_none() || binding.protocol == input.protocol)
+        {
+            // Mismatch: rejected, but the ticket is NOT consumed
+            // (upstream `:111-118`).
+            return None;
+        }
+        let removed = inner.remove_ticket(ticket)?;
+        Some(removed.binding)
+    }
+
+    /// Drop every outstanding ticket for one attachment (upstream
+    /// `revokeAttachment`, `core/.../browser-tunnel.ts:124-133`):
+    /// used on attachment close/replacement once the plugin host
+    /// exists; harmless before that.
+    #[allow(dead_code)] // future plugin-RPC wiring (close/replace)
+    pub(crate) fn revoke_attachment(&self, session_id: &str, connection_id: &str, generation: u64) {
+        let mut inner = self.lock();
+        let key = browser_attachment_key(session_id, connection_id, generation);
+        let Some(tickets) = inner.by_attachment.remove(&key) else {
+            return;
+        };
+        // remove_ticket maintains both indexes; the by-attachment
+        // entry is already gone, so its cleanup is a no-op here.
+        for ticket in tickets {
+            inner.remove_ticket(&ticket);
+        }
+    }
+
+    /// Number of stored tickets (including expired ones not yet
+    /// swept by a mint or a consume attempt).
+    #[allow(dead_code)] // exercised by tests / future adopter callers
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.lock().tickets.len()
+    }
+
+    /// Whether no tickets are stored.
+    #[allow(dead_code)] // exercised by tests / future adopter callers
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// 32 random bytes as unpadded base64url (upstream
+/// `randomBytes(32).toString("base64url")`, `core/...:88`):
+/// `/dev/urandom`, with a time/pid/counter splitmix fallback like
+/// the other in-tree secret minters.
+fn random_browser_ticket() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut buf = [0u8; 32];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut buf))
+        .is_ok();
+    if !filled {
+        let mut state = (Instant::now().elapsed().as_nanos() as u64)
+            ^ u64::from(std::process::id()) << 32
+            ^ COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        for chunk in buf.chunks_mut(8) {
+            // splitmix64 step
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+    }
+    crate::machine_noise::base64url_encode(&buf)
+}
+
+static BROWSER_TICKET_STORE: OnceLock<Arc<BrowserTicketStore>> = OnceLock::new();
+
+/// The process-wide browser-tunnel ticket gateway store the route
+/// handler consumes from. A bespoke store is used via
+/// [`BrowserTicketStore::new`] in tests.
+#[must_use]
+pub(crate) fn browser_ticket_store() -> Arc<BrowserTicketStore> {
+    BROWSER_TICKET_STORE.get_or_init(|| Arc::new(BrowserTicketStore::new())).clone()
+}
+
+/// Mint a single-use attachment ticket into the process-wide
+/// store. `pub(crate)` only: upstream tickets are minted by the
+/// browser plugin's `tunnel.ticket` RPC (`connection.ts:357-410`)
+/// against a live attachment; without the plugin host there is no
+/// mint caller and no HTTP mint route (upstream has none), so this
+/// is the future RPC wiring point. Returns `None` at the pending
+/// cap.
+#[allow(dead_code)] // future plugin-RPC wiring (`tunnel.ticket`)
+#[must_use]
+pub(crate) fn mint_browser_ticket(binding: BrowserTicketBinding) -> Option<String> {
+    browser_ticket_store().mint(binding)
 }
 
 fn respond(text: &str) -> Option<String> {
@@ -139,6 +453,7 @@ fn respond(text: &str) -> Option<String> {
 /// echoing `id`; any other `method` → JSON-RPC `-32601`; invalid JSON
 /// → `-32700`; other valid JSON is echoed verbatim; empty/whitespace
 /// frames get no reply (`None`).
+#[allow(dead_code)] // test-pinned stub rules; no longer on the socket path
 #[must_use]
 pub fn browser_tunnel_respond(text: &str) -> Option<String> {
     respond(text)
@@ -157,6 +472,7 @@ pub fn machine_link_respond(text: &str) -> Option<String> {
 
 /// Pure responder for binary frames on either socket: echoed verbatim,
 /// except empty frames get no reply (`None`).
+#[allow(dead_code)] // test-pinned stub rules; no longer on the socket path
 #[must_use]
 pub fn respond_binary(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.is_empty() { None } else { Some(bytes.to_vec()) }
@@ -172,7 +488,348 @@ async fn close_invalid_ticket(mut ws: WebSocket) {
         .await;
 }
 
-async fn serve(mut ws: WebSocket, respond: fn(&str) -> Option<String>) {
+/// Per-stream echo queue for [`StreamMuxEchoSession`]: DATA the
+/// peer sent, looped back under the peer's send window, plus the
+/// outbound-FIN state upstream tracks as `outboundFinPending` /
+/// `outboundFinSent` (`stream-mux.ts:291,414-415,444-449`).
+#[derive(Debug, Default)]
+struct EchoStreamQueue {
+    queued: Vec<u8>,
+    fin_pending: bool,
+    fin_sent: bool,
+}
+
+/// What one inbound frame (or terminal condition) produced inside
+/// [`StreamMuxEchoSession`]: encoded `StreamWire` frames to send,
+/// then, when `close` is set, a WebSocket close with that code and
+/// reason (upstream `shutdown(code, reason, …)`,
+/// `stream-mux.ts:659-681`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StreamMuxOutcome {
+    pub(crate) frames: Vec<Vec<u8>>,
+    pub(crate) close: Option<(u16, String)>,
+}
+
+/// Server-side `StreamWire` mux session over one upgraded browser
+/// tunnel socket, minus the egress TCP target: the stand-in for
+/// upstream `createServerMux(socket, {policy})`
+/// (`stream-mux.ts:274-705`) when no plugin attachment/egress
+/// policy is registered. Observable behaviour mirrors that mux
+/// over [`crate::tunnel_mux::Demux`]:
+///
+/// - OPEN registers the stream and the local side completes
+///   immediately (`complete_open` where upstream awaits the TCP
+///   connect, `:455-474`), replying `OPENED` with the local
+///   receive window; the OPEN host/port are **not** connected
+///   (egress connect is the remaining §6.6 work — upstream would
+///   `resolveAndConnect` under policy, `:276,455-459`, and
+///   RESET CONNECT_FAILED/POLICY_DENIED on failure, `:518-526`);
+/// - DATA is accounted against the receive window
+///   (`handle_data`, `:530-549`), then echoed back as DATA on the
+///   same stream, chunked to 16 KiB and debiting the peer's send
+///   window (`note_sent`, sends at most the credit `:425-443`);
+///   excess waits for WINDOW_UPDATE (`:573-590`). Once delivered
+///   locally, batched receive credit is repaid as WINDOW_UPDATE
+///   (`flush_credit`, `:563-569`); violations RESET the stream
+///   with PROTOCOL_ERROR (`:533-541`, unknown streams silently
+///   dropped, `:532`);
+/// - FIN half-closes: queued echo drains first, then our FIN
+///   (`mark_outbound_fin`, `:444-449,592-599`); both FINs finish
+///   and remove the stream (`maybeFinishStream`, `:357-361`);
+/// - RESET drops the stream silently (`:601-605`); PING→PONG
+///   (`:637-639`); PONG ignored (`:640-641`); peer GOAWAY closes
+///   1000 with its reason (`:642-644`);
+/// - text frames, undecodable frames, client-sent OPENED and
+///   duplicate OPEN are protocol failures: GOAWAY(PROTOCOL_ERROR)
+///   then close 1002 (`:363-367,607-649`); stream-cap OPEN is
+///   RESET(LIMIT_EXCEEDED) (`:374-382`).
+#[derive(Debug)]
+pub(crate) struct StreamMuxEchoSession {
+    demux: crate::tunnel_mux::Demux,
+    streams: HashMap<u32, EchoStreamQueue>,
+    closed: bool,
+}
+
+fn encode_mux_frame(frame: &crate::tunnel_mux::Frame) -> Option<Vec<u8>> {
+    crate::tunnel_mux::encode_frame(frame).ok()
+}
+
+impl StreamMuxEchoSession {
+    /// A session with the server-mux defaults (1.5 MiB receive
+    /// window, 128 streams).
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::with_demux(crate::tunnel_mux::Demux::new())
+    }
+
+    /// A session over a pre-limited demux (tests pin small
+    /// windows/caps here).
+    #[must_use]
+    pub(crate) fn with_demux(demux: crate::tunnel_mux::Demux) -> Self {
+        Self {
+            demux,
+            streams: HashMap::new(),
+            closed: false,
+        }
+    }
+
+    /// Whether a protocol failure or peer GOAWAY ended the session.
+    #[allow(dead_code)] // exercised by tests / future attachment owner
+    #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Live streams in the demux table.
+    #[allow(dead_code)] // exercised by tests / future attachment owner
+    #[must_use]
+    pub(crate) fn active_streams(&self) -> usize {
+        self.demux.active_streams()
+    }
+
+    /// One inbound text frame: upstream permits none on this
+    /// socket (`stream-mux.ts:610-612`).
+    pub(crate) fn handle_text(&mut self) -> StreamMuxOutcome {
+        if self.closed {
+            return StreamMuxOutcome::default();
+        }
+        self.protocol_fail("Text WebSocket frames are not permitted on browser stream tunnel.")
+    }
+
+    /// One inbound binary message: decode exactly one `StreamWire`
+    /// frame (upstream `decodeFrame` per WS message, `:614-620`)
+    /// and dispatch it.
+    pub(crate) fn handle_binary(&mut self, bytes: &[u8]) -> StreamMuxOutcome {
+        if self.closed {
+            return StreamMuxOutcome::default();
+        }
+        match crate::tunnel_mux::decode_frame(bytes) {
+            Ok(frame) => self.handle_frame(frame),
+            Err(error) => self.protocol_fail(&error.to_string()),
+        }
+    }
+
+    /// GOAWAY(PROTOCOL_ERROR, reason) + close 1002, tearing every
+    /// stream down (`protocolFail`, `stream-mux.ts:363-367`;
+    /// `shutdown` cleanup, `:659-681`).
+    fn protocol_fail(&mut self, reason: &str) -> StreamMuxOutcome {
+        self.closed = true;
+        self.demux.close_all();
+        self.streams.clear();
+        let mut frames = Vec::new();
+        if let Some(bytes) = encode_mux_frame(&crate::tunnel_mux::Frame::GoAway {
+            code: crate::tunnel_mux::ResetCode::ProtocolError,
+            reason: reason.to_owned(),
+        }) {
+            frames.push(bytes);
+        }
+        StreamMuxOutcome {
+            frames,
+            close: Some((1002, reason.chars().take(120).collect())),
+        }
+    }
+
+    fn reset(&self, stream_id: u32, code: crate::tunnel_mux::ResetCode, reason: &str) -> Option<Vec<u8>> {
+        encode_mux_frame(&crate::tunnel_mux::Frame::Reset {
+            stream_id,
+            code,
+            reason: reason.to_owned(),
+        })
+    }
+
+    /// Send queued echo DATA for one stream while the peer's send
+    /// window allows (`nextOutboundFrame`, `stream-mux.ts:425-451`),
+    /// then the outbound FIN once the queue has drained and both
+    /// FINs finish the stream.
+    fn flush_stream(&mut self, stream_id: u32, out: &mut Vec<Vec<u8>>) {
+        loop {
+            let send_window = match self.demux.stream(stream_id) {
+                Some(state) => state.send_window() as usize,
+                None => {
+                    self.streams.remove(&stream_id);
+                    return;
+                }
+            };
+            if send_window == 0 {
+                return;
+            }
+            let Some(queue) = self.streams.get_mut(&stream_id) else {
+                return;
+            };
+            if queue.queued.is_empty() {
+                break;
+            }
+            let take = queue.queued.len().min(crate::tunnel_mux::FRAME_DATA_CHUNK_BYTES).min(send_window);
+            if take == 0 {
+                return;
+            }
+            if self.demux.note_sent(stream_id, take).is_err() {
+                return;
+            }
+            let chunk: Vec<u8> = queue.queued.drain(..take).collect();
+            if let Some(bytes) = encode_mux_frame(&crate::tunnel_mux::Frame::Data { stream_id, data: chunk }) {
+                out.push(bytes);
+            }
+        }
+        let fin_ready = self
+            .streams
+            .get(&stream_id)
+            .is_some_and(|queue| queue.fin_pending && !queue.fin_sent && queue.queued.is_empty());
+        if fin_ready {
+            if let Some(bytes) = encode_mux_frame(&crate::tunnel_mux::Frame::Fin { stream_id }) {
+                out.push(bytes);
+            }
+            if let Some(queue) = self.streams.get_mut(&stream_id) {
+                queue.fin_sent = true;
+            }
+            if matches!(self.demux.mark_outbound_fin(stream_id), Ok(true)) {
+                self.streams.remove(&stream_id);
+            }
+        }
+    }
+
+    fn handle_frame(&mut self, frame: crate::tunnel_mux::Frame) -> StreamMuxOutcome {
+        use crate::tunnel_mux::{DemuxError, Frame, ResetCode};
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        match frame {
+            Frame::Open {
+                stream_id, initial_window, ..
+            } => match self.demux.register_open(stream_id, initial_window) {
+                Ok(()) => {
+                    self.streams.insert(stream_id, EchoStreamQueue::default());
+                    // Local echo target is up immediately (upstream:
+                    // on TCP connect, `:467`); register_open just
+                    // put the stream in `Opening`.
+                    let _ = self.demux.complete_open(stream_id);
+                    if let Some(bytes) = encode_mux_frame(&Frame::Opened {
+                        stream_id,
+                        initial_window: self.demux.recv_window(),
+                    }) {
+                        out.push(bytes);
+                    }
+                }
+                Err(DemuxError::DuplicateStreamId { stream_id }) => {
+                    return self.protocol_fail(&format!("Duplicate streamID {stream_id}."));
+                }
+                Err(DemuxError::TooManyStreams { .. }) => {
+                    if let Some(bytes) = self.reset(stream_id, ResetCode::LimitExceeded, "Browser attachment stream limit exceeded.") {
+                        out.push(bytes);
+                    }
+                }
+                Err(error) => return self.protocol_fail(&error.to_string()),
+            },
+            Frame::Opened { .. } => {
+                return self.protocol_fail("Client may not send OPENED frames.");
+            }
+            Frame::Data { stream_id, data } => match self.demux.handle_data(stream_id, data.len()) {
+                Ok(()) => {
+                    if let Some(queue) = self.streams.get_mut(&stream_id) {
+                        queue.queued.extend_from_slice(&data);
+                    }
+                    self.flush_stream(stream_id, &mut out);
+                    // Local delivery is synchronous here, so the
+                    // batched credit repayment upstream does on
+                    // target-write completion (`:563-569`) is due
+                    // immediately after the echo.
+                    if let Ok(delta) = self.demux.flush_credit(stream_id)
+                        && delta > 0
+                        && let Some(bytes) = encode_mux_frame(&Frame::WindowUpdate { stream_id, delta })
+                    {
+                        out.push(bytes);
+                    }
+                }
+                // Unknown stream: upstream silently returns (`:532`).
+                Err(DemuxError::UnknownStream { .. }) => {}
+                Err(DemuxError::RecvWindowExceeded { .. }) => {
+                    self.streams.remove(&stream_id);
+                    if let Some(bytes) = self.reset(stream_id, ResetCode::ProtocolError, "Stream receive window exceeded.") {
+                        out.push(bytes);
+                    }
+                }
+                Err(DemuxError::EmptyData { .. }) => {
+                    // Unreachable post-codec (empty DATA fails
+                    // decode, `:234`); keep the tables in sync.
+                    let _ = self.demux.remove(stream_id);
+                    self.streams.remove(&stream_id);
+                    if let Some(bytes) = self.reset(stream_id, ResetCode::ProtocolError, "DATA frame must carry at least 1 byte.") {
+                        out.push(bytes);
+                    }
+                }
+                Err(_) => {
+                    // StreamNotOpen / DataAfterFin / Closed: the
+                    // demux already dropped the stream.
+                    self.streams.remove(&stream_id);
+                    if let Some(bytes) = self.reset(stream_id, ResetCode::ProtocolError, "DATA on non-writable stream.") {
+                        out.push(bytes);
+                    }
+                }
+            },
+            Frame::WindowUpdate { stream_id, delta } => match self.demux.handle_window_update(stream_id, delta) {
+                Ok(()) => self.flush_stream(stream_id, &mut out),
+                Err(DemuxError::UnknownStream { .. }) => {}
+                Err(_) => {
+                    self.streams.remove(&stream_id);
+                    if let Some(bytes) = self.reset(stream_id, ResetCode::ProtocolError, "Send window overflow.") {
+                        out.push(bytes);
+                    }
+                }
+            },
+            Frame::Fin { stream_id } => match self.demux.handle_fin(stream_id) {
+                Ok(true) => {
+                    // Both FINs already in: stream finished and
+                    // removed by the demux, our FIN went out with
+                    // the earlier drain.
+                    self.streams.remove(&stream_id);
+                }
+                Ok(false) => {
+                    if let Some(queue) = self.streams.get_mut(&stream_id) {
+                        queue.fin_pending = true;
+                    }
+                    self.flush_stream(stream_id, &mut out);
+                }
+                // Unknown / still-`Opening` FINs are ignored
+                // upstream (`:594`).
+                Err(_) => {}
+            },
+            Frame::Reset { stream_id, .. } => {
+                let _ = self.demux.handle_reset(stream_id);
+                self.streams.remove(&stream_id);
+            }
+            Frame::Ping { token } => {
+                if let Some(bytes) = encode_mux_frame(&Frame::Pong { token }) {
+                    out.push(bytes);
+                }
+            }
+            Frame::Pong { .. } => {}
+            Frame::GoAway { reason, .. } => {
+                self.closed = true;
+                self.demux.close_all();
+                self.streams.clear();
+                let reason = if reason.is_empty() {
+                    "peer goaway".to_owned()
+                } else {
+                    reason.chars().take(120).collect()
+                };
+                return StreamMuxOutcome {
+                    frames: out,
+                    close: Some((1000, reason)),
+                };
+            }
+        }
+        StreamMuxOutcome { frames: out, close: None }
+    }
+}
+
+/// Browser tunnel socket: sends nothing on connect, then speaks
+/// `StreamWire` through [`StreamMuxEchoSession`] until either side
+/// ends. Upgrade success is the handler's job (`WebSocketUpgrade`
+/// in the route layer returns `101` before this runs); the ticket
+/// was already consumed there. WS-layer ping/pong is answered by
+/// the transport and ignored here; a text frame, decode failure or
+/// protocol violation ends the session per the mux rules above.
+pub async fn browser_tunnel_ws(ws: WebSocket) {
+    let mut ws = ws;
+    let mut session = StreamMuxEchoSession::new();
     loop {
         let Some(message) = ws.next().await else {
             break;
@@ -180,35 +837,32 @@ async fn serve(mut ws: WebSocket, respond: fn(&str) -> Option<String>) {
         let Ok(message) = message else {
             break;
         };
-        match message {
-            Message::Text(text) => {
-                let text = text.to_string();
-                if let Some(reply) = respond(&text) {
-                    if ws.send(Message::Text(reply.into())).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Message::Binary(bytes) => {
-                if let Some(reply) = respond_binary(&bytes) {
-                    if ws.send(Message::Binary(reply.into())).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Message::Ping(_) | Message::Pong(_) => {}
+        let outcome = match message {
+            Message::Text(_) => session.handle_text(),
+            Message::Binary(bytes) => session.handle_binary(&bytes),
+            Message::Ping(_) | Message::Pong(_) => continue,
             Message::Close(_) => break,
+        };
+        let mut send_failed = false;
+        for frame in outcome.frames {
+            if ws.send(Message::Binary(frame.into())).await.is_err() {
+                send_failed = true;
+                break;
+            }
+        }
+        if send_failed {
+            break;
+        }
+        if let Some((code, reason)) = outcome.close {
+            let _ = ws
+                .send(Message::Close(Some(CloseFrame {
+                    code,
+                    reason: reason.into(),
+                })))
+                .await;
+            break;
         }
     }
-    let _ = ws.send(Message::Close(None)).await;
-}
-
-/// Browser tunnel socket: sends nothing on connect, then echoes via
-/// [`browser_tunnel_respond`] / [`respond_binary`] until either side
-/// ends. Upgrade success is the handler's job (`WebSocketUpgrade` in
-/// the route layer returns `101` before this runs).
-pub async fn browser_tunnel_ws(ws: WebSocket) {
-    serve(ws, browser_tunnel_respond).await;
 }
 
 /// Close code for every home-ended machine link: policy violation
@@ -490,8 +1144,18 @@ const LINK_FRAME_PIECE: usize = crate::machine_carrier::MAX_FRAMES_PIECE_LEN;
 const LINK_MAX_MESSAGE: usize = 160 * 1024 * 1024;
 
 /// Server-side machine `Link` session over one carrier message
-/// stream (upstream `Link.accept` + `Link.serve`, minus mux-4,
-/// resume and rekeying).
+/// stream (upstream `Link.accept` + `Link.serve`, minus mux-4).
+/// Rekeying is wired through the transport (see
+/// [`crate::machine_noise::Transport`]: each direction rekeys
+/// after its `REKEY_INTERVAL`-th message, welcome included), and
+/// resume is library-level (see [`MachineLinkResponder::resume_snapshot`]
+/// / [`MachineLinkResponder::resume`]): upstream `Link.resume`
+/// (`link.ts:400–430`) rebuilds ciphers from a key+nonce
+/// `Resumable` snapshot (`link.ts:77–88`), but snow 0.10.0 cannot
+/// export live transport keys, so this slice's snapshot carries
+/// machine/hello/worker key + nonces/counters and resume moves the
+/// live `Transport` (single-copy rule, as upstream's snapshot
+/// ownership rule `noise.ts:48–52`).
 ///
 /// Mirrored wire steps (`link.ts` `handshake`):
 /// 1. read message 1 (32 bytes, initiator ephemeral only,
@@ -515,7 +1179,8 @@ const LINK_MAX_MESSAGE: usize = 160 * 1024 * 1024;
 ///    driver): every further reassembled application payload that
 ///    is not a second hello is echoed back as one Frames message.
 ///
-/// Rekeying at 2^20 messages, cipher snapshot/resume, mux
+/// Rekeying at 2^20 messages per direction and snapshot/resume
+/// (library-level, live-transport) are wired here; mux
 /// (protocol 4) and the `Machines.connect` driver are not done
 /// here: protocol-4 hellos are accepted by the parser but this
 /// session then refuses, exactly as a bad frame would close.
@@ -531,13 +1196,65 @@ pub struct MachineLinkResponder {
     worker_key: Option<[u8; 32]>,
     hello: Option<LinkHello>,
     reassembly: Vec<u8>,
+    rekey_interval: u64,
+}
+
+/// Library-level resumable snapshot of an open protocol-3 link:
+/// the upstream `Link.Resumable` shape (`link.ts:77–88`) minus the
+/// transport keys snow cannot export (see
+/// [`crate::machine_noise::Transport::snapshot`]) and minus the
+/// protocol-4 `mux` state. Produced only at a Frames message
+/// boundary — upstream `persist` likewise reports `undefined`
+/// while a message is half across in either direction
+/// (`link.ts:98`, `open`'s `save` at `link.ts:292–308`), because
+/// resuming then would splice its pieces. The live `Transport`
+/// is moved into the resumed session (single live copy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkResumeSnapshot {
+    /// Machine the handshake proved.
+    pub machine: String,
+    /// Hello the driver is given (protocol 3 only here).
+    pub hello: LinkHello,
+    /// Worker Ed25519 public key the handshake proved.
+    pub worker_key: Option<[u8; 32]>,
+    /// Send nonce of the live transport at snapshot time.
+    pub send_nonce: u64,
+    /// Receive nonce of the live transport at snapshot time.
+    pub receive_nonce: u64,
+    /// Successful encrypts at snapshot time (== `send_nonce`).
+    pub sent_messages: u64,
+    /// Successful decrypts at snapshot time (== `receive_nonce`).
+    pub received_messages: u64,
+    /// Per-direction rekey interval the link was served with;
+    /// resume must use the same one (upstream `Link.resume`
+    /// requires `fixed.rekeyInterval` to match, `link.ts:398`).
+    pub rekey_interval: u64,
 }
 
 #[allow(dead_code)] // accessors are for tests / the future driver wiring
 impl MachineLinkResponder {
     /// Start a responder with a fresh per-connection X25519 static
-    /// keypair and the `opencode-link-v1` Noise prologue.
+    /// keypair and the `opencode-link-v1` Noise prologue,
+    /// rekeying each direction every
+    /// [`crate::machine_noise::REKEY_INTERVAL`] messages.
     pub fn new(config: MachineLinkConfig, now_ms: i64) -> Result<Self, MachineLinkRefused> {
+        Self::with_rekey_interval(config, now_ms, crate::machine_noise::REKEY_INTERVAL)
+    }
+
+    /// Start a responder with an explicit per-direction rekey
+    /// interval — upstream `Fixed.rekeyInterval` (`link.ts:140`),
+    /// unset by production callers; tests shorten it exactly as
+    /// upstream's rekey tests do. The worker side must use the
+    /// same interval or the directions desynchronise at the
+    /// threshold.
+    ///
+    /// # Errors
+    /// [`MachineLinkRefused`] for interval 0 or keygen/handshake
+    /// setup failure (the peer learns nothing either way).
+    pub fn with_rekey_interval(config: MachineLinkConfig, now_ms: i64, rekey_interval: u64) -> Result<Self, MachineLinkRefused> {
+        if rekey_interval == 0 {
+            return Err(MachineLinkRefused);
+        }
         let pair = crate::machine_noise::generate_key_pair().map_err(|_| MachineLinkRefused)?;
         let handshake = crate::machine_noise::Handshake::new_responder(&pair.private_key).map_err(|_| MachineLinkRefused)?;
         Ok(Self {
@@ -552,6 +1269,7 @@ impl MachineLinkResponder {
             worker_key: None,
             hello: None,
             reassembly: Vec::new(),
+            rekey_interval,
         })
     }
 
@@ -586,6 +1304,132 @@ impl MachineLinkResponder {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.phase == LINK_PHASE_CLOSED
+    }
+
+    /// The per-direction rekey interval this session serves with.
+    #[must_use]
+    pub fn rekey_interval(&self) -> u64 {
+        self.rekey_interval
+    }
+
+    /// Live transport nonces+counters, once the handshake split
+    /// (before hello too); `None` pre-split or after either
+    /// cipher failed. See [`crate::machine_noise::Transport::snapshot`].
+    #[must_use]
+    pub fn transport_snapshot(&self) -> Option<crate::machine_noise::TransportSnapshot> {
+        self.transport.as_ref().and_then(|transport| transport.snapshot().ok())
+    }
+
+    /// Capture the Frames demux buffer: the pieces of the
+    /// in-flight incoming application message reassembled so far
+    /// (empty at a message boundary). Pure/in-process: restoring
+    /// it (see [`MachineLinkResponder::restore_frames_reassembly`])
+    /// continues the same live transport mid-message. Note the
+    /// upstream divergence this is *not*: `Link.persist` reports
+    /// `undefined` while a message is half across, so an upstream
+    /// `Link.resume` never splices pieces (`link.ts:98`); that
+    /// boundary rule is [`MachineLinkResponder::resume_snapshot`]'s.
+    #[must_use]
+    pub fn frames_reassembly_snapshot(&self) -> Vec<u8> {
+        self.reassembly.clone()
+    }
+
+    /// Replace the Frames demux buffer with a captured one (see
+    /// [`MachineLinkResponder::frames_reassembly_snapshot`]).
+    /// Only valid once the transport exists (awaiting hello or
+    /// open); the buffer replaces, never appends.
+    ///
+    /// # Errors
+    /// [`MachineLinkRefused`] (and this session closes) outside
+    /// those phases or over the `MAX_MESSAGE` cap.
+    pub fn restore_frames_reassembly(&mut self, buffered: Vec<u8>) -> Result<(), MachineLinkRefused> {
+        if self.phase != LINK_PHASE_AWAIT_HELLO && self.phase != LINK_PHASE_OPEN {
+            return self.refuse();
+        }
+        if buffered.len() > LINK_MAX_MESSAGE {
+            return self.refuse();
+        }
+        self.reassembly = buffered;
+        Ok(())
+    }
+
+    /// Upstream-shaped resumable snapshot (`Link.Resumable`,
+    /// `link.ts:77–88`) at a Frames message boundary: `Some` only
+    /// when open past hello, no message half across in the
+    /// receive direction (this slice encrypts whole messages
+    /// synchronously, so no send half exists), and neither cipher
+    /// failed — the same conditions under which upstream `save`
+    /// persists instead of clearing (`link.ts:292–308`). Keys are
+    /// not carried (snow blocker); resume with the live transport
+    /// via [`MachineLinkResponder::resume`].
+    #[must_use]
+    pub fn resume_snapshot(&self) -> Option<LinkResumeSnapshot> {
+        if self.phase != LINK_PHASE_OPEN || !self.reassembly.is_empty() {
+            return None;
+        }
+        let machine = self.machine.clone()?;
+        let hello = self.hello.clone()?;
+        let snap = self.transport_snapshot()?;
+        Some(LinkResumeSnapshot {
+            machine,
+            hello,
+            worker_key: self.worker_key,
+            send_nonce: snap.send_nonce,
+            receive_nonce: snap.receive_nonce,
+            sent_messages: snap.sent_messages,
+            received_messages: snap.received_messages,
+            rekey_interval: snap.rekey_interval,
+        })
+    }
+
+    /// Carry on an open link from a [`LinkResumeSnapshot`] over
+    /// its live transport: no handshake, no hello (upstream
+    /// `Link.resume`, `link.ts:400–430`). The caller must have
+    /// stopped the copy the snapshot was taken from — one live
+    /// copy of each nonce. The snapshot's interval, nonces and
+    /// counters must match the transport's exactly (upstream
+    /// derives its rekey counters from `nonce % interval` at this
+    /// point, `link.ts:411–414`; here the counters travel with
+    /// the moved transport and are checked against the snapshot).
+    ///
+    /// # Errors
+    /// [`MachineLinkRefused`] on any mismatch, a failed cipher,
+    /// or a protocol-4 snapshot (mux state is not carried here,
+    /// mirroring upstream refusing resume without it,
+    /// `link.ts:415`).
+    pub fn resume(
+        config: MachineLinkConfig,
+        snapshot: LinkResumeSnapshot,
+        transport: crate::machine_noise::Transport,
+    ) -> Result<Self, MachineLinkRefused> {
+        if snapshot.hello.protocol != 3 {
+            return Err(MachineLinkRefused);
+        }
+        let live = transport.snapshot().map_err(|_| MachineLinkRefused)?;
+        if live.rekey_interval != snapshot.rekey_interval
+            || live.send_nonce != snapshot.send_nonce
+            || live.receive_nonce != snapshot.receive_nonce
+            || live.sent_messages != snapshot.sent_messages
+            || live.received_messages != snapshot.received_messages
+        {
+            return Err(MachineLinkRefused);
+        }
+        Ok(Self {
+            config,
+            now_ms: 0,
+            handshake: None,
+            // Post-hello these handshake fields are inert; the
+            // session is already open past them.
+            local_static_public: [0u8; 32],
+            h2: [0u8; 32],
+            phase: LINK_PHASE_OPEN,
+            transport: Some(transport),
+            machine: Some(snapshot.machine),
+            worker_key: snapshot.worker_key,
+            hello: Some(snapshot.hello),
+            reassembly: Vec::new(),
+            rekey_interval: snapshot.rekey_interval,
+        })
     }
 
     fn refuse<T>(&mut self) -> Result<T, MachineLinkRefused> {
@@ -703,7 +1547,7 @@ impl MachineLinkResponder {
             self.handshake = Some(handshake);
             return self.refuse();
         };
-        let mut transport = match handshake.into_transport() {
+        let mut transport = match handshake.into_transport_with_rekey_interval(self.rekey_interval) {
             Ok(transport) => transport,
             Err(_) => return self.refuse(),
         };
@@ -1043,17 +1887,443 @@ mod tests {
 
     #[test]
     fn browser_tunnel_gate_refusal_matrix() {
-        use BrowserTunnelGate::{Forbidden, Unauthorized};
+        use BrowserTunnelGate::{Forbidden, Unauthorized, Upgrade};
         // No ticket, no credentials: 401 (auth-middleware shape).
-        assert_eq!(browser_tunnel_gate(None, false), Unauthorized);
-        assert_eq!(browser_tunnel_gate(Some(""), false), Unauthorized);
-        assert_eq!(browser_tunnel_gate(Some("   "), false), Unauthorized);
+        assert_eq!(browser_tunnel_gate(None, false, false), Unauthorized);
+        assert_eq!(browser_tunnel_gate(Some(""), false, false), Unauthorized);
+        assert_eq!(browser_tunnel_gate(Some("   "), false, false), Unauthorized);
         // No ticket, credentialed caller: upstream handler 403.
-        assert_eq!(browser_tunnel_gate(None, true), Forbidden);
-        assert_eq!(browser_tunnel_gate(Some(""), true), Forbidden);
-        // Any presented ticket: no issuer exists, upstream consume-miss 403.
-        assert_eq!(browser_tunnel_gate(Some("fake-ticket"), false), Forbidden);
-        assert_eq!(browser_tunnel_gate(Some("fake-ticket"), true), Forbidden);
+        assert_eq!(browser_tunnel_gate(None, true, false), Forbidden);
+        assert_eq!(browser_tunnel_gate(Some(""), true, false), Forbidden);
+        // Presented but not consumed (unknown/expired/reused/
+        // mismatched/never-minted): upstream consume-miss 403.
+        assert_eq!(browser_tunnel_gate(Some("fake-ticket"), false, false), Forbidden);
+        assert_eq!(browser_tunnel_gate(Some("fake-ticket"), true, false), Forbidden);
+        // Presented and consumed by the gateway: upgrade proceeds.
+        assert_eq!(browser_tunnel_gate(Some("minted-ticket"), false, true), Upgrade);
+        assert_eq!(browser_tunnel_gate(Some("minted-ticket"), true, true), Upgrade);
+    }
+
+    fn bound_ticket_binding() -> BrowserTicketBinding {
+        BrowserTicketBinding {
+            session_id: Some("ses_1".to_owned()),
+            connection_id: Some("conn_1".to_owned()),
+            location_directory: Some("/tmp/browser-tunnel-test".to_owned()),
+            generation: 7,
+            protocol: Some(BROWSER_TUNNEL_PROTOCOL_VERSION),
+        }
+    }
+
+    fn matching_consume<'a>() -> BrowserTicketConsume<'a> {
+        BrowserTicketConsume {
+            session_id: Some("ses_1"),
+            connection_id: Some("conn_1"),
+            location_directory: Some("/tmp/browser-tunnel-test"),
+            protocol: Some(BROWSER_TUNNEL_PROTOCOL_VERSION),
+        }
+    }
+
+    #[test]
+    fn browser_ticket_store_single_use_and_mismatch_keeps() {
+        let store = BrowserTicketStore::new();
+        let binding = bound_ticket_binding();
+        let t0 = Instant::now();
+        let ticket = store.mint_at(binding.clone(), t0).expect("mint below cap");
+        // 32 random bytes, unpadded base64url (upstream shape).
+        assert_eq!(ticket.len(), 43, "32-byte base64url ticket: {ticket}");
+        assert_eq!(store.len(), 1);
+
+        // Binding mismatch (wrong session): rejected, NOT burned
+        // (upstream full-match-or-keep, core:111-118).
+        let wrong = BrowserTicketConsume {
+            session_id: Some("ses_other"),
+            ..matching_consume()
+        };
+        assert_eq!(store.consume_at(&ticket, &wrong, t0), None);
+        assert_eq!(store.len(), 1, "mismatched attempt must not burn the ticket");
+        // Missing a bound field also mismatches.
+        let missing = BrowserTicketConsume {
+            session_id: None,
+            ..matching_consume()
+        };
+        assert_eq!(store.consume_at(&ticket, &missing, t0), None);
+        assert_eq!(store.len(), 1);
+        // Wrong protocol mismatches too.
+        let wrong_protocol = BrowserTicketConsume {
+            protocol: Some(2),
+            ..matching_consume()
+        };
+        assert_eq!(store.consume_at(&ticket, &wrong_protocol, t0), None);
+
+        // Full match: consumed once, returns the binding.
+        assert_eq!(store.consume_at(&ticket, &matching_consume(), t0), Some(binding));
+        assert!(store.is_empty(), "successful consume removes the ticket");
+        // Replay and unknown tickets miss.
+        assert_eq!(store.consume_at(&ticket, &matching_consume(), t0), None);
+        assert_eq!(store.consume_at("never-minted", &matching_consume(), t0), None);
+
+        // Unbound binding accepts any presentation (slice rule for
+        // minimally minted tickets; plugin RPC always binds fully).
+        let loose = store.mint_at(BrowserTicketBinding::default(), t0).expect("mint loose ticket");
+        assert_eq!(
+            store.consume_at(&loose, &matching_consume(), t0),
+            Some(BrowserTicketBinding::default())
+        );
+
+        // The process-wide mint/consume pair round-trips.
+        let process_ticket = mint_browser_ticket(bound_ticket_binding()).expect("process mint");
+        assert_eq!(
+            browser_ticket_store().consume(&process_ticket, &matching_consume()),
+            Some(bound_ticket_binding())
+        );
+        assert_eq!(browser_ticket_store().consume(&process_ticket, &matching_consume()), None);
+    }
+
+    #[test]
+    fn browser_ticket_store_expiry_injected_clock() {
+        // Upstream TTL is 30s (core DEFAULT_TTL, :14): valid at
+        // +29s, expired at exactly +30s (`expiresAt <= now`, :106).
+        assert_eq!(BROWSER_TUNNEL_TICKET_TTL_SECS, 30);
+        let store = BrowserTicketStore::new();
+        let t0 = Instant::now();
+        let fresh = store.mint_at(bound_ticket_binding(), t0).expect("mint fresh");
+        let stale = store.mint_at(bound_ticket_binding(), t0).expect("mint stale");
+        assert_eq!(
+            store.consume_at(&fresh, &matching_consume(), t0 + Duration::from_secs(29)),
+            Some(bound_ticket_binding()),
+            "ticket still valid just inside the TTL"
+        );
+        assert_eq!(
+            store.consume_at(&stale, &matching_consume(), t0 + BROWSER_TUNNEL_TICKET_TTL),
+            None,
+            "ticket expired at the TTL boundary misses"
+        );
+        assert!(store.is_empty(), "expired ticket is removed on the consume attempt");
+    }
+
+    #[test]
+    fn browser_ticket_store_revoke_attachment_and_cap() {
+        let store = BrowserTicketStore::new();
+        let t0 = Instant::now();
+        let revoked_a = store.mint_at(bound_ticket_binding(), t0).expect("mint a");
+        let revoked_b = store.mint_at(bound_ticket_binding(), t0).expect("mint b");
+        let mut other_binding = bound_ticket_binding();
+        other_binding.connection_id = Some("conn_2".to_owned());
+        let survivor = store.mint_at(other_binding.clone(), t0).expect("mint survivor");
+        store.revoke_attachment("ses_1", "conn_1", 7);
+        assert_eq!(store.consume_at(&revoked_a, &matching_consume(), t0), None);
+        assert_eq!(store.consume_at(&revoked_b, &matching_consume(), t0), None);
+        let survivor_consume = BrowserTicketConsume {
+            connection_id: Some("conn_2"),
+            ..matching_consume()
+        };
+        assert_eq!(store.consume_at(&survivor, &survivor_consume, t0), Some(other_binding));
+
+        // Pending cap mirrors MAX_PENDING_TICKETS (core:15,85-87);
+        // a mint after expiry sweeps instead of refusing.
+        let capped = BrowserTicketStore::new();
+        for _ in 0..MAX_PENDING_BROWSER_TICKETS {
+            assert!(capped.mint_at(BrowserTicketBinding::default(), t0).is_some());
+        }
+        assert_eq!(capped.mint_at(BrowserTicketBinding::default(), t0), None, "mint at cap fails");
+        assert!(
+            capped
+                .mint_at(
+                    BrowserTicketBinding::default(),
+                    t0 + BROWSER_TUNNEL_TICKET_TTL + Duration::from_secs(1)
+                )
+                .is_some(),
+            "expired tickets sweep on the next mint"
+        );
+    }
+
+    // ---- StreamMux echo session (frame-level duplex) ----
+
+    fn mux_replies(outcome: &StreamMuxOutcome) -> Vec<crate::tunnel_mux::Frame> {
+        outcome
+            .frames
+            .iter()
+            .map(|bytes| crate::tunnel_mux::decode_frame(bytes).expect("session emits valid frames"))
+            .collect()
+    }
+
+    fn mux_feed(session: &mut StreamMuxEchoSession, frame: &crate::tunnel_mux::Frame) -> StreamMuxOutcome {
+        let bytes = crate::tunnel_mux::encode_frame(frame).expect("test frame encodes");
+        session.handle_binary(&bytes)
+    }
+
+    fn mux_open(stream_id: u32, initial_window: u32) -> crate::tunnel_mux::Frame {
+        crate::tunnel_mux::Frame::Open {
+            stream_id,
+            host: "127.0.0.1".to_owned(),
+            port: 41_234,
+            initial_window,
+        }
+    }
+
+    #[test]
+    fn stream_mux_echo_open_data_ping_fin() {
+        use crate::tunnel_mux::{DEFAULT_STREAM_WINDOW_BYTES, Frame};
+        let mut session = StreamMuxEchoSession::new();
+
+        // OPEN -> OPENED advertising the local receive window
+        // (upstream `:470-474`; host/port not connected in this
+        // slice — the stream is a local echo loopback).
+        let outcome = mux_feed(&mut session, &mux_open(1, 4096));
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![Frame::Opened {
+                stream_id: 1,
+                initial_window: DEFAULT_STREAM_WINDOW_BYTES,
+            }]
+        );
+        assert_eq!(outcome.close, None);
+        assert_eq!(session.active_streams(), 1);
+
+        // DATA [120] echoes verbatim (browser-tunnel.test.ts shape);
+        // below the credit batch, so no WINDOW_UPDATE yet.
+        let outcome = mux_feed(
+            &mut session,
+            &Frame::Data {
+                stream_id: 1,
+                data: vec![120],
+            },
+        );
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![Frame::Data {
+                stream_id: 1,
+                data: vec![120],
+            }]
+        );
+
+        // PING -> PONG with the same token; PONG is ignored.
+        let outcome = mux_feed(
+            &mut session,
+            &Frame::Ping {
+                token: [1, 2, 3, 4, 5, 6, 7, 8],
+            },
+        );
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![Frame::Pong {
+                token: [1, 2, 3, 4, 5, 6, 7, 8]
+            }]
+        );
+        let outcome = mux_feed(
+            &mut session,
+            &Frame::Pong {
+                token: [1, 2, 3, 4, 5, 6, 7, 8],
+            },
+        );
+        assert!(outcome.frames.is_empty() && outcome.close.is_none());
+
+        // FIN -> our FIN once the (empty) echo queue drains; both
+        // FINs finish and remove the stream, so the id reopens.
+        let outcome = mux_feed(&mut session, &Frame::Fin { stream_id: 1 });
+        assert_eq!(mux_replies(&outcome), vec![Frame::Fin { stream_id: 1 }]);
+        assert_eq!(session.active_streams(), 0);
+        let outcome = mux_feed(&mut session, &mux_open(1, 4096));
+        assert_eq!(mux_replies(&outcome).len(), 1, "streamID reusable after FIN finish");
+    }
+
+    #[test]
+    fn stream_mux_echo_window_queueing_and_credit() {
+        use crate::tunnel_mux::Frame;
+        // Peer send window bounds the echo: 5000 inbound bytes with
+        // a 4096 initial window echo 4096 now, the rest after a
+        // WINDOW_UPDATE grant (queued under the window, :425-443).
+        let mut session = StreamMuxEchoSession::new();
+        mux_feed(&mut session, &mux_open(1, 4096));
+        let outcome = mux_feed(
+            &mut session,
+            &Frame::Data {
+                stream_id: 1,
+                data: vec![0xAB; 5000],
+            },
+        );
+        let replies = mux_replies(&outcome);
+        assert_eq!(replies.len(), 1, "only the credited prefix echoes immediately: {replies:?}");
+        assert!(matches!(&replies[0], Frame::Data { data, .. } if data.len() == 4096));
+        let outcome = mux_feed(&mut session, &Frame::WindowUpdate { stream_id: 1, delta: 1024 });
+        let replies = mux_replies(&outcome);
+        assert_eq!(replies.len(), 1, "remainder flushes on credit: {replies:?}");
+        assert!(matches!(&replies[0], Frame::Data { data, .. } if data.len() == 904));
+
+        // Receive credit: with a 4096 window the batch is 1024, so
+        // a 3000-byte DATA (within both windows) echoes and repays
+        // a WINDOW_UPDATE of the full consumed delta (:563-569).
+        let mut small = StreamMuxEchoSession::with_demux(crate::tunnel_mux::Demux::with_limits(4096, 128));
+        let outcome = mux_feed(&mut small, &mux_open(1, 4096));
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![Frame::Opened {
+                stream_id: 1,
+                initial_window: 4096,
+            }]
+        );
+        let outcome = mux_feed(
+            &mut small,
+            &Frame::Data {
+                stream_id: 1,
+                data: vec![7; 3000],
+            },
+        );
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![
+                Frame::Data {
+                    stream_id: 1,
+                    data: vec![7; 3000],
+                },
+                Frame::WindowUpdate { stream_id: 1, delta: 3000 },
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_mux_echo_reset_and_protocol_failures() {
+        use crate::tunnel_mux::{Frame, ResetCode};
+
+        // RESET drops the stream silently; later DATA on the dead
+        // id is silently ignored (upstream `:532,601-605`); the id
+        // can reopen.
+        let mut session = StreamMuxEchoSession::new();
+        mux_feed(&mut session, &mux_open(1, 4096));
+        let outcome = mux_feed(
+            &mut session,
+            &Frame::Reset {
+                stream_id: 1,
+                code: ResetCode::Cancelled,
+                reason: "client done".to_owned(),
+            },
+        );
+        assert!(outcome.frames.is_empty() && outcome.close.is_none());
+        assert_eq!(session.active_streams(), 0);
+        let outcome = mux_feed(
+            &mut session,
+            &Frame::Data {
+                stream_id: 1,
+                data: vec![1],
+            },
+        );
+        assert!(outcome.frames.is_empty(), "DATA on unknown stream is silent");
+        assert_eq!(mux_replies(&mux_feed(&mut session, &mux_open(1, 4096))).len(), 1);
+
+        // DATA after inbound FIN (echo still queued behind a tiny
+        // send window): RESET PROTOCOL_ERROR, stream dropped.
+        let mut fin_session = StreamMuxEchoSession::new();
+        mux_feed(&mut fin_session, &mux_open(1, 4096));
+        mux_feed(
+            &mut fin_session,
+            &Frame::Data {
+                stream_id: 1,
+                data: vec![0xCD; 5000],
+            },
+        );
+        let outcome = mux_feed(&mut fin_session, &Frame::Fin { stream_id: 1 });
+        assert!(
+            outcome.frames.is_empty(),
+            "FIN waits behind queued echo: {:?}",
+            mux_replies(&outcome)
+        );
+        let outcome = mux_feed(
+            &mut fin_session,
+            &Frame::Data {
+                stream_id: 1,
+                data: vec![9],
+            },
+        );
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![Frame::Reset {
+                stream_id: 1,
+                code: ResetCode::ProtocolError,
+                reason: "DATA on non-writable stream.".to_owned(),
+            }]
+        );
+        assert_eq!(fin_session.active_streams(), 0);
+
+        // Duplicate OPEN: GOAWAY(PROTOCOL_ERROR) + close 1002
+        // (upstream protocolFail `:363-371`); session stays closed.
+        let outcome = mux_feed(&mut session, &mux_open(1, 4096));
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![Frame::GoAway {
+                code: ResetCode::ProtocolError,
+                reason: "Duplicate streamID 1.".to_owned(),
+            }]
+        );
+        assert_eq!(outcome.close, Some((1002, "Duplicate streamID 1.".to_owned())));
+        assert!(session.is_closed());
+        assert!(mux_feed(&mut session, &mux_open(2, 4096)).frames.is_empty());
+
+        // Client-sent OPENED: GOAWAY + 1002 (`:645-647`).
+        let mut opened_session = StreamMuxEchoSession::new();
+        let outcome = mux_feed(
+            &mut opened_session,
+            &Frame::Opened {
+                stream_id: 1,
+                initial_window: 4096,
+            },
+        );
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![Frame::GoAway {
+                code: ResetCode::ProtocolError,
+                reason: "Client may not send OPENED frames.".to_owned(),
+            }]
+        );
+        assert_eq!(outcome.close.as_ref().map(|(code, _)| *code), Some(1002));
+
+        // Text frame: GOAWAY + 1002 (`:610-612`).
+        let mut text_session = StreamMuxEchoSession::new();
+        let outcome = text_session.handle_text();
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![Frame::GoAway {
+                code: ResetCode::ProtocolError,
+                reason: "Text WebSocket frames are not permitted on browser stream tunnel.".to_owned(),
+            }]
+        );
+        assert_eq!(outcome.close.as_ref().map(|(code, _)| *code), Some(1002));
+
+        // Undecodable binary: GOAWAY(PROTOCOL_ERROR, wire message)
+        // + 1002 (`:614-619`).
+        let mut junk_session = StreamMuxEchoSession::new();
+        let outcome = junk_session.handle_binary(&[0xEE, 0x01]);
+        let replies = mux_replies(&outcome);
+        assert!(
+            matches!(&replies[..], [Frame::GoAway { code: ResetCode::ProtocolError, reason }] if reason.starts_with("Frame too short")),
+            "decode failure GOAWAYs with the wire error: {replies:?}"
+        );
+        assert_eq!(outcome.close.as_ref().map(|(code, _)| *code), Some(1002));
+
+        // Peer GOAWAY: close 1000 with its reason, no reply frames.
+        let mut goaway_session = StreamMuxEchoSession::new();
+        let outcome = mux_feed(
+            &mut goaway_session,
+            &Frame::GoAway {
+                code: ResetCode::AttachmentClosed,
+                reason: "replaced".to_owned(),
+            },
+        );
+        assert!(outcome.frames.is_empty());
+        assert_eq!(outcome.close, Some((1000, "replaced".to_owned())));
+
+        // Stream cap: RESET LIMIT_EXCEEDED, no GOAWAY (`:374-382`).
+        let mut capped = StreamMuxEchoSession::with_demux(crate::tunnel_mux::Demux::with_limits(4096, 1));
+        mux_feed(&mut capped, &mux_open(1, 4096));
+        let outcome = mux_feed(&mut capped, &mux_open(2, 4096));
+        assert_eq!(
+            mux_replies(&outcome),
+            vec![Frame::Reset {
+                stream_id: 2,
+                code: ResetCode::LimitExceeded,
+                reason: "Browser attachment stream limit exceeded.".to_owned(),
+            }]
+        );
+        assert_eq!(outcome.close, None);
     }
 
     // ---- machine link (Noise XX responder) duplex tests ----
@@ -1149,8 +2419,25 @@ mod tests {
     }
 
     fn link_admitted(config: MachineLinkConfig, flag_secret: Option<[u8; 32]>) -> (MachineLinkResponder, Transport) {
+        link_admitted_with_interval(config, flag_secret, crate::machine_noise::REKEY_INTERVAL)
+    }
+
+    fn link_admitted_with_interval(
+        config: MachineLinkConfig,
+        flag_secret: Option<[u8; 32]>,
+        rekey_interval: u64,
+    ) -> (MachineLinkResponder, Transport) {
+        link_admitted_with_intervals(config, flag_secret, rekey_interval, rekey_interval)
+    }
+
+    fn link_admitted_with_intervals(
+        config: MachineLinkConfig,
+        flag_secret: Option<[u8; 32]>,
+        responder_interval: u64,
+        worker_interval: u64,
+    ) -> (MachineLinkResponder, Transport) {
         let home_pub = config.home_public_key();
-        let mut responder = MachineLinkResponder::new(config, LINK_TEST_NOW).unwrap();
+        let mut responder = MachineLinkResponder::with_rekey_interval(config, LINK_TEST_NOW, responder_interval).unwrap();
         let worker_static = crate::machine_noise::generate_key_pair().unwrap();
         let identity = Identity::from_seed_array([7u8; 32]);
         let mut initiator = link_start(&mut responder, &worker_static, home_pub);
@@ -1161,7 +2448,7 @@ mod tests {
         let reply = link_finish(&mut responder, &mut initiator, &identity, &worker_static, flag, secret, false).unwrap();
         assert!(!reply.close_after);
         assert_eq!(reply.send.len(), 1, "welcome is the first transport message");
-        let mut transport = initiator.into_transport().unwrap();
+        let mut transport = initiator.into_transport_with_rekey_interval(worker_interval).unwrap();
         let welcome = transport.decrypt(&reply.send[0]).unwrap();
         assert_eq!(welcome, b"ws1", "welcome carries the admitted machine name");
         assert_eq!(responder.machine(), Some("ws1"));
@@ -1317,5 +2604,152 @@ mod tests {
         assert_eq!(link_welcome_name("ws1"), "ws1");
         assert_eq!(link_welcome_name("Bad Name!"), "bad-name-");
         assert_eq!(link_welcome_name("9lives"), "w-9lives");
+    }
+
+    #[test]
+    fn link_rekey_at_small_interval_echoes_across_thresholds() {
+        // Interval 2 both sides. Counting (welcome included):
+        // responder sent — welcome(1), echo1(2: rekey), echo2(3),
+        // echo3(4: rekey), echo4(5); worker mirrors on decrypt.
+        let (mut responder, mut transport) = link_admitted_with_interval(link_test_config(), Some([42u8; 32]), 2);
+        assert_eq!(responder.rekey_interval(), 2);
+        let snap = responder.transport_snapshot().unwrap();
+        assert_eq!((snap.sent_messages, snap.received_messages), (1, 0), "only the welcome sent");
+        assert_eq!(transport.received_messages(), 1, "worker counted the welcome");
+
+        let sealed = frames_encrypt(&mut transport, &link_hello_json(3));
+        responder.handle_carrier_message(&sealed).unwrap();
+        assert!(responder.is_open());
+        assert_eq!(responder.resume_snapshot().unwrap().sent_messages, 1);
+
+        for round in 0..4 {
+            let ping = format!(r#"{{"type":"ping","round":{round}}}"#);
+            let sealed = frames_encrypt(&mut transport, ping.as_bytes());
+            let reply = responder.handle_carrier_message(&sealed).unwrap();
+            assert_eq!(reply.send.len(), 1, "echo {round}");
+            assert_eq!(
+                frames_decrypt(&mut transport, &reply.send[0]),
+                ping.as_bytes(),
+                "echo {round} across rekey"
+            );
+        }
+        let snap = responder.transport_snapshot().unwrap();
+        assert_eq!((snap.sent_messages, snap.received_messages), (5, 5));
+        assert_eq!((transport.sent_messages(), transport.received_messages()), (5, 5));
+    }
+
+    #[test]
+    fn link_rekey_interval_mismatch_desyncs_at_threshold() {
+        // Responder rekeys at 2, worker at 3. Counting:
+        // welcome resp-sent1/worker-recv1; hello worker-sent1/
+        // resp-recv1; echo1 request worker-sent2/resp-recv2
+        // (responder rekeys its RECEIVE side), echo1 resp-sent2
+        // (rekeys SEND) still reads fine at the worker (recv2,
+        // message rode the old key). Echo2 request is worker-
+        // sent3 under the old key: responder's rekeyed receive
+        // cipher rejects it.
+        let (mut responder, mut transport) = link_admitted_with_intervals(link_test_config(), Some([42u8; 32]), 2, 3);
+        let sealed = frames_encrypt(&mut transport, &link_hello_json(3));
+        responder.handle_carrier_message(&sealed).unwrap();
+        let sealed = frames_encrypt(&mut transport, br#"{"type":"ping"}"#);
+        let reply = responder.handle_carrier_message(&sealed).unwrap();
+        assert_eq!(
+            frames_decrypt(&mut transport, &reply.send[0]),
+            br#"{"type":"ping"}"#,
+            "echo1 precedes worker rekey"
+        );
+        let sealed = frames_encrypt(&mut transport, br#"{"type":"ping"}"#);
+        assert_eq!(
+            responder.handle_carrier_message(&sealed),
+            Err(MachineLinkRefused),
+            "echo2 request under the old key"
+        );
+        assert!(responder.is_closed());
+        assert!(responder.transport_snapshot().is_none(), "failed cipher: no snapshot");
+    }
+
+    #[test]
+    fn link_frames_resume_mid_message_restores_reassembly() {
+        let (mut responder, mut transport) = link_admitted(link_test_config(), Some([42u8; 32]));
+        let sealed = frames_encrypt(&mut transport, &link_hello_json(3));
+        responder.handle_carrier_message(&sealed).unwrap();
+        assert!(responder.is_open());
+        assert!(responder.frames_reassembly_snapshot().is_empty());
+
+        // First piece of a two-piece message: tag 1 (MORE) with a
+        // full PIECE payload, as `Frames.write` emits.
+        let mut first = vec![1u8];
+        first.extend_from_slice(&vec![b'A'; LINK_FRAME_PIECE]);
+        let sealed = transport.encrypt(&first).unwrap();
+        let reply = responder.handle_carrier_message(&sealed).unwrap();
+        assert!(reply.send.is_empty(), "mid-message piece gets no reply");
+        assert_eq!(responder.frames_reassembly_snapshot().len(), LINK_FRAME_PIECE);
+        assert!(responder.resume_snapshot().is_none(), "upstream persist clears mid-message");
+
+        // Capture, drop, restore the demux buffer, then finish.
+        let captured = responder.frames_reassembly_snapshot();
+        responder.restore_frames_reassembly(Vec::new()).unwrap();
+        assert!(responder.frames_reassembly_snapshot().is_empty());
+        responder.restore_frames_reassembly(captured).unwrap();
+
+        let mut last = vec![0u8];
+        last.extend_from_slice(b"end");
+        let sealed = transport.encrypt(&last).unwrap();
+        let reply = responder.handle_carrier_message(&sealed).unwrap();
+        assert!(responder.frames_reassembly_snapshot().is_empty());
+        assert!(responder.resume_snapshot().is_some(), "boundary again after the final piece");
+        // Echo of PIECE+3 bytes splits MORE+FINAL; reassemble.
+        assert_eq!(reply.send.len(), 2);
+        let mut echoed = Vec::new();
+        for carrier in &reply.send {
+            let frame = transport.decrypt(carrier).unwrap();
+            echoed.extend_from_slice(&frame[1..]);
+        }
+        assert_eq!(echoed.len(), LINK_FRAME_PIECE + 3);
+        assert!(echoed[..LINK_FRAME_PIECE].iter().all(|b| *b == b'A'));
+        assert_eq!(&echoed[LINK_FRAME_PIECE..], b"end");
+    }
+
+    #[test]
+    fn link_resume_snapshot_boundary_and_live_transport_resume() {
+        let (mut responder, mut transport) = link_admitted(link_test_config(), Some([42u8; 32]));
+        assert!(responder.resume_snapshot().is_none(), "no hello yet: nothing resumable");
+        let sealed = frames_encrypt(&mut transport, &link_hello_json(3));
+        responder.handle_carrier_message(&sealed).unwrap();
+        let sealed = frames_encrypt(&mut transport, br#"{"type":"ping"}"#);
+        let reply = responder.handle_carrier_message(&sealed).unwrap();
+        assert_eq!(frames_decrypt(&mut transport, &reply.send[0]), br#"{"type":"ping"}"#);
+
+        let snapshot = responder.resume_snapshot().expect("at a boundary, past hello");
+        assert_eq!(snapshot.machine, "ws1");
+        assert_eq!(snapshot.hello.protocol, 3);
+        assert_eq!(snapshot.worker_key, Some(Identity::from_seed_array([7u8; 32]).public_key()));
+        // welcome + echo sent; hello + ping received.
+        assert_eq!((snapshot.sent_messages, snapshot.received_messages), (2, 2));
+        assert_eq!((snapshot.send_nonce, snapshot.receive_nonce), (2, 2));
+
+        // The live transport moved into resume matches the snapshot.
+        let live = responder.transport.take().expect("transport");
+        let mut resumed = MachineLinkResponder::resume(link_test_config(), snapshot, live).unwrap();
+        assert!(resumed.is_open());
+        assert_eq!(resumed.machine(), Some("ws1"));
+        assert_eq!(resumed.hello().map(|h| h.protocol), Some(3));
+        let sealed = frames_encrypt(&mut transport, br#"{"type":"ping2"}"#);
+        let reply = resumed.handle_carrier_message(&sealed).unwrap();
+        assert_eq!(frames_decrypt(&mut transport, &reply.send[0]), br#"{"type":"ping2"}"#);
+        let after = resumed.resume_snapshot().unwrap();
+        assert_eq!((after.sent_messages, after.received_messages), (3, 3));
+
+        // Tamper check on a fresh admitted pair.
+        let (mut responder2, mut transport2) = link_admitted(link_test_config(), Some([42u8; 32]));
+        let sealed = frames_encrypt(&mut transport2, &link_hello_json(3));
+        responder2.handle_carrier_message(&sealed).unwrap();
+        let mut bad = responder2.resume_snapshot().unwrap();
+        bad.rekey_interval = 7;
+        let live2 = responder2.transport.take().expect("transport");
+        assert_eq!(
+            MachineLinkResponder::resume(link_test_config(), bad, live2).map(|_| ()),
+            Err(MachineLinkRefused)
+        );
     }
 }

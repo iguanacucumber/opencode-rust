@@ -2494,3 +2494,275 @@ fn client_mcp_attach_only_tool_surfaces_in_prompt_loop_and_relays_call() {
     );
     assert_contains(frame, "\"text\":\"hello\"", "relay frame carries model arguments");
 }
+
+// ---- Round33-6: pairing browser-redeem wire legs (docs/r32-process.md §7.3 partial) ----
+//
+// Black-box port of the r20 curl probe (not in suite) against a
+// password-configured spawned binary. `src/pairing.rs` unit tests pin
+// the 302 shape, `serializeCookie` attribute order and failure
+// messages in-process; this test pins the same legs on the wire:
+// pair-create under Basic, browser redeem (302 + exact Set-Cookie),
+// cookie auth incl. Origin/tamper rejection, single-use reuse, API
+// redeem (token then works as the Basic password), and the unknown
+// code browser/API split.
+
+/// Std-only standard-alphabet base64 (padded), for minting a Basic
+/// header carrying a redeemed API token (no literal to hardcode).
+fn pairing_b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let mut n = 0u32;
+        for (i, b) in chunk.iter().enumerate() {
+            n |= (*b as u32) << (16 - 8 * i);
+        }
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn pairing_basic_auth_header(password: &str) -> String {
+    format!(
+        "Authorization: Basic {}",
+        pairing_b64_encode(format!("opencode:{password}").as_bytes())
+    )
+}
+
+/// Header-aware raw request returning `(status, headers, body)`.
+/// `try_http_request_with_header` hardcodes `Accept: application/json`
+/// and discards response headers, so it cannot drive the browser
+/// (`Accept: text/html`) leg or assert `Location`/`Set-Cookie`/
+/// `Content-Type`; this variant takes the Accept value explicitly
+/// (single header, as a browser sends) plus extra header lines.
+fn try_pairing_http_request(
+    method: &str,
+    port: u16,
+    path: &str,
+    body: Option<&str>,
+    accept: &str,
+    extra_headers: &[&str],
+) -> std::io::Result<(u16, String, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let payload = body.unwrap_or("");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nAccept: {accept}\r\nConnection: close\r\n");
+    if body.is_some() {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    for header in extra_headers {
+        request.push_str(header);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+    stream.write_all(request.as_bytes())?;
+    let raw = read_response(&mut stream)?;
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed HTTP response (no header terminator or status)",
+        )
+    };
+    let (header_end, sep_len) = find_header_end(&raw).ok_or_else(invalid)?;
+    let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let status: u16 = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|token| token.parse().ok())
+        .ok_or_else(invalid)?;
+    let resp_body = &raw[header_end + sep_len..];
+    let decoded: Vec<u8> = if is_chunked(&headers) {
+        decode_chunked(resp_body).unwrap_or_else(|| resp_body.to_vec())
+    } else if let Some(len) = content_length(&headers) {
+        resp_body[..resp_body.len().min(len)].to_vec()
+    } else {
+        resp_body.to_vec()
+    };
+    Ok((status, headers, String::from_utf8_lossy(&decoded).into_owned()))
+}
+
+fn pairing_http_request(
+    method: &str,
+    port: u16,
+    path: &str,
+    body: Option<&str>,
+    accept: &str,
+    extra_headers: &[&str],
+) -> (u16, String, String) {
+    try_pairing_http_request(method, port, path, body, accept, extra_headers).unwrap_or_else(|err| panic!("{method} {path} failed: {err}"))
+}
+
+/// Round33-6 browser-redeem wire flow (r20 curl probe, now in suite):
+/// legs 1-5 in the section header above, against a server spawned
+/// with password `secret` (`spawn_with_password`).
+#[test]
+fn pairing_browser_redeem_wire_flow() {
+    let server = spawn_with_password("secret");
+    let port = server.port;
+    // Encoder sanity: must reproduce the known vector used across this
+    // file (btoa("opencode:secret")) before it mints token credentials.
+    let basic_secret = pairing_basic_auth_header("secret");
+    assert_eq!(basic_secret, "Authorization: Basic b3BlbmNvZGU6c2VjcmV0");
+
+    let create_code = |context: &str| -> String {
+        let (status, _headers, body) =
+            pairing_http_request("POST", port, "/api/pair", Some("{}"), "application/json", &[basic_secret.as_str()]);
+        assert_eq!(status, 200, "POST /api/pair ({context}) body: {body}");
+        let code = extract_string_field(&body, "code");
+        assert!(!code.is_empty(), "POST /api/pair ({context}) code must be non-empty: {body}");
+        assert_eq!(
+            extract_int_field(&body, "expires_in"),
+            300,
+            "POST /api/pair ({context}) expires_in: {body}"
+        );
+        code
+    };
+
+    // Leg 1: POST /api/pair (Basic) -> code + expires_in 300.
+    let code = create_code("browser");
+
+    // Leg 2: browser redeem -> 302, Location: /, exact Set-Cookie, empty body.
+    let connect_path = format!("/auth/connect/{code}");
+    let (status, headers, body) = pairing_http_request("GET", port, &connect_path, None, "text/html", &[]);
+    assert_eq!(
+        status, 302,
+        "browser GET {connect_path} must be 302, headers: {headers} body: {body}"
+    );
+    assert_eq!(
+        header_value(&headers, "location").as_deref(),
+        Some("/"),
+        "browser redeem Location must be /; headers: {headers}"
+    );
+    assert_eq!(body, "", "browser redeem 302 body must be empty; headers: {headers}");
+    let set_cookie =
+        header_value(&headers, "set-cookie").unwrap_or_else(|| panic!("browser redeem must send Set-Cookie; headers: {headers}"));
+    let cookie_pair = set_cookie.split(';').next().unwrap_or("").to_owned();
+    let (cookie_name, browser_token) = match cookie_pair.split_once('=') {
+        Some((name, value)) => (name.to_owned(), value.to_owned()),
+        None => panic!("Set-Cookie first pair must be name=value: {set_cookie:?}"),
+    };
+    assert_eq!(
+        cookie_name,
+        format!("opencode_session_{port}"),
+        "session cookie name carries the port"
+    );
+    assert!(!browser_token.is_empty(), "session cookie token must be non-empty: {set_cookie:?}");
+    assert_eq!(
+        set_cookie,
+        format!("opencode_session_{port}={browser_token}; Max-Age=34560000; Path=/; HttpOnly; SameSite=Lax"),
+        "Set-Cookie exact wire shape (attribute order per r20 upstream serializeCookie)"
+    );
+
+    // Leg 3: cookie auth on /api/info.
+    let cookie_header = format!("Cookie: {cookie_name}={browser_token}");
+    let (status, _headers, body) = pairing_http_request("GET", port, "/api/info", None, "application/json", &[cookie_header.as_str()]);
+    assert_eq!(status, 200, "GET /api/info with session cookie body: {body}");
+
+    let same_origin = format!("Origin: http://{HOST}:{port}");
+    let (status, _headers, body) = pairing_http_request(
+        "GET",
+        port,
+        "/api/info",
+        None,
+        "application/json",
+        &[cookie_header.as_str(), same_origin.as_str()],
+    );
+    assert_eq!(status, 200, "GET /api/info with cookie + same-host Origin body: {body}");
+
+    let (status, _headers, body) = pairing_http_request(
+        "GET",
+        port,
+        "/api/info",
+        None,
+        "application/json",
+        &[cookie_header.as_str(), "Origin: http://127.0.0.1:1"],
+    );
+    assert_eq!(status, 401, "GET /api/info with cookie + foreign Origin must be 401 body: {body}");
+
+    let mut tampered_token = browser_token.clone();
+    let last = tampered_token.pop().expect("browser token non-empty (asserted above)");
+    tampered_token.push(if last == 'A' { 'B' } else { 'A' });
+    let tampered_cookie = format!("Cookie: {cookie_name}={tampered_token}");
+    let (status, _headers, body) = pairing_http_request("GET", port, "/api/info", None, "application/json", &[tampered_cookie.as_str()]);
+    assert_eq!(status, 401, "GET /api/info with tampered cookie must be 401 body: {body}");
+
+    // Leg 4a: code reuse (browser) -> 401 text/plain naming `opencode pair`.
+    let (status, headers, body) = pairing_http_request("GET", port, &connect_path, None, "text/html", &[]);
+    assert_eq!(status, 401, "reused code GET {connect_path} (browser) body: {body}");
+    let content_type = header_value(&headers, "content-type").unwrap_or_default();
+    assert!(
+        content_type.starts_with("text/plain"),
+        "reused code browser content-type must be text/plain, got {content_type:?}; headers: {headers}"
+    );
+    assert_eq!(
+        body, "This pairing link expired or was already used. Run `opencode pair` to get a new one.",
+        "reused code browser body"
+    );
+
+    // Leg 4b: API clients redeem a fresh code -> 200 JSON {token}, and
+    // the token works as the Basic password. Cover both non-browser
+    // Accept shapes named in the brief.
+    for accept in ["application/json", "*/*"] {
+        let api_code = create_code(accept);
+        let api_path = format!("/auth/connect/{api_code}");
+        let (status, _headers, body) = pairing_http_request("GET", port, &api_path, None, accept, &[]);
+        assert_eq!(status, 200, "API GET {api_path} (Accept: {accept}) body: {body}");
+        let api_token = extract_string_field(&body, "token");
+        assert!(
+            !api_token.is_empty(),
+            "API redeem token must be non-empty (Accept: {accept}): {body}"
+        );
+        assert_eq!(
+            body,
+            format!(r#"{{"token":"{api_token}"}}"#),
+            "API redeem body is bare PairingSession (Accept: {accept})"
+        );
+        let api_auth = pairing_basic_auth_header(&api_token);
+        let (status, _headers, body) = pairing_http_request("GET", port, "/api/info", None, "application/json", &[api_auth.as_str()]);
+        assert_eq!(
+            status, 200,
+            "GET /api/info with API token as Basic password (Accept: {accept}) body: {body}"
+        );
+    }
+
+    // Leg 5: unknown code — browser gets plaintext, API gets the JSON
+    // UnauthorizedError shape.
+    let unknown_path = "/auth/connect/nope-unknown-code-round33";
+    let (status, headers, body) = pairing_http_request("GET", port, unknown_path, None, "text/html", &[]);
+    assert_eq!(status, 401, "unknown code GET {unknown_path} (browser) body: {body}");
+    let content_type = header_value(&headers, "content-type").unwrap_or_default();
+    assert!(
+        content_type.starts_with("text/plain"),
+        "unknown code browser content-type must be text/plain, got {content_type:?}; headers: {headers}"
+    );
+    assert_contains(&body, "`opencode pair`", "unknown code browser body names `opencode pair`");
+
+    let (status, headers, body) = pairing_http_request("GET", port, unknown_path, None, "application/json", &[]);
+    assert_eq!(status, 401, "unknown code GET {unknown_path} (API) body: {body}");
+    let content_type = header_value(&headers, "content-type").unwrap_or_default();
+    assert!(
+        content_type.starts_with("application/json"),
+        "unknown code API content-type must be application/json, got {content_type:?}; headers: {headers}"
+    );
+    assert_eq!(
+        extract_string_field(&body, "_tag"),
+        "UnauthorizedError",
+        "unknown code API _tag: {body}"
+    );
+    assert_eq!(
+        extract_string_field(&body, "message"),
+        "Pairing link expired or already used",
+        "unknown code API message: {body}"
+    );
+}
