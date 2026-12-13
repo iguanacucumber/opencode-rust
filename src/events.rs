@@ -62,18 +62,23 @@ pub fn lagged_is_terminal() -> bool {
 /// or panicking. Main wiring (later) should call this per outgoing
 /// frame instead of open-coding the fallback at each site.
 ///
-/// Scope: this centralizes serialization + fallback only. It does
-/// **not** implement upstream's encode-once-per-publish counting
-/// (`event-feed.ts` encodes each published event once for all
-/// subscribers; its test asserts an internal `encodes == 1` counter).
-/// That counter is internal, not black-box observable on the wire
-/// (see the ignored `event_encode_once_per_publish` in
-/// `tests/official_events.rs`), and this bus still broadcasts
-/// `Value` — cloned per receiver — because changing the broadcast
-/// payload to `String` would break existing `Value` publishers
-/// (e.g. `session_event`). Each SSE connection therefore encodes its
-/// own copy; a future encode-once cache would need that payload-type
-/// change first.
+/// Scope: this centralizes serialization + fallback. Since the
+/// encode-once round, [`EventBus::publish`] also uses it as the
+/// single encode for the filtered (SSE) fanout: encoding happens
+/// lazily on the first matching filtered subscriber and the
+/// resulting `Arc<str>` is shared by every matching subscriber
+/// (upstream `event-feed.ts` encodes each published event once for
+/// all subscribers and offers the same string; its test asserts an
+/// internal `encodes == 1` counter). That counter is internal, not
+/// black-box observable on the wire (see the ignored
+/// `event_encode_once_per_publish` in `tests/official_events.rs`,
+/// which stays ignored: deterministic encoding makes 1 vs N encodes
+/// byte-identical on the wire), but the sharing is provable
+/// in-crate via `Arc::ptr_eq` across two filtered subscribers. The
+/// global broadcast behind [`EventBus::subscribe`] deliberately
+/// stays `Value` for non-SSE consumers
+/// (`session_event` publishers/observers), so only the filtered
+/// payload changed type.
 #[must_use]
 #[allow(dead_code)]
 pub fn encode_event(v: &Value) -> String {
@@ -532,7 +537,9 @@ struct FilteredEntry {
     /// type membership, mirroring upstream `EventFeed.subscribe`
     /// (`types?.length ? new Set(types) : undefined`).
     types: Option<Arc<HashSet<String>>>,
-    tx: mpsc::Sender<Value>,
+    /// Pre-encoded SSE frame text, encoded once per publish and
+    /// shared (`Arc` clone) across matching subscribers.
+    tx: mpsc::Sender<Arc<str>>,
     /// Set when a matching publish found the queue full: this
     /// subscriber overflowed its [`SUBSCRIBER_CAPACITY`] queue and is
     /// lag-closed (terminal, like a broadcast `Lagged` — see
@@ -563,7 +570,7 @@ impl FilteredRegistry {
         self.subs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn register(&self, types: Option<Vec<String>>) -> (u64, mpsc::Receiver<Value>, Arc<AtomicBool>) {
+    fn register(&self, types: Option<Vec<String>>) -> (u64, mpsc::Receiver<Arc<str>>, Arc<AtomicBool>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel(SUBSCRIBER_CAPACITY);
         let lagged = Arc::new(AtomicBool::new(false));
@@ -588,8 +595,9 @@ impl FilteredRegistry {
     }
 
     /// Snapshot of live entries (cloned senders/filters) so publish
-    /// can fan out without holding the lock while cloning events.
-    fn snapshot(&self) -> Vec<(u64, Option<Arc<HashSet<String>>>, mpsc::Sender<Value>, Arc<AtomicBool>)> {
+    /// can fan out without holding the lock while sharing the
+    /// once-encoded frame.
+    fn snapshot(&self) -> Vec<(u64, Option<Arc<HashSet<String>>>, mpsc::Sender<Arc<str>>, Arc<AtomicBool>)> {
         self.lock()
             .iter()
             .map(|(id, e)| (*id, e.types.clone(), e.tx.clone(), Arc::clone(&e.lagged)))
@@ -614,7 +622,9 @@ pub struct FilteredSubscription {
     id: u64,
     registry: Arc<FilteredRegistry>,
     lagged: Arc<AtomicBool>,
-    rx: mpsc::Receiver<Value>,
+    /// Queued pre-encoded frames: the `Arc<str>` produced by the
+    /// single publish-time encode, shared across subscribers.
+    rx: mpsc::Receiver<Arc<str>>,
 }
 
 impl std::fmt::Debug for FilteredSubscription {
@@ -627,11 +637,14 @@ impl std::fmt::Debug for FilteredSubscription {
 }
 
 impl FilteredSubscription {
-    /// Next queued (already public- and filter-gated) event, or
+    /// Next queued (already public- and filter-gated) frame as
+    /// pre-encoded JSON text (`serde_json::to_string` of the
+    /// published `Value`, via [`encode_event`]), shared by `Arc`
+    /// with every other matching subscriber of that publish — or
     /// `None` when the subscription is lag-closed, the bus registry
     /// is gone, or every sender dropped — all terminal for the
     /// consuming stream, mirroring a broadcast receiver's `Err`.
-    pub async fn recv(&mut self) -> Option<Value> {
+    pub async fn recv(&mut self) -> Option<Arc<str>> {
         if self.is_lagged() {
             return None;
         }
@@ -643,7 +656,7 @@ impl FilteredSubscription {
 
     /// Non-blocking form of [`Self::recv`]: `Err(Empty)` when nothing
     /// is queued yet, `Err(Disconnected)` when lag-closed or gone.
-    pub fn try_recv(&mut self) -> Result<Value, mpsc::error::TryRecvError> {
+    pub fn try_recv(&mut self) -> Result<Arc<str>, mpsc::error::TryRecvError> {
         if self.is_lagged() {
             return Err(mpsc::error::TryRecvError::Disconnected);
         }
@@ -714,7 +727,8 @@ impl EventBus {
     }
     pub fn publish(&self, event: Value) {
         // Pre-offer filtering for SSE subscribers first (only
-        // matching, public events are queued per subscriber), then
+        // matching, public events are queued per subscriber, each
+        // offered the same once-encoded `Arc<str>` frame), then
         // the unchanged global broadcast for non-SSE consumers.
         self.fanout_filtered(&event);
         let _ = self.tx.send(event);
@@ -733,6 +747,9 @@ impl EventBus {
     /// queue capacity, so a burst of irrelevant traffic cannot
     /// lag-close this subscriber. Matching events that overflow the
     /// queue lag-close only this subscriber ([`LAGGED_IS_TERMINAL`]).
+    /// Queued frames are the publish-time once-encoded JSON text
+    /// (`Arc<str>`, see [`Self::fanout_filtered`]), ready to send
+    /// verbatim as SSE `data:`.
     ///
     /// The global broadcast behind [`Self::subscribe`] is untouched:
     /// every publish still reaches broadcast receivers unfiltered,
@@ -756,6 +773,14 @@ impl EventBus {
     /// a full queue lag-closes only that subscriber and unregisters
     /// it; a closed receiver is likewise unregistered. Returns
     /// whether any matching live subscriber was offered the event.
+    ///
+    /// Encode-once (upstream `event-feed.ts` `encoded ??=`): the
+    /// event is serialized lazily on the first matching subscriber
+    /// and that single `Arc<str>` is offered to every matching
+    /// subscriber (cheap `Arc` clone per offer instead of a deep
+    /// `Value` clone, and no per-connection encode downstream).
+    /// With no matching subscriber — none registered, non-public,
+    /// or all filtered out — nothing is encoded.
     fn fanout_filtered(&self, event: &Value) -> bool {
         let snapshot = self.filtered.snapshot();
         if snapshot.is_empty() {
@@ -765,6 +790,7 @@ impl EventBus {
             return false;
         }
         let ty = event.get("type").and_then(Value::as_str);
+        let mut encoded: Option<Arc<str>> = None;
         let mut offered = false;
         let mut dead: Vec<u64> = Vec::new();
         for (id, types, tx, lagged) in snapshot {
@@ -773,7 +799,8 @@ impl EventBus {
                     continue;
                 }
             }
-            match tx.try_send(event.clone()) {
+            let frame = encoded.get_or_insert_with(|| Arc::from(encode_event(event)));
+            match tx.try_send(Arc::clone(frame)) {
                 Ok(()) => offered = true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     lagged.store(true, Ordering::SeqCst);
@@ -2327,6 +2354,12 @@ mod filtered_subscription_tests {
     use super::*;
     use serde_json::json;
 
+    /// Parse a queued pre-encoded frame back to its `Value` for
+    /// semantic comparison with the published event.
+    fn decoded(frame: &Arc<str>) -> Value {
+        serde_json::from_str(frame).expect("filtered frame is pre-encoded JSON")
+    }
+
     /// Regression for pre-queue filtering: a slow subscriber filtered
     /// to one rare type must not be lag-closed by a >capacity flood of
     /// filtered-out types, and must still receive a later matching
@@ -2354,7 +2387,7 @@ mod filtered_subscription_tests {
         for sentinel in [1, 2] {
             bus.publish(json!({"type": "credential.switched", "data": {"sentinel": sentinel}}));
             assert_eq!(
-                slow.try_recv().expect("matching sentinel delivered after flood"),
+                decoded(&slow.try_recv().expect("matching sentinel delivered after flood")),
                 json!({"type": "credential.switched", "data": {"sentinel": sentinel}}),
             );
             assert!(!slow.is_lagged(), "stream stayed open after sentinel {sentinel}");
@@ -2387,7 +2420,7 @@ mod filtered_subscription_tests {
         // Public but filtered out for `creds`; delivered to `all` and broadcast.
         bus.publish(json!({"type": "session.created", "data": {}}));
         assert_eq!(
-            all.try_recv().expect("public delivered"),
+            decoded(&all.try_recv().expect("public delivered")),
             json!({"type": "session.created", "data": {}})
         );
         assert_eq!(creds.try_recv(), Err(mpsc::error::TryRecvError::Empty));
@@ -2399,11 +2432,11 @@ mod filtered_subscription_tests {
         // Matching type reaches both filtered subs (+ broadcast).
         bus.publish(json!({"type": "credential.switched", "data": {}}));
         assert_eq!(
-            creds.try_recv().expect("matching delivered"),
+            decoded(&creds.try_recv().expect("matching delivered")),
             json!({"type": "credential.switched", "data": {}})
         );
         assert_eq!(
-            all.try_recv().expect("unfiltered delivered"),
+            decoded(&all.try_recv().expect("unfiltered delivered")),
             json!({"type": "credential.switched", "data": {}})
         );
 
@@ -2422,7 +2455,7 @@ mod filtered_subscription_tests {
         for i in 0..SUBSCRIBER_CAPACITY + 8 {
             bus.publish(json!({"type": "session.created", "data": {"i": i}}));
             assert_eq!(
-                fast.try_recv().expect("fast receiver keeps up"),
+                decoded(&fast.try_recv().expect("fast receiver keeps up")),
                 json!({"type": "session.created", "data": {"i": i}}),
             );
         }
@@ -2437,7 +2470,7 @@ mod filtered_subscription_tests {
 
         bus.publish(json!({"type": "session.created", "data": {"sentinel": true}}));
         assert_eq!(
-            fast.try_recv().expect("fast unaffected"),
+            decoded(&fast.try_recv().expect("fast unaffected")),
             json!({"type": "session.created", "data": {"sentinel": true}}),
         );
         assert_eq!(
@@ -2457,12 +2490,46 @@ mod filtered_subscription_tests {
         assert!(bus.has_subscribers());
         assert!(bus.publish_if_subscribed(json!({"type": "session.created", "data": {}})));
         assert_eq!(
-            sub.try_recv().expect("filtered-only delivery"),
+            decoded(&sub.try_recv().expect("filtered-only delivery")),
             json!({"type": "session.created", "data": {}})
         );
         drop(sub);
         assert!(!bus.has_subscribers());
         assert!(!bus.publish_if_subscribed(json!({"type": "session.created", "data": {}})));
+    }
+
+    #[test]
+    fn encode_once_filtered_subscribers_share_one_frame_arc() {
+        // In-crate mirror of upstream's internal `encodes == 1`
+        // (event-feed.test.ts:47-69): two matching filtered
+        // subscribers receive the *same allocation* (`Arc::ptr_eq`),
+        // which is only possible if the publish encoded once and
+        // cloned the `Arc`. The wire-facing ignored
+        // `event_encode_once_per_publish` stays ignored — no route
+        // exposes an encode counter, and the bytes are identical
+        // either way.
+        let bus = EventBus::new();
+        let mut unfiltered = bus.subscribe_filtered(None);
+        let mut matching = bus.subscribe_filtered(Some(vec!["session.created".to_string()]));
+        let mut filtered_out = bus.subscribe_filtered(Some(vec!["credential.switched".to_string()]));
+
+        let ev = json!({"id": "evt_1", "created": 1, "type": "session.created", "data": {"sessionID": "ses_1"}});
+        // Byte-identical to the pre-change per-connection encode:
+        // `encode_event` is `serde_json::to_string` with `"{}"` fallback.
+        let expected = encode_event(&ev);
+        assert_eq!(expected, serde_json::to_string(&ev).expect("event serializes"));
+        bus.publish(ev);
+
+        let a = unfiltered.try_recv().expect("unfiltered receives frame");
+        let b = matching.try_recv().expect("matching receives frame");
+        assert!(Arc::ptr_eq(&a, &b), "both subscribers share the single encoded Arc<str>");
+        assert_eq!(&*a, expected.as_str(), "frame bytes identical to per-connection encode");
+        assert_eq!(&*b, expected.as_str());
+        assert_eq!(
+            filtered_out.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "non-matching subscriber receives nothing"
+        );
     }
 }
 
