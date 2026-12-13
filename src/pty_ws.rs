@@ -530,6 +530,16 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
                 if let Some(code) = close_code {
                     let _ = ws.send(pty_close_frame(code)).await;
                     sent_close_frame = true;
+                    // Drain the peer's close reply (bounded) so the TCP
+                    // teardown is a clean WebSocket handshake.
+                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                        while let Some(Ok(message)) = ws.next().await {
+                            if matches!(message, Message::Close(_)) {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
                 }
                 break;
             }
@@ -1866,12 +1876,14 @@ mod spawn_terminal_tests {
     #[test]
     fn spawn_terminal_empty_cmd_spawns_default_shell() {
         let script_present = find_on_path("script").is_some();
-        let term = spawn_terminal(&[], &terminal_cwd(), 80, 24).expect("spawn default shell");
+        let mut term = spawn_terminal(&[], &terminal_cwd(), 80, 24).expect("spawn default shell");
         assert_eq!(term.is_real_pty, script_present);
-        // stdin is dropped by collect_output, so the interactive-style
-        // shell sees EOF and exits successfully on both paths.
-        let (is_real_pty, _output) = collect_output(term);
-        assert_eq!(is_real_pty, script_present);
+        // An interactive default shell may ignore stdin EOF when `script`
+        // owns the PTY (CI util-linux builds do), so never block reading it
+        // to EOF: reap explicitly. Spawn success is the behaviour under test.
+        drop(term.child.stdin.take());
+        let _ = term.child.kill();
+        let _ = term.child.wait();
     }
 
     #[test]
@@ -2597,6 +2609,18 @@ pub async fn client_mcp_ws_handler(mut ws: WebSocket) {
             close_code = close_rx.recv() => {
                 if let Some(code) = close_code {
                     let _ = ws.send(client_mcp_close_frame(code)).await;
+                    // Complete the WebSocket close handshake: without
+                    // reading the peer's close reply, CI clients that echo
+                    // the close immediately after ours can see ECONNRESET
+                    // when the socket is dropped.
+                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                        while let Some(Ok(message)) = ws.next().await {
+                            if matches!(message, Message::Close(_)) {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
                 }
                 break;
             }
