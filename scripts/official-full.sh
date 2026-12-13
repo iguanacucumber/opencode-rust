@@ -11,10 +11,13 @@
 # artifact/session-shell/voice moved to C-partial upstream-c after r16/r17
 # verified passes (1/1, 2/2, 1/1); remote-access joined upstream-c in r19
 # after the v15 trust-peer forwarder + native session tokens (3/3);
-# provider joined upstream-c in r21 via the shim pending-plugin registry (1/1).
+# provider joined upstream-c in r21 via the shim pending-plugin registry (1/1);
+# rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
+# schema-error (r27) and session-admit-location (r30) joined upstream-c;
+# persistent-pty joined upstream-a in r26 (7/7 gated).
 #
 # Runner assignment (actual delegate FILES lists, not class alone):
-#   A files -> upstream-a        (18 A; upstream-a.sh also runs `model`)
+#   A files -> upstream-a        (18 A + persistent-pty (C file, r26); upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
 #   C-runner fifteen -> upstream-c (artifact, client-mcp, codemode-api, job, machine-workspace-routes, provider,
 #                                 remote-access, rpc-handler-errors, schema-error, session-admit-location, session-shell, vcs,
@@ -25,7 +28,7 @@
 #      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
 #   remaining C -> NOT-RUN       (22 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 71 for 69 files (47 unique runnable + 22 NOT-RUN; 20+13+15+22).
+# runner mentions total 70 for 69 files (47 unique runnable + 22 NOT-RUN; 20+13+15+22).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -222,7 +225,9 @@ print_table() {
 	printf 'sources: docs/official-classification.md + docs/r10-cclass.md (+ r11-structural.md;\n'
 	printf '         artifact/session-shell/voice reclassified by r16/r17 upstream-c passes;\n'
 	printf '         remote-access added by r19 v15 trust-peer + native session parity;\n'
-	printf '         provider added r21 shim pending-plugin registry, upstream-c 1/1)\n'
+	printf '         provider added r21 shim pending-plugin registry, upstream-c 1/1;\n'
+	printf '         rpc r23, workspace r24, client-mcp r26, schema-error r27, admit r30 upstream-c;\n'
+	printf '         persistent-pty r26 upstream-a)\n'
 	printf 'list: derived from /tmp/opencode/upstream/packages/server/test/*.test.ts at script-author time (%s embedded)\n' "$total"
 	printf '\n'
 	printf '## Counts\n'

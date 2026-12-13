@@ -25,6 +25,16 @@ bytes = "1"
 portable-pty = "0.9"
 hmac = "0.12"
 sha2 = "0.10"
+# Machine-link Noise XX + Ed25519 home identity (src/machine_noise.rs;
+# MSRV/size measured in a scratch crate under /tmp, 2026-12-13). Exact pins keep
+# the measured MSRV/size stack: snow 0.10.0 (rust 1.85) on the
+# sha2 0.10 / curve25519-dalek 4 stack already in tree, ed25519-dalek
+# 2.2.0 (rust 1.81). "use-chacha20poly1305" is only a workaround for a
+# snow 0.10.0 bug (its AES-GCM resolver needs the KeyInit trait that
+# 0.10.0 imports solely under the ChaCha features); the
+# Noise_XX_25519_AESGCM_SHA256 pattern never selects ChaChaPoly.
+snow = { version = "=0.10.0", default-features = false, features = ["use-aes-gcm", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
 
 [lints.rust]
 unsafe_code = "forbid"

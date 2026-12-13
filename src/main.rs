@@ -6,6 +6,7 @@ mod events;
 mod location_tracker;
 mod machine;
 mod machine_carrier;
+mod machine_noise;
 mod machine_workspace;
 mod mcp_runtime;
 mod oauth_callback;
@@ -19,6 +20,7 @@ mod session;
 mod space;
 mod storage;
 mod tools;
+mod tunnel_mux;
 mod tunnel_ws;
 mod types;
 
@@ -1601,7 +1603,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                 main = rx.recv() => {
                     match main {
                         Some(v) => {
-                            return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, guard)));
+                            return Some((Ok::<Event, std::convert::Infallible>(Event::default().data(&*v)), (rx, store_rx, guard)));
                         }
                         // Lag-closed (matching-event overflow) or bus gone: terminal for this stream only.
                         None => return None,
@@ -1615,7 +1617,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                             // parking store_rx branch — emulate with long pending recv via main loop:
                             match rx.recv().await {
                                 Some(v) => {
-                                    return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, guard)));
+                                    return Some((Ok::<Event, std::convert::Infallible>(Event::default().data(&*v)), (rx, store_rx, guard)));
                                 }
                                 None => return None,
                             }
