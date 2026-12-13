@@ -779,10 +779,12 @@ fn new_epoch() -> String {
 }
 
 /// SSE envelope mirroring `EventBus::envelope`'s common core
-/// (`id`/`created`/`type`/`data`).
+/// (`id`/`created`/`type`/`data`). The id comes from the bus's
+/// monotonic generator (not random `gen_id`) so the SSE merge can
+/// order space frames against bus frames by generation sequence.
 fn frame(ty: &str, data: Value) -> Value {
     json!({
-        "id": crate::types::gen_id("evt"),
+        "id": crate::events::next_event_id(),
         "created": crate::types::now_ms(),
         "type": ty,
         "data": data,

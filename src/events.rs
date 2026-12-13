@@ -505,6 +505,13 @@ fn event_id_random_suffix() -> String {
 /// deliberate deviation: on a backwards clock step the last timestamp
 /// is kept (counter keeps incrementing) instead of upstream's reset,
 /// preserving monotonicity across NTP adjustments.
+/// Monotonic envelope id, shared with space-store frames so the SSE
+/// merge in `event_stream` can order bus vs space events by
+/// generation sequence (fixed-width ts+counter prefix).
+pub(crate) fn next_event_id() -> String {
+    event_id()
+}
+
 fn event_id() -> String {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

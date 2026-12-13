@@ -28,6 +28,12 @@
 #   RUST_SHIM_PROCESS  process-shim gate, default 1 in this A runner only.
 #                    Kept unset by upstream-b/c: pty-transport needs the
 #                    real TS ServerProcess.
+#                    Note: process.test.ts has 2 Rust-served legs (pairing,
+#                    raw ticket smuggling) via dedicated spawn; its other
+#                    2 legs (frontend-transform, remoteURLs) are vacuous
+#                    TS-boot by eligibility design — transform/remoteURLs
+#                    are excluded from the shim — so gated 4/4 overstates
+#                    Rust evidence.
 #
 # The shared Rust server on RUST_TEST_PORT is the RUST_TEST_URL fallback for
 # shim paths without a per-config-directory dedicated spawn. The bun runs
@@ -81,6 +87,7 @@ FILES=(
 	permission-duplicate-id
 	permission-saved
 	persistent-pty
+	process
 	push-routes
 	session-create
 	session-delete-interactions

@@ -1615,38 +1615,113 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
         store: s.space_store.clone(),
         id: stream_id.clone(),
     };
-    let init = (rx, store_rx, guard);
-    let rest = futures_util::stream::unfold(init, |(mut rx, mut store_rx, guard)| async move {
-        loop {
-            tokio::select! {
-                biased;
-                main = rx.recv() => {
-                    match main {
-                        Some(v) => {
-                            return Some((Ok::<Event, std::convert::Infallible>(Event::default().data(&*v)), (rx, store_rx, guard)));
-                        }
-                        // Lag-closed (matching-event overflow) or bus gone: terminal for this stream only.
-                        None => return None,
+    // Ordered merge of the filtered-bus queue and the space-store
+    // queue: both carry monotonic evt_ ids (shared generator), so
+    // when both sides have a pending frame the smaller id emits
+    // first — publish order, not select scheduling order. A pending
+    // frame whose counterpart channel is momentarily empty is next
+    // by generation order anyway (publishes are synchronous sends
+    // before the triggering HTTP response returns), so it emits
+    // immediately. State: (rx, store_rx, guard, pending_main,
+    // pending_main_id, pending_store, store_closed).
+    type PendingMain = Option<(String, std::sync::Arc<str>)>;
+    let init: (
+        events::FilteredSubscription,
+        tokio::sync::mpsc::UnboundedReceiver<Value>,
+        StreamGuard,
+        PendingMain,
+        Option<Value>,
+        bool,
+    ) = (rx, store_rx, guard, None, None, false);
+    let rest = futures_util::stream::unfold(
+        init,
+        |(mut rx, mut store_rx, guard, mut pending_main, mut pending_store, mut store_closed)| async move {
+            fn main_id(encoded: &str) -> String {
+                // Envelope JSON: locate the id value without a full
+                // parse on the hot path (fallback: empty sorts first).
+                if let Some(pos) = encoded.find("\"id\":\"evt_") {
+                    let rest = &encoded[pos + 6..];
+                    let end = rest.find('"').unwrap_or(rest.len());
+                    return rest[..end].to_string();
+                }
+                String::new()
+            }
+            loop {
+                if pending_store.is_none() && !store_closed {
+                    match store_rx.try_recv() {
+                        Ok(v) => pending_store = Some(v),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => store_closed = true,
                     }
                 }
-                catchup = store_rx.recv() => {
-                    match catchup {
-                        Some(v) => return Some((Ok::<Event, std::convert::Infallible>(Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}"))), (rx, store_rx, guard))),
-                        None => {
-                            // store sender dropped (detach raced): wait on main only by
-                            // parking store_rx branch — emulate with long pending recv via main loop:
-                            match rx.recv().await {
+                if pending_main.is_none() {
+                    match rx.try_recv() {
+                        Ok(v) => {
+                            let id = main_id(&v);
+                            pending_main = Some((id, v));
+                        }
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            // Lag-closed (matching-event overflow) or bus gone: terminal.
+                            return None;
+                        }
+                    }
+                }
+                let emit_store = match (&pending_main, &pending_store) {
+                    (Some((mid, _)), Some(sv)) => {
+                        let sid = sv.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        sid < mid.as_str()
+                    }
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if emit_store {
+                    let v = pending_store.take().expect("store pending checked");
+                    return Some((
+                        Ok::<Event, std::convert::Infallible>(
+                            Event::default().json_data(v).unwrap_or_else(|_| Event::default().data("{}")),
+                        ),
+                        (rx, store_rx, guard, pending_main, pending_store, store_closed),
+                    ));
+                }
+                if let Some((_, v)) = pending_main.take() {
+                    return Some((
+                        Ok::<Event, std::convert::Infallible>(Event::default().data(&*v)),
+                        (rx, store_rx, guard, pending_main, pending_store, store_closed),
+                    ));
+                }
+                // Both empty: wait for either side.
+                if store_closed {
+                    match rx.recv().await {
+                        Some(v) => {
+                            let id = main_id(&v);
+                            pending_main = Some((id, v));
+                        }
+                        None => return None,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        main = rx.recv() => {
+                            match main {
                                 Some(v) => {
-                                    return Some((Ok::<Event, std::convert::Infallible>(Event::default().data(&*v)), (rx, store_rx, guard)));
+                                    let id = main_id(&v);
+                                    pending_main = Some((id, v));
                                 }
                                 None => return None,
+                            }
+                        }
+                        catchup = store_rx.recv() => {
+                            match catchup {
+                                Some(v) => pending_store = Some(v),
+                                None => store_closed = true,
                             }
                         }
                     }
                 }
             }
-        }
-    });
+        },
+    );
     let stream = futures_util::stream::once(async move { Ok(seed_ev) }).chain(rest);
     // Upstream handler (`handlers/event.ts`): `: heartbeat` comment every
     // 15s, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`,
