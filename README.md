@@ -15,11 +15,11 @@ Not affiliated with Anomaly / OpenCode.
 | Runtime | Single native binary, 10.6 MiB, no JS runtime | 262 MiB `opencode.exe` (Bun-compiled) |
 | Cold startup → first `/api/info` | **23 ms** tight-poll (61 ms by `bench-release.sh`'s 50 ms poll) | 118–172 ms tight-poll to first HTTP response |
 | Idle RSS | **26.4 MiB** steady (15.6 MiB pre-refresh) | ~136 MiB cold idle; ~314 MiB observed after first authenticated `/api/model` |
-| `/api/info` latency, n=100 sequential `curl` | ~4 ms (host under load, see [Performance](#performance)) | 0.62 ms authenticated |
+| `/api/info` latency, n=100 sequential `curl` | **0.147 ms avg** (post-fix, see [Performance](#performance)) | 0.62 ms authenticated |
 | V2 API surface | **212/212 spec operations** registered (171 paths) | Reference implementation |
 | Official-suite pass rate | **313/313 active tests (100%)**, 10 pending | 69 upstream test files (`packages/server/test`) — see [below](#official-test-suite-pass-rate) |
 
-Same machine, same day — methodology and caveats in [Performance](#performance). The latency row is the one the TypeScript server wins on this host; startup, memory, and footprint are where the rewrite wins.
+Same machine, same day — methodology and caveats in [Performance](#performance). Startup, memory, footprint, and per-request latency are where the rewrite wins on this host.
 
 ## Quick start
 
@@ -57,7 +57,7 @@ Additional `OPENCODE_RUST_*` knobs exist for harness/test parity (`OPENCODE_RUST
 
 ## Performance
 
-Fresh measurements, 2026-12-13, one Linux x86_64 machine (AMD Ryzen 7 7840HS, 16 logical CPUs), release build (fat LTO, stripped), `sha256 3c12b5ca…`. Rust: throwaway DB/directory, warm model catalog cache (415 models, 314,204-byte `/api/model` payload). TypeScript: `opencode v2.5.1 serve` with a fresh `HOME`, authenticated with the password it prints at startup. Host load average 2–3 during the runs (other OpenCode servers were running) — treat absolute latencies as load-contaminated; startup and RSS comparisons were consistent across repeated runs.
+Fresh measurements, 2026-12-13, one Linux x86_64 machine (AMD Ryzen 7 7840HS, 16 logical CPUs), release build (fat LTO, stripped), `sha256 3c12b5ca…`. Rust: throwaway DB/directory, warm model catalog cache (415 models, 314,204-byte `/api/model` payload). TypeScript: `opencode v2.5.1 serve` with a fresh `HOME`, authenticated with the password it prints at startup. Host load average 2–3 during the runs (other OpenCode servers were running) — treat absolute latencies as load-contaminated; startup and RSS comparisons were consistent across repeated runs. The `/api/info` n=100 row was re-measured separately on 2026-12-13 16:56 UTC (release sha256 `d7733553…`) at **5.521 / 5.559 ms avg**, then traced to the per-request shim config search walking a debris-filled `/tmp`; that search is now cached (temp-root-mtime + 1 s TTL validation, preserving per-test discovery), and the 17:06 UTC re-run (release sha256 `d165efdc…`, 11,723,512 B, `TMPDIR` unset) measures **0.147 ms avg** (p95 0.232) — see [docs/PERF.md](docs/PERF.md); all other rows in this section remain the earlier `3c12b5ca…` measurements.
 
 | Metric | opencode-rust | TypeScript v2.5.1 |
 |---|---:|---:|
@@ -66,11 +66,11 @@ Fresh measurements, 2026-12-13, one Linux x86_64 machine (AMD Ryzen 7 7840HS, 16
 | Idle RSS, ready + 0.2 s | 15.6 MiB (15,948 KiB) | ~136 MiB (138,948–141,672 KiB) |
 | Steady idle RSS (post catalog refresh, ~5 s) | **26.4 MiB** (27,036 KiB) | ~136 MiB cold; **314 MiB** (321,728 KiB) after first authenticated `/api/model` in one run |
 | `/api/model`, n=100 sequential curl | 4.1 ms avg (p95 4.8) | not comparable fresh (72-byte empty catalog); first burst had a 330 ms catalog-init outlier |
-| `/api/info`, n=100 sequential curl | ~4 ms avg | **0.62 ms avg** authenticated |
-| `/api/info`, keep-alive (Python `http.client`, n=300) | 3.0 ms avg | **0.28 ms avg** authenticated |
+| `/api/info`, n=100 sequential curl | **0.147 ms avg** (p95 0.232; post-fix release `d165efdc…`, 2026-12-13 — see [docs/PERF.md](docs/PERF.md)) | **0.62 ms avg** authenticated |
+| `/api/info`, keep-alive (Python `http.client`, n=300) | **0.092 ms avg** (p95 0.102; post-fix release) | **0.28 ms avg** authenticated |
 | Binary / install footprint | **10.6 MiB** single file (11,127,416 B) | 262 MiB ELF executable |
 
-Honest reading: the rewrite is ~5–7× faster to first response and ~5× lighter at steady idle, in a 25× smaller footprint — but on this loaded host the TypeScript server answered the trivial `/api/info` endpoint faster (~0.6 ms vs ~4 ms per-request `curl`). That latency gap is included, not hidden; earlier quiet-machine Rust benches recorded sub-millisecond `/api/model` (0.77 ms, round 19, [docs/PERF.md](docs/PERF.md)), so re-run on a quiet machine before drawing conclusions either way.
+Honest reading: the rewrite is ~5–7× faster to first response and ~5× lighter at steady idle, in a 25× smaller footprint, and after the shim-cache fix it also answers the trivial `/api/info` endpoint faster on this host (0.147 ms vs 0.62 ms authenticated TypeScript per-request `curl`; the earlier ~5.5 ms Rust figure was a per-request shim config search walking a debris-filled `/tmp` — see [docs/PERF.md](docs/PERF.md)). Earlier quiet-machine Rust benches recorded sub-millisecond `/api/model` (0.77 ms, round 19, [docs/PERF.md](docs/PERF.md)), so re-run on a quiet machine before drawing conclusions either way.
 
 Caveats: sequential loopback `curl` includes per-request process spawn and a new connection; the TypeScript `/api/model` payload is not comparable on a fresh `HOME`; RSS is instantaneous `ps` resident set, not peak or leak-tested. Reproduce Rust with `scripts/bench-release.sh [--skip-build]`; full methodology and history in [docs/PERF.md](docs/PERF.md).
 

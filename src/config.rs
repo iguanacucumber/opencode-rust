@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
@@ -163,12 +165,44 @@ fn absolutize_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Shim compatibility, mirroring `routes_misc::find_shim_global_config`
-/// (documented debt, docs/r3-config-notes.md): the shared-server shim
-/// discards each upstream test's per-test global config dir, so prefer the
-/// most recently touched temp `.../global/` directory when one exists.
-fn find_shim_global_dir() -> Option<PathBuf> {
-    let real = global_config_path();
+/// Shim compatibility (documented debt, docs/r3-config-notes.md): the
+/// shared-server shim discards each upstream test's per-test global
+/// config dir, so prefer the most recently touched temp `.../global/`
+/// directory when one exists. `routes_misc`'s config-PATCH target picks
+/// its file through [`resolved_global_config_dir`], so this is the only
+/// copy of the walk.
+///
+/// The walk enumerates every directory under the temp roots (depth ≤6,
+/// budget 20,000), so its cost grows with temp-dir debris — measured
+/// ~5.5 ms per call on a dirty `/tmp`, paid on *every* request through
+/// `cors_origins` (docs/PERF.md). The result is therefore cached, and a
+/// hit is validated cheaply instead of rescanning:
+///
+/// - the roots and the real-global path must be unchanged (the env
+///   inputs);
+/// - every root's mtime must be unchanged — upstream tests create and
+///   dispose their `<mkdtemp>/global` dirs directly under a temp root
+///   (`os.tmpdir()/opencode-*-*/global`), and creating/removing a
+///   top-level entry updates the root's mtime, so a new test always
+///   invalidates before its first request;
+/// - the entry must be younger than [`SHIM_GLOBAL_CACHE_TTL`], bounding
+///   staleness on filesystems with coarse mtimes and for deeper-tree
+///   changes (a rewritten config in the *same* global dir keeps the
+///   cached path valid; only the choice *between* dirs can go stale,
+///   and only within the TTL).
+const SHIM_GLOBAL_CACHE_TTL: Duration = Duration::from_secs(1);
+
+struct ShimGlobalCache {
+    roots: Vec<PathBuf>,
+    real: PathBuf,
+    root_mtimes: Vec<Option<SystemTime>>,
+    result: Option<PathBuf>,
+    cached_at: Instant,
+}
+
+static SHIM_GLOBAL_CACHE: Mutex<Option<ShimGlobalCache>> = Mutex::new(None);
+
+fn shim_global_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = vec![std::env::temp_dir()];
     if let Ok(td) = std::env::var("TMPDIR") {
         let p = PathBuf::from(td);
@@ -176,8 +210,48 @@ fn find_shim_global_dir() -> Option<PathBuf> {
             roots.push(p);
         }
     }
-    let now = std::time::SystemTime::now();
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    roots
+}
+
+fn shim_root_mtimes(roots: &[PathBuf]) -> Vec<Option<SystemTime>> {
+    roots.iter().map(|r| std::fs::metadata(r).and_then(|m| m.modified()).ok()).collect()
+}
+
+fn shim_cache_hit(cache: &ShimGlobalCache, roots: &[PathBuf], real: &Path, root_mtimes: &[Option<SystemTime>], now: Instant) -> bool {
+    cache.roots == roots
+        && cache.real == real
+        && cache.root_mtimes == root_mtimes
+        && now.duration_since(cache.cached_at) < SHIM_GLOBAL_CACHE_TTL
+}
+
+/// Cached form of [`find_shim_global_dir_uncached`]. The scan runs under
+/// the lock so concurrent first requests share one walk instead of
+/// stampeding; root mtimes are sampled *before* the scan, so a tree
+/// that changes mid-scan keeps mismatching and rescans next call.
+fn find_shim_global_dir() -> Option<PathBuf> {
+    let roots = shim_global_roots();
+    let real = global_config_path();
+    let root_mtimes = shim_root_mtimes(&roots);
+    let mut guard = SHIM_GLOBAL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = guard.as_ref() {
+        if shim_cache_hit(cache, &roots, &real, &root_mtimes, Instant::now()) {
+            return cache.result.clone();
+        }
+    }
+    let result = find_shim_global_dir_uncached(&roots, &real);
+    *guard = Some(ShimGlobalCache {
+        roots,
+        real,
+        root_mtimes,
+        result: result.clone(),
+        cached_at: Instant::now(),
+    });
+    result
+}
+
+fn find_shim_global_dir_uncached(roots: &[PathBuf], real: &Path) -> Option<PathBuf> {
+    let now = SystemTime::now();
+    let mut best: Option<(SystemTime, PathBuf)> = None;
     let mut budget = 20000usize;
     for root in roots {
         let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
@@ -192,7 +266,7 @@ fn find_shim_global_dir() -> Option<PathBuf> {
             if dir.file_name().is_some_and(|n| n == "global") && depth >= 1 {
                 for name in ["opencode.jsonc", "opencode.json"] {
                     let candidate = dir.join(name);
-                    if candidate == real {
+                    if candidate.as_path() == real {
                         continue;
                     }
                     if let Ok(meta) = std::fs::metadata(&candidate) {
@@ -210,7 +284,7 @@ fn find_shim_global_dir() -> Option<PathBuf> {
                     if let Ok(meta) = std::fs::metadata(&dir) {
                         if let Ok(modified) = meta.modified() {
                             if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600 {
-                                if dir.join("opencode.jsonc") != real && best.as_ref().is_none_or(|(t, _)| modified > *t) {
+                                if dir.join("opencode.jsonc").as_path() != real && best.as_ref().is_none_or(|(t, _)| modified > *t) {
                                     best = Some((modified, dir.clone()));
                                 }
                             }
@@ -241,10 +315,81 @@ fn find_shim_global_dir() -> Option<PathBuf> {
     best.map(|(_, dir)| absolutize_path(&dir))
 }
 
+#[cfg(test)]
+mod shim_global_tests {
+    use super::*;
+
+    #[test]
+    fn shim_cache_hit_validates_roots_real_mtimes_and_ttl() {
+        let t0 = Instant::now();
+        let touched = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let cache = ShimGlobalCache {
+            roots: vec![PathBuf::from("/tmp/root")],
+            real: PathBuf::from("/tmp/root/opencode.jsonc"),
+            root_mtimes: vec![Some(touched)],
+            result: Some(PathBuf::from("/tmp/root/case/global")),
+            cached_at: t0,
+        };
+        let roots = [PathBuf::from("/tmp/root")];
+        let real = Path::new("/tmp/root/opencode.jsonc");
+        // Same inputs, same root mtime, inside the TTL: hit.
+        assert!(shim_cache_hit(
+            &cache,
+            &roots,
+            real,
+            &[Some(touched)],
+            t0 + Duration::from_millis(500)
+        ));
+        // A top-level entry appeared/disappeared under the root (new test
+        // mkdtemp, disposal): miss, so per-test discovery rescans.
+        assert!(!shim_cache_hit(&cache, &roots, real, &[Some(touched + Duration::from_secs(1))], t0));
+        assert!(!shim_cache_hit(&cache, &roots, real, &[None], t0));
+        // Env inputs changed: miss.
+        assert!(!shim_cache_hit(&cache, &[PathBuf::from("/tmp/other")], real, &[Some(touched)], t0));
+        assert!(!shim_cache_hit(
+            &cache,
+            &roots,
+            Path::new("/tmp/root/other.jsonc"),
+            &[Some(touched)],
+            t0
+        ));
+        // TTL bound even when nothing observable changed.
+        assert!(!shim_cache_hit(
+            &cache,
+            &roots,
+            real,
+            &[Some(touched)],
+            t0 + SHIM_GLOBAL_CACHE_TTL + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn find_shim_global_dir_uncached_picks_recent_global() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("opencode-rust-shim-scan-{}-{nanos}", std::process::id()));
+        let with_config = root.join("case/global");
+        let empty = root.join("empty/global");
+        std::fs::create_dir_all(&with_config).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(with_config.join("opencode.json"), "{}").unwrap();
+        let real = root.join("real/opencode.jsonc");
+        let found = find_shim_global_dir_uncached(&[root.clone()], &real);
+        assert_eq!(found, Some(absolutize_path(&with_config)));
+        // Only the empty (freshly created) global dir: still the shim global.
+        std::fs::remove_file(with_config.join("opencode.json")).unwrap();
+        let found = find_shim_global_dir_uncached(&[root.clone()], &real);
+        assert!(found.is_some(), "empty recent global dir is a candidate");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// Primary global config directory: `OPENCODE_RUST_GLOBAL_CONFIG_DIR`, else
-/// the shim heuristic above, else `$XDG_CONFIG_HOME/opencode` (or
+/// the (cached) shim heuristic above, else `$XDG_CONFIG_HOME/opencode` (or
 /// `~/.config/opencode`). Matches the PATCH target choice in routes_misc.
-fn resolved_global_config_dir() -> PathBuf {
+pub(crate) fn resolved_global_config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("OPENCODE_RUST_GLOBAL_CONFIG_DIR") {
         if !dir.is_empty() {
             return absolutize_path(Path::new(&dir));
