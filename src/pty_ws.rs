@@ -41,11 +41,14 @@
 //!   `control`/`resize`, or a JSON text frame such as
 //!   `{"cols":120,"rows":40}` arriving here) performs a real
 //!   `TIOCSWINSZ` and the running program observes the new size
-//!   (plus `SIGWINCH`). On the fallback paths (no master spawn: the
-//!   util-linux `script` + fd-scrubbing wrapper chain, whose initial
-//!   winsize is set by an inner `stty cols/rows` prefix before
-//!   `exec`, or plain stdio pipes) no master fd is held, so resize
-//!   stays **recorded-only** as a [`TerminalSize`].
+//!   (plus `SIGWINCH`). On the `script` fallback (no master spawn:
+//!   the util-linux `script` + fd-scrubbing wrapper chain, whose
+//!   initial winsize is set by an inner `stty cols/rows` prefix before
+//!   `exec`) no master fd is held, but post-spawn resize is still
+//!   applied for real on Linux via the slave-`stty` relay (see
+//!   `script_fallback_resize`); elsewhere it stays recorded-only. On
+//!   plain stdio pipes there is no tty at all, so resize stays
+//!   **recorded-only** as a [`TerminalSize`].
 //! - Line discipline (`isatty() == true`, kernel echo, canonical
 //!   input, ONLCR) holds only on that real-PTY path. On the stdio
 //!   fallback the shell is non-interactive: no prompt, no echo of
@@ -80,6 +83,12 @@
 //! the connect-token check) is specified in `docs/r4-pty-notes.md`; this
 //! file intentionally does not touch `main.rs` or `routes_misc.rs`.
 
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::{Config as VtConfig, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -111,9 +120,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// real initial winsize on the master-backed spawn path (see
 /// [`spawn_terminal_clean`]) and, on that path, post-spawn changes
 /// are applied with a real PTY window-size ioctl; on the
-/// `script`+wrapper fallback only the initial size is real and
-/// post-spawn changes are record-only, and with a stdio shell the
-/// size is bookkeeping only (see the module-level limitations).
+/// `script`+wrapper fallback post-spawn changes are applied for real
+/// via the slave-`stty` relay on Linux (record-only elsewhere), and
+/// with a stdio shell the size is bookkeeping only (see the
+/// module-level limitations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalSize {
     /// Columns (`cols` / `columns` in resize messages).
@@ -172,6 +182,182 @@ fn master_resize(master: &MasterPtyHandle, size: TerminalSize) {
     let size = effective_size(size);
     if let Err(err) = lock(master).resize(pty_size(size)) {
         tracing::warn!("pty_ws: master winsize resize to {}x{} failed: {err}", size.cols, size.rows);
+    }
+}
+
+/// Slave device path (`/dev/pts/N`) serving a `script`-fallback child
+/// rooted at `root_pid` (the `script` process), discovered on Linux by
+/// walking `/proc` descendants (shallowest first) for a std fd whose
+/// target is the slave. `None` off Linux, when no descendant holds a
+/// pts std fd (stdio fallback, child already gone), or on any `/proc`
+/// read failure.
+#[cfg(target_os = "linux")]
+fn script_slave_path(root_pid: u32) -> Option<PathBuf> {
+    if root_pid == 0 {
+        return None;
+    }
+    let mut parents: HashMap<u32, u32> = HashMap::new();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else { continue };
+        let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        // rest[0] = state, rest[1] = ppid.
+        let Some(ppid) = rest.get(1).and_then(|v| v.parse::<u32>().ok()) else {
+            continue;
+        };
+        parents.insert(pid, ppid);
+    }
+    let mut candidates: Vec<(usize, u32)> = Vec::new();
+    for &pid in parents.keys() {
+        if pid == root_pid {
+            continue;
+        }
+        let mut cur = pid;
+        let mut depth = 0usize;
+        loop {
+            if cur == root_pid {
+                candidates.push((depth, pid));
+                break;
+            }
+            let Some(&next) = parents.get(&cur) else { break };
+            cur = next;
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+        }
+    }
+    candidates.sort_unstable();
+    for (_, pid) in candidates {
+        for fd in ["0", "1", "2"] {
+            let Ok(target) = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")) else {
+                continue;
+            };
+            if target.to_str().is_some_and(|path| path.starts_with("/dev/pts/")) {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+/// Non-Linux stub for [`script_slave_path`]: no `/proc` discovery, so
+/// the `script` fallback stays record-only there.
+#[cfg(not(target_os = "linux"))]
+fn script_slave_path(_root_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+/// Best-effort real resize for the `script(1)` fallback, whose PTY
+/// master lives inside the `script` process (this process holds only
+/// pipes to its stdio, so there is no master fd to `TIOCSWINSZ`).
+///
+/// Mechanism (probe-verified on Linux, child `stty size` observed the
+/// new size): discover the slave path from a descendant's std fd
+/// ([`script_slave_path`], cached — the pts number is stable for the
+/// session), open it `O_RDWR|O_NOCTTY`, and run external `stty cols …
+/// rows …` with that fd as stdin; `stty`'s `TIOCSWINSZ` on the slave
+/// resizes the pair and the kernel `SIGWINCH`es the foreground group.
+/// Rejected alternatives, also probed: `SIGWINCH` to `script`/child
+/// group alone changes nothing (no size change to announce; `script`'s
+/// stdin is a pipe, so it propagates no size); opening
+/// `/proc/<script-pid>/fd/<ptmx fd>` creates a NEW unrelated PTY
+/// (`stty` exits 0, child size unchanged — do not use); injecting
+/// `stty …` text into the terminal input would be consumed as program
+/// input. Safe std cannot issue the ioctl itself (`#![forbid(
+/// unsafe_code)]`, no `libc` dependency), hence the external `stty`,
+/// the same tool the spawn-time prefix uses. Any failure (no slave,
+/// no `stty`, open/spawn error) is logged and leaves the caller's
+/// recorded size standing (record-only degradation).
+fn script_fallback_resize(root_pid: u32, slave_cache: &Mutex<Option<PathBuf>>, size: TerminalSize) {
+    let size = effective_size(size);
+    let slave = {
+        let mut cached = lock(slave_cache);
+        if cached.is_none() {
+            *cached = script_slave_path(root_pid);
+        }
+        cached.clone()
+    };
+    let Some(slave) = slave else {
+        tracing::debug!(
+            "pty_ws: script fallback resize to {}x{} record-only: no pts slave discovered for pid {root_pid}",
+            size.cols,
+            size.rows
+        );
+        return;
+    };
+    let Some(stty) = find_on_path("stty") else {
+        tracing::warn!(
+            "pty_ws: script fallback resize to {}x{} record-only: no stty on PATH",
+            size.cols,
+            size.rows
+        );
+        return;
+    };
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true).write(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOCTTY: never acquire the slave as this process's
+        // controlling terminal.
+        open_options.custom_flags(0o400);
+    }
+    let slave_file = match open_options.open(&slave) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(
+                "pty_ws: script fallback resize to {}x{} failed to open slave {}: {err}; record-only",
+                size.cols,
+                size.rows,
+                slave.display()
+            );
+            *lock(slave_cache) = None;
+            return;
+        }
+    };
+    let cols = size.cols.to_string();
+    let rows = size.rows.to_string();
+    let clear_cache = |cache: &Mutex<Option<PathBuf>>| *lock(cache) = None;
+    match Command::new(&stty)
+        .args(["cols", &cols, "rows", &rows])
+        .stdin(Stdio::from(slave_file))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {
+            tracing::debug!(
+                "pty_ws: script fallback resize to {}x{} applied via stty on {}",
+                size.cols,
+                size.rows,
+                slave.display()
+            );
+        }
+        Ok(status) => {
+            tracing::warn!(
+                "pty_ws: script fallback resize to {}x{} via stty {} failed: {status}; record-only",
+                size.cols,
+                size.rows,
+                stty.display()
+            );
+            clear_cache(slave_cache);
+        }
+        Err(err) => {
+            tracing::warn!(
+                "pty_ws: script fallback resize to {}x{} failed to spawn stty {}: {err}; record-only",
+                size.cols,
+                size.rows,
+                stty.display()
+            );
+            clear_cache(slave_cache);
+        }
     }
 }
 
@@ -239,6 +425,280 @@ fn kill_and_wait(child: &mut (dyn portable_pty::Child + Send + Sync)) {
     let _ = child.wait();
 }
 
+/// [`Dimensions`] adapter wrapping a recorded [`TerminalSize`] for the
+/// `alacritty_terminal` emulator (probe `TermSize`, r42 doc §4/§6).
+#[derive(Debug, Clone, Copy)]
+struct VtSize {
+    cols: usize,
+    rows: usize,
+}
+
+impl VtSize {
+    fn from_terminal(size: TerminalSize) -> Self {
+        let size = effective_size(size);
+        Self {
+            cols: usize::from(size.cols),
+            rows: usize::from(size.rows),
+        }
+    }
+}
+
+impl Dimensions for VtSize {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// Stateful VT emulator fed incrementally with every captured output
+/// chunk (r42 doc §6): one `Processor` + `Term` per terminal, tapped at
+/// [`OutputBuffer::append`] (and, for store-only sessions, at
+/// [`PersistentPtyHub::append_output`]). Keeping a single stateful
+/// `Processor` per terminal means arbitrary chunk boundaries cannot
+/// lose escape sequences or split UTF-8: `advance` carries partial
+/// sequences across calls.
+///
+/// Query replies (DA/DSR responses the parser generates) are discarded:
+/// `VoidListener` drops them instead of forwarding them to the child
+/// stdin. That matches the pre-emulator behaviour (no replies at all)
+/// but diverges from upstream daemon `forward_replies`; wiring replies
+/// to the stdin writer queue is a separable follow-up (r42 doc §6).
+/// Scrolling history is 0 (visible screen only), bounding memory to
+/// roughly `cols * rows` cells (24 B each, primary + alt grids).
+struct VtFeed {
+    parser: Processor,
+    term: Term<VoidListener>,
+}
+
+impl std::fmt::Debug for VtFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VtFeed").finish()
+    }
+}
+
+impl VtFeed {
+    fn new(size: TerminalSize) -> Self {
+        let mut config = VtConfig::default();
+        config.scrolling_history = 0;
+        Self {
+            parser: Processor::new(),
+            term: Term::new(config, &VtSize::from_terminal(size), VoidListener),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.parser.advance(&mut self.term, bytes);
+        }
+    }
+
+    fn resize(&mut self, size: TerminalSize) {
+        self.term.resize(VtSize::from_terminal(size));
+    }
+
+    /// Emulator cursor as wire `(x, y)`: column, then 0-based row from
+    /// the top (`Line(0)` is the top row in alacritty_terminal 0.26).
+    fn cursor(&self) -> (u32, u32) {
+        let point = self.term.grid().cursor.point;
+        let x = u32::try_from(point.column.0).unwrap_or(0);
+        let y = u32::try_from(point.line.0).unwrap_or(0);
+        (x, y)
+    }
+
+    fn checkpoint_bytes(&self) -> Vec<u8> {
+        format_vt(&self.term)
+    }
+
+    fn checkpoint_base64(&self) -> String {
+        base64_encode(&self.checkpoint_bytes())
+    }
+}
+
+/// Shareable [`VtFeed`] for store-only sessions: clones share one
+/// emulator (same-session semantics), keeping
+/// [`PersistentSession`]'s `Clone` derive compiling.
+#[derive(Clone)]
+struct SharedVtFeed(Arc<Mutex<VtFeed>>);
+
+impl std::fmt::Debug for SharedVtFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedVtFeed").finish()
+    }
+}
+
+impl SharedVtFeed {
+    fn new(size: TerminalSize) -> Self {
+        Self(Arc::new(Mutex::new(VtFeed::new(size))))
+    }
+
+    fn feed(&self, bytes: &[u8]) {
+        lock(&self.0).feed(bytes);
+    }
+
+    fn resize(&self, size: TerminalSize) {
+        lock(&self.0).resize(size);
+    }
+
+    fn cursor(&self) -> (u32, u32) {
+        lock(&self.0).cursor()
+    }
+
+    fn checkpoint_base64(&self) -> String {
+        lock(&self.0).checkpoint_base64()
+    }
+}
+
+fn vt_is_default_blank(cell: &Cell) -> bool {
+    cell.c == ' ' && *cell == Cell::default()
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn vt_push_color(out: &mut String, color: &Color, fg: bool) {
+    match color {
+        Color::Named(NamedColor::Foreground) if fg => {}
+        Color::Named(NamedColor::Background) if !fg => {}
+        Color::Named(n) => {
+            let v = *n as u16;
+            if v <= 7 {
+                out.push_str(&format!(";{}", if fg { 30 } else { 40 } + v));
+            } else if v <= 15 {
+                out.push_str(&format!(";{}", if fg { 90 } else { 100 } + v - 8));
+            }
+            // Dim/cursor named colors (v > 15) have no SGR form here;
+            // the probe formatter dropped them too (documented loss).
+        }
+        Color::Indexed(i) => out.push_str(&format!(";{};5;{}", if fg { 38 } else { 48 }, i)),
+        Color::Spec(rgb) => out.push_str(&format!(";{};2;{};{};{}", if fg { 38 } else { 48 }, rgb.r, rgb.g, rgb.b)),
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn vt_push_sgr(out: &mut String, cell: &Cell) {
+    out.push_str("\x1b[0");
+    let f = cell.flags;
+    if f.contains(Flags::BOLD) {
+        out.push_str(";1");
+    }
+    if f.contains(Flags::DIM) {
+        out.push_str(";2");
+    }
+    if f.contains(Flags::ITALIC) {
+        out.push_str(";3");
+    }
+    if f.contains(Flags::UNDERLINE) {
+        out.push_str(";4");
+    }
+    if f.contains(Flags::DOUBLE_UNDERLINE) {
+        out.push_str(";4:2");
+    }
+    if f.contains(Flags::UNDERCURL) {
+        out.push_str(";4:3");
+    }
+    if f.contains(Flags::DOTTED_UNDERLINE) {
+        out.push_str(";4:4");
+    }
+    if f.contains(Flags::DASHED_UNDERLINE) {
+        out.push_str(";4:5");
+    }
+    if f.contains(Flags::INVERSE) {
+        out.push_str(";7");
+    }
+    if f.contains(Flags::HIDDEN) {
+        out.push_str(";8");
+    }
+    if f.contains(Flags::STRIKEOUT) {
+        out.push_str(";9");
+    }
+    vt_push_color(out, &cell.fg, true);
+    vt_push_color(out, &cell.bg, false);
+    out.push('m');
+}
+
+/// Semantic VT repaint of the visible screen (probe formatter, r42 doc
+/// §6): clear+home, optional alt-screen entry, per-row SGR-on-change
+/// (named/256/RGB fg+bg, bold/dim/italic/underline kinds/inverse/
+/// hidden/strike), trailing default blanks trimmed, reset, optional
+/// insert-mode / bracketed-paste re-emit, then a final cursor CUP
+/// (mirroring upstream daemon's appended `\x1b[{y+1};{x+1}H`) plus
+/// cursor visibility. Wide-char spacers are skipped; `'\0'` cells
+/// emit as spaces. This is segment-equivalent, NOT byte-identical to
+/// upstream libghostty output: tabstops, scroll region, charsets,
+/// OSC-7 pwd, protection and the kitty-keyboard stack are not
+/// recovered (alacritty_terminal keeps scroll-region/tabstops in
+/// private fields with no getters) — known losses per r42 doc §5.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn format_vt(term: &Term<VoidListener>) -> Vec<u8> {
+    let cols = term.columns();
+    let rows = term.screen_lines();
+    let mode = *term.mode();
+    let mut out = String::from("\x1b[0m\x1b[2J\x1b[H");
+    if mode.contains(TermMode::ALT_SCREEN) {
+        out.push_str("\x1b[?1049h");
+    }
+    let mut last_row: Option<usize> = None;
+    for r in 0..rows {
+        let line = Line(r as i32);
+        if (0..cols).any(|c| !vt_is_default_blank(&term.grid()[line][Column(c)])) {
+            last_row = Some(r);
+        }
+    }
+    let default = Cell::default();
+    let mut cur_style: Option<Cell> = None;
+    for r in 0..=last_row.unwrap_or(0) {
+        let Some(last) = last_row else { break };
+        let line = Line(r as i32);
+        let mut last_col = 0usize;
+        for c in 0..cols {
+            let cell = &term.grid()[line][Column(c)];
+            if !(cell.c == ' '
+                && cell.flags.intersects(
+                    Flags::BOLD | Flags::DIM | Flags::ITALIC | Flags::UNDERLINE | Flags::INVERSE | Flags::HIDDEN | Flags::STRIKEOUT,
+                )
+                && *cell == default)
+            {
+                if !vt_is_default_blank(cell) {
+                    last_col = c;
+                }
+            }
+        }
+        for c in 0..=last_col {
+            let cell = &term.grid()[line][Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let style_key = Cell { c: ' ', ..cell.clone() };
+            if cur_style.as_ref() != Some(&style_key) {
+                vt_push_sgr(&mut out, cell);
+                cur_style = Some(style_key);
+            }
+            out.push(if cell.c == '\0' { ' ' } else { cell.c });
+        }
+        if r < last {
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("\x1b[0m");
+    if mode.contains(TermMode::INSERT) {
+        out.push_str("\x1b[4h");
+    }
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        out.push_str("\x1b[?2004h");
+    }
+    let cur = term.grid().cursor.point;
+    out.push_str(&format!("\x1b[{};{}H", cur.line.0 + 1, cur.column.0 + 1));
+    out.push_str(if mode.contains(TermMode::SHOW_CURSOR) {
+        "\x1b[?25h"
+    } else {
+        "\x1b[?25l"
+    });
+    out.into_bytes()
+}
+
 /// Bounded replay ring for one hub child's captured output.
 ///
 /// Mirrors the upstream daemon's `ReplayBuffer`
@@ -265,6 +725,11 @@ struct OutputBuffer {
     /// Unmatched OSC tail carried across appends (`ESC ] …` with no BEL
     /// or ST yet, or a lone trailing ESC).
     osc_pending: Vec<u8>,
+    /// Stateful VT emulator fed every appended chunk under this
+    /// buffer's lock (single-lock discipline, r42 doc §6), so the
+    /// checkpoint mint never replays the ring and chunk boundaries
+    /// cannot lose escape sequences.
+    vt: VtFeed,
 }
 
 /// Cap on a carried unterminated OSC sequence; longer garbage tails are
@@ -273,6 +738,10 @@ const OSC_PENDING_CAP: usize = 8192;
 
 impl OutputBuffer {
     fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacity_and_size(capacity, TerminalSize::default())
+    }
+
+    fn with_capacity_and_size(capacity: usize, vt_size: TerminalSize) -> Self {
         Self {
             bytes: std::collections::VecDeque::with_capacity(capacity.min(64 * 1024)),
             total: 0,
@@ -280,6 +749,7 @@ impl OutputBuffer {
             eof_readers: 0,
             shell_title: None,
             osc_pending: Vec::new(),
+            vt: VtFeed::new(vt_size),
         }
     }
 
@@ -343,6 +813,10 @@ impl OutputBuffer {
     /// new absolute next write offset (`total`).
     fn append(&mut self, chunk: &[u8]) -> u64 {
         self.scan_osc_titles(chunk);
+        // Feed the emulator incrementally (stateful parser: partial
+        // escapes/UTF-8 survive chunk boundaries) under this same
+        // lock, even when the ring capacity is 0 or evicts below.
+        self.vt.feed(chunk);
         self.total = self.total.saturating_add(chunk.len() as u64);
         if self.capacity == 0 {
             self.bytes.clear();
@@ -403,9 +877,18 @@ pub struct PtyHandle {
     stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     /// Opened PTY master for master-backed spawns: post-spawn
     /// [`PtyHandle::set_size`] performs a real `TIOCSWINSZ` through
-    /// it. `None` on the `script`/stdio fallback paths (record-only
-    /// resize there).
+    /// it. `None` on the `script`/stdio fallback paths.
     master: Option<MasterPtyHandle>,
+    /// `true` only for the `script(1)` fallback spawn (real PTY, no
+    /// master held): `set_size` then applies the resize for real via
+    /// the slave-`stty` relay ([`script_fallback_resize`], Linux).
+    /// `false` on the master path (`master` is `Some`) and the stdio
+    /// fallback (no tty at all: record-only resize).
+    script_fallback: bool,
+    /// Cached slave path discovered by [`script_fallback_resize`]
+    /// (`None` until first successful discovery; cleared on relay
+    /// failure so the next resize re-discovers).
+    script_slave: Arc<Mutex<Option<PathBuf>>>,
     size: Arc<Mutex<TerminalSize>>,
     /// Captured stdout/stderr ring, fed by reader threads from spawn
     /// (independent of any socket attach) and shared by all clones.
@@ -502,9 +985,9 @@ fn attach_promote_latest_locked(state: &mut HandleAttachState) -> Option<String>
 }
 
 impl PtyHandle {
-    /// Create a handle for a spawned stdio/`script` child (a plain
-    /// [`Child`]) with the create-time recorded size (zero dimensions
-    /// fall back to 80x24). Such children have no PTY master, so
+    /// Create a handle for a spawned stdio child (a plain [`Child`])
+    /// with the create-time recorded size (zero dimensions fall back
+    /// to 80x24). Such children have no PTY master and no tty, so
     /// post-spawn resize is record-only.
     pub(crate) fn new_with_size(id: String, cmd: Vec<String>, cwd: PathBuf, mut child: Child, size: TerminalSize) -> Self {
         let stdin = child.stdin.take().map(|stdin| Box::new(stdin) as Box<dyn Write + Send>);
@@ -515,7 +998,7 @@ impl PtyHandle {
         if let Some(stderr) = child.stderr.take() {
             readers.push(Box::new(stderr));
         }
-        Self::from_parts(id, cmd, cwd, Box::new(child), stdin, readers, size, None)
+        Self::from_parts(id, cmd, cwd, Box::new(child), stdin, readers, size, None, false)
     }
 
     /// Create a handle for a [`TerminalChild`] from
@@ -524,6 +1007,9 @@ impl PtyHandle {
     /// trait-object writer/reader and the opened master is retained
     /// so [`PtyHandle::set_size`] performs a real winsize ioctl.
     pub(crate) fn new_with_terminal(id: String, cmd: Vec<String>, cwd: PathBuf, term: TerminalChild, size: TerminalSize) -> Self {
+        // Real PTY without a retained master == the `script` fallback:
+        // post-spawn resize goes through the slave-`stty` relay.
+        let script_fallback = term.is_real_pty && term.master.is_none();
         let mut readers: Vec<Box<dyn Read + Send>> = Vec::new();
         if let Some(stdout) = term.stdout {
             readers.push(stdout);
@@ -531,7 +1017,7 @@ impl PtyHandle {
         if let Some(stderr) = term.stderr {
             readers.push(stderr);
         }
-        Self::from_parts(id, cmd, cwd, term.child, term.stdin, readers, size, term.master)
+        Self::from_parts(id, cmd, cwd, term.child, term.stdin, readers, size, term.master, script_fallback)
     }
 
     /// Shared constructor: one buffer-reader thread per output
@@ -549,9 +1035,13 @@ impl PtyHandle {
         readers: Vec<Box<dyn Read + Send>>,
         size: TerminalSize,
         master: Option<MasterPtyHandle>,
+        script_fallback: bool,
     ) -> Self {
         let pid = child.process_id().unwrap_or(0);
-        let output = Arc::new(Mutex::new(OutputBuffer::with_capacity(PERSISTENT_REPLAY_CAPACITY_BYTES)));
+        let output = Arc::new(Mutex::new(OutputBuffer::with_capacity_and_size(
+            PERSISTENT_REPLAY_CAPACITY_BYTES,
+            size,
+        )));
         let mut output_readers = 0u32;
         for reader in readers {
             spawn_buffer_reader(reader, Arc::clone(&output));
@@ -565,6 +1055,8 @@ impl PtyHandle {
             child: Arc::new(Mutex::new(child)),
             stdin: Arc::new(Mutex::new(stdin)),
             master,
+            script_fallback,
+            script_slave: Arc::new(Mutex::new(None)),
             size: Arc::new(Mutex::new(effective_size(size))),
             output,
             output_readers,
@@ -583,14 +1075,20 @@ impl PtyHandle {
     /// master-backed handle (directly opened PTY) the new size is
     /// also applied to the running child with a real `TIOCSWINSZ`
     /// (best-effort: ioctl failures are logged, the record stands).
-    /// On the `script`/stdio fallback paths this process holds no
-    /// PTY master fd, so only the create-time size (set at spawn) is
-    /// real winsize and post-spawn changes stay record-only.
+    /// On the `script` fallback the size is applied for real via the
+    /// slave-`stty` relay (Linux; [`script_fallback_resize`], likewise
+    /// best-effort). On the stdio fallback there is no tty, so the
+    /// change stays record-only.
     pub fn set_size(&self, size: TerminalSize) -> TerminalSize {
         let previous = std::mem::replace(&mut *lock(&self.size), size);
         if let Some(master) = &self.master {
             master_resize(master, size);
+        } else if self.script_fallback {
+            script_fallback_resize(self.pid, &self.script_slave, size);
         }
+        // Resize the VT emulator before any checkpoint mint that
+        // follows (upstream resize-then-format ordering, r42 doc §6).
+        lock(&self.output).vt.resize(size);
         previous
     }
 
@@ -689,6 +1187,33 @@ impl PtyHandle {
         let text = snapshot_text(&buf.retained());
         let output = serde_json::json!({ "head": buf.oldest(), "tail": buf.total });
         (text, output)
+    }
+
+    /// Segment-equivalent VT checkpoint (base64), minted from the
+    /// stateful emulator fed at [`OutputBuffer::append`]: visible
+    /// screen repaint with colors/cursor/alt-screen (r42 doc §6).
+    /// This is the single mint path for every `checkpoint` /
+    /// `checkpoint_base64` wire field on this handle; the plain
+    /// `text` projection ([`PtyHandle::snapshot_text`]) is unchanged.
+    /// Never empty: even an empty screen formats to clear/home/CUP VT.
+    #[must_use]
+    pub fn checkpoint_base64(&self) -> String {
+        lock(&self.output).vt.checkpoint_base64()
+    }
+
+    /// Emulator cursor as wire `(x, y)` (0-based column, row from top).
+    #[must_use]
+    pub fn vt_cursor(&self) -> (u32, u32) {
+        lock(&self.output).vt.cursor()
+    }
+
+    /// Atomic `(text, checkpoint_base64, cursor)` under one output
+    /// lock, so snapshot replies never pair stale text with a newer
+    /// checkpoint/cursor from a reader-thread append in between.
+    #[must_use]
+    pub fn snapshot_text_checkpoint_cursor(&self) -> (String, String, (u32, u32)) {
+        let buf = lock(&self.output);
+        (snapshot_text(&buf.retained()), buf.vt.checkpoint_base64(), buf.vt.cursor())
     }
 
     /// Shell-set title parsed from OSC 0/2 sequences in the captured
@@ -846,7 +1371,7 @@ impl PtyHandle {
         if size_changed {
             drop(state);
             self.set_size(TerminalSize::new(cols, rows));
-            let checkpoint_base64 = snapshot_checkpoint_base64(&self.snapshot_text());
+            let checkpoint_base64 = self.checkpoint_base64();
             let mut state = lock(&self.attach);
             let resized = serde_json::json!({
                 "type": "resized",
@@ -876,7 +1401,7 @@ impl PtyHandle {
             }
         }
         self.set_size(TerminalSize::new(cols, rows));
-        let checkpoint_base64 = snapshot_checkpoint_base64(&self.snapshot_text());
+        let checkpoint_base64 = self.checkpoint_base64();
         let mut state = lock(&self.attach);
         let resized = serde_json::json!({
             "type": "resized",
@@ -1103,10 +1628,13 @@ impl PtyHub {
 
     /// Like [`PtyHub::create_with_id_env`] with an explicit create-time
     /// [`TerminalSize`]: the size is recorded on the handle and, when
-    /// the `script`+wrapper chain is available, becomes the child's
-    /// real initial winsize ([`spawn_terminal_clean`]). Without the
-    /// chain the child is a stdio pipe and the size is record-only.
-    /// Post-spawn resize stays record-only either way.
+    /// the master spawn or the `script`+wrapper chain is available,
+    /// becomes the child's real initial winsize
+    /// ([`spawn_terminal_clean`]). Without a real PTY the child is a
+    /// stdio pipe and the size is record-only. Post-spawn resize is
+    /// real on both real-PTY paths (master ioctl, or the
+    /// slave-`stty` relay on the `script` fallback) and record-only
+    /// on the stdio path.
     pub fn create_with_id_env_size(
         &self,
         id: String,
@@ -1154,7 +1682,8 @@ impl PtyHub {
         // never sees stdin EOF). When the master spawn is
         // unavailable, `spawn_terminal_clean` falls back to the
         // `script`+fd-closing-wrapper chain (real initial winsize,
-        // record-only resize), then to the stdio spawn, preserving
+        // post-spawn resize via the slave-`stty` relay), then to the
+        // stdio spawn, preserving
         // the spawn-failure contract (missing program/cwd -> `Err`,
         // nothing inserted). Unsized creates keep that stdio spawn
         // unconditionally (the ordinary `pty_create` registration
@@ -1441,6 +1970,13 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
             }
         }
     };
+    // `script` fallback (real PTY, no retained master): post-spawn
+    // resize goes through the slave-`stty` relay keyed by the script
+    // pid (see `script_fallback_resize`); stdio fallback stays None.
+    let script_fallback_pid = (term.is_real_pty && term.master.is_none())
+        .then(|| term.child.process_id().unwrap_or(0))
+        .filter(|pid| *pid > 0);
+    let script_slave_cache = Mutex::new(None);
     let mut child = term.child;
     let master = term.master;
     let Some(stdin) = term.stdin else {
@@ -1494,9 +2030,11 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
                             last_size = size;
                             if let Some(master) = &master {
                                 master_resize(master, size);
+                            } else if let Some(pid) = script_fallback_pid {
+                                script_fallback_resize(pid, &script_slave_cache, size);
                             }
                             tracing::debug!(
-                                "pty_ws: resize cols={} rows={} (real ioctl on master-backed spawn, record-only otherwise)",
+                                "pty_ws: resize cols={} rows={} (real ioctl on master/`script`-fallback spawn, record-only on stdio)",
                                 size.cols,
                                 size.rows
                             );
@@ -2330,13 +2868,17 @@ mod tests {
                 .any(|e| e["type"] == "controller_changed" && e["attachment_id"] == "obs"),
             "previous controller sees demotion broadcast: {ctrl_events:?}"
         );
-        let expected_checkpoint = base64_encode(b"hello screen");
         assert!(
-            ctrl_events.iter().any(|e| e["type"] == "resized"
-                && e["cols"] == 90
-                && e["rows"] == 25
-                && e["checkpoint_base64"].as_str() == Some(expected_checkpoint.as_str())),
-            "resized checkpoint is base64(snapshot text) approximation: {ctrl_events:?}"
+            ctrl_events.iter().any(|e| {
+                e["type"] == "resized"
+                    && e["cols"] == 90
+                    && e["rows"] == 25
+                    && e["checkpoint_base64"]
+                        .as_str()
+                        .and_then(base64_decode)
+                        .is_some_and(|bytes| bytes.starts_with(b"\x1b[0m\x1b[2J") && bytes.windows(12).any(|w| w == b"hello screen"))
+            }),
+            "resized checkpoint is segment-equivalent VT repaint: {ctrl_events:?}"
         );
 
         // Detaching the controller re-promotes the latest-control
@@ -2682,6 +3224,10 @@ pub struct PersistentSession {
     /// when the owning stream detaches (promoting no one — the next
     /// `attach` becomes controller). `None` at creation.
     pub controller: Option<String>,
+    /// Stateful VT emulator fed in [`PersistentPtyHub::append_output`]
+    /// (shared across clones); backs the `snapshot` checkpoint/cursor
+    /// fallback when no stored checkpoint was set (r42 doc §6).
+    vt: SharedVtFeed,
 }
 
 impl PersistentSession {
@@ -2770,6 +3316,7 @@ impl PersistentPtyHub {
                 rows: size.rows,
                 created_ms: u64::try_from(crate::types::now_ms()).unwrap_or(0),
                 controller: None,
+                vt: SharedVtFeed::new(size),
             };
             let info = session.info_value();
             sessions.insert(id, session);
@@ -2792,6 +3339,7 @@ impl PersistentPtyHub {
             session.buffer.drain(..excess);
         }
         session.tail = session.head.saturating_sub(session.buffer.len() as u64);
+        session.vt.feed(bytes);
         Some(session.head)
     }
 
@@ -2818,13 +3366,13 @@ impl PersistentPtyHub {
     }
 
     /// Spec `PersistentPty.Snapshot` value:
-    /// `{info, text, checkpoint, cursor:{x:0,y:0}}`, where `text` is
+    /// `{info, text, checkpoint, cursor:{x,y}}`, where `text` is
     /// [`snapshot_text`] of the retained ring (lossy UTF-8, ANSI escape
     /// sequences stripped, carriage-return handling applied; see the
     /// snapshot-text section at the end of this file) and `checkpoint` is
-    /// the stored checkpoint string when one was set, otherwise
-    /// `base64(snapshot_text)` — a documented approximation, NOT
-    /// serialized VT/ghostty state (empty only when the text is empty).
+    /// the stored checkpoint string when one was set, otherwise the
+    /// segment-equivalent VT checkpoint from the session emulator
+    /// (r42 doc §6; never empty). `cursor` is the emulator cursor.
     /// `None` for an unknown id.
     ///
     /// This store is local-only: it serves sessions registered here
@@ -2837,12 +3385,13 @@ impl PersistentPtyHub {
         sessions.get(id).map(|session| {
             let retained: Vec<u8> = session.buffer.iter().copied().collect();
             let text = snapshot_text(&retained);
-            let checkpoint = session.checkpoint.clone().unwrap_or_else(|| snapshot_checkpoint_base64(&text));
+            let checkpoint = session.checkpoint.clone().unwrap_or_else(|| session.vt.checkpoint_base64());
+            let (cursor_x, cursor_y) = session.vt.cursor();
             serde_json::json!({
                 "info": session.info_value(),
                 "text": text,
                 "checkpoint": checkpoint,
-                "cursor": { "x": 0, "y": 0 },
+                "cursor": { "x": cursor_x, "y": cursor_y },
             })
         })
     }
@@ -2860,6 +3409,8 @@ impl PersistentPtyHub {
             Some(session) => {
                 session.cols = size.cols;
                 session.rows = size.rows;
+                // Resize emulator before any later checkpoint mint.
+                session.vt.resize(size);
                 true
             }
             None => false,
@@ -3055,20 +3606,6 @@ pub fn persistent_daemon_dir_name() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let hex = |range: std::ops::Range<usize>| b[range].iter().map(|x| format!("{x:02x}")).collect::<String>();
     format!("{}-{}-{}-{}-{}", hex(0..4), hex(4..6), hex(6..8), hex(8..10), hex(10..16))
-}
-
-/// Checkpoint payload for `resized` frames and snapshots: base64 of
-/// the snapshot text. Documented approximation — NOT serialized
-/// VT/ghostty screen state (stdio-pipe children have no emulator);
-/// upstream assertions check only that the wire value is a base64
-/// string decoding to non-empty bytes when the screen has content.
-/// Empty text yields `""` (base64 of empty).
-fn snapshot_checkpoint_base64(text: &str) -> String {
-    if text.is_empty() {
-        String::new()
-    } else {
-        base64_encode(text.as_bytes())
-    }
 }
 
 /// Standard base64 (with padding) encoding, for protocol-9
@@ -3590,19 +4127,37 @@ impl PersistentDaemon {
     }
 
     fn own_snapshot(&self, terminal: &DaemonTerminal) -> serde_json::Value {
-        let text = terminal.handle.snapshot_text();
-        // No ghostty screen state exists in this stdio daemon; the
-        // snapshot text stands in as the checkpoint payload (non-empty
-        // whenever the screen has content, as upstream tests assert).
-        let checkpoint_base64 = snapshot_checkpoint_base64(&text);
+        // One mint path (r42 doc §6): segment-equivalent VT checkpoint
+        // + real emulator cursor; `text` stays the retained-ring
+        // projection. Atomic under one output lock.
+        let (text, checkpoint_base64, (cursor_x, cursor_y)) = terminal.handle.snapshot_text_checkpoint_cursor();
         serde_json::json!({
             "type": "snapshot",
             "process": terminal.process_value(),
             "text": text,
             "checkpoint_base64": checkpoint_base64,
-            "cursor_x": 0,
-            "cursor_y": 0,
+            "cursor_x": cursor_x,
+            "cursor_y": cursor_y,
         })
+    }
+
+    /// Protocol-9 snapshot for a legacy (routes_misc-owned) terminal
+    /// reached through the daemon listener: same single mint path via
+    /// the live handle when one exists. Falls back to the routes_misc
+    /// helper only for metas with no live handle in this process
+    /// (imported metas; their checkpoint stays empty there).
+    fn daemon_snapshot_via_handle(&self, id: u64) -> Option<serde_json::Value> {
+        let handle = crate::routes_misc::persistent_daemon_handle(id)?;
+        let process = crate::routes_misc::persistent_daemon_get(id)?;
+        let (text, checkpoint_base64, (cursor_x, cursor_y)) = handle.snapshot_text_checkpoint_cursor();
+        Some(serde_json::json!({
+            "type": "snapshot",
+            "process": process,
+            "text": text,
+            "checkpoint_base64": checkpoint_base64,
+            "cursor_x": cursor_x,
+            "cursor_y": cursor_y,
+        }))
     }
 
     fn own_read_rows(&self, terminal: &DaemonTerminal, rows: Option<u64>) -> serde_json::Value {
@@ -3617,12 +4172,13 @@ impl PersistentDaemon {
         if lines.len() > want {
             lines = lines[lines.len() - want..].to_vec();
         }
+        let (cursor_x, cursor_y) = terminal.handle.vt_cursor();
         serde_json::json!({
             "type": "rows",
             "process": terminal.process_value(),
             "lines": lines,
-            "cursor_x": 0,
-            "cursor_y": 0,
+            "cursor_x": cursor_x,
+            "cursor_y": cursor_y,
         })
     }
 
@@ -4136,7 +4692,9 @@ impl PersistentDaemon {
                     },
                     "snapshot" => match own {
                         Some(t) => Some(self.own_snapshot(&t)),
-                        None => crate::routes_misc::persistent_daemon_snapshot(id),
+                        None => self
+                            .daemon_snapshot_via_handle(id)
+                            .or_else(|| crate::routes_misc::persistent_daemon_snapshot(id)),
                     },
                     _ => match own {
                         Some(t) => Some(self.own_read_rows(&t, request.get("rows").and_then(|v| v.as_u64()))),
@@ -5671,18 +6229,18 @@ mod persistent_tests {
         keys.sort_unstable();
         assert_eq!(keys, vec!["checkpoint", "cursor", "info", "text"]);
         assert_eq!(snapshot["text"], "hello \u{fffd} world");
-        // No stored checkpoint: documented approximation
-        // base64(snapshot_text) (NOT VT state), non-empty with content.
-        assert_eq!(
-            snapshot["checkpoint"],
-            base64_encode(snapshot["text"].as_str().expect("text").as_bytes()),
-            "no checkpoint stored: base64(snapshot text) approximation"
+        // No stored checkpoint: segment-equivalent VT repaint from the
+        // emulator (r42 doc §6), NOT base64(snapshot_text).
+        let checkpoint_bytes = base64_decode(snapshot["checkpoint"].as_str().expect("checkpoint")).expect("checkpoint is base64");
+        assert!(
+            checkpoint_bytes.starts_with(b"\x1b[0m\x1b[2J"),
+            "checkpoint decodes to VT repaint: {checkpoint_bytes:?}"
         );
         assert!(
-            base64_decode(snapshot["checkpoint"].as_str().expect("checkpoint")).is_some_and(|bytes| !bytes.is_empty()),
-            "checkpoint decodes to non-empty bytes"
+            checkpoint_bytes.windows(5).any(|w| w == b"hello"),
+            "checkpoint repaint contains screen text: {checkpoint_bytes:?}"
         );
-        assert_eq!(snapshot["cursor"], serde_json::json!({ "x": 0, "y": 0 }));
+        assert_eq!(snapshot["cursor"], serde_json::json!({ "x": 13, "y": 0 }));
 
         let info = &snapshot["info"];
         let info_object = info.as_object().expect("info is an object");
@@ -6012,13 +6570,15 @@ mod attach_tests {
 //
 // Limitations (script path):
 //
-// - No resize after spawn on this path: this process holds no fd for
-//   the pty slave, so there is nothing to `TIOCSWINSZ` later. A later
-//   resize is only recorded (see [`PtyHub::resize`] /
-//   [`parse_resize`]) and the running program never sees it. Real
-//   post-spawn resize lives on the master-backed path below
-//   ([`spawn_terminal_master`]), which the hub and classic spawns
-//   prefer; this `script` path is their fallback.
+// - Post-spawn resize on this path has no retained master to
+//   `TIOCSWINSZ` (this process holds only pipes to `script`), so it
+//   uses the slave-`stty` relay ([`script_fallback_resize`], Linux):
+//   discover the slave from a descendant's std fd, open it
+//   `O_NOCTTY`, and let external `stty` resize the pair. The direct
+//   master ioctl on [`spawn_terminal_master`] remains preferred
+//   (hub and classic spawns try it first); this `script` path is
+//   their fallback, and the relay degrades to record-only when the
+//   slave/`stty` cannot be found.
 // - The argv is joined into one string for `script`'s shell with POSIX
 //   single-quoting ([`shell_quote`]). `exec` means shell builtins,
 //   aliases and functions are unavailable (PATH lookup applies), and a
@@ -6049,10 +6609,11 @@ mod attach_tests {
 // is exactly the existing stdio fallback ([`spawn_child_env`] with
 // captured output): separate piped stdout/stderr, `isatty() ==
 // false`, no line discipline, and cols/rows recorded on the handle
-// only. Post-spawn resize is record-only on the `script`/stdio
-// paths; sized hub spawns and the classic handler prefer the
-// master-backed [`spawn_terminal_master`] above, where resize is a
-// real `TIOCSWINSZ` through the retained master.
+// only. Post-spawn resize is real on the master path (retained
+// `TIOCSWINSZ`) and on the `script` path via the slave-`stty` relay
+// (Linux, best-effort), and record-only on the stdio path; sized hub
+// spawns and the classic handler prefer the master-backed
+// [`spawn_terminal_master`] above.
 
 /// A child spawned by the terminal spawn helpers: the direct child
 /// behind the `portable-pty` [`portable_pty::Child`] trait (the
@@ -6490,7 +7051,8 @@ fn program_spawn_error(program: &str, env: &[(String, String)]) -> Option<io::Er
 /// `script_command`). The command runs on a real PTY slave at the
 /// requested initial winsize; the returned direct child is `script`
 /// (same pid through the wrapper exec) and `is_real_pty` is `true`.
-/// Post-spawn resize is record-only on this path (no master held).
+/// Post-spawn resize on this path uses the slave-`stty` relay (no
+/// master held; Linux, best-effort — see [`script_fallback_resize`]).
 ///
 /// Fallback: with no `script`, no wrapper, or every wrapper spawn
 /// failing, spawn the command directly with piped stdio — exactly
@@ -6868,9 +7430,9 @@ mod spawn_terminal_tests {
             };
             let handle = hub.get(&id).expect("registered");
             if handle.master.is_none() {
-                // Fallback env without a master spawn: resize is
-                // record-only there by design; the master unit test
-                // above pins the ioctl itself.
+                // Fallback env without a master spawn: the dedicated
+                // script/stdio fallback tests below pin those paths
+                // (slave-`stty` relay / record-only) deterministically.
                 assert!(hub.kill(&id));
                 return;
             }
@@ -6894,6 +7456,124 @@ mod spawn_terminal_tests {
                 "post-spawn winsize in ring after set_size"
             );
             assert!(hub.kill(&id));
+        }
+    }
+
+    /// Script-fallback resize leg (R42, r36 gap 5): a direct
+    /// `script` spawn ([`spawn_terminal`] never tries the master, so
+    /// this deterministically exercises the fallback the hub prefers
+    /// to avoid) behind a [`PtyHandle`] must observe a post-spawn
+    /// `set_size` for real via the slave-`stty` relay — the child
+    /// loop prints `24 80`, then after `set_size(93, 31)` + a line it
+    /// prints `31 93`. Linux-only (discovery is `/proc`-based).
+    #[test]
+    fn script_fallback_set_size_resize_is_observed_by_child() {
+        #[cfg(not(target_os = "linux"))]
+        return;
+        #[cfg(target_os = "linux")]
+        {
+            if find_on_path("script").is_none() || find_on_path("stty").is_none() {
+                return;
+            }
+            let cmd = vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "while IFS= read -r l; do stty size; done".to_owned(),
+            ];
+            let term = spawn_terminal(&cmd, &terminal_cwd(), 80, 24).expect("spawn script stty loop");
+            if !term.is_real_pty {
+                // `script` spawn failed and this fell back to stdio;
+                // the stdio leg below pins that path.
+                return;
+            }
+            assert!(term.master.is_none(), "direct script spawn retains no master: relay path");
+            let handle = PtyHandle::new_with_terminal(
+                "pty_script_fallback".to_owned(),
+                cmd,
+                terminal_cwd(),
+                term,
+                TerminalSize::new(80, 24),
+            );
+            assert!(handle.script_fallback, "handle must classify the script fallback");
+            let wait_contains = |needle: &str| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let retained = String::from_utf8_lossy(&handle.retained_output()).into_owned();
+                    if retained.contains(needle) {
+                        return retained;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "script-fallback child never reported {needle:?}: {retained:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            handle.write_input(b"x\n").expect("write line to script child");
+            assert!(wait_contains("24 80").contains("24 80"), "initial winsize is real on script path");
+            handle.set_size(TerminalSize::new(93, 31));
+            assert_eq!(handle.size(), TerminalSize::new(93, 31), "resize recorded on handle");
+            handle.write_input(b"y\n").expect("write line after resize");
+            assert!(
+                wait_contains("31 93").contains("31 93"),
+                "post-spawn winsize observed by child after script-fallback set_size (slave-stty relay)"
+            );
+            let _ = handle.kill();
+        }
+    }
+
+    /// Stdio-fallback resize leg (R42): with pipes there is no tty,
+    /// so `stty size` in the child fails (`Inappropriate ioctl`)
+    /// before *and* after `set_size`, no winsize is ever observed,
+    /// and only the recorded size changes. Pins record-only there.
+    #[test]
+    fn stdio_fallback_set_size_is_record_only() {
+        #[cfg(not(unix))]
+        return;
+        #[cfg(unix)]
+        {
+            let cmd = vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "while IFS= read -r l; do stty size; done".to_owned(),
+            ];
+            let child = spawn_child(&cmd, &terminal_cwd(), true).expect("spawn stdio stty loop");
+            let handle = PtyHandle::new_with_size(
+                "pty_stdio_fallback".to_owned(),
+                cmd,
+                terminal_cwd(),
+                child,
+                TerminalSize::new(80, 24),
+            );
+            assert!(
+                !handle.script_fallback && handle.master.is_none(),
+                "stdio handle carries neither master nor script fallback"
+            );
+            let wait_error_count = |at_least: usize| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let retained = String::from_utf8_lossy(&handle.retained_output()).into_owned();
+                    if retained.matches("Inappropriate ioctl").count() >= at_least {
+                        return retained;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "stdio child never reported ioctl error x{at_least}: {retained:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            handle.write_input(b"x\n").expect("write line to stdio child");
+            let _ = wait_error_count(1);
+            handle.set_size(TerminalSize::new(93, 31));
+            assert_eq!(handle.size(), TerminalSize::new(93, 31), "stdio resize is still recorded");
+            handle.write_input(b"y\n").expect("write line after resize");
+            let retained = wait_error_count(2);
+            assert!(
+                !retained.contains("24 80") && !retained.contains("31 93"),
+                "stdio child observes no winsize before or after resize: {retained:?}"
+            );
+            let _ = handle.kill();
         }
     }
 }
@@ -7211,6 +7891,281 @@ mod snapshot_text_tests {
     }
 }
 
+#[cfg(test)]
+mod vt_checkpoint_tests {
+    use super::*;
+    use alacritty_terminal::index::{Column as VtColumn, Line as VtLine};
+    use alacritty_terminal::term::Term as VtTerm;
+    use alacritty_terminal::vte::ansi::{Color as VtColor, NamedColor as VtNamed};
+
+    /// Probe plain projection (r42 §4): top row first, trailing blanks
+    /// trimmed per row and trailing empty rows dropped.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn vt_plain(term: &VtTerm<VoidListener>) -> String {
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let mut lines: Vec<String> = Vec::new();
+        for r in 0..rows {
+            let line = VtLine(r as i32);
+            let mut s = String::new();
+            for c in 0..cols {
+                let cell = &term.grid()[line][VtColumn(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            while s.ends_with(' ') {
+                s.pop();
+            }
+            lines.push(s);
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn vt_cell(term: &VtTerm<VoidListener>, row: usize, col: usize) -> Cell {
+        term.grid()[VtLine(row as i32)][VtColumn(col)].clone()
+    }
+
+    fn vt_cursor_of(feed: &VtFeed) -> (i32, i32) {
+        let point = feed.term.grid().cursor.point;
+        (point.column.0 as i32, point.line.0)
+    }
+
+    /// Feed `input` into a fresh store session at `cols`x`rows`, mint
+    /// via `snapshot`, decode, restore into a fresh emulator; return
+    /// `(source_plain, restored_plain, source_cursor, restored_cursor,
+    /// restored_feed, checkpoint_bytes)`.
+    fn roundtrip(cols: u16, rows: u16, input: &[u8]) -> (String, String, (i32, i32), (i32, i32), VtFeed, Vec<u8>) {
+        let hub = PersistentPtyHub::new();
+        let info = hub.create(
+            vec!["/bin/bash".to_owned(), "-c".to_owned(), "echo hi".to_owned()],
+            std::env::temp_dir(),
+            "vt roundtrip".to_owned(),
+        );
+        let id = info["id"].as_str().expect("info id").to_owned();
+        assert!(hub.resize(&id, TerminalSize::new(cols, rows)));
+        // `text` projection must stay the retained-ring snapshot_text.
+        assert_eq!(hub.append_output(&id, input), Some(input.len() as u64));
+        let snapshot = hub.snapshot(&id).expect("known id");
+        assert_eq!(snapshot["text"], snapshot_text(input), "text field unchanged");
+        let checkpoint_b64 = snapshot["checkpoint"].as_str().expect("checkpoint string").to_owned();
+        let bytes = base64_decode(&checkpoint_b64).expect("checkpoint is base64");
+        assert!(bytes.starts_with(b"\x1b[0m\x1b[2J"), "VT repaint prefix: {bytes:?}");
+        let source_cursor = {
+            let sessions = lock(&hub.sessions);
+            vt_cursor_of(&lock(&sessions.get(&id).expect("session").vt.0))
+        };
+        let mut restored = VtFeed::new(TerminalSize::new(cols, rows));
+        restored.feed(&bytes);
+        let restored_cursor = vt_cursor_of(&restored);
+        // Rebuild source plain from a fresh feed of the same input (the
+        // hub's live emulator is behind its lock; feed is deterministic).
+        let mut source = VtFeed::new(TerminalSize::new(cols, rows));
+        source.feed(input);
+        (
+            vt_plain(&source.term),
+            vt_plain(&restored.term),
+            source_cursor,
+            restored_cursor,
+            restored,
+            bytes,
+        )
+    }
+
+    #[test]
+    fn vt_roundtrip_plain_and_cursor() {
+        let (src, restored, src_cur, rest_cur, _, _) = roundtrip(20, 5, b"hello world\r\nsecond line\r\n");
+        assert_eq!(src, "hello world\nsecond line");
+        assert_eq!(restored, src);
+        assert_eq!(rest_cur, src_cur);
+        assert_eq!(src_cur, (0, 2));
+    }
+
+    #[test]
+    fn vt_roundtrip_colors_named_256_rgb_and_bold() {
+        let input = b"\x1b[31mred\x1b[0m plain \x1b[1;32mBoldGreen\x1b[0m\r\n\x1b[38;5;200mIdx\x1b[48;2;10;20;30mRGB\x1b[0m";
+        let (src, restored, src_cur, rest_cur, restored_feed, _) = roundtrip(20, 5, input);
+        assert_eq!(src, "red plain BoldGreen\nIdxRGB");
+        assert_eq!(restored, src);
+        assert_eq!(rest_cur, src_cur);
+        // Spot SGR cells on the restored screen.
+        let red = vt_cell(&restored_feed.term, 0, 0);
+        assert_eq!(red.c, 'r');
+        assert_eq!(red.fg, VtColor::Named(VtNamed::Red));
+        let bold = vt_cell(&restored_feed.term, 0, 10);
+        assert_eq!(bold.c, 'B');
+        assert_eq!(bold.fg, VtColor::Named(VtNamed::Green));
+        assert!(bold.flags.contains(Flags::BOLD), "bold survives: {:?}", bold.flags);
+        let idx = vt_cell(&restored_feed.term, 1, 0);
+        assert_eq!(idx.fg, VtColor::Indexed(200));
+        let rgb = vt_cell(&restored_feed.term, 1, 3);
+        assert_eq!(rgb.bg, VtColor::Spec(alacritty_terminal::vte::ansi::Rgb { r: 10, g: 20, b: 30 }));
+    }
+
+    #[test]
+    fn vt_roundtrip_cursor_positioning() {
+        let (src, restored, src_cur, rest_cur, _, bytes) = roundtrip(20, 5, b"abc\x1b[2;5HXY\x1b[1A\x1b[3GZ");
+        assert_eq!(src, "abZ\n    XY");
+        assert_eq!(restored, src);
+        assert_eq!(rest_cur, src_cur);
+        assert_eq!(src_cur, (3, 0));
+        assert!(
+            bytes.windows(6).any(|w| w == b"\x1b[1;4H"),
+            "trailing CUP mirrors cursor: {bytes:?}"
+        );
+    }
+
+    #[test]
+    fn vt_snapshot_cursor_field_tracks_emulator() {
+        let hub = PersistentPtyHub::new();
+        let info = hub.create(vec!["/bin/bash".to_owned()], std::env::temp_dir(), "vt cursor".to_owned());
+        let id = info["id"].as_str().expect("info id").to_owned();
+        assert!(hub.resize(&id, TerminalSize::new(20, 5)));
+        hub.append_output(&id, b"abc\x1b[2;5HXY");
+        let snapshot = hub.snapshot(&id).expect("known id");
+        // ESC[2;5H -> row 2 (y=1), col 5 (x=4); XY advances to x=6.
+        assert_eq!(snapshot["cursor"], serde_json::json!({ "x": 6, "y": 1 }));
+    }
+
+    #[test]
+    fn vt_roundtrip_wide_chars() {
+        let (src, restored, src_cur, rest_cur, _, _) = roundtrip(20, 5, "a\u{4e16}\u{754c}b\r\n".as_bytes());
+        assert_eq!(src, "a\u{4e16}\u{754c}b");
+        assert_eq!(restored, src);
+        assert_eq!(rest_cur, src_cur);
+    }
+
+    #[test]
+    fn vt_roundtrip_alt_screen_active_and_exited() {
+        let (src, restored, _, _, restored_feed, bytes) = roundtrip(20, 5, b"primary\r\n\x1b[?1049hALTSCREEN");
+        assert_eq!(restored, src);
+        assert!(restored_feed.term.mode().contains(TermMode::ALT_SCREEN), "alt-screen restored");
+        assert!(
+            bytes.windows(8).any(|w| w == b"\x1b[?1049h"),
+            "formatter emits alt-screen entry: {bytes:?}"
+        );
+
+        let (src2, restored2, _, _, restored_feed2, _) = roundtrip(20, 5, b"primary\r\n\x1b[?1049hALT\x1b[?1049lback\r\n");
+        assert_eq!(src2, "primary\nback");
+        assert_eq!(restored2, src2);
+        assert!(
+            !restored_feed2.term.mode().contains(TermMode::ALT_SCREEN),
+            "exited alt-screen stays off"
+        );
+    }
+
+    #[test]
+    fn vt_empty_screen_mints_nonempty_checkpoint() {
+        let (src, restored, src_cur, rest_cur, _, bytes) = roundtrip(20, 5, b"");
+        assert_eq!(src, "");
+        assert_eq!(restored, "");
+        assert_eq!(rest_cur, src_cur);
+        assert!(!bytes.is_empty(), "empty -> non-empty VT (clear/home/CUP)");
+        assert!(bytes.starts_with(b"\x1b[0m\x1b[2J\x1b[H"), "empty checkpoint prefix: {bytes:?}");
+    }
+
+    #[test]
+    fn vt_chunk_boundary_byte_by_byte_matches_whole_chunk() {
+        let input: &[u8] = b"\x1b[31mred\x1b[0m \x1b[38;5;200mIdx\x1b[48;2;10;20;30mRGB\x1b[0m a\xe4\xb8\x96\xe7\x95\x8cb\x1b[2;5HXY";
+        let whole = roundtrip(20, 5, input);
+        // Byte-by-byte through a second store hub: partial CSI/OSC and
+        // split UTF-8 must not lose sequences (stateful Processor).
+        let hub = PersistentPtyHub::new();
+        let info = hub.create(vec!["/bin/bash".to_owned()], std::env::temp_dir(), "vt chunks".to_owned());
+        let id = info["id"].as_str().expect("info id").to_owned();
+        assert!(hub.resize(&id, TerminalSize::new(20, 5)));
+        for byte in input {
+            hub.append_output(&id, &[*byte]);
+        }
+        let chunked_b64 = hub.snapshot(&id).expect("known id")["checkpoint"]
+            .as_str()
+            .expect("checkpoint")
+            .to_owned();
+        assert_eq!(
+            chunked_b64,
+            base64_encode(&whole.5),
+            "byte-by-byte checkpoint identical to whole-chunk"
+        );
+        assert_eq!(hub.snapshot(&id).expect("known id")["text"], snapshot_text(input));
+    }
+
+    #[test]
+    fn vt_resize_grow_reflows_then_formats() {
+        let hub = PersistentPtyHub::new();
+        let info = hub.create(vec!["/bin/bash".to_owned()], std::env::temp_dir(), "vt grow".to_owned());
+        let id = info["id"].as_str().expect("info id").to_owned();
+        assert!(hub.resize(&id, TerminalSize::new(4, 3)));
+        hub.append_output(&id, b"abcdefghij");
+        assert!(hub.resize(&id, TerminalSize::new(6, 4)));
+        let snapshot = hub.snapshot(&id).expect("known id");
+        let bytes = base64_decode(snapshot["checkpoint"].as_str().expect("checkpoint")).expect("base64");
+        let mut restored = VtFeed::new(TerminalSize::new(6, 4));
+        restored.feed(&bytes);
+        assert_eq!(vt_plain(&restored.term), "abcdef\nghij", "grow reflow (upstream leg)");
+    }
+
+    #[test]
+    fn vt_resize_shrink_anomaly_pinned_known_divergence() {
+        // Known divergence (r42 doc §4): shrink after an unwrapped
+        // write loses the first wrapped segment in alacritty_terminal
+        // (`ghij` only). Pinned as observed; do NOT claim ghostty
+        // shrink parity. Roundtrip is still self-consistent.
+        let hub = PersistentPtyHub::new();
+        let info = hub.create(vec!["/bin/bash".to_owned()], std::env::temp_dir(), "vt shrink".to_owned());
+        let id = info["id"].as_str().expect("info id").to_owned();
+        assert!(hub.resize(&id, TerminalSize::new(20, 5)));
+        hub.append_output(&id, b"abcdefghij");
+        assert!(hub.resize(&id, TerminalSize::new(6, 3)));
+        let snapshot = hub.snapshot(&id).expect("known id");
+        let bytes = base64_decode(snapshot["checkpoint"].as_str().expect("checkpoint")).expect("base64");
+        let mut restored = VtFeed::new(TerminalSize::new(6, 3));
+        restored.feed(&bytes);
+        assert_eq!(vt_plain(&restored.term), "ghij", "pinned shrink anomaly");
+    }
+
+    #[test]
+    fn vt_extras_loss_pinned_tabstops_and_scroll_region() {
+        // Documented loss (r42 doc §5): custom tabstops/scroll region
+        // are not restored; tab re-expands at default stops. Cursor
+        // still matches. A future formatter upgrade must flip this pin.
+        let input = b"\x1b[3g\x1b[5G\x1bH\x1b[2;4r\x1b[?2004h\x1b[4hhi\tX";
+        let (src, restored, src_cur, rest_cur, _, _) = roundtrip(20, 5, input);
+        assert_eq!(src, "hi\t X");
+        assert_eq!(restored, "hi\t      X", "tabstop loss pinned");
+        assert_ne!(restored, src);
+        assert_eq!(rest_cur, src_cur);
+    }
+
+    #[test]
+    fn vt_scrolling_history_zero_config() {
+        let mut feed = VtFeed::new(TerminalSize::new(4, 2));
+        for line in 0..20 {
+            feed.feed(format!("line{line}\r\n").as_bytes());
+        }
+        assert_eq!(
+            feed.term.total_lines(),
+            feed.term.screen_lines(),
+            "history=0 retains no scrollback rows"
+        );
+        assert_eq!(feed.term.screen_lines(), 2);
+    }
+
+    #[test]
+    fn vt_stored_checkpoint_precedence_over_emulator() {
+        let hub = PersistentPtyHub::new();
+        let info = hub.create(vec!["/bin/bash".to_owned()], std::env::temp_dir(), "vt stored".to_owned());
+        let id = info["id"].as_str().expect("info id").to_owned();
+        hub.append_output(&id, b"hello");
+        assert!(hub.set_checkpoint(&id, "stored-ckpt".to_owned()));
+        assert_eq!(hub.snapshot(&id).expect("known id")["checkpoint"], "stored-ckpt");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Persistent-state export/import + client-MCP WebSocket (R12 slice).
 //
@@ -7382,12 +8337,13 @@ impl PersistentPtyHub {
                 .and_then(serde_json::Value::as_array)
                 .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default();
+            let imported_cols = row.get("cols").and_then(json_dim).unwrap_or(default_size.cols);
+            let imported_rows = row.get("rows").and_then(json_dim).unwrap_or(default_size.rows);
+            let vt = SharedVtFeed::new(TerminalSize::new(imported_cols, imported_rows));
+            vt.feed(&buffer.iter().copied().collect::<Vec<u8>>());
             let session = PersistentSession {
                 id: id.to_owned(),
-                pid: row
-                    .get("pid")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|pid| u32::try_from(pid).ok()),
+                pid: row.get("pid").and_then(|v| v.as_u64()).and_then(|pid| u32::try_from(pid).ok()),
                 cmd,
                 cwd: row
                     .get("cwd")
@@ -7409,6 +8365,7 @@ impl PersistentPtyHub {
                 rows: row.get("rows").and_then(json_dim).unwrap_or(default_size.rows),
                 created_ms: row.get("created_ms").and_then(serde_json::Value::as_u64).unwrap_or(0),
                 controller: row.get("controller").and_then(serde_json::Value::as_str).map(str::to_owned),
+                vt,
             };
             sessions.insert(id.to_owned(), session);
             imported += 1;

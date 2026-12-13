@@ -82,23 +82,35 @@
 //!
 //! Remaining (documented, not fixed this round):
 //!
-//! 1. `resized.checkpoint` payload (R29-1): upstream sends base64
-//!    serialized VT (ghostty) state; Rust stdio-pipe terminals have no
-//!    emulator, so Rust sends `base64(snapshot_text(screen))` — a
-//!    documented approximation, NOT VT state. Wire shape matches
-//!    upstream assertions (string; snapshot checkpoint decodes to
-//!    non-empty bytes when the screen has content — the only shape
+//! 1. `resized.checkpoint` payload (R29-1; R42 VT): upstream sends
+//!    base64 serialized VT (ghostty) state. Rust now sends a
+//!    segment-equivalent VT repaint from an alacritty_terminal
+//!    emulator (visible screen, colors, cursor, alt-screen) — NOT
+//!    byte-identical ghostty output. Wire shape matches upstream
+//!    assertions (string; snapshot checkpoint decodes to non-empty
+//!    bytes when the screen has content — the only shape
 //!    `persistent-pty.test.ts` asserts, no exact VT bytes anywhere).
-//! 2. Post-spawn resize (R30-4): on master-backed terminals (unix
-//!    `portable-pty` spawn, preferred for sized creates) a later
-//!    resize is a real `TIOCSWINSZ` through the retained master —
-//!    the running child observes it (`stty size` legs in
-//!    `tests/official_pty.rs`) — AND the recorded size changes, so
-//!    the `resized` broadcasts and `info.size` asserted below hold
-//!    either way. On the `script`+fd-scrubbing-wrapper fallback
-//!    (real initial winsize only) and the stdio fallback, resize
-//!    stays record-only: no master fd is held, so only the recorded
-//!    size visible in Info/`attached.info` changes.
+//!    The leg below decodes and pins the VT repaint prefix/content.
+//! 2. Post-spawn resize (R30-4; R42 fallback relay): on
+//!    master-backed terminals (unix `portable-pty` spawn, preferred
+//!    for sized creates) a later resize is a real `TIOCSWINSZ`
+//!    through the retained master — the running child observes it
+//!    (`stty size` legs in `tests/official_pty.rs` + the
+//!    `resize_is_observed_by_child_stty_size` wire leg below) — AND
+//!    the recorded size changes, so the `resized` broadcasts and
+//!    `info.size` asserted below hold either way. On the
+//!    `script`+fd-scrubbing-wrapper fallback (no master held) a
+//!    later resize is now also applied for real on Linux via the
+//!    slave-`stty` relay in `pty_ws::script_fallback_resize`
+//!    (discover the `/dev/pts/N` slave from a descendant's std fd,
+//!    external `stty` does the `TIOCSWINSZ`); off Linux it stays
+//!    record-only. The fallback-specific pins live in the
+//!    `pty_ws.rs` unit tests (`script_fallback_...` observes the new
+//!    size, `stdio_fallback_...` pins record-only) because this wire
+//!    suite cannot force the fallback: the server prefers the master
+//!    spawn in-process and no env/PATH knob disables it. On the
+//!    stdio fallback (no tty at all) resize stays record-only: only
+//!    the recorded size visible in Info/`attached.info` changes.
 //! 3. (Fixed r27) Phantom controller after sole-controller detach:
 //!    `attach_promote_latest_locked` now clears `state.controller`
 //!    when no subscribers remain, matching upstream
@@ -1249,12 +1261,52 @@ fn control_and_input_resize_records() {
             1,
             "resize does not bump controller generation: {text}"
         );
-        // Divergence #1 (approximation): upstream checkpoint is base64
-        // VT bytes; Rust stdio terminals have no emulator state and
-        // send base64(snapshot_text) instead. Upstream asserts only
+        // Checkpoint (R42 VT): upstream sends base64 VT bytes; Rust
+        // sends a segment-equivalent VT repaint (alacritty emulator,
+        // not byte-identical ghostty). Upstream asserts only
         // `typeof checkpoint === "string"` here (and, for snapshot,
-        // base64-decoded length > 0) — pin that shape: present string,
-        // non-empty valid base64 (screen already holds the banner).
+        // base64-decoded length > 0) — pin that shape plus the VT
+        // semantics: decodes to a repaint starting `\x1b[0m\x1b[2J`
+        // containing the banner already on screen.
+        fn b64_decode(input: &str) -> Option<Vec<u8>> {
+            fn val(b: u8) -> Option<u32> {
+                match b {
+                    b'A'..=b'Z' => Some(u32::from(b - b'A')),
+                    b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+                    b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+                    b'+' => Some(62),
+                    b'/' => Some(63),
+                    _ => None,
+                }
+            }
+            let bytes = input.as_bytes();
+            if bytes.len() % 4 != 0 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+            for chunk in bytes.chunks(4) {
+                let pad = chunk.iter().filter(|b| **b == b'=').count();
+                let mut acc: u32 = 0;
+                for (i, &b) in chunk.iter().enumerate() {
+                    let v = if b == b'=' {
+                        0
+                    } else if i < 4 - pad {
+                        val(b)?
+                    } else {
+                        return None;
+                    };
+                    acc = (acc << 6) | v;
+                }
+                out.push((acc >> 16) as u8);
+                if pad < 2 {
+                    out.push((acc >> 8) as u8);
+                }
+                if pad < 1 {
+                    out.push(acc as u8);
+                }
+            }
+            Some(out)
+        }
         let checkpoint = field_str(&text, "checkpoint");
         assert!(
             !checkpoint.is_empty()
@@ -1262,8 +1314,15 @@ fn control_and_input_resize_records() {
                 && checkpoint
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='),
-            "{who} checkpoint is non-empty base64 string (approximation, not VT): {text}"
+            "{who} checkpoint is non-empty base64 string: {text}"
         );
+        if who == "sender" {
+            let decoded = b64_decode(&checkpoint).expect("checkpoint decodes");
+            assert!(
+                decoded.starts_with(b"\x1b[0m\x1b[2J") && decoded.windows(banner.len()).any(|w| w == banner.as_bytes()),
+                "resized checkpoint decodes to VT repaint containing banner: {decoded:?}"
+            );
+        }
     }
 
     // Same-size control: upstream Control gates on change -> silence.
@@ -1312,6 +1371,59 @@ fn control_and_input_resize_records() {
         "attach info.size reflects control resize"
     );
     drop(c);
+
+    delete_terminal(server.port, &id);
+}
+
+/// Child-observed winsize after post-spawn resize (R42; r36 §4 gap
+/// 5): the child runs `stty size` per input line. Initial line
+/// reports `24 80` (create size 80x24); after a type-0 control resize
+/// to 93x31 the next line reports `31 93` and never the old size.
+/// Path-agnostic by design: the master path delivers this via the
+/// retained-master `TIOCSWINSZ`, the `script` fallback via the
+/// slave-`stty` relay (Linux) — this wire suite cannot force the
+/// fallback (no env/PATH knob disables the in-process master
+/// preference), so the per-path pins are the `pty_ws.rs` unit tests
+/// named in the header. This file already assumes a real PTY
+/// throughout (`create_terminal`'s `stty -echo` + `\r\n` ONLCR
+/// expectations), which a stdio-only host cannot satisfy anyway.
+#[test]
+fn resize_is_observed_by_child_stty_size() {
+    let server = spawn_server(None);
+    let dir = server.directory.display().to_string();
+    let id = create_terminal(server.port, &dir, "while IFS= read -r l; do stty size; done", "winsize-observed");
+    let (mut a, hs) = attach(server.port, &id, "cursor=0&attachment_id=winsize-a&input_protocol=1");
+    assert_eq!((hs.info_cols, hs.info_rows), (80, 24), "create size is 80x24");
+
+    // Initial size observed by the child.
+    let mark = a.mark();
+    a.send_binary(&framed(1, 80, 24, b"x\n"));
+    let got = a.wait_binary_contains(mark, b"24 80\r\n", TIMEOUT);
+    assert!(got.windows(7).any(|w| w == b"24 80\r\n"), "initial stty size: {got:?}");
+
+    // Type-0 control resize to 93x31: broadcast + recorded size.
+    let mark = a.mark();
+    a.send_binary(&framed(0, 93, 31, b""));
+    let text = a.wait_text(mark, "resized", TIMEOUT);
+    assert_eq!(
+        (field_u64(&text, "cols"), field_u64(&text, "rows")),
+        (93, 31),
+        "resized broadcast: {text}"
+    );
+
+    // Next line: child observes the new size, never the old one.
+    a.send_binary(&framed(1, 93, 31, b"y\n"));
+    let got = a.wait_binary_contains(mark, b"31 93\r\n", TIMEOUT);
+    assert!(
+        got.windows(7).any(|w| w == b"31 93\r\n"),
+        "post-resize stty size observed by child: {got:?}"
+    );
+    assert!(
+        !got.windows(7).any(|w| w == b"24 80\r\n"),
+        "old size never re-reported after resize: {got:?}"
+    );
+    a.close_clean();
+    drop(a);
 
     delete_terminal(server.port, &id);
 }
