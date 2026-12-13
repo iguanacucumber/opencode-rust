@@ -92,7 +92,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `persistent-pty-handoff.test.ts` | C | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
 | `persistent-pty.test.ts` | C (+WS) | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
 | `process.test.ts` | C (+WS/SSE) | Not run | `official_pty.rs` (context only, no case ported) | Not run · no case ported |
-| `provider.test.ts` | C | Not run | `official_providers.rs` (active shapes; plugin case omitted) | Not run |
+| `provider.test.ts` | C | 1 pass / 0 fail — PASS (C-run r21) | `official_providers.rs` (active shapes; plugin pending via shim) | PASS |
 | `pty-socket.property.test.ts` | C | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
 | `pty-socket.test.ts` | C | Not run | `official_pty.rs` (ignored-only) | Not run · ignored-only port |
 | `pty-transport.test.ts` | B | 2 pass / 0 fail — PASS (B-run r7-end) | `official_pty.rs` (ignored-only) | PASS · ignored-only port |
@@ -126,7 +126,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `workerd-machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `workerd.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `worktree.test.ts` | C | 6 pass / 0 fail — PASS (C-run r19) | `official_pty.rs` (active) | PASS |
-| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r19): 44 pass / 0 fail (44 tests, 19 files); B (r19): 42 pass / 0 fail (42 tests, 13 files); C (r19): 23 pass / 0 fail (23 tests, 9 files); routes 212/212 registered** | **66 files with a ported case; +2 context-only (`fetch-option`, `process`); 1 none (`flag-channel`)** | **A fully-pass 19/19; B fully-pass 13/13; C fully-pass 9/9 (`artifact`, `codemode-api`, `job`, `remote-access`, `session-shell`, `vcs`, `video-generate`, `voice`, `worktree`)** |
+| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r19): 44 pass / 0 fail (44 tests, 19 files); B (r19): 42 pass / 0 fail (42 tests, 13 files); C (r23): 25 pass / 0 fail (25 tests, 11 files); routes 212/212 registered** | **66 files with a ported case; +2 context-only (`fetch-option`, `process`); 1 none (`flag-channel`)** | **A fully-pass 19/19; B fully-pass 13/13; C fully-pass 11/11 (`artifact`, `codemode-api`, `job`, `provider`, `remote-access`, `rpc-handler-errors`, `session-shell`, `vcs`, `video-generate`, `voice`, `worktree`)** |
 
 ## Totals reconciliation (evidence vs brief)
 
@@ -210,7 +210,7 @@ Rust ported suites at `fce2b00`: **244 active tests pass / 14 pending**
 (100.0%), routes 212/212 (`docs/route-coverage.md`). Round 19 adds three
 active auth regressions in `tests/official_experimental.rs` (machine
 file-ticket mint auth, session-cookie HMAC auth, credential activation
-scope), taking the current total to **277 active / 11 pending**.
+scope), taking the current total to **287 active / 11 pending**.
 
 Key unlocks in this window: generic OpenAI-compatible config providers
 (`src/providers/config_provider.rs`), push device/bell validation,
@@ -264,7 +264,7 @@ Provenance: the persisted runner summaries
 classification is not recounted here: bun-assisted intercepts stay
 operational, not strict Rust evidence.
 
-Rust ported suites: **277 active / 11 pending**, up from 244 at
+Rust ported suites: **287 active / 11 pending**, up from 244 at
 `fce2b00`; the three additions are round-19 auth regressions in
 `tests/official_experimental.rs` (machine file-ticket mint auth,
 session-cookie HMAC auth, credential activation scope). Routes remain
@@ -272,8 +272,8 @@ session-cookie HMAC auth, credential activation scope). Routes remain
 
 ## Round 21-22 update (2026-12-13)
 
-C runner gains `provider` (shim §6 pending-plugin registry):
-**24/24 across 10 files**. Ported suites reach **277 active /
+C runner gains `provider` (shim §6 pending-plugin registry) and
+`rpc-handler-errors` (captured RPC registry): **26/26 across 11 files**. Ported suites reach **287 active /
 11 pending** (events 53, permissions 8, session-stream 7; flips:
 generate-text hermetic, voice invalid + WebRTC-fake-Go,
 voice grok mint via fake xAI, artifact disabled-leg, video

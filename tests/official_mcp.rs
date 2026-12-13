@@ -1463,6 +1463,136 @@ fn client_mcp_server_shutdown_while_attached() {
     ws_send_close_cm(&mut stream);
 }
 
+/// [`ws_try_connect_cm`] variant carrying one extra request header line
+/// (e.g. `Authorization: Basic …`); `None` = header-less handshake.
+fn ws_try_connect_cm_with_header(port: u16, path: &str, extra_header: Option<&str>) -> (TcpStream, u16, String) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap_or_else(|err| panic!("ws connect to {addr} failed: {err}"));
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("ws set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("ws set write timeout");
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {CM_WS_KEY}\r\nSec-WebSocket-Version: 13\r\n"
+    );
+    if let Some(header) = extra_header {
+        request.push_str(header);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .unwrap_or_else(|err| panic!("ws handshake write for {path} failed: {err}"));
+    let mut raw: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(0) => panic!(
+                "ws handshake for {path}: EOF before end of headers, got: {}",
+                String::from_utf8_lossy(&raw)
+            ),
+            Ok(_) => raw.push(byte[0]),
+            Err(err) => panic!(
+                "ws handshake for {path} read failed: {err}; headers so far: {}",
+                String::from_utf8_lossy(&raw)
+            ),
+        }
+        assert!(raw.len() <= 64 * 1024, "ws handshake for {path}: headers exceed 64KiB");
+    }
+    let headers_text = String::from_utf8_lossy(&raw).into_owned();
+    let status_line = headers_text.lines().next().unwrap_or("").to_string();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("ws handshake for {path}: malformed status line {status_line:?}; headers: {headers_text}"));
+    (stream, status, status_line)
+}
+
+/// Round23-16 (docs/r23-client-mcp.md §3.1/§6.3.2): Basic-credential
+/// attach parity. Upstream `handlers/mcp.ts:145-156` (`mcp.client`) —
+/// a presented ticket must consume else 403; with NO ticket, an
+/// authorized credential attaches (`authorizedRequest`:
+/// authorization.ts:81-85, credential source :56-62: `auth_token`
+/// query wins over the Basic header), else 401 when auth is required.
+/// Upstream tests 1/2/5/6 attach exactly this way (Basic
+/// `opencode:secret`, no ticket; client-mcp.test.ts:26,127,178,293).
+/// Rust adaption pins the transport slice that exists (101 +
+/// client-initiated initialize/tools/list stub, see
+/// `client_mcp_attaches_for_socket_lifetime`): valid Basic and valid
+/// `auth_token` reach 101 + initialize; no-auth and wrong-password
+/// are refused 401 (main.rs middleware); an invalid ticket presented
+/// WITH valid Basic stays 403 (ticket precedence — credentials do
+/// not rescue a bad/reused ticket); a fresh ticket still attaches
+/// with no credential at all (unchanged single-use path).
+#[test]
+fn client_mcp_basic_attach_without_ticket() {
+    let server = spawn_with_password("secret");
+    // btoa("opencode:secret") / btoa("opencode:wrong").
+    let auth = "Authorization: Basic b3BlbmNvZGU6c2VjcmV0";
+    let wrong_auth = "Authorization: Basic b3BlbmNvZGU6d3Jvbmc=";
+
+    // Valid Basic, no ticket -> 101 + initialize round-trip.
+    let (mut stream, status, line) = ws_try_connect_cm_with_header(server.port, "/api/experimental/client-mcp?name=tui", Some(auth));
+    assert_eq!(status, 101, "Basic-only client-MCP WS must open, got {line}");
+    client_mcp_initialize_cm(&mut stream);
+    let reply = client_mcp_tools_list_cm(&mut stream);
+    assert_contains(&reply, "\"tools\":[]", "Basic-attached tools/list answered (stub catalog)");
+    ws_send_close_cm(&mut stream);
+    drop(stream);
+
+    // `auth_token` query credential (b64 of `opencode:secret`), no
+    // Authorization header -> 101 + initialize (middleware credential
+    // source parity in the handler).
+    let path = "/api/experimental/client-mcp?name=tui&auth_token=b3BlbmNvZGU6c2VjcmV0";
+    let (mut stream, status, line) = ws_try_connect_cm_with_header(server.port, path, None);
+    assert_eq!(status, 101, "auth_token client-MCP WS must open, got {line}");
+    client_mcp_initialize_cm(&mut stream);
+    ws_send_close_cm(&mut stream);
+    drop(stream);
+
+    // No credentials, no ticket -> refused (401 from the auth gate).
+    let (stream, status, line) = ws_try_connect_cm_with_header(server.port, "/api/experimental/client-mcp?name=tui", None);
+    assert_eq!(status, 401, "unauthenticated client-MCP WS must be 401, got {line}");
+    drop(stream);
+
+    // Wrong password -> refused 401, never 101.
+    let (stream, status, line) = ws_try_connect_cm_with_header(server.port, "/api/experimental/client-mcp?name=tui", Some(wrong_auth));
+    assert_eq!(status, 401, "wrong-password client-MCP WS must be 401, got {line}");
+    drop(stream);
+
+    // Invalid ticket presented WITH valid Basic -> 403: ticket
+    // precedence upstream (handlers/mcp.ts:146-154) — Basic does not
+    // rescue a bad/reused ticket, so single-use stays single-use.
+    let (stream, status, line) =
+        ws_try_connect_cm_with_header(server.port, "/api/experimental/client-mcp?name=tui&ticket=ticket_bogus", Some(auth));
+    assert_eq!(status, 403, "invalid ticket + valid Basic must be 403, got {line}");
+    drop(stream);
+
+    // Fresh ticket still attaches header-less under a password
+    // server (unchanged ticket path; mint carries Basic + the
+    // preflight-forcing ticket header, upstream :227).
+    let mint_headers = "x-opencode-ticket: 1\r\nAuthorization: Basic b3BlbmNvZGU6c2VjcmV0";
+    let (status, body) = try_http_request_with_header(
+        "POST",
+        server.port,
+        "/api/experimental/client-mcp/token?name=web",
+        Some("{}"),
+        Some(mint_headers),
+    )
+    .expect("mint client-MCP ticket failed");
+    assert_eq!(status, 200, "POST token with Basic + ticket header body: {body}");
+    let data_start = body.find("\"data\":{").expect("client-mcp token data object present");
+    let ticket = extract_string_field(&body[data_start..], "ticket");
+    assert!(!ticket.is_empty(), "client-mcp ticket must be non-empty: {body}");
+    let path = format!("/api/experimental/client-mcp?name=web&ticket={ticket}");
+    let (mut stream, status, line) = ws_try_connect_cm_with_header(server.port, &path, None);
+    assert_eq!(status, 101, "fresh-ticket client-MCP WS must open, got {line}");
+    client_mcp_initialize_cm(&mut stream);
+    ws_send_close_cm(&mut stream);
+}
+
 // ---- Active (HTTP transport): upstream codemode-api.test.ts ----
 
 /// codemode-api.test.ts:21-90 — upstream runs Code Mode JS in-process:

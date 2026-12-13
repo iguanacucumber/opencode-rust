@@ -1053,21 +1053,21 @@ fn automation_create_run() {
 /// C (+WS/SSE): `browser-tunnel.test.ts:1-21,72-200` — waits for the
 /// `opencode.browser` plugin, RPC `Browser.Definition`, ticket-gated
 /// WS upgrade, `StreamWire` tunnel frames, SSE attach events.
-/// First failing assertion (verified): a WebSocket upgrade of the
-/// tunnel path must return 101; the Rust route is a stub returning
-/// `200 false` (`browser_tunnel`, `src/routes_misc.rs:7266`, wired
-/// l.9264) with no plugin RPC, ticket issuance, or upgrade handler.
+/// Without a browser plugin no attachment can ever issue a ticket, so
+/// upstream's consume-miss refusal (bare 403, handlers/
+/// experimental/browser-tunnel.ts) is the correct Rust behavior:
+/// a credentialed upgrade without `x-opencode-browser-ticket` is
+/// refused 403, never an unconditional 101 echo (r23 gating fix).
 /// Upstream's first expect (`first.capabilities` contains
-/// `STREAM_CAPABILITY`, `browser-tunnel.test.ts:140`) is unreachable
-/// until the browser plugin attach exists. Fix: browser plugin +
-/// tunnel ticket/upgrade in `src/routes_misc.rs`.
+/// `STREAM_CAPABILITY`, `browser-tunnel.test.ts:140`) remains
+/// unreachable until a browser plugin attach exists in Rust.
 #[test]
-fn browser_tunnel_ignored() {
+fn browser_tunnel_upgrade_refused_without_plugin() {
     let server = start_server();
     let status = ws_upgrade_status(server.port, "/api/experimental/browser/tunnel");
     assert_eq!(
-        status, 101,
-        "browser tunnel WS upgrade must succeed, got {status} (stub `false`, src/routes_misc.rs:7266)"
+        status, 403,
+        "browser tunnel upgrade without ticket/plugin must be refused 403, got {status}"
     );
 }
 
@@ -2645,4 +2645,202 @@ fn credential_create_activation_scoped_to_integration() {
     assert!(!credential_active(&body, "cred_a1"), "a1 deselected by a2 activation: {body}");
     assert!(credential_active(&body, "cred_a2"), "a2 selected by activation: {body}");
     assert!(credential_active(&body, "cred_b1"), "b1 unaffected by int-a activation: {body}");
+}
+
+/// R23 FLIP leg — machine HTTP CRUD over the password gate with
+/// `experimental.machines` enabled (`docs/r23-iroh.md` §3,
+/// machine-routes FLIP): unauthenticated add is 401; authenticated
+/// add returns 200 (`data.name`/`join`/`reach` — the `id` surfaces
+/// in the list as the name) and the machine lists `unpaired`.
+/// The update-renames leg is dropped as unconfirmable against the
+/// binary and pinned negatively instead (verified by probe,
+/// `src/routes_misc.rs` `machine_update`): there is no PATCH route
+/// and `POST /{name}/update` accepts only `version`/`mode` — a
+/// `name` field is 400 `unknown field`, a valid version on a known
+/// unpaired machine is 503 `ServiceUnavailableError` (offline),
+/// never a reflected rename. Also covered: the stateless HMAC
+/// file-ticket leg (mint with Basic auth, ticket alone reads the
+/// bound file; pattern from `machine_file_ticket_mint_requires_…`)
+/// and remove (204, list excludes, update then 404s).
+#[test]
+fn machine_routes_http_crud_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let add_body = "{\"name\":\"crudleg1\",\"reach\":[{\"type\":\"url\",\"url\":\"https://crudleg.test\"}]}";
+
+    // Unauthenticated add is rejected before the handler runs.
+    let (status, body) = http_request("POST", server.port, "/api/experimental/machine", Some(add_body));
+    assert_eq!(status, 401, "machine crud unauthenticated add body: {body}");
+    assert_contains(&body, "\"UnauthorizedError\"", "machine crud unauthenticated add tag");
+
+    // Authenticated add: 200 with name, join string and reach echo.
+    let (status, body) = http_request_auth("POST", server.port, "/api/experimental/machine", Some(add_body), Some(AUTH));
+    assert_eq!(status, 200, "machine crud add body: {body}");
+    assert_eq!(json_string_after(&body, "\"name\":\""), "crudleg1", "machine crud add name: {body}");
+    assert_contains(&body, "\"join\":\"ocjoin_", "machine crud add join");
+    assert_contains(&body, "\"url\":\"https://crudleg.test\"", "machine crud add reach url");
+
+    // List contains it under its id, still unpaired.
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 200, "machine crud list body: {body}");
+    assert_contains(&body, "\"id\":\"crudleg1\"", "machine crud list id");
+    assert_contains(&body, "\"type\":\"unpaired\"", "machine crud list unpaired");
+    assert!(
+        !body.contains("\"type\":\"online\""),
+        "machine crud list must not claim online: {body}"
+    );
+
+    // Update is not a rename: `name` is an unknown field (400), and
+    // a valid version update on the known unpaired machine is the
+    // offline 503. The original id remains listed, unrenamed.
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/crudleg1/update",
+        Some("{\"name\":\"crudrenamed\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "machine crud rename attempt body: {body}");
+    assert_contains(&body, "\"InvalidRequestError\"", "machine crud rename attempt tag");
+    assert_contains(&body, "unknown field: name", "machine crud rename attempt message");
+
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/crudleg1/update",
+        Some("{\"version\":\"1.2.3\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 503, "machine crud update known-unpaired body: {body}");
+    assert_contains(&body, "\"ServiceUnavailableError\"", "machine crud update tag");
+    assert_contains(&body, "\"service\":\"crudleg1\"", "machine crud update service");
+
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 200, "machine crud list after update body: {body}");
+    assert_contains(&body, "\"id\":\"crudleg1\"", "machine crud list after update keeps id");
+    assert!(!body.contains("crudrenamed"), "machine crud rename never reflected: {body}");
+
+    // File-ticket HMAC leg: the registered name aliases this
+    // server's directory, so mint a ticket for a file under it and
+    // read through the returned URL with no credentials at all.
+    let target = server.directory.join("crud-target.txt");
+    std::fs::write(&target, "crud leg file\n").expect("write machine crud target file");
+    let machine_path = format!("crudleg1:{}", target.display());
+    let mint_body = format!("{{\"path\":{}}}", serde_json_string(&machine_path));
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/file/ticket",
+        Some(&mint_body),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "machine crud ticket mint body: {body}");
+    let url = json_string_after(&body, "\"url\":\"");
+    assert!(
+        url.starts_with("/api/experimental/machine/file/read?path="),
+        "machine crud ticket url shape: {url}"
+    );
+    let (_read_path, ticket) = url
+        .split_once("&ticket=")
+        .unwrap_or_else(|| panic!("machine crud ticket url carries no ticket: {url}"));
+    assert!(!ticket.is_empty(), "machine crud ticket url carries an empty ticket: {url}");
+
+    let (status, body) = http_request("GET", server.port, &url, None);
+    assert_eq!(status, 200, "machine crud ticket read body: {body}");
+    assert_eq!(body, "crud leg file\n", "machine crud ticket reads the bound file");
+
+    // Remove: 204, then list excludes it and update is 404.
+    let (status, body) = http_request_auth("DELETE", server.port, "/api/experimental/machine/crudleg1", None, Some(AUTH));
+    assert_eq!(status, 204, "machine crud remove body: {body}");
+
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 200, "machine crud list after remove body: {body}");
+    assert!(!body.contains("crudleg1"), "machine crud list after remove excludes id: {body}");
+
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/crudleg1/update",
+        Some("{\"version\":\"1.2.3\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 404, "machine crud update after remove body: {body}");
+    assert_contains(&body, "\"MachineNotFoundError\"", "machine crud update after remove tag");
+
+    // A second remove is a 404 naming the machine.
+    let (status, body) = http_request_auth("DELETE", server.port, "/api/experimental/machine/crudleg1", None, Some(AUTH));
+    assert_eq!(status, 404, "machine crud second remove body: {body}");
+    assert_contains(&body, "\"MachineNotFoundError\"", "machine crud second remove tag");
+}
+
+/// R23 FLIP leg — machine link WS upgrade (`docs/r23-iroh.md` §3,
+/// machine-link FLIP: upgrade only; the `Link.connect` handshake
+/// past 101 remains structural). Raw `TcpStream` handshake inline
+/// (same shape as `ws_upgrade_status` above, kept local to this
+/// leg): with the password gate engaged an authenticated upgrade
+/// is 101 `Switching Protocols`; a non-upgrade GET is not an
+/// upgrade at all — Axum's `WebSocketUpgrade` extractor answers
+/// 400 with `Authorization` present, and 401 without it (verified
+/// by probe against the binary; the upgrade exemption does not
+/// extend to plain GETs).
+#[test]
+fn machine_link_upgrade_101_leg() {
+    let server = start_server_with_password("secret");
+    let port = server.port;
+
+    // Minimal raw HTTP exchange: send `path` headers, return the
+    // status code of the first response line. Stops at the header
+    // terminator so the held-open 101 socket does not block.
+    let raw_status = |path: &str, extra_headers: &str| -> u16 {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect machine link");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set machine link timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set machine link write timeout");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\n{extra_headers}\r\n");
+        stream.write_all(request.as_bytes()).expect("send machine link request");
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            if find_header_end(&raw).is_some() {
+                break;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && !raw.is_empty() => break,
+                Err(err) => panic!("machine link read failed: {err}"),
+            }
+        }
+        let text = String::from_utf8_lossy(&raw);
+        text.split_whitespace()
+            .nth(1)
+            .and_then(|token| token.parse().ok())
+            .unwrap_or_else(|| panic!("machine link got no status line: {text}"))
+    };
+
+    let upgrade = format!(
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: {AUTH}\r\n"
+    );
+    let status = raw_status("/api/experimental/machine/link", &upgrade);
+    assert_eq!(status, 101, "machine link WS upgrade must be 101, got {status}");
+
+    let plain_authed = format!("Connection: close\r\nAuthorization: {AUTH}\r\n");
+    let status = raw_status("/api/experimental/machine/link", &plain_authed);
+    assert_eq!(
+        status, 400,
+        "machine link non-upgrade authed GET must be 400 (no upgrade), got {status}"
+    );
+    assert_ne!(status, 101, "machine link non-upgrade must not upgrade");
+
+    let status = raw_status("/api/experimental/machine/link", "Connection: close\r\n");
+    assert_eq!(
+        status, 401,
+        "machine link non-upgrade unauthenticated GET must be 401, got {status}"
+    );
 }

@@ -3,9 +3,12 @@
 //! Two pieces:
 //!
 //! - [`PtyHub`] / [`PtyHandle`]: control-plane bookkeeping. `create` spawns
-//!   the command with piped stdin (held open in the handle) and null
-//!   stdout/stderr, records `id`/`pid`/`cmd`/`cwd` and the last recorded
-//!   terminal size, and `kill` removes the entry and kills the child.
+//!   the command with piped stdin (held open in the handle) and piped
+//!   stdout/stderr drained from spawn by reader
+//!   threads into a per-terminal bounded replay ring ([`PtyHandle`]
+//!   output APIs), independent of any WebSocket attach, records
+//!   `id`/`pid`/`cmd`/`cwd` and the last recorded terminal size, and
+//!   `kill` removes the entry and kills the child.
 //! - [`ws_handler`]: data-plane transport. It spawns a fresh child per
 //!   connection (`/bin/bash` when `cmd` is empty, otherwise
 //!   `cmd[0]` + `cmd[1..]` as argv) in `cwd` with piped
@@ -42,13 +45,18 @@
 //!   Frame boundaries follow the reader threads' chunk boundaries, not
 //!   lines, and a multi-byte UTF-8 sequence split across chunks is sent
 //!   as binary frames for the affected chunks.
-//! - One WebSocket connection owns one fresh child: no replay buffer, no
-//!   cursor frame, no reconnect-to-same-process attach, and no
-//!   persistence across disconnects. Hub sessions are control-plane
-//!   records only (their output goes to null); merging the two planes so
-//!   `POST /api/pty` + `connect` share one process with replay is future
-//!   work, as are wiring the connect-ticket store ([`TicketStore`]) into
-//!   the routes and the `4404`/`1012` codes.
+//! - Ordinary [`ws_handler`] connections own one fresh child: no replay
+//!   buffer, no cursor frame, and no reconnect-to-same-process attach.
+//!   Hub sessions, by contrast, are persistent processes: their output
+//!   is captured into the bounded ring from spawn (before any attach),
+//!   and [`ws_handler_attached`] replays retained bytes from a cursor
+//!   offset then streams live output while forwarding input to the same
+//!   hub child, which survives disconnect. The persistent route
+//!   handlers read this ring/handle directly (`output` in Info,
+//!   snapshot/read text, and `persistent_connect` ->
+//!   [`ws_handler_attached`]); there is no process-global bridge in
+//!   [`PersistentPtyHub::snapshot`]. The `4404`/`1012` exit codes remain
+//!   future work for the ordinary plane.
 //! - Kill is `Child::kill` (SIGKILL) on the direct child only. There is
 //!   no process-group kill, so grandchildren that outlive a shell (for
 //!   example `bash -c sleep 30` without `exec`) can survive as orphans.
@@ -166,6 +174,83 @@ fn kill_and_wait(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Bounded replay ring for one hub child's captured output.
+///
+/// Mirrors the upstream daemon's `ReplayBuffer`
+/// (`packages/process-daemon/src/service.rs`): `total` is the absolute
+/// next write offset (upstream `tail`, surfaced as spec `output.tail`),
+/// the oldest retained offset is `total - bytes.len()` (upstream
+/// `head`, surfaced as spec `output.head`), and appends beyond
+/// `capacity` evict from the front. The hub capacity is the daemon's
+/// `REPLAY_CAPACITY` ([`PERSISTENT_REPLAY_CAPACITY_BYTES`], 2 MiB).
+#[derive(Debug)]
+struct OutputBuffer {
+    /// Retained bytes, oldest first.
+    bytes: std::collections::VecDeque<u8>,
+    /// Total bytes ever appended (absolute next write offset).
+    total: u64,
+    /// Maximum retained bytes.
+    capacity: usize,
+    /// Reader threads that have reached EOF (one per drained pipe).
+    eof_readers: u32,
+}
+
+impl OutputBuffer {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            bytes: std::collections::VecDeque::with_capacity(capacity.min(64 * 1024)),
+            total: 0,
+            capacity,
+            eof_readers: 0,
+        }
+    }
+
+    /// Append `chunk`, evicting front bytes past capacity; returns the
+    /// new absolute next write offset (`total`).
+    fn append(&mut self, chunk: &[u8]) -> u64 {
+        self.total = self.total.saturating_add(chunk.len() as u64);
+        if self.capacity == 0 {
+            self.bytes.clear();
+            return self.total;
+        }
+        self.bytes.extend(chunk.iter().copied());
+        if self.bytes.len() > self.capacity {
+            let excess = self.bytes.len() - self.capacity;
+            self.bytes.drain(..excess);
+        }
+        self.total
+    }
+
+    /// Oldest retained absolute offset (spec `output.head`).
+    fn oldest(&self) -> u64 {
+        self.total.saturating_sub(self.bytes.len() as u64)
+    }
+
+    fn retained(&self) -> Vec<u8> {
+        self.bytes.iter().copied().collect()
+    }
+
+    /// Retained bytes in `[max(offset, oldest), total)` with eviction
+    /// clamping, mirroring upstream `read_from`. `None` when `offset`
+    /// is past the next write offset.
+    fn read_from(&mut self, offset: u64) -> Option<PersistentReadRange> {
+        if offset > self.total {
+            return None;
+        }
+        let oldest = self.oldest();
+        let available_offset = offset.max(oldest);
+        let start = (available_offset - oldest) as usize;
+        let bytes: Vec<u8> = self.bytes.make_contiguous()[start..].to_vec();
+        Some(PersistentReadRange {
+            bytes,
+            requested_offset: offset,
+            available_offset,
+            end_offset: self.total,
+            truncated: offset < oldest,
+        })
+    }
+}
+
 /// Handle for one hub-spawned child. Clones share the same child, stdin
 /// and recorded size (all behind `Arc<Mutex<..>>`), so a handle obtained
 /// from [`PtyHub::get`] stays meaningful after the hub entry is removed.
@@ -182,12 +267,28 @@ pub struct PtyHandle {
     child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     size: Arc<Mutex<TerminalSize>>,
+    /// Captured stdout/stderr ring, fed by reader threads from spawn
+    /// (independent of any socket attach) and shared by all clones.
+    output: Arc<Mutex<OutputBuffer>>,
+    /// Number of reader threads draining this child's pipes (0 when the
+    /// child was spawned without captured output).
+    output_readers: u32,
 }
 
 impl PtyHandle {
     pub(crate) fn new(id: String, cmd: Vec<String>, cwd: PathBuf, mut child: Child) -> Self {
         let pid = child.id();
         let stdin = child.stdin.take();
+        let output = Arc::new(Mutex::new(OutputBuffer::with_capacity(PERSISTENT_REPLAY_CAPACITY_BYTES)));
+        let mut output_readers = 0u32;
+        if let Some(stdout) = child.stdout.take() {
+            spawn_buffer_reader(stdout, Arc::clone(&output));
+            output_readers += 1;
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_buffer_reader(stderr, Arc::clone(&output));
+            output_readers += 1;
+        }
         Self {
             id,
             pid,
@@ -196,6 +297,8 @@ impl PtyHandle {
             child: Arc::new(Mutex::new(child)),
             stdin: Arc::new(Mutex::new(stdin)),
             size: Arc::new(Mutex::new(TerminalSize::default())),
+            output,
+            output_readers,
         }
     }
 
@@ -235,6 +338,74 @@ impl PtyHandle {
         stdin.flush()
     }
 
+    /// Append raw captured output to this terminal's replay ring and
+    /// return the new absolute next write offset (spec `output.tail`).
+    /// Reader threads feed this from spawn; it is also the manual feed
+    /// for tests / callers that capture output themselves. Bytes past
+    /// the 2 MiB daemon replay capacity evict from the front.
+    pub fn append_output(&self, bytes: &[u8]) -> u64 {
+        lock(&self.output).append(bytes)
+    }
+
+    /// Spec `output` offsets `(head, tail)`: `head` is the oldest
+    /// retained absolute offset, `tail` the monotonic next write
+    /// offset (total bytes ever captured). Both are `0` until the
+    /// child produces output, and `tail > 0` after any output.
+    #[must_use]
+    pub fn output_offsets(&self) -> (u64, u64) {
+        let output = lock(&self.output);
+        (output.oldest(), output.total)
+    }
+
+    /// Spec `output.head`: oldest retained absolute offset.
+    #[must_use]
+    pub fn output_head(&self) -> u64 {
+        self.output_offsets().0
+    }
+
+    /// Spec `output.tail`: absolute next write offset (total captured).
+    #[must_use]
+    pub fn output_tail(&self) -> u64 {
+        self.output_offsets().1
+    }
+
+    /// Spec `output:{head,tail}` value for Info/snapshot payloads.
+    #[must_use]
+    pub fn output_value(&self) -> serde_json::Value {
+        let (head, tail) = self.output_offsets();
+        serde_json::json!({ "head": head, "tail": tail })
+    }
+
+    /// Retained captured bytes, oldest first (at most the replay
+    /// capacity). Independent of attach state: output produced before
+    /// any socket attaches is present here.
+    #[must_use]
+    pub fn retained_output(&self) -> Vec<u8> {
+        lock(&self.output).retained()
+    }
+
+    /// Read retained output from absolute `offset`, mirroring upstream
+    /// daemon `read_from`: offsets past the next write offset fail
+    /// (`None`); evicted offsets clamp to the oldest retained offset
+    /// with `truncated` set.
+    pub fn read_range(&self, offset: u64) -> Option<PersistentReadRange> {
+        lock(&self.output).read_from(offset)
+    }
+
+    /// Plain-text snapshot projection of the retained ring
+    /// ([`snapshot_text`]: lossy UTF-8, ANSI stripped, CR handled).
+    #[must_use]
+    pub fn snapshot_text(&self) -> String {
+        snapshot_text(&self.retained_output())
+    }
+
+    /// `true` once every output reader thread has reached EOF (child
+    /// exited and its pipes drained into the ring).
+    #[must_use]
+    pub fn output_complete(&self) -> bool {
+        self.output_readers > 0 && lock(&self.output).eof_readers >= self.output_readers
+    }
+
     /// Close stdin, then SIGKILL the direct child and reap it.
     /// Idempotent: killing an already-exited child succeeds. Only the
     /// direct child is signalled (no process-group kill).
@@ -256,9 +427,12 @@ impl PtyHandle {
 
 /// Registry of live [`PtyHandle`]s, keyed by session id.
 ///
-/// `create` spawns the child immediately (control plane); output of
-/// hub-spawned children goes to null because the data plane is owned by
-/// [`ws_handler`]'s per-connection spawn. See the module limitations.
+/// `create` spawns the child immediately with captured stdio pipes:
+/// reader threads append output to the handle's bounded replay ring
+/// from spawn, before any socket attach (the upstream persistent-PTY
+/// daemon capture semantics; the child itself is a stdio process, not
+/// a real PTY — see the module limitations). See the module
+/// limitations for the remaining route-wiring divergences.
 pub struct PtyHub {
     /// Live sessions by id.
     pub sessions: Mutex<HashMap<String, PtyHandle>>,
@@ -310,7 +484,18 @@ impl PtyHub {
                 format!("pty session already exists: {id}"),
             ));
         }
-        let child = spawn_child(&cmd, &cwd, false)?;
+        // Captured stdio pipes (not null, and not the `script` PTY):
+        // reader threads in `PtyHandle::new` drain both pipes into the
+        // replay ring from spawn. The stdio path also preserves the
+        // spawn-failure contract (missing program/cwd -> `Err`, nothing
+        // inserted) and direct-child kill semantics. A `script`-PTY hub
+        // child would be an immortal orphan when the server dies (its
+        // pty master never sees stdin EOF, and it inherits ancestor
+        // fds such as a harness flock) — observed deadlocking later
+        // flock-wrapped cargo runs; a stdio child's stdin pipe EOFs on
+        // server death instead. Real-PTY fidelity for hub children is
+        // future work once spawning can close inherited fds.
+        let child = spawn_child(&cmd, &cwd, true)?;
         let handle = PtyHandle::new(id.clone(), cmd, cwd, child);
         sessions.insert(id.clone(), handle);
         Ok(id)
@@ -347,6 +532,33 @@ impl PtyHub {
             }
             None => false,
         }
+    }
+
+    /// Spec `output:{head,tail}` offsets for a session (see
+    /// [`PtyHandle::output_offsets`]). `None` for an unknown id.
+    #[must_use]
+    pub fn output_offsets(&self, id: &str) -> Option<(u64, u64)> {
+        self.get(id).map(|handle| handle.output_offsets())
+    }
+
+    /// Retained captured output for a session, independent of attach
+    /// state. `None` for an unknown id.
+    #[must_use]
+    pub fn retained_output(&self, id: &str) -> Option<Vec<u8>> {
+        self.get(id).map(|handle| handle.retained_output())
+    }
+
+    /// Plain-text snapshot projection of a session's retained ring
+    /// (see [`PtyHandle::snapshot_text`]). `None` for an unknown id.
+    #[must_use]
+    pub fn snapshot_text(&self, id: &str) -> Option<String> {
+        self.get(id).map(|handle| handle.snapshot_text())
+    }
+
+    /// Append captured output to a session's ring; returns the new
+    /// absolute next write offset. `None` for an unknown id.
+    pub fn append_output(&self, id: &str, bytes: &[u8]) -> Option<u64> {
+        self.get(id).map(|handle| handle.append_output(bytes))
     }
 
     /// All registered handles, sorted by id for deterministic listings.
@@ -388,6 +600,30 @@ where
                 Err(_) => break,
             }
         }
+    });
+}
+
+/// Drain one hub child pipe into its replay ring until EOF. Unlike
+/// [`spawn_reader`] (the per-connection WebSocket feed) this runs from
+/// spawn with no socket involved, so output produced before any attach
+/// is retained. On exit the ring's EOF-reader count is incremented.
+fn spawn_buffer_reader<R>(mut reader: R, output: Arc<Mutex<OutputBuffer>>)
+where
+    R: Read + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; READ_CHUNK_BYTES];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    lock(&output).append(&buffer[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        lock(&output).eof_readers += 1;
     });
 }
 
@@ -599,6 +835,134 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
         kill_and_wait(&mut child);
     })
     .await;
+}
+
+/// Attach one WebSocket to an existing persistent hub terminal
+/// ([`PtyHandle`]): replay retained output from absolute `cursor`,
+/// then stream live output and forward input to the same child.
+///
+/// Replay semantics mirror the upstream daemon subscribe path
+/// (`packages/server/src/handlers/persistent-pty.ts` connect:
+/// `cursor` defaults to `0`, the daemon clamps to the oldest retained
+/// offset, replay bytes precede live output, and only then is the
+/// attachment activated): the retained range
+/// `[max(cursor, head), tail)` is sent first as one frame
+/// (text/binary via [`output_frame`]), and every later byte the
+/// reader threads append is forwarded in offset order (polled from
+/// the ring every 10 ms; the read-and-advance under the ring lock
+/// means bytes appended during replay are neither lost nor
+/// duplicated). A `cursor` past the next write offset closes the
+/// socket immediately and leaves the child untouched. Text/binary
+/// input frames are written to the child's stdin (a JSON resize
+/// frame recognised by [`parse_resize`] is recorded only, as in
+/// [`ws_handler`]).
+///
+/// Deliberate divergences from upstream's socket protocol: no
+/// `attached` / `replay_complete` JSON frames (replay is raw output
+/// frames immediately followed by live ones), no controller/takeover
+/// gating (any attached socket may write), and no framed-input
+/// (input-protocol 1) decoding — binary frames are forwarded
+/// verbatim. Disconnect detaches only this socket: the hub child and
+/// its ring survive (unlike [`ws_handler`], which kills its fresh
+/// per-connection child). The socket is registered in the live-socket
+/// registry for reload closes (1012) exactly like [`ws_handler`].
+#[allow(dead_code)] // route wiring (`persistent_connect`) is the integrator's step
+pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, cursor: u64) {
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
+    let socket_id = register_pty_socket(close_tx);
+
+    let Some(range) = handle.read_range(cursor) else {
+        let _ = ws.send(Message::Close(None)).await;
+        unregister_pty_socket(socket_id);
+        return;
+    };
+    let mut last_offset = range.end_offset;
+    if !range.bytes.is_empty() && ws.send(output_frame(&range.bytes)).await.is_err() {
+        unregister_pty_socket(socket_id);
+        return;
+    }
+
+    // Input writer thread: `write_input` is a blocking stdio write, so
+    // it runs off the async runtime, fed by a bounded channel (the
+    // same shape as `ws_handler`'s stdin writer).
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(INPUT_CHANNEL_CAPACITY);
+    let writer_handle = handle.clone();
+    std::thread::spawn(move || {
+        while let Some(bytes) = input_rx.blocking_recv() {
+            if writer_handle.write_input(&bytes).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut sent_close_frame = false;
+    loop {
+        tokio::select! {
+            biased;
+            close_code = close_rx.recv() => {
+                if let Some(code) = close_code {
+                    let _ = ws.send(pty_close_frame(code)).await;
+                    sent_close_frame = true;
+                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                        while let Some(Ok(message)) = ws.next().await {
+                            if matches!(message, Message::Close(_)) {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                }
+                break;
+            }
+            message = ws.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        let text = text.to_string();
+                        if let Some(size) = parse_resize(&text) {
+                            handle.set_size(size);
+                            continue;
+                        }
+                        if input_tx.send(text.into_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if input_tx.send(bytes.to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(err)) => {
+                        tracing::debug!("pty_ws: attached websocket receive ended: {err}");
+                        break;
+                    }
+                }
+            }
+            _tick = tokio::time::sleep(Duration::from_millis(10)) => {
+                let Some(range) = handle.read_range(last_offset) else {
+                    break;
+                };
+                if !range.bytes.is_empty() {
+                    last_offset = range.end_offset;
+                    if ws.send(output_frame(&range.bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                if !handle.is_alive() && handle.output_complete() && last_offset >= handle.output_tail() {
+                    break;
+                }
+            }
+        }
+    }
+
+    unregister_pty_socket(socket_id);
+    if !sent_close_frame {
+        let _ = ws.send(Message::Close(None)).await;
+    }
+    drop(input_tx);
+    // Detach only: the hub child and its captured ring survive for the
+    // next attach / snapshot (persistent-terminal semantics).
 }
 
 /// Lifetime of a connect ticket, in seconds (matches the `expires_in: 300`
@@ -924,6 +1288,164 @@ mod tests {
         assert!(store.consume_at(&fresh, "pty_fresh", later), "fresh ticket is valid");
         assert!(store.is_empty());
     }
+
+    #[test]
+    fn hub_output_buffer_caps_tail_and_clamps_reads() {
+        // Small-capacity ring: same eviction/clamp semantics as the
+        // 2 MiB daemon replay ring, without allocating 2 MiB here.
+        let mut buffer = OutputBuffer::with_capacity(8);
+        assert_eq!(buffer.append(b"0123456789"), 10, "tail is the total ever appended");
+        assert_eq!(buffer.oldest(), 2, "head advances past evicted bytes");
+        assert_eq!(buffer.retained(), b"23456789".to_vec());
+        assert_eq!(buffer.append(b""), 10, "empty append is a no-op");
+
+        let clamped = buffer.read_from(0).expect("offset 0 is in range");
+        assert!(clamped.truncated, "offset 0 was evicted");
+        assert_eq!(clamped.available_offset, 2);
+        assert_eq!(clamped.end_offset, 10);
+        assert_eq!(clamped.bytes, b"23456789".to_vec());
+
+        let at_head = buffer.read_from(2).expect("offset at head");
+        assert!(!at_head.truncated);
+        assert_eq!(at_head.bytes, b"23456789".to_vec());
+        assert!(buffer.read_from(11).is_none(), "offset past tail fails");
+
+        // Zero capacity retains nothing but still advances the tail.
+        let mut zero = OutputBuffer::with_capacity(0);
+        assert_eq!(zero.append(b"abc"), 3);
+        assert_eq!(zero.oldest(), 3);
+        assert!(zero.retained().is_empty());
+    }
+
+    #[test]
+    fn hub_child_output_captured_while_detached_without_any_attach() {
+        let hub = PtyHub::new();
+        let id = hub
+            .create(
+                vec!["/bin/sh".to_owned(), "-c".to_owned(), "printf hello-from-pty; exec cat".to_owned()],
+                cwd(),
+            )
+            .expect("create printf+cat session");
+        let handle = hub.get(&id).expect("registered");
+        assert!(handle.is_alive(), "child alive and detached (no socket ever attached)");
+
+        // Reader threads must capture the pre-attach output into the
+        // ring on their own; poll briefly instead of sleeping a
+        // fixed interval.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.snapshot_text().contains("hello-from-pty") {
+            assert!(
+                Instant::now() < deadline,
+                "detached capture never arrived: tail={}",
+                handle.output_tail()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(handle.output_tail() > 0, "spec output.tail monotonic after output");
+        assert_eq!(handle.output_offsets().0, 0, "nothing evicted yet: head stays 0");
+        let range = handle.read_range(0).expect("offset 0 in range");
+        assert!(!range.truncated);
+        assert!(String::from_utf8_lossy(&range.bytes).contains("hello-from-pty"));
+
+        assert!(hub.kill(&id));
+    }
+
+    #[test]
+    fn hub_append_output_while_detached_snapshot_shape_and_offsets() {
+        let hub = PtyHub::new();
+        let id = hub.create(sleep_cmd(), cwd()).expect("create sleep session");
+        let handle = hub.get(&id).expect("registered");
+
+        // No attach, no child output (sleep): manual appends populate
+        // the same ring the readers feed.
+        assert_eq!(handle.append_output(b"hello \xff world"), 13);
+        assert_eq!(handle.output_offsets(), (0, 13));
+        assert_eq!(handle.output_head(), 0);
+        assert_eq!(handle.output_tail(), 13);
+        assert_eq!(handle.output_value(), serde_json::json!({ "head": 0, "tail": 13 }));
+        assert_eq!(handle.snapshot_text(), "hello \u{fffd} world");
+        assert_eq!(hub.snapshot_text(&id).as_deref(), Some("hello \u{fffd} world"));
+        assert_eq!(hub.output_offsets(&id), Some((0, 13)));
+
+        let range = handle.read_range(6).expect("mid-ring offset");
+        assert!(!range.truncated);
+        assert_eq!(range.available_offset, 6);
+        assert_eq!(range.end_offset, 13);
+        assert_eq!(range.bytes, b"\xff world".to_vec());
+        assert!(handle.read_range(14).is_none(), "past tail fails");
+        assert!(hub.snapshot_text("pty_missing").is_none());
+
+        assert!(hub.kill(&id));
+    }
+
+    #[test]
+    fn hub_handle_ring_tail_caps_at_replay_capacity() {
+        let hub = PtyHub::new();
+        let id = hub.create(sleep_cmd(), cwd()).expect("create sleep session");
+        let handle = hub.get(&id).expect("registered");
+
+        assert_eq!(handle.append_output(b"hello"), 5);
+        let full = vec![b'x'; PERSISTENT_REPLAY_CAPACITY_BYTES];
+        assert_eq!(
+            handle.append_output(&full),
+            5 + PERSISTENT_REPLAY_CAPACITY_BYTES as u64,
+            "tail counts every byte ever captured"
+        );
+        assert_eq!(handle.output_offsets(), (5, 5 + PERSISTENT_REPLAY_CAPACITY_BYTES as u64));
+        assert_eq!(handle.retained_output().len(), PERSISTENT_REPLAY_CAPACITY_BYTES);
+
+        let clamped = handle.read_range(0).expect("known handle");
+        assert!(clamped.truncated, "offset 0 evicted by the 2 MiB fill");
+        assert_eq!(clamped.available_offset, 5);
+        assert_eq!(clamped.bytes.first(), Some(&b'x'));
+
+        assert!(hub.kill(&id));
+    }
+
+    #[test]
+    fn persistent_snapshot_does_not_bridge_live_hub_output() {
+        // R23-17: the process-global live-hub bridge is removed now that
+        // route handlers read the PtyHub handle directly
+        // (persistent_info/snapshot/read/connect in routes_misc). A
+        // hub-only id must therefore miss in a fresh PersistentPtyHub
+        // even after the hub child produced output; locally registered
+        // sessions still snapshot from their own ring.
+        let hub = PtyHub::new();
+        let id = "pty_persistent_nobridge1";
+        hub.create_with_id(
+            id.to_owned(),
+            vec!["/bin/sh".to_owned(), "-c".to_owned(), "printf bridge-gone; exec cat".to_owned()],
+            cwd(),
+        )
+        .expect("create hub-only persistent session");
+        let handle = hub.get(id).expect("registered");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.output_tail() == 0 {
+            assert!(Instant::now() < deadline, "hub child produced no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let persistent = PersistentPtyHub::new();
+        assert!(
+            persistent.snapshot(id).is_none(),
+            "hub-only id must not bridge into PersistentPtyHub::snapshot (routes read the hub handle directly)"
+        );
+
+        // Locally registered sessions still snapshot from their own ring.
+        let info = persistent.create(
+            vec!["/bin/sh".to_owned(), "-c".to_owned(), "exec cat".to_owned()],
+            cwd(),
+            "local-only".to_owned(),
+        );
+        let local_id = info["id"].as_str().expect("local info id").to_owned();
+        persistent.append_output(&local_id, b"local-hello");
+        let snap = persistent.snapshot(&local_id).expect("local snapshot");
+        assert_eq!(snap["text"], "local-hello");
+
+        assert!(hub.kill(id));
+        assert!(persistent.snapshot(id).is_none(), "still no bridge after hub kill");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,17 +1675,23 @@ impl PersistentPtyHub {
     /// snapshot-text section at the end of this file) and `checkpoint` is
     /// the stored checkpoint string (empty when none was set). `None` for
     /// an unknown id.
+    ///
+    /// This store is local-only: it serves sessions registered here
+    /// (`create`/`import_state`). Route-layer persistent terminals live
+    /// in [`PtyHub`]; their handlers read the hub handle directly, so
+    /// no process-global bridge synthesizes snapshots here any more.
     #[must_use]
     pub fn snapshot(&self, id: &str) -> Option<serde_json::Value> {
         let sessions = lock(&self.sessions);
-        let session = sessions.get(id)?;
-        let retained: Vec<u8> = session.buffer.iter().copied().collect();
-        Some(serde_json::json!({
-            "info": session.info_value(),
-            "text": snapshot_text(&retained),
-            "checkpoint": session.checkpoint.clone().unwrap_or_default(),
-            "cursor": { "x": 0, "y": 0 },
-        }))
+        sessions.get(id).map(|session| {
+            let retained: Vec<u8> = session.buffer.iter().copied().collect();
+            serde_json::json!({
+                "info": session.info_value(),
+                "text": snapshot_text(&retained),
+                "checkpoint": session.checkpoint.clone().unwrap_or_default(),
+                "cursor": { "x": 0, "y": 0 },
+            })
+        })
     }
 
     /// `PersistentPty.Info` for a session, or `None` for an unknown id.
@@ -1675,8 +2203,12 @@ mod attach_tests {
 //   grandchildren of the command can survive as orphans, as with the
 //   stdio paths above.
 //
-// This slice only adds the spawn primitive; wiring it into `ws_handler`
-// / the hubs is left to the integrator. When `script` is absent the
+// This primitive is wired into `ws_handler` (fresh per-connection
+// child). Persistent hub children (`PtyHub::create_with_id`) use
+// captured stdio pipes instead: a `script` hub child orphaned by
+// server death never sees stdin EOF on its pty master and inherits
+// ancestor fds (observed holding a harness flock indefinitely).
+// When `script` is absent the
 // behaviour is exactly the existing stdio fallback ([`spawn_child`]
 // with captured output): separate piped stdout/stderr, `isatty() ==
 // false`, no line discipline, and cols/rows recorded nowhere in the
@@ -1929,11 +2461,11 @@ mod spawn_terminal_tests {
 // [`PersistentPtyHub::snapshot`] is wired to [`snapshot_text`] over the
 // retained ring.
 //
-// Honesty caveat carried over from the stdio hub: a persistent session
-// whose child output was never captured (the null-output stdio path) has
-// an empty ring and therefore an empty snapshot text. These helpers only
-// project bytes already in the ring; they invent no output, and they do
-// not make `PersistentPtyHub` own a process.
+// Honesty caveat: `PersistentPtyHub` itself spawns nothing, so a pure
+// persistent-store session (create/import without a hub child) has an
+// empty ring until output is fed via `append_output` / import.
+// Hub-spawned children via `PtyHub` are captured from spawn. These
+// helpers only project bytes already in the ring; they invent no output.
 //
 // Deliberate simplifications vs upstream's ghostty plain-text dump:
 //

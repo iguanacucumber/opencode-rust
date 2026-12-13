@@ -18,18 +18,21 @@
 //!   no `Link` handshake/keepalive state, and no plugin RPC behind
 //!   these sockets yet — a peer that completes the upgrade will be
 //!   talking to an echo stub, not a tunnel.
-//! - Ticket gating is optional and caller-shaped. The plain handlers
-//!   above accept any upgraded socket (matching the `101` tests, which
-//!   send no ticket). [`browser_tunnel_ws_gated`] /
-//!   [`machine_link_ws_gated`] take the already-extracted `ticket`
-//!   query value plus a caller-supplied verifier closure (the route
-//!   layer owns the ticket store, mirroring how `pty_ws::TicketStore`
-//!   is consulted by the PTY routes): a present-but-invalid ticket
-//!   closes the socket with [`CLOSE_INVALID_TICKET`] (`4403`) before
-//!   any frame is handled. A route layer that prefers the PTY routes'
-//!   pre-upgrade `403` can instead call [`ticket_gate`] itself before
-//!   upgrading. No ticket is minted here, and no `?ticket=` parameter
-//!   name is assumed by this module — extraction is the caller's job.
+//! - Browser-tunnel ticket gating is pre-upgrade and route-owned:
+//!   `browser_tunnel` in `routes_misc.rs` classifies the
+//!   `x-opencode-browser-ticket` header with [`browser_tunnel_gate`]
+//!   before any `101`. No ticket can ever validate today (Rust has no
+//!   browser plugin host, ticket issuer, or attachment registry), so
+//!   every ticket is refused and the echo stub below is unreachable —
+//!   the same observable outcome as upstream with no registered
+//!   attachment, whose gateway `consumeTicket` misses and whose
+//!   handler answers bare `403` (`handlers/experimental/
+//!   browser-tunnel.ts:191-193`). The stub is kept for the future
+//!   gateway. The older caller-shaped [`ticket_gate`] /
+//!   [`browser_tunnel_ws_gated`] / [`machine_link_ws_gated`] helpers
+//!   (post-upgrade `4403` close on a present-but-invalid ticket)
+//!   remain for the machine-link slice; they are not the browser
+//!   tunnel route's gate.
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::StreamExt;
@@ -53,6 +56,56 @@ pub fn ticket_gate(ticket: Option<&str>, verify: &dyn Fn(&str) -> bool) -> Resul
         Some(ticket) if !ticket.is_empty() && verify(ticket) => Ok(()),
         Some(_) => Err(CLOSE_INVALID_TICKET),
     }
+}
+
+/// Whether a `x-opencode-browser-ticket` header value counts as a
+/// presented ticket: present and non-empty after trimming (upstream
+/// `hasBrowserTunnelUpgrade` / handler ticket checks trim,
+/// `protocol/.../browser-tunnel.ts:25`, `handlers/...:166`).
+#[must_use]
+pub fn browser_ticket_present(ticket: Option<&str>) -> bool {
+    ticket.is_some_and(|ticket| !ticket.trim().is_empty())
+}
+
+/// Pre-upgrade gate decision for `/api/experimental/browser/tunnel`.
+#[allow(dead_code)] // `Upgrade` awaits a future ticket issuer (see docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserTunnelGate {
+    /// No usable ticket and no credentials: `401 UnauthorizedError`
+    /// (upstream auth-middleware shape, `middleware/authorization.ts:74-79,154`).
+    Unauthorized,
+    /// Refuse the upgrade: `403 ForbiddenError`. Covers a missing/empty
+    /// ticket from an already-credentialed caller (upstream handler,
+    /// `browser-tunnel.ts:166-169`) and every presented ticket today
+    /// (gateway consume miss, `:191-193`).
+    Forbidden,
+    /// Ticket validated; upgrade and hand the socket to the stub.
+    /// Unreachable until a Rust ticket issuer/gateway exists.
+    Upgrade,
+}
+
+/// Classify a browser-tunnel upgrade attempt before any `101`.
+///
+/// `has_credentials` is whether the request carries an `Authorization`
+/// header (the caller already passed, or can pass, credential auth):
+/// upstream's middleware answers credential-less, ticket-less upgrade
+/// attempts `401` itself when a password is set, and its handler
+/// answers ticket failures `403` for everyone who reaches it. A
+/// presented ticket never upgrades here — no issuer exists to have
+/// minted it, mirroring upstream's consume-miss `403` with no
+/// registered attachment (not a `503`: the handler and the protocol
+/// endpoint, which declares only `ForbiddenError`, have no
+/// unavailable path for this route).
+#[must_use]
+pub fn browser_tunnel_gate(ticket: Option<&str>, has_credentials: bool) -> BrowserTunnelGate {
+    if !browser_ticket_present(ticket) {
+        return if has_credentials {
+            BrowserTunnelGate::Forbidden
+        } else {
+            BrowserTunnelGate::Unauthorized
+        };
+    }
+    BrowserTunnelGate::Forbidden
 }
 
 fn respond(text: &str) -> Option<String> {
@@ -248,5 +301,29 @@ mod tests {
         };
         assert_eq!(ticket_gate(Some(""), &counting), Err(CLOSE_INVALID_TICKET));
         assert_eq!(calls.get(), 0, "empty ticket must not reach the verifier");
+    }
+
+    #[test]
+    fn browser_ticket_present_trims() {
+        assert!(!browser_ticket_present(None));
+        assert!(!browser_ticket_present(Some("")));
+        assert!(!browser_ticket_present(Some("  \t ")));
+        assert!(browser_ticket_present(Some("ticket_good")));
+        assert!(browser_ticket_present(Some(" ticket_good ")));
+    }
+
+    #[test]
+    fn browser_tunnel_gate_refusal_matrix() {
+        use BrowserTunnelGate::{Forbidden, Unauthorized};
+        // No ticket, no credentials: 401 (auth-middleware shape).
+        assert_eq!(browser_tunnel_gate(None, false), Unauthorized);
+        assert_eq!(browser_tunnel_gate(Some(""), false), Unauthorized);
+        assert_eq!(browser_tunnel_gate(Some("   "), false), Unauthorized);
+        // No ticket, credentialed caller: upstream handler 403.
+        assert_eq!(browser_tunnel_gate(None, true), Forbidden);
+        assert_eq!(browser_tunnel_gate(Some(""), true), Forbidden);
+        // Any presented ticket: no issuer exists, upstream consume-miss 403.
+        assert_eq!(browser_tunnel_gate(Some("fake-ticket"), false), Forbidden);
+        assert_eq!(browser_tunnel_gate(Some("fake-ticket"), true), Forbidden);
     }
 }

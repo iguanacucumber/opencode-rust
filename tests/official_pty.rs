@@ -2848,3 +2848,269 @@ fn handoff_shutdown_clears_signal_and_later_request_prepares_new() {
     assert_contains(&body, "\"handoffInFlight\":true", "info signal active after fresh handoff");
     assert_contains(&body, "\"handoffRuns\":2", "info run counter after fresh handoff");
 }
+
+// --- browser tunnel pre-upgrade ticket gate (round 23-15) ---
+//
+// Upstream (`handlers/experimental/browser-tunnel.ts:152-217`): the
+// handler refuses before upgrading — origin `403`, non-WS `400`,
+// `?ticket=` `403`, missing/trimmed-empty ticket header `403`
+// (`:166-169`), bad session/connection/protocol `403` (`:179-181`),
+// and gateway `consumeTicket` miss `403` (`:191-193`; the protocol
+// endpoint declares only `ForbiddenError`). The auth middleware
+// (`middleware/authorization.ts:148,154`) bypasses password auth only
+// for a WS upgrade carrying a trimmed non-empty ticket header
+// (`hasBrowserTunnelUpgrade`, `protocol/.../browser-tunnel.ts:17-27`);
+// a ticket-less, credential-less attempt gets its `401
+// UnauthorizedError` there instead. Rust has no browser plugin host
+// or ticket issuer, so every presented ticket is a consume-miss.
+// Assertions below pin the Rust gate (`tunnel_ws::browser_tunnel_gate`):
+// missing/empty ticket without credentials -> `401` (middleware shape;
+// with a password set, `main.rs` already answers the same `401`
+// pre-handler), missing ticket with credentials -> upstream handler
+// `403`, fake ticket -> upstream consume-miss `403` (there is no
+// upstream `503` path for this route). No case upgrades `101`.
+
+/// Raw WS upgrade attempt: full handshake headers plus `extra_headers`,
+/// reads the (refusal) HTTP response by `Content-Length` and returns
+/// `(status, body)`. Unlike `ws_connect`, any status is returned.
+fn ws_upgrade_attempt(port: u16, path: &str, extra_headers: &[&str]) -> (u16, String) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .unwrap_or_else(|err| panic!("ws attempt connect to {addr} failed: {err}"));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("ws attempt read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("ws attempt write timeout");
+
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {WS_KEY}\r\nSec-WebSocket-Version: 13\r\n"
+    );
+    for header in extra_headers {
+        request.push_str(header);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .unwrap_or_else(|err| panic!("ws attempt write for {path} failed: {err}"));
+
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some((header_end, sep_len)) = find_header_end(&raw) {
+            let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let body_len = raw.len() - (header_end + sep_len);
+            match content_length(&headers) {
+                Some(len) if body_len >= len => break,
+                Some(_) => {}
+                None if body_len > 0 => break,
+                None => {}
+            }
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && !raw.is_empty() => break,
+            Err(err) => panic!("ws attempt for {path} read failed: {err}; got: {}", String::from_utf8_lossy(&raw)),
+        }
+    }
+    parse_response(&raw).unwrap_or_else(|err| panic!("ws attempt for {path}: {err}; got: {}", String::from_utf8_lossy(&raw)))
+}
+
+#[test]
+fn browser_tunnel_ws_without_ticket_is_401() {
+    let server = start_server();
+    let (status, body) = ws_upgrade_attempt(server.port, "/api/experimental/browser/tunnel", &[]);
+    assert_eq!(status, 401, "browser tunnel upgrade without ticket body: {body}");
+    assert_contains(&body, "\"_tag\":\"UnauthorizedError\"", "browser tunnel no-ticket _tag");
+    assert_contains(&body, "\"message\":\"Authentication required\"", "browser tunnel no-ticket message");
+}
+
+#[test]
+fn browser_tunnel_ws_with_empty_ticket_is_401() {
+    let server = start_server();
+    for header in ["x-opencode-browser-ticket:", "x-opencode-browser-ticket:   "] {
+        let (status, body) = ws_upgrade_attempt(server.port, "/api/experimental/browser/tunnel", &[header]);
+        assert_eq!(
+            status, 401,
+            "browser tunnel upgrade with empty ticket header {header:?} body: {body}"
+        );
+        assert_contains(&body, "\"_tag\":\"UnauthorizedError\"", "browser tunnel empty-ticket _tag");
+    }
+}
+
+#[test]
+fn browser_tunnel_ws_with_fake_ticket_is_403() {
+    let server = start_server();
+    let (status, body) = ws_upgrade_attempt(
+        server.port,
+        "/api/experimental/browser/tunnel",
+        &["x-opencode-browser-ticket: fake-ticket-not-issued"],
+    );
+    assert_eq!(status, 403, "browser tunnel upgrade with fake ticket body: {body}");
+    assert_contains(&body, "\"_tag\":\"ForbiddenError\"", "browser tunnel fake-ticket _tag");
+}
+
+#[test]
+fn browser_tunnel_ws_without_ticket_but_credentialed_is_403() {
+    // Upstream handler leg (browser-tunnel.ts:166-169): a caller who
+    // presents credentials reaches the handler, where a missing
+    // ticket is 403, not the middleware 401.
+    let server = start_server();
+    let (status, body) = ws_upgrade_attempt(
+        server.port,
+        "/api/experimental/browser/tunnel",
+        &["Authorization: Basic b3BlbmNvZGU6eA=="],
+    );
+    assert_eq!(status, 403, "browser tunnel upgrade without ticket but credentialed body: {body}");
+    assert_contains(&body, "\"_tag\":\"ForbiddenError\"", "browser tunnel credentialed _tag");
+}
+
+// --- Persistent PTY pre-attach output capture (round 23-14) ---
+//
+// Upstream (`persistent-pty.test.ts` `waitForText`, :718-732): output
+// produced after create — before any WebSocket attach — is retained by
+// the daemon's per-terminal replay ring (2 MiB `REPLAY_CAPACITY`,
+// `packages/process-daemon/src/service.rs:28`) and is visible via
+// `GET …/persistent-pty/{id}/snapshot` (`text` contains the output,
+// `info.output.tail > 0`; pinned at :405-415 for the two-terminal case).
+// The Rust hub now captures hub-child stdout/stderr into the same
+// bounded ring from spawn (`pty_ws::PtyHandle` output APIs), and
+// `PersistentPtyHub::snapshot` bridges to that live ring.
+
+/// Parses the integer after `"<field>":` following the first
+/// `"output":{` in a snapshot body (spec `output.tail`).
+fn snapshot_output_tail(body: &str) -> u64 {
+    let output_pos = body
+        .find("\"output\":{")
+        .unwrap_or_else(|| panic!("snapshot output object: {body}"));
+    let tail_pos = body[output_pos..]
+        .find("\"tail\":")
+        .unwrap_or_else(|| panic!("snapshot output.tail: {body}"))
+        + output_pos
+        + "\"tail\":".len();
+    let digits: String = body[tail_pos..].chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse().expect("output.tail is a u64")
+}
+
+/// Creates a persistent terminal running `script` (a `/bin/sh -c`
+/// payload) via the spec session-terminal collection path and returns
+/// its id. No connect-token is minted and no socket is attached.
+fn create_persistent_pty_with_script(port: u16, dir: &str, script: &str, title: &str) -> String {
+    let create = format!(
+        "{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"{script}\"],\"cwd\":\"{dir}\",\"sessionID\":\"{PERSISTENT_PTY_SESSION_ID}\",\"title\":\"{title}\",\"env\":{{}},\"size\":{{\"cols\":80,\"rows\":24}}}}"
+    );
+    let path = persistent_pty_spec_collection();
+    let (status, body) = http_post(port, &path, &create);
+    assert_eq!(status, 200, "POST {path} body: {body}");
+    let id = extract_field(&body, "id");
+    assert!(id.starts_with("pty_persistent_"), "persistent id prefix: {id}");
+    id
+}
+
+/// Polls `GET …/persistent-pty/{id}/snapshot` until its `text` contains
+/// `needle` (upstream `waitForText` semantics, bounded at 5 s).
+fn wait_for_snapshot_text(port: u16, id: &str, needle: &str) -> String {
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}/snapshot");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = http_get(port, &path);
+        assert_eq!(status, 200, "GET {path} body: {body}");
+        if body.contains(needle) {
+            return body;
+        }
+        assert!(Instant::now() < deadline, "snapshot text never contained {needle:?}: {body}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Upstream: persistent-pty.test.ts:74 / :402-415 — a terminal created
+/// with `printf …; exec cat` has its pre-attach output in the snapshot
+/// (`waitForText`) with `info.output.tail > 0`, with no socket ever
+/// attached. Round 23-14: the hub captures detached output from spawn,
+/// so snapshot text/offsets are populated before any attach.
+#[test]
+fn persistent_pty_pre_attach_output_in_snapshot_without_attach() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_persistent_pty_with_script(server.port, &dir, "printf hello-from-pty; exec cat", "pre-attach");
+
+    // No connect-token mint, no WS attach: snapshot alone must carry
+    // the output produced while detached.
+    let body = wait_for_snapshot_text(server.port, &id, "hello-from-pty");
+    assert_contains(&body, "\"text\":", "pre-attach snapshot text key");
+    assert_contains(&body, "hello-from-pty", "pre-attach snapshot text contains detached output");
+    let tail = snapshot_output_tail(&body);
+    assert!(tail > 0, "pre-attach snapshot output.tail > 0 (upstream :415), got {tail}: {body}");
+
+    // GET Info for the still-running detached terminal resolves by id.
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} body: {body}");
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "pre-attach get id");
+    assert_contains(&body, "\"status\":\"running\"", "pre-attach get status (cat alive, detached)");
+
+    let (status, body) = http_delete(server.port, &path);
+    assert_eq!(status, 204, "DELETE {path} body: {body}");
+}
+
+/// Upstream: persistent-pty.test.ts:824-829 — a (re)attach replays
+/// output produced before that attach (`replay.output` contains
+/// `from-first` etc.), then live output streams to the same process.
+/// Round 23-14 distinguishing body: the command stamps a run counter
+/// file and prints `hello-from-pty-<n>` before `exec cat`, so a fresh
+/// re-spawn on attach would print `-2` and bump the counter, while a
+/// true replay prints the original `-1` and leaves the counter at 1.
+/// Requires the route layer to wire `persistent_connect` to
+/// `pty_ws::ws_handler_attached` (replay from cursor, then live; the
+/// hub child survives disconnect) — until that wiring lands this test
+/// is the red pin for it: today's `persistent_connect` still spawns a
+/// fresh child via `ws_handler`, which re-runs the command (`-2`).
+#[test]
+fn persistent_pty_attach_replays_pre_attach_output_without_rerunning() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let counter = server.directory.join("count.txt");
+    let _ = std::fs::remove_file(&counter);
+    let script = "c=$(cat count.txt 2>/dev/null || echo 0); c=$((c+1)); printf %s $c > count.txt; printf hello-from-pty-%s $c; exec cat";
+    let id = create_persistent_pty_with_script(server.port, &dir, script, "attach-replay");
+
+    // Pre-attach output is in the snapshot (run #1).
+    let body = wait_for_snapshot_text(server.port, &id, "hello-from-pty-1");
+    assert!(snapshot_output_tail(&body) > 0, "pre-attach tail > 0: {body}");
+
+    // Attach (ticket-gated, upstream openTerminalSocket): replay must
+    // deliver the original run's output.
+    let ticket = mint_persistent_connect_ticket(server.port, &id);
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    let received = ws_recv_until(&mut stream, "hello-from-pty-1", Duration::from_secs(5));
+    assert!(
+        received.contains("hello-from-pty-1"),
+        "attach replay delivers pre-attach output hello-from-pty-1: {received:?}"
+    );
+    assert!(
+        !received.contains("hello-from-pty-2"),
+        "attach must not re-run the command (no hello-from-pty-2): {received:?}"
+    );
+    let count = std::fs::read_to_string(&counter).expect("counter file written by run #1");
+    assert_eq!(count.trim(), "1", "command ran exactly once; attach replayed instead of re-running");
+
+    // Live output after replay reaches the same attached socket (the
+    // still-running `cat` echoes the typed line).
+    ws_send_text(&mut stream, "echo post-attach-marker\n");
+    let received = ws_recv_until(&mut stream, "post-attach-marker", Duration::from_secs(5));
+    assert!(received.contains("post-attach-marker"), "live output after replay: {received:?}");
+    ws_send_close(&mut stream);
+    drop(stream);
+
+    // Detach does not kill the persistent terminal: it still snapshots.
+    let body = wait_for_snapshot_text(server.port, &id, "hello-from-pty-1");
+    assert_contains(&body, "hello-from-pty-1", "snapshot still resolves after detach (child survived)");
+
+    let path = format!("{PERSISTENT_PTY_COLLECTION}/{id}");
+    let (status, body) = http_delete(server.port, &path);
+    assert_eq!(status, 204, "DELETE {path} body: {body}");
+}

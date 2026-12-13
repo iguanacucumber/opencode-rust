@@ -6149,9 +6149,10 @@ async fn pty_connect(
 // --- persistent PTY control plane (docs/r5-persistent-pty-notes.md) ---
 // Hub-backed via state.pty_hub (create_with_id `pty_persistent_<n>`); the
 // ordinary /api/pty stubs above stay untouched (pid:0 shapes pinned by
-// official_pty). Hub children spawn with null output, so snapshot text /
-// output offsets are honest empties; env replacement is not supported by
-// PtyHub::spawn (process env inherited) — documented divergence.
+// official_pty). Hub children capture output into their replay ring from
+// spawn, so Info output offsets, snapshot/screen text and connect replay
+// all read the live handle directly (R23-17); env replacement is not
+// supported by PtyHub::spawn (process env inherited) — documented divergence.
 
 struct PersistentMeta {
     id: String,
@@ -6181,9 +6182,9 @@ fn pty_not_found(id: &str) -> axum::response::Response {
 }
 
 fn persistent_info(s: &crate::AppState, meta: &PersistentMeta) -> Value {
-    let (pid, status) = match s.pty_hub.get(&meta.id) {
-        Some(h) => (h.pid, h.status()),
-        None => (0, "exited"),
+    let (pid, status, output) = match s.pty_hub.get(&meta.id) {
+        Some(h) => (h.pid, h.status(), h.output_value()),
+        None => (0, "exited", json!({"head": 0, "tail": 0})),
     };
     let hs = handoff_snapshot();
     json!({
@@ -6198,7 +6199,7 @@ fn persistent_info(s: &crate::AppState, meta: &PersistentMeta) -> Value {
         "userTitle": meta.user_title,
         "foregroundProcess": Value::Null,
         "size": {"cols": meta.cols, "rows": meta.rows},
-        "output": {"head": 0, "tail": 0},
+        "output": output,
         // Additive local fields (not in upstream Info schema): the
         // server-global handoff signal, visible here and in snapshot.info.
         "handoffInFlight": hs.in_flight,
@@ -6514,8 +6515,30 @@ async fn persistent_delete(State(s): State<crate::AppState>, Path(id): Path<Stri
 }
 
 async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    // Meta-first (preserves 404 + correct title/session): Info already
+    // carries handoff fields and hub output offsets via persistent_info;
+    // text comes from the live hub handle's captured ring, falling back
+    // to a persistent-store-only (imported) session's ring when no hub
+    // handle exists. Checkpoint likewise from the persistent store.
+    if let Some(info) = persistent_find(&s, &id) {
+        let local = s.pty_persistent.snapshot(&id);
+        let text = match s.pty_hub.get(&id) {
+            Some(h) => h.snapshot_text(),
+            None => local
+                .as_ref()
+                .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_owned))
+                .unwrap_or_default(),
+        };
+        let checkpoint = local
+            .as_ref()
+            .and_then(|v| v.get("checkpoint").and_then(|t| t.as_str()).map(str::to_owned))
+            .unwrap_or_default();
+        return Json(json!({"data": {"info": info, "text": text, "checkpoint": checkpoint, "cursor": {"x": 0, "y": 0}}})).into_response();
+    }
+    // No meta: preserve the persistent-store-only hit (imported
+    // sessions) as before; hub-only ids no longer bridge (R23-17).
     if let Some(mut snap) = s.pty_persistent.snapshot(&id) {
-        // Merge server-global handoff signal fields (hub info lacks them).
+        // Merge server-global handoff signal fields (store info lacks them).
         let hs = handoff_snapshot();
         if let Some(info) = snap.get_mut("info").and_then(|v| v.as_object_mut()) {
             info.insert("handoffInFlight".to_string(), json!(hs.in_flight));
@@ -6526,10 +6549,7 @@ async fn persistent_snapshot(State(s): State<crate::AppState>, Path(id): Path<St
         }
         return Json(json!({"data": snap})).into_response();
     }
-    match persistent_find(&s, &id) {
-        Some(info) => Json(json!({"data": {"info": info, "text": "", "checkpoint": "", "cursor": {"x": 0, "y": 0}}})).into_response(),
-        None => pty_not_found(&id),
-    }
+    pty_not_found(&id)
 }
 
 async fn persistent_read(
@@ -6551,12 +6571,21 @@ async fn persistent_read(
     let result = current.and_then(|pty_id| {
         let guard = lock_persistent();
         guard.iter().find(|m| m.id == pty_id).map(|m| {
+            let text = s
+                .pty_hub
+                .snapshot_text(&m.id)
+                .or_else(|| {
+                    s.pty_persistent
+                        .snapshot(&m.id)
+                        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_owned))
+                })
+                .unwrap_or_default();
             json!({
                 "ptyID": m.id,
                 "title": m.user_title.clone().unwrap_or_else(|| m.create_title.clone()),
                 "cwd": m.cwd,
                 "foregroundProcess": Value::Null,
-                "screen": {"text": s.pty_persistent.snapshot(&m.id).and_then(|v| v.get("text").and_then(|t| t.as_str()).map(|t| t.to_string())).unwrap_or_default(), "cols": m.cols, "rows": m.rows, "cursor": {"x": 0, "y": 0}},
+                "screen": {"text": text, "cols": m.cols, "rows": m.rows, "cursor": {"x": 0, "y": 0}},
             })
         })
     });
@@ -6624,6 +6653,12 @@ async fn persistent_connect(
             return payload_error("cursor must be a non-negative integer").into_response();
         }
     }
+    let cursor: u64 = q
+        .get("cursor")
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .filter(|n| *n >= 0)
+        .map(|n| n as u64)
+        .unwrap_or(0);
     let Some(handle) = s.pty_hub.get(&id) else {
         return pty_not_found(&id);
     };
@@ -6641,15 +6676,16 @@ async fn persistent_connect(
                 .insert(session_id, id.clone());
         }
     }
-    let cmd = handle.cmd.clone();
-    let cwd = handle.cwd.clone();
+    // Attach to the existing hub child at `cursor` (replay retained
+    // output, then live); disconnect detaches only the socket, the
+    // persistent child survives (ws_handler_attached guarantee).
     // Manual upgrade extraction (like ordinary pty_connect) so the
     // guard/cursor checks above run before upgrade validation.
     use axum::extract::FromRequestParts;
     let (mut parts, _body) = req.into_parts();
     match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(ws) => ws
-            .on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd))
+            .on_upgrade(move |socket| crate::pty_ws::ws_handler_attached(socket, handle, cursor))
             .into_response(),
         Err(e) => e.into_response(),
     }
@@ -10949,6 +10985,35 @@ fn xai_websocket_url(base: &str, model: &str) -> String {
     format!("{ws_base}/realtime?model={}", voice_percent_encode(model))
 }
 
+/// xAI voice API key: `XAI_API_KEY` env first, else the active stored
+/// `xai` credential of type `key` (read-only via `lock_credentials`).
+/// Upstream consults both (`packages/core/src/voice.ts:67-73`
+/// `findConnection`, resolved at `:133-137` and required to be a key
+/// credential for non-OpenCode providers at `:179-182`; stored
+/// credentials are listed for the `xai` integration by
+/// `packages/core/src/plugin/provider/xai.ts:82,97`). The key is
+/// cloned out and never logged or put in errors.
+fn xai_voice_api_key() -> Option<String> {
+    // Upstream precedence (core voice findConnection): active stored key
+    // first, then newer stored credentials, then env vars.
+    let guard = lock_credentials();
+    let stored = guard
+        .iter()
+        .rev()
+        .find(|e| {
+            e.get("integrationID").and_then(|v| v.as_str()) == Some("xai")
+                && e.get("active").and_then(|v| v.as_bool()) == Some(true)
+                && e.pointer("/value/type").and_then(|v| v.as_str()) == Some("key")
+        })
+        .and_then(|e| e.pointer("/value/key").and_then(|v| v.as_str()))
+        .filter(|k| !k.is_empty())
+        .map(|k| k.to_owned());
+    if stored.is_some() {
+        return stored;
+    }
+    std::env::var("XAI_API_KEY").ok().filter(|k| !k.is_empty())
+}
+
 /// Mint an xAI realtime ephemeral token the upstream way
 /// (`realtime.ts:91-101,194-211`): `POST {base}/realtime/client_secrets`
 /// with the provider API key as Bearer and body
@@ -11077,13 +11142,15 @@ async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::bod
             return invalid("transport", &format!("{model} only supports websocket transport")).into_response();
         }
         // Credential: upstream resolves the xai provider connection
-        // (stored credential or env key; `voice.ts:68-73`); this
-        // server consults the `XAI_API_KEY` env seam (the xai entry
-        // in `models.dev`'s provider environment). Without it the
-        // catalogued model is unavailable: `Voice.UnavailableError`
-        // {service: "xai", message: missingKeyMessage.xai}
-        // (`voice.ts:139-143,198`) -> 503 `ServiceUnavailableError`.
-        let api_key = std::env::var("XAI_API_KEY").ok().filter(|k| !k.is_empty());
+        // (stored credential or env key; `voice.ts:67-73`); this
+        // server consults the `XAI_API_KEY` env seam first (the xai
+        // entry in `models.dev`'s provider environment), then the
+        // active stored `xai` key credential (`xai_voice_api_key`).
+        // Without either the catalogued model is unavailable:
+        // `Voice.UnavailableError` {service: "xai", message:
+        // missingKeyMessage.xai} (`voice.ts:139-143,198`) -> 503
+        // `ServiceUnavailableError`.
+        let api_key = xai_voice_api_key();
         let Some(api_key) = api_key else {
             return err_status(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -11110,8 +11177,37 @@ async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::bod
     invalid("transport", &format!("{model} only supports webrtc transport")).into_response()
 }
 
-async fn browser_tunnel(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(|socket| crate::tunnel_ws::browser_tunnel_ws(socket))
+async fn browser_tunnel(req: axum::extract::Request) -> impl IntoResponse {
+    use axum::extract::FromRequestParts;
+    // Pre-upgrade ticket gate: upstream checks origin/WS/ticket and
+    // atomically consumes the attachment ticket before upgrading
+    // (handlers/experimental/browser-tunnel.ts:152-217). Rust has no
+    // browser plugin host, ticket issuer, or attachment registry, so
+    // no presented ticket can validate (upstream consume-miss = bare
+    // 403, `:191-193`) and the 101 echo stub below stays unreachable
+    // until a gateway lands. See `tunnel_ws::browser_tunnel_gate`.
+    let has_credentials = header_str(req.headers(), "authorization").is_some();
+    let ticket = header_str(req.headers(), "x-opencode-browser-ticket");
+    match crate::tunnel_ws::browser_tunnel_gate(ticket.as_deref(), has_credentials) {
+        crate::tunnel_ws::BrowserTunnelGate::Unauthorized => err_status(
+            StatusCode::UNAUTHORIZED,
+            crate::types::err_body("UnauthorizedError", "Authentication required", Vec::new()),
+        )
+        .into_response(),
+        crate::tunnel_ws::BrowserTunnelGate::Forbidden => err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "Invalid browser tunnel ticket", Vec::new()),
+        )
+        .into_response(),
+        crate::tunnel_ws::BrowserTunnelGate::Upgrade => {
+            // Unreachable today; kept for the future gateway.
+            let (mut parts, _body) = req.into_parts();
+            match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+                Ok(ws) => ws.on_upgrade(|socket| crate::tunnel_ws::browser_tunnel_ws(socket)).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    }
 }
 
 async fn machine_link_upgrade(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
@@ -13250,10 +13346,65 @@ async fn client_mcp_attach(
     let bound_loc = crate::query_one(&pairs, "location[directory]")
         .or_else(|| header_str(req.headers(), "x-opencode-directory").map(|h| crate::percent_decode_or_raw(&h)))
         .unwrap_or_else(|| s.directory.clone());
-    let ticket_ok = crate::query_one(&pairs, "ticket")
-        .map(|t| s.pty_tickets.consume(&t, &format!("{bound_name}@{bound_loc}")))
-        .unwrap_or(false);
-    if !ticket_ok {
+    // Upstream `handlers/mcp.ts:145-156` (`mcp.client`): a presented
+    // ticket must consume single-use (bound name+directory) else 403 —
+    // credentials do not rescue an invalid/reused ticket; with no ticket,
+    // an authorized credential (`authorizedRequest`: `auth_token` query
+    // winning over the Basic header, or a pairing session cookie)
+    // attaches instead. Credential check mirrors `credential_authorized`
+    // in main.rs (private there): fixed `opencode` username plus server
+    // password, a live pairing-store token, or a pairing session.
+    let ticket = crate::query_one(&pairs, "ticket").filter(|t| !t.is_empty());
+    let attach_ok = match &ticket {
+        Some(t) => s.pty_tickets.consume(t, &format!("{bound_name}@{bound_loc}")),
+        None => {
+            let credential_authorized = |username: &str, presented: &str, expected: &str| {
+                !expected.is_empty()
+                    && !presented.is_empty()
+                    && username == "opencode"
+                    && (crate::pairing::tokens_match(presented, expected)
+                        || s.pairing.validate_token(presented)
+                        || crate::pairing::verify_session(presented, expected))
+            };
+            let decode_credential = |encoded: &str| {
+                base64_decode(encoded.trim())
+                    .and_then(|raw| String::from_utf8(raw).ok())
+                    .and_then(|decoded| decoded.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
+            };
+            match s.password.as_deref().filter(|pw| !pw.is_empty()) {
+                None => false,
+                Some(pw) => {
+                    // `auth_token` query wins over the Basic header when
+                    // present (main.rs middleware + upstream
+                    // `credentialFromRequest`); session cookie is a
+                    // further fallback in both.
+                    let credential = match crate::query_one(&pairs, "auth_token").filter(|v| !v.is_empty()) {
+                        Some(token) => decode_credential(&token),
+                        None => req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|h| {
+                                let mut parts = h.splitn(2, |c: char| c.is_whitespace());
+                                let scheme = parts.next()?;
+                                scheme
+                                    .eq_ignore_ascii_case("basic")
+                                    .then(|| parts.next().unwrap_or("").trim().to_string())
+                            })
+                            .and_then(|enc| decode_credential(&enc)),
+                    };
+                    credential.is_some_and(|(u, p)| credential_authorized(&u, &p, pw))
+                        || crate::pairing::session_cookie_authorized(
+                            header_str(req.headers(), "cookie").as_deref(),
+                            header_str(req.headers(), "host").as_deref(),
+                            header_str(req.headers(), "origin").as_deref(),
+                            pw,
+                        )
+                }
+            }
+        }
+    };
+    if !attach_ok {
         return (
             StatusCode::FORBIDDEN,
             Json(crate::types::err_body("ForbiddenError", "Invalid client MCP ticket", Vec::new())),
