@@ -5771,6 +5771,35 @@ pub async fn ws_handler_daemon(
                                     "truncated": truncated,
                                 },
                             });
+                            // Drain input buffered before the attach
+                            // completed (upstream `onMessage` drops
+                            // pre-attach input; mirror
+                            // `ws_handler_attached`): the client sends
+                            // early frames before `attached` arrives,
+                            // and without this drain the select loop
+                            // would read them after `attached_done`
+                            // flips and forward them as post-attach
+                            // input. Zero-timeout poll consumes only
+                            // frames already buffered by now.
+                            let mut drain_closed = false;
+                            loop {
+                                match tokio::time::timeout(Duration::ZERO, ws.next()).await {
+                                    Ok(Some(Ok(Message::Close(_)))) => {
+                                        drain_closed = true;
+                                        break;
+                                    }
+                                    Ok(Some(Ok(_))) => continue,
+                                    Ok(Some(Err(_))) | Ok(None) => {
+                                        drain_closed = true;
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if drain_closed {
+                                client_close_received = true;
+                                break;
+                            }
                             if ws.send(ws_text_json(&frame)).await.is_err() { break; }
                             if !replay.is_empty() && ws.send(Message::Binary(replay.into())).await.is_err() { break; }
                             let complete = serde_json::json!({"type": "replay_complete", "endOffset": end});
