@@ -13009,7 +13009,53 @@ async fn browser_tunnel(State(s): State<crate::AppState>, req: axum::extract::Re
     }
 }
 
-async fn machine_link_upgrade(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
+async fn machine_link_upgrade(State(s): State<crate::AppState>, req: axum::extract::Request) -> axum::response::Response {
+    use axum::extract::FromRequestParts;
+    // Upstream `makeMachineLink` gate (`handlers/machine.ts:341-347`):
+    // anything but a GET WebSocket upgrade, or machines disabled,
+    // answers as an unknown route — empty 404, before any upgrade
+    // attempt. This is NOT `machines_gate`'s 403 (that is the
+    // `machine.*` HTTP routes' `requireEnabled`); the link handler
+    // 404s on `!enabled`, and the auth middleware already bypassed
+    // only the `isWebSocketUpgrade` shape, so unauthenticated
+    // non-upgrade shapes never reach here (401 in `main.rs`).
+    // `isWebSocketUpgrade` (protocol `groups/machine.ts:37-46`):
+    // GET + `Upgrade: websocket` + `upgrade` among Connection tokens.
+    let is_ws_upgrade = req.method() == Method::GET
+        && req
+            .headers()
+            .get("connection")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade")))
+        && req
+            .headers()
+            .get("upgrade")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+    if !is_ws_upgrade || !machines_enabled(&s.directory) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // Handshake places (upstream `MAX_HANDSHAKES` semaphore): taken
+    // before the upgrade, answered pre-upgrade as an empty 503 when
+    // full (`makeMachineLink`'s `withPermitsIfAvailable` none branch),
+    // never a WebSocket. `connection: close` so a client reading
+    // until close sees the socket end with the refusal.
+    let Some(permit) = crate::tunnel_ws::try_acquire_link_handshake() else {
+        let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        resp.headers_mut()
+            .insert(axum::http::header::CONNECTION, axum::http::HeaderValue::from_static("close"));
+        return resp;
+    };
+    // Upgrade-shaped but no valid WebSocket handshake (missing/invalid
+    // `Sec-WebSocket-Key`/version): the extractor's 400 is upstream's
+    // `ws`-layer refusal (`handleUpgrade` answers 400 itself,
+    // machine-link.test.ts:528) — distinct from the non-upgrade 404
+    // above. Permit is released by drop on this early return.
+    let (mut parts, _body) = req.into_parts();
+    let ws = match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => ws,
+        Err(e) => return e.into_response(),
+    };
     // Snapshot the pending invite secrets for the Noise XX link
     // handshake (`tunnel_ws::MachineLinkResponder`): an unknown
     // worker key is admitted only with a live invite secret byte-equal
@@ -13035,7 +13081,8 @@ async fn machine_link_upgrade(ws: axum::extract::ws::WebSocketUpgrade) -> impl I
             paired: Vec::new(),
         }
     };
-    ws.on_upgrade(|socket| crate::tunnel_ws::machine_link_ws_with_config(socket, config))
+    ws.on_upgrade(move |socket| crate::tunnel_ws::machine_link_ws_with_permit(socket, config, Some(permit)))
+        .into_response()
 }
 
 async fn job_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
@@ -13343,6 +13390,13 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
         }
     }
     Json(json!({"data": {"name": name, "join": join, "expires": expires, "reach": reach_arr}})).into_response()
+}
+
+/// Upstream registers no GET on `/api/experimental/machine/{name}`
+/// (spec: DELETE + POST update only); without this handler axum's
+/// template match answers 405 where upstream answers a bare 404.
+async fn machine_name_get_no_route() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<String>, headers: HeaderMap) -> impl IntoResponse {
@@ -15553,8 +15607,14 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/machine/file/ticket", post(machine_file_ticket))
         .route("/api/experimental/machine/file/read", get(machine_file_read))
         .route("/api/experimental/machine/file/list", get(machine_file_list))
-        .route("/api/experimental/machine/link", get(machine_link_upgrade))
-        .route("/api/experimental/machine/{name}", delete(machine_remove))
+        .route(
+            "/api/experimental/machine/link",
+            get(machine_link_upgrade).post(machine_link_upgrade).head(machine_link_upgrade),
+        )
+        .route(
+            "/api/experimental/machine/{name}",
+            delete(machine_remove).get(machine_name_get_no_route),
+        )
         .route("/api/experimental/machine/{name}/update", post(machine_update))
         .route("/api/experimental/secret", get(secret_list).put(secret_set).delete(secret_remove))
         .route("/api/experimental/push", get(push_get))
