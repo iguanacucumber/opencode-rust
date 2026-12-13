@@ -12989,12 +12989,18 @@ async fn browser_tunnel(State(s): State<crate::AppState>, req: axum::extract::Re
             let attachment = consumed_binding
                 .as_ref()
                 .and_then(|binding| crate::tunnel_ws::attachment_for_binding(binding));
+            // Assign the mux generation NOW (handler entry, pre-upgrade)
+            // so supersede order matches upgrade order even when
+            // post-upgrade handler tasks are scheduled out of order.
+            let mux_token = attachment.as_ref().map(|a| a.next_mux_token());
             let (mut parts, _body) = req.into_parts();
             match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
                 Ok(ws) => match attachment {
-                    Some(attachment) => ws
-                        .on_upgrade(|socket| crate::tunnel_ws::browser_tunnel_ws_egress(socket, attachment))
-                        .into_response(),
+                    Some(attachment) => {
+                        let token = mux_token.expect("attachment implies token");
+                        ws.on_upgrade(move |socket| crate::tunnel_ws::browser_tunnel_ws_egress(socket, attachment, token))
+                            .into_response()
+                    }
                     None => ws.on_upgrade(|socket| crate::tunnel_ws::browser_tunnel_ws(socket)).into_response(),
                 },
                 Err(e) => e.into_response(),

@@ -962,6 +962,30 @@ fn apply_pragmas(conn: &Connection, file_backed: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Test-support seam for deterministic `SQLITE_FULL` black-box legs
+/// (upstream `defect-response.test.ts:55` seeds `PRAGMA max_page_count`
+/// on the server's own connection; a spawned server's connection is
+/// unreachable from tests, so the cap is supplied via env instead):
+/// when `OPENCODE_RUST_MAX_PAGE_COUNT` parses to a positive integer,
+/// apply `PRAGMA max_page_count=<n>` on this connection. Applied at
+/// the end of [`Db::open`] (file DBs only — `in_memory` never calls
+/// this), after schema creation/migrations, so a capped restart of an
+/// existing DB still opens cleanly and only subsequent writes that
+/// need a new page fail with `SQLITE_FULL` (SQLite never shrinks the
+/// limit below the current size). Unset, unparsable, zero or negative
+/// values are a no-op: default behaviour is byte-identical.
+fn apply_env_max_page_count(conn: &Connection) -> anyhow::Result<()> {
+    let Some(limit) = std::env::var("OPENCODE_RUST_MAX_PAGE_COUNT")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|limit| *limit > 0)
+    else {
+        return Ok(());
+    };
+    conn.execute_batch(&format!("PRAGMA max_page_count={limit};"))?;
+    Ok(())
+}
+
 /// Indexes for the hot lookups that previously scanned (G8), created
 /// `IF NOT EXISTS` so both fresh and pre-existing DBs converge:
 ///
@@ -1077,6 +1101,9 @@ impl Db {
         compat_views(&conn);
         create_indexes(&conn)?;
         stamp_schema_version(&conn)?;
+        // Test-support `SQLITE_FULL` seam (see apply_env_max_page_count):
+        // last step of file-DB open, after every migration above.
+        apply_env_max_page_count(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
