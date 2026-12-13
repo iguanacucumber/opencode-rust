@@ -220,7 +220,7 @@ stores (see Limitations).
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **322/322 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **322 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 10 `#[ignore]` anchors; CI pass-rate block recomputes next run |
+| Rust ported official suites | **323/323 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **323 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 10 `#[ignore]` anchors; CI pass-rate block recomputes next run |
 | Upstream A | **51/51 pass, 0 fail** | re-verified result JSON for 20 files (`automation`, `config`, `heap-dump`, `session-*`, …) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
 | Upstream C-partial | **34/34 pass, 0 fail** | 12 files: `artifact` 1, `codemode-api` 1, `job` 1, `provider` 1, `remote-access` 3, `machine-workspace-routes` 2, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 28 cases, not 28 C files |
@@ -311,7 +311,7 @@ What these numbers do **not** mean:
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 322-test figure is hermetic and excludes these.
+   `docs/r17-video.md`). The 323-test figure is hermetic and excludes these.
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
    cache, `ps` instantaneous RSS; no peak/leak measurement. Current
    post-refresh steady idle is 21,940 KiB release (Arc interning, 415
@@ -337,7 +337,7 @@ What these numbers do **not** mean:
   10 = 5 events + 2 experimental + 3 mcp (298 `#[test]`/`#[tokio::test]`
   attrs in `tests/official_*.rs` minus 11 anchored `#[ignore]`s). The
   three round-19 auth regressions are active, so the ported suite is
-  322 active / 0 fail.
+  323 active / 0 fail.
 - A/B/C sums from the cached result JSONs: A 51/51 across 20 files, B 42/42
   across 13 files, C 36/36 across 15 files. Harness provenance and limits as in
   `docs/UPSTREAM-TESTS.md` "Round 19 re-verification".

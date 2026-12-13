@@ -1312,3 +1312,328 @@ mod upstream_auth_parity_tests {
         assert!(!verify_session(&format!("{bumped}.{mac}"), "secret"));
     }
 }
+
+/// Round 35 unit mirror for the upstream `auth.test.ts` legs not pinned
+/// above or in `main.rs` / `routes_misc.rs`:
+///
+/// - `sessionCookieName` host/port variants (`auth.ts:99-102`, exercised
+///   upstream only via `remote-access.test.ts:15`): parity cases plus
+///   pinned divergences from `URL.parse` port semantics (see
+///   [`session_cookie_name_known_divergences_from_url_parse`]).
+/// - `verifySession` stamp-spelling edges beyond r22 (`auth.ts:87-96`):
+///   correctly-signed leading-zero / zero stamps, signed non-digit
+///   stamps, extra-dot and safe-integer spellings past `2^53`.
+/// - `issueSession` stamp flooring (`auth.ts:57`) at non-second-aligned
+///   and epoch instants.
+/// - `constant_time_eq` (the Rust stand-in for `timingSafeEqual`,
+///   `auth.ts:94`) length-difference units.
+/// - `authorized` username/password gates (`auth.ts:44-49`,
+///   `auth.test.ts:5-9,17,22,28,48`) and `decodeCredential` edges
+///   (`middleware/authorization.ts:27-38`: empty user/password, no
+///   colon, base64 garbage, non-UTF-8). The production implementations
+///   are the root-private `main.rs::credential_authorized` /
+///   `main.rs::decode_basic_credential`, visible here because this
+///   module is a descendant of the crate root (the same visibility
+///   `routes_misc` relies on for `crate::query_one`); no seam helper is
+///   needed and nothing outside this module's tests changes.
+/// - File-ticket/session cross-domain rejection in the session
+///   direction (`auth.test.ts:47-48`): the ticket MAC is minted with
+///   the file-domain key exactly as `routes_misc::machine_file_sign`
+///   does (that module's mint/verify fns are private to it), and
+///   `pairing::verify_session` must refuse it. The reverse direction
+///   (session token as a file ticket, `auth.test.ts:51`) lives in
+///   `routes_misc` and is not reachable from here.
+#[cfg(test)]
+mod upstream_auth_edge_tests {
+    use super::*;
+
+    const T0: i64 = 1_700_000_000_000;
+
+    /// Mint an upstream file-domain ticket (`auth.ts:70-78`):
+    /// `HMAC(HMAC(password, FILE_TICKET_KEY), "<stamp>\n<path>")`.
+    /// Test-local mirror of `routes_misc::machine_file_sign`, used only
+    /// to prove the session verifier rejects file-domain MACs.
+    fn file_domain_ticket(password: &str, stamp: &str, path: &str) -> String {
+        let key = hmac_sha256(password.as_bytes(), b"opencode-machine-file-v1");
+        let mac = base64url_encode(&hmac_sha256(&key, format!("{stamp}\n{path}").as_bytes()));
+        format!("{stamp}.{mac}")
+    }
+
+    /// `Basic <base64url>` for raw credential bytes, via this module's
+    /// own encoder; `main.rs::b64_decode` accepts the urlsafe alphabet
+    /// and padding-free tokens (as upstream `Base64.decodeString` does
+    /// for the tokens `credentialFromRequest` feeds it).
+    fn basic_of(raw: &[u8]) -> String {
+        format!("Basic {}", base64url_encode(raw))
+    }
+
+    // Upstream `sessionCookieName` (`auth.ts:99-102`):
+    // `URL.parse("http://" + (host ?? ""))?.port`, bare name when the
+    // parse fails or the port is empty. These hosts parse the same way
+    // in Rust's `rsplit_once(':')` extraction, so Rust must match.
+    #[test]
+    fn session_cookie_name_url_parse_parity_cases() {
+        for (host, expected) in [
+            (None, "opencode_session"),
+            (Some(""), "opencode_session"),
+            (Some("localhost"), "opencode_session"),
+            (Some("localhost:"), "opencode_session"),
+            (Some("localhost:0"), "opencode_session_0"),
+            (Some("127.0.0.1:4096"), "opencode_session_4096"),
+            (Some("127.0.0.1:0"), "opencode_session_0"),
+            (Some("[::1]:1455"), "opencode_session_1455"),
+            (Some("[::1]"), "opencode_session"),
+            // Non-numeric ports: `URL.parse` fails -> bare name.
+            (Some("localhost:abc"), "opencode_session"),
+            (Some("host:12a3"), "opencode_session"),
+            (Some("host:-1"), "opencode_session"),
+            (Some("host:+123"), "opencode_session"),
+            (Some("a:b:c"), "opencode_session"),
+            (Some("host:65535"), "opencode_session_65535"),
+            (Some("HOST:4096"), "opencode_session_4096"),
+        ] {
+            assert_eq!(session_cookie_name(host), expected, "host {host:?}");
+        }
+    }
+
+    // Documented divergences from upstream `URL.parse` port semantics,
+    // pinned at the current Rust behavior (fixing them would be a
+    // behavior change: an `rsplit_once(':')` suffix check is not a
+    // WHATWG URL parser). Upstream results verified against Node's
+    // `URL.parse` for the `http://<host>` construction in `auth.ts:100`:
+    // - default http port 80 / leading-zero `080` normalizes away
+    //   upstream (bare name); Rust keeps the suffix verbatim.
+    // - ports above 65535, an empty host, an unterminated bracket, and
+    //   unbracketed IPv6 all fail `URL.parse` upstream (bare name);
+    //   Rust's last-colon suffix is still all digits there.
+    // - a path suffix is stripped by `URL.parse` upstream
+    //   (`host:4096/path` -> `_4096`); Rust's tail is not all digits.
+    // Real `Host` headers from HTTP clients are host[:port] only, so
+    // the parity test above covers the reachable cases; these pins
+    // make any future divergence fix fail loudly here first.
+    #[test]
+    fn session_cookie_name_known_divergences_from_url_parse() {
+        for (host, expected_rust) in [
+            (Some("example.com:80"), "opencode_session_80"),
+            (Some("localhost:080"), "opencode_session_080"),
+            (Some("localhost:99999"), "opencode_session_99999"),
+            (Some("host:65536"), "opencode_session_65536"),
+            (Some("::1"), "opencode_session_1"),
+            (Some("[::1"), "opencode_session_1"),
+            (Some(":4096"), "opencode_session_4096"),
+            (Some("host:4096/path"), "opencode_session"),
+        ] {
+            assert_eq!(session_cookie_name(host), expected_rust, "host {host:?}");
+        }
+    }
+
+    // `timingSafeEqual` length pre-check (`auth.ts:94`): unequal
+    // lengths never compare equal, equal content always does, and the
+    // verdict agrees with `tokens_match` on the same bytes.
+    #[test]
+    fn constant_time_eq_length_and_content_edges() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(constant_time_eq(b"\x00\x00", b"\x00\x00"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(!constant_time_eq(b"a", b""));
+        assert!(!constant_time_eq(b"", b"\x00"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"abcd", b"abc"));
+        // First-byte and last-byte differences.
+        assert!(!constant_time_eq(b"abc", b"xbc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        for (a, b) in [
+            ("", ""),
+            ("abc", "abc"),
+            ("abc", "abd"),
+            ("abc", "ab"),
+            ("", "a"),
+            ("secret", "secre"),
+        ] {
+            assert_eq!(
+                constant_time_eq(a.as_bytes(), b.as_bytes()),
+                tokens_match(a, b),
+                "constant_time_eq vs tokens_match for {a:?}/{b:?}"
+            );
+        }
+    }
+
+    // `verifySignature` (`auth.ts:87-96`) does not categorically reject
+    // leading zeros: `/^\d+$/` passes, `Number("0123")` is a safe
+    // integer, and the MAC binds the exact stamp string — so a token
+    // whose MAC was computed over the zero-padded spelling verifies,
+    // while the canonical MAC under a padded spelling fails (r22).
+    // Only a signer holding the password can mint the former.
+    #[test]
+    fn verify_session_signed_leading_zero_stamps() {
+        let exp = (T0 / 1000 + SESSION_COOKIE_SECONDS).to_string();
+        for stamp in [format!("0{exp}"), "0".to_string(), "09007199254740991".to_string()] {
+            let token = format!("{stamp}.{}", sign_session("secret", &stamp));
+            assert!(verify_session(&token, "secret"), "signed stamp {stamp:?} must verify");
+            assert!(!verify_session(&token, "rotated"), "stamp {stamp:?} under rotated password");
+        }
+    }
+
+    // The format gate runs before the MAC: stamps that are not
+    // digit-only, an empty stamp, an extra dot, or an empty MAC are
+    // rejected even when the MAC is valid for that exact string.
+    #[test]
+    fn verify_session_signed_non_digit_stamps_rejected() {
+        let token = issue_session("secret", T0);
+        let (exp, mac) = token.split_once('.').unwrap();
+        let exp_num: i64 = exp.parse().unwrap();
+        for stamp in [
+            format!(" {exp}"),
+            format!("+{exp}"),
+            format!("0x{exp_num:x}"),
+            format!("{exp} "),
+            format!("-{exp}"),
+            format!("{exp}e0"),
+            String::new(),
+            "１２３".to_string(),
+        ] {
+            let signed = format!("{stamp}.{}", sign_session("secret", &stamp));
+            assert!(!verify_session(&signed, "secret"), "signed non-digit stamp {stamp:?}");
+            // And with the canonical MAC the r22 forms stay rejected.
+            assert!(
+                !verify_session(&format!("{stamp}.{mac}"), "secret"),
+                "canonical-mac stamp {stamp:?}"
+            );
+        }
+        assert!(!verify_session(&format!("{token}.x"), "secret"), "extra dot part");
+        assert!(!verify_session(&format!("{token}."), "secret"), "trailing dot part");
+        assert!(!verify_session(&format!("{exp}."), "secret"), "empty mac");
+    }
+
+    // Safe-integer spellings beyond r22's `2^53 - 1` / `2^53` pair:
+    // `2^53 + 1` rounds to `2^53` under `Number(...)` upstream and is
+    // not a safe integer; a many-zero-padded overflow is rejected by
+    // both parsers even with a valid MAC.
+    #[test]
+    fn verify_session_safe_integer_spellings_beyond_r22() {
+        for stamp in ["9007199254740993", "0000000000000000000000999999999999999999999999"] {
+            let token = format!("{stamp}.{}", sign_session("secret", stamp));
+            assert!(!verify_session(&token, "secret"), "unsafe stamp {stamp}");
+        }
+        assert!(verify_session(
+            &format!("9007199254740991.{}", sign_session("secret", "9007199254740991")),
+            "secret"
+        ));
+    }
+
+    // `issueSession` floors to seconds (`auth.ts:57`,
+    // `Math.floor(now / 1000)`): sub-second milliseconds do not move
+    // the stamp, and the epoch issues the bare cookie-lifetime stamp.
+    #[test]
+    fn issue_session_floor_and_epoch_stamps() {
+        let base = issue_session("secret", T0);
+        assert_eq!(issue_session("secret", T0 + 999), base);
+        assert_eq!(
+            issue_session("secret", T0 + 1000).split('.').next().unwrap(),
+            format!("{}", T0 / 1000 + 1 + SESSION_COOKIE_SECONDS)
+        );
+        for now_ms in [0, 999] {
+            let token = issue_session("secret", now_ms);
+            assert_eq!(
+                token.split('.').next().unwrap(),
+                SESSION_COOKIE_SECONDS.to_string(),
+                "now_ms {now_ms}"
+            );
+            assert!(verify_session(&token, "secret"));
+        }
+    }
+
+    // Upstream `authorized` (`auth.ts:44-49`) truth table through the
+    // production gate `main.rs::credential_authorized` (fixed
+    // `opencode` username; server password or a `verifySession` token
+    // as the presented password; no password configured authorizes
+    // nothing). Pins `auth.test.ts:7-8,17,22,28,48,58` at this level;
+    // `main.rs::basic_credential_authorization` pins the same gate for
+    // pairing-store tokens.
+    #[test]
+    fn authorized_username_and_password_gates() {
+        let store = PairingStore::new();
+        let token = issue_session("secret", T0);
+        let past = issue_session("secret", T0 - (SESSION_COOKIE_SECONDS + 60) * 1000);
+        let file_ticket = file_domain_ticket("secret", &format!("{}", T0 / 1000 + 3600), "gpu:~/clip.mp4");
+
+        assert!(crate::credential_authorized("opencode", "secret", "secret", &store));
+        // `auth.test.ts:8`: only the fixed username, exact case.
+        assert!(!crate::credential_authorized("custom", "secret", "secret", &store));
+        assert!(!crate::credential_authorized("OpenCode", "secret", "secret", &store));
+        assert!(!crate::credential_authorized("", "secret", "secret", &store));
+        // Empty presented password never matches a real password.
+        assert!(!crate::credential_authorized("opencode", "", "secret", &store));
+        // `auth.test.ts:58`: no configured password (empty sentinel)
+        // authorizes nothing, not even an empty presented password.
+        assert!(!crate::credential_authorized("opencode", "secret", "", &store));
+        assert!(!crate::credential_authorized("opencode", "", "", &store));
+        // Session tokens as the presented password (`auth.test.ts:17,22`),
+        // still behind the fixed-username gate (`auth.ts:46`).
+        assert!(crate::credential_authorized("opencode", &token, "secret", &store));
+        assert!(crate::credential_authorized("opencode", &past, "secret", &store));
+        assert!(!crate::credential_authorized("custom", &token, "secret", &store));
+        // Rotation revokes the session-as-password leg (`auth.test.ts:28`).
+        assert!(!crate::credential_authorized("opencode", &token, "rotated", &store));
+        // `auth.test.ts:48`: a file ticket never passes as a password.
+        assert!(!crate::credential_authorized("opencode", &file_ticket, "secret", &store));
+    }
+
+    // `auth.test.ts:47`: file tickets verify only in the file domain;
+    // the session verifier (and its MAC domain) must refuse them even
+    // at the matching stamp, under the issuing password.
+    #[test]
+    fn file_ticket_never_passes_as_session_at_pairing_level() {
+        let stamp = (T0 / 1000 + 3600).to_string();
+        let ticket = file_domain_ticket("secret", &stamp, "gpu:~/clip.mp4");
+        assert!(!verify_session(&ticket, "secret"));
+        assert!(!verify_session(&ticket, ""));
+        let session = issue_session("secret", T0);
+        assert!(verify_session(&session, "secret"));
+        assert_ne!(ticket, session);
+    }
+
+    // Upstream `decodeCredential` (`authorization.ts:27-38`) edges
+    // through the production decoder `main.rs::decode_basic_credential`.
+    // Shape note: upstream maps decode failure / missing colon to the
+    // empty credential `("", "")`, which `authorized` then refuses on
+    // the username gate; the Rust decoder returns `None` and its
+    // callers treat that as unauthenticated — same authorization
+    // outcome, different intermediate shape. Empty user/password
+    // *decode* successfully upstream and here, then fail authorization.
+    #[test]
+    fn decode_basic_credential_edge_cases_at_pairing_level() {
+        let store = PairingStore::new();
+        // Empty user / empty password / both: split at the first colon.
+        assert_eq!(
+            crate::decode_basic_credential(&basic_of(b":secret")),
+            Some(("".to_string(), "secret".to_string()))
+        );
+        assert_eq!(
+            crate::decode_basic_credential(&basic_of(b"opencode:")),
+            Some(("opencode".to_string(), "".to_string()))
+        );
+        assert_eq!(
+            crate::decode_basic_credential(&basic_of(b":")),
+            Some(("".to_string(), "".to_string()))
+        );
+        // No colon, base64 garbage, lone trailing char (`len % 4 == 1`),
+        // padding-only token, and non-UTF-8 payload all decode to
+        // no credential.
+        assert_eq!(crate::decode_basic_credential(&basic_of(b"opencode")), None);
+        assert_eq!(crate::decode_basic_credential("Basic !!!notb64!!!"), None);
+        assert_eq!(crate::decode_basic_credential("Basic Y"), None);
+        assert_eq!(crate::decode_basic_credential("Basic ===="), None);
+        assert_eq!(crate::decode_basic_credential(&basic_of(&[0xff, b':', b'a'])), None);
+
+        // Decoded-but-unauthorized combinations: the username gate and
+        // the empty-presented-password gate refuse them downstream.
+        let (user, pass) = crate::decode_basic_credential(&basic_of(b":secret")).unwrap();
+        assert!(!crate::credential_authorized(&user, &pass, "secret", &store));
+        let (user, pass) = crate::decode_basic_credential(&basic_of(b"opencode:")).unwrap();
+        assert!(!crate::credential_authorized(&user, &pass, "secret", &store));
+        let (user, pass) = crate::decode_basic_credential(&basic_of(b"custom:secret")).unwrap();
+        assert!(!crate::credential_authorized(&user, &pass, "secret", &store));
+    }
+}
