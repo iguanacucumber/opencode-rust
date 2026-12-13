@@ -7,6 +7,241 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+// --- Provider request retries (429/5xx backoff, retry-after) ---
+//
+// Upstream retries transient provider failures with an exponential schedule
+// and treats a provider's `retry-after` as a minimum gap (see
+// `packages/core/src/model-retry.ts`). This port keeps the same shape but a
+// deliberately small budget: at most `max_retries` extra sends, doubling from
+// `base_delay_ms`, and no single wait above 30 seconds.
+
+/// Default number of provider retries when [`RETRY_MAX_ENV`] is unset.
+pub const DEFAULT_RETRY_MAX: u8 = 2;
+/// First retry gap; each later retry doubles it.
+pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 1_000;
+/// Per-gap ceiling, including provider-requested `retry-after` delays.
+pub const RETRY_MAX_DELAY_MS: u64 = 30_000;
+/// Env override for [`RetryPolicy::max_retries`] (`0` disables retries).
+pub const RETRY_MAX_ENV: &str = "OPENCODE_RUST_RETRY_MAX";
+
+/// Bounded retry budget for provider requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Extra attempts after the initial send.
+    pub max_retries: u8,
+    /// Delay before the first retry; doubled for each later retry.
+    pub base_delay_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_RETRY_MAX,
+            base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Policy with [`RETRY_MAX_ENV`] applied when it holds a valid `u8`.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let max_retries = std::env::var(RETRY_MAX_ENV)
+            .ok()
+            .and_then(|value| parse_retry_max(&value))
+            .unwrap_or(DEFAULT_RETRY_MAX);
+        Self {
+            max_retries,
+            ..Self::default()
+        }
+    }
+}
+
+/// Delay before retry number `attempt` (`0` is the first retry), or `None`
+/// when the policy's retries are exhausted.
+///
+/// `retry_after` is a provider hint in milliseconds (see [`retry_after_ms`]);
+/// it is honored as a minimum, as upstream does, and the result is capped at
+/// [`RETRY_MAX_DELAY_MS`].
+#[must_use]
+pub fn retry_delay(attempt: u8, retry_after: Option<u64>, policy: &RetryPolicy) -> Option<std::time::Duration> {
+    if attempt >= policy.max_retries {
+        return None;
+    }
+    let factor = 1u64.checked_shl(u32::from(attempt)).unwrap_or(u64::MAX);
+    let backoff = policy.base_delay_ms.saturating_mul(factor);
+    let millis = retry_after.map_or(backoff, |requested| backoff.max(requested));
+    Some(std::time::Duration::from_millis(millis.min(RETRY_MAX_DELAY_MS)))
+}
+
+/// Whether a provider status is transient enough to retry: 408, 429, or 5xx.
+#[must_use]
+pub fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT || status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Provider-requested delay from `retry-after-ms` (milliseconds) or
+/// `retry-after` (seconds or an HTTP date), in milliseconds. Invalid or
+/// absent headers yield `None`.
+#[must_use]
+pub fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if let Some(millis) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_millis)
+    {
+        return Some(millis);
+    }
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Some(millis) = parse_seconds(value) {
+        return Some(millis);
+    }
+    let at = http_date_to_epoch_ms(value)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64);
+    Some(u64::try_from(at.max(0)).unwrap_or(u64::MAX).saturating_sub(now))
+}
+
+fn parse_millis(value: &str) -> Option<u64> {
+    parse_non_negative(value).map(|millis| millis.ceil().min(u64::MAX as f64) as u64)
+}
+
+fn parse_seconds(value: &str) -> Option<u64> {
+    parse_non_negative(value).map(|seconds| (seconds * 1_000.0).ceil().min(u64::MAX as f64) as u64)
+}
+
+fn parse_non_negative(value: &str) -> Option<f64> {
+    let number: f64 = value.trim().parse().ok()?;
+    (number.is_finite() && number >= 0.0).then_some(number)
+}
+
+fn parse_retry_max(value: &str) -> Option<u8> {
+    value.trim().parse().ok()
+}
+
+const MONTH_NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+fn month_number(name: &str) -> Option<i64> {
+    MONTH_NAMES
+        .iter()
+        .position(|month| month.eq_ignore_ascii_case(name))
+        .map(|index| index as i64 + 1)
+}
+
+fn http_clock_ms(year: i64, month: i64, day: i64, clock: &str) -> Option<i64> {
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut parts = clock.split(':');
+    let hour: i64 = parts.next()?.parse().ok()?;
+    let minute: i64 = parts.next()?.parse().ok()?;
+    let second: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some(((days_from_civil(year, month, day) * 86_400) + hour * 3_600 + minute * 60 + second) * 1_000)
+}
+
+/// Parse an HTTP-date (`Sun, 06 Nov 1994 08:49:37 GMT`, the obsolete RFC 850
+/// form, asctime, or the ISO-8601 spelling some proxies emit) to epoch ms.
+fn http_date_to_epoch_ms(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if let Some((_, rest)) = text.split_once(',') {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() == 5 && tokens[4].eq_ignore_ascii_case("GMT") {
+            let day: i64 = tokens[0].parse().ok()?;
+            let month = month_number(tokens[1])?;
+            let year: i64 = tokens[2].parse().ok()?;
+            return http_clock_ms(year, month, day, tokens[3]);
+        }
+        // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
+        if tokens.len() == 3 && tokens[2].eq_ignore_ascii_case("GMT") {
+            let mut date = tokens[0].split('-');
+            let day: i64 = date.next()?.parse().ok()?;
+            let month = month_number(date.next()?)?;
+            let year: i64 = date.next()?.parse().ok()?;
+            if date.next().is_some() {
+                return None;
+            }
+            let year = if year < 100 {
+                if year >= 70 { 1900 + year } else { 2000 + year }
+            } else {
+                year
+            };
+            return http_clock_ms(year, month, day, tokens[1]);
+        }
+        return None;
+    }
+    // asctime: Sun Nov  6 08:49:37 1994
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() == 5 {
+        let month = month_number(tokens[1])?;
+        let day: i64 = tokens[2].parse().ok()?;
+        let year: i64 = tokens[4].parse().ok()?;
+        return http_clock_ms(year, month, day, tokens[3]);
+    }
+    iso8601_to_epoch_ms(text)
+}
+
+/// Send a provider request through `policy`'s retry budget.
+///
+/// `request` is called once per attempt, so it must rebuild the request (the
+/// body/headers are cloned/borrowed by the caller's closure). Retryable
+/// responses (408/429/5xx) and transport errors are retried with
+/// [`retry_delay`]; the final response is returned even when its status is
+/// still an error, leaving body/context handling to the caller. Transport
+/// errors are returned once the budget is spent.
+///
+/// # Errors
+/// Returns the last transport error when every attempt failed to produce a
+/// response.
+pub async fn with_retry<F, Fut>(policy: &RetryPolicy, mut request: F) -> reqwest::Result<reqwest::Response>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+{
+    let mut attempt = 0u8;
+    loop {
+        match request().await {
+            Ok(response) if response.status().is_success() => return Ok(response),
+            Ok(response) => {
+                let status = response.status();
+                if !is_retryable_status(status) {
+                    return Ok(response);
+                }
+                let retry_after = retry_after_ms(response.headers());
+                if let Some(delay) = retry_delay(attempt, retry_after, policy) {
+                    tracing::debug!(
+                        attempt,
+                        status = %status,
+                        delay_ms = delay.as_millis(),
+                        "retrying provider response"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+                return Ok(response);
+            }
+            Err(error) => {
+                if let Some(delay) = retry_delay(attempt, None, policy) {
+                    tracing::debug!(
+                        attempt,
+                        error = %error,
+                        delay_ms = delay.as_millis(),
+                        "retrying provider request after transport error"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
 pub struct Registry {
     pub providers: Vec<Arc<dyn Provider>>,
     pub infos: Vec<ProviderInfo>,
@@ -3806,5 +4041,124 @@ mod traceparent_headers_tests {
             traceparent_headers(&incoming(&[("traceparent", ""), ("tracestate", "vendor=value")])),
             vec![("tracestate".to_string(), "vendor=value".to_string())]
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+    use std::time::Duration;
+
+    fn make_policy(max_retries: u8, base_delay_ms: u64) -> RetryPolicy {
+        RetryPolicy {
+            max_retries,
+            base_delay_ms,
+        }
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                reqwest::header::HeaderName::try_from(*name).expect("header name"),
+                HeaderValue::try_from(*value).expect("header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn retry_delay_doubles_from_base_and_stops_when_exhausted() {
+        // max_retries counts extra sends: attempts 0 and 1 are allowed here,
+        // attempt 2 asks for a third retry and gets none.
+        let policy = make_policy(2, 250);
+        assert_eq!(retry_delay(0, None, &policy), Some(Duration::from_millis(250)));
+        assert_eq!(retry_delay(1, None, &policy), Some(Duration::from_millis(500)));
+        assert_eq!(retry_delay(2, None, &policy), None);
+        assert_eq!(retry_delay(250, None, &policy), None);
+        // Zero retries means the initial send stands alone.
+        assert_eq!(retry_delay(0, None, &make_policy(0, 250)), None);
+        // A zero base delay stays non-blocking (used by tests).
+        assert_eq!(retry_delay(0, None, &make_policy(3, 0)), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_delay_honors_retry_after_as_minimum_and_caps_at_30s() {
+        let policy = make_policy(6, 100);
+        // Provider asks for longer than the exponential backoff.
+        assert_eq!(retry_delay(0, Some(2_000), &policy), Some(Duration::from_millis(2_000)));
+        assert_eq!(retry_delay(1, Some(2_000), &policy), Some(Duration::from_millis(2_000)));
+        // Provider asks for less: the exponential gap wins, as upstream.
+        assert_eq!(retry_delay(0, Some(25), &policy), Some(Duration::from_millis(100)));
+        assert_eq!(retry_delay(2, Some(0), &policy), Some(Duration::from_millis(400)));
+        // Both a hostile retry-after and long backoff stop at the cap.
+        assert_eq!(retry_delay(0, Some(u64::MAX), &policy), Some(Duration::from_millis(30_000)));
+        let long = make_policy(255, 1_000);
+        assert_eq!(retry_delay(8, None, &long), Some(Duration::from_millis(30_000)));
+        // The high-shift path must not overflow.
+        assert_eq!(retry_delay(254, None, &long), Some(Duration::from_millis(30_000)));
+    }
+
+    #[test]
+    fn retry_after_ms_parses_milliseconds_seconds_and_http_dates() {
+        assert_eq!(retry_after_ms(&headers(&[("retry-after", "2")])), Some(2_000));
+        assert_eq!(retry_after_ms(&headers(&[("retry-after", "0")])), Some(0));
+        assert_eq!(retry_after_ms(&headers(&[("retry-after", " 1.5 ")])), Some(1_500));
+        // `retry-after-ms` wins over `retry-after`, as upstream.
+        assert_eq!(
+            retry_after_ms(&headers(&[("retry-after", "9"), ("retry-after-ms", "750")])),
+            Some(750)
+        );
+        // Invalid values fall through to no hint.
+        assert_eq!(retry_after_ms(&headers(&[("retry-after", "soon")])), None);
+        assert_eq!(retry_after_ms(&headers(&[("retry-after", "-1")])), None);
+        assert_eq!(retry_after_ms(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn retry_after_ms_parses_http_dates() {
+        // Exact upstream fixture date (IMF-fixdate).
+        let past = headers(&[("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")]);
+        assert_eq!(retry_after_ms(&past), Some(0));
+        assert_eq!(http_date_to_epoch_ms("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777_000));
+        // Obsolete RFC 850 and asctime forms are accepted too.
+        assert_eq!(http_date_to_epoch_ms("Sunday, 06-Nov-94 08:49:37 GMT"), Some(784_111_777_000));
+        assert_eq!(http_date_to_epoch_ms("Sun Nov  6 08:49:37 1994"), Some(784_111_777_000));
+        // A future date yields a positive delay; a malformed one yields none.
+        assert!(retry_after_ms(&headers(&[("retry-after", "Wed, 21 Oct 2099 07:28:00 GMT")])).unwrap() > 0);
+        assert_eq!(http_date_to_epoch_ms("Sun, 06 Xxx 1994 08:49:37 GMT"), None);
+        assert_eq!(http_date_to_epoch_ms("Sun, 06 Nov 1994 25:49:37 GMT"), None);
+    }
+
+    #[test]
+    fn retryable_statuses_cover_408_429_and_5xx_only() {
+        for status in [408, 429, 500, 502, 503, 504, 529] {
+            assert!(
+                is_retryable_status(reqwest::StatusCode::from_u16(status).expect("status")),
+                "{status}"
+            );
+        }
+        for status in [200, 201, 400, 401, 403, 404, 409, 422] {
+            assert!(
+                !is_retryable_status(reqwest::StatusCode::from_u16(status).expect("status")),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_max_env_values_parse_and_fall_back() {
+        assert_eq!(parse_retry_max("0"), Some(0));
+        assert_eq!(parse_retry_max(" 7 "), Some(7));
+        assert_eq!(parse_retry_max("255"), Some(255));
+        assert_eq!(parse_retry_max("256"), None);
+        assert_eq!(parse_retry_max("-1"), None);
+        assert_eq!(parse_retry_max(""), None);
+        assert_eq!(parse_retry_max("many"), None);
+        // The built-in default matches the documented upstream-ish budget.
+        assert_eq!(RetryPolicy::default().max_retries, DEFAULT_RETRY_MAX);
+        assert_eq!(DEFAULT_RETRY_MAX, 2);
+        assert_eq!(RETRY_MAX_ENV, "OPENCODE_RUST_RETRY_MAX");
     }
 }

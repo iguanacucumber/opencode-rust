@@ -15,8 +15,43 @@
 //! `x-api-key` + `anthropic-version` headers and a
 //! `{model, max_tokens, system, messages, stream}` body, and the reply is
 //! parsed from the native `message_start` / `content_block_delta` /
-//! `message_delta` / `message_stop` SSE events. Every other qualifying
-//! package keeps chat completions.
+//! `message_delta` / `message_stop` SSE events.
+//!
+//! A non-Vertex `google` package (for example `@ai-sdk/google` or
+//! `@opencode/ai/providers/google`) selects
+//! [`Transport::GoogleGenerateContent`]: the request goes to
+//! `{baseURL}/models/{model}:streamGenerateContent?alt=sse` (baseURL
+//! defaults to [`GOOGLE_DEFAULT_BASE_URL`]) with `x-goog-api-key`, a
+//! `{contents, systemInstruction?, tools?, generationConfig?}` body, and the
+//! reply is parsed from Gemini `candidates[].content.parts[]` /
+//! `usageMetadata` SSE events. `google-vertex` is not claimed (it needs
+//! Vertex publisher paths and Google service-account auth).
+//!
+//! An `azure` package selects [`Transport::AzureChatCompletions`]: chat
+//! completions under `{baseURL}/v1/chat/completions` (the `/v1` is not
+//! repeated when the base already ends in it), with the configured key in
+//! `api-key` and an `api-version` query parameter (`settings.apiVersion`,
+//! default [`AZURE_DEFAULT_API_VERSION`]). A `baseURL` query string is
+//! preserved, so Azure-style `…?api-version=…` URLs work. Deployment-based
+//! Azure URLs (`useDeploymentBasedUrls`) are not implemented; configure the
+//! `/openai/v1` resource base instead.
+//!
+//! Every other qualifying package keeps chat completions. AWS Bedrock
+//! (`amazon-bedrock`) is not claimed: its `SigV4` signing and binary event
+//! stream need transports this module does not implement.
+//!
+//! Request settings are honoured on top of the provider entry:
+//!
+//! * `settings.headers` (and legacy `options.headers`) merge into every
+//!   request; model headers and then trace headers layer on top.
+//! * `settings.timeout` is milliseconds (`false` disables); an object uses
+//!   its `total` (or `headers`) member. A model may override it. When the
+//!   deadline elapses the request is aborted and dispatch fails with a
+//!   provider error naming the timeout.
+//! * Other `model.settings` entries flow into the body, so a model can set
+//!   `temperature` / `max_tokens` (or Gemini `generationConfig` fields)
+//!   without changing the provider entry. Provider-configuration keys are
+//!   never copied into the body.
 //!
 //! Accepted entry shapes (the merged config `load(...).raw` is not
 //! normalized, so both native and legacy forms reach this module):
@@ -63,6 +98,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 /// Chat-completions path appended to the configured `baseURL`.
 pub const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
@@ -72,7 +108,7 @@ pub const MODELS_PATH: &str = "/models";
 
 /// Per-provider discovery bound; a slow or unreachable provider never stalls
 /// startup or the catalog refresh for longer than this.
-const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Anthropic Messages path appended to a `baseURL` that does not already
 /// end in `/v1`.
@@ -80,6 +116,14 @@ pub const ANTHROPIC_MESSAGES_PATH: &str = "/v1/messages";
 
 /// `anthropic-version` header value for Anthropic Messages requests.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Google Generative Language API base used when a Google package has no
+/// explicit `baseURL`.
+pub const GOOGLE_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+/// Query value for Azure `api-version` when the provider entry does not set
+/// `settings.apiVersion` (matches the upstream Azure provider default).
+pub const AZURE_DEFAULT_API_VERSION: &str = "v1";
 
 /// Wire format a config provider speaks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -89,12 +133,18 @@ pub enum Transport {
     ChatCompletions,
     /// Anthropic Messages (`POST {baseURL}/v1/messages`).
     AnthropicMessages,
+    /// Google Gemini `generateContent` streaming (`POST
+    /// {baseURL}/models/{model}:streamGenerateContent?alt=sse`).
+    GoogleGenerateContent,
+    /// Azure `OpenAI` chat completions (`api-key` + `api-version`).
+    AzureChatCompletions,
 }
 
 impl Transport {
     /// Pick the transport from a provider package id. Missing packages keep
     /// the chat-completions default; an unrecognised package means the entry
-    /// is not claimed by this module.
+    /// is not claimed by this module. `google-vertex` is deliberately not
+    /// claimed: it needs Vertex publisher paths and service-account auth.
     fn from_package(package: Option<&str>) -> Option<Self> {
         let Some(package) = package else {
             return Some(Self::ChatCompletions);
@@ -102,12 +152,32 @@ impl Transport {
         let package = package.to_ascii_lowercase();
         if package.contains("anthropic") {
             Some(Self::AnthropicMessages)
+        } else if package.contains("google") && !package.contains("vertex") {
+            Some(Self::GoogleGenerateContent)
+        } else if package.contains("azure") {
+            Some(Self::AzureChatCompletions)
         } else if package.contains("openai-compatible") {
             Some(Self::ChatCompletions)
         } else {
             None
         }
     }
+
+    fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::GoogleGenerateContent => Some(GOOGLE_DEFAULT_BASE_URL),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed `settings.timeout`: absent means the client/provider default,
+/// `Disabled` means the entry opted out, and `After` is a millisecond
+/// deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeoutSetting {
+    Disabled,
+    After(Duration),
 }
 
 /// Managed request-body keys + provider-configuration keys that must never
@@ -132,6 +202,14 @@ const RESERVED_BODY_KEYS: &[&str] = &[
     "options",
     "compatibility",
     "body",
+    "timeout",
+    "apiVersion",
+    "api_version",
+    "fetchModels",
+    "fetch_models",
+    "generationConfig",
+    "systemInstruction",
+    "contents",
 ];
 
 /// Body keys owned by [`build_anthropic_body`]; values for these in
@@ -164,10 +242,18 @@ const PROVIDER_SETTING_KEYS: &[&str] = &[
     "options",
     "compatibility",
     "body",
+    "timeout",
+    "apiVersion",
+    "api_version",
+    "fetchModels",
+    "fetch_models",
+    "generationConfig",
+    "systemInstruction",
+    "contents",
 ];
 
-/// A config-defined provider speaking either chat completions or Anthropic
-/// Messages.
+/// A config-defined provider speaking chat completions, Anthropic Messages,
+/// Google Gemini, or Azure chat completions.
 #[derive(Clone)]
 pub struct ConfigProvider {
     pub id: String,
@@ -176,6 +262,11 @@ pub struct ConfigProvider {
     pub base_url: String,
     pub headers: BTreeMap<String, String>,
     pub transport: Transport,
+    /// `settings.timeout`, in milliseconds (see [`TimeoutSetting`]).
+    pub timeout: Option<Duration>,
+    /// Azure `api-version` query value; unused by other transports.
+    pub api_version: Option<String>,
+    pub retry: crate::providers::RetryPolicy,
 }
 
 impl ConfigProvider {
@@ -190,6 +281,9 @@ impl ConfigProvider {
             base_url: base_url.into(),
             headers,
             transport: Transport::ChatCompletions,
+            timeout: None,
+            api_version: None,
+            retry: crate::providers::RetryPolicy::from_env(),
         }
     }
 
@@ -200,22 +294,52 @@ impl ConfigProvider {
         self
     }
 
+    /// Replace the provider's retry budget (builder form; used by tests to
+    /// keep retries immediate).
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn with_retry_policy(mut self, retry: crate::providers::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
     /// Build a provider from one `providers.<id>` (or legacy
     /// `provider.<id>`) entry. Returns `None` when the entry does not
-    /// qualify for generic dispatch: it has a package other than
-    /// `openai-compatible`/`anthropic`, or it has no usable `baseURL`.
-    /// Packages containing `anthropic` select [`Transport::AnthropicMessages`];
-    /// everything else that qualifies keeps chat completions.
+    /// qualify for generic dispatch: it has an unsupported package (Bedrock
+    /// and Google Vertex among them), or it has no usable `baseURL` and no
+    /// transport default (Google). Packages containing `anthropic` select
+    /// [`Transport::AnthropicMessages`], non-Vertex `google` selects
+    /// [`Transport::GoogleGenerateContent`], `azure` selects
+    /// [`Transport::AzureChatCompletions`], and `openai-compatible` (or no
+    /// package) keeps chat completions.
     #[must_use]
     pub fn from_config(id: &str, raw: &Value) -> Option<Self> {
         if id.is_empty() || !raw.is_object() {
             return None;
         }
         let settings = entry_settings(raw);
-        let base_url = configured_base_url(raw, &settings)?;
         let package = configured_package(raw, &settings);
-        let transport = Transport::from_package(package.as_deref())?;
-        Some(Self::new(id, base_url, configured_api_key(raw, &settings), configured_headers(raw, &settings)).with_transport(transport))
+        let mut transport = Transport::from_package(package.as_deref())?;
+        let base_url = configured_base_url(raw, &settings).or_else(|| transport.default_base_url().map(ToOwned::to_owned))?;
+        // Legacy Azure entries migrated to `@ai-sdk/openai-compatible` keep
+        // their `azure` id and resource URL; infer the Azure wire shape from
+        // the id, the Azure host, or a pre-existing `api-version` query.
+        if transport == Transport::ChatCompletions
+            && (id.eq_ignore_ascii_case("azure")
+                || base_url.to_ascii_lowercase().contains(".openai.azure.com")
+                || base_url.to_ascii_lowercase().contains(".services.ai.azure.com")
+                || base_url.to_ascii_lowercase().contains("api-version=")
+                || setting_json(&settings, &["apiVersion", "api_version"]).is_some())
+        {
+            transport = Transport::AzureChatCompletions;
+        }
+        let timeout = configured_timeout(&settings);
+        let api_version = (transport == Transport::AzureChatCompletions).then(|| configured_api_version(raw, &settings));
+        let mut provider =
+            Self::new(id, base_url, configured_api_key(raw, &settings), configured_headers(raw, &settings)).with_transport(transport);
+        provider.timeout = timeout;
+        provider.api_version = api_version;
+        Some(provider)
     }
 }
 
@@ -327,12 +451,18 @@ fn discovery_target(id: &str, raw: &Value) -> Option<DiscoveryTarget> {
     if !fetch_models_enabled(raw, &settings) {
         return None;
     }
+    let package = configured_package(raw, &settings);
+    let base_url = configured_base_url(raw, &settings).or_else(|| {
+        Transport::from_package(package.as_deref())
+            .and_then(Transport::default_base_url)
+            .map(ToOwned::to_owned)
+    })?;
     Some(DiscoveryTarget {
         id: id.to_owned(),
-        base_url: configured_base_url(raw, &settings)?,
+        base_url,
         api_key: configured_api_key(raw, &settings).filter(|key| !key.is_empty()),
         headers: configured_headers(raw, &settings),
-        package: configured_package(raw, &settings),
+        package,
     })
 }
 
@@ -355,11 +485,78 @@ fn setting_bool(settings: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
     })
 }
 
+fn setting_json<'a>(settings: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| {
+        settings
+            .iter()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    })
+}
+
+/// `settings.timeout`: a positive millisecond number, `false` to disable, or
+/// an object whose `total` (then `headers`) member carries the deadline.
+/// Strings are accepted for config values that arrive JSON-encoded.
+fn timeout_after_millis(millis: u64) -> Option<TimeoutSetting> {
+    (millis > 0).then(|| TimeoutSetting::After(Duration::from_millis(millis)))
+}
+
+fn parse_timeout_setting(value: &Value) -> Option<TimeoutSetting> {
+    match value {
+        Value::Bool(false) | Value::Null => Some(TimeoutSetting::Disabled),
+        Value::Number(number) => number.as_u64().and_then(timeout_after_millis),
+        Value::String(text) => {
+            let text = text.trim();
+            if text.eq_ignore_ascii_case("false") {
+                return Some(TimeoutSetting::Disabled);
+            }
+            text.parse::<u64>().ok().and_then(timeout_after_millis)
+        }
+        Value::Object(map) => ["total", "headers"]
+            .iter()
+            .find_map(|key| map.get(*key))
+            .and_then(parse_timeout_setting),
+        _ => None,
+    }
+}
+
+fn configured_timeout(settings: &Map<String, Value>) -> Option<Duration> {
+    match setting_json(settings, &["timeout"]).and_then(parse_timeout_setting) {
+        Some(TimeoutSetting::After(timeout)) => Some(timeout),
+        Some(TimeoutSetting::Disabled) | None => None,
+    }
+}
+
+/// Per-model `settings.timeout` wins over the provider deadline; an explicit
+/// `false` on the model removes the provider deadline.
+fn timeout_for(model: &ModelInfo, provider_timeout: Option<Duration>) -> Option<Duration> {
+    match setting_value(model, "timeout").and_then(parse_timeout_setting) {
+        Some(TimeoutSetting::After(timeout)) => Some(timeout),
+        Some(TimeoutSetting::Disabled) => None,
+        None => provider_timeout,
+    }
+}
+
+fn configured_api_version(raw: &Value, settings: &Map<String, Value>) -> String {
+    setting_str(settings, &["apiVersion", "api_version"])
+        .or_else(|| raw.get("apiVersion").and_then(Value::as_str))
+        .or_else(|| raw.get("api_version").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| AZURE_DEFAULT_API_VERSION.to_owned(), ToOwned::to_owned)
+}
+
 async fn discover_provider_models(client: &reqwest::Client, target: &DiscoveryTarget) -> Vec<ModelInfo> {
-    let url = format!("{}{MODELS_PATH}", target.base_url.trim_end_matches('/'));
+    let url = join_base_path(&target.base_url, MODELS_PATH);
     let mut headers: Vec<(String, String)> = target.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
     if let Some(key) = target.api_key.as_deref().filter(|key| !key.is_empty()) {
-        push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+        if target.package.as_deref().is_some_and(is_google_package) {
+            push_header(&mut headers, "x-goog-api-key", key);
+        } else if target.package.as_deref().is_some_and(is_azure_package) {
+            push_header(&mut headers, "api-key", key);
+        } else {
+            push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+        }
     }
     let request = apply_headers(client.get(&url).header(reqwest::header::ACCEPT, "application/json"), &headers);
     let result = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
@@ -381,17 +578,74 @@ async fn discover_provider_models(client: &reqwest::Client, target: &DiscoveryTa
     }
 }
 
+fn is_google_package(package: &str) -> bool {
+    let package = package.to_ascii_lowercase();
+    package.contains("google") && !package.contains("vertex")
+}
+
+fn is_azure_package(package: &str) -> bool {
+    package.to_ascii_lowercase().contains("azure")
+}
+
+fn discovered_model(provider_id: &str, package: Option<&str>, id: String, name: Option<String>) -> ModelInfo {
+    ModelInfo {
+        model_id: id.clone(),
+        name: name.unwrap_or_else(|| id.clone()),
+        id,
+        provider_id: provider_id.to_owned(),
+        model_type: "chat".into(),
+        family: None,
+        package: package.map(ToOwned::to_owned),
+        settings: json!({}),
+        headers: BTreeMap::new(),
+        capabilities: json!({"tools": true, "input": ["text"], "output": ["text"]}),
+        variants: Vec::new(),
+        cost: None,
+        limit: None,
+        enabled: true,
+        status: Some("active".into()),
+    }
+}
+
 /// Parse an OpenAI-style model list (`{"data":[{"id":"..."}]}`; a bare
-/// array is also accepted) into minimal chat [`ModelInfo`] entries. Entries
-/// without an id are skipped; `name` falls back to the id.
+/// array is also accepted) or a Gemini `{"models":[{"name":"models/..."}]}`
+/// list into minimal chat [`ModelInfo`] entries. Entries without an id are
+/// skipped; `name` falls back to the id.
 fn parse_discovered_models(provider_id: &str, package: Option<&str>, value: &Value) -> Vec<ModelInfo> {
+    let mut models: Vec<ModelInfo> = Vec::new();
+    if let Some(items) = value.get("models").and_then(Value::as_array) {
+        for item in items {
+            if !item.is_object() {
+                continue;
+            }
+            let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(|id| id.trim_start_matches("models/"))
+                .filter(|id| !id.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            if models.iter().any(|model| model.id == id) {
+                continue;
+            }
+            let name = item
+                .get("displayName")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(ToOwned::to_owned);
+            models.push(discovered_model(provider_id, package, id, name));
+        }
+        return models;
+    }
     let items = value
         .get("data")
         .and_then(Value::as_array)
         .or_else(|| value.as_array())
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let mut models: Vec<ModelInfo> = Vec::new();
     for item in items {
         if !item.is_object() {
             continue;
@@ -411,24 +665,8 @@ fn parse_discovered_models(provider_id: &str, package: Option<&str>, value: &Val
             .get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
-            .map_or_else(|| id.clone(), ToOwned::to_owned);
-        models.push(ModelInfo {
-            id: id.clone(),
-            model_id: id,
-            provider_id: provider_id.to_owned(),
-            model_type: "chat".into(),
-            family: None,
-            name,
-            package: package.map(ToOwned::to_owned),
-            settings: json!({}),
-            headers: BTreeMap::new(),
-            capabilities: json!({"tools": true, "input": ["text"], "output": ["text"]}),
-            variants: Vec::new(),
-            cost: None,
-            limit: None,
-            enabled: true,
-            status: Some("active".into()),
-        });
+            .map(ToOwned::to_owned);
+        models.push(discovered_model(provider_id, package, id, name));
     }
     models
 }
@@ -800,6 +1038,208 @@ fn anthropic_max_tokens(model: &ModelInfo) -> Value {
     json!(4096)
 }
 
+/// Text parts for one Gemini content entry. Mirrors the Anthropic text-only
+/// lowering: string content as-is, array parts keep their `text` values,
+/// images are dropped, other values become compact JSON.
+fn google_content_parts(message: &ChatMessage) -> anyhow::Result<Vec<Value>> {
+    let mut parts = Vec::new();
+    match message.content.as_ref() {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            if !text.is_empty() {
+                parts.push(json!({ "text": text }));
+            }
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                let text = match item {
+                    Value::String(text) => Some(text.as_str()),
+                    other => other.get("text").and_then(Value::as_str),
+                };
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    parts.push(json!({ "text": text }));
+                }
+            }
+        }
+        Some(other) => {
+            let text = other.to_string();
+            if !text.is_empty() {
+                parts.push(json!({ "text": text }));
+            }
+        }
+    }
+    if let Some(tool_calls) = &message.tool_calls {
+        for call in tool_call_values(tool_calls)? {
+            let (id, name, input) = tool_call_parts(&call)?;
+            parts.push(json!({
+                "functionCall": {
+                    "id": id,
+                    "name": name,
+                    "args": input,
+                }
+            }));
+        }
+    }
+    Ok(parts)
+}
+
+/// The function name for a tool result: the message's own `name`, else the
+/// name of the matching assistant `tool_calls` entry, else the call id.
+fn google_tool_response_name(messages: &[ChatMessage], message: &ChatMessage, call_id: &str) -> String {
+    if let Some(name) = message.name.as_deref().filter(|name| !name.is_empty()) {
+        return name.to_owned();
+    }
+    for previous in messages {
+        let Some(calls) = previous.tool_calls.as_ref().and_then(Value::as_array) else {
+            continue;
+        };
+        for call in calls {
+            if let Ok((id, name, _)) = tool_call_parts(call) {
+                if id == call_id {
+                    return name;
+                }
+            }
+        }
+    }
+    call_id.to_owned()
+}
+
+/// Map `model.settings` request parameters into Gemini's `generationConfig`.
+/// Keys win over a literal `generationConfig` object so a model can override
+/// a provider-level default. `max_tokens` falls back to `limit.output`.
+fn google_generation_config(model: &ModelInfo) -> Option<Value> {
+    let mut config = Map::new();
+    if let Some(existing) = setting_value(model, "generationConfig").and_then(Value::as_object) {
+        config.extend(existing.clone());
+    }
+    if let Some(settings) = model.settings.as_object() {
+        for (key, value) in settings {
+            if value.is_null() || is_provider_setting_key(key) {
+                continue;
+            }
+            let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+            let target = match normalized.as_str() {
+                "temperature" => "temperature",
+                "maxtokens" | "maxoutputtokens" | "maxcompletiontokens" => "maxOutputTokens",
+                "topp" => "topP",
+                "topk" => "topK",
+                "stop" | "stopsequences" => "stopSequences",
+                "presencepenalty" => "presencePenalty",
+                "frequencypenalty" => "frequencyPenalty",
+                "seed" => "seed",
+                "candidatecount" => "candidateCount",
+                "thinkingconfig" => "thinkingConfig",
+                _ => continue,
+            };
+            config.insert(target.to_owned(), value.clone());
+        }
+    }
+    if !config.contains_key("maxOutputTokens") {
+        if let Some(output) = model
+            .limit
+            .as_ref()
+            .and_then(|limit| limit.get("output"))
+            .filter(|value| !value.is_null())
+        {
+            config.insert("maxOutputTokens".to_owned(), output.clone());
+        }
+    }
+    (!config.is_empty()).then_some(Value::Object(config))
+}
+
+/// Pure: build the Gemini `generateContent` request body used by Google
+/// config providers. System turns become `systemInstruction`; tool results
+/// become `functionResponse` parts; assistant tool calls become
+/// `functionCall` parts. `model.settings` parameters map into
+/// `generationConfig`, while provider configuration keys never reach the
+/// body.
+///
+/// # Errors
+/// Returns an error for an unsupported `tool_calls` shape or a tool call
+/// without id/name/valid JSON arguments.
+pub fn build_google_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let mut system_parts: Vec<Value> = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+    for message in messages {
+        if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
+            let text = content_text(message.content.as_ref());
+            if !text.is_empty() {
+                system_parts.push(json!({ "text": text }));
+            }
+            continue;
+        }
+        if message.role.eq_ignore_ascii_case("tool") || message.role.eq_ignore_ascii_case("function") {
+            let call_id = message.tool_call_id.as_deref().or(message.name.as_deref()).unwrap_or_default();
+            let name = google_tool_response_name(messages, message, call_id);
+            let text = content_text(message.content.as_ref());
+            let mut response = Map::new();
+            response.insert("name".into(), Value::String(name.clone()));
+            response.insert("content".into(), Value::String(text));
+            let mut part = Map::new();
+            part.insert("name".into(), Value::String(name));
+            part.insert("response".into(), Value::Object(response));
+            if !call_id.is_empty() {
+                part.insert("id".into(), Value::String(call_id.to_owned()));
+            }
+            contents.push(json!({ "role": "user", "parts": [{ "functionResponse": part }] }));
+            continue;
+        }
+        let role = if message.role.eq_ignore_ascii_case("assistant") {
+            "model"
+        } else {
+            "user"
+        };
+        let mut parts = google_content_parts(message)?;
+        if parts.is_empty() {
+            parts.push(json!({ "text": "" }));
+        }
+        contents.push(json!({ "role": role, "parts": parts }));
+    }
+
+    let mut body = Map::new();
+    if let Some(settings) = model.settings.as_object() {
+        for (key, value) in settings {
+            if value.is_null()
+                || is_provider_setting_key(key)
+                || RESERVED_BODY_KEYS.iter().any(|reserved| reserved.eq_ignore_ascii_case(key))
+            {
+                continue;
+            }
+            let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+            if !matches!(
+                normalized.as_str(),
+                "cachedcontent" | "safetysettings" | "servicetier" | "labels" | "toolconfig" | "continuationtoken"
+            ) {
+                continue;
+            }
+            body.insert(key.clone(), value.clone());
+        }
+    }
+    if !system_parts.is_empty() {
+        body.insert("systemInstruction".into(), json!({ "parts": system_parts }));
+    }
+    body.insert("contents".into(), Value::Array(contents));
+    if let Some(generation_config) = google_generation_config(model) {
+        body.insert("generationConfig".into(), generation_config);
+    }
+    if tools.is_empty() {
+        body.remove("tools");
+    } else {
+        let declarations: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parametersJsonSchema": tool.parameters,
+                })
+            })
+            .collect();
+        body.insert("tools".into(), json!([{ "functionDeclarations": declarations }]));
+    }
+    Ok(Value::Object(body))
+}
+
 /// Pure: build the Anthropic Messages request body.
 ///
 /// `system`/`developer` messages become the top-level `system` string
@@ -887,15 +1327,74 @@ pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
     Ok(Value::Object(body))
 }
 
+/// Join a path onto `base_url`, preserving any query string the base
+/// carries (Azure-style `…?api-version=…`) and merging a path query.
+fn join_base_path(base_url: &str, path: &str) -> String {
+    let (base, base_query) = base_url
+        .trim()
+        .split_once('?')
+        .map_or((base_url.trim(), None), |(base, query)| (base, Some(query)));
+    let (path, path_query) = path.split_once('?').map_or((path, None), |(path, query)| (path, Some(query)));
+    let mut url = format!("{}{}", base.trim_end_matches('/'), path);
+    let queries: Vec<&str> = [base_query, path_query]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .collect();
+    if !queries.is_empty() {
+        url.push('?');
+        url.push_str(&queries.join("&"));
+    }
+    url
+}
+
+fn append_query_param(url: String, name: &str, value: &str) -> String {
+    let has_param = url.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| pair.split('=').next().is_some_and(|key| key.eq_ignore_ascii_case(name)))
+    });
+    if has_param {
+        return url;
+    }
+    let mut url = url;
+    url.push(if url.contains('?') { '&' } else { '?' });
+    url.push_str(name);
+    url.push('=');
+    url.push_str(value);
+    url
+}
+
 /// Anthropic Messages URL for `base_url`: `/v1/messages`, or `/messages`
 /// when the configured base already ends in `/v1`.
 fn anthropic_messages_url(base_url: &str) -> String {
-    let base = base_url.trim_end_matches('/');
+    let base = base_url.split('?').next().unwrap_or(base_url).trim_end_matches('/');
     if base.to_ascii_lowercase().ends_with("/v1") {
-        format!("{base}/messages")
+        join_base_path(base_url, "/messages")
     } else {
-        format!("{base}{ANTHROPIC_MESSAGES_PATH}")
+        join_base_path(base_url, ANTHROPIC_MESSAGES_PATH)
     }
+}
+
+/// Gemini streaming URL. The upstream Google provider pins SSE framing in
+/// the URL (`:streamGenerateContent?alt=sse`).
+fn google_stream_url(base_url: &str, model_id: &str) -> String {
+    let model_id = model_id.trim_start_matches("models/");
+    join_base_path(base_url, &format!("/models/{model_id}:streamGenerateContent?alt=sse"))
+}
+
+/// Azure chat-completions URL: `/v1/chat/completions` under the resource
+/// root (not repeated when the base already ends in `/v1`), plus
+/// `api-version`. A base query string is retained.
+fn azure_chat_url(base_url: &str, api_version: &str) -> String {
+    let base = base_url.split('?').next().unwrap_or(base_url).trim_end_matches('/');
+    let path = if base.to_ascii_lowercase().ends_with("/v1") {
+        CHAT_COMPLETIONS_PATH
+    } else {
+        "/v1/chat/completions"
+    };
+    append_query_param(join_base_path(base_url, path), "api-version", api_version)
 }
 
 /// Normalise an Anthropic `stop_reason` to the chat-completions
@@ -1014,6 +1513,173 @@ fn anthropic_non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
     events
 }
 
+/// Map a Gemini `finishReason` to the chat-completions finish vocabulary.
+fn google_finish_reason(reason: &str, has_tool_calls: bool) -> String {
+    match reason.to_ascii_lowercase().as_str() {
+        "stop" if has_tool_calls => "tool_calls".to_owned(),
+        "stop" | "other" => "stop".to_owned(),
+        "max_tokens" => "length".to_owned(),
+        "safety" | "recitation" | "blocklist" | "prohibited_content" | "spii" => "content_filter".to_owned(),
+        "malformed_function_call" | "unexpected_tool_call" => "tool_calls".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Translate one Gemini streaming event (`candidates[].content.parts[]`,
+/// `usageMetadata`, `error`) into normalized events. `tool_index` and
+/// `has_tool_calls` carry across events of one response.
+fn google_events(value: &Value, tool_index: &mut usize, has_tool_calls: &mut bool) -> Vec<anyhow::Result<StreamEvent>> {
+    let mut events = Vec::new();
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| error.to_string(), ToOwned::to_owned);
+        let message: String = message.chars().take(512).collect();
+        events.push(Err(anyhow::anyhow!("provider stream error: {message}")));
+        return events;
+    }
+    if let Some(usage) = value.get("usageMetadata").filter(|usage| !usage.is_null()) {
+        events.push(Ok(StreamEvent::Usage(usage.clone())));
+    }
+    let candidates = value.get("candidates").and_then(Value::as_array);
+    let mut saw_finish = false;
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(parts) = candidate
+            .get("content")
+            .and_then(|content| content.get("parts"))
+            .and_then(Value::as_array)
+        {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if part.get("thought").and_then(Value::as_bool).unwrap_or(false) {
+                        events.push(Ok(StreamEvent::ReasoningDelta(text.to_owned())));
+                    } else {
+                        events.push(Ok(StreamEvent::TextDelta(text.to_owned())));
+                    }
+                    continue;
+                }
+                let Some(call) = part.get("functionCall") else {
+                    continue;
+                };
+                *has_tool_calls = true;
+                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                let args_delta = match args {
+                    Value::String(text) => text,
+                    other => other.to_string(),
+                };
+                events.push(Ok(StreamEvent::ToolCallDelta {
+                    index: *tool_index,
+                    id: call.get("id").and_then(Value::as_str).map(ToOwned::to_owned),
+                    name: call.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+                    args_delta,
+                }));
+                *tool_index += 1;
+            }
+        }
+        if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+            saw_finish = true;
+            events.push(Ok(StreamEvent::Done {
+                finish_reason: Some(google_finish_reason(reason, *has_tool_calls)),
+            }));
+        }
+    }
+    if !saw_finish {
+        if let Some(block_reason) = value
+            .get("promptFeedback")
+            .and_then(|feedback| feedback.get("blockReason"))
+            .and_then(Value::as_str)
+        {
+            events.push(Ok(StreamEvent::Done {
+                finish_reason: Some(google_finish_reason(block_reason, *has_tool_calls)),
+            }));
+        }
+    }
+    events
+}
+
+/// Parse Gemini SSE text (`data: {...}` lines; `[DONE]` is tolerated).
+fn parse_google_sse_text(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    let mut events = Vec::new();
+    let mut tool_index = 0;
+    let mut has_tool_calls = false;
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            events.push(Ok(StreamEvent::Done { finish_reason: None }));
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        events.extend(google_events(&value, &mut tool_index, &mut has_tool_calls));
+    }
+    events
+}
+
+/// Convert a buffered, non-streaming Gemini reply into normalized events.
+fn google_non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut tool_index = 0;
+    let mut has_tool_calls = false;
+    google_events(&value, &mut tool_index, &mut has_tool_calls)
+}
+
+/// Buffered SSE stream for Gemini, using [`parse_google_sse_text`] over
+/// complete chunks.
+pub(crate) fn sse_google_stream<S>(stream: S) -> BoxStream
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new());
+    Box::pin(futures_util::stream::unfold(
+        init,
+        |(mut stream, mut buf, mut pending)| async move {
+            loop {
+                if let Some(event) = pending.pop_front() {
+                    return Some((event, (stream, buf, pending)));
+                }
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        let cut = buf.rfind('\n').map(|index| index + 1).unwrap_or(0);
+                        if cut == 0 {
+                            continue;
+                        }
+                        let complete: String = buf.drain(..cut).collect();
+                        for event in parse_google_sse_text(&complete) {
+                            pending.push_back(event);
+                        }
+                    }
+                    Some(Err(error)) => return Some((Err(error.into()), (stream, buf, pending))),
+                    None => {
+                        if buf.is_empty() {
+                            return None;
+                        }
+                        let rest = std::mem::take(&mut buf);
+                        for event in parse_google_sse_text(&rest) {
+                            pending.push_back(event);
+                        }
+                        if let Some(event) = pending.pop_front() {
+                            return Some((event, (stream, buf, pending)));
+                        }
+                        return None;
+                    }
+                }
+            }
+        },
+    ))
+}
+
 /// Buffered SSE stream for Anthropic Messages: the same unfold/buffer
 /// pattern as [`super::sse_openai_stream`], but complete chunks are fed
 /// through [`super::go::parse_anthropic_sse_line`].
@@ -1074,21 +1740,24 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
     if is_sse {
         return match transport {
-            Transport::ChatCompletions => crate::providers::sse_openai_stream(response.bytes_stream()),
+            Transport::ChatCompletions | Transport::AzureChatCompletions => crate::providers::sse_openai_stream(response.bytes_stream()),
             Transport::AnthropicMessages => sse_anthropic_stream(response.bytes_stream()),
+            Transport::GoogleGenerateContent => sse_google_stream(response.bytes_stream()),
         };
     }
     match response.text().await {
         Ok(text) => {
             let events: Vec<anyhow::Result<StreamEvent>> = if text.trim_start().starts_with("data:") {
                 match transport {
-                    Transport::ChatCompletions => crate::providers::parse_sse_text(&text),
+                    Transport::ChatCompletions | Transport::AzureChatCompletions => crate::providers::parse_sse_text(&text),
                     Transport::AnthropicMessages => super::go::parse_anthropic_sse_line(&text),
+                    Transport::GoogleGenerateContent => parse_google_sse_text(&text),
                 }
             } else {
                 match transport {
-                    Transport::ChatCompletions => non_stream_events(&text),
+                    Transport::ChatCompletions | Transport::AzureChatCompletions => non_stream_events(&text),
                     Transport::AnthropicMessages => anthropic_non_stream_events(&text),
+                    Transport::GoogleGenerateContent => google_non_stream_events(&text),
                 }
             };
             Box::pin(futures_util::stream::iter(events))
@@ -1144,17 +1813,26 @@ impl Provider for ConfigProvider {
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
-            let base = self.base_url.trim_end_matches('/');
             let (body, url) = match self.transport {
                 Transport::ChatCompletions => (
                     build_body(model, messages, tools)
                         .with_context(|| format!("build config provider request body for model {}", model.model_id))?,
-                    format!("{base}{CHAT_COMPLETIONS_PATH}"),
+                    join_base_path(&self.base_url, CHAT_COMPLETIONS_PATH),
                 ),
                 Transport::AnthropicMessages => (
                     build_anthropic_body(model, messages, tools)
                         .with_context(|| format!("build config anthropic request body for model {}", model.model_id))?,
-                    anthropic_messages_url(base),
+                    anthropic_messages_url(&self.base_url),
+                ),
+                Transport::GoogleGenerateContent => (
+                    build_google_body(model, messages, tools)
+                        .with_context(|| format!("build config google request body for model {}", model.model_id))?,
+                    google_stream_url(&self.base_url, &model.model_id),
+                ),
+                Transport::AzureChatCompletions => (
+                    build_body(model, messages, tools)
+                        .with_context(|| format!("build config azure request body for model {}", model.model_id))?,
+                    azure_chat_url(&self.base_url, self.api_version.as_deref().unwrap_or(AZURE_DEFAULT_API_VERSION)),
                 ),
             };
             let mut headers: Vec<(String, String)> = self.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
@@ -1162,6 +1840,19 @@ impl Provider for ConfigProvider {
             // catalog; `push_header` replaces instead of duplicating.
             for (name, value) in &model.headers {
                 push_header(&mut headers, name, value);
+            }
+            if let Some(settings) = model.settings.as_object() {
+                if let Some(map) = settings
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("headers"))
+                    .and_then(|(_, value)| value.as_object())
+                {
+                    for (name, value) in map {
+                        if let Some(value) = value.as_str().map(str::trim).filter(|value| !value.is_empty()) {
+                            push_header(&mut headers, name, &expand_env_templates(value));
+                        }
+                    }
+                }
             }
             match self.transport {
                 Transport::ChatCompletions => {
@@ -1177,6 +1868,16 @@ impl Provider for ConfigProvider {
                         push_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
                     }
                 }
+                Transport::GoogleGenerateContent => {
+                    if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
+                        push_header(&mut headers, "x-goog-api-key", key);
+                    }
+                }
+                Transport::AzureChatCompletions => {
+                    if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
+                        push_header(&mut headers, "api-key", key);
+                    }
+                }
             }
             if !has_header(&headers, "x-opencode-session") {
                 push_header(&mut headers, "x-opencode-session", session_id);
@@ -1188,11 +1889,21 @@ impl Provider for ConfigProvider {
                     push_header(&mut headers, name, value);
                 }
             }
-            let response = apply_headers(self.client.post(&url), &headers)
-                .json(&body)
-                .send()
-                .await
-                .with_context(|| format!("config provider {} request to {url} failed", self.id))?;
+            let send = crate::providers::with_retry(&self.retry, || apply_headers(self.client.post(&url), &headers).json(&body).send());
+            let timeout = timeout_for(model, self.timeout);
+            let response = match timeout {
+                Some(timeout) => match tokio::time::timeout(timeout, send).await {
+                    Ok(result) => result.with_context(|| format!("config provider {} request to {url} failed", self.id))?,
+                    Err(_) => anyhow::bail!(
+                        "config provider {} request to {url} timed out after {} ms",
+                        self.id,
+                        timeout.as_millis()
+                    ),
+                },
+                None => send
+                    .await
+                    .with_context(|| format!("config provider {} request to {url} failed", self.id))?,
+            };
             let status = response.status();
             if !status.is_success() {
                 let text = truncate_body(&response.text().await.unwrap_or_default(), 512);
@@ -1213,6 +1924,14 @@ mod tests {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    /// Existing single-response tests expect the first failure verbatim.
+    fn no_retry() -> crate::providers::RetryPolicy {
+        crate::providers::RetryPolicy {
+            max_retries: 0,
+            base_delay_ms: 0,
+        }
+    }
 
     fn test_model(settings: Value) -> ModelInfo {
         ModelInfo {
@@ -1241,7 +1960,11 @@ mod tests {
             &json!({
                 "name": "Mock Provider",
                 "package": "aisdk:@ai-sdk/openai-compatible",
-                "settings": {"baseURL": "http://127.0.0.1:9/v1/", "apiKey": "secret"},
+                "settings": {
+                    "baseURL": "http://127.0.0.1:9/v1/",
+                    "apiKey": "secret",
+                    "headers": {"x-settings": "s"}
+                },
                 "headers": {"x-tenant": "t"}
             }),
         )
@@ -1251,6 +1974,7 @@ mod tests {
         assert_eq!(provider.base_url, "http://127.0.0.1:9/v1");
         assert_eq!(provider.api_key.as_deref(), Some("secret"));
         assert_eq!(provider.headers.get("x-tenant").map(String::as_str), Some("t"));
+        assert_eq!(provider.headers.get("x-settings").map(String::as_str), Some("s"));
     }
 
     #[test]
@@ -1302,11 +2026,44 @@ mod tests {
         .expect("legacy anthropic config provider");
         assert_eq!(legacy.transport, Transport::AnthropicMessages);
 
-        // Other packages are not claimed.
+        // Google generative-ai selects Gemini streaming and defaults its
+        // base URL; google-vertex stays unclaimed (publisher paths + ADC).
+        let google = ConfigProvider::from_config("google", &json!({"package": "aisdk:@ai-sdk/google", "settings": {"apiKey": "g"}}))
+            .expect("google config provider");
+        assert_eq!(google.transport, Transport::GoogleGenerateContent);
+        assert_eq!(google.base_url, GOOGLE_DEFAULT_BASE_URL);
         assert!(
             ConfigProvider::from_config(
-                "other",
-                &json!({"package": "aisdk:@ai-sdk/google", "settings": {"baseURL": "http://127.0.0.1:9/v1"}})
+                "vertex",
+                &json!({"package": "aisdk:@ai-sdk/google-vertex", "settings": {"baseURL": "http://127.0.0.1:9/v1"}})
+            )
+            .is_none()
+        );
+
+        // Azure keeps chat completions but uses api-key + api-version.
+        let azure = ConfigProvider::from_config(
+            "azure",
+            &json!({"package": "aisdk:@ai-sdk/azure", "settings": {"baseURL": "http://127.0.0.1:9/openai"}}),
+        )
+        .expect("azure config provider");
+        assert_eq!(azure.transport, Transport::AzureChatCompletions);
+        assert_eq!(azure.api_version.as_deref(), Some(AZURE_DEFAULT_API_VERSION));
+        let legacy_azure = ConfigProvider::from_config(
+            "azure",
+            &json!({
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": "https://res.openai.azure.com/openai"}
+            }),
+        )
+        .expect("legacy azure config provider");
+        assert_eq!(legacy_azure.transport, Transport::AzureChatCompletions);
+
+        // Bedrock needs SigV4 + binary event-stream transport, so it is not
+        // claimed.
+        assert!(
+            ConfigProvider::from_config(
+                "bedrock",
+                &json!({"package": "aisdk:@ai-sdk/amazon-bedrock", "settings": {"baseURL": "http://127.0.0.1:9/v1"}})
             )
             .is_none()
         );
@@ -1404,6 +2161,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discover_config_models_reads_google_models_with_api_key() {
+        let server = spawn_fake_server(
+            200,
+            "OK",
+            "application/json",
+            json!({"models": [
+                {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash"},
+                {"name": "models/gemini-3"}
+            ]})
+            .to_string(),
+        );
+        let cfg = json!({
+            "providers": {
+                "google": {
+                    "package": "aisdk:@ai-sdk/google",
+                    "settings": {"baseURL": server.base_url.clone(), "apiKey": "google-key"}
+                }
+            }
+        });
+
+        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        let ids: Vec<&str> = discovered.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-2.5-flash", "gemini-3"]);
+        assert_eq!(discovered[0].name, "Gemini 2.5 Flash");
+        assert_eq!(discovered[1].name, "gemini-3");
+
+        let captured = server.captured();
+        assert!(captured.starts_with("GET /v1/models"), "request: {captured}");
+        assert_eq!(server.captured_header("x-goog-api-key").as_deref(), Some("google-key"));
+        assert_eq!(server.captured_header("Authorization"), None);
+    }
+
+    #[tokio::test]
     async fn refresh_config_models_merges_discovered_models_into_registry() {
         let server = spawn_fake_server(
             200,
@@ -1486,6 +2276,8 @@ mod tests {
             "apiKey": "secret",
             "headers": {"x": "y"},
             "temperature": 0.2,
+            "max_tokens": 64,
+            "timeout": 5000,
             "model": "evil/model",
             "stream": false,
             "tools": [{"type": "function", "function": {"name": "evil"}}]
@@ -1498,7 +2290,8 @@ mod tests {
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
         assert_eq!(body["temperature"], json!(0.2));
-        for dropped in ["baseURL", "apiKey", "headers", "tools"] {
+        assert_eq!(body["max_tokens"], json!(64));
+        for dropped in ["baseURL", "apiKey", "headers", "tools", "timeout"] {
             assert!(body.get(dropped).is_none(), "{dropped} leaked into the body");
         }
     }
@@ -1524,6 +2317,93 @@ mod tests {
                 }
             }])
         );
+    }
+
+    #[test]
+    fn build_google_body_hoists_system_maps_tools_and_generation_config() {
+        let model = test_model(json!({
+            "baseURL": "http://evil.test/v1",
+            "apiKey": "secret",
+            "headers": {"x": "y"},
+            "timeout": 5000,
+            "temperature": 0.4,
+            "max_tokens": 256,
+            "thinkingConfig": {"thinkingBudget": 128}
+        }));
+        let assistant = ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!(null)),
+            tool_calls: Some(json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}
+            }])),
+            tool_call_id: None,
+            name: None,
+        };
+        let tool_result = ChatMessage {
+            role: "tool".into(),
+            content: Some(json!("found")),
+            tool_calls: None,
+            tool_call_id: Some("call_1".into()),
+            name: None,
+        };
+        let tool = ToolDef {
+            name: "lookup".into(),
+            description: "Look things up".into(),
+            parameters: json!({"type": "object"}),
+        };
+        let messages = [
+            ChatMessage::text("system", "be terse"),
+            ChatMessage::text("user", "hello"),
+            assistant,
+            tool_result,
+        ];
+        let body = build_google_body(&model, &messages, &[tool]).expect("google body");
+
+        assert_eq!(body["systemInstruction"], json!({"parts": [{"text": "be terse"}]}));
+        assert_eq!(
+            body["contents"],
+            json!([
+                {"role": "user", "parts": [{"text": "hello"}]},
+                {
+                    "role": "model",
+                    "parts": [{"functionCall": {"id": "call_1", "name": "lookup", "args": {"q": "x"}}}]
+                },
+                {
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "id": "call_1",
+                            "name": "lookup",
+                            "response": {"name": "lookup", "content": "found"}
+                        }
+                    }]
+                }
+            ])
+        );
+        assert_eq!(
+            body["generationConfig"],
+            json!({
+                "temperature": 0.4,
+                "maxOutputTokens": 256,
+                "thinkingConfig": {"thinkingBudget": 128}
+            })
+        );
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "functionDeclarations": [{
+                    "name": "lookup",
+                    "description": "Look things up",
+                    "parametersJsonSchema": {"type": "object"}
+                }]
+            }])
+        );
+        assert!(body.get("stream").is_none());
+        for dropped in ["baseURL", "apiKey", "headers", "timeout", "max_tokens"] {
+            assert!(body.get(dropped).is_none(), "{dropped} leaked into the body");
+        }
     }
 
     #[test]
@@ -1658,6 +2538,66 @@ mod tests {
     }
 
     #[test]
+    fn google_and_azure_urls_keep_queries_and_pin_paths() {
+        assert_eq!(
+            google_stream_url("https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            google_stream_url("http://127.0.0.1:9/proxy?key=k", "models/gemini-3"),
+            "http://127.0.0.1:9/proxy/models/gemini-3:streamGenerateContent?key=k&alt=sse"
+        );
+
+        assert_eq!(
+            azure_chat_url("https://res.openai.azure.com/openai", "2024-10-21"),
+            "https://res.openai.azure.com/openai/v1/chat/completions?api-version=2024-10-21"
+        );
+        assert_eq!(
+            azure_chat_url("https://res.openai.azure.com/openai/v1/", "v1"),
+            "https://res.openai.azure.com/openai/v1/chat/completions?api-version=v1"
+        );
+        assert_eq!(
+            azure_chat_url("https://proxy.test/openai/v1?api-version=custom", "ignored"),
+            "https://proxy.test/openai/v1/chat/completions?api-version=custom"
+        );
+    }
+
+    #[test]
+    fn parse_google_sse_text_maps_text_reasoning_tool_calls_usage_and_finish() {
+        let text = [
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"why","thought":true}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"Hello"},{"functionCall":{"id":"call_1","name":"lookup","args":{"q":"x"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3}}"#,
+            "",
+        ]
+        .join("\n");
+        let events: Vec<_> = parse_google_sse_text(&text)
+            .into_iter()
+            .map(|event| event.expect("google event"))
+            .collect();
+        assert!(matches!(&events[0], StreamEvent::ReasoningDelta(text) if text == "why"));
+        assert!(matches!(&events[1], StreamEvent::Usage(usage) if usage["promptTokenCount"] == json!(3)));
+        assert!(matches!(&events[2], StreamEvent::TextDelta(text) if text == "Hello"));
+        assert!(matches!(
+            &events[3],
+            StreamEvent::ToolCallDelta { index: 0, id: Some(id), name: Some(name), args_delta }
+                if id == "call_1" && name == "lookup" && args_delta == "{\"q\":\"x\"}"
+        ));
+        assert!(matches!(&events[4], StreamEvent::Done { finish_reason: Some(reason) } if reason == "tool_calls"));
+
+        let blocked = google_non_stream_events(
+            &json!({
+                "promptFeedback": {"blockReason": "SAFETY"}
+            })
+            .to_string(),
+        );
+        let blocked: Vec<_> = blocked.into_iter().map(|event| event.expect("blocked event")).collect();
+        assert!(matches!(&blocked[0], StreamEvent::Done { finish_reason: Some(reason) } if reason == "content_filter"));
+
+        let error = google_non_stream_events(&json!({"error": {"message": "boom"}}).to_string());
+        assert!(error.len() == 1 && error[0].is_err());
+    }
+
+    #[test]
     fn non_stream_events_maps_text_usage_and_done() {
         let events = non_stream_events(
             &json!({
@@ -1719,6 +2659,7 @@ mod tests {
     struct FakeServer {
         base_url: String,
         captured_request: Arc<Mutex<String>>,
+        requests: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeServer {
@@ -1735,15 +2676,85 @@ mod tests {
             let body = captured.split("\r\n\r\n").nth(1).unwrap_or("");
             serde_json::from_str(body).expect("captured request body is JSON")
         }
+
+        fn request_count(&self) -> usize {
+            self.requests.lock().expect("requests lock").len()
+        }
     }
 
     fn spawn_fake_server(status: u16, reason: &str, content_type: &str, body: String) -> FakeServer {
+        spawn_fake_server_sequence(vec![(status, reason.to_owned(), content_type.to_owned(), Vec::new(), body)])
+    }
+
+    /// One fake response: status, reason, content type, extra headers, body.
+    type FakeResponse = (u16, String, String, Vec<(String, String)>, String);
+
+    /// Fake server answering consecutive connections with `responses`, so a
+    /// retry test can return 429 first and 200 on the retried request.
+    fn spawn_fake_server_sequence(responses: Vec<FakeResponse>) -> FakeServer {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
         let port = listener.local_addr().expect("fake server addr").port();
         let captured_request = Arc::new(Mutex::new(String::new()));
         let captured_for_thread = Arc::clone(&captured_request);
-        let reason = reason.to_owned();
-        let content_type = content_type.to_owned();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_for_thread = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for (status, reason, content_type, extra_headers, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    if let Some(header_end) = find_header_end(&request) {
+                        if request.len() >= header_end + 4 + content_length(&request[..header_end]) {
+                            break;
+                        }
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                if let Ok(mut slot) = captured_for_thread.lock() {
+                    if slot.is_empty() {
+                        *slot = request.clone();
+                    }
+                }
+                if let Ok(mut slot) = requests_for_thread.lock() {
+                    slot.push(request);
+                }
+                let mut response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (name, value) in extra_headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+                response.push_str("\r\n");
+                response.push_str(&body);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        FakeServer {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            captured_request,
+            requests,
+        }
+    }
+
+    /// Fake server that reads the request, waits `delay`, then answers once.
+    /// Used to exercise `settings.timeout` without a real slow upstream.
+    fn spawn_delayed_fake_server(delay: Duration, body: String) -> FakeServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let port = listener.local_addr().expect("fake server addr").port();
+        let captured_request = Arc::new(Mutex::new(String::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_thread = Arc::clone(&captured_request);
+        let requests_for_thread = Arc::clone(&requests);
         std::thread::spawn(move || {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
@@ -1762,11 +2773,16 @@ mod tests {
                     Ok(read) => request.extend_from_slice(&chunk[..read]),
                 }
             }
+            let request = String::from_utf8_lossy(&request).into_owned();
             if let Ok(mut slot) = captured_for_thread.lock() {
-                *slot = String::from_utf8_lossy(&request).into_owned();
+                *slot = request.clone();
             }
+            if let Ok(mut slot) = requests_for_thread.lock() {
+                slot.push(request);
+            }
+            std::thread::sleep(delay);
             let response = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes());
@@ -1775,6 +2791,7 @@ mod tests {
         FakeServer {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             captured_request,
+            requests,
         }
     }
 
@@ -1787,6 +2804,16 @@ mod tests {
             r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
             "",
             "data: [DONE]",
+            "",
+        ]
+        .join("\n")
+    }
+
+    fn google_sse_body() -> String {
+        [
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hel"}]}}],"usageMetadata":{"promptTokenCount":3}}"#,
+            "",
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"},{"functionCall":{"id":"call_1","name":"lookup","args":{"q":"x"}}}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":2}}"#,
             "",
         ]
         .join("\n")
@@ -1965,7 +2992,8 @@ mod tests {
             r#"{"type":"error","error":{"type":"overloaded_error","message":"boom"}}"#.into(),
         );
         let provider = ConfigProvider::new("mockprov", server.base_url.clone(), Some("secret".into()), BTreeMap::new())
-            .with_transport(Transport::AnthropicMessages);
+            .with_transport(Transport::AnthropicMessages)
+            .with_retry_policy(no_retry());
         let model = test_model(json!({}));
         let messages = [ChatMessage::text("user", "hello")];
 
@@ -2026,7 +3054,8 @@ mod tests {
     #[tokio::test]
     async fn stream_chat_maps_error_status() {
         let server = spawn_fake_server(500, "Internal Server Error", "application/json", r#"{"error":"boom"}"#.into());
-        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), Some("secret".into()), BTreeMap::new());
+        let provider =
+            ConfigProvider::new("mockprov", server.base_url.clone(), Some("secret".into()), BTreeMap::new()).with_retry_policy(no_retry());
         let model = test_model(json!({}));
         let messages = [ChatMessage::text("user", "hello")];
 
@@ -2037,5 +3066,273 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("500"), "{message}");
         assert!(message.contains("boom"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_retries_429_then_uses_successful_response() {
+        let server = spawn_fake_server_sequence(vec![
+            (
+                429,
+                "Too Many Requests".into(),
+                "application/json".into(),
+                vec![("Retry-After".into(), "0".into())],
+                r#"{"error":"slow down"}"#.into(),
+            ),
+            (200, "OK".into(), "text/event-stream".into(), Vec::new(), sse_body()),
+        ]);
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), Some("secret".into()), BTreeMap::new()).with_retry_policy(
+            crate::providers::RetryPolicy {
+                max_retries: 1,
+                base_delay_ms: 0,
+            },
+        );
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "hello")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("the retried request succeeds");
+        let events = collect(stream).await;
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+
+        assert_eq!(server.request_count(), 2);
+        assert_eq!(server.captured_header("x-opencode-session").as_deref(), Some("session-1"));
+        // Both attempts sent the same rebuilt body (the retry is not a
+        // replay of a consumed request builder).
+        let requests = server.requests.lock().expect("requests lock");
+        let bodies: Vec<&str> = requests
+            .iter()
+            .map(|request| request.split("\r\n\r\n").nth(1).unwrap_or(""))
+            .collect();
+        assert_eq!(bodies[0], bodies[1]);
+        assert!(bodies[1].contains(r#""model":"mock-1""#), "body: {}", bodies[1]);
+    }
+
+    #[tokio::test]
+    async fn config_provider_merges_settings_and_options_headers_into_requests() {
+        let native_server = spawn_fake_server(200, "OK", "text/event-stream", "data: [DONE]\n\n".into());
+        let native = ConfigProvider::from_config(
+            "native",
+            &json!({
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "headers": {"x-top": "top"},
+                "settings": {
+                    "baseURL": native_server.base_url.clone(),
+                    "headers": {"x-settings": "settings"}
+                }
+            }),
+        )
+        .expect("native config provider")
+        .with_retry_policy(no_retry());
+        let mut model = test_model(json!({"headers": {"x-model": "model"}}));
+        model.headers = BTreeMap::from([("x-model".into(), "model".into())]);
+        let messages = [ChatMessage::text("user", "hello")];
+        let stream = native
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("native request succeeds");
+        let _ = collect(stream).await;
+        assert_eq!(native_server.captured_header("x-top").as_deref(), Some("top"));
+        assert_eq!(native_server.captured_header("x-settings").as_deref(), Some("settings"));
+        assert_eq!(native_server.captured_header("x-model").as_deref(), Some("model"));
+
+        let legacy_server = spawn_fake_server(200, "OK", "text/event-stream", "data: [DONE]\n\n".into());
+        let legacy = ConfigProvider::from_config(
+            "legacy",
+            &json!({
+                "npm": "@ai-sdk/openai-compatible",
+                "api": legacy_server.base_url.clone(),
+                "options": {"headers": {"x-legacy": "legacy"}}
+            }),
+        )
+        .expect("legacy config provider")
+        .with_retry_policy(no_retry());
+        let stream = legacy
+            .stream_chat(&test_model(json!({})), &messages, &[], "session-1", &[])
+            .await
+            .expect("legacy request succeeds");
+        let _ = collect(stream).await;
+        assert_eq!(legacy_server.captured_header("x-legacy").as_deref(), Some("legacy"));
+    }
+
+    #[tokio::test]
+    async fn model_settings_override_temperature_and_max_tokens_in_request_body() {
+        let server = spawn_fake_server(200, "OK", "text/event-stream", "data: [DONE]\n\n".into());
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), None, BTreeMap::new()).with_retry_policy(no_retry());
+        let model = test_model(json!({"temperature": 0.7, "max_tokens": 123}));
+        let messages = [ChatMessage::text("user", "hello")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("request succeeds");
+        let _ = collect(stream).await;
+        let body = server.captured_body();
+        assert_eq!(body["temperature"], json!(0.7));
+        assert_eq!(body["max_tokens"], json!(123));
+    }
+
+    #[tokio::test]
+    async fn settings_timeout_aborts_slow_request_with_provider_error() {
+        let server = spawn_delayed_fake_server(Duration::from_millis(400), "data: [DONE]\n\n".into());
+        let provider = ConfigProvider::from_config(
+            "slow",
+            &json!({
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": server.base_url.clone(), "timeout": 40}
+            }),
+        )
+        .expect("slow config provider")
+        .with_retry_policy(no_retry());
+        assert_eq!(provider.timeout, Some(Duration::from_millis(40)));
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "hello")];
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(&model, &messages, &[], "session-1", &[]),
+        )
+        .await
+        .expect("outer timeout must not fire");
+        let Err(error) = result else {
+            panic!("slow request must time out");
+        };
+        let message = error.to_string();
+        assert!(message.contains("timed out after 40 ms"), "{message}");
+        assert!(message.contains("slow"), "{message}");
+    }
+
+    #[test]
+    fn timeout_setting_accepts_numbers_objects_and_false() {
+        let settings = |value: Value| value.as_object().cloned().expect("settings object");
+        assert_eq!(
+            configured_timeout(&settings(json!({"timeout": 25}))),
+            Some(Duration::from_millis(25))
+        );
+        assert_eq!(
+            configured_timeout(&settings(json!({"timeout": {"total": 50}}))),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            configured_timeout(&settings(json!({"timeout": {"headers": 75}}))),
+            Some(Duration::from_millis(75))
+        );
+        assert_eq!(configured_timeout(&settings(json!({"timeout": false}))), None);
+        assert_eq!(parse_timeout_setting(&json!(false)), Some(TimeoutSetting::Disabled));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_google_posts_generate_content_sse_with_api_key() {
+        let server = spawn_fake_server(200, "OK", "text/event-stream", google_sse_body());
+        let provider = ConfigProvider::from_config(
+            "google",
+            &json!({
+                "package": "aisdk:@ai-sdk/google",
+                "settings": {"baseURL": server.base_url.clone(), "apiKey": "google-key"}
+            }),
+        )
+        .expect("google config provider")
+        .with_retry_policy(no_retry());
+        let model = test_model(json!({"temperature": 0.2, "max_tokens": 99}));
+        let messages = [ChatMessage::text("user", "hello")];
+        let tool = ToolDef {
+            name: "lookup".into(),
+            description: "Look things up".into(),
+            parameters: json!({"type": "object"}),
+        };
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[tool], "session-1", &[])
+            .await
+            .expect("google request succeeds");
+        let events = collect(stream).await;
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ToolCallDelta { id: Some(id), name: Some(name), args_delta, .. }
+                if id == "call_1" && name == "lookup" && args_delta == "{\"q\":\"x\"}"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Done { finish_reason: Some(reason) } if reason == "tool_calls"
+        )));
+
+        let captured = server.captured();
+        assert!(
+            captured.starts_with("POST /v1/models/mock-1:streamGenerateContent?alt=sse"),
+            "request: {captured}"
+        );
+        assert_eq!(server.captured_header("x-goog-api-key").as_deref(), Some("google-key"));
+        assert_eq!(server.captured_header("Authorization"), None);
+        let body = server.captured_body();
+        assert_eq!(body["contents"], json!([{"role": "user", "parts": [{"text": "hello"}]}]));
+        assert_eq!(body["generationConfig"]["temperature"], json!(0.2));
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], json!(99));
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "functionDeclarations": [{
+                    "name": "lookup",
+                    "description": "Look things up",
+                    "parametersJsonSchema": {"type": "object"}
+                }]
+            }])
+        );
+        assert!(body.get("stream").is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_chat_azure_adds_api_version_and_api_key_header() {
+        let server = spawn_fake_server(200, "OK", "text/event-stream", sse_body());
+        let provider = ConfigProvider::from_config(
+            "azure",
+            &json!({
+                "package": "aisdk:@ai-sdk/azure",
+                "settings": {
+                    "baseURL": server.base_url.clone(),
+                    "apiKey": "azure-key",
+                    "apiVersion": "2024-10-21"
+                }
+            }),
+        )
+        .expect("azure config provider")
+        .with_retry_policy(no_retry());
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "hello")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-1", &[])
+            .await
+            .expect("azure request succeeds");
+        let events = collect(stream).await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::TextDelta(text) if text == "Hel"))
+        );
+
+        let captured = server.captured();
+        assert!(
+            captured.starts_with("POST /v1/chat/completions?api-version=2024-10-21"),
+            "request: {captured}"
+        );
+        assert_eq!(server.captured_header("api-key").as_deref(), Some("azure-key"));
+        assert_eq!(server.captured_header("Authorization"), None);
+        assert_eq!(server.captured_body()["model"], json!("mock-1"));
     }
 }

@@ -60,6 +60,7 @@ pub struct OpenRouterProvider {
     pub client: reqwest::Client,
     pub api_key: Option<String>,
     pub base_url: String,
+    pub retry: crate::providers::RetryPolicy,
 }
 
 impl OpenRouterProvider {
@@ -71,14 +72,28 @@ impl OpenRouterProvider {
                 .ok()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "https://openrouter.ai/api/v1".into()),
+            retry: crate::providers::RetryPolicy::from_env(),
         }
     }
+    // Test-only constructor: used by unit tests here and in `routes_misc`;
+    // kept alongside `from_env` for parity with the other providers.
+    #[allow(dead_code)]
     pub fn new(api_key: Option<String>, base_url: impl Into<String>) -> Self {
         Self {
             client: crate::http_client(),
             api_key,
             base_url: base_url.into(),
+            retry: crate::providers::RetryPolicy::from_env(),
         }
+    }
+
+    /// Replace the provider's retry budget (builder form; used by tests to
+    /// keep retries immediate).
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn with_retry_policy(mut self, retry: crate::providers::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 }
 
@@ -615,30 +630,30 @@ impl Provider for OpenRouterProvider {
                     body.remove("variant");
                 }
             }
-            let mut request = self
-                .client
-                .post(url.as_str())
-                .bearer_auth(key)
-                .header("HTTP-Referer", "https://opencode.ai/")
-                .header("X-Title", "opencode")
-                .header("x-opencode-session", session_id);
-            // Echo inbound trace context, guarded against duplicates in
-            // `model.headers` (see `applicable_trace_headers`). Invalid
-            // names/values are dropped rather than panicking in
-            // reqwest's `header()`, mirroring `go::apply_headers`.
-            for (name, value) in applicable_trace_headers(model, trace_headers) {
-                if let (Ok(name), Ok(value)) = (
-                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                    reqwest::header::HeaderValue::from_str(value),
-                ) {
-                    request = request.header(name, value);
+            let resp = crate::providers::with_retry(&self.retry, || {
+                let mut request = self
+                    .client
+                    .post(url.as_str())
+                    .bearer_auth(key.as_str())
+                    .header("HTTP-Referer", "https://opencode.ai/")
+                    .header("X-Title", "opencode")
+                    .header("x-opencode-session", session_id);
+                // Echo inbound trace context, guarded against duplicates in
+                // `model.headers` (see `applicable_trace_headers`). Invalid
+                // names/values are dropped rather than panicking in
+                // reqwest's `header()`, mirroring `go::apply_headers`.
+                for (name, value) in applicable_trace_headers(model, trace_headers) {
+                    if let (Ok(name), Ok(value)) = (
+                        reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                        reqwest::header::HeaderValue::from_str(value),
+                    ) {
+                        request = request.header(name, value);
+                    }
                 }
-            }
-            let resp = request
-                .json(&body)
-                .send()
-                .await
-                .with_context(|| format!("send openrouter request to {url}"))?;
+                request.json(&body).send()
+            })
+            .await
+            .with_context(|| format!("send openrouter request to {url}"))?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = match resp.text().await {
@@ -1812,7 +1827,9 @@ impl ResponsesSseParser {
 /// feeding each line to a fresh [`ResponsesSseParser`]. See that type for
 /// why the live stream keeps one parser instance across lines instead of
 /// calling this one-shot facade per line.
+// Test-facing one-shot facade; the live path uses `responses_sse_stream`.
 #[must_use]
+#[allow(dead_code)]
 pub fn parse_responses_sse(data: &str) -> Vec<anyhow::Result<StreamEvent>> {
     let mut parser = ResponsesSseParser::default();
     let mut events = Vec::new();
@@ -1883,7 +1900,9 @@ where
 /// payload: invalid UTF-8 is replaced lossily rather than failing.
 /// Pure and one-shot (returns the parsed events, not a live stream);
 /// the live path uses `responses_sse_stream` instead.
+// Test-only convenience wrapper over [`parse_responses_sse`].
 #[must_use]
+#[allow(dead_code)]
 pub fn responses_stream_from_bytes(bytes: &[u8]) -> Vec<anyhow::Result<StreamEvent>> {
     parse_responses_sse(&String::from_utf8_lossy(bytes))
 }
@@ -2336,6 +2355,8 @@ mod variant_tests {
 /// `effort`). Such keys are "consumed" per `is_managed_or_consumed`, but
 /// for [`with_variant`] they must be merged (normalised) rather than
 /// dropped, so that [`build_body`]'s reasoning passthrough picks them up.
+// Test-only: reached solely through `with_variant`.
+#[allow(dead_code)]
 fn is_reasoning_settings_key(key: &str, value: &Value) -> bool {
     key == "reasoning"
         || REASONING_EFFORT_ALIASES.contains(&key)
@@ -2366,7 +2387,9 @@ fn is_reasoning_settings_key(key: &str, value: &Value) -> bool {
 ///   has no settings object, the clone is returned unchanged. When a
 ///   variant does match but `model.settings` is not an object, merging
 ///   starts from an empty object.
+// Test-only helper: `stream_chat` materialises variants via `apply_variant`.
 #[must_use]
+#[allow(dead_code)]
 pub fn with_variant(model: &ModelInfo, variant_id: Option<&str>) -> ModelInfo {
     let mut out = model.clone();
     let Some(Value::Object(variant_settings)) = variant_settings(model, variant_id) else {
@@ -2915,7 +2938,9 @@ mod reasoning_budget_tests {
 /// (the caller-resolved model id, e.g. `ModelInfo::model_id`). A missing,
 /// `null`, empty, or non-string `model`, and any non-object `body`, all
 /// count as "no model in the body".
+// Only unit tests exercise this today; kept for hand-assembled request bodies.
 #[must_use]
+#[allow(dead_code)]
 pub fn body_model_for(body: &Value, fallback: &str) -> String {
     body.get("model")
         .and_then(Value::as_str)
@@ -2930,6 +2955,8 @@ pub fn body_model_for(body: &Value, fallback: &str) -> String {
 /// string untouched (the managed-key rule from [`build_body`]). Other keys
 /// are left alone. No-op for a non-object `body`, matching
 /// [`apply_variant`]'s tolerance of malformed bodies.
+// Only unit tests exercise this today; kept for hand-assembled request bodies.
+#[allow(dead_code)]
 pub fn ensure_model(body: &mut Value, fallback: &str) {
     let Some(object) = body.as_object_mut() else {
         return;
@@ -3119,11 +3146,7 @@ impl OpenRouterProvider {
             .as_deref()
             .filter(|key| !key.is_empty())
             .context("OPENROUTER_API_KEY not set")?;
-        let resp = self
-            .client
-            .get(polling_url)
-            .bearer_auth(key)
-            .send()
+        let resp = crate::providers::with_retry(&self.retry, || self.client.get(polling_url).bearer_auth(key).send())
             .await
             .with_context(|| format!("send openrouter video status to {polling_url}"))?;
         video_response_json(resp, "status").await

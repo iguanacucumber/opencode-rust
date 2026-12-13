@@ -1,24 +1,94 @@
 # opencode-rust
 
-Unofficial Rust rewrite of the OpenCode server — 1:1 V2 HTTP API parity, faster and lower memory than the TypeScript server.
+Unofficial Rust rewrite of the [OpenCode](https://github.com/anomalyco/opencode) server — a standalone binary implementing the OpenCode **V2 HTTP API** (upstream `v2.5.1`, `d98c6c1`). Same `/api/*` surface as the TypeScript server, without a Bun/Node runtime.
 
 Not affiliated with Anomaly / OpenCode.
 
 ## Status
 
-In progress. Providers first (OpenCode Go + OpenRouter), then full V2 surface (212 ops).
+The V2 surface is registered end to end (**212/212** spec operations across 171 paths), the ported official suites are green (**244/244** active tests, 14 pending), and the upstream A/B/C runners were recorded green (**44/44**, **42/42**, **20/20**). Behavioral fidelity is narrower than route registration — see [Limitations](#limitations).
 
-## Run
+## Quick start
+
+Requires Rust **1.89+**. The real-PTY path uses util-linux `script(1)` when present and falls back to stdio pipes otherwise.
 
 ```sh
-export OPENROUTER_API_KEY=...        # for openrouter models
-export OPENCODE_API_KEY=...          # for opencode-go models (personal/service key)
-cargo run --release -- --port 4096
-curl localhost:4096/api/info
-curl localhost:4096/api/model
+cargo build --release
+./target/release/opencode-rust --port 4096
 ```
 
-Env: `OPENCODE_RUST_PORT`, `OPENCODE_RUST_HOST` (default 127.0.0.1), `OPENCODE_RUST_DB`, `OPENCODE_RUST_DIRECTORY`.
+```sh
+curl -s localhost:4096/api/info
+curl -s localhost:4096/api/model | head -c 200
+```
+
+Provider keys come from the environment (or the credential API):
+
+```sh
+export OPENCODE_API_KEY=...      # OpenCode Go
+export OPENROUTER_API_KEY=...    # OpenRouter
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPENCODE_RUST_PORT` | `4096` | Bind port (`--port` also accepted; env wins) |
+| `OPENCODE_RUST_HOST` | `127.0.0.1` | Bind host |
+| `OPENCODE_RUST_DIRECTORY` | current directory | Served project directory / default location |
+| `OPENCODE_RUST_DB` | `$XDG_DATA_HOME/opencode-rust/opencode-rust.db` (falls back to `~/.local/share/...`) | SQLite database path |
+| `OPENCODE_RUST_PASSWORD` | unset | Require `Basic opencode:<password>` on `/api/*` |
+| `OPENCODE_RUST_VERSION` | crate version | `/api/info` version override |
+| `OPENCODE_RUST_CHANNEL` | unset | `dev`/`latest` flag-default channel |
+| `OPENCODE_RUST_MAX_STEPS` | `50` | Maximum provider/tool-loop iterations |
+
+Additional `OPENCODE_RUST_*` knobs exist for harness/test parity (`OPENCODE_RUST_REGISTER_CWD`, `OPENCODE_RUST_MEDIA_BLOB`, `OPENCODE_RUST_NO_EXECUTION_PLANE`); they are not needed for normal use.
+
+## Features
+
+| Surface | State | Notes |
+|---|---|---|
+| HTTP V2 API | **212/212** spec ops registered (171 paths) | 176 `.route(...)` calls / 231 method bindings; 18 extra non-spec routes. Registration is not behavioral completeness |
+| Providers | OpenCode Go, OpenRouter, generic OpenAI-compatible config providers | Shared `Provider` trait and normalized SSE; Go dispatches chat to native Anthropic Messages / OpenAI Responses paths when model hints require it; text/decisions generation, usage mapping |
+| Sessions & tools | Async prompt/tool loop, inbox, revert, fork, agent/model/location switch, diffs | SQLite persistence; built-ins: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `list`, `webfetch`, `websearch` |
+| PTY | Control plane + WebSocket transport; real PTY via util-linux `script(1)`, stdio fallback | Post-spawn resize is recorded only (no `TIOCSWINSZ`); persistent-PTY snapshot/read report honest empties |
+| Space | Spec sync/store, snapshots/deltas, epochs, revisions, tombstones, bus-backed subscribe | In-memory; optional `<db>.space.json` sidecar. No upstream DB layer or offline store |
+| Machine | Invite/file-ticket store, machine routes, workspace registry, tunnel WebSocket upgrade/echo | No Noise/Link/Frames/Identity stack, machine driver, or Iroh endpoint; machine routes still use a static duplicate store |
+| Artifact | `experimental.artifacts` gate, CRUD/view, local on-disk provider (`meta.json` + `files/<relpath>`) | Local provider only; no S3/JS plugin host |
+| Automation | CRUD, pause/resume, run-now, SQLite persistence | Due runs tick lazily on list/get/run; no background scheduler thread |
+| MCP runtime | Spawns configured local stdio MCP servers on location load, sends `initialize`/`initialized`, dedupes and keeps them alive | No `tools/list`, tool calls, request routing, or shutdown; no plugin RPC registry |
+
+Subsystems not listed here (config/agents/skills, events/SSE, filesystem, VCS/worktree, integrations, credentials) are present on the HTTP surface; see `docs/PORTING.md` for their implementation notes.
+
+## Parity status
+
+| Check | Result | Evidence |
+|---|---|---|
+| Spec route registration | **212/212** ops (0 missing) | `docs/route-coverage.md` |
+| Ported official suites | **244/244** active pass, 0 fail, **14 pending** | `tests/official_*.rs`, CI pass-rate block below |
+| Upstream A runner | **44/44** pass (19 files) | recorded at `fce2b00`; `docs/UPSTREAM-TESTS.md` |
+| Upstream B runner | **42/42** pass (13 files) | recorded at `fce2b00`; `docs/UPSTREAM-TESTS.md` |
+| Upstream C-partial runner | **20/20** pass (8 files, 20 cases) | recorded at `fce2b00`; `docs/UPSTREAM-TESTS.md` |
+| Live provider smoke | **PASS** | Go `opencode-go/deepseek-v4.1-flash` and OpenRouter `openrouter/meta/muse-ember-1.1:free` both persisted an assistant `smoke-ok`; manual and key-gated |
+
+### Harness provenance
+
+The A/B/C figures were measured with the upstream checkout at `v2.5.1` (`d98c6c1`) plus the shim patches under `/tmp/opencode/upstream` (tmpfs), and recorded at commit `fce2b00` (2026-12-13). A host restart destroyed that harness; these are the last real-suite measurements, not freshly re-run results. The Rust port and `tests/official_*.rs` do not depend on it. Rebuild steps are in `docs/r19-harness-restore.md`.
+
+The C **20/20** is a runner ledger of 20 passing cases across 8 files, not the strict C classification (still 4 Yes / 8 Partial / 37 No). Several runner passes are shim-assisted — the `createRoutes` forwarder, Job/voice/artifact service intercepts, and OAuth/video fakes answer in Bun. Operationally green under the harness, but not proof that Rust alone served every assertion.
+
+## Performance
+
+Release build, one Linux x86_64 machine (AMD Ryzen 7 7840HS), warm disk catalog cache, single run:
+
+| Metric | Value |
+|---|---:|
+| Startup (spawn → first `/api/info` 200) | **57.3 ms** |
+| `/api/model` | **0.77 ms** avg, 0.99 ms p95 (n=100 sequential) |
+| `/api/info` | 0.56 ms avg (n=100) |
+| Idle RSS at ready + 0.2 s | **26.2 MiB** (26,848 KiB) — pre-refresh |
+| Steady idle RSS after catalog refresh | **~108 MiB** (110,976 KiB) |
+| Binary | 10,026,488 B, release + fat LTO + stripped |
+
+Caveats: sequential loopback `curl` including per-request curl process spawn; the machine was under parallel-agent load; RSS is instantaneous `ps` resident set, not peak or leak-tested. **26 MiB is the startup-phase sample taken before the background catalog refresh lands — do not quote it as steady idle RSS.** Reproduce with `scripts/bench-release.sh`; methodology and raw runs are in `docs/PERF.md`.
 
 ## Official test suite pass rate
 
@@ -43,6 +113,17 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-13. Suites port upstr
 | official_session2 | 37 | 0 | 0 |
 | **Total** | **243** | **1** | **14** |
 <!-- OFFICIAL-TESTS:END -->
+
+## Limitations
+
+- **No JS plugin runtime.** Plugin routes and config shapes exist, but no plugin package is executed: `ctx.experimental.artifact.transform`/S3 providers, `Plugin.define` hooks, plugin tools, and `ctx.rpc.register` are absent. Plugin-backed artifact ports, the RPC-registry ports, and upstream `provider`/`rpc-handler-errors`/`browser-tunnel` remain structural.
+- **workerd deferred.** No `src/workerd.rs`, Durable-Object storage, or replacement service graph. The machine-link `WebSocketPair` port is still ignored.
+- **Iroh deferred.** No `iroh` dependency, endpoint lifecycle, Ed25519 home identity, Noise XX, Frames, Link hello/refusal, or machine driver. `MachineStore` is invite/ticket bookkeeping only; do not claim machine-Iroh parity.
+- **30 upstream C files are NOT-RUN.** They need in-process TS/`createRoutes` graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh, native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host. `scripts/official-full.sh` lists the per-file reason; this is separate from the 14 pending ported Rust tests.
+- **14 structural pending ported tests:** 7 in `official_events` (Effect/EventFeed/SSE internals and live-provider generate/video/voice), 4 in `official_experimental` (artifact plugin, Iroh, space-store, workerd machine link), 3 in `official_mcp` (plugin RPC registry).
+- **Subsystem fidelity gaps:** persistent PTY has no live process behind `PersistentPtyHub` and no resize ioctl; machine routes still use a static duplicate store; space has no upstream DB/offline layer; automation has no background scheduler; artifact has only the local provider; config providers are OpenAI-compatible chat only. Sync tools and rusqlite calls still block the async prompt loop.
+- **Key-gated provider paths.** Live Go/OpenRouter smokes and live `generate_text` are manual and never CI. Voice is workspace-entitlement blocked (`docs/r17-voice.md`); the video lifecycle needs a fake provider (`docs/r17-video.md`). The 244-test figure is hermetic and excludes these.
+- **Benchmark scope.** Single machine, single sequential run, warm catalog cache. See [Performance](#performance) caveats and `docs/PERF.md`.
 
 ## License
 

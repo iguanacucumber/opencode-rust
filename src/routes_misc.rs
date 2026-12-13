@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, Method, StatusCode},
     response::IntoResponse,
-    routing::{delete, get, head, patch, post, put},
+    routing::{delete, get, patch, post, put},
 };
 use serde_json::{Value, json};
 use std::{
@@ -54,13 +54,8 @@ macro_rules! stub_get {
 }
 
 stub_get!(list_plugins, json!([]));
-stub_get!(list_commands2, json!([]));
-stub_get!(list_skills2, json!([]));
-
-stub_get!(list_flats, json!([]));
 stub_get!(list_pty, json!([]));
 stub_get!(list_references, json!([]));
-stub_get!(list_worktrees, json!([]));
 async fn list_flags_out(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
@@ -330,7 +325,7 @@ fn parse_http_date(s: &str) -> Option<i64> {
     if !(1..=31).contains(&day) || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
         return None;
     }
-    Some(((days_from_civil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss) * 1000))
+    Some((days_from_civil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss) * 1000)
 }
 
 /// Parse ISO-8601-ish instant: YYYY-MM-DD[THH:MM[:SS[.f]]][Z|±HH:MM|±HHMM].
@@ -505,10 +500,6 @@ fn parse_time_ms(raw: &str, now: i64) -> Option<i64> {
     parse_iso_instant(input)
 }
 
-async fn no_content() -> StatusCode {
-    StatusCode::NO_CONTENT
-}
-
 // --- credential ---
 
 async fn credential_list() -> Json<Value> {
@@ -549,25 +540,36 @@ fn provider_use_denied(directory: &str, resource: &str) -> bool {
     specific_deny || (!specific_allow && wild_deny)
 }
 
-/// Upstream `ManagedPolicy.match`: the last rule (document order) whose
-/// action matches and whose resource wildcard matches `resource` decides;
-/// `None` when no rule matches (decision defaults to allow upstream).
+/// Upstream `ManagedPolicy.match` over all config documents: the
+/// earliest-loaded document with any matching rule decides, and within that
+/// document the last matching rule (native `policies` after legacy
+/// `experimental.policies`) wins. Reads documents independently, so a
+/// project allow cannot erase a system/global/managed deny by replacing the
+/// `policies` array. `None` when no rule matches (defaults to allow).
 pub(crate) fn policy_match_effect(directory: &str, action: &str, resource: &str) -> Option<String> {
-    let cfg = crate::config::load(directory);
-    let rules = cfg.raw.get("policies").and_then(|v| v.as_array())?;
-    let mut found: Option<String> = None;
-    for rule in rules {
-        if rule.get("action").and_then(|v| v.as_str()) != Some(action) {
-            continue;
+    for doc in crate::config::policy_documents(directory) {
+        let mut found: Option<String> = None;
+        for section in [doc.pointer("/experimental/policies"), doc.get("policies")] {
+            let Some(rules) = section.and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for rule in rules {
+                if rule.get("action").and_then(|v| v.as_str()) != Some(action) {
+                    continue;
+                }
+                let Some(rule_resource) = rule.get("resource").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if glob_match(rule_resource, resource) {
+                    found = rule.get("effect").and_then(|v| v.as_str()).map(str::to_owned);
+                }
+            }
         }
-        let Some(rule_resource) = rule.get("resource").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if glob_match(rule_resource, resource) {
-            found = rule.get("effect").and_then(|v| v.as_str()).map(str::to_owned);
+        if found.is_some() {
+            return found;
         }
     }
-    found
+    None
 }
 
 fn integration_policy_denied(directory: &str, integration_id: &str) -> Option<axum::response::Response> {
@@ -4565,14 +4567,6 @@ fn generate_unavailable(message: &str) -> axum::response::Response {
     )
 }
 
-async fn run_text_generation(
-    s: &crate::AppState,
-    model: &crate::types::ModelInfo,
-    prompt: &str,
-) -> Result<String, axum::response::Response> {
-    run_text_generation_traced(s, model, prompt, &[]).await
-}
-
 async fn run_text_generation_traced(
     s: &crate::AppState,
     model: &crate::types::ModelInfo,
@@ -5287,7 +5281,6 @@ async fn blob_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<Str
     } else {
         filtered
     };
-    let total = filtered.len();
     let page: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
     let mut cursor_obj = serde_json::Map::new();
     let next_offset = offset + page.len();
@@ -11190,6 +11183,53 @@ async fn machine_update(
     )
 }
 
+// --- machine workspaces (disk registry in `src/machine_workspace.rs`) ---
+
+fn machine_workspace_response(status: u16, value: Value) -> axum::response::Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(value)).into_response()
+}
+
+async fn machine_workspace_list(State(s): State<crate::AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(resp) = machines_auth_gate(&s, &headers) {
+        return resp;
+    }
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let (status, list) = crate::machine_workspace::global().list();
+    machine_workspace_response(status, json!({"data": list}))
+}
+
+async fn machine_workspace_create(State(s): State<crate::AppState>, headers: HeaderMap, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) = machines_auth_gate(&s, &headers) {
+        return resp;
+    }
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    // A malformed body is a non-object value: the registry answers it with
+    // the same 400 InvalidRequestError as a JSON-typed wrong shape.
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let (status, value) = crate::machine_workspace::global().create(&parsed);
+    if status == 200 {
+        machine_workspace_response(status, json!({"data": value}))
+    } else {
+        machine_workspace_response(status, value)
+    }
+}
+
+async fn machine_workspace_get(State(s): State<crate::AppState>, Path(name): Path<String>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(resp) = machines_auth_gate(&s, &headers) {
+        return resp;
+    }
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let (status, value) = crate::machine_workspace::global().get(&name);
+    machine_workspace_response(status, value)
+}
+
 enum MachinePrefix {
     Workspace(String),
     Machine(String),
@@ -11920,9 +11960,9 @@ async fn space_subscribe(State(s): State<crate::AppState>, body: axum::body::Byt
                 .into_response();
         }
     }
-    if let Err(e) = s
-        .bus
+    if s.bus
         .subscribe_spaces_for(stream, reqs.iter().map(|r| r.space.clone()).collect::<Vec<_>>())
+        .is_err()
     {
         return space_stream_not_found();
     }
@@ -13148,6 +13188,11 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/job", get(job_list))
         .route("/api/experimental/job/{id}/cancel", post(job_cancel))
         .route("/api/experimental/machine", get(machine_list).post(machine_add))
+        .route(
+            "/api/experimental/machine/workspace",
+            get(machine_workspace_list).post(machine_workspace_create),
+        )
+        .route("/api/experimental/machine/workspace/{name}", get(machine_workspace_get))
         .route("/api/experimental/machine/file/ticket", post(machine_file_ticket))
         .route("/api/experimental/machine/file/read", get(machine_file_read))
         .route("/api/experimental/machine/file/list", get(machine_file_list))

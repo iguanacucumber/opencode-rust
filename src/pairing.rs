@@ -3,11 +3,12 @@
 //! Spec (`docs/spec/openapi.json`):
 //! - `PairingCode`: `{"code": string, "expires_in": integer}` — both
 //!   required, no additional properties. The spec constrains `code` only
-//!   as a string (no pattern/length), so codes here are 6-digit
+//!   as a string (no pattern/length); codes are 16 random bytes in base64url
+//!   (22 chars, upstream format), single-use
 //!   zero-padded numeric strings. `expires_in` is in seconds.
 //! - `PairingSession`: `{"token": string}` — the redeemed session token.
 //!
-//! Codes are short-lived (10 minutes) and single-use. Redeeming marks
+//! Codes are short-lived (5 minutes, upstream TTL) and single-use. Redeeming marks
 //! the entry redeemed instead of deleting it, so a second attempt
 //! before expiry reports [`ERR_ALREADY_REDEEMED`] rather than unknown;
 //! the entry is dropped once expired (pruned on the next
@@ -35,16 +36,19 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
+use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
+use sha2::Sha256;
 
-/// Pairing-code lifetime in milliseconds (10 minutes).
-pub const PAIRING_TTL_MS: i64 = 600_000;
+/// Pairing-code lifetime in milliseconds (5 minutes, upstream TTL).
+pub const PAIRING_TTL_MS: i64 = 300_000;
 
 /// Pairing-code lifetime in seconds, as returned in `expires_in`.
-pub const PAIRING_EXPIRES_IN: i64 = 600;
+pub const PAIRING_EXPIRES_IN: i64 = 300;
 
-/// Session-token lifetime in milliseconds (10 minutes from redeem).
-pub const TOKEN_TTL_MS: i64 = PAIRING_TTL_MS;
+/// Session-token lifetime in milliseconds (400 days from redeem, the
+/// upstream browser-cookie cap; refreshed by re-pairing).
+pub const TOKEN_TTL_MS: i64 = 400 * 24 * 60 * 60 * 1000;
 
 /// [`PairingStore::redeem`] error kind: no entry exists for the code.
 pub const ERR_UNKNOWN_CODE: &str = "unknown_code";
@@ -85,12 +89,32 @@ fn fill_random(buf: &mut [u8], seed_ms: i64) {
     }
 }
 
-/// Fresh 6-digit zero-padded pairing code.
+/// Fresh pairing code: 16 random bytes, base64url (22 chars).
 fn gen_code(seed_ms: i64) -> String {
-    let mut buf = [0u8; 4];
+    // Upstream: 16 random bytes, base64url without padding (22 chars).
+    let mut buf = [0u8; 16];
     fill_random(&mut buf, seed_ms);
-    let n = u32::from_le_bytes(buf) % 1_000_000;
-    format!("{n:06}")
+    base64url_encode(&buf)
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let mut n = 0u32;
+        for (i, b) in chunk.iter().enumerate() {
+            n |= (*b as u32) << (16 - 8 * i);
+        }
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Fresh session token: 16 random bytes, hex-encoded (32 chars).
@@ -102,6 +126,106 @@ fn gen_token(seed_ms: i64) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+// --- browser sessions (upstream ServerAuth.issueSession/verifySession) ---
+
+/// Browser-cookie lifetime cap (RFC 6265bis), seconds.
+pub const SESSION_COOKIE_SECONDS: i64 = 400 * 24 * 60 * 60;
+
+/// Signature-domain separation label (upstream `SESSION_KEY`).
+const SESSION_KEY: &[u8] = b"opencode-session-v1";
+
+fn hmac_sha256(key: &[u8], payload: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(payload);
+    mac.finalize().into_bytes().into()
+}
+
+/// Upstream `ServerAuth.sign`: `HMAC(key = HMAC(password, label), payload)`,
+/// base64url without padding.
+fn sign_session(password: &str, payload: &str) -> String {
+    let key = hmac_sha256(password.as_bytes(), SESSION_KEY);
+    base64url_encode(&hmac_sha256(&key, payload.as_bytes()))
+}
+
+/// Issue a session token `<future-seconds>.<mac>` signed with the server
+/// password. Rotating the password revokes every session.
+pub fn issue_session(password: &str, now_ms: i64) -> String {
+    let stamp = (now_ms / 1000 + SESSION_COOKIE_SECONDS).to_string();
+    let mac = sign_session(password, &stamp);
+    format!("{stamp}.{mac}")
+}
+
+/// Verify a session token's `<seconds>.<mac>` signature. Like upstream
+/// `verifySignature`, this checks the format and signature only: the
+/// timestamp is in the future and cookie expiry is the browser's job.
+pub fn verify_session(token: &str, password: &str) -> bool {
+    let Some((stamp, mac)) = token.split_once('.') else {
+        return false;
+    };
+    if stamp.is_empty() || !stamp.bytes().all(|b| b.is_ascii_digit()) || mac.contains('.') || stamp.parse::<i64>().is_err() {
+        return false;
+    }
+    let expected = sign_session(password, stamp);
+    constant_time_eq(mac.as_bytes(), expected.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Cookie name carries the server port so browsers sharing a host keep
+/// local servers apart (upstream `sessionCookieName`).
+pub fn session_cookie_name(host: Option<&str>) -> String {
+    let port = host.and_then(|h| {
+        let (_, tail) = h.rsplit_once(':')?;
+        (!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())).then_some(tail)
+    });
+    match port {
+        Some(port) => format!("opencode_session_{port}"),
+        None => "opencode_session".to_string(),
+    }
+}
+
+/// The session token in a `Cookie` header value for this request host.
+pub fn session_cookie_token<'a>(cookie_header: Option<&'a str>, host: Option<&str>) -> Option<&'a str> {
+    let name = session_cookie_name(host);
+    cookie_header?
+        .split(';')
+        .filter_map(|part| {
+            let (key, value) = part.trim().split_once('=')?;
+            (key == name && !value.is_empty()).then_some(value)
+        })
+        .next()
+}
+
+fn origin_host(origin: &str) -> Option<&str> {
+    let rest = origin.split_once("://")?.1;
+    let host = rest.split('/').next().unwrap_or(rest);
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether the request's session cookie authenticates. Same-site pages on
+/// other ports still send this cookie, so an `Origin` that differs from the
+/// request host is rejected (upstream `authorizedSessionCookie`).
+pub fn session_cookie_authorized(cookie_header: Option<&str>, host: Option<&str>, origin: Option<&str>, password: &str) -> bool {
+    let Some(token) = session_cookie_token(cookie_header, host) else {
+        return false;
+    };
+    if let (Some(origin), Some(host)) = (origin, host) {
+        if origin_host(origin) != Some(host) {
+            return false;
+        }
+    }
+    verify_session(token, password)
 }
 
 /// One pairing code and its redemption state.
@@ -297,8 +421,8 @@ mod tests {
         );
     }
 
-    fn is_six_digits(code: &str) -> bool {
-        code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+    fn is_pairing_code(code: &str) -> bool {
+        code.len() == 22 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }
 
     #[test]
@@ -308,7 +432,7 @@ mod tests {
         assert_eq!(value.as_object().unwrap().len(), 2);
         assert_eq!(value["expires_in"], json!(PAIRING_EXPIRES_IN));
         let code = value["code"].as_str().unwrap();
-        assert!(is_six_digits(code), "code {code:?} is not 6 digits");
+        assert!(is_pairing_code(code), "code {code:?} is not base64url(16 bytes)");
 
         {
             let inner = lock(&store.inner);
@@ -376,7 +500,7 @@ mod tests {
         insert(&store, "redeemed-live", T0, T0 + PAIRING_TTL_MS, true);
 
         let created = store.create_at(T0);
-        assert!(is_six_digits(created["code"].as_str().unwrap()));
+        assert!(is_pairing_code(created["code"].as_str().unwrap()));
 
         let inner = lock(&store.inner);
         assert!(!inner.contains_key("expired-old"));
@@ -399,7 +523,7 @@ mod tests {
         let store = PairingStore::new();
         let value = store.create();
         let code = value["code"].as_str().unwrap().to_owned();
-        assert!(is_six_digits(&code));
+        assert!(is_pairing_code(&code));
         assert!(store.is_valid(&code));
 
         let session = store.redeem(&code).unwrap();
@@ -871,5 +995,51 @@ mod pair_policy_tests {
         );
         assert_eq!(REMOTE_ACCESS_DENIED_STATUS, 403);
         assert_eq!(PAIR_POLICY_RESOURCE, "*");
+    }
+
+    #[test]
+    fn session_token_matches_upstream_issue_session() {
+        // Constant from upstream `ServerAuth.issueSession` (Node crypto) with
+        // password "secret" and now=1_700_000_000_000.
+        let token = issue_session("secret", 1_700_000_000_000);
+        assert_eq!(token, "1734560000.42tuv47MVJQOmaTt47F5r9ARnpsGGCyWjVJe1ngW5js");
+        assert!(verify_session(&token, "secret"));
+        assert!(!verify_session(&token, "other"));
+        assert!(!verify_session("1734560000.deadbeef", "secret"));
+        assert!(!verify_session("not-a-token", "secret"));
+        assert!(!verify_session("1.2.3", "secret"));
+        assert!(!verify_session(".abc", "secret"));
+        assert!(!verify_session("abc.def", "secret"));
+    }
+
+    #[test]
+    fn session_cookie_name_and_lookup() {
+        assert_eq!(session_cookie_name(Some("127.0.0.1:4096")), "opencode_session_4096");
+        assert_eq!(session_cookie_name(Some("[::1]:1455")), "opencode_session_1455");
+        assert_eq!(session_cookie_name(Some("localhost")), "opencode_session");
+        assert_eq!(session_cookie_name(None), "opencode_session");
+        let header = "a=1; opencode_session_4096=tok; b=2";
+        assert_eq!(session_cookie_token(Some(header), Some("127.0.0.1:4096")), Some("tok"));
+        assert_eq!(session_cookie_token(Some(header), Some("127.0.0.1:4097")), None);
+    }
+
+    #[test]
+    fn session_cookie_requires_same_origin_and_valid_signature() {
+        let token = issue_session("secret", 1_700_000_000_000);
+        let cookie = format!("opencode_session_4096={token}");
+        assert!(session_cookie_authorized(Some(&cookie), Some("127.0.0.1:4096"), None, "secret"));
+        assert!(session_cookie_authorized(
+            Some(&cookie),
+            Some("127.0.0.1:4096"),
+            Some("http://127.0.0.1:4096"),
+            "secret"
+        ));
+        assert!(!session_cookie_authorized(
+            Some(&cookie),
+            Some("127.0.0.1:4096"),
+            Some("http://127.0.0.1:1"),
+            "secret"
+        ));
+        assert!(!session_cookie_authorized(Some(&cookie), Some("127.0.0.1:4096"), None, "rotated"));
     }
 }

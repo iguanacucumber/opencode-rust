@@ -774,6 +774,7 @@ pub struct GoProvider {
     pub api_key: Option<String>,
     pub base_url: String,
     pub org_id: Option<String>,
+    pub retry: crate::providers::RetryPolicy,
 }
 
 #[allow(dead_code)]
@@ -787,6 +788,7 @@ impl GoProvider {
                 .or_else(|| std::env::var("OPENCODE_GO_API_KEY").ok()),
             base_url: std::env::var("OPENCODE_GO_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into()),
             org_id: std::env::var("OPENCODE_ORG_ID").ok(),
+            retry: crate::providers::RetryPolicy::from_env(),
         }
     }
 
@@ -796,7 +798,16 @@ impl GoProvider {
             api_key,
             base_url: base_url.into(),
             org_id: None,
+            retry: crate::providers::RetryPolicy::from_env(),
         }
+    }
+
+    /// Replace the provider's retry budget (builder form; used by tests to
+    /// keep retries immediate).
+    #[must_use]
+    pub fn with_retry_policy(mut self, retry: crate::providers::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Headers for a chat request: `Authorization` (when a key is
@@ -882,8 +893,7 @@ impl GoProvider {
             anyhow::bail!("OPENCODE_API_KEY not set");
         }
         let url = format!("{}/v1/{segment}", inference_root(&self.base_url));
-        let response = apply_headers(self.client.get(&url), &self.request_headers())
-            .send()
+        let response = crate::providers::with_retry(&self.retry, || apply_headers(self.client.get(&url), &self.request_headers()).send())
             .await
             .with_context(|| format!("opencode-go {operation} request failed"))?;
         let status = response.status();
@@ -908,12 +918,15 @@ impl GoProvider {
         Ok(())
     }
 
-    /// Send `request` and return the response on success; on a
-    /// non-success status, fail with the status and a truncated body.
-    /// Errors never contain the API key.
-    async fn checked_response(request: reqwest::RequestBuilder, operation: &str) -> anyhow::Result<reqwest::Response> {
-        let response = request
-            .send()
+    /// Send a request built by `build` and return the response on success;
+    /// on a non-success status, fail with the status and a truncated body.
+    /// Transient failures (408/429/5xx, transport errors) are retried under
+    /// [`GoProvider::retry`]. Errors never contain the API key.
+    async fn checked_response<F>(&self, mut build: F, operation: &str) -> anyhow::Result<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        let response = crate::providers::with_retry(&self.retry, || build().send())
             .await
             .with_context(|| format!("opencode-go {operation} request failed"))?;
         let status = response.status();
@@ -947,7 +960,9 @@ impl GoProvider {
         let mut headers = self.request_headers();
         push_header(&mut headers, "Content-Type", &format!("multipart/form-data; boundary={boundary}"));
         let url = format!("{}{}", inference_root(&self.base_url), OPENAI_TRANSCRIPTIONS_PATH);
-        let response = Self::checked_response(apply_headers(self.client.post(&url), &headers).body(body), "transcribe").await?;
+        let response = self
+            .checked_response(|| apply_headers(self.client.post(&url), &headers).body(body.clone()), "transcribe")
+            .await?;
         response.json().await.context("opencode-go transcribe response was not valid JSON")
     }
 
@@ -965,7 +980,12 @@ impl GoProvider {
         self.ensure_api_key()?;
         let url = format!("{}{}", inference_root(&self.base_url), OPENAI_EMBEDDINGS_PATH);
         let body = json!({ "model": model, "input": input });
-        let response = Self::checked_response(apply_headers(self.client.post(&url), &self.request_headers()).json(&body), "embed").await?;
+        let response = self
+            .checked_response(
+                || apply_headers(self.client.post(&url), &self.request_headers()).json(&body),
+                "embed",
+            )
+            .await?;
         response.json().await.context("opencode-go embed response was not valid JSON")
     }
 
@@ -983,7 +1003,12 @@ impl GoProvider {
         self.ensure_api_key()?;
         let url = format!("{}{}", inference_root(&self.base_url), OPENAI_SPEECH_PATH);
         let body = json!({ "model": model, "input": input, "voice": voice });
-        let response = Self::checked_response(apply_headers(self.client.post(&url), &self.request_headers()).json(&body), "speech").await?;
+        let response = self
+            .checked_response(
+                || apply_headers(self.client.post(&url), &self.request_headers()).json(&body),
+                "speech",
+            )
+            .await?;
         let bytes = response.bytes().await.context("opencode-go speech response body read failed")?;
         Ok(bytes.to_vec())
     }
@@ -1006,11 +1031,12 @@ impl GoProvider {
         self.ensure_api_key()?;
         let url = format!("{}{}", inference_root(&self.base_url), SYSTEMONE_DECISIONS_PATH);
         let body = build_systemone_body(model, state, questions);
-        let response = Self::checked_response(
-            apply_headers(self.client.post(&url), &self.request_headers()).json(&body),
-            "systemone decisions",
-        )
-        .await?;
+        let response = self
+            .checked_response(
+                || apply_headers(self.client.post(&url), &self.request_headers()).json(&body),
+                "systemone decisions",
+            )
+            .await?;
         response
             .json()
             .await
@@ -1053,11 +1079,12 @@ impl GoProvider {
         }
         let url = voice_live_sessions_url(&self.base_url);
         let body = build_voice_session_body(model, session, sdp);
-        let response = Self::checked_response(
-            apply_headers(self.client.post(&url), &self.request_headers()).json(&body),
-            "voice session",
-        )
-        .await?;
+        let response = self
+            .checked_response(
+                || apply_headers(self.client.post(&url), &self.request_headers()).json(&body),
+                "voice session",
+            )
+            .await?;
         response
             .json()
             .await
@@ -1113,9 +1140,7 @@ impl Provider for GoProvider {
                     )
                 }
             };
-            let response = apply_headers(self.client.post(&url), &headers)
-                .json(&body)
-                .send()
+            let response = crate::providers::with_retry(&self.retry, || apply_headers(self.client.post(&url), &headers).json(&body).send())
                 .await
                 .with_context(|| format!("opencode-go {label} request failed"))?;
             let status = response.status();
@@ -1603,6 +1628,14 @@ mod tests {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    /// Existing single-response tests expect the first failure verbatim.
+    fn no_retry() -> crate::providers::RetryPolicy {
+        crate::providers::RetryPolicy {
+            max_retries: 0,
+            base_delay_ms: 0,
+        }
+    }
 
     fn model_with(settings: Value, headers: BTreeMap<String, String>) -> ModelInfo {
         ModelInfo {
@@ -2196,7 +2229,7 @@ mod tests {
     async fn chat_stream_429_error_includes_truncated_body() {
         let long_body = format!("rate-limited-{}", "x".repeat(2_000));
         let server = spawn_fake_server(429, "Too Many Requests", long_body.clone());
-        let provider = GoProvider::new(Some("test-key-chat-429".into()), server.base_url.clone());
+        let provider = GoProvider::new(Some("test-key-chat-429".into()), server.base_url.clone()).with_retry_policy(no_retry());
         let model = model_with(Value::Null, BTreeMap::new());
         let messages = [ChatMessage::text("user", "hi")];
 
@@ -2974,7 +3007,7 @@ mod tests {
         let long_body = format!("systemone-failed-{}", "x".repeat(2_000));
         let server = spawn_fake_server(500, "Internal Server Error", long_body.clone());
         let secret = "test-key-systemone-error-do-not-leak";
-        let provider = GoProvider::new(Some(secret.to_owned()), server.base_url.clone());
+        let provider = GoProvider::new(Some(secret.to_owned()), server.base_url.clone()).with_retry_policy(no_retry());
         let questions = json!([{ "id": "q1", "question": "Ship it?" }]);
 
         let err = tokio::time::timeout(
@@ -3633,8 +3666,7 @@ impl GoProvider {
         push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
         push_header(&mut headers, "x-org-id", workspace);
         push_header(&mut headers, "Accept", "application/json");
-        let response = apply_headers(self.client.get(&url), &headers)
-            .send()
+        let response = crate::providers::with_retry(&self.retry, || apply_headers(self.client.get(&url), &headers).send())
             .await
             .map_err(|err| usage_limits_unavailable(format!("request failed: {err}")))?;
         let status = response.status();
@@ -3914,7 +3946,10 @@ mod usage_limits_oauth_tests {
     async fn usage_limits_503_is_unavailable_without_leaking_key() {
         let server = spawn_fake_server(503, "Service Unavailable", json!({ "error": "down" }).to_string());
         let secret = "test-key-usage-503-do-not-leak";
-        let provider = GoProvider::new(Some(secret.to_owned()), server.base_url.clone());
+        let provider = GoProvider::new(Some(secret.to_owned()), server.base_url.clone()).with_retry_policy(crate::providers::RetryPolicy {
+            max_retries: 0,
+            base_delay_ms: 0,
+        });
 
         let err = tokio::time::timeout(Duration::from_secs(2), provider.usage_limits("ws_123"))
             .await

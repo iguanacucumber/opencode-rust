@@ -70,14 +70,14 @@ fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
 }
 
 async fn pair_create(State(s): State<AppState>) -> impl IntoResponse {
-    if !pairing::pair_allowed_by_policy(&config::load(&s.directory).raw) {
+    if !pairing::pair_allowed_by_policy(&Value::Array(config::policy_documents(&s.directory))) {
         return (StatusCode::FORBIDDEN, Json(pairing::pair_policy_denied_body())).into_response();
     }
     Json(s.pairing.create()).into_response()
 }
 
 async fn pair_connect(State(s): State<AppState>, Path(code): Path<String>, headers: axum::http::HeaderMap) -> impl IntoResponse {
-    if !pairing::pair_allowed_by_policy(&config::load(&s.directory).raw) {
+    if !pairing::pair_allowed_by_policy(&Value::Array(config::policy_documents(&s.directory))) {
         return (StatusCode::FORBIDDEN, Json(pairing::pair_policy_denied_body())).into_response();
     }
     match s.pairing.redeem(&code) {
@@ -1599,6 +1599,67 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 /// case-insensitive and may be followed by any whitespace run, the
 /// base64 token may omit padding, and a missing colon is not a
 /// credential. Returns `(username, password)`.
+/// `POST|GET /api/pty/{id}/connect` and
+/// `/api/experimental/persistent-pty/{id}/connect` (WS upgrade with ticket).
+fn is_websocket_upgrade(req: &axum::extract::Request) -> bool {
+    req.headers()
+        .get("connection")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade")))
+        && req
+            .headers()
+            .get("upgrade")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
+
+/// Remote peer for upstream `RemoteAccess`: `ConnectInfo` carries the socket
+/// address in production. Tests that spoof `HttpServerRequest.remoteAddress`
+/// forward `x-opencode-test-peer`, trusted only when
+/// `OPENCODE_RUST_TRUST_PEER_HEADER=1` (the harness sets it for that file).
+/// Request host for cookie/origin checks. The harness forwards the original
+/// `Host` in `x-opencode-test-host` because HTTP clients cannot set `Host` on
+/// the real forwarded request; trusted only under the same env as the peer
+/// header (`OPENCODE_RUST_TRUST_PEER_HEADER=1`, C-runner only).
+fn effective_host(req: &axum::extract::Request) -> Option<String> {
+    if std::env::var("OPENCODE_RUST_TRUST_PEER_HEADER").is_ok_and(|v| v == "1") {
+        if let Some(host) = req.headers().get("x-opencode-test-host").and_then(|v| v.to_str().ok()) {
+            return Some(host.to_string());
+        }
+    }
+    req.headers().get("host").and_then(|v| v.to_str().ok()).map(str::to_owned)
+}
+
+fn request_peer_remote(req: &axum::extract::Request) -> bool {
+    // The trusted test header wins over ConnectInfo: the harness spoofs
+    // `remoteAddress` while the real socket is loopback.
+    if std::env::var("OPENCODE_RUST_TRUST_PEER_HEADER").is_ok_and(|v| v == "1") {
+        if let Some(peer) = req.headers().get("x-opencode-test-peer").and_then(|v| v.to_str().ok()) {
+            return peer_is_remote(peer);
+        }
+    }
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|info| peer_is_remote(&info.0.ip().to_string()))
+}
+
+fn peer_is_remote(peer: &str) -> bool {
+    let peer = peer.trim().trim_start_matches('[').split(']').next().unwrap_or(peer);
+    !(peer.starts_with("127.") || peer == "::1" || peer.starts_with("::ffff:127."))
+}
+
+fn is_pty_ws_connect(path: &str) -> bool {
+    let connect = path.ends_with("/connect");
+    if !connect {
+        return false;
+    }
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    matches!(
+        segments.as_slice(),
+        ["api", "pty", _, "connect"] | ["api", "experimental", "persistent-pty", _, "connect"]
+    )
+}
+
 fn decode_basic_credential(value: &str) -> Option<(String, String)> {
     let mut parts = value.splitn(2, |c: char| c.is_whitespace());
     let scheme = parts.next()?;
@@ -1619,7 +1680,10 @@ fn decode_basic_credential(value: &str) -> Option<(String, String)> {
 /// username (upstream `ServerAuth.authorized`) plus either the server
 /// password or a live pairing-store session token as the password.
 fn credential_authorized(username: &str, password: &str, expected_password: &str, pairing: &pairing::PairingStore) -> bool {
-    username == "opencode" && (crate::pairing::tokens_match(password, expected_password) || pairing.validate_token(password))
+    username == "opencode"
+        && (crate::pairing::tokens_match(password, expected_password)
+            || pairing.validate_token(password)
+            || crate::pairing::verify_session(password, expected_password))
 }
 
 /// Normalize a request path the way upstream `request-site.ts`
@@ -1741,19 +1805,79 @@ async fn cors_and_site_middleware(
     next: axum::middleware::Next,
 ) -> impl IntoResponse {
     let extra: Vec<String> = config::cors_origins(&s.directory);
+    let host_header = effective_host(&req);
+    let origin_header = req.headers().get("origin").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let cookie_header = req.headers().get("cookie").and_then(|v| v.to_str().ok()).map(str::to_owned);
+
+    // Upstream `RemoteAccess.layer`: while the managed policy denies
+    // `experimental.server.pair` on `*`, requests from other machines and
+    // from paired devices are refused. Password sign-in and loopback
+    // requests are unaffected: clients on the same machine work normally.
+    let password_ok = s.password.as_ref().is_some_and(|pw| {
+        req.headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(decode_basic_credential)
+            .is_some_and(|(u, p)| u == "opencode" && crate::pairing::tokens_match(&p, pw))
+    });
+    let credential_token = req
+        .uri()
+        .query()
+        .map(parse_raw_query)
+        .and_then(|pairs| query_one(&pairs, "auth_token"))
+        .filter(|v| !v.is_empty())
+        .and_then(|token| b64_decode(token.trim()))
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .and_then(|decoded| decoded.split_once(':').map(|(_, p)| p.to_string()))
+        .or_else(|| {
+            req.headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(decode_basic_credential)
+                .map(|(_, p)| p)
+        });
+    let paired_session = !password_ok
+        && s.password.as_ref().is_some_and(|pw| {
+            credential_token
+                .as_deref()
+                .is_some_and(|token| crate::pairing::verify_session(token, pw))
+                || crate::pairing::session_cookie_authorized(cookie_header.as_deref(), host_header.as_deref(), origin_header.as_deref(), pw)
+        });
+    if (request_peer_remote(&req) || paired_session)
+        && crate::routes_misc::policy_match_effect(&s.directory, "experimental.server.pair", "*").as_deref() == Some("deny")
+    {
+        return (StatusCode::FORBIDDEN, Json(pairing::pair_policy_denied_body())).into_response();
+    }
+
     // Basic auth (upstream ServerAuth): when a server password is configured,
-    // /api/* requires Authorization: Basic opencode:<password> (session
-    // tokens issued by pairing are also accepted upstream; not minted here).
+    // /api/* requires Authorization: Basic opencode:<password> (pairing
+    // session tokens and browser session cookies are accepted too).
     if let Some(pw) = &s.password {
         let path_now = req.uri().path();
         let is_preflight_now = req.method() == axum::http::Method::OPTIONS && req.headers().contains_key("access-control-request-method");
-        let ticket_exempt = (path_now.contains("/pty/") && path_now.ends_with("/connect")
-            || path_now.contains("client-mcp")
-            || path_now.contains("/machine/file/"))
+        // Ticket-bearing upgrade/attach/read routes authenticate with their
+        // own single-use ticket instead of Basic. Keep this an EXACT route
+        // list: substring matching previously exempted the ticket-MINT
+        // endpoints too, allowing unauthenticated minting (r19 auth audit G1).
+        let ticket_exempt_route = is_pty_ws_connect(path_now)
+            || path_now == "/api/experimental/client-mcp"
+            || path_now == "/api/experimental/machine/file/read"
+            || path_now == "/api/experimental/machine/file/list";
+        let ticket_exempt = (ticket_exempt_route
             && req
                 .uri()
                 .query()
-                .is_some_and(|q| parse_raw_query(q).iter().any(|(k, v)| k == "ticket" && !v.is_empty()));
+                .is_some_and(|q| parse_raw_query(q).iter().any(|(k, v)| k == "ticket" && !v.is_empty())))
+            // Browser stream tunnel upgrades carry a short-lived attachment
+            // ticket instead of credentials.
+            || (path_now == "/api/experimental/browser/tunnel"
+                && req
+                    .headers()
+                    .get("x-opencode-browser-ticket")
+                    .is_some_and(|v| !v.is_empty()))
+            // A machine link proves a paired key or join secret in its own
+            // WebSocket handshake; only the upgrade skips Basic.
+            || (path_now == "/api/experimental/machine/link" && is_websocket_upgrade(&req));
         if (path_now == "/api" || path_now.starts_with("/api/")) && !path_now.starts_with("/auth/") && !is_preflight_now && !ticket_exempt {
             // Upstream credential source: an `auth_token` query value
             // (itself the base64 credential) wins over the Basic header.
@@ -1774,7 +1898,12 @@ async fn cors_and_site_middleware(
                     .and_then(|v| v.to_str().ok())
                     .and_then(decode_basic_credential)
                     .is_some_and(|(u, p)| credential_authorized(&u, &p, pw, &s.pairing)),
-            };
+            } || crate::pairing::session_cookie_authorized(
+                cookie_header.as_deref(),
+                host_header.as_deref(),
+                origin_header.as_deref(),
+                pw,
+            );
             if !authorized {
                 let mut resp = (
                     StatusCode::UNAUTHORIZED,
@@ -1960,7 +2089,7 @@ async fn main() -> anyhow::Result<()> {
             })
             .unwrap_or(false);
         if denied_all {
-            registry.infos.retain(|p| false);
+            registry.infos.retain(|_| false);
             if let Ok(mut g) = registry.models.write() {
                 g.retain(|_| false);
             }
@@ -1983,7 +2112,9 @@ async fn main() -> anyhow::Result<()> {
         pty_tickets: Arc::new(pty_ws::TicketStore::default()),
         pty_persistent: Arc::new(pty_ws::PersistentPtyHub::default()),
         space_store: Arc::new(space::SpaceStore::new()),
-        password: std::env::var("OPENCODE_RUST_PASSWORD").ok().filter(|v| !v.is_empty()),
+        password: ["OPENCODE_RUST_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"]
+            .iter()
+            .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty())),
         pairing: Arc::new(pairing::PairingStore::default()),
         service_status: service_status::SharedServiceStatus::new(),
     };
@@ -2057,12 +2188,24 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
     tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());
     service_status.ready();
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peer_remote_loopback_matrix() {
+        assert!(!peer_is_remote("127.0.0.1"));
+        assert!(!peer_is_remote("127.1.2.3:9999"));
+        assert!(!peer_is_remote("::1"));
+        assert!(!peer_is_remote("[::1]:4096"));
+        assert!(!peer_is_remote("::ffff:127.0.0.1"));
+        assert!(peer_is_remote("192.168.1.20"));
+        assert!(peer_is_remote("10.0.0.1:1234"));
+        assert!(peer_is_remote("2001:db8::1"));
+    }
+
     use super::*;
     use axum::http::{HeaderMap, HeaderValue, Method};
 
