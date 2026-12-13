@@ -204,8 +204,14 @@ stores (see Limitations).
   (`ocjoin_` payloads, URL-only reach); the HTTP machine routes use a separate
   static `MACHINES` subset, so there are still two stores and two join shapes.
   Machine workspaces are registered from config; tunnel/link WebSockets
-  speak Noise XX + Frames (r32) with persisted home identity (r32-7).
-  There is no Iroh endpoint/dial and no machine driver.
+  speak Noise XX + Frames/Link (r32) with persisted home identity (r32-7).
+  Split: Noise/Link over the WebSocket carrier has landed (above); absent
+  is the Iroh endpoint/dial and a machine driver over Iroh — no `iroh`
+  dependency or endpoint exists. The r41 `machine-link` probe
+  (`docs/r41-machine-link.md`) is bun-shim-only evidence (ungated
+  10 pass / 15 fail via the routes-shim bridge), not a runner exit: the
+  file remains NOT-RUN in `scripts/official-full.sh` ROWS, and Rust-side
+  worker spawn/files over the link remain missing (r41 Blockers §1).
 - **Artifact.** Artifacts are gated by `experimental.artifacts`, persisted per
   directory as `meta.json` + `files/<relpath>` snapshots, with a process-local
   id→directory index and the spec error shapes. The `local` provider is the
@@ -220,10 +226,10 @@ stores (see Limitations).
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **342/342 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **342 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 10 `#[ignore]` anchors; CI pass-rate block recomputes next run |
-| Upstream A | **57/57 pass, 0 fail** | re-verified result JSON for 22 files (`automation`, `config`, `heap-dump`, `session-*`, …) |
+| Rust ported official suites | **342/342 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **342 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 10 `#[ignore]` anchors (5 events + 2 experimental + 3 mcp); recomputed at HEAD `a29c5a5` by anchored grep (352 `#[test]`/`#[tokio::test]` attrs − 10 ignores = 342), matching CI run 49136948079 on `a8a8651` (success) and the bot block at `0f12f86` (342/342) |
+| Upstream A | **57/57 pass, 0 fail** | 22 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot) and `browser-tunnel` 2 gated (r42); arithmetic vs the r36 ledger: 51/51 (20 files) + `process` 4 + `browser-tunnel` 2 = 57/57 (22 files) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
-| Upstream C-partial | **34/34 pass, 0 fail** | 12 files: `artifact` 1, `codemode-api` 1, `job` 1, `provider` 1, `remote-access` 3, `machine-workspace-routes` 2, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 28 cases, not 28 C files |
+| Upstream C-partial | **36/36 pass, 0 fail** | 15 files (upstream-c `FILES=` list, grep-counted): `artifact` 1, `client-mcp` 6, `codemode-api` 1, `job` 1, `machine-workspace-routes` 2, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 = 36 (per-file passes sum to 36 in the cached `upstream-c.json`, verified this round) |
 | Live provider smokes | **PASS** | Go: `opencode-go/deepseek-v4.1-flash` → `smoke-ok` persisted (the first candidate `glm-5.2` was rejected as not included in the account's Go plan). OpenRouter: `openrouter/meta/muse-ember-1.1:free` → `smoke-ok` persisted. Both manual and key-gated. |
 | Release bench, startup/latency | **~57 ms** spawn→first `/api/info` (57.3 ms, round-19) | 2026-12-13, `docs/PERF.md` Round 19-6, release binary 10,026,488 B; `/api/model` 0.77 ms avg, `/api/info` 0.56 ms avg (n=100); startup predates the streaming parse and may change slightly — not re-benched, no new figure claimed |
 | Release steady idle RSS, post-catalog-refresh | **21,940 KiB release** post Arc interning | 2026-12-13, `docs/PERF.md` Round 20 Arc interning: 415 models, flat ready→+10 s; streaming-parse step was 32.7 MiB release / 44.4 MiB debug (`Round 19 catalog memory fix`, flat over 24 s) — superseded; pre-fix ~108–109 MiB historical |
@@ -278,9 +284,13 @@ What these numbers do **not** mean:
    `routes_misc::rpc_call`, the 30 s single-use ticket gateway
    (`BrowserTicketStore`), attachment registry and StreamMux egress in
    `src/tunnel_ws.rs` (r34–r37, `00d09f0`/`075696e`/`b1e3d27`). Upstream
-   `browser-tunnel` remains NOT-RUN because its SUT is the JS
-   `opencode.browser` plugin attach (`docs/r36-final-assessment.md` §1
-   row 2; `docs/r23-browser-tunnel.md` for the original protocol map).
+   `browser-tunnel` exited NOT-RUN in r42 (upstream-a gated 2/2 via the
+   ServerProcess shim + this Rust RPC/gateway surface,
+   `scripts/official-full.sh` ROWS, commit `a8a8651`) — that supersedes
+   the r36 §1 row-2 runner status only: the gated pass is shim+RPC
+   evidence, and general JS plugin execution in the Rust binary remains
+   absent as above (`docs/r23-browser-tunnel.md` for the original
+   protocol map, `docs/r41-browser-tunnel.md` for the pre-fix probe).
 2. **workerd deferred.** There is no `src/workerd.rs`, Durable-Object storage
    or replacement service graph. A password-gated `/api/info` can satisfy the
    first profile assertion, but there is no workerd runtime behind it; the
@@ -296,17 +306,22 @@ What these numbers do **not** mean:
    `MachineStore` is invite/ticket bookkeeping only, so
    `machine-iroh.test.ts` does not go green — do not claim machine-Iroh
    parity (`docs/r36-final-assessment.md` §1 row 8, §4.3).
-4. **22 upstream files are NOT-RUN** (47 unique runnable of 69 files in
-   `scripts/official-full.sh`; per-file classes in
-   `docs/r36-final-assessment.md` §1). They need in-process TS/`createRoutes`
+4. **20 upstream files are NOT-RUN** (49 unique runnable of 69 files in
+   `scripts/official-full.sh` computed table at HEAD `a29c5a5`:
+   `--check` OK, 69 embedded = 69 on disk; runner mentions
+   A 22 / B 13 / C 15 / NOT-RUN 20 = 70 because `model` is in both
+   A and B). Per-file classes in `docs/r36-final-assessment.md` §1,
+   whose 22/47 ledger predates two exits: `process` joined upstream-a
+   gated in r41 and `browser-tunnel` in r42 (22 − 2 = 20). They need in-process TS/`createRoutes`
    graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh,
    native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host.
    `scripts/official-full.sh` lists the per-file reason; this is separate from
    the 10 pending ported Rust tests.
-5. **10 structural pending ported tests.** Breakdown (anchored `#[ignore]`
-   grep at HEAD `b1e3d27`, static count — 348 `#[test]`/`#[tokio::test]`
-   attrs − 10 pending = 342 active; recompute on next CI/r38 run if tests
-   land): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
+5. **10 structural pending ported tests.** Breakdown (anchored
+   `^\s*#\[ignore\b` grep at HEAD `a29c5a5`, recomputed this round —
+   352 `#[test]`/`#[tokio::test]` attrs in `tests/official_*.rs`
+   − 10 pending = 342 active, matching CI run 49136948079 on
+   `a8a8651` and the bot block at `0f12f86`): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
    TS-internal injections, 1 live-xAI voice entitlement), 2 in
    `tests/official_experimental.rs` (Iroh, workerd machine link;
    space-store wire leg active, LayerNode remainder documented there),
@@ -342,14 +357,20 @@ What these numbers do **not** mean:
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 342-test figure (HEAD `b1e3d27` static count;
-   pending recompute next CI/r38) is hermetic and excludes these.
+   `docs/r17-video.md`). The 342-test figure (352 attrs − 10 anchored
+   ignores at HEAD `a29c5a5`; CI run 49136948079 on `a8a8651` success,
+   bot block at `0f12f86` 342/342) is hermetic and excludes these.
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
    cache, `ps` instantaneous RSS; no peak/leak measurement. Current
    post-refresh steady idle is 21,940 KiB release (Arc interning, 415
    models, 2026-12-13, `docs/PERF.md` Round 20 Arc interning); startup
    ~57 ms is the round-19 bench (Round 19-6) and may change slightly with
-   the streaming parse (not re-benched). Historical pre-refresh
+   the streaming parse (not re-benched). Post-r36 perf fix: shim
+   global-dir resolution is now cached (`SHIM_GLOBAL_CACHE` in
+   `src/config.rs`, applied 2026-12-13 17:06 UTC — see the fix section
+   at the end of `docs/PERF.md`), removing the per-request `/tmp` walk
+   that inflated that probe's `/api/info` latency on a dirty `/tmp`;
+   quote post-fix bench figures only from `docs/PERF.md`. Historical pre-refresh
    (22.6 / 26.2 MiB), streaming-parse (32.7 MiB release / 44.4 MiB debug),
    and pre-fix (~108 MiB) figures are not
    current and not comparable to the loaded TS baseline.
@@ -365,14 +386,26 @@ What these numbers do **not** mean:
   `src/routes_misc.rs`, and `src/providers/config_provider.rs`/`go.rs`.
 - Route count from `docs/route-coverage.md` (212 registered / 0 missing; 176
   `.route` registrations, 231 method bindings, 18 extra routes).
-- Pending count re-checked at HEAD with the anchored attribute grep:
-  10 = 5 events + 2 experimental + 3 mcp (348 `#[test]`/`#[tokio::test]`
-  attrs in `tests/official_*.rs` minus 10 anchored `#[ignore]`s). The
-  three round-19 auth regressions are active, so the ported suite is
-  342 active / 0 fail.
-- A/B/C sums from the cached result JSONs: A 57/57 across 22 files, B 42/42
-  across 13 files, C 36/36 across 15 files. Harness provenance and limits as in
-  `docs/UPSTREAM-TESTS.md` "Round 19 re-verification".
+- Pending count re-checked at HEAD `a29c5a5` with the anchored grep
+  (`^\s*#\[ignore\b` over `tests/official_*.rs`, plus a
+  `#[test]`/`#[tokio::test]` attr count): 10 = 5 events + 2 experimental
+  + 3 mcp (352 attrs − 10 anchored ignores = 342 active). The three
+  round-19 auth regressions are active, so the ported suite is
+  342 active / 0 fail — corroborated by CI run 49136948079 on
+  `a8a8651` (success, `gh run view` verified this round) and the bot
+  block at `0f12f86` (342/342).
+- A/B/C sums are recorded ledgers, not re-run this round: A 57/57
+  across 22 files, B 42/42 across 13 files, C 36/36 across 15 files.
+  File counts grep-verified against the `FILES=` lists in
+  `scripts/upstream-{a,b,c}.sh` (22/13/15) and `scripts/official-full.sh`
+  runner mentions (22/13/15/20; 69 files, 49 runnable-unique, 20
+  NOT-RUN, `model` double-counted in A+B mentions); C per-file passes
+  sum to 36 in the cached `upstream-c.json` (verified this round);
+  A 57 = r36 ledger 51 (20 files) + `process` 4 (r41) +
+  `browser-tunnel` 2 (r42, commit `a8a8651` records "A now 57/57,
+  22 files; NOT-RUN 20"). Harness provenance and limits as in
+  `docs/UPSTREAM-TESTS.md` "Round 19 re-verification" and its Round 42
+  current-state summary.
 - Live smoke lines re-read from the recorded smoke outputs (Go:
   `deepseek-v4.1-flash` → `smoke-ok`; OpenRouter:
   `meta/muse-ember-1.1:free` → `smoke-ok`).
@@ -387,6 +420,14 @@ What these numbers do **not** mean:
   capability buckets at that time; superseded by the anchored HEAD count
   above, 10), `docs/r17-iroh.md` (defer Iroh, carrier first),
   `docs/r18-createroutes.md` (dated r18 audit: 30 NOT-RUN C files at that
-  time and createRoutes ceiling; 27 NOT-RUN at HEAD per
-  `scripts/official-full.sh`).
-  No code was edited and no Rust/upstream suite was re-run for this section.
+  time and createRoutes ceiling; current HEAD `a29c5a5`:
+  **20 NOT-RUN / 49 runnable-unique** per the `scripts/official-full.sh`
+  computed table — this supersedes the stale "27 NOT-RUN (42 runnable)"
+  prose flagged in `docs/r36-final-assessment.md` §5, and r36's own
+  22/47 ledger predates the r41 `process` and r42 `browser-tunnel`
+  exits above).
+  Method for this refresh: `scripts/official-full.sh --check` (69
+  embedded = 69 on disk) + its computed counts, anchored-ignore and
+  test-attr greps over `tests/official_*.rs`, and `FILES=` grep counts
+  in `scripts/upstream-{a,b,c}.sh`. No code was edited and no
+  Rust/upstream suite was re-run for this section.

@@ -745,3 +745,18 @@ matching `Access-Control-Allow-Origin`; removing the dir restored
 unit tests (cache-hit predicate + uncached scan), `config::` 70,
 `official_config` 18, upstream runners `config` 9/9 + `env-secret`
 1/1 (upstream-a), `flag` 5/5 (upstream-b) — all green.
+
+## Round 42 addendum — 2026-12-13 17:35 UTC (release, sha `fa9b964b…`)
+
+Post-r42 tree (link binding/keepalive/worker-files, VT checkpoints,
+defect code mapping): `scripts/bench-release.sh` (BENCH_PORT=15451,
+dirty `/tmp`, `TMPDIR` unset): startup 62.863 ms, pre-refresh idle RSS
+17,080 KiB, `/api/model` 0.341 ms avg (p95 0.437, n=100), `/api/info`
+**0.126 ms avg** (p95 0.165, n=100) — shim-cache fix holds.
+Binary 12,590,152 B (sha256 `fa9b964b09774390ac09b897c16fc60470106caf3f39c81aa351530ac0818264`).
+Delta vs 11,723,512 B pre-r42 includes all r42 features; the
+alacritty_terminal VT emulator alone measured +152,128 B isolated
+(docs/r42-vt-checkpoint.md §4). Upstream matrix re-run on the settled
+pre-r42 tree: A 57/57 · B 42/42 · C 36/36 (docs/r42-matrix.md);
+spot re-runs post-r42 (persistent-pty, browser-tunnel, config,
+env-secret, flag, space) all PASS.
