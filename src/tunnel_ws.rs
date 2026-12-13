@@ -25,17 +25,25 @@
 //!   `core/src/experimental/browser-tunnel.ts:80-133`: 32-byte
 //!   base64url tickets, 30s TTL (`DEFAULT_TTL`, `:14`), full-match-
 //!   or-keep binding check, delete-on-success). Minting is
-//!   `pub(crate)` only ([`mint_browser_ticket`]) — without the
-//!   browser plugin host there is no RPC caller and no HTTP mint
-//!   route (upstream has none either), so black-box callers still
-//!   only ever see refusals (`401` no ticket/no credentials, `403`
-//!   handler-side / consume-miss, mirroring
+//!   `pub(crate)` only ([`mint_browser_ticket`] for direct tickets,
+//!   [`register_attachment`] for parked attachments) — without the
+//!   browser plugin host there is still no RPC caller and no HTTP
+//!   mint route (upstream has none either), so black-box callers
+//!   still only ever see refusals (`401` no ticket/no credentials,
+//!   `403` handler-side / consume-miss, mirroring
 //!   `handlers/experimental/browser-tunnel.ts:166-193`). A consumed
-//!   ticket hands the socket to [`StreamMuxEchoSession`]: a
-//!   `StreamWire` mux over [`crate::tunnel_mux::Demux`] whose local
-//!   stream target is an echo loopback (OPEN→OPENED, DATA echoed
-//!   under window/credit accounting) standing in for upstream's
-//!   egress-policy TCP connect, which is not wired yet. The older
+//!   ticket whose binding matches a registered attachment
+//!   ([`BrowserAttachmentRegistry`], parked by session+connection)
+//!   hands the socket to the egress mux
+//!   ([`browser_tunnel_ws_egress`]): OPEN connects real TCP under
+//!   the egress policy below and bridges DATA/FIN. A consumed
+//!   ticket with no registration keeps the
+//!   [`StreamMuxEchoSession`] test seam (OPEN→OPENED, DATA echoed
+//!   under window/credit accounting over
+//!   [`crate::tunnel_mux::Demux`]) — upstream never upgrades
+//!   without an attachment, but in-crate direct mints are the only
+//!   ticket source today, so echo stays documented behaviour for
+//!   that seam rather than a black-box path. The older
 //!   caller-shaped [`ticket_gate`] / [`browser_tunnel_ws_gated`] /
 //!   [`machine_link_ws_gated`] helpers (post-upgrade `4403` close
 //!   on a present-but-invalid ticket) remain for the machine-link
@@ -46,8 +54,13 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
 
 /// Close code for a present-but-invalid tunnel/link ticket (`4403`,
 /// private-use range; the task-specified stub code — upstream's exact
@@ -420,6 +433,748 @@ pub(crate) fn browser_ticket_store() -> Arc<BrowserTicketStore> {
 #[must_use]
 pub(crate) fn mint_browser_ticket(binding: BrowserTicketBinding) -> Option<String> {
     browser_ticket_store().mint(binding)
+}
+
+/// Stream capability advertised in the `attached` control when the
+/// stream tunnel is enabled (`tunnel-host.ts:8`
+/// `STREAM_CAPABILITY = "tunnel.ws.v1"`).
+#[allow(dead_code)]
+pub(crate) const STREAM_CAPABILITY: &str = "tunnel.ws.v1";
+/// Browser tunnel upgrade path (`tunnel-host.ts:9`
+/// `BROWSER_TUNNEL_PATH`).
+#[allow(dead_code)]
+#[allow(dead_code)] // ticket-response shape for the future RPC caller
+pub(crate) const BROWSER_TUNNEL_PATH: &str = "/api/experimental/browser/tunnel";
+/// WebSocket close code when an attachment closes normally
+/// (`tunnel-host.ts:10` `CLOSE_ATTACHMENT_CLOSED = 4001`).
+pub(crate) const CLOSE_ATTACHMENT_CLOSED: u16 = 4001;
+/// WebSocket close code when an attachment is replaced by a newer
+/// registration for the same session (`tunnel-host.ts:11`
+/// `CLOSE_ATTACHMENT_REPLACED = 4002`; reason `"replaced"`,
+/// `connection.ts:168-173`).
+#[allow(dead_code)] // used on the register path (future RPC caller in bin)
+pub(crate) const CLOSE_ATTACHMENT_REPLACED: u16 = 4002;
+/// Bus event type for browser RPC control events (upstream
+/// `rpc.ts:188-193`: `` `rpc.${definition.id}.${name}` `` with
+/// definition id `experimental.browser`, event `control`,
+/// `plugin-browser/src/rpc.ts:750,780`). The `Control` union
+/// (`rpc.ts:733-748`) has exactly `attached` / `command` /
+/// `cancel` — there is no `detached` control type upstream.
+pub(crate) const BROWSER_CONTROL_EVENT_TYPE: &str = "rpc.experimental.browser.control";
+
+/// Data payload for the `attached` browser control event
+/// (`rpc.ts:734-739`): `{type:"attached", connectionID, version:4}`
+/// plus `capabilities:["tunnel.ws.v1"]` iff the stream tunnel is
+/// enabled for this attachment (`connection.ts:183-190` injects
+/// the capability only for a live stream-enabled attachment).
+/// Published by the `routes_misc` handler wrapper (the registry
+/// itself stays transport-local and bus-free); upstream emits it
+/// from the plugin `attach` RPC once permissions sync
+/// (`machine.ts:306`), which is the remaining RPC caller.
+#[must_use]
+pub(crate) fn browser_control_attached_data(connection_id: &str, stream_enabled: bool) -> Value {
+    if stream_enabled {
+        json!({
+            "type": "attached",
+            "connectionID": connection_id,
+            "version": 4,
+            "capabilities": [STREAM_CAPABILITY],
+        })
+    } else {
+        json!({
+            "type": "attached",
+            "connectionID": connection_id,
+            "version": 4,
+        })
+    }
+}
+
+/// One pending mux-close instruction for a live
+/// [`BrowserAttachment`]: close the mux session identified by
+/// `token` with this WebSocket code/reason (upstream mux
+/// `close(code, reason)`, `stream-mux.ts:687-703`: best-effort
+/// GOAWAY(ATTACHMENT_CLOSED) then WS close with `code`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MuxCloseSignal {
+    pub(crate) token: u64,
+    pub(crate) code: u16,
+    pub(crate) reason: String,
+}
+
+/// A parked browser attachment: the transport-local owner for one
+/// `(sessionID, connectionID)` pair. Mirrors the ownership half of
+/// upstream's plugin `Attachment` (`connection.ts:20-33`): the
+/// binding (incl. generation/attempt), the live server mux
+/// (`stream`, `:30`), and disposal. Parking is by
+/// session+connection key; a new registration for the same pair
+/// replaces this one (see [`BrowserAttachmentRegistry::register`]).
+pub(crate) struct BrowserAttachment {
+    binding: BrowserTicketBinding,
+    close_tx: watch::Sender<Option<MuxCloseSignal>>,
+    current_mux: Mutex<Option<u64>>,
+    next_mux_token: AtomicU64,
+    attached_emitted: AtomicBool,
+    registry: Mutex<Option<Weak<BrowserAttachmentRegistry>>>,
+}
+
+impl std::fmt::Debug for BrowserAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserAttachment")
+            .field("binding", &self.binding)
+            .field("current_mux", &self.current_mux.lock().unwrap_or_else(|e| e.into_inner()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl BrowserAttachment {
+    #[allow(dead_code)] // constructed by the registry register path
+    fn new(binding: BrowserTicketBinding) -> Self {
+        let (close_tx, _) = watch::channel(None);
+        Self {
+            binding,
+            close_tx,
+            current_mux: Mutex::new(None),
+            next_mux_token: AtomicU64::new(0),
+            attached_emitted: AtomicBool::new(false),
+            registry: Mutex::new(None),
+        }
+    }
+
+    /// The binding this attachment was registered (and its tickets
+    /// minted) for.
+    #[must_use]
+    pub(crate) fn binding(&self) -> &BrowserTicketBinding {
+        &self.binding
+    }
+
+    #[allow(dead_code)] // register path
+    fn set_registry(&self, registry: &Arc<BrowserAttachmentRegistry>) {
+        *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(registry));
+    }
+
+    /// Claim the live-mux slot for a newly upgraded socket and
+    /// return its token plus the close-signal receiver. A previous
+    /// live mux for this attachment is superseded: signalled to
+    /// close `4001 "superseded"` (upstream `onUpgrade` previous-mux
+    /// close, `connection.ts:379-383`).
+    pub(crate) fn attach_mux(&self) -> (u64, watch::Receiver<Option<MuxCloseSignal>>) {
+        let receiver = self.close_tx.subscribe();
+        let token = self.next_mux_token.fetch_add(1, Ordering::SeqCst) + 1;
+        let prior = {
+            let mut guard = self.current_mux.lock().unwrap_or_else(|e| e.into_inner());
+            let prior = *guard;
+            *guard = Some(token);
+            prior
+        };
+        if prior.is_some_and(|prior| prior != token) {
+            self.signal_close(prior.unwrap(), CLOSE_ATTACHMENT_CLOSED, "superseded");
+        }
+        (token, receiver)
+    }
+
+    /// Token of the live mux session, if any.
+    #[allow(dead_code)] // register/unregister paths
+    #[must_use]
+    pub(crate) fn current_mux_token(&self) -> Option<u64> {
+        *self.current_mux.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Clear the live-mux slot if it still holds `token`; returns
+    /// whether it did.
+    pub(crate) fn detach_mux(&self, token: u64) -> bool {
+        let mut guard = self.current_mux.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(token) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ask the mux session `token` to close with `code`/`reason`.
+    /// Level-triggered (`watch`), so a signal sent just before the
+    /// loop starts selecting is not lost.
+    pub(crate) fn signal_close(&self, token: u64, code: u16, reason: &str) {
+        let _ = self.close_tx.send(Some(MuxCloseSignal {
+            token,
+            code,
+            reason: reason.to_owned(),
+        }));
+    }
+
+    /// Whether the `attached` control for this attachment has been
+    /// emitted yet; first caller wins (exactly-once per
+    /// registration, so a re-upgraded socket does not re-emit).
+    pub(crate) fn take_attached_emission(&self) -> bool {
+        !self.attached_emitted.swap(true, Ordering::SeqCst)
+    }
+
+    /// A mux session ended. Natural ends (peer disconnect, GOAWAY,
+    /// protocol failure) unregister the attachment — revoke its
+    /// tickets and drop the registry entry — mirroring upstream
+    /// mux-closed → `attach.closed` dispatch
+    /// (`connection.ts:384-400`). Signal-driven ends (replaced /
+    /// superseded / closed) only clear the mux slot: the registry
+    /// already replaced or is replacing this entry. Delegates to
+    /// the owning registry when it is still alive.
+    pub(crate) fn mux_detached(self: &Arc<Self>, token: u64, natural: bool) {
+        let owner = self
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        match owner {
+            Some(registry) => registry.mux_detached(self, token, natural),
+            None => {
+                self.detach_mux(token);
+            }
+        }
+    }
+}
+
+fn browser_registry_key(session_id: &str, connection_id: &str) -> String {
+    format!("{session_id}\0{connection_id}")
+}
+
+/// Registry of parked browser attachments keyed by
+/// `(sessionID, connectionID)`, paired with the ticket store its
+/// registrations mint into. Transport-local by design: it holds no
+/// event bus (the `routes_misc` wrapper publishes control events),
+/// no sessions, and no RPC state — the plugin-RPC `attach` caller
+/// (remaining work) will park here.
+pub(crate) struct BrowserAttachmentRegistry {
+    store: Arc<BrowserTicketStore>,
+    inner: Mutex<HashMap<String, Arc<BrowserAttachment>>>,
+}
+
+impl BrowserAttachmentRegistry {
+    /// A registry minting into `store`.
+    #[must_use]
+    pub(crate) fn new(store: Arc<BrowserTicketStore>) -> Self {
+        Self {
+            store,
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The ticket store registrations mint into (and replacement /
+    /// unregister revoke from).
+    #[allow(dead_code)] // register path / tests
+    #[must_use]
+    pub(crate) fn ticket_store(&self) -> &Arc<BrowserTicketStore> {
+        &self.store
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<BrowserAttachment>>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Park an attachment for `binding` and mint its first ticket
+    /// into the store; returns the ticket (`None` when the binding
+    /// lacks session/connection keys or the store is at its
+    /// pending cap — the attachment stays parked either way, as
+    /// upstream parks before ticket issue, `connection.ts:293-311`).
+    ///
+    /// Replacement: registering the same session+connection
+    /// revokes the prior attachment's outstanding tickets
+    /// (upstream `revokeAttachment`, `core/...:124-133`, called by
+    /// `connection.ts:163-167` on close-attachment) and closes its
+    /// live mux with `4002 "replaced"`
+    /// (`connection.ts:168-173`, `stream-mux.ts:687-703`). Revoke
+    /// runs before the new mint so a same-generation
+    /// re-registration cannot revoke its own fresh ticket.
+    #[allow(dead_code)] // called via register_attachment (future RPC caller in bin)
+    pub(crate) fn register(self: &Arc<Self>, binding: BrowserTicketBinding) -> Option<String> {
+        let (Some(session_id), Some(connection_id)) = (binding.session_id.clone(), binding.connection_id.clone()) else {
+            return None;
+        };
+        let attachment = Arc::new(BrowserAttachment::new(binding.clone()));
+        attachment.set_registry(self);
+        let prior = {
+            let mut guard = self.lock();
+            guard.insert(browser_registry_key(&session_id, &connection_id), Arc::clone(&attachment))
+        };
+        if let Some(prior) = prior {
+            if let (Some(session), Some(connection)) = (prior.binding.session_id.as_deref(), prior.binding.connection_id.as_deref()) {
+                self.store.revoke_attachment(session, connection, prior.binding.generation);
+            }
+            if let Some(token) = prior.current_mux_token() {
+                prior.signal_close(token, CLOSE_ATTACHMENT_REPLACED, "replaced");
+            }
+        }
+        self.store.mint(binding)
+    }
+
+    /// Drop the attachment for `(session, connection, generation)`
+    /// (no-op when absent or generation-stale), revoke its
+    /// outstanding tickets, and close its live mux `4001 "closed"`
+    /// (upstream close-attachment outcome `closed`,
+    /// `connection.ts:168-173`).
+    #[allow(dead_code)] // called via unregister_attachment (future RPC caller in bin)
+    pub(crate) fn unregister(&self, session_id: &str, connection_id: &str, generation: u64) {
+        let key = browser_registry_key(session_id, connection_id);
+        let removed = {
+            let mut guard = self.lock();
+            match guard.get(&key) {
+                Some(attachment) if attachment.binding.generation == generation => guard.remove(&key),
+                _ => None,
+            }
+        };
+        let Some(attachment) = removed else {
+            return;
+        };
+        self.store.revoke_attachment(session_id, connection_id, generation);
+        if let Some(token) = attachment.current_mux_token() {
+            attachment.signal_close(token, CLOSE_ATTACHMENT_CLOSED, "closed");
+        }
+    }
+
+    /// The registered attachment a consumed ticket binding belongs
+    /// to: session+connection+ generation must match a parked
+    /// entry. `None` for unbound/loose bindings — those stay on
+    /// the echo test seam (see module docs).
+    #[must_use]
+    pub(crate) fn lookup_for_binding(&self, binding: &BrowserTicketBinding) -> Option<Arc<BrowserAttachment>> {
+        let (session_id, connection_id) = (binding.session_id.as_deref()?, binding.connection_id.as_deref()?);
+        let attachment = self.lock().get(&browser_registry_key(session_id, connection_id))?.clone();
+        (attachment.binding.generation == binding.generation).then_some(attachment)
+    }
+
+    /// A mux session on `attachment` ended (see
+    /// [`BrowserAttachment::mux_detached`]).
+    pub(crate) fn mux_detached(&self, attachment: &Arc<BrowserAttachment>, token: u64, natural: bool) {
+        let was_current = attachment.detach_mux(token);
+        if !natural || !was_current {
+            return;
+        }
+        let (Some(session_id), Some(connection_id)) = (
+            attachment.binding.session_id.as_deref(),
+            attachment.binding.connection_id.as_deref(),
+        ) else {
+            return;
+        };
+        let key = browser_registry_key(session_id, connection_id);
+        let removed = {
+            let mut guard = self.lock();
+            match guard.get(&key) {
+                Some(stored) if Arc::ptr_eq(stored, attachment) => guard.remove(&key),
+                _ => None,
+            }
+        };
+        if removed.is_some() {
+            self.store
+                .revoke_attachment(session_id, connection_id, attachment.binding.generation);
+        }
+    }
+
+    /// Number of parked attachments.
+    #[allow(dead_code)] // exercised by tests / future RPC wiring
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether no attachments are parked.
+    #[allow(dead_code)] // exercised by tests / future RPC wiring
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+}
+
+static BROWSER_ATTACHMENTS: OnceLock<Arc<BrowserAttachmentRegistry>> = OnceLock::new();
+
+/// The process-wide attachment registry (mints into
+/// [`browser_ticket_store`]); bespoke registries are built with
+/// [`BrowserAttachmentRegistry::new`] in tests.
+#[must_use]
+pub(crate) fn browser_attachment_registry() -> Arc<BrowserAttachmentRegistry> {
+    BROWSER_ATTACHMENTS
+        .get_or_init(|| Arc::new(BrowserAttachmentRegistry::new(browser_ticket_store())))
+        .clone()
+}
+
+/// Park an attachment for `binding` in the process-wide registry
+/// and mint its first ticket (see
+/// [`BrowserAttachmentRegistry::register`]). `pub(crate)`: the
+/// future plugin-RPC `attach`/`tunnel.ticket` caller is the mint
+/// path (remaining work); there is no HTTP mint route upstream.
+#[allow(dead_code)] // future plugin-RPC `attach`/`tunnel.ticket` caller
+#[must_use]
+pub(crate) fn register_attachment(binding: BrowserTicketBinding) -> Option<String> {
+    browser_attachment_registry().register(binding)
+}
+
+/// Drop a parked attachment and revoke its tickets (see
+/// [`BrowserAttachmentRegistry::unregister`]).
+#[allow(dead_code)] // future plugin-RPC caller
+pub(crate) fn unregister_attachment(session_id: &str, connection_id: &str, generation: u64) {
+    browser_attachment_registry().unregister(session_id, connection_id, generation);
+}
+
+/// The process-wide parked attachment for a consumed binding, if
+/// registered (see [`BrowserAttachmentRegistry::lookup_for_binding`]).
+#[must_use]
+pub(crate) fn attachment_for_binding(binding: &BrowserTicketBinding) -> Option<Arc<BrowserAttachment>> {
+    browser_attachment_registry().lookup_for_binding(binding)
+}
+
+/// Management/infrastructure ports always refused as egress
+/// targets on loopback/private addresses (upstream
+/// `egress-policy.ts:63-77` `BLOCKED_MANAGEMENT_PORTS`, folded
+/// into the attachment policy by `connection.ts:286-292` via
+/// `makePolicy`; reserved check at `egress-policy.ts:117`).
+pub(crate) const BLOCKED_MANAGEMENT_PORTS: &[u16] = &[22, 23, 25, 111, 135, 137, 138, 139, 445, 2375, 2376, 6443, 10250];
+
+static RESERVED_LOCAL_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+
+fn reserved_ports_lock() -> std::sync::MutexGuard<'static, HashSet<u16>> {
+    RESERVED_LOCAL_PORTS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reserve a server-owned local port against egress targets
+/// (upstream gateway `addReservedLocalPort`,
+/// `core/.../browser-tunnel.ts:139-142`: integer ports 1..=65535;
+/// boot registers its own listen port, `process.ts:232-236` —
+/// that boot wiring is remaining work, this is the registry it
+/// will call).
+#[allow(dead_code)] // boot wiring (own-listen-port reservation) is remaining work
+pub(crate) fn add_reserved_local_port(port: u16) {
+    if port != 0 {
+        reserved_ports_lock().insert(port);
+    }
+}
+
+/// Drop a reservation (upstream `removeReservedLocalPort`,
+/// `core/...:143-146`).
+#[allow(dead_code)] // boot-wiring symmetry; exercised by tests
+pub(crate) fn remove_reserved_local_port(port: u16) {
+    reserved_ports_lock().remove(&port);
+}
+
+/// Snapshot of dynamically reserved local ports (upstream
+/// `reservedLocalPorts`, `core/...:147`).
+#[allow(dead_code)] // exercised by tests / future boot wiring
+#[must_use]
+pub(crate) fn reserved_local_ports() -> HashSet<u16> {
+    reserved_ports_lock().clone()
+}
+
+/// Whether `port` is a protected egress port: a blocked
+/// management port or a dynamically reserved local port
+/// (`egress-policy.ts:117` `isReservedPort`).
+#[must_use]
+pub(crate) fn is_reserved_port(port: u16) -> bool {
+    BLOCKED_MANAGEMENT_PORTS.contains(&port) || reserved_ports_lock().contains(&port)
+}
+
+/// Cloud-metadata hostnames refused before resolution
+/// (`egress-policy.ts:79-88`, plus the
+/// `.metadata.google.internal` suffix rule `:375-378`).
+const METADATA_HOSTS: &[&str] = &[
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "metadata.azure.internal",
+    "metadata.packet.net",
+    "metadata.platformequinix.com",
+];
+
+/// Normalized egress host (upstream `normalizeHost`,
+/// `egress-policy.ts:371-373`: trim, strip one surrounding
+/// bracket pair, strip trailing dots, lowercase).
+fn normalize_egress_host(host: &str) -> String {
+    let trimmed = host.trim();
+    let trimmed = trimmed.strip_prefix('[').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix(']').unwrap_or(trimmed);
+    trimmed.trim_end_matches('.').to_lowercase()
+}
+
+fn is_metadata_host(normalized: &str) -> bool {
+    METADATA_HOSTS.contains(&normalized) || normalized.ends_with(".metadata.google.internal")
+}
+
+/// Address classes for egress decisions (upstream
+/// `AddressClass`, `egress-policy.ts:9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EgressAddressClass {
+    Public,
+    Loopback,
+    Private,
+    Metadata,
+    Reserved,
+}
+
+/// Why an OPEN target could not be connected: policy denial
+/// (→ RESET `POLICY_DENIED`, `stream-mux.ts:521-525`) carries the
+/// upstream `EgressDeniedError` reason verbatim; connect failure
+/// (→ RESET `CONNECT_FAILED`) carries the connect/resolve error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EgressConnectError {
+    Denied(String),
+    Connect(String),
+}
+
+impl std::fmt::Display for EgressConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(reason) | Self::Connect(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for EgressConnectError {}
+
+/// Whether private-LAN targets are allowed by server policy
+/// (upstream `readAllowPrivateLanEnv`, `egress-policy.ts:105-108`:
+/// `OPENCODE_BROWSER_ALLOW_PRIVATE_LAN` in {1,true,yes}).
+fn egress_allow_private_lan() -> bool {
+    std::env::var("OPENCODE_BROWSER_ALLOW_PRIVATE_LAN")
+        .map(|value| {
+            let value = value.trim().to_lowercase();
+            value == "1" || value == "true" || value == "yes"
+        })
+        .unwrap_or(false)
+}
+
+/// IPv4 classification (upstream `classifyIpv4`,
+/// `egress-policy.ts:585-603`).
+fn classify_ipv4(ip: Ipv4Addr) -> EgressAddressClass {
+    let [a, b, c, d] = ip.octets();
+    if a == 0 || a >= 224 {
+        return EgressAddressClass::Reserved;
+    }
+    if a == 127 {
+        return EgressAddressClass::Loopback;
+    }
+    if a == 169 && b == 254 {
+        return EgressAddressClass::Metadata;
+    }
+    if ip == Ipv4Addr::new(100, 100, 100, 200) {
+        return EgressAddressClass::Metadata;
+    }
+    if a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) || (a == 100 && (64..=127).contains(&b)) {
+        let _ = (c, d);
+        return EgressAddressClass::Private;
+    }
+    EgressAddressClass::Public
+}
+
+/// IPv6 classification (upstream `classifyIpv6`,
+/// `egress-policy.ts:631-701`).
+fn classify_ipv6(ip: Ipv6Addr) -> EgressAddressClass {
+    let seg = ip.segments();
+    if seg.iter().all(|&group| group == 0) {
+        return EgressAddressClass::Reserved;
+    }
+    if seg == [0, 0, 0, 0, 0, 0, 0, 1] {
+        return EgressAddressClass::Loopback;
+    }
+    if seg[0] & 0xff00 == 0xff00 {
+        return EgressAddressClass::Reserved;
+    }
+    if seg[0] == 0x0100 && seg[1] == 0 {
+        return EgressAddressClass::Reserved;
+    }
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 1 {
+        return EgressAddressClass::Reserved;
+    }
+    if seg[0] & 0xffc0 == 0xfe80 {
+        return EgressAddressClass::Metadata;
+    }
+    if seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+        return EgressAddressClass::Metadata;
+    }
+    // IPv4-mapped / IPv4-translated and well-known NAT64 embed an
+    // IPv4 in the low 32 bits (`:676-692`); 6to4 embeds it in
+    // groups 1-2 (`:694-697`).
+    let embedded = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, (hi & 0xff) as u8, (lo >> 8) as u8, (lo & 0xff) as u8);
+    let is_mapped = (seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff) || (seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0);
+    let is_nat64 = seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+    if is_mapped || is_nat64 {
+        return classify_ipv4(embedded(seg[6], seg[7]));
+    }
+    if seg[0] == 0x2002 {
+        return classify_ipv4(embedded(seg[1], seg[2]));
+    }
+    if seg[0] & 0xfe00 == 0xfc00 {
+        return EgressAddressClass::Private;
+    }
+    EgressAddressClass::Public
+}
+
+fn classify_ip(address: IpAddr) -> EgressAddressClass {
+    match address {
+        IpAddr::V4(ip) => classify_ipv4(ip),
+        IpAddr::V6(ip) => classify_ipv6(ip),
+    }
+}
+
+/// Strict direct-loopback test for positive authorization
+/// (upstream `isDirectLoopbackAddress`, `egress-policy.ts:397-419`:
+/// IPv4 127/8, `::1`, or mapped `::ffff:127/8` only).
+fn is_direct_loopback(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => ip.octets()[0] == 127,
+        IpAddr::V6(ip) => {
+            let seg = ip.segments();
+            seg == [0, 0, 0, 0, 0, 0, 0, 1] || (seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff && seg[6] >> 8 == 127)
+        }
+    }
+}
+
+/// Parse an IP literal out of a normalized host, stripping any
+/// IPv6 zone id (upstream `parseIpLiteral`,
+/// `egress-policy.ts:548-563`, std-parse subset: canonical
+/// literals only, no shorthand/hex forms).
+fn parse_ip_literal(normalized: &str) -> Option<IpAddr> {
+    let bare = normalized.split('%').next().unwrap_or(normalized);
+    bare.parse::<IpAddr>().ok()
+}
+
+fn is_reserved_localhost_domain(normalized: &str) -> bool {
+    normalized == "localhost" || normalized.ends_with(".localhost")
+}
+
+/// Whether the host name itself authorizes a loopback target
+/// (upstream `isLoopbackHostName`, `egress-policy.ts:384-389`):
+/// a `.localhost` name or a direct-loopback literal. Granted
+/// hosts and OS-hosts-file loopback aliases are upstream's other
+/// authorizations (`:160-161`) and are not implemented here
+/// (the `tunnel.grant` RPC caller is remaining work).
+fn is_loopback_host_name(normalized: &str) -> bool {
+    is_reserved_localhost_domain(normalized) || parse_ip_literal(normalized).is_some_and(is_direct_loopback)
+}
+
+/// One resolved address against the attachment egress policy
+/// (upstream `evaluateAddressInternal`, `egress-policy.ts:124-188`,
+/// minus grants/hosts-file authorization and DNS pinning — see
+/// [`is_loopback_host_name`]). `Err` carries the exact upstream
+/// denial reason.
+fn egress_evaluate(normalized: &str, port: u16, address: IpAddr) -> Result<EgressAddressClass, String> {
+    if normalized.is_empty() || is_metadata_host(normalized) {
+        return Err("Target blocked by egress policy: metadata target.".to_owned());
+    }
+    let cls = classify_ip(address);
+    if matches!(cls, EgressAddressClass::Metadata | EgressAddressClass::Reserved) {
+        return Err("Target blocked by egress policy: reserved target address.".to_owned());
+    }
+    if is_reserved_localhost_domain(normalized) && !is_direct_loopback(address) {
+        return Err("Target blocked by egress policy: .localhost must resolve to loopback.".to_owned());
+    }
+    match cls {
+        EgressAddressClass::Loopback => {
+            if is_reserved_port(port) {
+                return Err("Target blocked by egress policy: protected local port.".to_owned());
+            }
+            if is_loopback_host_name(normalized) {
+                Ok(cls)
+            } else {
+                Err("Target blocked by egress policy: loopback target is not authorized.".to_owned())
+            }
+        }
+        EgressAddressClass::Private => {
+            if is_reserved_port(port) {
+                return Err("Target blocked by egress policy: protected private port.".to_owned());
+            }
+            if egress_allow_private_lan() {
+                Ok(cls)
+            } else {
+                Err("Target blocked by egress policy: private network target is not authorized.".to_owned())
+            }
+        }
+        EgressAddressClass::Public => Ok(cls),
+        EgressAddressClass::Metadata | EgressAddressClass::Reserved => {
+            Err("Target blocked by egress policy: reserved target address.".to_owned())
+        }
+    }
+}
+
+/// Resolve `host` once and verify every address against the
+/// egress policy, requiring one uniform address class (upstream
+/// `resolveTarget`, `egress-policy.ts:230-296`, minus the sticky
+/// DNS pin store and hosts-file check). Returns the verified
+/// addresses to connect to — never re-resolves at connect time
+/// (upstream `resolveAndConnect` lookup override, `:312-318`).
+async fn resolve_egress_target(host: &str, port: u16) -> Result<Vec<IpAddr>, EgressConnectError> {
+    let normalized = normalize_egress_host(host);
+    if normalized.is_empty() {
+        return Err(EgressConnectError::Denied(
+            "Target blocked by egress policy: empty target host.".to_owned(),
+        ));
+    }
+    if is_metadata_host(&normalized) {
+        return Err(EgressConnectError::Denied(
+            "Target blocked by egress policy: metadata target.".to_owned(),
+        ));
+    }
+    let resolved: Vec<IpAddr> = match parse_ip_literal(&normalized) {
+        Some(literal) => vec![literal],
+        None => match tokio::net::lookup_host((normalized.as_str(), port)).await {
+            Ok(iter) => iter.map(|addr| addr.ip()).collect(),
+            Err(_) => {
+                return Err(EgressConnectError::Connect(format!("Could not resolve target host: {normalized}")));
+            }
+        },
+    };
+    if resolved.is_empty() {
+        return Err(EgressConnectError::Connect(format!("Could not resolve target host: {normalized}")));
+    }
+    let mut uniform: Option<EgressAddressClass> = None;
+    let mut verified: Vec<IpAddr> = Vec::new();
+    for address in resolved {
+        let cls = egress_evaluate(&normalized, port, address).map_err(EgressConnectError::Denied)?;
+        match uniform {
+            None => uniform = Some(cls),
+            Some(existing) if existing != cls => {
+                return Err(EgressConnectError::Denied(
+                    "Target blocked by egress policy: mixed address classes.".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        if !verified.contains(&address) {
+            verified.push(address);
+        }
+    }
+    if uniform.is_none() {
+        return Err(EgressConnectError::Denied(
+            "Target blocked by egress policy: unclassified target.".to_owned(),
+        ));
+    }
+    Ok(verified)
+}
+
+/// Resolve under policy, then connect to a verified IP (upstream
+/// `EgressPolicy.resolveAndConnect`, `egress-policy.ts:303-361`:
+/// 10s connect timeout, verified-address-only dialling). Tries
+/// verified addresses in order; the last error is reported.
+async fn egress_connect(host: &str, port: u16) -> Result<TcpStream, EgressConnectError> {
+    let verified = resolve_egress_target(host, port).await?;
+    let mut last_error: Option<String> = None;
+    for address in verified {
+        let target = SocketAddr::new(address, port);
+        match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => last_error = Some(error.to_string()),
+            Err(_) => last_error = Some("Browser tunnel target connection timed out.".to_owned()),
+        }
+    }
+    Err(EgressConnectError::Connect(
+        last_error.unwrap_or_else(|| "Browser tunnel target connection timed out.".to_owned()),
+    ))
+}
+
+/// Upstream RESET reasons are the error message sliced to 200
+/// chars (`stream-mux.ts:503,525`).
+fn egress_reason(message: &str) -> String {
+    message.chars().take(200).collect()
 }
 
 fn respond(text: &str) -> Option<String> {
@@ -862,6 +1617,511 @@ pub async fn browser_tunnel_ws(ws: WebSocket) {
                 .await;
             break;
         }
+    }
+}
+
+/// Events from per-stream TCP reader tasks into the egress mux
+/// loop, which solely owns the WebSocket, the demux accounting,
+/// and every TCP write half.
+pub(crate) enum EgressInternal {
+    TcpData { stream_id: u32, data: Vec<u8> },
+    TcpEof { stream_id: u32 },
+    TcpError { stream_id: u32, message: String },
+}
+
+/// One bridged egress stream: TCP write half toward the target,
+/// reader task pumping target bytes toward the loop, and the
+/// target→peer queue awaiting the peer's send window (upstream
+/// `outboundChunks`/`outboundFinPending`, `stream-mux.ts:291-295,425-451`).
+struct EgressStream {
+    write_half: tokio::net::tcp::OwnedWriteHalf,
+    reader_task: tokio::task::JoinHandle<()>,
+    queued: Vec<u8>,
+    fin_pending: bool,
+    fin_sent: bool,
+}
+
+/// Server-side `StreamWire` mux session for a registered
+/// attachment: upstream `createServerMux(socket, {policy})`
+/// (`stream-mux.ts:274-705`) over [`crate::tunnel_mux::Demux`].
+/// OPEN resolves+connects real TCP under the egress policy
+/// ([`egress_connect`]) and replies OPENED on success; policy
+/// denial resets `POLICY_DENIED` with the upstream reason and
+/// connect failure resets `CONNECT_FAILED` (`:518-526`), both
+/// with the reason truncated to 200 chars. DATA is written to
+/// the target (receive credit repaid via WINDOW_UPDATE after
+/// the write completes, `:546-570`); target bytes queue back as
+/// DATA frames chunked to 16 KiB under the peer's send window
+/// (`:425-443`); peer FIN half-closes the target write side
+/// (`target.end()`, `:592-599`) and target EOF queues our FIN
+/// after the outbound queue drains. Target read errors reset
+/// `INTERNAL_ERROR` (`:501-504`). All other frame rules mirror
+/// [`StreamMuxEchoSession`] (duplicate OPEN / client OPENED /
+/// text / undecodable → GOAWAY + close 1002; stream cap →
+/// RESET LIMIT_EXCEEDED; peer GOAWAY → close 1000). Connects
+/// are awaited inline (upstream connects concurrently under a
+/// pending-connect cap, `:374-401,455-459`) and DNS pinning,
+/// hosts-file authorization, connection grants, buffer/global
+/// limits, and heartbeat are not implemented (see the policy
+/// docs); sequential connects are unobservable to a client
+/// that waits for OPENED, as the upstream test does.
+pub(crate) struct StreamMuxEgressSession {
+    demux: crate::tunnel_mux::Demux,
+    streams: HashMap<u32, EgressStream>,
+    closed: bool,
+}
+
+impl StreamMuxEgressSession {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            demux: crate::tunnel_mux::Demux::new(),
+            streams: HashMap::new(),
+            closed: false,
+        }
+    }
+
+    #[allow(dead_code)] // exercised by tests / future attachment owner
+    #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn active_streams(&self) -> usize {
+        self.demux.active_streams()
+    }
+
+    /// Abort every TCP reader task and drop every target socket.
+    fn abort_readers(&mut self) {
+        for (_, stream) in self.streams.drain() {
+            stream.reader_task.abort();
+        }
+        self.demux.close_all();
+    }
+
+    fn protocol_fail(&mut self, reason: &str) -> StreamMuxOutcome {
+        self.closed = true;
+        self.abort_readers();
+        let mut frames = Vec::new();
+        if let Some(bytes) = encode_mux_frame(&crate::tunnel_mux::Frame::GoAway {
+            code: crate::tunnel_mux::ResetCode::ProtocolError,
+            reason: reason.to_owned(),
+        }) {
+            frames.push(bytes);
+        }
+        StreamMuxOutcome {
+            frames,
+            close: Some((1002, reason.chars().take(120).collect())),
+        }
+    }
+
+    fn reset(&self, stream_id: u32, code: crate::tunnel_mux::ResetCode, reason: &str) -> Option<Vec<u8>> {
+        encode_mux_frame(&crate::tunnel_mux::Frame::Reset {
+            stream_id,
+            code,
+            reason: reason.to_owned(),
+        })
+    }
+
+    /// Drop one stream (abort its reader, drop its target) and
+    /// optionally RESET it (`cleanupStream`, `stream-mux.ts:324-355`).
+    fn cleanup_stream(&mut self, stream_id: u32, send_reset: Option<(crate::tunnel_mux::ResetCode, String)>, out: &mut Vec<Vec<u8>>) {
+        let _ = self.demux.remove(stream_id);
+        if let Some(stream) = self.streams.remove(&stream_id) {
+            stream.reader_task.abort();
+        }
+        if let Some((code, reason)) = send_reset
+            && !self.closed
+            && let Some(bytes) = self.reset(stream_id, code, &reason)
+        {
+            out.push(bytes);
+        }
+    }
+
+    /// Send queued target→peer DATA for one stream while the
+    /// peer's send window allows, then the outbound FIN once the
+    /// queue has drained (`nextOutboundFrame`, `:425-451`; FIN
+    /// itself needs no window credit).
+    fn flush_stream(&mut self, stream_id: u32, out: &mut Vec<Vec<u8>>) {
+        loop {
+            let send_window = match self.demux.stream(stream_id) {
+                Some(state) => state.send_window() as usize,
+                None => {
+                    if let Some(stream) = self.streams.remove(&stream_id) {
+                        stream.reader_task.abort();
+                    }
+                    return;
+                }
+            };
+            if send_window == 0 {
+                break;
+            }
+            let Some(stream) = self.streams.get_mut(&stream_id) else {
+                return;
+            };
+            if stream.queued.is_empty() {
+                break;
+            }
+            let take = stream.queued.len().min(crate::tunnel_mux::FRAME_DATA_CHUNK_BYTES).min(send_window);
+            if take == 0 {
+                return;
+            }
+            if self.demux.note_sent(stream_id, take).is_err() {
+                return;
+            }
+            let stream = self.streams.get_mut(&stream_id).expect("checked above");
+            let chunk: Vec<u8> = stream.queued.drain(..take).collect();
+            if let Some(bytes) = encode_mux_frame(&crate::tunnel_mux::Frame::Data { stream_id, data: chunk }) {
+                out.push(bytes);
+            }
+        }
+        let fin_ready = self
+            .streams
+            .get(&stream_id)
+            .is_some_and(|stream| stream.fin_pending && !stream.fin_sent && stream.queued.is_empty());
+        if fin_ready {
+            if let Some(bytes) = encode_mux_frame(&crate::tunnel_mux::Frame::Fin { stream_id }) {
+                out.push(bytes);
+            }
+            if let Some(stream) = self.streams.get_mut(&stream_id) {
+                stream.fin_sent = true;
+            }
+            if matches!(self.demux.mark_outbound_fin(stream_id), Ok(true)) {
+                self.cleanup_stream(stream_id, None, out);
+            }
+        }
+    }
+
+    /// One inbound text frame: protocol failure (`stream-mux.ts:610-612`).
+    pub(crate) fn handle_text(&mut self) -> StreamMuxOutcome {
+        if self.closed {
+            return StreamMuxOutcome::default();
+        }
+        self.protocol_fail("Text WebSocket frames are not permitted on browser stream tunnel.")
+    }
+
+    /// One inbound binary WS message: decode exactly one frame
+    /// (`:614-620`) and dispatch it.
+    pub(crate) async fn handle_binary(&mut self, bytes: &[u8], tx: &mpsc::Sender<EgressInternal>) -> StreamMuxOutcome {
+        if self.closed {
+            return StreamMuxOutcome::default();
+        }
+        match crate::tunnel_mux::decode_frame(bytes) {
+            Ok(frame) => self.handle_frame(frame, tx).await,
+            Err(error) => self.protocol_fail(&error.to_string()),
+        }
+    }
+
+    /// Target bytes arrived: queue under the peer's windows.
+    pub(crate) fn handle_tcp_data(&mut self, stream_id: u32, data: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.closed {
+            return out;
+        }
+        let queued = {
+            let Some(stream) = self.streams.get_mut(&stream_id) else {
+                return out;
+            };
+            stream.queued.extend_from_slice(data);
+            true
+        };
+        let _ = queued;
+        self.flush_stream(stream_id, &mut out);
+        out
+    }
+
+    /// Target EOF half-close: our FIN goes out once the queued
+    /// DATA drains (`:495-499,444-449`).
+    pub(crate) fn handle_tcp_eof(&mut self, stream_id: u32) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.closed {
+            return out;
+        }
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.fin_pending = true;
+        }
+        self.flush_stream(stream_id, &mut out);
+        out
+    }
+
+    /// Target socket error: RESET INTERNAL_ERROR with the error
+    /// message truncated to 200 chars (`:501-504`).
+    pub(crate) fn handle_tcp_error(&mut self, stream_id: u32, message: &str) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.closed {
+            return out;
+        }
+        self.cleanup_stream(
+            stream_id,
+            Some((crate::tunnel_mux::ResetCode::InternalError, egress_reason(message))),
+            &mut out,
+        );
+        out
+    }
+
+    async fn handle_frame(&mut self, frame: crate::tunnel_mux::Frame, tx: &mpsc::Sender<EgressInternal>) -> StreamMuxOutcome {
+        use crate::tunnel_mux::{DemuxError, Frame, ResetCode};
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        match frame {
+            Frame::Open {
+                stream_id,
+                host,
+                port,
+                initial_window,
+            } => match self.demux.register_open(stream_id, initial_window) {
+                Ok(()) => match egress_connect(&host, port).await {
+                    Ok(tcp) => {
+                        let _ = self.demux.complete_open(stream_id);
+                        let (mut read_half, write_half) = tcp.into_split();
+                        let sender = tx.clone();
+                        let reader_task = tokio::spawn(async move {
+                            let mut buf = [0u8; crate::tunnel_mux::FRAME_DATA_CHUNK_BYTES];
+                            loop {
+                                match read_half.read(&mut buf).await {
+                                    Ok(0) => {
+                                        let _ = sender.send(EgressInternal::TcpEof { stream_id }).await;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        if sender
+                                            .send(EgressInternal::TcpData {
+                                                stream_id,
+                                                data: buf[..n].to_vec(),
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let _ = sender
+                                            .send(EgressInternal::TcpError {
+                                                stream_id,
+                                                message: error.to_string(),
+                                            })
+                                            .await;
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        self.streams.insert(
+                            stream_id,
+                            EgressStream {
+                                write_half,
+                                reader_task,
+                                queued: Vec::new(),
+                                fin_pending: false,
+                                fin_sent: false,
+                            },
+                        );
+                        if let Some(bytes) = encode_mux_frame(&Frame::Opened {
+                            stream_id,
+                            initial_window: self.demux.recv_window(),
+                        }) {
+                            out.push(bytes);
+                        }
+                    }
+                    Err(EgressConnectError::Denied(reason)) => {
+                        let _ = self.demux.remove(stream_id);
+                        if let Some(bytes) = self.reset(stream_id, ResetCode::PolicyDenied, &egress_reason(&reason)) {
+                            out.push(bytes);
+                        }
+                    }
+                    Err(EgressConnectError::Connect(message)) => {
+                        let _ = self.demux.remove(stream_id);
+                        if let Some(bytes) = self.reset(stream_id, ResetCode::ConnectFailed, &egress_reason(&message)) {
+                            out.push(bytes);
+                        }
+                    }
+                },
+                Err(DemuxError::DuplicateStreamId { stream_id }) => {
+                    return self.protocol_fail(&format!("Duplicate streamID {stream_id}."));
+                }
+                Err(DemuxError::TooManyStreams { .. }) => {
+                    if let Some(bytes) = self.reset(stream_id, ResetCode::LimitExceeded, "Browser attachment stream limit exceeded.") {
+                        out.push(bytes);
+                    }
+                }
+                Err(error) => return self.protocol_fail(&error.to_string()),
+            },
+            Frame::Opened { .. } => {
+                return self.protocol_fail("Client may not send OPENED frames.");
+            }
+            Frame::Data { stream_id, data } => match self.demux.handle_data(stream_id, data.len()) {
+                Ok(()) => {
+                    let write_result = match self.streams.get_mut(&stream_id) {
+                        Some(stream) => stream.write_half.write_all(&data).await.map_err(|error| error.to_string()),
+                        None => Err("stream target missing".to_owned()),
+                    };
+                    match write_result {
+                        Ok(()) => {
+                            if let Ok(delta) = self.demux.flush_credit(stream_id)
+                                && delta > 0
+                                && let Some(bytes) = encode_mux_frame(&Frame::WindowUpdate { stream_id, delta })
+                            {
+                                out.push(bytes);
+                            }
+                        }
+                        Err(message) => {
+                            self.cleanup_stream(stream_id, Some((ResetCode::InternalError, egress_reason(&message))), &mut out);
+                        }
+                    }
+                }
+                Err(DemuxError::UnknownStream { .. }) => {}
+                Err(DemuxError::RecvWindowExceeded { .. }) => {
+                    self.cleanup_stream(
+                        stream_id,
+                        Some((ResetCode::ProtocolError, "Stream receive window exceeded.".to_owned())),
+                        &mut out,
+                    );
+                }
+                Err(DemuxError::EmptyData { .. }) => {
+                    self.cleanup_stream(
+                        stream_id,
+                        Some((ResetCode::ProtocolError, "DATA frame must carry at least 1 byte.".to_owned())),
+                        &mut out,
+                    );
+                }
+                Err(_) => {
+                    self.cleanup_stream(
+                        stream_id,
+                        Some((ResetCode::ProtocolError, "DATA on non-writable stream.".to_owned())),
+                        &mut out,
+                    );
+                }
+            },
+            Frame::WindowUpdate { stream_id, delta } => match self.demux.handle_window_update(stream_id, delta) {
+                Ok(()) => self.flush_stream(stream_id, &mut out),
+                Err(DemuxError::UnknownStream { .. }) => {}
+                Err(_) => {
+                    self.cleanup_stream(
+                        stream_id,
+                        Some((ResetCode::ProtocolError, "Send window overflow.".to_owned())),
+                        &mut out,
+                    );
+                }
+            },
+            Frame::Fin { stream_id } => match self.demux.handle_fin(stream_id) {
+                Ok(true) => self.cleanup_stream(stream_id, None, &mut out),
+                Ok(false) => {
+                    if let Some(stream) = self.streams.get_mut(&stream_id) {
+                        let _ = stream.write_half.shutdown().await;
+                    }
+                    self.flush_stream(stream_id, &mut out);
+                }
+                Err(_) => {}
+            },
+            Frame::Reset { stream_id, .. } => {
+                self.cleanup_stream(stream_id, None, &mut out);
+            }
+            Frame::Ping { token } => {
+                if let Some(bytes) = encode_mux_frame(&Frame::Pong { token }) {
+                    out.push(bytes);
+                }
+            }
+            Frame::Pong { .. } => {}
+            Frame::GoAway { reason, .. } => {
+                self.closed = true;
+                self.abort_readers();
+                let reason = if reason.is_empty() {
+                    "peer goaway".to_owned()
+                } else {
+                    reason.chars().take(120).collect()
+                };
+                return StreamMuxOutcome {
+                    frames: out,
+                    close: Some((1000, reason)),
+                };
+            }
+        }
+        StreamMuxOutcome { frames: out, close: None }
+    }
+}
+
+/// Browser tunnel socket for a registered attachment: speaks
+/// [`StreamMuxEgressSession`] over the upgraded socket until
+/// either side ends or the attachment signals this mux closed
+/// (replaced `4002`, superseded/closed `4001` — best-effort
+/// GOAWAY(ATTACHMENT_CLOSED) first, `stream-mux.ts:687-703`).
+/// Natural ends unregister the attachment (ticket revocation);
+/// signalled ends only clear this mux's slot.
+pub async fn browser_tunnel_ws_egress(ws: WebSocket, attachment: Arc<BrowserAttachment>) {
+    let (token, mut close_rx) = attachment.attach_mux();
+    let mut ws = ws;
+    let mut session = StreamMuxEgressSession::new();
+    let (tx, mut rx) = mpsc::channel::<EgressInternal>(16);
+    let mut signalled_close = false;
+    'outer: loop {
+        tokio::select! {
+            message = ws.next() => {
+                let Some(message) = message else { break 'outer };
+                let Ok(message) = message else { break 'outer };
+                let outcome = match message {
+                    Message::Text(_) => session.handle_text(),
+                    Message::Binary(bytes) => session.handle_binary(&bytes, &tx).await,
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Close(_) => break 'outer,
+                };
+                let mut send_failed = false;
+                for frame in outcome.frames {
+                    if ws.send(Message::Binary(frame.into())).await.is_err() {
+                        send_failed = true;
+                        break;
+                    }
+                }
+                if send_failed {
+                    break 'outer;
+                }
+                if let Some((code, reason)) = outcome.close {
+                    let _ = ws.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
+                    break 'outer;
+                }
+            }
+            internal = rx.recv() => {
+                let Some(internal) = internal else { continue 'outer };
+                let frames = match internal {
+                    EgressInternal::TcpData { stream_id, data } => session.handle_tcp_data(stream_id, &data),
+                    EgressInternal::TcpEof { stream_id } => session.handle_tcp_eof(stream_id),
+                    EgressInternal::TcpError { stream_id, message } => session.handle_tcp_error(stream_id, &message),
+                };
+                for frame in frames {
+                    if ws.send(Message::Binary(frame.into())).await.is_err() {
+                        break 'outer;
+                    }
+                }
+            }
+            changed = close_rx.changed() => {
+                if changed.is_ok() {
+                    let signal = (*close_rx.borrow()).clone();
+                    if let Some(signal) = signal.filter(|signal| signal.token == token) {
+                        signalled_close = true;
+                        if let Some(bytes) = encode_mux_frame(&crate::tunnel_mux::Frame::GoAway {
+                            code: crate::tunnel_mux::ResetCode::AttachmentClosed,
+                            reason: signal.reason.clone(),
+                        }) {
+                            let _ = ws.send(Message::Binary(bytes.into())).await;
+                        }
+                        let _ = ws
+                            .send(Message::Close(Some(CloseFrame {
+                                code: signal.code,
+                                reason: signal.reason.chars().take(120).collect::<String>().into(),
+                            })))
+                            .await;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    session.abort_readers();
+    if signalled_close {
+        attachment.detach_mux(token);
+    } else {
+        attachment.mux_detached(token, true);
     }
 }
 
@@ -2324,6 +3584,618 @@ mod tests {
             }]
         );
         assert_eq!(outcome.close, None);
+    }
+
+    // ---- attachment registry + egress mux (real WS duplex) ----
+
+    fn attachment_binding(session_id: &str, connection_id: &str, generation: u64) -> BrowserTicketBinding {
+        BrowserTicketBinding {
+            session_id: Some(session_id.to_owned()),
+            connection_id: Some(connection_id.to_owned()),
+            location_directory: None,
+            generation,
+            protocol: Some(BROWSER_TUNNEL_PROTOCOL_VERSION),
+        }
+    }
+
+    fn attachment_consume<'a>(session_id: &'a str, connection_id: &'a str) -> BrowserTicketConsume<'a> {
+        BrowserTicketConsume {
+            session_id: Some(session_id),
+            connection_id: Some(connection_id),
+            location_directory: None,
+            protocol: Some(BROWSER_TUNNEL_PROTOCOL_VERSION),
+        }
+    }
+
+    fn ticket_headers(ticket: &str, session_id: &str, connection_id: &str) -> Vec<String> {
+        vec![
+            format!("x-opencode-browser-ticket: {ticket}"),
+            format!("x-opencode-browser-session: {session_id}"),
+            format!("x-opencode-browser-connection: {connection_id}"),
+            "x-opencode-browser-protocol: 1".to_owned(),
+        ]
+    }
+
+    #[test]
+    fn tunnel_attachment_register_replace_unregister_revokes() {
+        let registry = Arc::new(BrowserAttachmentRegistry::new(Arc::new(BrowserTicketStore::new())));
+        let first = attachment_binding("ses_registry", "conn_registry", 3);
+        let ticket = registry.register(first.clone()).expect("register mints a ticket");
+        assert_eq!(ticket.len(), 43, "32-byte base64url ticket: {ticket}");
+        assert_eq!(registry.len(), 1);
+        assert!(registry.lookup_for_binding(&first).is_some());
+
+        // A second outstanding ticket for the same attachment.
+        let unused = registry.ticket_store().mint(first.clone()).expect("mint unused");
+        // Replacement (same session+connection, next generation):
+        // prior tickets revoked, prior binding no longer resolves.
+        let second = attachment_binding("ses_registry", "conn_registry", 4);
+        let replacement_ticket = registry.register(second.clone()).expect("replacement mints");
+        assert_eq!(
+            registry
+                .ticket_store()
+                .consume(&unused, &attachment_consume("ses_registry", "conn_registry")),
+            None
+        );
+        assert_eq!(
+            registry
+                .ticket_store()
+                .consume(&ticket, &attachment_consume("ses_registry", "conn_registry")),
+            None
+        );
+        assert!(registry.lookup_for_binding(&first).is_none());
+        assert!(registry.lookup_for_binding(&second).is_some());
+        assert_eq!(registry.len(), 1);
+
+        // Unregister revokes the replacement's outstanding ticket.
+        registry.unregister("ses_registry", "conn_registry", 4);
+        assert!(registry.is_empty());
+        assert!(registry.lookup_for_binding(&second).is_none());
+        assert_eq!(
+            registry
+                .ticket_store()
+                .consume(&replacement_ticket, &attachment_consume("ses_registry", "conn_registry")),
+            None
+        );
+
+        // Unbound bindings cannot park.
+        assert!(registry.register(BrowserTicketBinding::default()).is_none());
+    }
+
+    #[test]
+    fn tunnel_attachment_process_wide_register_unregister() {
+        let binding = attachment_binding("ses_process_wide", "conn_process_wide", 9);
+        let ticket = register_attachment(binding.clone()).expect("process register mints");
+        assert!(attachment_for_binding(&binding).is_some());
+        unregister_attachment("ses_process_wide", "conn_process_wide", 9);
+        assert!(attachment_for_binding(&binding).is_none());
+        assert_eq!(
+            browser_ticket_store().consume(&ticket, &attachment_consume("ses_process_wide", "conn_process_wide")),
+            None,
+            "unregister revokes the minted ticket"
+        );
+    }
+
+    #[test]
+    fn tunnel_browser_control_attached_payload_and_constants() {
+        assert_eq!(STREAM_CAPABILITY, "tunnel.ws.v1");
+        assert_eq!(BROWSER_TUNNEL_PATH, "/api/experimental/browser/tunnel");
+        assert_eq!(CLOSE_ATTACHMENT_CLOSED, 4001);
+        assert_eq!(CLOSE_ATTACHMENT_REPLACED, 4002);
+        assert_eq!(BROWSER_CONTROL_EVENT_TYPE, "rpc.experimental.browser.control");
+        assert_eq!(
+            browser_control_attached_data("conn_1", true),
+            json!({"type": "attached", "connectionID": "conn_1", "version": 4, "capabilities": ["tunnel.ws.v1"]})
+        );
+        assert_eq!(
+            browser_control_attached_data("conn_1", false),
+            json!({"type": "attached", "connectionID": "conn_1", "version": 4}),
+            "capabilities omitted when the stream tunnel is disabled"
+        );
+        // The envelope type is a public `rpc.*` SSE type.
+        let bus = crate::events::EventBus::new();
+        let event = bus.envelope(BROWSER_CONTROL_EVENT_TYPE, None, browser_control_attached_data("conn_1", true));
+        assert!(
+            crate::events::is_public_event(&event),
+            "attached control must reach SSE subscribers: {event}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tunnel_egress_policy_classification_and_reserved_ports() {
+        use EgressAddressClass::{Loopback, Metadata, Private, Public, Reserved};
+        assert_eq!(
+            BLOCKED_MANAGEMENT_PORTS,
+            &[22, 23, 25, 111, 135, 137, 138, 139, 445, 2375, 2376, 6443, 10250]
+        );
+        assert!(is_reserved_port(22) && is_reserved_port(2375) && is_reserved_port(6443));
+        assert!(!is_reserved_port(8080));
+
+        assert_eq!(classify_ip("127.0.0.1".parse().unwrap()), Loopback);
+        assert_eq!(classify_ip("10.0.0.9".parse().unwrap()), Private);
+        assert_eq!(classify_ip("172.20.1.1".parse().unwrap()), Private);
+        assert_eq!(classify_ip("100.64.0.1".parse().unwrap()), Private);
+        assert_eq!(classify_ip("8.8.8.8".parse().unwrap()), Public);
+        assert_eq!(classify_ip("169.254.1.1".parse().unwrap()), Metadata);
+        assert_eq!(classify_ip("100.100.100.200".parse().unwrap()), Metadata);
+        assert_eq!(classify_ip("0.0.0.0".parse().unwrap()), Reserved);
+        assert_eq!(classify_ip("224.0.0.1".parse().unwrap()), Reserved);
+        assert_eq!(classify_ip("::1".parse().unwrap()), Loopback);
+        assert_eq!(classify_ip("::ffff:127.0.0.1".parse().unwrap()), Loopback);
+        assert_eq!(classify_ip("fe80::1".parse().unwrap()), Metadata);
+        assert_eq!(classify_ip("fd00::1".parse().unwrap()), Private);
+        assert_eq!(classify_ip("::".parse().unwrap()), Reserved);
+
+        // Reserved management port on loopback and private targets.
+        assert_eq!(
+            egress_evaluate("127.0.0.1", 22, "127.0.0.1".parse().unwrap()),
+            Err("Target blocked by egress policy: protected local port.".to_owned())
+        );
+        assert_eq!(
+            egress_evaluate("10.0.0.9", 2375, "10.0.0.9".parse().unwrap()),
+            Err("Target blocked by egress policy: protected private port.".to_owned())
+        );
+        // A non-loopback hostname resolving to loopback is not authorized.
+        assert_eq!(
+            egress_evaluate("example.com", 8080, "127.0.0.1".parse().unwrap()),
+            Err("Target blocked by egress policy: loopback target is not authorized.".to_owned())
+        );
+        assert_eq!(
+            egress_evaluate("metadata", 8080, "8.8.8.8".parse().unwrap()),
+            Err("Target blocked by egress policy: metadata target.".to_owned())
+        );
+
+        // Dynamically reserved ports (own-listen-port reservation).
+        add_reserved_local_port(44931);
+        assert!(is_reserved_port(44931));
+        assert!(reserved_local_ports().contains(&44931));
+        assert_eq!(
+            egress_connect("127.0.0.1", 44931).await.unwrap_err(),
+            EgressConnectError::Denied("Target blocked by egress policy: protected local port.".to_owned())
+        );
+        remove_reserved_local_port(44931);
+        assert!(!is_reserved_port(44931));
+
+        // Metadata hostnames denied before resolution.
+        assert_eq!(
+            egress_connect("metadata.google.internal", 8080).await.unwrap_err(),
+            EgressConnectError::Denied("Target blocked by egress policy: metadata target.".to_owned())
+        );
+        assert_eq!(
+            egress_connect("metadata", 8080).await.unwrap_err(),
+            EgressConnectError::Denied("Target blocked by egress policy: metadata target.".to_owned())
+        );
+    }
+
+    /// Minimal masked-frame WebSocket client for the egress duplex
+    /// tests (no tungstenite dependency in this crate).
+    struct RawWsClient {
+        stream: TcpStream,
+        buf: Vec<u8>,
+    }
+
+    impl RawWsClient {
+        async fn fill(&mut self) -> bool {
+            let mut tmp = [0u8; 8192];
+            match self.stream.read(&mut tmp).await {
+                Ok(0) => false,
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        async fn recv_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+            loop {
+                if self.buf.len() >= 2 {
+                    let first = self.buf[0];
+                    let second = self.buf[1];
+                    let mut len = (second & 0x7f) as usize;
+                    let mut header = 2usize;
+                    let mut ready = true;
+                    if len == 126 {
+                        if self.buf.len() >= 4 {
+                            len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+                            header = 4;
+                        } else {
+                            ready = false;
+                        }
+                    } else if len == 127 {
+                        if self.buf.len() >= 10 {
+                            len = u64::from_be_bytes(self.buf[2..10].try_into().unwrap()) as usize;
+                            header = 10;
+                        } else {
+                            ready = false;
+                        }
+                    }
+                    let masked = second & 0x80 != 0;
+                    if masked {
+                        header += 4;
+                    }
+                    if ready && self.buf.len() >= header + len {
+                        let raw: Vec<u8> = self.buf[header..header + len].to_vec();
+                        let payload = if masked {
+                            let mask: [u8; 4] = self.buf[header - 4..header].try_into().unwrap();
+                            raw.iter().enumerate().map(|(i, byte)| byte ^ mask[i % 4]).collect()
+                        } else {
+                            raw
+                        };
+                        self.buf.drain(..header + len);
+                        return Some((first & 0x0f, payload));
+                    }
+                }
+                if !self.fill().await {
+                    return None;
+                }
+            }
+        }
+
+        async fn send_frame(&mut self, opcode: u8, payload: &[u8]) {
+            let mask = [0x37, 0xfa, 0x21, 0x3d];
+            let mut frame = vec![0x80 | opcode];
+            if payload.len() < 126 {
+                #[allow(clippy::cast_possible_truncation)]
+                frame.push(0x80 | payload.len() as u8);
+            } else if payload.len() <= u16::MAX as usize {
+                frame.push(0x80 | 126);
+                #[allow(clippy::cast_possible_truncation)]
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            } else {
+                frame.push(0x80 | 127);
+                frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            frame.extend(payload.iter().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
+            self.stream.write_all(&frame).await.expect("raw ws send");
+        }
+
+        async fn send_mux(&mut self, frame: &crate::tunnel_mux::Frame) {
+            let bytes = crate::tunnel_mux::encode_frame(frame).expect("test frame encodes");
+            self.send_frame(2, &bytes).await;
+        }
+
+        async fn next_mux(&mut self) -> crate::tunnel_mux::Frame {
+            loop {
+                let (opcode, payload) = tokio::time::timeout(Duration::from_secs(5), self.recv_frame())
+                    .await
+                    .expect("mux frame timed out")
+                    .expect("ws closed awaiting mux frame");
+                match opcode {
+                    2 => return crate::tunnel_mux::decode_frame(&payload).expect("server mux frame decodes"),
+                    9 => self.send_frame(10, &payload).await,
+                    other => panic!("unexpected ws opcode {other} awaiting mux frame: {payload:?}"),
+                }
+            }
+        }
+
+        async fn next_close(&mut self) -> (Vec<crate::tunnel_mux::Frame>, u16, String) {
+            let mut frames = Vec::new();
+            loop {
+                let (opcode, payload) = tokio::time::timeout(Duration::from_secs(5), self.recv_frame())
+                    .await
+                    .expect("close timed out")
+                    .expect("ws closed awaiting close frame");
+                match opcode {
+                    2 => frames.push(crate::tunnel_mux::decode_frame(&payload).expect("server mux frame decodes")),
+                    8 => {
+                        if payload.len() < 2 {
+                            return (frames, 1005, String::new());
+                        }
+                        let code = u16::from_be_bytes([payload[0], payload[1]]);
+                        return (frames, code, String::from_utf8_lossy(&payload[2..]).into_owned());
+                    }
+                    9 => self.send_frame(10, &payload).await,
+                    other => panic!("unexpected ws opcode {other} awaiting close"),
+                }
+            }
+        }
+
+        async fn close(&mut self) {
+            self.send_frame(8, &1000u16.to_be_bytes()).await;
+        }
+    }
+
+    /// Raw WS handshake; `Err(status)` for a non-101 reply.
+    async fn raw_ws_handshake(port: u16, headers: &[String]) -> Result<RawWsClient, u16> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("raw ws connect");
+        let mut request = format!(
+            "GET /api/experimental/browser/tunnel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        );
+        for header in headers {
+            request.push_str(header);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).await.expect("raw ws handshake send");
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+                let rest = buf[pos + 4..].to_vec();
+                return if status == 101 {
+                    Ok(RawWsClient { stream, buf: rest })
+                } else {
+                    Err(status)
+                };
+            }
+            match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(0),
+                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    }
+
+    /// Test harness handler mirroring the `routes_misc` gate:
+    /// consume the ticket, resolve the attachment, egress-upgrade.
+    async fn tunnel_harness_handler(
+        axum::extract::State(registry): axum::extract::State<Arc<BrowserAttachmentRegistry>>,
+        headers: axum::http::HeaderMap,
+        ws: axum::extract::ws::WebSocketUpgrade,
+    ) -> impl axum::response::IntoResponse {
+        use axum::response::IntoResponse;
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let ticket = header("x-opencode-browser-ticket");
+        let protocol = header("x-opencode-browser-protocol").and_then(|value| value.parse::<u32>().ok());
+        let session_id = header("x-opencode-browser-session");
+        let connection_id = header("x-opencode-browser-connection");
+        let consumed = ticket.as_deref().and_then(|ticket| {
+            registry.ticket_store().consume(
+                ticket,
+                &BrowserTicketConsume {
+                    session_id: session_id.as_deref(),
+                    connection_id: connection_id.as_deref(),
+                    location_directory: None,
+                    protocol,
+                },
+            )
+        });
+        let Some(binding) = consumed else {
+            return axum::http::StatusCode::FORBIDDEN.into_response();
+        };
+        let Some(attachment) = registry.lookup_for_binding(&binding) else {
+            return axum::http::StatusCode::FORBIDDEN.into_response();
+        };
+        ws.on_upgrade(|socket| browser_tunnel_ws_egress(socket, attachment)).into_response()
+    }
+
+    async fn spawn_tunnel_harness(registry: Arc<BrowserAttachmentRegistry>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind tunnel harness");
+        let port = listener.local_addr().expect("harness addr").port();
+        let app: axum::Router<Arc<BrowserAttachmentRegistry>> =
+            axum::Router::new().route("/api/experimental/browser/tunnel", axum::routing::get(tunnel_harness_handler));
+        let app = app.with_state(registry);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    async fn spawn_echo_tcp() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind echo tcp");
+        let port = listener.local_addr().expect("echo addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut read_half, mut write_half) = stream.into_split();
+                    let _ = tokio::io::copy(&mut read_half, &mut write_half).await;
+                    let _ = write_half.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn tunnel_egress_ws_duplex_loopback_echo() {
+        use crate::tunnel_mux::{DEFAULT_STREAM_WINDOW_BYTES, Frame};
+        let registry = Arc::new(BrowserAttachmentRegistry::new(Arc::new(BrowserTicketStore::new())));
+        let echo_port = spawn_echo_tcp().await;
+        let ticket = registry
+            .register(attachment_binding("ses_egress_duplex", "conn_duplex", 1))
+            .expect("register mints ticket");
+        let port = spawn_tunnel_harness(registry.clone()).await;
+        let mut client = raw_ws_handshake(port, &ticket_headers(&ticket, "ses_egress_duplex", "conn_duplex"))
+            .await
+            .unwrap_or_else(|status| panic!("upgrade must succeed (101), got {status}"));
+
+        client
+            .send_mux(&Frame::Open {
+                stream_id: 1,
+                host: "127.0.0.1".to_owned(),
+                port: echo_port,
+                initial_window: 4096,
+            })
+            .await;
+        assert_eq!(
+            client.next_mux().await,
+            Frame::Opened {
+                stream_id: 1,
+                initial_window: DEFAULT_STREAM_WINDOW_BYTES,
+            }
+        );
+
+        // DATA 'x' (120) round-trips through the real TCP echo server.
+        client
+            .send_mux(&Frame::Data {
+                stream_id: 1,
+                data: vec![120],
+            })
+            .await;
+        assert_eq!(
+            client.next_mux().await,
+            Frame::Data {
+                stream_id: 1,
+                data: vec![120]
+            }
+        );
+
+        client
+            .send_mux(&Frame::Data {
+                stream_id: 1,
+                data: b"hello tunnel".to_vec(),
+            })
+            .await;
+        assert_eq!(
+            client.next_mux().await,
+            Frame::Data {
+                stream_id: 1,
+                data: b"hello tunnel".to_vec(),
+            }
+        );
+
+        // FIN half-closes the target; the echo server EOFs and the
+        // mux answers FIN after the queued echo drains.
+        client.send_mux(&Frame::Fin { stream_id: 1 }).await;
+        assert_eq!(client.next_mux().await, Frame::Fin { stream_id: 1 });
+
+        client.close().await;
+        registry.unregister("ses_egress_duplex", "conn_duplex", 1);
+        assert!(registry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tunnel_attachment_replacement_closes_prior_4002_and_revokes() {
+        use crate::tunnel_mux::{Frame, ResetCode};
+        let registry = Arc::new(BrowserAttachmentRegistry::new(Arc::new(BrowserTicketStore::new())));
+        let first = attachment_binding("ses_replace", "conn_replace", 1);
+        let ticket = registry.register(first.clone()).expect("register mints ticket");
+        let port = spawn_tunnel_harness(registry.clone()).await;
+        let mut client = raw_ws_handshake(port, &ticket_headers(&ticket, "ses_replace", "conn_replace"))
+            .await
+            .unwrap_or_else(|status| panic!("first upgrade must succeed, got {status}"));
+
+        // An unused second ticket for the first attachment.
+        let unused = registry.ticket_store().mint(first.clone()).expect("mint unused");
+
+        // Replacement: same session+connection, next generation.
+        let second = attachment_binding("ses_replace", "conn_replace", 2);
+        let replacement_ticket = registry.register(second.clone()).expect("replacement mints ticket");
+
+        // Prior socket: GOAWAY(ATTACHMENT_CLOSED, "replaced") then
+        // WS close 4002 "replaced" (upstream mux close()).
+        let (frames, code, reason) = client.next_close().await;
+        assert_eq!(code, CLOSE_ATTACHMENT_REPLACED, "prior mux closes 4002");
+        assert_eq!(code, 4002);
+        assert_eq!(reason, "replaced");
+        assert!(
+            frames.contains(&Frame::GoAway {
+                code: ResetCode::AttachmentClosed,
+                reason: "replaced".to_owned(),
+            }),
+            "GOAWAY precedes the close: {frames:?}"
+        );
+
+        // The unused prior ticket is revoked: consume misses and a
+        // fresh upgrade attempt with it is refused 403.
+        assert_eq!(
+            registry
+                .ticket_store()
+                .consume(&unused, &attachment_consume("ses_replace", "conn_replace")),
+            None,
+            "replacement revokes prior outstanding tickets"
+        );
+        match raw_ws_handshake(port, &ticket_headers(&unused, "ses_replace", "conn_replace")).await {
+            Ok(_) => panic!("revoked ticket must not upgrade"),
+            Err(status) => assert_eq!(status, 403, "revoked ticket upgrade refused"),
+        }
+
+        // The replacement ticket consumes against generation 2.
+        assert_eq!(
+            registry
+                .ticket_store()
+                .consume(&replacement_ticket, &attachment_consume("ses_replace", "conn_replace")),
+            Some(second)
+        );
+        registry.unregister("ses_replace", "conn_replace", 2);
+        assert!(registry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tunnel_egress_ws_reserved_port_reset_and_connect_failure() {
+        use crate::tunnel_mux::{Frame, ResetCode};
+        let registry = Arc::new(BrowserAttachmentRegistry::new(Arc::new(BrowserTicketStore::new())));
+        let ticket = registry
+            .register(attachment_binding("ses_reserved", "conn_reserved", 1))
+            .expect("register mints ticket");
+        let port = spawn_tunnel_harness(registry.clone()).await;
+        let mut client = raw_ws_handshake(port, &ticket_headers(&ticket, "ses_reserved", "conn_reserved"))
+            .await
+            .unwrap_or_else(|status| panic!("upgrade must succeed, got {status}"));
+
+        // Blocked management port on loopback: POLICY_DENIED with
+        // the exact upstream reason, no OPENED.
+        client
+            .send_mux(&Frame::Open {
+                stream_id: 1,
+                host: "127.0.0.1".to_owned(),
+                port: 22,
+                initial_window: 4096,
+            })
+            .await;
+        assert_eq!(
+            client.next_mux().await,
+            Frame::Reset {
+                stream_id: 1,
+                code: ResetCode::PolicyDenied,
+                reason: "Target blocked by egress policy: protected local port.".to_owned(),
+            }
+        );
+
+        // Metadata hostname: denied before resolution.
+        client
+            .send_mux(&Frame::Open {
+                stream_id: 2,
+                host: "metadata".to_owned(),
+                port: 8080,
+                initial_window: 4096,
+            })
+            .await;
+        assert_eq!(
+            client.next_mux().await,
+            Frame::Reset {
+                stream_id: 2,
+                code: ResetCode::PolicyDenied,
+                reason: "Target blocked by egress policy: metadata target.".to_owned(),
+            }
+        );
+
+        // Closed loopback port: CONNECT_FAILED.
+        let closed_port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind closed probe");
+            listener.local_addr().expect("closed probe addr").port()
+        };
+        client
+            .send_mux(&Frame::Open {
+                stream_id: 3,
+                host: "127.0.0.1".to_owned(),
+                port: closed_port,
+                initial_window: 4096,
+            })
+            .await;
+        match client.next_mux().await {
+            Frame::Reset {
+                stream_id: 3,
+                code: ResetCode::ConnectFailed,
+                reason,
+            } => assert!(!reason.is_empty(), "connect failure carries a reason"),
+            other => panic!("expected CONNECT_FAILED reset, got {other:?}"),
+        }
+
+        client.close().await;
+        registry.unregister("ses_reserved", "conn_reserved", 1);
     }
 
     // ---- machine link (Noise XX responder) duplex tests ----

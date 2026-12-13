@@ -3736,3 +3736,415 @@ fn machine_link_garbage_frames_close_1008() {
     // (b) Text frame: the WS carrier ends on text before decrypting.
     run_case("text garbage", ws_client_frame(1, b"garbage"));
 }
+
+// ---------------------------------------------------------------------------
+// Round35-3 — black-box machine-link wire interop. Everything below drives
+// the spawned server's `/api/experimental/machine/link` endpoint as a true
+// external Link initiator: raw masked WebSocket frames over `TcpStream`
+// (same handshake shape as `machine_link_garbage_frames_close_1008` above)
+// and a Noise XX handshake built directly on the `snow` dev-dependency —
+// deliberately NOT via the crate's `machine_noise` module, so a bug shared
+// by both in-crate sides cannot pass here. Ed25519 sign-bind proofs are
+// checked with `ed25519-dalek` directly. Wire expectations mirror the r32
+// responder (`src/tunnel_ws.rs` `MachineLinkResponder`): message 2 payload
+// is `home_pub ‖ sign(home, "opencode-link-v1/home:"‖resp_static‖h1)`,
+// message 3 payload is `worker_pub ‖ sign(worker,
+// "opencode-link-v1/machine:"‖worker_static‖h2) ‖ flag ‖ secret` with
+// flag 1 carrying an invite secret (flag 0 + zero secret is the paired-key
+// reconnect shape; the route snapshot's paired list is empty, so only the
+// invite-secret path can admit here).
+// ---------------------------------------------------------------------------
+
+fn machine_link_bb_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Unpadded base64url decode (join `home`/`secret` and the `ocjoin_` payload).
+fn machine_link_bb_b64url_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut nbits: u32 = 0;
+    for &b in input.trim_end_matches('=').as_bytes() {
+        let v: u32 = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a' + 26),
+            b'0'..=b'9' => u32::from(b - b'0' + 52),
+            b'-' => 62,
+            b'_' => 63,
+            _ => panic!("machine_link_bb: invalid base64url byte {b:#x} in {input:?}"),
+        };
+        acc = (acc << 6) | v;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((acc >> nbits) as u8);
+            if nbits > 0 {
+                acc &= (1u32 << nbits) - 1;
+            } else {
+                acc = 0;
+            }
+        }
+    }
+    out
+}
+
+/// Minimal masked-client WebSocket endpoint for the machine-link route:
+/// upgrade 101 over `TcpStream`, then binary frames in, frames out.
+struct MachineLinkBbWs {
+    stream: TcpStream,
+    buffered: Vec<u8>,
+}
+
+impl MachineLinkBbWs {
+    fn connect(port: u16) -> MachineLinkBbWs {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("machine_link_bb: connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("machine_link_bb: read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("machine_link_bb: write timeout");
+        let request = format!(
+            "GET /api/experimental/machine/link HTTP/1.1\r\nHost: {HOST}:{port}\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Authorization: {AUTH}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("machine_link_bb: send upgrade");
+        let mut buffered: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            if let Some((pos, len)) = find_header_end(&buffered) {
+                break pos + len;
+            }
+            let n = stream.read(&mut buf).expect("machine_link_bb: read upgrade response");
+            assert!(n > 0, "machine_link_bb: EOF before 101");
+            buffered.extend_from_slice(&buf[..n]);
+        };
+        let status_line = String::from_utf8_lossy(&buffered[..header_end])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            status_line.contains(" 101"),
+            "machine_link_bb: expected 101 upgrade, got {status_line}"
+        );
+        buffered.drain(..header_end);
+        MachineLinkBbWs { stream, buffered }
+    }
+
+    /// One masked client frame, FIN set, opcode as given (2 = binary).
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) {
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x80 | opcode);
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            panic!("machine_link_bb: client frame too large: {}", payload.len());
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        self.stream.write_all(&frame).expect("machine_link_bb: send frame");
+    }
+
+    fn send_binary(&mut self, payload: &[u8]) {
+        self.send_frame(2, payload);
+    }
+
+    /// Next server frame, or `None` on EOF/timeout with nothing complete.
+    fn recv_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        loop {
+            if self.buffered.len() >= 2 {
+                let rest = self.buffered[1] & 0x7f;
+                let header = if rest < 126 {
+                    2
+                } else if rest == 126 {
+                    4
+                } else {
+                    10
+                };
+                if self.buffered.len() >= header {
+                    let len = match rest {
+                        126 => usize::from(u16::from_be_bytes([self.buffered[2], self.buffered[3]])),
+                        127 => usize::try_from(u64::from_be_bytes(self.buffered[2..10].try_into().unwrap())).unwrap_or(usize::MAX),
+                        n => usize::from(n),
+                    };
+                    if self.buffered.len() >= header + len {
+                        let opcode = self.buffered[0] & 0x0f;
+                        let payload = self.buffered[header..header + len].to_vec();
+                        self.buffered.drain(..header + len);
+                        return Some((opcode, payload));
+                    }
+                }
+            }
+            let mut buf = [0u8; 4096];
+            match self.stream.read(&mut buf) {
+                Ok(0) => return None,
+                Ok(n) => self.buffered.extend_from_slice(&buf[..n]),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Next binary payload; pings are answered with pongs, any close/EOF
+    /// is a test failure naming `label`.
+    fn recv_binary(&mut self, label: &str) -> Vec<u8> {
+        loop {
+            let Some((opcode, payload)) = self.recv_frame() else {
+                panic!("machine_link_bb {label}: connection closed/timed out waiting for a binary frame");
+            };
+            match opcode {
+                2 => return payload,
+                9 => self.send_frame(0xA, &payload),
+                10 => {}
+                8 => panic!(
+                    "machine_link_bb {label}: unexpected close frame payload={:?}",
+                    machine_link_bb_hex(&payload)
+                ),
+                other => panic!("machine_link_bb {label}: unexpected frame opcode {other} len {}", payload.len()),
+            }
+        }
+    }
+
+    /// The refusal shape: a single bare close frame, code 1008, no reason,
+    /// and no application frame before it.
+    fn expect_silent_close_1008(&mut self, label: &str) {
+        loop {
+            let Some((opcode, payload)) = self.recv_frame() else {
+                panic!("machine_link_bb {label}: connection closed/timed out without the expected 1008 close frame");
+            };
+            match opcode {
+                8 => {
+                    assert_eq!(
+                        payload,
+                        vec![0x03, 0xF0],
+                        "machine_link_bb {label}: silent close must be bare policy-violation 1008 (no reason), got {}",
+                        machine_link_bb_hex(&payload)
+                    );
+                    return;
+                }
+                9 => self.send_frame(0xA, &payload),
+                10 => {}
+                other => panic!(
+                    "machine_link_bb {label}: expected bare close as first frame, got opcode {other} len {}",
+                    payload.len()
+                ),
+            }
+        }
+    }
+}
+
+/// Drive one initiator handshake (msg1 → verified msg2 → msg3 with the
+/// given flag/secret) over a fresh connection, returning the socket plus
+/// the finished snow handshake (caller splits transport, or expects the
+/// bare 1008 close for a refused msg3).
+fn machine_link_bb_dial(
+    port: u16,
+    expected_home_pub: &[u8; 32],
+    worker_seed: [u8; 32],
+    flag: u8,
+    secret: [u8; 32],
+    label: &str,
+) -> (MachineLinkBbWs, snow::HandshakeState) {
+    use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+
+    let params = || {
+        "Noise_XX_25519_AESGCM_SHA256"
+            .parse::<snow::params::NoiseParams>()
+            .expect("machine_link_bb: parse Noise pattern")
+    };
+    let worker_static = snow::Builder::new(params())
+        .generate_keypair()
+        .expect("machine_link_bb: generate worker static");
+    assert_eq!(worker_static.public.len(), 32, "machine_link_bb {label}: worker static pub len");
+    assert_eq!(worker_static.private.len(), 32, "machine_link_bb {label}: worker static priv len");
+
+    let mut initiator = snow::Builder::new(params())
+        .local_private_key(&worker_static.private)
+        .expect("machine_link_bb: worker static key rejected")
+        .prologue(b"opencode-link-v1")
+        .expect("machine_link_bb: prologue rejected")
+        .build_initiator()
+        .expect("machine_link_bb: build initiator");
+
+    // Message 1: initiator ephemeral only (32 bytes), empty payload.
+    let mut msg1 = vec![0u8; 65_535];
+    let n1 = initiator.write_message(b"", &mut msg1).expect("machine_link_bb: write msg1");
+    msg1.truncate(n1);
+    assert_eq!(n1, 32, "machine_link_bb {label}: msg1 must be 32 bytes, got {n1}");
+    let h1 = initiator.get_handshake_hash().to_vec();
+    assert_eq!(h1.len(), 32, "machine_link_bb {label}: h1 must be 32 bytes");
+
+    let mut ws = MachineLinkBbWs::connect(port);
+    ws.send_binary(&msg1);
+
+    // Message 2 (192 bytes): responder ephemeral + encrypted static +
+    // encrypted payload `home_pub ‖ sign(home, HOME‖resp_static‖h1)`.
+    let msg2 = ws.recv_binary(&format!("{label} msg2"));
+    assert_eq!(
+        msg2.len(),
+        192,
+        "machine_link_bb {label}: msg2 must be 192 bytes, got {}",
+        msg2.len()
+    );
+    let mut payload2 = vec![0u8; 65_535];
+    let n2 = initiator.read_message(&msg2, &mut payload2).expect("machine_link_bb: read msg2");
+    payload2.truncate(n2);
+    assert_eq!(n2, 96, "machine_link_bb {label}: msg2 payload must be 96 bytes, got {n2}");
+    let claimed_home: [u8; 32] = payload2[..32].try_into().expect("machine_link_bb: msg2 home slice");
+    assert_eq!(
+        claimed_home,
+        *expected_home_pub,
+        "machine_link_bb {label}: msg2 home_pub diverges from join home: join={} claimed={}",
+        machine_link_bb_hex(expected_home_pub),
+        machine_link_bb_hex(&claimed_home)
+    );
+    let remote_static = initiator
+        .get_remote_static()
+        .expect("machine_link_bb: remote static after msg2")
+        .to_vec();
+    let mut home_signed = Vec::with_capacity(21 + 32 + 32);
+    home_signed.extend_from_slice(b"opencode-link-v1/home:");
+    home_signed.extend_from_slice(&remote_static);
+    home_signed.extend_from_slice(&h1);
+    let verifying = VerifyingKey::from_bytes(expected_home_pub).expect("machine_link_bb: join home must be an Ed25519 key");
+    let home_sig = Signature::from_bytes(payload2[32..96].try_into().expect("machine_link_bb: msg2 sig slice"));
+    verifying
+        .verify(&home_signed, &home_sig)
+        .unwrap_or_else(|err| panic!("machine_link_bb {label}: home sign-bind proof over h1 failed: {err}"));
+    let h2 = initiator.get_handshake_hash().to_vec();
+    assert_eq!(h2.len(), 32, "machine_link_bb {label}: h2 must be 32 bytes");
+
+    // Message 3 (193 bytes): encrypted worker static + encrypted payload
+    // `worker_pub ‖ sign(worker, MACHINE‖worker_static‖h2) ‖ flag ‖ secret`.
+    let worker = SigningKey::from_bytes(&worker_seed);
+    let worker_pub: [u8; 32] = *worker.verifying_key().as_bytes();
+    let mut machine_signed = Vec::with_capacity(24 + 32 + 32);
+    machine_signed.extend_from_slice(b"opencode-link-v1/machine:");
+    machine_signed.extend_from_slice(&worker_static.public);
+    machine_signed.extend_from_slice(&h2);
+    let machine_sig = worker.sign(&machine_signed).to_bytes();
+    let mut payload3 = Vec::with_capacity(129);
+    payload3.extend_from_slice(&worker_pub);
+    payload3.extend_from_slice(&machine_sig);
+    payload3.push(flag);
+    payload3.extend_from_slice(&secret);
+    assert_eq!(payload3.len(), 129, "machine_link_bb {label}: msg3 payload len");
+    let mut msg3 = vec![0u8; 65_535];
+    let n3 = initiator.write_message(&payload3, &mut msg3).expect("machine_link_bb: write msg3");
+    msg3.truncate(n3);
+    assert_eq!(n3, 193, "machine_link_bb {label}: msg3 must be 193 bytes, got {n3}");
+    ws.send_binary(&msg3);
+    (ws, initiator)
+}
+
+/// Round35-3 black-box interop, good path: machine_add over HTTP yields
+/// the join payload (`home` + invite `secret`); a snow-direct initiator
+/// completes the XX handshake against the spawned server, verifies the
+/// home sign-bind proof against the join home, is admitted with flag 1 +
+/// the invite secret (welcome = machine name, first transport message),
+/// sends a protocol-3 Frames hello (the exact fields `parse_link_hello`
+/// requires: type/protocol/os/arch/home/instance/processes), and gets
+/// its Frames ping echoed — proving the hello was accepted (a non-hello
+/// first Frames message would close 1008 instead). Wrong-secret variant:
+/// a fresh handshake with a flipped secret byte is refused with a bare
+/// silent 1008 close and no application frame.
+#[test]
+fn machine_link_black_box_interop() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    // Machine add: recover home pubkey + invite secret from the join string.
+    let add_body = "{\"name\":\"bbmlink1\",\"reach\":[{\"type\":\"url\",\"url\":\"https://bbmlink.test\"}]}";
+    let (status, body) = http_request_auth("POST", server.port, "/api/experimental/machine", Some(add_body), Some(AUTH));
+    assert_eq!(status, 200, "machine_link_bb add body: {body}");
+    let join = json_string_after(&body, "\"join\":\"");
+    let join_b64 = join
+        .strip_prefix("ocjoin_")
+        .unwrap_or_else(|| panic!("machine_link_bb: join must start with ocjoin_: {join}"));
+    let join_json = String::from_utf8(machine_link_bb_b64url_decode(join_b64)).expect("machine_link_bb: join payload utf8");
+    let home_b64 = json_string_after(&join_json, "\"home\":\"");
+    let secret_b64 = json_string_after(&join_json, "\"secret\":\"");
+    let home_bytes = machine_link_bb_b64url_decode(&home_b64);
+    assert_eq!(
+        home_bytes.len(),
+        32,
+        "machine_link_bb: join home must decode to 32 bytes, got {}",
+        home_bytes.len()
+    );
+    let expected_home: [u8; 32] = home_bytes[..].try_into().expect("machine_link_bb: join home slice");
+    let secret_bytes = machine_link_bb_b64url_decode(&secret_b64);
+    assert_eq!(
+        secret_bytes.len(),
+        32,
+        "machine_link_bb: invite secret must decode to 32 bytes, got {}",
+        secret_bytes.len()
+    );
+    let invite_secret: [u8; 32] = secret_bytes[..].try_into().expect("machine_link_bb: invite secret slice");
+
+    // Good path: flag 1 + the real invite secret admits an unknown worker key.
+    let (mut ws, initiator) = machine_link_bb_dial(server.port, &expected_home, [7u8; 32], 1, invite_secret, "good-secret");
+    let mut transport = initiator.into_transport_mode().expect("machine_link_bb: initiator transport split");
+
+    // Welcome: first transport message, raw (no Frames tag byte).
+    let welcome_sealed = ws.recv_binary("good-secret welcome");
+    let mut welcome = vec![0u8; 65_535];
+    let wn = transport
+        .read_message(&welcome_sealed, &mut welcome)
+        .expect("machine_link_bb: decrypt welcome");
+    welcome.truncate(wn);
+    assert_eq!(
+        welcome,
+        b"bbmlink1",
+        "machine_link_bb: welcome must carry the admitted machine name, got {:?}",
+        String::from_utf8_lossy(&welcome)
+    );
+
+    // Frames hello (protocol 3): one final piece, tag byte 0 + JSON.
+    let hello = br#"{"type":"hello","protocol":3,"os":"linux","arch":"x86_64","home":"/home/tester","instance":"inst-1","processes":[]}"#;
+    let mut hello_frame = vec![0u8];
+    hello_frame.extend_from_slice(hello);
+    let mut sealed = vec![0u8; hello_frame.len() + 16];
+    let sn = transport
+        .write_message(&hello_frame, &mut sealed)
+        .expect("machine_link_bb: encrypt hello");
+    sealed.truncate(sn);
+    ws.send_binary(&sealed);
+
+    // Open-phase echo: a non-hello Frames message is echoed verbatim.
+    let ping = br#"{"type":"ping"}"#;
+    let mut ping_frame = vec![0u8];
+    ping_frame.extend_from_slice(ping);
+    let mut sealed = vec![0u8; ping_frame.len() + 16];
+    let sn = transport
+        .write_message(&ping_frame, &mut sealed)
+        .expect("machine_link_bb: encrypt ping");
+    sealed.truncate(sn);
+    ws.send_binary(&sealed);
+
+    let echo_sealed = ws.recv_binary("good-secret frames echo");
+    let mut echo = vec![0u8; 65_535];
+    let en = transport
+        .read_message(&echo_sealed, &mut echo)
+        .expect("machine_link_bb: decrypt echo (hello must have been accepted)");
+    echo.truncate(en);
+    assert!(!echo.is_empty(), "machine_link_bb: echo frame must carry a tag byte");
+    assert_eq!(echo[0], 0, "machine_link_bb: echo must be one final Frames piece (tag 0)");
+    assert_eq!(
+        &echo[1..],
+        ping.as_slice(),
+        "machine_link_bb: echo payload must round-trip verbatim"
+    );
+
+    // Wrong-secret variant: fresh handshake, flipped secret byte — the
+    // responder sends nothing and closes bare 1008 after msg3.
+    let mut wrong_secret = invite_secret;
+    wrong_secret[0] ^= 0xff;
+    let (mut ws2, _initiator2) = machine_link_bb_dial(server.port, &expected_home, [8u8; 32], 1, wrong_secret, "wrong-secret");
+    ws2.expect_silent_close_1008("wrong-secret");
+}

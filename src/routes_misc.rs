@@ -12239,26 +12239,58 @@ async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::bod
     invalid("transport", &format!("{model} only supports webrtc transport")).into_response()
 }
 
-async fn browser_tunnel(req: axum::extract::Request) -> impl IntoResponse {
+/// Publish the browser `attached` control for a registered
+/// attachment whose mux is being bound (exactly once per
+/// registration). The attachment registry stays transport-local;
+/// publishing lives here, next to the handler that owns the bus.
+/// Upstream emits this from the plugin `attach` RPC after the
+/// permission sync (`machine.ts:306`, `connection.ts:181-193`)
+/// with `capabilities:["tunnel.ws.v1"]` iff stream-enabled; the
+/// RPC caller is remaining work, at which point emission moves
+/// to the register path and this wrapper's call site goes away.
+/// The upstream `Control` union (`rpc.ts:733-748`) has no
+/// `detached` member, so unregister publishes nothing.
+fn publish_browser_attached_control(s: &crate::AppState, attachment: &crate::tunnel_ws::BrowserAttachment) {
+    let Some(connection_id) = attachment.binding().connection_id.as_deref() else {
+        return;
+    };
+    if !attachment.take_attached_emission() {
+        return;
+    }
+    s.bus.publish(s.bus.envelope(
+        crate::tunnel_ws::BROWSER_CONTROL_EVENT_TYPE,
+        None,
+        crate::tunnel_ws::browser_control_attached_data(connection_id, true),
+    ));
+}
+
+async fn browser_tunnel(State(s): State<crate::AppState>, req: axum::extract::Request) -> impl IntoResponse {
     use axum::extract::FromRequestParts;
     // Pre-upgrade ticket gateway (docs/r23-browser-tunnel.md §6
     // steps 4-5): upstream validates origin/WS/ticket shape and
     // atomically consumes the attachment-bound ticket before
     // upgrading (handlers/experimental/browser-tunnel.ts:152-217;
     // gateway core/src/experimental/browser-tunnel.ts:80-133, 30s
-    // TTL). Rust has no browser plugin host, so tickets are minted
-    // only via the crate-internal `tunnel_ws::mint_browser_ticket`
-    // (future plugin RPC `tunnel.ticket` wiring; no HTTP mint route
-    // exists upstream either) — black-box presentations therefore
-    // still consume-miss to 403, while a minted ticket upgrades to
-    // the local StreamMux echo session (`tunnel_ws::browser_tunnel_ws`,
-    // no egress TCP connect until the §6.6 egress step). The
-    // origin check (`:153`) awaits the CORS config and stays
-    // unwired. Refusals keep the existing shapes: missing/empty
-    // ticket `401` without credentials (auth-middleware shape) /
-    // `403` with, unknown/expired/reused/binding-mismatched ticket
-    // `403`. A `?ticket=` presentation and a non-WS request never
-    // reach the store, so neither burns a ticket (upstream consumes
+    // TTL). Rust has no browser plugin host yet, so tickets are
+    // minted only via the crate-internal
+    // `tunnel_ws::mint_browser_ticket` (direct, echo-seam tickets)
+    // and `tunnel_ws::register_attachment` (parked attachments;
+    // future plugin RPC `attach`/`tunnel.ticket` wiring — no HTTP
+    // mint route exists upstream either), so black-box
+    // presentations still consume-miss to 403. A consumed ticket
+    // upgrades to the egress mux (`tunnel_ws::browser_tunnel_ws_egress`,
+    // real TCP under egress policy) when its binding matches a
+    // registered attachment, else to the StreamMux echo session
+    // test seam (`tunnel_ws::browser_tunnel_ws`). Origin (`:153`
+    // via `isAllowedRequestOrigin`, `cors.ts:22-26`: absent →
+    // allow, same-host → allow, else the CORS allowlist) and the
+    // non-WS `400` (`:157-159`) run before any consume, in
+    // upstream order. Refusals keep the existing shapes:
+    // missing/empty ticket `401` without credentials
+    // (auth-middleware shape) / `403` with,
+    // unknown/expired/reused/binding-mismatched ticket `403`. A
+    // `?ticket=` presentation and a non-WS request never reach
+    // the store, so neither burns a ticket (upstream consumes
     // only after the `:157-181` pre-checks).
     let has_credentials = header_str(req.headers(), "authorization").is_some();
     let ticket = header_str(req.headers(), "x-opencode-browser-ticket");
@@ -12294,11 +12326,32 @@ async fn browser_tunnel(req: axum::extract::Request) -> impl IntoResponse {
             .get("upgrade")
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("websocket"));
-    let ticket_valid = !query_ticket
-        && is_ws_upgrade
-        && crate::tunnel_ws::browser_ticket_present(ticket.as_deref())
-        && crate::tunnel_ws::browser_ticket_store()
-            .consume(
+    // Origin first (upstream `:153`, before the WS check and any
+    // ticket consume): no Origin header passes, a same-host
+    // Origin passes, anything else must be on the CORS allowlist
+    // (`config::cors_origins` + the built-in loopback/tauri/
+    // opencode.ai rules in `is_allowed_request_origin`).
+    let origin_allowed = match header_str(req.headers(), "origin") {
+        None => true,
+        Some(origin) => crate::is_allowed_request_origin(
+            &origin,
+            header_str(req.headers(), "host").as_deref(),
+            &crate::config::cors_origins(&s.directory),
+        ),
+    };
+    if !origin_allowed {
+        return err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "Invalid browser tunnel origin", Vec::new()),
+        )
+        .into_response();
+    }
+    if !is_ws_upgrade {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let consumed_binding = (!query_ticket && crate::tunnel_ws::browser_ticket_present(ticket.as_deref()))
+        .then(|| {
+            crate::tunnel_ws::browser_ticket_store().consume(
                 ticket.as_deref().unwrap_or("").trim(),
                 &crate::tunnel_ws::BrowserTicketConsume {
                     session_id: session_id.as_deref(),
@@ -12307,7 +12360,9 @@ async fn browser_tunnel(req: axum::extract::Request) -> impl IntoResponse {
                     protocol,
                 },
             )
-            .is_some();
+        })
+        .flatten();
+    let ticket_valid = consumed_binding.is_some();
     match crate::tunnel_ws::browser_tunnel_gate(ticket.as_deref(), has_credentials, ticket_valid) {
         crate::tunnel_ws::BrowserTunnelGate::Unauthorized => err_status(
             StatusCode::UNAUTHORIZED,
@@ -12320,9 +12375,22 @@ async fn browser_tunnel(req: axum::extract::Request) -> impl IntoResponse {
         )
         .into_response(),
         crate::tunnel_ws::BrowserTunnelGate::Upgrade => {
+            // Registered attachment → egress mux; direct-mint
+            // ticket with no registration → echo test seam.
+            let attachment = consumed_binding
+                .as_ref()
+                .and_then(|binding| crate::tunnel_ws::attachment_for_binding(binding));
+            if let Some(attachment) = &attachment {
+                publish_browser_attached_control(&s, attachment);
+            }
             let (mut parts, _body) = req.into_parts();
             match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-                Ok(ws) => ws.on_upgrade(|socket| crate::tunnel_ws::browser_tunnel_ws(socket)).into_response(),
+                Ok(ws) => match attachment {
+                    Some(attachment) => ws
+                        .on_upgrade(|socket| crate::tunnel_ws::browser_tunnel_ws_egress(socket, attachment))
+                        .into_response(),
+                    None => ws.on_upgrade(|socket| crate::tunnel_ws::browser_tunnel_ws(socket)).into_response(),
+                },
                 Err(e) => e.into_response(),
             }
         }
