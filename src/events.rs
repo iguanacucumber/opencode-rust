@@ -17,10 +17,10 @@
 
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 static EVENT_CTR: AtomicU64 = AtomicU64::new(0);
 static STREAM_CTR: AtomicU64 = AtomicU64::new(0);
@@ -526,6 +526,148 @@ fn created_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// One filtered (SSE) subscriber's queue entry in [`FilteredRegistry`].
+struct FilteredEntry {
+    /// `None` = unfiltered (every public event); `Some(set)` = exact
+    /// type membership, mirroring upstream `EventFeed.subscribe`
+    /// (`types?.length ? new Set(types) : undefined`).
+    types: Option<Arc<HashSet<String>>>,
+    tx: mpsc::Sender<Value>,
+    /// Set when a matching publish found the queue full: this
+    /// subscriber overflowed its [`SUBSCRIBER_CAPACITY`] queue and is
+    /// lag-closed (terminal, like a broadcast `Lagged` — see
+    /// [`LAGGED_IS_TERMINAL`]). The subscription observes it on its
+    /// next `recv`/`try_recv` and the stream ends, discarding any
+    /// queued-but-undelivered events, matching the broadcast lag
+    /// behaviour it replaces for SSE consumers.
+    lagged: Arc<AtomicBool>,
+}
+
+/// Registry of live filtered subscriptions (see
+/// [`EventBus::subscribe_filtered`]). Shared across [`EventBus`]
+/// clones via `Arc`, like the broadcast senders.
+struct FilteredRegistry {
+    subs: Mutex<HashMap<u64, FilteredEntry>>,
+    next_id: AtomicU64,
+}
+
+impl FilteredRegistry {
+    fn new() -> Self {
+        Self {
+            subs: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, FilteredEntry>> {
+        self.subs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn register(&self, types: Option<Vec<String>>) -> (u64, mpsc::Receiver<Value>, Arc<AtomicBool>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::channel(SUBSCRIBER_CAPACITY);
+        let lagged = Arc::new(AtomicBool::new(false));
+        let entry = FilteredEntry {
+            types: match types {
+                Some(v) if !v.is_empty() => Some(Arc::new(v.into_iter().collect())),
+                _ => None,
+            },
+            tx,
+            lagged: Arc::clone(&lagged),
+        };
+        self.lock().insert(id, entry);
+        (id, rx, lagged)
+    }
+
+    fn remove(&self, id: u64) {
+        self.lock().remove(&id);
+    }
+
+    fn count(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Snapshot of live entries (cloned senders/filters) so publish
+    /// can fan out without holding the lock while cloning events.
+    fn snapshot(&self) -> Vec<(u64, Option<Arc<HashSet<String>>>, mpsc::Sender<Value>, Arc<AtomicBool>)> {
+        self.lock()
+            .iter()
+            .map(|(id, e)| (*id, e.types.clone(), e.tx.clone(), Arc::clone(&e.lagged)))
+            .collect()
+    }
+}
+
+/// A live filtered subscription: the receiver half of the
+/// per-subscriber `mpsc` queue created by
+/// [`EventBus::subscribe_filtered`].
+///
+/// Only events passing the public gate ([`is_public_event`]) and the
+/// captured `types` filter are ever queued (see
+/// [`EventBus::subscribe_filtered`]), so filtered-out and non-public
+/// bursts cannot consume this subscriber's [`SUBSCRIBER_CAPACITY`]
+/// queue. A matching-event overflow marks the subscription lagged
+/// (terminal): the next `recv`/`try_recv` reports closed instead of
+/// delivering queued events, and the entry is removed from the
+/// registry so later publishes skip it. Dropping the subscription
+/// unregisters it.
+pub struct FilteredSubscription {
+    id: u64,
+    registry: Arc<FilteredRegistry>,
+    lagged: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Value>,
+}
+
+impl std::fmt::Debug for FilteredSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilteredSubscription")
+            .field("id", &self.id)
+            .field("lagged", &self.is_lagged())
+            .finish()
+    }
+}
+
+impl FilteredSubscription {
+    /// Next queued (already public- and filter-gated) event, or
+    /// `None` when the subscription is lag-closed, the bus registry
+    /// is gone, or every sender dropped — all terminal for the
+    /// consuming stream, mirroring a broadcast receiver's `Err`.
+    pub async fn recv(&mut self) -> Option<Value> {
+        if self.is_lagged() {
+            return None;
+        }
+        match self.rx.recv().await {
+            Some(v) if !self.is_lagged() => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Non-blocking form of [`Self::recv`]: `Err(Empty)` when nothing
+    /// is queued yet, `Err(Disconnected)` when lag-closed or gone.
+    pub fn try_recv(&mut self) -> Result<Value, mpsc::error::TryRecvError> {
+        if self.is_lagged() {
+            return Err(mpsc::error::TryRecvError::Disconnected);
+        }
+        match self.rx.try_recv() {
+            Ok(v) if !self.is_lagged() => Ok(v),
+            Ok(_) => Err(mpsc::error::TryRecvError::Disconnected),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether this subscription overflowed its queue (terminal;
+    /// see [`FilteredSubscription`] docs).
+    #[must_use]
+    pub fn is_lagged(&self) -> bool {
+        self.lagged.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FilteredSubscription {
+    fn drop(&mut self) {
+        self.registry.remove(self.id);
+    }
+}
+
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<Value>,
@@ -543,6 +685,12 @@ pub struct EventBus {
     /// keyed by the `server.connected` seed stream id. Shared across
     /// clones (`Arc`), like the broadcast senders.
     pub streams: Arc<StreamRegistry>,
+    /// Per-subscriber filtered queues for SSE consumers (see
+    /// [`Self::subscribe_filtered`]). Kept alongside — not instead
+    /// of — the global broadcast `tx` above, so non-SSE consumers of
+    /// [`Self::subscribe`] (and `session_event` publishers feeding
+    /// them) keep the exact pre-existing broadcast shape/semantics.
+    filtered: Arc<FilteredRegistry>,
 }
 
 impl Default for EventBus {
@@ -561,13 +709,84 @@ impl EventBus {
             spaces,
             space_bus,
             streams: Arc::new(StreamRegistry::new()),
+            filtered: Arc::new(FilteredRegistry::new()),
         }
     }
     pub fn publish(&self, event: Value) {
+        // Pre-offer filtering for SSE subscribers first (only
+        // matching, public events are queued per subscriber), then
+        // the unchanged global broadcast for non-SSE consumers.
+        self.fanout_filtered(&event);
         let _ = self.tx.send(event);
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.tx.subscribe()
+    }
+
+    /// Subscribe a filtered (SSE-shaped) consumer, mirroring
+    /// upstream `EventFeed.subscribe(types)` (`event-feed.ts`):
+    /// creates a dedicated bounded queue of [`SUBSCRIBER_CAPACITY`]
+    /// with the `types` filter captured (`None`/empty = unfiltered),
+    /// and [`Self::publish`] fans out to it *before* queueing —
+    /// non-public events ([`is_public_event`]) and events outside
+    /// the filter are dropped at publish time and never consume
+    /// queue capacity, so a burst of irrelevant traffic cannot
+    /// lag-close this subscriber. Matching events that overflow the
+    /// queue lag-close only this subscriber ([`LAGGED_IS_TERMINAL`]).
+    ///
+    /// The global broadcast behind [`Self::subscribe`] is untouched:
+    /// every publish still reaches broadcast receivers unfiltered,
+    /// preserving the shape non-SSE consumers (e.g. internal
+    /// `session_event` observers) rely on. The `server.connected`
+    /// seed frame and per-stream space/extension frames bypass this
+    /// subscription entirely (handler-side, as upstream), so they
+    /// are never subject to the filter.
+    pub fn subscribe_filtered(&self, types: Option<Vec<String>>) -> FilteredSubscription {
+        let (id, rx, lagged) = self.filtered.register(types);
+        FilteredSubscription {
+            id,
+            registry: Arc::clone(&self.filtered),
+            lagged,
+            rx,
+        }
+    }
+
+    /// Fan `event` out to filtered subscribers whose captured filter
+    /// (and the public gate) it passes. Non-blocking (`try_send`):
+    /// a full queue lag-closes only that subscriber and unregisters
+    /// it; a closed receiver is likewise unregistered. Returns
+    /// whether any matching live subscriber was offered the event.
+    fn fanout_filtered(&self, event: &Value) -> bool {
+        let snapshot = self.filtered.snapshot();
+        if snapshot.is_empty() {
+            return false;
+        }
+        if !is_public_event(event) {
+            return false;
+        }
+        let ty = event.get("type").and_then(Value::as_str);
+        let mut offered = false;
+        let mut dead: Vec<u64> = Vec::new();
+        for (id, types, tx, lagged) in snapshot {
+            if let Some(set) = &types {
+                if !ty.is_some_and(|t| set.contains(t)) {
+                    continue;
+                }
+            }
+            match tx.try_send(event.clone()) {
+                Ok(()) => offered = true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    lagged.store(true, Ordering::SeqCst);
+                    dead.push(id);
+                    offered = true;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => dead.push(id),
+            }
+        }
+        for id in dead {
+            self.filtered.remove(id);
+        }
+        offered
     }
 
     /// Build a V2-shaped envelope without publishing it.
@@ -1867,18 +2086,31 @@ mod stream_registry_tests {
 }
 
 impl EventBus {
-    /// Number of live receivers on the main channel
-    /// ([`Self::subscribe`]): `tx.receiver_count()`.
+    /// Number of live receivers on the main channel: global
+    /// broadcast receivers ([`Self::subscribe`], `tx.receiver_count()`)
+    /// plus live filtered subscriptions
+    /// ([`Self::subscribe_filtered`]; see
+    /// [`Self::filtered_subscriber_count`]).
     ///
-    /// Zero on a fresh bus (the channel's initial receiver is dropped
-    /// at construction), incremented per subscription and decremented
-    /// when a receiver is dropped. Clones share one channel, so a
-    /// subscription made through a clone counts here too. This is a
-    /// point-in-time snapshot: a receiver may drop immediately after
-    /// the count is read.
+    /// Zero on a fresh bus (the broadcast channel's initial receiver
+    /// is dropped at construction), incremented per subscription and
+    /// decremented when a receiver is dropped (a lag-closed filtered
+    /// subscription is unregistered at overflow). Clones share both
+    /// channels, so a subscription made through a clone counts here
+    /// too. This is a point-in-time snapshot: a receiver may drop
+    /// immediately after the count is read.
     #[must_use]
     pub fn subscriber_count(&self) -> usize {
-        self.tx.receiver_count()
+        self.tx.receiver_count() + self.filtered.count()
+    }
+
+    /// Number of live filtered subscriptions
+    /// ([`Self::subscribe_filtered`]) — the per-subscriber queues
+    /// [`Self::publish`] fans out to before queueing. See
+    /// [`Self::subscriber_count`] for the combined count.
+    #[must_use]
+    pub fn filtered_subscriber_count(&self) -> usize {
+        self.filtered.count()
     }
 
     /// Number of live receivers on the space channel
@@ -1906,18 +2138,21 @@ impl EventBus {
     /// at least one receiver (see [`Self::has_subscribers`]).
     ///
     /// Returns `true` when the event was handed to the broadcast
-    /// channel, `false` when there were no receivers — in which case
-    /// nothing is sent or queued for later subscribers, matching
-    /// [`Self::publish`]'s drop-on-no-subscribers behaviour — or when
-    /// every receiver dropped between the check and the send. Lets
-    /// hot-path publishers skip work (e.g. envelope building) when
-    /// nobody is listening.
+    /// channel or offered to a matching filtered subscriber, `false`
+    /// when there were no receivers — in which case nothing is sent
+    /// or queued for later subscribers, matching [`Self::publish`]'s
+    /// drop-on-no-subscribers behaviour — or when every receiver
+    /// dropped between the check and the send. Lets hot-path
+    /// publishers skip work (e.g. envelope building) when nobody is
+    /// listening.
     #[must_use]
     pub fn publish_if_subscribed(&self, event: Value) -> bool {
         if !self.has_subscribers() {
             return false;
         }
-        self.tx.send(event).is_ok()
+        let filtered = self.fanout_filtered(&event);
+        let broadcast = self.tx.send(event).is_ok();
+        filtered || broadcast
     }
 }
 
@@ -2084,6 +2319,150 @@ mod subscriber_count_tests {
         drop(rx);
         assert_eq!(bus.subscriber_count(), 0);
         assert!(!bus.publish_if_subscribed("alpha", json!({"key": "k2"})));
+    }
+}
+
+#[cfg(test)]
+mod filtered_subscription_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Regression for pre-queue filtering: a slow subscriber filtered
+    /// to one rare type must not be lag-closed by a >capacity flood of
+    /// filtered-out types, and must still receive a later matching
+    /// sentinel (twice — stream stayed open).
+    #[test]
+    fn filtered_out_flood_does_not_consume_queue_or_lag_close() {
+        let bus = EventBus::new();
+        let mut slow = bus.subscribe_filtered(Some(vec!["credential.switched".to_string()]));
+        assert_eq!(bus.filtered_subscriber_count(), 1);
+        assert_eq!(bus.subscriber_count(), 1);
+
+        // 5000 filtered-out (but public) events > 4096 queue capacity,
+        // published while `slow` never reads.
+        for i in 0..5000 {
+            bus.publish(json!({"type": "session.created", "data": {"i": i}}));
+        }
+        assert!(!slow.is_lagged(), "filtered-out flood must not lag-close the subscriber");
+        assert_eq!(bus.filtered_subscriber_count(), 1, "subscriber still registered");
+        assert_eq!(
+            slow.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "nothing filtered leaked into the queue"
+        );
+
+        for sentinel in [1, 2] {
+            bus.publish(json!({"type": "credential.switched", "data": {"sentinel": sentinel}}));
+            assert_eq!(
+                slow.try_recv().expect("matching sentinel delivered after flood"),
+                json!({"type": "credential.switched", "data": {"sentinel": sentinel}}),
+            );
+            assert!(!slow.is_lagged(), "stream stayed open after sentinel {sentinel}");
+        }
+
+        drop(slow);
+        assert_eq!(bus.filtered_subscriber_count(), 0, "drop unregisters");
+        assert_eq!(bus.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn filtered_subscription_applies_public_gate_and_filter_broadcast_unchanged() {
+        let bus = EventBus::new();
+        let mut raw = bus.subscribe();
+        let mut all = bus.subscribe_filtered(None);
+        let mut creds = bus.subscribe_filtered(Some(vec!["credential.switched".to_string()]));
+        assert_eq!(bus.filtered_subscriber_count(), 2);
+        assert_eq!(bus.subscriber_count(), 3);
+
+        // Non-public bus type: dropped pre-queue for filtered subs,
+        // but the global broadcast consumer still receives it verbatim.
+        bus.publish(json!({"type": "session.updated", "data": {}}));
+        assert_eq!(all.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert_eq!(creds.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert_eq!(
+            raw.try_recv().expect("broadcast unchanged"),
+            json!({"type": "session.updated", "data": {}})
+        );
+
+        // Public but filtered out for `creds`; delivered to `all` and broadcast.
+        bus.publish(json!({"type": "session.created", "data": {}}));
+        assert_eq!(
+            all.try_recv().expect("public delivered"),
+            json!({"type": "session.created", "data": {}})
+        );
+        assert_eq!(creds.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert_eq!(
+            raw.try_recv().expect("broadcast unchanged"),
+            json!({"type": "session.created", "data": {}})
+        );
+
+        // Matching type reaches both filtered subs (+ broadcast).
+        bus.publish(json!({"type": "credential.switched", "data": {}}));
+        assert_eq!(
+            creds.try_recv().expect("matching delivered"),
+            json!({"type": "credential.switched", "data": {}})
+        );
+        assert_eq!(
+            all.try_recv().expect("unfiltered delivered"),
+            json!({"type": "credential.switched", "data": {}})
+        );
+
+        // Empty filter = unfiltered, like `None`.
+        let mut empty_filter = bus.subscribe_filtered(Some(vec![]));
+        bus.publish(json!({"type": "session.created", "data": {"n": 1}}));
+        assert!(empty_filter.try_recv().is_ok(), "empty filter matches everything public");
+    }
+
+    #[test]
+    fn matching_flood_over_capacity_lags_only_slow_filtered_subscriber() {
+        let bus = EventBus::new();
+        let mut slow = bus.subscribe_filtered(None);
+        let mut fast = bus.subscribe_filtered(None);
+
+        for i in 0..SUBSCRIBER_CAPACITY + 8 {
+            bus.publish(json!({"type": "session.created", "data": {"i": i}}));
+            assert_eq!(
+                fast.try_recv().expect("fast receiver keeps up"),
+                json!({"type": "session.created", "data": {"i": i}}),
+            );
+        }
+        assert!(slow.is_lagged(), "slow matching-event overflow lag-closes only it");
+        assert!(!fast.is_lagged());
+        assert_eq!(
+            slow.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected),
+            "lagged is terminal, queue discarded"
+        );
+        assert_eq!(bus.filtered_subscriber_count(), 1, "lagged subscriber unregistered at overflow");
+
+        bus.publish(json!({"type": "session.created", "data": {"sentinel": true}}));
+        assert_eq!(
+            fast.try_recv().expect("fast unaffected"),
+            json!({"type": "session.created", "data": {"sentinel": true}}),
+        );
+        assert_eq!(
+            slow.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected),
+            "lagged subscriber gets no sentinel"
+        );
+
+        drop(fast);
+        assert_eq!(bus.filtered_subscriber_count(), 0);
+    }
+
+    #[test]
+    fn publish_if_subscribed_reaches_filtered_only_subscribers() {
+        let bus = EventBus::new();
+        let mut sub = bus.subscribe_filtered(Some(vec!["session.created".to_string()]));
+        assert!(bus.has_subscribers());
+        assert!(bus.publish_if_subscribed(json!({"type": "session.created", "data": {}})));
+        assert_eq!(
+            sub.try_recv().expect("filtered-only delivery"),
+            json!({"type": "session.created", "data": {}})
+        );
+        drop(sub);
+        assert!(!bus.has_subscribers());
+        assert!(!bus.publish_if_subscribed(json!({"type": "session.created", "data": {}})));
     }
 }
 

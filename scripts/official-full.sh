@@ -24,7 +24,7 @@
 #      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
 #   remaining C -> NOT-RUN       (29 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 70 for 69 files (40 unique runnable + 29 NOT-RUN).
+# runner mentions total 71 for 69 files (41 unique runnable + 28 NOT-RUN).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -95,7 +95,7 @@ ROWS=(
 	"persistent-pty-handoff.test.ts|C|NOT-RUN|Direct makePersistentPtyHandoff + core PersistentPty + TestClock; no HTTP (r10 No)"
 	"persistent-pty.test.ts|C|NOT-RUN|ServerProcess.start unshimmed; fakeDaemon injection; native PTY binary; WS connect (r10 No)"
 	"process.test.ts|C|NOT-RUN|ServerProcess.start frontend-transform callback SUT; direct ServerAuth; raw node:net smuggling (r10 No)"
-	"provider.test.ts|C|NOT-RUN|createRoutes; provider registered via SdkPlugins Context.get + Plugin.define (r10 No)"
+	"provider.test.ts|C|upstream-c|Shim createRoutes fake SdkPlugins pending registry + provider pending filter; Rust config provider served (r21 1/1)"
 	"pty-socket.property.test.ts|C|NOT-RUN|Direct runPtySocket with fake Effect Socket; fast-check property test (r10 No)"
 	"pty-socket.test.ts|C|NOT-RUN|Direct runPtySocket handler with in-memory fake Socket + Queue (r10 No)"
 	"pty-transport.test.ts|B|upstream-b|Black-box PTY create/token HTTP + real WebSocket connect replay/resize (official B; r10 notes ServerProcess.start path vacuous)"

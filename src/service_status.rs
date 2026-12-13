@@ -528,4 +528,86 @@ mod tests {
         assert_eq!(shared.error().as_deref(), Some("boot exploded"));
         assert_eq!(shared.snapshot().error.as_deref(), Some("boot exploded"));
     }
+
+    // Upstream `Status.make({initial})` (`service-status.ts:18-19`): the
+    // initial state is observable verbatim via `current`, for every state.
+    #[test]
+    fn initial_state_matches_upstream_make_initial() {
+        for state in [
+            ServiceState::Starting,
+            ServiceState::Ready,
+            ServiceState::Stopping,
+            ServiceState::Failed,
+        ] {
+            let status = ServiceStatus::with_state(state);
+            assert_eq!(status.state, state, "initial {state:?}");
+            assert_eq!(status.state.as_str(), state.as_str());
+            assert_eq!(status.error, None, "initial {state:?} carries no error payload");
+            assert_eq!(status.is_ready(), state == ServiceState::Ready);
+            let shared = SharedServiceStatus::with_state(state);
+            assert_eq!(shared.snapshot(), status, "shared initial {state:?}");
+        }
+        // No options: upstream defaults to `starting` (`service-status.ts:19`).
+        assert_eq!(SharedServiceStatus::new().snapshot(), ServiceStatus::new());
+        assert_eq!(SharedServiceStatus::default().state(), ServiceState::Starting);
+    }
+
+    // Upstream `ready`/`fail` are identity updates unless `starting`
+    // (`service-status.ts:26-27`): a status made in a non-starting initial
+    // state keeps that state through both, and only `beginStopping` moves
+    // it (failure is kept "until shutdown" begins).
+    #[test]
+    fn ready_and_fail_are_identity_from_non_starting_initials() {
+        for initial in [ServiceState::Ready, ServiceState::Failed, ServiceState::Stopping] {
+            let mut status = ServiceStatus::with_state(initial);
+            assert!(!status.ready(), "ready from {initial:?} must be a no-op");
+            assert_eq!(status.state, initial);
+            assert!(!status.fail(), "fail from {initial:?} must be a no-op");
+            assert_eq!(status.state, initial);
+            assert_eq!(status.error, None);
+        }
+        // `failed -> stopping` via beginStopping (upstream `:20-22` maps
+        // every non-stopping state to stopping), then stopping sticks.
+        let mut status = ServiceStatus::with_state(ServiceState::Failed);
+        assert!(status.begin_stopping());
+        assert_eq!(status.state, ServiceState::Stopping);
+        assert!(!status.ready());
+        assert!(!status.fail());
+        assert_eq!(status.state, ServiceState::Stopping);
+    }
+
+    // Upstream `Ref` semantics (`service-status.ts:19-29`): an update made
+    // through one handle is what every other handle reads via `current`
+    // (the Rust notification analogue is shared-state observation through
+    // clones/snapshots; upstream has no subscription API). No-op updates
+    // leave the observed snapshot unchanged.
+    #[test]
+    fn shared_clones_observe_upstream_ref_transitions() {
+        let status = SharedServiceStatus::new();
+        let observer = status.clone();
+        assert_eq!(observer.state(), ServiceState::Starting);
+
+        assert!(status.ready());
+        assert_eq!(observer.snapshot().state, ServiceState::Ready);
+        // No-op updates are not transitions: the snapshot is unchanged.
+        let before = observer.snapshot();
+        assert!(!status.ready());
+        assert!(!observer.fail());
+        assert_eq!(observer.snapshot(), before);
+
+        assert!(observer.begin_stopping());
+        assert_eq!(status.state(), ServiceState::Stopping);
+        assert!(!status.begin_stopping());
+        assert_eq!(status.snapshot().state, ServiceState::Stopping);
+
+        // The three upstream tests replayed through shared handles:
+        // startup failure stays failed across later ready/fail attempts.
+        let failing = SharedServiceStatus::new();
+        let watcher = failing.clone();
+        assert!(failing.fail());
+        assert!(!watcher.ready());
+        assert!(!failing.fail());
+        assert_eq!(watcher.state(), ServiceState::Failed);
+        assert!(!watcher.is_ready());
+    }
 }

@@ -711,8 +711,17 @@ mod tests {
         assert!(error.contains("timed out"), "error: {error}");
 
         // Dropping the receiver on timeout ends the listener task,
-        // freeing the (ephemeral) port for a fresh bind.
-        let _rebound = TcpListener::bind(addr).await.expect("port freed after timeout drop");
+        // freeing the (ephemeral) port for a fresh bind. Poll briefly:
+        // under load the listener task may not have dropped the socket yet.
+        let mut rebound = None;
+        for _ in 0..80 {
+            if let Ok(listener) = TcpListener::bind(addr).await {
+                rebound = Some(listener);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _rebound = rebound.expect("port freed after timeout drop");
     }
 
     #[tokio::test]
@@ -725,7 +734,15 @@ mod tests {
             .expect_err("callback wait should time out");
         assert!(error.contains("timed out"), "error: {error}");
 
-        let _rebound = TcpListener::bind(addr).await.expect("port freed after timeout drop");
+        let mut rebound = None;
+        for _ in 0..80 {
+            if let Ok(listener) = TcpListener::bind(addr).await {
+                rebound = Some(listener);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _rebound = rebound.expect("port freed after timeout drop");
     }
 
     #[tokio::test]

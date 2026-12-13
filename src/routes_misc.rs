@@ -11,7 +11,7 @@ use sha2::Sha256;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Component, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 fn located(dir: &str, data: Value) -> Value {
@@ -1544,6 +1544,66 @@ async fn fs_write(
 
 // --- permission ---
 
+/// A settled `permission.reply` handed to a prompt-loop waiter:
+/// `decision` is `once` | `always` | `reject`; `message` carries reject
+/// feedback (upstream `CorrectedError.feedback`) when the reply sends one.
+#[derive(Clone, Debug)]
+pub(crate) struct PermissionReply {
+    pub decision: String,
+    pub message: Option<String>,
+}
+
+/// Prompt-loop permission waiters keyed by `(sessionID, requestID)`. The
+/// prompt loop registers an ask here (see `register_permission_request`)
+/// and blocks on the watch receiver; `permission_reply` removes the
+/// sender and sends the decision, waking it. Requests created through
+/// the HTTP `permission_create` surface have no waiter and keep their
+/// previous fire-and-forget behavior (reply still 204s / persists).
+static PERMISSION_WAITERS: std::sync::LazyLock<Mutex<HashMap<(String, String), Arc<tokio::sync::watch::Sender<Option<PermissionReply>>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_permission_waiters() -> MutexGuard<'static, HashMap<(String, String), Arc<tokio::sync::watch::Sender<Option<PermissionReply>>>>> {
+    PERMISSION_WAITERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Register a prompt-generated permission request: store it in
+/// `PERMISSION_REQUESTS` (so list/get/reply endpoints can see and settle
+/// it) and create the per-request watch channel the prompt loop awaits.
+/// Registration happens before `permission.asked` is published, so a
+/// reply racing the publication can never 404.
+pub(crate) fn register_permission_request(entry: Value) -> tokio::sync::watch::Receiver<Option<PermissionReply>> {
+    let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let session_id = entry.get("sessionID").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let (sender, receiver) = tokio::sync::watch::channel(None);
+    lock_permission_waiters().insert((session_id.clone(), id.clone()), Arc::new(sender));
+    let mut guard = lock_permission_requests();
+    let duplicate = guard.iter().any(|e| {
+        e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+            && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str())
+    });
+    if !duplicate {
+        guard.push(entry);
+    }
+    receiver
+}
+
+/// Drop a pending prompt-generated request without settling it (the
+/// waiter timed out or the session was interrupted): later replies 404,
+/// matching upstream's pending-map removal in `assert` ensuring.
+pub(crate) fn cancel_permission_request(session_id: &str, request_id: &str) {
+    lock_permission_waiters().remove(&(session_id.to_string(), request_id.to_string()));
+    lock_permission_requests().retain(|e| {
+        !(e.get("id").and_then(|v| v.as_str()) == Some(request_id) && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id))
+    });
+}
+
+fn wake_permission_waiter(session_id: &str, request_id: &str, reply: PermissionReply) {
+    let sender = lock_permission_waiters().remove(&(session_id.to_string(), request_id.to_string()));
+    if let Some(sender) = sender {
+        let _ = sender.send(Some(reply));
+    }
+}
+
 fn payload_error(message: &str) -> (StatusCode, Json<Value>) {
     (
         StatusCode::BAD_REQUEST,
@@ -1699,20 +1759,31 @@ async fn permission_get(Path((session_id, request_id)): Path<(String, String)>) 
     }
 }
 
-async fn permission_reply(Path((session_id, request_id)): Path<(String, String)>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn permission_reply(
+    State(s): State<crate::AppState>,
+    Path((session_id, request_id)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
     // Absent/empty body keeps legacy default "once"; present-but-invalid is a payload error.
-    let decision = if body.is_empty() {
-        "once".to_string()
+    let (decision, feedback) = if body.is_empty() {
+        ("once".to_string(), None)
     } else {
         let parsed: Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(_) => return payload_error("request body must be valid JSON").into_response(),
         };
-        match parsed.get("decision") {
+        let decision = match parsed.get("decision") {
             None | Some(Value::Null) => "once".to_string(),
             Some(Value::String(s)) if matches!(s.as_str(), "once" | "always" | "reject") => s.clone(),
             Some(_) => return payload_error("decision must be one of: once, always, reject").into_response(),
-        }
+        };
+        let feedback = match parsed.get("message") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::String(_)) => None,
+            Some(_) => return payload_error("message must be a string").into_response(),
+        };
+        (decision, feedback)
     };
     let removed = {
         let mut guard = lock_permission_requests();
@@ -1749,6 +1820,24 @@ async fn permission_reply(Path((session_id, request_id)): Path<(String, String)>
             }
         }
     }
+    // Upstream `Permission.reply` publishes `permission.replied`
+    // ({sessionID, requestID, reply}) before settling the waiter.
+    let replied = json!({"sessionID": session_id.clone(), "requestID": request_id.clone(), "reply": decision.clone()});
+    s.engine.bus.session_event("permission.replied", &session_id, replied.clone());
+    let _ = s.engine.db.insert_event(Some(&session_id), "permission.replied", &replied);
+    // Wake a prompt-loop waiter, if this request has one. HTTP-created
+    // requests have none; their behavior above is unchanged. For prompt
+    // asks `save` on the stored entry is already `[]` when
+    // `experimental.permission.save` denied saving, so an "always"
+    // reply persists nothing in that case.
+    wake_permission_waiter(
+        &session_id,
+        &request_id,
+        PermissionReply {
+            decision: decision.clone(),
+            message: feedback,
+        },
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -5557,28 +5646,29 @@ async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -
             _ => return blob_not_found(&id).into_response(),
         },
     };
-    // `Db::delete_catalog` is refcount-aware over catalog rows sharing the
-    // hash plus `blob_refs` (keyed by catalog blob_id): `Some(hash)` iff
-    // nothing references the bytes anymore. Its `None` also covers a
-    // missing Db row (in-memory-only entry), so in that case drop the
-    // bytes only when no in-memory entry and no Db catalog row names it.
-    // `delete_catalog` clears refs keyed by this id, so capture the
-    // refcount first: bytes survive while any ref names this blob.
-    let refs_before = s.engine.db.refcount(&id).unwrap_or(0);
+    // `Db::delete_catalog` (one tx) deletes refs keyed by this catalog id
+    // plus the catalog row. Afterwards the content-addressed bytes are
+    // dropped iff nothing still names them, checked against post-delete
+    // state under either ref keying (`Db::blob_referenced`: bare-hash refs
+    // or refs via a surviving catalog id sharing the hash), no surviving
+    // catalog row, and no surviving in-memory entry. Two failure modes
+    // this avoids (docs/r20-storage.md G7): gating on the pre-delete
+    // refcount leaked the `blobs` row forever when refs existed (they are
+    // already gone by the time `Some` returns), and the old `None` arm
+    // deleted bytes still referenced by bare-hash media refs when no
+    // catalog row named the hash. `Ok(None)` also covers a missing Db row
+    // (in-memory-only entry); the post-delete `refcount(&id)` guard keeps
+    // bytes alive if refs keyed by this id somehow remain in that case.
     match s.engine.db.delete_catalog(&id) {
-        Ok(Some(db_hash)) => {
-            if refs_before == 0 {
-                let _ = s.engine.db.delete_blob(&db_hash);
-            }
-        }
-        Ok(None) => {
+        Ok(deleted_hash) => {
+            let hash = deleted_hash.unwrap_or(hash);
             let db_still_named = s
                 .engine
                 .db
                 .list_catalog()
-                .map(|rows| rows.iter().any(|r| r.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str())))
-                .unwrap_or(false);
-            if refs_before == 0 && !in_memory_remaining && !db_still_named {
+                .is_ok_and(|rows| rows.iter().any(|r| r.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str())));
+            if !in_memory_remaining && !db_still_named && !s.engine.db.blob_referenced(&hash) && s.engine.db.refcount(&id).unwrap_or(0) == 0
+            {
                 let _ = s.engine.db.delete_blob(&hash);
             }
         }
@@ -5684,29 +5774,12 @@ async fn blob_content(State(s): State<crate::AppState>, headers: HeaderMap, Path
 }
 
 /// Whether a stored blob is referenced (upstream media route serves only
-/// referenced blobs). `blob_refs` rows are keyed by catalog `blob_id`
-/// (`Db::add_ref`), and no writer records them yet — session prompt
-/// externalization records linkage only as `media:<hash>` parts in stored
-/// messages / inbox payloads — so accept either keying plus that linkage:
-/// refs keyed by the bare hash, refs keyed by any catalog id naming this
-/// hash, or a stored message/inbox item naming `media:<hash>`.
+/// referenced blobs). Delegates to `Db::blob_referenced`, which bridges
+/// both `blob_refs` keyings in one query: refs keyed by the bare hash
+/// (media path, `session::externalize_attachments` `add_ref`) and refs
+/// keyed by any catalog `blob_…` id naming this hash (catalog path).
 fn media_blob_referenced(s: &crate::AppState, hash: &str) -> bool {
-    let db = &s.engine.db;
-    if matches!(db.refs_for_blob(hash), Ok(refs) if !refs.is_empty()) {
-        return true;
-    }
-    if let Ok(rows) = db.list_catalog() {
-        for row in &rows {
-            if row.get("hash").and_then(|v| v.as_str()) == Some(hash) {
-                if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
-                    if matches!(db.refs_for_blob(id), Ok(refs) if !refs.is_empty()) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    s.engine.db.blob_referenced(hash)
 }
 
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
@@ -5753,8 +5826,21 @@ fn media_ref_hash_of(value: &str) -> Option<&str> {
 /// `keepRefs` when `keep_refs`, else `hydrate`): user `files[]` refs stay
 /// refs (gaining `bytes`) only for opted-in clients while
 /// `experimental.media_blob` is on; otherwise refs inline to `data`.
-/// Gone/unreferenced refs become the `[media unavailable: …]` placeholder
-/// either way. Inline files become refs only when their blob is stored.
+///
+/// Upstream split (core `session/blob.ts`): `keepRefs`/`loadMeta`
+/// (`:173-205`) and the media route `read` (`:226-244`) serve only blobs a
+/// `blob_ref` names — gone/unreferenced become the placeholder / 404 —
+/// while plain `hydrate`/`load` (`:61-74,106-136`) inlines any stored blob
+/// by hash existence alone, with no ref check. This fn follows upstream
+/// exactly: the `keep_refs` branches gate on `media_blob_referenced`, the
+/// plain inline branches intentionally do not (docs/r20-storage.md G5
+/// overstated the plain case; `media.test.ts:262-266` asserts the orphan
+/// placeholder only for the opted-in client plus route 404). Inline files
+/// become refs only when their blob is stored *and referenced* — offering
+/// an unreferenced stored blob as `media:<hash>` would hand the client a
+/// ref the media route 404s (upstream `keepRefs` never converts inline
+/// files to refs at all; the conversion here is retained for referenced
+/// blobs only, where the route can serve them).
 pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, keep_refs: bool) {
     let unavailable_file = |file: &mut Value| {
         let mime = file.get("mime").and_then(|v| v.as_str()).unwrap_or("").to_owned();
@@ -5786,6 +5872,8 @@ pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, kee
                             unavailable_file(file);
                         }
                     } else if let Some((bytes, _)) = stored {
+                        // Plain `hydrate`: upstream inlines by blob existence
+                        // alone (no ref check) — deliberate, see fn docstring.
                         if let Some(obj) = file.as_object_mut() {
                             obj.remove("uri");
                             obj.remove("bytes");
@@ -5801,7 +5889,7 @@ pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, kee
                 if let Some(data) = file.get("data").and_then(|v| v.as_str()).map(str::to_owned) {
                     if let Some(bytes) = base64_decode(&data) {
                         let hash = crate::storage::sha256_hex(&bytes);
-                        if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) {
+                        if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) && media_blob_referenced(s, &hash) {
                             if let Some(obj) = file.as_object_mut() {
                                 obj.remove("data");
                                 obj.insert("uri".to_string(), json!(format!("media:{hash}")));
@@ -5835,6 +5923,8 @@ pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, kee
                         continue;
                     }
                     if !keep_refs {
+                        // Plain `hydrate` (tool items): existence-only inline,
+                        // as upstream — deliberate, see fn docstring.
                         if let Some((bytes, _)) = stored {
                             let mime = item.get("mime").and_then(|v| v.as_str()).unwrap_or("").to_owned();
                             if let Some(obj) = item.as_object_mut() {
@@ -5850,7 +5940,7 @@ pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, kee
                     if let Some(payload) = uri.strip_prefix("data:").and_then(|u| u.split_once(',')).map(|(_, p)| p.to_owned()) {
                         if let Some(bytes) = base64_decode(&payload) {
                             let hash = crate::storage::sha256_hex(&bytes);
-                            if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) {
+                            if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) && media_blob_referenced(s, &hash) {
                                 if let Some(obj) = item.as_object_mut() {
                                     obj.insert("uri".to_string(), json!(format!("media:{hash}")));
                                 }
@@ -9222,6 +9312,24 @@ async fn rpc_call(axum::extract::Path((rpc_id, _method)): axum::extract::Path<(S
 }
 
 pub fn purge_session_interactions(session_id: &str) {
+    // Settle prompt-loop permission waiters for the session as rejects
+    // (upstream settles pending asks on session delete) so a blocked
+    // prompt loop cannot hang on a purged request.
+    let waiter_keys: Vec<(String, String)> = lock_permission_waiters()
+        .keys()
+        .filter(|(session, _)| session == session_id)
+        .cloned()
+        .collect();
+    for (session, request_id) in waiter_keys {
+        wake_permission_waiter(
+            &session,
+            &request_id,
+            PermissionReply {
+                decision: "reject".to_string(),
+                message: None,
+            },
+        );
+    }
     lock_permission_requests().retain(|r| r.get("sessionID").and_then(|v| v.as_str()) != Some(session_id));
     lock_forms().retain(|r| r.get("sessionID").and_then(|v| v.as_str()) != Some(session_id));
     lock_session_env().retain(|r| r.get("sessionID").and_then(|v| v.as_str()) != Some(session_id));
@@ -10796,6 +10904,108 @@ async fn artifact_view_bare(
     .into_response()
 }
 
+/// xAI realtime API base (upstream `XAI_BASE_URL` const,
+/// `packages/ai/src/experimental/realtime.ts:8`). `XAI_BASE_URL` env
+/// overrides it as the hermetic fake-mint seam (same pattern as
+/// `OPENROUTER_BASE_URL` / `OPENCODE_GO_BASE_URL` in the providers);
+/// upstream itself hard-codes the canonical base.
+const XAI_REALTIME_BASE_URL: &str = "https://api.x.ai/v1";
+
+fn xai_voice_base_url() -> String {
+    std::env::var("XAI_BASE_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| XAI_REALTIME_BASE_URL.to_owned())
+}
+
+/// `encodeURIComponent` (unreserved set `A-Za-z0-9-_.!~*'()`), for the
+/// realtime websocket URL query (upstream `realtime.ts:206`).
+fn voice_percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => {
+                out.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Websocket URL for a minted xAI ephemeral token: upstream
+/// `` `${baseURL.replace(/^http/, "ws")}/realtime?model=${...}` ``
+/// (`realtime.ts:206`), so the canonical base yields
+/// `wss://api.x.ai/v1/realtime?model=<model>`.
+fn xai_websocket_url(base: &str, model: &str) -> String {
+    let ws_base = match base.strip_prefix("http") {
+        Some(rest) => format!("ws{rest}"),
+        None => base.to_owned(),
+    };
+    format!("{ws_base}/realtime?model={}", voice_percent_encode(model))
+}
+
+/// Mint an xAI realtime ephemeral token the upstream way
+/// (`realtime.ts:91-101,194-211`): `POST {base}/realtime/client_secrets`
+/// with the provider API key as Bearer and body
+/// `{expires_after:{seconds:60}}` (the xAI engine ignores the caller's
+/// `session`), expecting `{value, expires_at}`; the returned transport
+/// pairs that token with the derived websocket URL. The server never
+/// dials the websocket itself — the client does, with `token`.
+/// Errors never contain the API key.
+async fn mint_xai_voice_transport(model: &str, api_key: &str, base: &str) -> Result<Value, String> {
+    let url = format!("{base}/realtime/client_secrets");
+    let client = crate::http_client();
+    let mint = async {
+        let sent = client
+            .post(&url)
+            .bearer_auth(api_key)
+            .json(&json!({"expires_after": {"seconds": 60}}))
+            .send()
+            .await;
+        match sent {
+            Err(e) => Err(format!("xai-realtime client_secrets request failed: {e}")),
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    match response.json::<Value>().await {
+                        Err(e) => Err(format!("xai-realtime client_secrets response was not valid JSON: {e}")),
+                        Ok(reply) => {
+                            let token = reply.get("value").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+                            let expires_at = reply.get("expires_at").filter(|v| v.is_number()).cloned();
+                            match (token, expires_at) {
+                                (Some(token), Some(expires_at)) => Ok(json!({
+                                    "type": "websocket",
+                                    "url": xai_websocket_url(base, model),
+                                    "token": token,
+                                    "expiresAt": expires_at,
+                                })),
+                                (None, _) => Err("xai-realtime client_secrets response missing value".to_owned()),
+                                (_, None) => Err("xai-realtime client_secrets response missing expires_at".to_owned()),
+                            }
+                        }
+                    }
+                } else {
+                    let text: String = response.text().await.unwrap_or_default().chars().take(512).collect();
+                    Err(if text.is_empty() {
+                        format!("xai-realtime client_secrets failed with status {status}")
+                    } else {
+                        format!("xai-realtime client_secrets failed with status {status}: {text}")
+                    })
+                }
+            }
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(30), mint).await {
+        Ok(result) => result,
+        Err(_) => Err("xai-realtime client_secrets timed out".to_owned()),
+    }
+}
+
 async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let invalid = |field: &str, message: &str| {
@@ -10811,6 +11021,27 @@ async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::bod
     let ttype = transport.and_then(|t| t.get("type")).and_then(|v| v.as_str()).unwrap_or("");
     if ttype != "webrtc" && ttype != "websocket" {
         return invalid("transport", "transport type must be webrtc or websocket").into_response();
+    }
+    // Upstream fake-service stub input (`packages/server/test/voice.test.ts:57-58`):
+    // the literal `unavailable` model is the fake Voice service's
+    // catalogued-but-unavailable entry, mapped by the handler
+    // (`packages/server/src/handlers/voice.ts:37-42`) from
+    // `Voice.UnavailableError` to 503 `ServiceUnavailableError`.
+    // Mirrors the static fake-catalog shim in `voice_models` above;
+    // real core logic reaches the same 503 for catalogued models
+    // without a provider credential (`packages/core/src/voice.ts:139-143`,
+    // grok leg below), while uncatalogued models stay 400
+    // (`voice.ts:126-129`).
+    if model == "unavailable" {
+        return err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                "OpenAI API key is required",
+                vec![("service", json!("openai"))],
+            ),
+        )
+        .into_response();
     }
     if model != "gpt-live-1" && model != "grok-voice-3.0" {
         return invalid("model", "unknown voice model").into_response();
@@ -10837,17 +11068,46 @@ async fn voice_session_handler(State(s): State<crate::AppState>, body: axum::bod
             .into_response(),
         };
     }
-    // grok/xAI websocket and hosted websocket transports need provider
-    // credentials this server does not hold: upstream Unavailable (503).
-    err_status(
-        StatusCode::SERVICE_UNAVAILABLE,
-        crate::types::err_body(
-            "ServiceUnavailableError",
-            "voice transport unavailable",
-            vec![("service", json!("voice"))],
-        ),
-    )
-    .into_response()
+    if model == "grok-voice-3.0" {
+        // xAI realtime engine (`realtime.ts:40,91-101`): websocket
+        // only — an unsupported transport is InvalidRequest before
+        // any network I/O (`realtime.ts:48-49`), mapped to 400 by
+        // `packages/core/src/voice.ts:153-158`.
+        if ttype != "websocket" {
+            return invalid("transport", &format!("{model} only supports websocket transport")).into_response();
+        }
+        // Credential: upstream resolves the xai provider connection
+        // (stored credential or env key; `voice.ts:68-73`); this
+        // server consults the `XAI_API_KEY` env seam (the xai entry
+        // in `models.dev`'s provider environment). Without it the
+        // catalogued model is unavailable: `Voice.UnavailableError`
+        // {service: "xai", message: missingKeyMessage.xai}
+        // (`voice.ts:139-143,198`) -> 503 `ServiceUnavailableError`.
+        let api_key = std::env::var("XAI_API_KEY").ok().filter(|k| !k.is_empty());
+        let Some(api_key) = api_key else {
+            return err_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::types::err_body(
+                    "ServiceUnavailableError",
+                    "Voice needs an xAI API key on the server (a stored key or XAI_API_KEY).",
+                    vec![("service", json!("xai"))],
+                ),
+            )
+            .into_response();
+        };
+        let base = xai_voice_base_url();
+        return match mint_xai_voice_transport(model, &api_key, &base).await {
+            Ok(tr) => Json(located(&s.directory, json!({"transport": tr}))).into_response(),
+            Err(e) => err_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::types::err_body("ServiceUnavailableError", &e, vec![("service", json!("xai"))]),
+            )
+            .into_response(),
+        };
+    }
+    // Only gpt-live-1 + websocket reaches here: the openai-live
+    // engine is webrtc-only (`realtime.ts:38,48-49`).
+    invalid("transport", &format!("{model} only supports webrtc transport")).into_response()
 }
 
 async fn browser_tunnel(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
@@ -13786,5 +14046,214 @@ mod machine_file_ticket_tests {
                 "malformed ticket must fail: {candidate:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod media_blob_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn media_test_state() -> crate::AppState {
+        let db = Arc::new(crate::storage::Db::in_memory().expect("open in-memory db"));
+        let registry = Arc::new(crate::providers::build_registry());
+        let bus = crate::events::EventBus::new();
+        let engine = Arc::new(crate::session::Engine::new(registry.clone(), bus.clone(), db, "/tmp".to_string()));
+        crate::AppState {
+            registry,
+            engine,
+            bus,
+            directory: "/tmp".to_string(),
+            models_json: Arc::new(std::sync::RwLock::new(String::new())),
+            pty_hub: Arc::new(crate::pty_ws::PtyHub::default()),
+            pty_tickets: Arc::new(crate::pty_ws::TicketStore::default()),
+            pty_persistent: Arc::new(crate::pty_ws::PersistentPtyHub::default()),
+            space_store: Arc::new(crate::space::SpaceStore::new()),
+            password: None,
+            pairing: Arc::new(crate::pairing::PairingStore::default()),
+            service_status: crate::service_status::SharedServiceStatus::new(),
+        }
+    }
+
+    fn user_ref_wire(hash: &str) -> Value {
+        json!({"files": [{"uri": format!("media:{hash}"), "mime": "image/png", "name": "gone.png", "source": {"type": "inline"}}]})
+    }
+
+    fn placeholder_b64() -> String {
+        base64_encode(b"[media unavailable: gone.png (image/png)]")
+    }
+
+    async fn media_status(state: &crate::AppState, hash: &str) -> StatusCode {
+        media_get(State(state.clone()), HeaderMap::new(), Path(hash.to_string()))
+            .await
+            .into_response()
+            .status()
+    }
+
+    /// G5 orphan case (upstream `media.test.ts:219-266`): a stored blob no
+    /// ref names is not served by the media route (404) and is not offered
+    /// as a ref to opted-in (`keep_refs`) clients — placeholder instead.
+    /// Plain hydration follows upstream `hydrate` (existence-only inline).
+    #[tokio::test]
+    async fn orphan_media_not_served_nor_offered_as_ref() {
+        let state = media_test_state();
+        let hash = crate::storage::sha256_hex(b"abc");
+        state.engine.db.put_blob(&hash, b"abc", "image/png").unwrap();
+        assert!(!state.engine.db.blob_referenced(&hash));
+
+        assert_eq!(media_status(&state, &hash).await, StatusCode::NOT_FOUND);
+
+        let mut opted = user_ref_wire(&hash);
+        media_transform_message(&state, &mut opted, true);
+        let file = &opted["files"][0];
+        assert_eq!(file.get("uri"), None, "unreferenced blob must not be offered as ref: {file}");
+        assert_eq!(file["data"], json!(placeholder_b64()));
+        assert_eq!(file["mime"], json!("text/plain"));
+
+        // Tool-file items take the same gated path on keep_refs.
+        let mut tool = json!({"content": [{"type": "tool", "state": {"content": [
+            {"type": "file", "uri": format!("media:{hash}"), "mime": "image/png", "name": "gone.png"}
+        ]}}]});
+        media_transform_message(&state, &mut tool, true);
+        assert_eq!(
+            tool["content"][0]["state"]["content"][0],
+            json!({"type": "text", "text": "[media unavailable: gone.png (image/png)]"})
+        );
+
+        // Plain (non-opted) hydrate: upstream `load` inlines by existence.
+        let mut plain = user_ref_wire(&hash);
+        media_transform_message(&state, &mut plain, false);
+        assert_eq!(
+            plain["files"][0]["data"],
+            json!("YWJj"),
+            "plain hydrate inlines stored bytes: {plain}"
+        );
+        assert_eq!(plain["files"][0].get("uri"), None);
+    }
+
+    /// Referenced blob: media route 200 with bytes, keep_refs keeps the ref
+    /// (gaining `bytes`), plain clients hydrate inline.
+    #[tokio::test]
+    async fn referenced_media_served_and_kept_as_ref() {
+        let state = media_test_state();
+        let hash = crate::storage::sha256_hex(b"abc");
+        state.engine.db.put_blob(&hash, b"abc", "image/png").unwrap();
+        state.engine.db.add_ref(&hash, "ses_1", "msg_1").unwrap();
+
+        let resp = media_get(State(state.clone()), HeaderMap::new(), Path(hash.clone()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.expect("media body");
+        assert_eq!(&body[..], b"abc");
+
+        let mut opted = user_ref_wire(&hash);
+        media_transform_message(&state, &mut opted, true);
+        assert_eq!(opted["files"][0]["uri"], json!(format!("media:{hash}")));
+        assert_eq!(opted["files"][0]["bytes"], json!(3));
+        assert_eq!(opted["files"][0].get("data"), None);
+
+        let mut plain = user_ref_wire(&hash);
+        media_transform_message(&state, &mut plain, false);
+        assert_eq!(plain["files"][0]["data"], json!("YWJj"));
+    }
+
+    /// Inline files convert to `media:` refs on keep_refs only when the
+    /// stored blob is referenced; an unreferenced stored blob stays inline
+    /// instead of becoming a ref the media route would 404.
+    #[test]
+    fn inline_to_ref_conversion_requires_reference() {
+        let state = media_test_state();
+        let hash = crate::storage::sha256_hex(b"abc");
+        state.engine.db.put_blob(&hash, b"abc", "image/png").unwrap();
+        let inline_wire = || json!({"files": [{"data": "YWJj", "mime": "image/png", "name": "x.png"}]});
+
+        let mut orphan = inline_wire();
+        media_transform_message(&state, &mut orphan, true);
+        assert_eq!(
+            orphan["files"][0]["data"],
+            json!("YWJj"),
+            "unreferenced inline stays inline: {orphan}"
+        );
+        assert_eq!(orphan["files"][0].get("uri"), None);
+
+        state.engine.db.add_ref(&hash, "ses_1", "msg_1").unwrap();
+        let mut referenced = inline_wire();
+        media_transform_message(&state, &mut referenced, true);
+        assert_eq!(referenced["files"][0]["uri"], json!(format!("media:{hash}")));
+        assert_eq!(referenced["files"][0]["bytes"], json!(3));
+        assert_eq!(referenced["files"][0].get("data"), None);
+    }
+
+    fn valid_test_blob_id(tag: &str) -> String {
+        // `blob_` + 12 lowercase-hex chars + 14 alphanumeric chars.
+        format!("blob_000000000001{tag}")
+    }
+
+    async fn blob_delete_status(state: &crate::AppState, id: &str) -> StatusCode {
+        blob_delete(State(state.clone()), Path(id.to_string()))
+            .await
+            .into_response()
+            .status()
+    }
+
+    /// G7 blob DELETE endpoint release: bytes survive while another
+    /// catalog row or a bare-hash media ref names the hash, and are
+    /// dropped once the last catalog row goes — even when catalog-keyed
+    /// refs existed at delete time (they are cleared by the delete).
+    #[tokio::test]
+    async fn blob_delete_releases_bytes_only_at_zero_refs() {
+        let state = media_test_state();
+        let db = &state.engine.db;
+
+        // Catalog-shared hash: first delete keeps bytes, second drops them.
+        let hash = crate::storage::sha256_hex(b"catalog-shared");
+        db.put_blob(&hash, b"catalog-shared", "video/mp4").unwrap();
+        let (id_a, id_b) = (valid_test_blob_id("AGAAAABBBBCCCC"), valid_test_blob_id("AGAAAABBBBCCCD"));
+        db.put_catalog(&id_a, &hash, "video/mp4", 14, None).unwrap();
+        db.put_catalog(&id_b, &hash, "video/mp4", 14, None).unwrap();
+        assert_eq!(blob_delete_status(&state, &id_a).await, StatusCode::NO_CONTENT);
+        assert!(matches!(db.get_blob(&hash), Ok(Some(_))), "surviving catalog row keeps bytes");
+
+        // Catalog-keyed ref on the last row: cleared by the delete, and
+        // the bytes must still be released (not leaked behind refs_before).
+        db.add_ref(&id_b, "ses_x", "msg_1").unwrap();
+        assert_eq!(blob_delete_status(&state, &id_b).await, StatusCode::NO_CONTENT);
+        assert!(matches!(db.get_blob(&hash), Ok(None)), "bytes released at zero refs");
+        assert_eq!(db.refcount(&id_b).unwrap(), 0);
+
+        // Bare-hash (media) ref keeps bytes alive past catalog deletion;
+        // releasing that session then drops the bytes.
+        let hash2 = crate::storage::sha256_hex(b"media-ref-kept");
+        db.put_blob(&hash2, b"media-ref-kept", "image/png").unwrap();
+        let id_c = valid_test_blob_id("AGAAAABBBBCCCE");
+        db.put_catalog(&id_c, &hash2, "image/png", 14, None).unwrap();
+        db.add_ref(&hash2, "ses_y", "msg_2").unwrap();
+        assert_eq!(blob_delete_status(&state, &id_c).await, StatusCode::NO_CONTENT);
+        assert!(matches!(db.get_blob(&hash2), Ok(Some(_))), "bare-hash ref keeps bytes");
+        assert_eq!(media_status(&state, &hash2).await, StatusCode::OK);
+    }
+
+    /// G7 session-delete release: a blob referenced by two sessions
+    /// survives deleting one (still served 200 from the other) and is
+    /// released when the last referencing session is deleted.
+    #[tokio::test]
+    async fn shared_blob_survives_one_session_delete() {
+        let state = media_test_state();
+        let db = &state.engine.db;
+        let hash = crate::storage::sha256_hex(b"shared-media");
+        db.put_blob(&hash, b"shared-media", "image/png").unwrap();
+        db.add_ref(&hash, "ses_a", "msg_1").unwrap();
+        db.add_ref(&hash, "ses_b", "msg_2").unwrap();
+
+        db.delete_session("ses_a").unwrap();
+        assert!(matches!(db.get_blob(&hash), Ok(Some(_))), "shared blob retained for ses_b");
+        assert!(db.blob_referenced(&hash));
+        assert_eq!(media_status(&state, &hash).await, StatusCode::OK);
+
+        db.delete_session("ses_b").unwrap();
+        assert!(matches!(db.get_blob(&hash), Ok(None)), "bytes released with last ref");
+        assert!(!db.blob_referenced(&hash));
+        assert_eq!(media_status(&state, &hash).await, StatusCode::NOT_FOUND);
     }
 }

@@ -742,3 +742,51 @@ reuse one; `models_json` body rebuilt from a redundant
 | `catalog::try_refresh` split | **Still not done** (`src/catalog.rs:460-469` unchanged); blocks correct save/backoff discrimination |
 | Disk-cache source priority | **Unresolved**: fallback-on-error overwrites last-good memory+disk and resets backoff (§10.4); saved value is live+config merged, startup load replaces fallback wholesale |
 | `model_count` / `first_model` helpers; client reuse | Still not done (minor) |
+
+## 11. Round 21 measurement (2026-12-13, docs only)
+
+First direct measurement of the fallback phase and post-refresh
+steady state on the release binary (full report:
+`docs/r21-startup.md`). Binary: pre-existing
+`target/release/opencode-rust` was stale (11:31 vs HEAD `7aa369e`
+sources 11:35), rebuilt once under flock; measured sha256
+`00f0a47e…` (10,515,832 bytes, built 11:40:37 +0400; tree had
+concurrent parallel-round edits outside the startup path).
+Method: fresh temp `XDG_CACHE_HOME` per run, 10 ms `/api/info`
+poll, 100 ms `/api/model` poll to ready+11 s, `/proc` VmRSS at
+ready/+2 s/+10 s, 3 runs per condition, median (range).
+Network was available (direct models.dev fetch: 436 ms, 200).
+
+Empty cache (no `models.json`): ready median **16.5 ms**
+(16.4–18.6); `/api/model` serves the 3-model fallback
+(2,279 bytes) at ready; refreshed 415-model catalog at median
+**+626.8 ms after ready** (527.2–635.5; from spawn 645.4 ms;
+cache-mtime corroboration +532…+600 ms after the listening log).
+RSS ready/+2 s/+10 s median 10,944 / 19,676 / 19,676 KiB —
+refresh step ≈ +8.7 MiB, flat after.
+
+Warm cache (copy of `~/.cache/opencode-rust/models.json`,
+415 models): ready median **48.4 ms** (36.7–49.0), i.e. +31.9 ms
+over empty for the synchronous disk load before bind; 415 models
+served from the first response. No `(count, bytes)` change through
++10 s in 3/3 runs — the fetched catalog is byte-identical to the
+cache (end sha256 == source sha256), so a warm refresh install is
+invisible via `/api/model`; it is proven by cache rewrite at
++535…+572 ms after the listening log and the +8,432 KiB RSS step
+to +2 s. RSS median 15,008 / 23,440 / 23,444 KiB; steady warm RSS
+exceeds steady empty RSS by 3,768 KiB (cause not isolated —
+flagged against §2/§3 retention concerns).
+
+Supplementary offline probes (dead proxy, n=1 each): empty serves
+3-model fallback throughout, RSS flat ≈11.0 MiB, and the fallback
+is written to the disk cache (2,203 bytes); warm serves 415
+throughout, cache file **not** rewritten (mtime/sha unchanged),
+log `catalog refresh returned no models; keeping existing
+catalog`. The §10.4 destructive-overwrite row above is therefore
+**superseded for existing >3-model catalogs** by the length guard
+at `src/catalog.rs:1665` (`models.len() > 3 || existing_len <= 3`)
+with 15 s backoff on the failure arm; empty-cache offline still
+installs+saves the fallback and sleeps the 900 s success interval
+(code-read, `src/catalog.rs:1666,1703`), and the `try_refresh`
+split remains absent (length guard substitutes, coupled to the
+magic constant 3).

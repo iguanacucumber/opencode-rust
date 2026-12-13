@@ -1740,56 +1740,52 @@ where
     ))
 }
 
-/// One tool call being stitched from chat-completions `delta.tool_calls[]`
-/// (or Anthropic `content_block_start` + `input_json_delta`) events.
+/// Shadow copy of one in-flight tool call, kept only so its arguments can
+/// be validated once the inner stream ends. The fragments themselves are
+/// streamed through immediately (see [`assemble_tool_calls`]); the session
+/// engine stitches them by index, so the shadow needs no id/name merging
+/// (split names included — the session merger appends fragments).
 #[derive(Default)]
 struct PendingToolCall {
-    id: Option<String>,
-    name: Option<String>,
     arguments: String,
 }
 
-/// Finish assembled tool calls: validate each call's arguments and emit one
-/// fully-assembled [`StreamEvent::ToolCallDelta`] per index, in index order,
-/// followed by a single coalesced `Done`. The chat-completions finish reason
-/// (`tool_calls`) is preserved; when the server only sent `[DONE]` but did
-/// produce calls, `tool_calls` is synthesized. Malformed argument JSON
-/// becomes an `Err` event instead of a call with unusable input.
+/// Finish a streamed tool-call sequence from the shadow copies: emit a
+/// `"{}"` correction fragment for any call whose fragments carried no
+/// argument text (the assembled form emitted before incremental streaming),
+/// then a single coalesced `Done`, then one validation `Err` per malformed
+/// call. The chat-completions finish reason (`tool_calls`) is preserved;
+/// when the server only sent `[DONE]` but did produce calls, `tool_calls`
+/// is synthesized.
 fn finish_tool_calls(calls: BTreeMap<usize, PendingToolCall>, done: Vec<Option<String>>) -> Vec<anyhow::Result<StreamEvent>> {
     let saw_done = !done.is_empty();
     let has_tool_calls = !calls.is_empty();
     let mut events: Vec<anyhow::Result<StreamEvent>> = Vec::with_capacity(calls.len() + 1);
     let mut errors: Vec<anyhow::Result<StreamEvent>> = Vec::new();
     for (index, call) in calls {
-        let arguments = if call.arguments.trim().is_empty() {
-            "{}".to_owned()
-        } else {
-            call.arguments
-        };
-        match serde_json::from_str::<Value>(&arguments) {
-            Ok(_) => events.push(Ok(StreamEvent::ToolCallDelta {
+        if call.arguments.trim().is_empty() {
+            // The streamed fragments carried only empty argument text; the
+            // session accumulator would record `""` (a JSON parse error
+            // downstream) where assembling used to emit `"{}"`. Append the
+            // correction fragment so the stitched end state is unchanged.
+            events.push(Ok(StreamEvent::ToolCallDelta {
                 index,
-                id: call.id,
-                name: call.name,
-                args_delta: arguments,
-            })),
-            Err(error) => {
-                // Still emit the assembled call with its raw arguments: the
-                // session engine settles truncated calls itself (e.g.
-                // tool.input-incomplete on a `length` finish). The Err
-                // follows Done for consumers that surface it directly.
-                events.push(Ok(StreamEvent::ToolCallDelta {
-                    index,
-                    id: call.id,
-                    name: call.name,
-                    args_delta: arguments.clone(),
-                }));
-                errors.push(Err(anyhow::anyhow!(
-                    "config provider tool call {index} {}: {error}: {}",
-                    super::MALFORMED_ARGS_MARKER,
-                    truncate_body(&arguments, 512)
-                )));
-            }
+                id: None,
+                name: None,
+                args_delta: "{}".to_owned(),
+            }));
+            continue;
+        }
+        if let Err(error) = serde_json::from_str::<Value>(&call.arguments) {
+            // The raw fragments were already streamed, so the session
+            // engine settles truncated calls itself (e.g.
+            // tool.input-incomplete on a `length` finish). The Err follows
+            // Done for consumers that surface it directly.
+            errors.push(Err(anyhow::anyhow!(
+                "config provider tool call {index} {}: {error}: {}",
+                super::MALFORMED_ARGS_MARKER,
+                truncate_body(&call.arguments, 512)
+            )));
         }
     }
     let finish_reason = done
@@ -1807,12 +1803,28 @@ fn finish_tool_calls(calls: BTreeMap<usize, PendingToolCall>, done: Vec<Option<S
     events
 }
 
-/// Accumulate `ToolCallDelta` fragments by `index` and emit the assembled
-/// calls after the inner stream finishes (other events pass through as they
-/// arrive). Tool-call arguments are validated at the end so a JSON object
-/// split across any number of chunks — including empty fragments — becomes
-/// exactly one call per index. `Done` is held back and coalesced so the
-/// finish reason follows the assembled calls.
+/// Stream `ToolCallDelta` fragments through as they arrive, keeping a
+/// shadow copy of each call's arguments purely for end-of-stream
+/// validation (see [`finish_tool_calls`]). Consumers stitch fragments by
+/// index themselves — the session engine's `merge_tool_call_delta` already
+/// does, which is also how the Go provider's Anthropic/Responses paths
+/// stream — so pending calls are visible to interrupt/transport-error
+/// settling instead of being withheld until EOF, and text/tool order
+/// follows the wire. `Done` stays held back and coalesced (one `Done` with
+/// the first finish reason, emitted at EOF before any validation `Err`),
+/// which also repairs same-chunk ordering where the chat-completions
+/// reader surfaces the finish reason before that chunk's fragments. An
+/// inner `Err` passes through immediately: the fragments already emitted
+/// let the session abort path record the partial calls, and the shadow is
+/// dropped with the stream when the consumer stops polling.
+///
+/// This applies to every transport routed here (ChatCompletions/Azure and
+/// AnthropicMessages, SSE and buffered fallback alike): the Anthropic
+/// parser already emits `content_block_start` as a first fragment
+/// (id/name; empty argument text for the usual `{}` initial input, covered
+/// by the `"{}"` correction above) and each `input_json_delta` as a
+/// following fragment — the same incremental shape the Go Anthropic path
+/// feeds the session without assembly — so no transport keeps buffering.
 fn assemble_tool_calls(stream: BoxStream) -> BoxStream {
     use futures_util::StreamExt;
     type AssemblyState = (
@@ -1840,14 +1852,14 @@ fn assemble_tool_calls(stream: BoxStream) -> BoxStream {
                         name,
                         args_delta,
                     })) => {
-                        let call = calls.entry(index).or_default();
-                        if let Some(id) = id.filter(|id| !id.is_empty()) {
-                            call.id = Some(id);
-                        }
-                        if let Some(name) = name.filter(|name| !name.is_empty()) {
-                            call.name = Some(name);
-                        }
-                        call.arguments.push_str(&args_delta);
+                        calls.entry(index).or_default().arguments.push_str(&args_delta);
+                        let event = Ok(StreamEvent::ToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            args_delta,
+                        });
+                        return Some((event, (stream, calls, done, pending, exhausted)));
                     }
                     Some(Ok(StreamEvent::Done { finish_reason })) => done.push(finish_reason),
                     Some(event) => return Some((event, (stream, calls, done, pending, exhausted))),
@@ -1865,7 +1877,8 @@ fn assemble_tool_calls(stream: BoxStream) -> BoxStream {
 /// through the matching SSE reader; any other body is buffered and
 /// translated (or handed to the SSE line parser when a server sent SSE lines
 /// under a JSON content type). Chat-completions and Anthropic events are then
-/// run through [`assemble_tool_calls`] so tool calls arrive fully assembled.
+/// run through [`assemble_tool_calls`], which streams tool-call fragments
+/// through incrementally and validates the assembled arguments at EOF.
 async fn response_stream(response: reqwest::Response, transport: Transport) -> BoxStream {
     let is_sse = response
         .headers()
@@ -3004,19 +3017,51 @@ mod tests {
             .collect()
     }
 
-    /// Every [`StreamEvent::ToolCallDelta`] as `(index, id, name, args)`.
+    /// Tool calls stitched by index as `(index, id, name, args)`, mirroring
+    /// the session engine's `merge_tool_call_delta` (cumulative id/name
+    /// wins, genuine fragments append, argument fragments concatenate) so
+    /// assertions check the assembled end state now that fragments stream
+    /// through incrementally. Raw fragment counts are asserted separately
+    /// where emission timing matters.
     fn assembled_tool_calls(events: &[StreamEvent]) -> Vec<(usize, Option<String>, Option<String>, String)> {
+        fn merge_field(slot: &mut Option<String>, incoming: &Option<String>) {
+            let Some(incoming) = incoming.as_ref().filter(|value| !value.is_empty()) else {
+                return;
+            };
+            match slot {
+                None => *slot = Some(incoming.clone()),
+                Some(current) if incoming.starts_with(current.as_str()) => *current = incoming.clone(),
+                Some(current) if current.ends_with(incoming.as_str()) => {}
+                Some(current) => current.push_str(incoming),
+            }
+        }
+        let mut by_index: BTreeMap<usize, (Option<String>, Option<String>, String)> = BTreeMap::new();
+        for event in events {
+            let StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            } = event
+            else {
+                continue;
+            };
+            let entry = by_index.entry(*index).or_default();
+            merge_field(&mut entry.0, id);
+            merge_field(&mut entry.1, name);
+            entry.2.push_str(args_delta);
+        }
+        by_index
+            .into_iter()
+            .map(|(index, (id, name, args))| (index, id, name, args))
+            .collect()
+    }
+
+    /// Raw (unstitched) [`StreamEvent::ToolCallDelta`] fragments in stream order.
+    fn raw_tool_call_fragments(events: &[StreamEvent]) -> Vec<&StreamEvent> {
         events
             .iter()
-            .filter_map(|event| match event {
-                StreamEvent::ToolCallDelta {
-                    index,
-                    id,
-                    name,
-                    args_delta,
-                } => Some((*index, id.clone(), name.clone(), args_delta.clone())),
-                _ => None,
-            })
+            .filter(|event| matches!(event, StreamEvent::ToolCallDelta { .. }))
             .collect()
     }
 
@@ -3201,7 +3246,16 @@ mod tests {
         let events = collect(stream).await;
 
         let calls = assembled_tool_calls(&events);
-        assert_eq!(calls.len(), 1, "content_block_start + input_json_delta assemble once: {events:?}");
+        assert_eq!(
+            raw_tool_call_fragments(&events).len(),
+            3,
+            "content_block_start + non-empty input_json_deltas stream through: {events:?}"
+        );
+        assert_eq!(
+            calls.len(),
+            1,
+            "content_block_start + input_json_delta stitch to one call: {events:?}"
+        );
         assert_eq!(calls[0].0, 0);
         assert_eq!(calls[0].1.as_deref(), Some("toolu_1"));
         assert_eq!(calls[0].2.as_deref(), Some("lookup"));
@@ -3350,7 +3404,12 @@ mod tests {
         let events = collect(stream).await;
 
         let calls = assembled_tool_calls(&events);
-        assert_eq!(calls.len(), 1, "one fully-assembled call, fragments suppressed: {events:?}");
+        assert_eq!(
+            raw_tool_call_fragments(&events).len(),
+            4,
+            "each wire fragment streams through as it arrives: {events:?}"
+        );
+        assert_eq!(calls.len(), 1, "fragments stitch to one assembled call downstream: {events:?}");
         assert_eq!(calls[0].0, 0);
         assert_eq!(calls[0].1.as_deref(), Some("call_1"));
         assert_eq!(calls[0].2.as_deref(), Some("get_weather"));
@@ -3396,7 +3455,12 @@ mod tests {
         let events = collect(stream).await;
 
         let calls = assembled_tool_calls(&events);
-        assert_eq!(calls.len(), 2, "one event per parallel call: {events:?}");
+        assert_eq!(
+            raw_tool_call_fragments(&events).len(),
+            6,
+            "interleaved parallel fragments stream through unstitched: {events:?}"
+        );
+        assert_eq!(calls.len(), 2, "fragments stitch to one call per parallel index: {events:?}");
         assert_eq!(calls[0].0, 0);
         assert_eq!(calls[0].1.as_deref(), Some("call_a"));
         assert_eq!(calls[0].2.as_deref(), Some("lookup"));
@@ -3492,19 +3556,27 @@ mod tests {
         assert!(errors[0].contains("tool call 0"), "{errors:?}");
         assert!(errors[0].contains("not valid JSON"), "{errors:?}");
         let events: Vec<&StreamEvent> = results.iter().filter_map(|event| event.as_ref().ok()).collect();
-        // The assembled call is still emitted with its raw arguments: the
-        // session engine settles it (parse error / input-incomplete) and
-        // never executes it — covered end-to-end by
-        // tests/official_session_stream.rs. The provider surfaces the
-        // validation Err after Done for direct consumers.
+        // The raw fragments are streamed as they arrive and stitch to the
+        // malformed call downstream: the session engine settles it (parse
+        // error / input-incomplete) and never executes it — covered
+        // end-to-end by tests/official_session_stream.rs. The provider
+        // surfaces the validation Err after Done for direct consumers.
         let calls: Vec<&&StreamEvent> = events
             .iter()
             .filter(|event| matches!(event, StreamEvent::ToolCallDelta { .. }))
             .collect();
-        assert_eq!(calls.len(), 1, "malformed call emitted for session settling: {events:?}");
+        assert_eq!(calls.len(), 2, "malformed fragments streamed incrementally: {events:?}");
+        let stitched_args: String = calls
+            .iter()
+            .map(|event| match event {
+                StreamEvent::ToolCallDelta { args_delta, .. } => args_delta.as_str(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(stitched_args, "{\"q\":oops", "raw malformed arguments preserved");
         assert!(
-            matches!(calls[0], StreamEvent::ToolCallDelta { args_delta, .. } if args_delta == "{\"q\":oops"),
-            "raw malformed arguments preserved: {calls:?}"
+            matches!(calls[0], StreamEvent::ToolCallDelta { id: Some(id), name: Some(name), .. } if id == "call_bad" && name == "lookup"),
+            "id/name ride the first fragment: {calls:?}"
         );
         let done_pos = results
             .iter()
@@ -3521,6 +3593,134 @@ mod tests {
             )),
             "finish_reason preserved after the error: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn assemble_tool_calls_streams_fragments_before_later_events_and_coalesces_done() {
+        use futures_util::StreamExt;
+        // A text delta between fragments must stay between them (wire
+        // order), a split name must ride the fragments for the session
+        // merger to append, and the two Done events (finish chunk +
+        // `[DONE]`) coalesce into one Done after the last fragment.
+        let inner: BoxStream = futures_util::stream::iter(vec![
+            Ok(StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some("get_".into()),
+                args_delta: String::new(),
+            }),
+            Ok(StreamEvent::ToolCallDelta {
+                index: 0,
+                id: None,
+                name: Some("weather".into()),
+                args_delta: "{\"city\":".into(),
+            }),
+            Ok(StreamEvent::TextDelta("middle".into())),
+            Ok(StreamEvent::ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                args_delta: "\"SF\"}".into(),
+            }),
+            Ok(StreamEvent::Done {
+                finish_reason: Some("tool_calls".into()),
+            }),
+            Ok(StreamEvent::Done { finish_reason: None }),
+        ])
+        .boxed();
+        let results = collect_results(assemble_tool_calls(inner)).await;
+
+        assert_eq!(results.len(), 5, "fragments + text + one coalesced Done: {results:?}");
+        assert!(
+            matches!(&results[0], Ok(StreamEvent::ToolCallDelta { id: Some(id), name: Some(name), args_delta, .. }) if id == "call_1" && name == "get_" && args_delta.is_empty()),
+            "first fragment passes through untouched: {results:?}"
+        );
+        assert!(
+            matches!(&results[1], Ok(StreamEvent::ToolCallDelta { name: Some(name), args_delta, .. }) if name == "weather" && args_delta == "{\"city\":"),
+            "second fragment precedes the later text: {results:?}"
+        );
+        assert!(
+            matches!(&results[2], Ok(StreamEvent::TextDelta(text)) if text == "middle"),
+            "text keeps its wire position between fragments: {results:?}"
+        );
+        assert!(
+            matches!(&results[3], Ok(StreamEvent::ToolCallDelta { args_delta, .. }) if args_delta == "\"SF\"}"),
+            "final fragment precedes Done: {results:?}"
+        );
+        assert!(
+            matches!(&results[4], Ok(StreamEvent::Done { finish_reason: Some(reason) }) if reason == "tool_calls"),
+            "Done coalesced with the first finish reason: {results:?}"
+        );
+
+        let events: Vec<StreamEvent> = results.into_iter().map(|event| event.expect("event")).collect();
+        let calls = assembled_tool_calls(&events);
+        assert_eq!(calls.len(), 1, "fragments stitch to one call: {events:?}");
+        assert_eq!(calls[0].2.as_deref(), Some("get_weather"), "split name appended downstream");
+        assert_eq!(calls[0].3, "{\"city\":\"SF\"}");
+    }
+
+    #[tokio::test]
+    async fn assemble_tool_calls_emits_fragments_before_a_mid_call_stream_error() {
+        use futures_util::StreamExt;
+        let inner: BoxStream = futures_util::stream::iter(vec![
+            Ok(StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some("lookup".into()),
+                args_delta: "{\"q\":".into(),
+            }),
+            Err(anyhow::anyhow!("transport boom")),
+        ])
+        .boxed();
+        let mut stream = assemble_tool_calls(inner);
+
+        // The session consumer breaks on the Err, so the fragment must
+        // already have been emitted for its abort path to record the
+        // partial call; polling past the Err (Done synthesis) is not
+        // part of that contract and is deliberately not exercised here.
+        let first = stream.next().await.expect("fragment before the error");
+        assert!(
+            matches!(&first, Ok(StreamEvent::ToolCallDelta { id: Some(id), args_delta, .. }) if id == "call_1" && args_delta == "{\"q\":"),
+            "fragment emitted before the transport error: {first:?}"
+        );
+        let second = stream.next().await.expect("stream error");
+        let message = second.expect_err("transport error").to_string();
+        assert!(message.contains("transport boom"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn assemble_tool_calls_appends_empty_object_correction_for_argless_calls() {
+        use futures_util::StreamExt;
+        // A call whose only fragment carries empty arguments assembled to
+        // `"{}"` before incremental streaming; appending a correction
+        // fragment keeps that end state (the session would otherwise
+        // record `""` as a JSON parse error). A bare `[DONE]` Done also
+        // synthesizes the `tool_calls` finish reason.
+        let inner: BoxStream = futures_util::stream::iter(vec![
+            Ok(StreamEvent::ToolCallDelta {
+                index: 2,
+                id: Some("call_1".into()),
+                name: Some("noop".into()),
+                args_delta: String::new(),
+            }),
+            Ok(StreamEvent::Done { finish_reason: None }),
+        ])
+        .boxed();
+        let results = collect_results(assemble_tool_calls(inner)).await;
+
+        assert_eq!(results.len(), 3, "fragment + correction + Done: {results:?}");
+        assert!(
+            matches!(&results[1], Ok(StreamEvent::ToolCallDelta { index: 2, id: None, name: None, args_delta }) if args_delta == "{}"),
+            "empty-object correction fragment: {results:?}"
+        );
+        assert!(
+            matches!(&results[2], Ok(StreamEvent::Done { finish_reason: Some(reason) }) if reason == "tool_calls"),
+            "tool_calls finish synthesized from bare Done: {results:?}"
+        );
+        let events: Vec<StreamEvent> = results.into_iter().map(|event| event.expect("event")).collect();
+        let calls = assembled_tool_calls(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].3, "{}", "stitched arguments are the empty object");
     }
 
     #[tokio::test]

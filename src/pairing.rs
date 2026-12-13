@@ -157,9 +157,31 @@ fn sign_session(password: &str, payload: &str) -> String {
     base64url_encode(&hmac_sha256(&key, payload.as_bytes()))
 }
 
+/// Whether a server password is configured (upstream `ServerAuth.required`,
+/// `auth.ts:39-41` over `passwordOf`, `:30-33`): `None` and `Some("")` both
+/// mean "no password" — auth is disabled and no session/file credential
+/// can be issued or verified. The `&str` helpers below take the password
+/// by value, encoding absence as `""`; callers holding an
+/// `Option<String>` server password (upstream `Info.password`) should
+/// gate on this (or on `Option::filter(|pw| !pw.is_empty())`).
+#[must_use]
+#[allow(dead_code)]
+pub fn password_required(password: Option<&str>) -> bool {
+    matches!(password, Some(pw) if !pw.is_empty())
+}
+
 /// Issue a session token `<future-seconds>.<mac>` signed with the server
 /// password. Rotating the password revokes every session.
+///
+/// An empty password issues nothing: upstream `issueSession` returns
+/// `undefined` when `passwordOf` is `undefined` (`auth.ts:54-56`, and
+/// `""` counts as no password, `:31`). This helper's `String` return has
+/// no `Option`, so the empty string is the sentinel for "no token" and
+/// [`verify_session`] rejects it under every password, empty included.
 pub fn issue_session(password: &str, now_ms: i64) -> String {
+    if password.is_empty() {
+        return String::new();
+    }
     let stamp = (now_ms / 1000 + SESSION_COOKIE_SECONDS).to_string();
     let mac = sign_session(password, &stamp);
     format!("{stamp}.{mac}")
@@ -168,12 +190,26 @@ pub fn issue_session(password: &str, now_ms: i64) -> String {
 /// Verify a session token's `<seconds>.<mac>` signature. Like upstream
 /// `verifySignature`, this checks the format and signature only: the
 /// timestamp is in the future and cookie expiry is the browser's job.
+///
+/// An empty password verifies nothing (upstream `verifySession` returns
+/// `false` when `passwordOf` is `undefined`, `auth.ts:61-65`), and the
+/// stamp must be a safe integer (`Number.isSafeInteger`, `auth.ts:90-91`):
+/// digit-only (so `" 1"`, `"+1"`, `"0x1"` never verify) and at most
+/// `2^53 - 1`. The MAC binds the exact stamp string, so non-canonical
+/// spellings of a minted stamp fail the signature check as well.
 pub fn verify_session(token: &str, password: &str) -> bool {
+    if password.is_empty() {
+        return false;
+    }
     let Some((stamp, mac)) = token.split_once('.') else {
         return false;
     };
-    if stamp.is_empty() || !stamp.bytes().all(|b| b.is_ascii_digit()) || mac.contains('.') || stamp.parse::<i64>().is_err() {
+    if stamp.is_empty() || !stamp.bytes().all(|b| b.is_ascii_digit()) || mac.contains('.') {
         return false;
+    }
+    match stamp.parse::<i64>() {
+        Ok(ts) if ts <= 9_007_199_254_740_991 => {}
+        _ => return false,
     }
     let expected = sign_session(password, stamp);
     constant_time_eq(mac.as_bytes(), expected.as_bytes())
@@ -1157,5 +1193,122 @@ mod pair_policy_tests {
             "This pairing link expired or was already used. Run `opencode pair` to get a new one."
         );
         assert_eq!(API_CONNECT_FAILED_MESSAGE, "Pairing link expired or already used");
+    }
+}
+
+#[cfg(test)]
+mod upstream_auth_parity_tests {
+    use super::*;
+
+    const T0: i64 = 1_700_000_000_000;
+
+    // Upstream `auth.test.ts:55-62`: an empty password is no password
+    // (`passwordOf`, `auth.ts:30-33`): not required, nothing issued,
+    // nothing verifiable. Rust encodes absence as `""` in these helpers
+    // (and as `None` at the `AppState.password` boundary), so the
+    // empty-string sentinel below is the `undefined` equivalent.
+    #[test]
+    fn empty_password_issues_and_verifies_no_session() {
+        // `ServerAuth.required`: none/empty -> false, real -> true.
+        assert!(!password_required(None));
+        assert!(!password_required(Some("")));
+        assert!(password_required(Some("secret")));
+
+        // `issueSession(empty)` is undefined -> "" sentinel here, and the
+        // sentinel never verifies, not even under the empty password.
+        let issued = issue_session("", T0);
+        assert_eq!(issued, "");
+        assert!(!verify_session(&issued, ""));
+        assert!(!verify_session(&issued, "secret"));
+
+        // `verifySession("1.abc", empty)` is false under any token shape.
+        assert!(!verify_session("1.abc", ""));
+        assert!(!verify_session("", ""));
+
+        // A real token does not verify under the empty password either.
+        let token = issue_session("secret", T0);
+        assert!(!token.is_empty());
+        assert!(verify_session(&token, "secret"));
+        assert!(!verify_session(&token, ""));
+
+        // Browser-cookie path inherits the guard through verify_session.
+        let cookie = format!("opencode_session_4096={token}");
+        assert!(session_cookie_authorized(Some(&cookie), Some("127.0.0.1:4096"), None, "secret"));
+        assert!(!session_cookie_authorized(Some(&cookie), Some("127.0.0.1:4096"), None, ""));
+        assert!(!session_cookie_authorized(
+            Some("opencode_session_4096="),
+            Some("127.0.0.1:4096"),
+            None,
+            ""
+        ));
+    }
+
+    // Upstream `auth.test.ts:71-75` (session half): stamps with a leading
+    // space, a `+`, or hex spelling are rejected; the MAC also binds the
+    // exact stamp string, so a zero-padded re-spelling fails too.
+    #[test]
+    fn noncanonical_expiry_strings_are_rejected() {
+        let token = issue_session("secret", T0);
+        let (exp, mac) = token.split_once('.').unwrap();
+        for candidate in [
+            format!(" {exp}.{mac}"),
+            format!("+{exp}.{mac}"),
+            format!("0x{:x}.{mac}", exp.parse::<i64>().unwrap()),
+            format!("0{exp}.{mac}"),
+            format!("-{exp}.{mac}"),
+            format!("{exp} .{mac}"),
+        ] {
+            assert!(!verify_session(&candidate, "secret"), "must reject {candidate:?}");
+        }
+        assert!(verify_session(&token, "secret"));
+    }
+
+    // Upstream `verifySignature` rejects stamps that are not safe
+    // integers (`auth.ts:90-91`, `Number.isSafeInteger`): `2^53 - 1`
+    // verifies (with a MAC over that exact string), `2^53` does not,
+    // however valid its MAC is.
+    #[test]
+    fn unsafe_integer_stamps_are_rejected() {
+        for (stamp, expected) in [("9007199254740991", true), ("9007199254740992", false)] {
+            let token = format!("{stamp}.{}", sign_session("secret", stamp));
+            assert_eq!(verify_session(&token, "secret"), expected, "stamp {stamp}");
+        }
+        // Stamp too large for i64 at all: parse failure, still false.
+        let huge = format!(
+            "999999999999999999999999999.{}",
+            sign_session("secret", "999999999999999999999999999")
+        );
+        assert!(!verify_session(&huge, "secret"));
+    }
+
+    // Upstream `auth.test.ts:11-30` (session half): tokens carry a future
+    // stamp, never expire server-side (a token minted in the past still
+    // verifies), and rotation/tampering revoke them. The fixed
+    // username/password equality half of `authorized` lives in
+    // `main.rs::credential_authorized`, whose empty-expected case is
+    // unreachable there (`AppState.password` filters empty env to
+    // `None`); see `password_required` for the guard it should share.
+    #[test]
+    fn session_tokens_do_not_expire_and_resist_tampering() {
+        let token = issue_session("secret", T0);
+        let (stamp, mac) = token.split_once('.').unwrap();
+        assert_eq!(
+            stamp.parse::<i64>().unwrap(),
+            T0 / 1000 + SESSION_COOKIE_SECONDS,
+            "stamp is floor(now/1000) + SESSION_COOKIE_SECONDS"
+        );
+
+        // Minted already-expired by cookie standards: still verifies,
+        // because verifySession checks the signature only.
+        let past = issue_session("secret", T0 - (SESSION_COOKIE_SECONDS + 60) * 1000);
+        assert!((past.split('.').next().unwrap().parse::<i64>().unwrap() * 1000) < T0);
+        assert!(verify_session(&past, "secret"));
+
+        // Rotation revokes; appended junk and a bumped stamp fail the MAC.
+        assert!(!verify_session(&token, "rotated"));
+        assert!(!verify_session(&past, "rotated"));
+        assert!(!verify_session(&format!("{token}x"), "secret"));
+        let bumped: i64 = stamp.parse::<i64>().unwrap() + 1;
+        assert!(!verify_session(&format!("{bumped}.{mac}"), "secret"));
     }
 }

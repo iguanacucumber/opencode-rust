@@ -44,16 +44,24 @@
 //! 64-hex media hash, media GET by sha256(`"hello"`) seeded via a
 //! blob POST -> 200 `"hello"`.
 //!
-//! Round 13 live-provider slices (still `#[ignore]` for CI hermeticity):
-//! `generate_text_returns_data_text_envelope` runs a real OpenRouter
-//! free-model call via per-test env passthrough (default harness stays
-//! key-stripped); `voice_session_transports_and_errors` probes the
-//! provider-backed `gpt-live-1` webrtc leg with the Go key (upstream 403
-//! workspace entitlement -> 503; org header does not unlock and the id is
-//! absent from the live catalog — see `docs/r17-voice.md`), while the grok
-//! websocket and fake `"unavailable"` legs still miss upstream;
-//! `video_generate_lifecycle_and_blob_range` seeds its blob leg via
-//! `blob_create` while the job-lifecycle leg stays blocked.
+//! Round 13 live-provider slices; Round 20/21 hermetic flips (no live
+//! key, env-only fakes): `generate_text_returns_data_text_envelope`
+//! drives the pinned OpenRouter model against an in-test fake SSE
+//! chat-completions server via `start_server_with_env` (dummy key +
+//! `OPENROUTER_BASE_URL`); the voice monolith split into active
+//! `voice_invalid_model_returns_400` (pre-provider allowlist) and
+//! `voice_live_session_webrtc_via_fake_go` (fake Go
+//! `POST /openai/v1/live/sessions` via `OPENCODE_GO_BASE_URL`), with the
+//! grok websocket + fake `"unavailable"` legs left in the single ignored
+//! `voice_session_live_entitlement_legs_ignored` (live facts in
+//! `docs/r17-voice.md`); Round 22 flipped those legs hermetically
+//! (`voice_grok_session_websocket_via_fake_xai` fake xAI
+//! `client_secrets` mint via `XAI_BASE_URL` + dummy `XAI_API_KEY`,
+//! `voice_unavailable_and_grok_transport_errors` credential-less 503s),
+//! leaving only the real-key live xAI mint in
+//! `voice_grok_session_live_xai_ignored`; `video_generate_lifecycle_and_blob_range`
+//! (flipped Round 20) seeds its blob leg via `blob_create` and runs the
+//! job lifecycle against an in-test fake OpenRouter video server.
 //!
 //! Round 15 active media capability/flag slices (black-box rewrite of the
 //! former todo bodies): `media_capability_gated_refs` varies the
@@ -1861,21 +1869,131 @@ fn session_log_failure_propagates_to_client() {
     todo!("pending: TS-internal generated client defect propagation; upstream sse-failure.test.ts:51-71")
 }
 
-/// LIVE Round 13. Upstream `generate.test.ts` text shape: 200
-/// `{data:{text}}` from a real provider call
-/// (`generate_text_handler` -> `run_text_generation` -> `providers::
-/// generate_text`). Explicit model ref pins the OpenRouter free model
-/// `meta/muse-ember-1.1:free` (fallback catalog, `providerID:"openrouter"`),
-/// so the child needs `OPENROUTER_API_KEY`: opt-in passthrough copies it
-/// from the parent env (all other keys stripped; default `start_server`
-/// stays hermetic for the no-key 503 test below). Without the key the
-/// provider errors before any text, hence `#[ignore]` for CI hermeticity;
-/// run locally with the key in the parent env plus `--ignored`.
+/// One-shot in-test fake HTTP server (Round 21, for the flipped
+/// generate-text and voice-webrtc tests below): binds its port at
+/// construction (so the URL can go into the server env) but only
+/// starts accepting when `start` is called *after* the server spawn —
+/// spawning the accept thread before `start_server_with_env` would
+/// burn its deadline while blocked on the `SERIAL` lock behind slow
+/// serialized tests in a full-suite run. Once started it accepts up
+/// to `served` requests (60s deadline so a wedged run cannot hang the
+/// suite), captures each raw request, and answers requests whose
+/// first line starts with `expected` with 200 `content_type` + `body`;
+/// anything else gets a 404. Mirrors the `FakeVideoServer` pattern.
+struct FakeHttpServer {
+    base_url: String,
+    requests: std::sync::Arc<Mutex<Vec<String>>>,
+    listener: Option<TcpListener>,
+    expected: String,
+    content_type: String,
+    body: Vec<u8>,
+    served: usize,
+}
+
+impl FakeHttpServer {
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    fn start(&mut self) {
+        let listener = self.listener.take().expect("fake http server already started");
+        let captured = std::sync::Arc::clone(&self.requests);
+        let expected = self.expected.clone();
+        let content_type = self.content_type.clone();
+        let body = self.body.clone();
+        let served = self.served;
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut done = 0;
+            while done < served && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    if let Some((header_end, sep_len)) = find_header_end(&request) {
+                        let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+                        let len: usize = header_value(&head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        if request.len() >= header_end + sep_len + len {
+                            break;
+                        }
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let first = text.lines().next().unwrap_or("").to_owned();
+                captured.lock().unwrap_or_else(|err| err.into_inner()).push(text);
+                let (status_line, ctype, payload) = if first.starts_with(expected.as_str()) {
+                    ("HTTP/1.1 200 OK", content_type.as_str(), body.as_slice())
+                } else {
+                    ("HTTP/1.1 404 Not Found", "text/plain", b"not found".as_slice())
+                };
+                let response = format!(
+                    "{status_line}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(payload);
+                let _ = stream.flush();
+                done += 1;
+            }
+        });
+    }
+}
+
+fn spawn_fake_http_server(expected: &str, content_type: &str, body: Vec<u8>, served: usize) -> FakeHttpServer {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake http server");
+    listener.set_nonblocking(true).expect("nonblocking fake http server");
+    let port = listener.local_addr().expect("fake http server addr").port();
+    FakeHttpServer {
+        base_url: format!("http://127.0.0.1:{port}"),
+        requests: std::sync::Arc::new(Mutex::new(Vec::new())),
+        listener: Some(listener),
+        expected: expected.to_owned(),
+        content_type: content_type.to_owned(),
+        body,
+        served,
+    }
+}
+
+/// ACTIVE Round 21 (flipped hermetic from the Round-13 live
+/// `#[ignore]`; recipe in `docs/r21-live-map.md` §1). Upstream
+/// `generate.test.ts` text shape: 200 `{data:{text}}` from a provider
+/// call (`generate_text_handler` -> `run_text_generation` ->
+/// `providers::generate_text`). Explicit model ref pins the OpenRouter
+/// free model `meta/muse-ember-1.1:free` (fallback catalog,
+/// `providerID:"openrouter"`, chat-completions dispatch), so the child
+/// is spawned env-only via `start_server_with_env` with a dummy
+/// `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL` pointing at the
+/// in-test fake SSE server above — no parent-env read, no live key.
+/// The fake serves `POST /chat/completions` SSE delta chunks ending in
+/// a `finish_reason:"stop"` chunk and `[DONE]` (shape from the
+/// `openrouter.rs` unit tests). This proves the real
+/// `OpenRouterProvider` SSE parse + handler `{data:{text}}` envelope,
+/// not live OpenRouter billing/model reality (manual smoke only).
 /// Client read timeout 35s covers the handler's 30s provider deadline.
+/// Assertions are the original live-test assertions, verbatim.
 #[test]
-#[ignore = "needs-live-provider: set OPENROUTER_API_KEY"]
 fn generate_text_returns_data_text_envelope() {
-    let server = start_server_with_passthrough(&["OPENROUTER_API_KEY"]);
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mut mock = spawn_fake_http_server("POST /chat/completions", "text/event-stream", sse.as_bytes().to_vec(), 1);
+    let server = start_server_with_env(&[("OPENROUTER_BASE_URL", mock.base_url.as_str()), ("OPENROUTER_API_KEY", "test-key")]);
+    mock.start();
     let resp = post_json_timeout(
         server.port,
         "/api/experimental/generate/text",
@@ -2646,27 +2764,50 @@ fn voice_models_exact_catalog_shape() {
     }
 }
 
-/// Upstream `voice.test.ts` session transports + error mapping
-/// (`handlers/voice.ts`: InvalidRequest 400, Unavailable 503).
-///
-/// Round 17 check with the OpenCode Go key: the route is no longer the
-/// r13 `accept_empty` stub — it is provider-backed (`voice_session_handler`,
-/// `routes_misc.rs`). The gpt-live-1/webrtc leg reaches
-/// `GoProvider::voice_session_for` -> `POST /live/sessions`, which answers
-/// 403 `permission_error` ("Model access is disabled for gpt-live-1 in this
-/// workspace"), mapped to 503 `ServiceUnavailableError`; the org header does
-/// not unlock it and `gpt-live-1` is absent from the live catalog (only
-/// `gpt-live-1.1`; docs/r17-voice.md). The grok-voice-3.0 websocket leg is
-/// 503 `"voice transport unavailable"` (no xAI credentials), not the
-/// upstream wss URL. The `invalid` model is 400 as expected, but the fake
-/// `"unavailable"` model is 400 `"unknown voice model"` (not upstream's
-/// fake-service 503), so that leg cannot be extracted as an active test.
-/// Keep the upstream assertions unweakened; un-ignore only when a real
-/// SDP/WS broker and gpt-live entitlement exist.
+/// ACTIVE Round 21 (extracted leg (c) from the former ignored
+/// `voice_session_transports_and_errors` monolith; recipe in
+/// `docs/r21-live-map.md` §2). Upstream `voice.test.ts` error mapping
+/// (`handlers/voice.ts`: InvalidRequest 400): an unknown voice model is
+/// rejected 400. Verified in `voice_session_handler`
+/// (`src/routes_misc.rs`): the allowlist rejects any model other than
+/// `gpt-live-1`/`grok-voice-3.0` with 400 `"unknown voice model"`
+/// before any provider call, so the key-stripped `start_server`
+/// suffices — no provider catalog or credential is consulted.
 #[test]
-#[ignore = "needs-live-provider: gpt-live-1 403 workspace entitlement, org header no-op and id absent from live catalog (docs/r17-voice.md); grok WS + fake unavailable 503 absent"]
-fn voice_session_transports_and_errors() {
-    let server = start_server_with_passthrough(&["OPENCODE_GO_API_KEY"]);
+fn voice_invalid_model_returns_400() {
+    let server = start_server();
+    let invalid = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"invalid","transport":{"type":"websocket"}}"#,
+    );
+    assert_eq!(invalid.status, 400, "voice invalid model body: {}", invalid.body);
+}
+
+/// ACTIVE Round 21 (extracted leg (a) from the former ignored
+/// `voice_session_transports_and_errors` monolith; recipe in
+/// `docs/r21-live-map.md` §2). Upstream `voice.test.ts` webrtc shape:
+/// `gpt-live-1` + webrtc offer -> 200 with the SDP answer. The handler
+/// (`voice_session_handler`, `src/routes_misc.rs`) reaches
+/// `GoProvider::voice_session_for`, whose base URL comes from the
+/// `OPENCODE_GO_BASE_URL` env seam (`go.rs` `voice_live_sessions_url`:
+/// a `.../openai/v1` base passes through to
+/// `POST /openai/v1/live/sessions`). The in-test fake Go server above
+/// answers that POST with the go.rs unit-test reply shape
+/// (`{session, transport}`) carrying `sdp:"answer:gpt-live-1:v=0"`;
+/// the handler returns `v.transport` located, so the original
+/// assertions pass verbatim. Caveat: this proves handler
+/// passthrough/mapping only, not entitlement — the live 403/catalog
+/// facts in `docs/r17-voice.md` remain live-only and are not asserted
+/// here. Server spawned env-only via `start_server_with_env` with a
+/// dummy `OPENCODE_GO_API_KEY`; no parent-env read.
+#[test]
+fn voice_live_session_webrtc_via_fake_go() {
+    let reply = r#"{"session":{"id":"sess_1"},"transport":{"type":"webrtc","sdp":"answer:gpt-live-1:v=0"}}"#;
+    let mut mock = spawn_fake_http_server("POST /openai/v1/live/sessions", "application/json", reply.as_bytes().to_vec(), 1);
+    let go_base = format!("{}/openai/v1", mock.base_url);
+    let server = start_server_with_env(&[("OPENCODE_GO_BASE_URL", go_base.as_str()), ("OPENCODE_GO_API_KEY", "test-key")]);
+    mock.start();
     let rtc = post_json(
         server.port,
         "/api/experimental/voice/session",
@@ -2674,6 +2815,134 @@ fn voice_session_transports_and_errors() {
     );
     assert_eq!(rtc.status, 200, "voice webrtc body: {}", rtc.body);
     assert_contains(&rtc.body, "\"sdp\":\"answer:gpt-live-1:v=0\"", "webrtc answer");
+    assert_contains(&rtc.body, "\"type\":\"webrtc\"", "webrtc transport type");
+    // Mock-side: the handler forwarded the offer to the fake Go
+    // sessions endpoint with the dummy bearer key.
+    let captured = mock.requests();
+    assert_eq!(captured.len(), 1, "fake Go requests: {captured:?}");
+    assert!(captured[0].starts_with("POST /openai/v1/live/sessions"), "request: {}", captured[0]);
+    assert_contains(&captured[0], "Bearer test-key", "fake Go bearer");
+    assert_contains(&captured[0], "\"model\":\"gpt-live-1\"", "fake Go session model");
+    assert_contains(&captured[0], "\"sdp\":\"v=0\"", "fake Go offered sdp");
+}
+
+/// ACTIVE Round 22 (flipped leg (b) from the former ignored
+/// `voice_session_live_entitlement_legs_ignored` remainder; recipe in
+/// `docs/r21-live-map.md` §2). Upstream `voice.test.ts` websocket
+/// shape: `grok-voice-3.0` + websocket -> 200 with the wss URL + token.
+/// Real upstream path (`packages/core/src/voice.ts:145-151` ->
+/// `packages/ai/src/experimental/realtime.ts:91-101,194-211`): the
+/// xai-realtime engine POSTs `{base}/realtime/client_secrets` with the
+/// `XAI_API_KEY` env credential as Bearer and body
+/// `{expires_after:{seconds:60}}`, then returns
+/// `{type:"websocket", url:"{ws-base}/realtime?model=<model>",
+/// token:value, expiresAt:expires_at}` — the server mints the
+/// ephemeral token over HTTP and never dials the websocket (the
+/// client does). The handler (`voice_session_handler`,
+/// `src/routes_misc.rs`) mirrors that mint behind the `XAI_BASE_URL`
+/// env seam (default `https://api.x.ai/v1`); the in-test fake above
+/// answers `POST /realtime/client_secrets` with the upstream
+/// fake-service reply values (`ek_test` / `1760000000`,
+/// `voice.test.ts:62-67`), so the URL is derived from the fake base
+/// (`http://` -> `ws://`, `realtime.ts:206`) and asserted in that
+/// derived form. Server spawned env-only via `start_server_with_env`
+/// with a dummy `XAI_API_KEY`; no parent-env read, no live xAI call.
+/// Caveat: this proves the mint request/response mapping, not xAI
+/// entitlement — a real key being accepted by `api.x.ai` and the
+/// client's WS handshake stay live-only (narrowed ignored test below).
+#[test]
+fn voice_grok_session_websocket_via_fake_xai() {
+    let reply = r#"{"value":"ek_test","expires_at":1760000000}"#;
+    let mut mock = spawn_fake_http_server("POST /realtime/client_secrets", "application/json", reply.as_bytes().to_vec(), 1);
+    let server = start_server_with_env(&[("XAI_BASE_URL", mock.base_url.as_str()), ("XAI_API_KEY", "test-xai-key")]);
+    mock.start();
+    let ws = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"grok-voice-3.0","transport":{"type":"websocket"}}"#,
+    );
+    assert_eq!(ws.status, 200, "voice websocket body: {}", ws.body);
+    let fake_host = mock.base_url.strip_prefix("http://").expect("fake base url scheme");
+    let expected_url = format!("\"url\":\"ws://{fake_host}/realtime?model=grok-voice-3.0\"");
+    assert_contains(&ws.body, &expected_url, "websocket url");
+    assert_contains(&ws.body, "\"type\":\"websocket\"", "websocket transport type");
+    assert_contains(&ws.body, "\"token\":\"ek_test\"", "websocket token");
+    assert_contains(&ws.body, "\"expiresAt\":1760000000", "websocket expiresAt");
+    // Mock-side: the handler minted via the upstream client_secrets
+    // shape with the dummy bearer key.
+    let captured = mock.requests();
+    assert_eq!(captured.len(), 1, "fake xAI requests: {captured:?}");
+    assert!(captured[0].starts_with("POST /realtime/client_secrets"), "request: {}", captured[0]);
+    assert_contains(&captured[0], "Bearer test-xai-key", "fake xAI bearer");
+    assert_contains(&captured[0], "\"expires_after\":{\"seconds\":60}", "fake xAI mint body");
+}
+
+/// ACTIVE Round 22 (flipped leg (d) from the former ignored
+/// `voice_session_live_entitlement_legs_ignored` remainder). Upstream
+/// `voice.test.ts` error mapping (`handlers/voice.ts:37-42`:
+/// `Voice.UnavailableError` -> 503 `ServiceUnavailableError`): the
+/// fake service's literal `"unavailable"` model (fake-service stub
+/// input, `voice.test.ts:57-58`) returns the canned
+/// `{message:"OpenAI API key is required", service:"openai"}` 503.
+/// Real core logic reaches the same tag for a catalogued model
+/// without its provider credential (`packages/core/src/voice.ts:139-143`):
+/// keyless `grok-voice-3.0` -> 503 with the upstream xai missing-key
+/// message (`voice.ts:198`) and `service:"xai"`. Also pinned here:
+/// grok + webrtc -> 400 (xai-realtime is websocket-only;
+/// `realtime.ts:40,48-49`). The key-stripped `start_server` suffices —
+/// both 503s are pre-mint credential checks, no provider call.
+#[test]
+fn voice_unavailable_and_grok_transport_errors() {
+    let server = start_server();
+
+    let unavailable = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"unavailable","transport":{"type":"websocket"}}"#,
+    );
+    assert_eq!(unavailable.status, 503, "voice unavailable body: {}", unavailable.body);
+    assert_contains(&unavailable.body, "\"_tag\":\"ServiceUnavailableError\"", "unavailable error tag");
+    assert_contains(&unavailable.body, "\"service\":\"openai\"", "unavailable service");
+    assert_contains(
+        &unavailable.body,
+        "\"message\":\"OpenAI API key is required\"",
+        "unavailable message",
+    );
+
+    let grok_no_key = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"grok-voice-3.0","transport":{"type":"websocket"}}"#,
+    );
+    assert_eq!(grok_no_key.status, 503, "voice grok no-key body: {}", grok_no_key.body);
+    assert_contains(&grok_no_key.body, "\"_tag\":\"ServiceUnavailableError\"", "grok no-key error tag");
+    assert_contains(&grok_no_key.body, "\"service\":\"xai\"", "grok no-key service");
+    assert_contains(&grok_no_key.body, "XAI_API_KEY", "grok no-key message");
+
+    let grok_rtc = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"grok-voice-3.0","transport":{"type":"webrtc","sdp":"v=0"}}"#,
+    );
+    assert_eq!(grok_rtc.status, 400, "voice grok webrtc body: {}", grok_rtc.body);
+    assert_contains(&grok_rtc.body, "\"_tag\":\"InvalidRequestError\"", "grok webrtc error tag");
+}
+
+/// LIVE remainder of the former `voice_session_transports_and_errors`
+/// monolith (Round 21 split; Round 22 flipped the grok-websocket and
+/// `unavailable` legs hermetically above). What stays live-only: a
+/// real xAI key being accepted by
+/// `POST https://api.x.ai/v1/realtime/client_secrets` (entitlement /
+/// billing reality at `api.x.ai`, the grok analog of the gpt-live-1
+/// 403 facts in `docs/r17-voice.md`) and the client-side WS handshake
+/// to the returned `wss://` URL — neither is asserted by the hermetic
+/// fake-mint test. Un-ignore only for manual live smoke with a real
+/// `XAI_API_KEY` in the parent env; the canonical-base override keeps
+/// a stray parent `XAI_BASE_URL` from redirecting the mint.
+#[test]
+#[ignore = "needs-live-provider: real xAI client_secrets mint entitlement (real XAI_API_KEY accepted by https://api.x.ai/v1/realtime/client_secrets + client WS handshake to the returned wss URL are live-only; hermetic fake-mint coverage in voice_grok_session_websocket_via_fake_xai)"]
+fn voice_grok_session_live_xai_ignored() {
+    let server = start_server_inner(None, &["XAI_API_KEY"], &[("XAI_BASE_URL", "https://api.x.ai/v1")]);
 
     let ws = post_json(
         server.port,
@@ -2686,20 +2955,7 @@ fn voice_session_transports_and_errors() {
         "\"url\":\"wss://api.x.ai/v1/realtime?model=grok-voice-3.0\"",
         "websocket url",
     );
-
-    let invalid = post_json(
-        server.port,
-        "/api/experimental/voice/session",
-        r#"{"model":"invalid","transport":{"type":"websocket"}}"#,
-    );
-    assert_eq!(invalid.status, 400, "voice invalid model body: {}", invalid.body);
-
-    let unavailable = post_json(
-        server.port,
-        "/api/experimental/voice/session",
-        r#"{"model":"unavailable","transport":{"type":"websocket"}}"#,
-    );
-    assert_eq!(unavailable.status, 503, "voice unavailable body: {}", unavailable.body);
+    assert_contains(&ws.body, "\"type\":\"websocket\"", "websocket transport type");
 }
 
 // ================= Round 20 SSE parity (handlers/event.ts + event-feed.ts) =================

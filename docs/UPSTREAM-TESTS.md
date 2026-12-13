@@ -33,7 +33,7 @@ adds information.
 
 **Latest:** Round 19 re-verification (2026-12-13; harness rebuilt from
 upstream `v2.5.1`/`d98c6c1` + `bun install`, shim v15): A **44/44**
-(19 files), B **42/42** (13 files), C **23/23** (9 files). This
+(19 files), B **42/42** (13 files), C **24/24** (10 files). This
 supersedes the `fce2b00` numbers in "Round 18 final"; the A/B per-file
 Real column below is historical (r3/r4/r7-end) and is not re-dated, while
 the C rows carry the r19 C-run. See "Round 19 re-verification" at the end.
@@ -210,7 +210,7 @@ Rust ported suites at `fce2b00`: **244 active tests pass / 14 pending**
 (100.0%), routes 212/212 (`docs/route-coverage.md`). Round 19 adds three
 active auth regressions in `tests/official_experimental.rs` (machine
 file-ticket mint auth, session-cookie HMAC auth, credential activation
-scope), taking the current total to **266 active / 12 pending**.
+scope), taking the current total to **277 active / 11 pending**.
 
 Key unlocks in this window: generic OpenAI-compatible config providers
 (`src/providers/config_provider.rs`), push device/bell validation,
@@ -264,8 +264,19 @@ Provenance: the persisted runner summaries
 classification is not recounted here: bun-assisted intercepts stay
 operational, not strict Rust evidence.
 
-Rust ported suites: **266 active / 12 pending**, up from 244 at
+Rust ported suites: **277 active / 11 pending**, up from 244 at
 `fce2b00`; the three additions are round-19 auth regressions in
 `tests/official_experimental.rs` (machine file-ticket mint auth,
 session-cookie HMAC auth, credential activation scope). Routes remain
 212/212 registered.
+
+## Round 21-22 update (2026-12-13)
+
+C runner gains `provider` (shim §6 pending-plugin registry):
+**24/24 across 10 files**. Ported suites reach **277 active /
+11 pending** (events 53, permissions 8, session-stream 7; flips:
+generate-text hermetic, voice invalid + WebRTC-fake-Go,
+voice grok mint via fake xAI, artifact disabled-leg, video
+hermetic). CI on `7aa369e` confirmed green (cargo-test +
+official 266/266 at that commit; bot recomputes per push).
+NOT-RUN C files: 28.

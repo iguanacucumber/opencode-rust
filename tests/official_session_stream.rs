@@ -786,3 +786,65 @@ fn prompt_malformed_tool_args_at_tool_calls_settles_input_json() {
         "tool error reached the next request: {tool_messages:#?}"
     );
 }
+
+/// Round21-14 regression: a prompt naming an unknown provider/model
+/// (`{providerID: "fakeprov", modelID: "fakemodel"}`) is accepted as an
+/// async enqueue, but must settle within seconds as a provider-error
+/// assistant (`finish: "error"`) with the user message stored and the
+/// inbox item consumed — previously model resolution aborted before
+/// the inbox pop, leaving zero messages and a permanently pending
+/// item. The provider is never called, so no tool can execute.
+#[test]
+fn prompt_unknown_model_settles_error_assistant_within_deadline() {
+    let mock = start_mock_provider(vec![stop_response("unreachable")]);
+    let server = start_server(&mock.base_url);
+    let session_id = create_session(&server);
+
+    let started = Instant::now();
+    let body = json!({
+        "text": "write evil.txt with the write tool",
+        "model": {"providerID": "fakeprov", "modelID": "fakemodel"}
+    })
+    .to_string();
+    let (status, response) = http_request("POST", server.port, &format!("/api/session/{session_id}/prompt"), Some(&body));
+    assert_eq!(status, 200, "prompt enqueue body: {response}");
+
+    let messages = wait_for_messages(&server, &session_id, "unknown model error", |messages| {
+        assistant_messages(messages).iter().any(|m| m["finish"] == "error")
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "unknown-model prompt must settle within seconds, took {:?}",
+        started.elapsed()
+    );
+
+    // User prompt stored, error assistant answers it.
+    assert_eq!(messages.len(), 2, "user + error assistant: {messages:#?}");
+    assert_eq!(messages[0]["type"], "user");
+    let assistant = assistant_messages(&messages)
+        .into_iter()
+        .find(|m| m["finish"] == "error")
+        .expect("error assistant");
+    let error_text = format!("{:#}", serde_json::to_string(assistant).unwrap_or_default());
+    assert!(
+        error_text.contains("fakeprov") && error_text.contains("fakemodel"),
+        "error names the unknown provider/model: {assistant:#?}"
+    );
+
+    // Inbox item consumed by the settled run.
+    let (status, body) = http_request("GET", server.port, &format!("/api/session/{session_id}/inbox"), None);
+    assert_eq!(status, 200, "GET inbox body: {body}");
+    let inbox: Value = serde_json::from_str(&body).expect("inbox response JSON");
+    assert_eq!(
+        inbox["data"].as_array().map(|items| items.len()),
+        Some(0),
+        "settled prompt must consume its inbox item: {inbox:#?}"
+    );
+
+    // The unknown model never reached a provider, so nothing executed.
+    assert!(mock.requests().is_empty(), "no provider request for an unknown model");
+    assert!(
+        !server.directory.join("evil.txt").exists(),
+        "tool must not execute for an unknown model"
+    );
+}
