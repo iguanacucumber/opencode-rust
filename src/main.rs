@@ -5,6 +5,7 @@ mod config;
 mod events;
 mod location_tracker;
 mod machine;
+mod machine_carrier;
 mod machine_workspace;
 mod mcp_runtime;
 mod oauth_callback;
@@ -781,8 +782,22 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
     match joined {
         Ok(Ok((output, code))) => {
             let text = tools::session_shell_virtual_text(&command, &output, code);
-            let _ = s.engine.add_synthetic(&id, text);
-            StatusCode::NO_CONTENT.into_response()
+            // Mirror session_synthetic's mapping for the same callee:
+            // SQLITE_FULL -> 500 db_error_body defect shape, any other
+            // error (session vanished) -> 404. Never silently 204.
+            match s.engine.add_synthetic(&id, text) {
+                Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                Err(e) if crate::storage::is_storage_full(&e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(crate::types::db_error_body(&format!("{e:#}"))),
+                )
+                    .into_response(),
+                Err(_) => (
+                    StatusCode::NOT_FOUND,
+                    Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
+                )
+                    .into_response(),
+            }
         }
         Ok(Err(e)) => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1057,15 +1072,16 @@ async fn session_prompt(
     Json(json!({"data": wire})).into_response()
 }
 
-fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) {
+fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
     if !crate::config::experimental_media_blob(dir) {
-        return;
+        return Ok(());
     }
     let Some(info_id) = body.pointer("/info/id").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
-        return;
+        return Ok(());
     };
     let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
-        return;
+        return Ok(());
     };
     for msg in messages.iter_mut() {
         let mid = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1083,8 +1099,11 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) {
                     .unwrap_or("application/octet-stream")
                     .to_string();
                 let hash = crate::storage::sha256_hex(&bytes);
-                if s.engine.db.put_blob(&hash, &bytes, &mime).is_err() {
-                    continue;
+                // Upstream import externalize propagates a blob-save
+                // failure (`save` orDie); mirror externalize_attachments.
+                if let Err(e) = s.engine.db.put_blob(&hash, &bytes, &mime) {
+                    tracing::error!("failed to store blob {hash} (mime {mime}) for session {info_id} message {mid}: {e}");
+                    return Err(e).context(format!("store blob {hash} for session {info_id} message {mid}"));
                 }
                 let _ = s.engine.db.add_ref(&hash, &info_id, &mid);
                 if let Some(obj) = file.as_object_mut() {
@@ -1144,8 +1163,9 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) {
                             .unwrap_or("application/octet-stream")
                             .to_string();
                         let hash = crate::storage::sha256_hex(&bytes);
-                        if s.engine.db.put_blob(&hash, &bytes, &mime).is_err() {
-                            continue;
+                        if let Err(e) = s.engine.db.put_blob(&hash, &bytes, &mime) {
+                            tracing::error!("failed to store blob {hash} (mime {mime}) for session {info_id} message {mid}: {e}");
+                            return Err(e).context(format!("store blob {hash} for session {info_id} message {mid}"));
                         }
                         let _ = s.engine.db.add_ref(&hash, &info_id, &mid);
                         if let Some(obj) = item.as_object_mut() {
@@ -1156,6 +1176,7 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) {
             }
         }
     }
+    Ok(())
 }
 
 async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -1175,7 +1196,16 @@ async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> i
             .and_then(|v| v.as_str())
             .unwrap_or(&s.directory)
             .to_string();
-        externalize_import_messages(&s, &mut body, &dir);
+        // Blob-store failure defects the import (500 via db_error_body,
+        // SQLITE_FULL -> "Storage is full") instead of importing the
+        // message with its inline data silently kept.
+        if let Err(e) = externalize_import_messages(&s, &mut body, &dir) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(crate::types::db_error_body(&format!("{e:#}"))),
+            )
+                .into_response();
+        }
     }
     match s.engine.db.import_session_at(&body, Some(&location)) {
         Ok(id) => match s.engine.db.get_session(&id) {
@@ -2541,5 +2571,92 @@ mod tests {
         assert!(!is_api_path("/"));
         assert!(!is_api_path("/session/abc"));
         assert!(!is_api_path(""));
+    }
+
+    fn import_externalize_state(tag: &str) -> (AppState, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "opencode-rust-import-ext-{tag}-{}-{}",
+            std::process::id(),
+            crate::types::now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("opencode.json"), r#"{"experimental":{"media_blob":true}}"#).unwrap();
+        let directory = root.display().to_string();
+        assert!(
+            crate::config::experimental_media_blob(&directory),
+            "precondition: media_blob on for temp project"
+        );
+        let registry = Arc::new(Registry {
+            providers: Vec::new(),
+            infos: Vec::new(),
+            models: std::sync::RwLock::new(Vec::new()),
+        });
+        let bus = EventBus::new();
+        let engine = Arc::new(Engine::new(
+            registry.clone(),
+            bus.clone(),
+            Arc::new(crate::storage::Db::in_memory().unwrap()),
+            directory.clone(),
+        ));
+        (
+            AppState {
+                registry,
+                engine,
+                bus,
+                directory,
+                models_json: Arc::new(std::sync::RwLock::new(String::new())),
+                pty_hub: Arc::new(crate::pty_ws::PtyHub::default()),
+                pty_tickets: Arc::new(crate::pty_ws::TicketStore::default()),
+                pty_persistent: Arc::new(crate::pty_ws::PersistentPtyHub::default()),
+                space_store: Arc::new(crate::space::SpaceStore::new()),
+                password: None,
+                pairing: Arc::new(crate::pairing::PairingStore::default()),
+                service_status: crate::service_status::SharedServiceStatus::new(),
+            },
+            root,
+        )
+    }
+
+    /// r30-3: success path unchanged — inline file data is replaced by
+    /// a `media:` ref + byte count, blob stored and referenced.
+    #[test]
+    fn import_externalize_success_replaces_data_with_ref() {
+        let (state, root) = import_externalize_state("ok");
+        let mut body =
+            json!({"info": {"id": "ses_imp"}, "messages": [{"id": "msg_1", "files": [{"data": "aGVsbG8=", "mime": "text/plain"}]}]});
+        externalize_import_messages(&state, &mut body, &root.display().to_string()).unwrap();
+        let hash = crate::storage::sha256_hex(b"hello");
+        let file = &body["messages"][0]["files"][0];
+        assert_eq!(file["uri"], json!(format!("media:{hash}")));
+        assert_eq!(file["bytes"], json!(5));
+        assert!(file.get("data").is_none());
+        assert_eq!(
+            state.engine.db.get_blob(&hash).unwrap(),
+            Some((b"hello".to_vec(), "text/plain".to_string()))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// r30-3: a `put_blob` failure (dropped `blobs`, r29 pattern)
+    /// propagates out of import externalize instead of silently
+    /// keeping the inline data; both the `files[]` and tool-content
+    /// sites behave the same. The session_import caller maps the
+    /// error chain via `db_error_body` (SQLITE_FULL -> 500 shape).
+    #[test]
+    fn import_externalize_blob_failure_propagates() {
+        let (state, root) = import_externalize_state("files");
+        state.engine.db.conn.lock().unwrap().execute_batch("DROP TABLE blobs").unwrap();
+        let mut body =
+            json!({"info": {"id": "ses_imp"}, "messages": [{"id": "msg_1", "files": [{"data": "aGVsbG8=", "mime": "text/plain"}]}]});
+        let err = externalize_import_messages(&state, &mut body, &root.display().to_string()).unwrap_err();
+        assert!(format!("{err:#}").contains("store blob"), "{err:#}");
+        assert_eq!(body["messages"][0]["files"][0]["data"], json!("aGVsbG8="), "failed file untouched");
+
+        let (state, root) = import_externalize_state("tool");
+        state.engine.db.conn.lock().unwrap().execute_batch("DROP TABLE blobs").unwrap();
+        let mut body = json!({"info": {"id": "ses_imp"}, "messages": [{"id": "msg_1", "content": [{"type": "tool", "state": {"content": [{"uri": "data:text/plain;base64,aGVsbG8=", "mime": "text/plain"}]}}]}]});
+        let err = externalize_import_messages(&state, &mut body, &root.display().to_string()).unwrap_err();
+        assert!(format!("{err:#}").contains("store blob"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

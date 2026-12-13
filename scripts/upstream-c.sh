@@ -102,6 +102,7 @@ FILES=(
 	remote-access
 	rpc-handler-errors
 	schema-error
+	session-admit-location
 	session-shell
 	vcs
 	video-generate

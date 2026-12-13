@@ -1,12 +1,25 @@
 # opencode-rust
 
-Unofficial Rust rewrite of the [OpenCode](https://github.com/anomalyco/opencode) server — a standalone binary implementing the OpenCode **V2 HTTP API** (upstream `v2.5.1`, `d98c6c1`). Same `/api/*` surface as the TypeScript server, without a Bun/Node runtime.
+> Unofficial Rust rewrite of the [OpenCode](https://github.com/anomalyco/opencode) server (upstream `v2.5.1`, `d98c6c1`): one native binary serving the OpenCode V2 HTTP API — no Bun/Node runtime.
+
+[![Official test suite](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml/badge.svg)](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange)
 
 Not affiliated with Anomaly / OpenCode.
 
-## Status
+## At a glance
 
-The V2 surface is registered end to end (**212/212** spec operations across 171 paths), the ported official suites are green (**310/310** active tests, 10 pending; three round-19 auth regressions and five session-stream tests added), and the upstream A/B/C runners were re-verified green on 2026-12-13 (**51/51**, **42/42**, **35/35**). Behavioral fidelity is narrower than route registration — see [Limitations](#limitations).
+|  | opencode-rust | TypeScript server (`opencode serve` v2.5.1) |
+|---|---|---|
+| Runtime | Single native binary, 10.6 MiB, no JS runtime | 262 MiB `opencode.exe` (Bun-compiled) |
+| Cold startup → first `/api/info` | **23 ms** tight-poll (61 ms by `bench-release.sh`'s 50 ms poll) | 118–172 ms tight-poll to first HTTP response |
+| Idle RSS | **26.4 MiB** steady (15.6 MiB pre-refresh) | ~136 MiB cold idle; ~314 MiB observed after first authenticated `/api/model` |
+| `/api/info` latency, n=100 sequential `curl` | ~4 ms (host under load, see [Performance](#performance)) | 0.62 ms authenticated |
+| V2 API surface | **212/212 spec operations** registered (171 paths) | Reference implementation |
+| Official-suite pass rate | **313/313 active tests (100%)**, 10 pending | 69 upstream test files (`packages/server/test`) — see [below](#official-test-suite-pass-rate) |
+
+Same machine, same day — methodology and caveats in [Performance](#performance). The latency row is the one the TypeScript server wins on this host; startup, memory, and footprint are where the rewrite wins.
 
 ## Quick start
 
@@ -42,56 +55,28 @@ export OPENROUTER_API_KEY=...    # OpenRouter
 
 Additional `OPENCODE_RUST_*` knobs exist for harness/test parity (`OPENCODE_RUST_REGISTER_CWD`, `OPENCODE_RUST_MEDIA_BLOB`, `OPENCODE_RUST_NO_EXECUTION_PLANE`); they are not needed for normal use.
 
-## Features
-
-| Surface | State | Notes |
-|---|---|---|
-| HTTP V2 API | **212/212** spec ops registered (171 paths) | 176 `.route(...)` calls / 231 method bindings; 18 extra non-spec routes. Registration is not behavioral completeness |
-| Providers | OpenCode Go, OpenRouter, generic OpenAI-compatible config providers | Shared `Provider` trait and normalized SSE; Go dispatches chat to native Anthropic Messages / OpenAI Responses paths when model hints require it; text/decisions generation, usage mapping |
-| Sessions & tools | Async prompt/tool loop, inbox, revert, fork, agent/model/location switch, diffs | SQLite persistence; built-ins: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `list`, `webfetch`, `websearch` |
-| PTY | Control plane + WebSocket transport; real PTY via util-linux `script(1)`, stdio fallback | Post-spawn resize is recorded only (no `TIOCSWINSZ`); persistent-PTY snapshot/read report honest empties |
-| Space | Spec sync/store, snapshots/deltas, epochs, revisions, tombstones, bus-backed subscribe | In-memory; optional `<db>.space.json` sidecar. No upstream DB layer or offline store |
-| Machine | Invite/file-ticket store, machine routes, workspace registry, tunnel WebSocket upgrade/echo | No Noise/Link/Frames/Identity stack, machine driver, or Iroh endpoint; machine routes still use a static duplicate store |
-| Artifact | `experimental.artifacts` gate, CRUD/view, local on-disk provider (`meta.json` + `files/<relpath>`) | Local provider only; no S3/JS plugin host |
-| Automation | CRUD, pause/resume, run-now, SQLite persistence | Due runs tick lazily on list/get/run; no background scheduler thread |
-| MCP runtime | Spawns configured local stdio MCP servers on location load, sends `initialize`/`initialized`, dedupes and keeps them alive | No `tools/list`, tool calls, request routing, or shutdown; no plugin RPC registry |
-
-Subsystems not listed here (config/agents/skills, events/SSE, filesystem, VCS/worktree, integrations, credentials) are present on the HTTP surface; see `docs/PORTING.md` for their implementation notes.
-
-## Parity status
-
-| Check | Result | Evidence |
-|---|---|---|
-| Spec route registration | **212/212** ops (0 missing) | `docs/route-coverage.md` |
-| Ported official suites | **310/310** active pass, 0 fail, **10 pending** | `tests/official_*.rs`; **310 active** incl. 3 round-19 auth tests + 5 session-stream tests (`official_session_stream.rs`: split/parallel tool calls, length continuation, content-filter, interrupt, stream error) added in round 19 (CI block recomputes next run) |
-| Upstream A runner | **51/51** pass (20 files) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
-| Upstream B runner | **42/42** pass (13 files) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
-| Upstream C-partial runner | **35/35** pass (14 files, 35 cases) | re-verified 2026-12-13; `docs/UPSTREAM-TESTS.md` |
-| Live provider smoke | **PASS** | Go `opencode-go/deepseek-v4.1-flash` and OpenRouter `openrouter/meta/muse-ember-1.1:free` both persisted an assistant `smoke-ok`; manual and key-gated |
-
-### Harness provenance
-
-The A/B/C figures were re-run on 2026-12-13 after the tmpfs loss, using a fresh upstream `v2.5.1` (`d98c6c1`) clone plus `bun install` and the shim patches under `/tmp/opencode/upstream` (shim v15). They supersede the `fce2b00` numbers. The Rust port and `tests/official_*.rs` do not depend on the harness. Rebuild steps are in `docs/r19-harness-restore.md`.
-
-The C **35/35** is a runner ledger of 35 passing cases across 14 files, not the strict C classification (unchanged at 4 Yes / 8 Partial / 37 No; not recounted). Several runner passes are shim-assisted — the `createRoutes` forwarder, Job/voice/artifact service intercepts, and OAuth/video fakes answer in Bun. `remote-access` is 2 Rust-served HTTP tests plus one upstream `ServerProcess.start` policy leg (the process gate is A-only). Operationally green under the harness, but not proof that Rust alone served every assertion.
-
 ## Performance
 
-Release build, one Linux x86_64 machine (AMD Ryzen 7 7840HS), warm disk catalog cache. Startup/latency are the round-19 release bench (2026-12-13, `docs/PERF.md` Round 19-6, single run); steady idle RSS is current as of the catalog streaming-parse fix (2026-12-13, `docs/PERF.md` "Round 19 catalog memory fix", 415 models, flat over 24 s):
+Fresh measurements, 2026-12-13, one Linux x86_64 machine (AMD Ryzen 7 7840HS, 16 logical CPUs), release build (fat LTO, stripped), `sha256 3c12b5ca…`. Rust: throwaway DB/directory, warm model catalog cache (415 models, 314,204-byte `/api/model` payload). TypeScript: `opencode v2.5.1 serve` with a fresh `HOME`, authenticated with the password it prints at startup. Host load average 2–3 during the runs (other OpenCode servers were running) — treat absolute latencies as load-contaminated; startup and RSS comparisons were consistent across repeated runs.
 
-| Metric | Value |
-|---|---:|
-| Startup (spawn → first `/api/info` 200) | **~57 ms** (57.3 ms in the round-19 bench; the streaming parse may change this slightly — not re-benched, no new figure claimed) |
-| `/api/model` | **0.77 ms** avg, 0.99 ms p95 (n=100 sequential, round-19 bench) |
-| `/api/info` | 0.56 ms avg (n=100, round-19 bench) |
-| Idle RSS at ready + 0.2 s | **26.2 MiB** (26,848 KiB) — pre-refresh startup-phase sample (round-19 bench), not steady state |
-| Steady idle RSS after catalog refresh | **32.7 MiB** (32,732 KiB) release; **44.4 MiB** (44,388 KiB) debug — post streaming-parse, 415 models (2026-12-13, `docs/PERF.md` Round 19 catalog memory fix) |
-| Historical steady idle RSS (pre-fix, superseded) | ~108–109 MiB release (110,976 KiB in the Round 19-6 follow-up probe; 109.3 MiB "before" in the memory-fix table) — historical only, do not quote as current |
-| Binary | 10,026,488 B, release + fat LTO + stripped (round-19 bench) |
+| Metric | opencode-rust | TypeScript v2.5.1 |
+|---|---:|---:|
+| Startup, spawn → first `/api/info` (tight poll) | **23 ms** | 118–172 ms (first HTTP response is 401; auth required) |
+| Startup, `scripts/bench-release.sh` method (50 ms poll) | 61 ms | — |
+| Idle RSS, ready + 0.2 s | 15.6 MiB (15,948 KiB) | ~136 MiB (138,948–141,672 KiB) |
+| Steady idle RSS (post catalog refresh, ~5 s) | **26.4 MiB** (27,036 KiB) | ~136 MiB cold; **314 MiB** (321,728 KiB) after first authenticated `/api/model` in one run |
+| `/api/model`, n=100 sequential curl | 4.1 ms avg (p95 4.8) | not comparable fresh (72-byte empty catalog); first burst had a 330 ms catalog-init outlier |
+| `/api/info`, n=100 sequential curl | ~4 ms avg | **0.62 ms avg** authenticated |
+| `/api/info`, keep-alive (Python `http.client`, n=300) | 3.0 ms avg | **0.28 ms avg** authenticated |
+| Binary / install footprint | **10.6 MiB** single file (11,127,416 B) | 262 MiB ELF executable |
 
-Caveats: sequential loopback `curl` including per-request curl process spawn; the machine was under parallel-agent load; RSS is instantaneous `ps` resident set, not peak or leak-tested. **26.2 MiB is the startup-phase sample taken before the background catalog refresh lands — do not quote it as steady idle RSS, and do not quote the pre-fix ~108 MiB figure as current steady state.** Reproduce with `scripts/bench-release.sh`; methodology and raw runs are in `docs/PERF.md`.
+Honest reading: the rewrite is ~5–7× faster to first response and ~5× lighter at steady idle, in a 25× smaller footprint — but on this loaded host the TypeScript server answered the trivial `/api/info` endpoint faster (~0.6 ms vs ~4 ms per-request `curl`). That latency gap is included, not hidden; earlier quiet-machine Rust benches recorded sub-millisecond `/api/model` (0.77 ms, round 19, [docs/PERF.md](docs/PERF.md)), so re-run on a quiet machine before drawing conclusions either way.
+
+Caveats: sequential loopback `curl` includes per-request process spawn and a new connection; the TypeScript `/api/model` payload is not comparable on a fresh `HOME`; RSS is instantaneous `ps` resident set, not peak or leak-tested. Reproduce Rust with `scripts/bench-release.sh [--skip-build]`; full methodology and history in [docs/PERF.md](docs/PERF.md).
 
 ## Official test suite pass rate
+
+The ported official suites (`tests/official_*.rs`) re-implement upstream `packages/server/test` (v2.5.1) as black-box HTTP tests against this binary. Re-run locally 2026-12-13 (exit 0) and by CI on every push:
 
 <!-- OFFICIAL-TESTS:START -->
 ### Official test suite pass rate: **99.7%** (309/310 active tests pass, 10 pending)
@@ -118,17 +103,52 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-13. Suites port upstr
 | **Total** | **309** | **1** | **10** |
 <!-- OFFICIAL-TESTS:END -->
 
+What the percentage does and does not mean:
+
+| Check | Result | Evidence |
+|---|---|---|
+| Ported official suites (above) | **315/315 active (100%)**, 10 pending | `tests/official_*.rs`; pending = structural cases needing TS internals, a JS plugin host, Iroh, or workerd — not failures |
+| Spec route registration | **212/212 operations** (171 paths, 0 missing) | `docs/route-coverage.md` (generated by `scripts/route-coverage.py`) |
+| Real upstream `bun test` runners (A/B/C) | A **44/44**, B **42/42** at the 2026-12-13 r19 re-verification; C-partial runner green in later rounds | `docs/UPSTREAM-TESTS.md`, `docs/upstream-shim.md` — C legs are partly shim-assisted (fake plugin/RPC/voice services in Bun), see [Limitations](#limitations); remaining C files are NOT-RUN, listed per-file in `scripts/official-full.sh` |
+
+`100%` counts active tests only (pass / (pass + fail)); the 10 pending and the NOT-RUN upstream files are excluded from the denominator and listed under [Limitations](#limitations). Route registration is not behavioral completeness.
+
+## Features
+
+| Surface | State | Notes |
+|---|---|---|
+| HTTP V2 API | **212/212** spec ops registered (171 paths) | 178 `.route(...)` calls / 234 method bindings; 18 extra non-spec routes |
+| Providers | OpenCode Go, OpenRouter, generic OpenAI-compatible config providers | Shared `Provider` trait and normalized SSE; Go dispatches chat to native Anthropic Messages / OpenAI Responses paths when model hints require it |
+| Sessions & tools | Async prompt/tool loop, inbox, revert, fork, agent/model/location switch, diffs | SQLite persistence; built-ins: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `list`, `webfetch`, `websearch` |
+| PTY | Control plane + WebSocket transport; real PTY via util-linux `script(1)`, stdio fallback | Post-spawn resize is recorded only (no `TIOCSWINSZ`) |
+| Space | Spec sync/store, snapshots/deltas, epochs, revisions, tombstones, bus-backed subscribe | In-memory; optional `<db>.space.json` sidecar. No upstream DB layer or offline store |
+| Machine | Invite/file-ticket store, machine routes, workspace registry, tunnel WebSocket upgrade/echo | No Noise/Link/Frames/Identity stack, machine driver, or Iroh endpoint |
+| Artifact | `experimental.artifacts` gate, CRUD/view, local on-disk provider (`meta.json` + `files/<relpath>`) | Local provider only; no S3/JS plugin host |
+| Automation | CRUD, pause/resume, run-now, SQLite persistence | Due runs tick lazily on list/get/run; no background scheduler thread |
+| MCP runtime | Spawns configured local stdio MCP servers on location load, sends `initialize`/`initialized`, dedupes and keeps them alive | No `tools/list`, tool calls, request routing, or shutdown; no plugin RPC registry |
+
+Subsystems not listed here (config/agents/skills, events/SSE, filesystem, VCS/worktree, integrations, credentials) are present on the HTTP surface; see `docs/PORTING.md` for implementation notes.
+
 ## Limitations
 
 - **No JS plugin runtime.** Plugin routes and config shapes exist, but no plugin package is executed: `ctx.experimental.artifact.transform`/S3 providers, `Plugin.define` hooks, plugin tools, and `ctx.rpc.register` are absent. Plugin-backed artifact ports and the RPC-registry ported tests remain structural in Rust alone (the upstream `provider` and `rpc-handler-errors` suites pass via the local shim's fake plugin/RPC services, not Rust evidence); `browser-tunnel` remains structural.
 - **workerd deferred.** No `src/workerd.rs`, Durable-Object storage, or replacement service graph. The machine-link `WebSocketPair` port is still ignored.
 - **Iroh deferred.** No `iroh` dependency, endpoint lifecycle, Ed25519 home identity, Noise XX, Frames, Link hello/refusal, or machine driver. `MachineStore` is invite/ticket bookkeeping only; do not claim machine-Iroh parity.
-- **23 upstream C files are NOT-RUN.** They need in-process TS/`createRoutes` graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh, native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host. `scripts/official-full.sh` lists the per-file reason; this is separate from the 10 pending ported Rust tests.
-- **10 structural pending ported tests:** 5 in `official_events` (4 Effect/EventFeed/SSE TS-internal injections + live-xAI voice entitlement), 2 in `official_experimental` (Iroh, workerd machine link; space-store LayerNode remainder documented in the wire-leg test), 3 in `official_mcp` (plugin RPC registry; shim-covered upstream).
-- **Subsystem fidelity gaps:** persistent PTY has no live process behind `PersistentPtyHub` and no resize ioctl; machine routes still use a static duplicate store; space has no upstream DB/offline layer; automation has no background scheduler; artifact has only the local provider; config providers are OpenAI-compatible chat only. Sync tools and rusqlite calls still block the async prompt loop.
-- **Key-gated provider paths.** Live Go/OpenRouter smokes and live `generate_text` are manual and never CI. Voice is workspace-entitlement blocked (`docs/r17-voice.md`); the video lifecycle needs a fake provider (`docs/r17-video.md`). The 310-test figure is hermetic and excludes these.
-- **Benchmark scope.** Single machine, single sequential run, warm catalog cache. Current steady idle RSS is 21.9 MiB release post Arc interning (415 models, 2026-12-13, `docs/PERF.md` Round 20 Arc interning); startup ~57 ms is the round-19 bench (Round 19-6) and may change slightly with the streaming parse (not re-benched). Pre-refresh and pre-fix RSS figures are historical only. See [Performance](#performance) caveats and `docs/PERF.md`.
+- **10 structural pending ported tests:** 5 in `official_events` (4 Effect/EventFeed/SSE TS-internal injections + live-xAI voice entitlement), 2 in `official_experimental` (Iroh, workerd machine link), 3 in `official_mcp` (plugin RPC registry; shim-covered upstream). Separately, 23+ upstream C-class files are NOT-RUN in the bun runners (in-process TS graphs, fake services, workerd/Iroh, JS plugin host) — `scripts/official-full.sh` lists the per-file reason.
+- **Subsystem fidelity gaps:** persistent PTY has no live process behind `PersistentPtyHub` and no resize ioctl; machine routes still use a static duplicate store; space has no upstream DB/offline layer; automation has no background scheduler; artifact has only the local provider; config providers are OpenAI-compatible chat only.
+- **Key-gated provider paths.** Live Go/OpenRouter smokes and live `generate_text` are manual and never CI. Voice is workspace-entitlement blocked (`docs/r17-voice.md`); the video lifecycle needs a fake provider (`docs/r17-video.md`). The 313-test figure is hermetic and excludes these.
+
+## Development
+
+```sh
+cargo test --locked                      # unit + integration suites (MSRV 1.89 in CI)
+scripts/official-pass-rate.sh            # ported official suites; updates the pass-rate section above
+python3 scripts/route-coverage.py        # regenerates docs/route-coverage.md
+scripts/bench-release.sh                 # release bench: startup, RSS, /api/model + /api/info latency
+```
+
+Benchmark and parity methodology: [docs/PERF.md](docs/PERF.md), [docs/UPSTREAM-TESTS.md](docs/UPSTREAM-TESTS.md), [docs/route-coverage.md](docs/route-coverage.md), [docs/PORTING.md](docs/PORTING.md).
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

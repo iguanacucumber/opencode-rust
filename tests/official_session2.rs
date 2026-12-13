@@ -1214,6 +1214,18 @@ fn admit_synthetic_compact_deleted_location_active() {
     assert_eq!(status, 200, "GET messages after admission body: {body}");
     assert_contains(&body, "\"type\":\"synthetic\"", "admitted synthetic message");
     assert_contains(&body, "\"type\":\"compaction\"", "admitted compaction message");
+
+    // Upstream asserts the pending inbox types are exactly
+    // ["synthetic", "compaction"] in admission order: synthetic's
+    // route enqueue plus compact's pending compaction item
+    // (payload {}, delivery steer).
+    let (status, body) = http_get(port, &format!("/api/session/{session_id}/inbox"));
+    assert_eq!(status, 200, "GET inbox after admission body: {body}");
+    let synthetic_pos = body.find("\"type\":\"synthetic\"").expect("inbox synthetic type");
+    let compaction_pos = body.find("\"type\":\"compaction\"").expect("inbox compaction type");
+    assert!(synthetic_pos < compaction_pos, "inbox order synthetic before compaction: {body}");
+    assert_contains(&body, "\"payload\":{}", "pending compaction payload");
+    assert_contains(&body, "\"delivery\":\"steer\"", "pending compaction delivery");
 }
 
 // ---------------------------------------------------------------------------

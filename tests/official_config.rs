@@ -1248,3 +1248,307 @@ fn config_cors_preflight_echoes_configured_origin_only() {
         "unconfigured preflight must get no ACAO (status {status}): {headers} body: {body}"
     );
 }
+
+// --- Round 30-2: Rust-native port of upstream `flag-channel.test.ts` --------
+//
+// Upstream builds `createEmbeddedRoutes` only to drive `Session.Service` /
+// `Database.Service` in-process (no HTTP): dev channel => a `BlobTable` row
+// plus the stored user file rewritten to `media:<hash>`; latest => no blob
+// row and the inline base64 retained. Per docs/r27-flag-channel.md the honest
+// Rust evidence is the wire analogue: (a) spawned servers under
+// `OPENCODE_RUST_CHANNEL` dev/latest/unknown/unset answering
+// `GET /api/experimental/flag` (upstream `flag.test.ts` UI keys
+// `full_codemode`/`mcp_apps`/`env_secrets`), and (b) a session prompt
+// carrying the same 1x1 png whose externalization (prompt payload +
+// stored message under the media capability header + referenced-only
+// `GET /api/experimental/media/{sha256}`) flips with the resolved
+// `media_blob` flag. Intentionally skipped (no wire analogue, r27 §5.5):
+// the in-process `App.Service {name,version,channel}` asserts and the
+// TestLLM/Image/Global service substitutions. Precedence pinned here is
+// upstream `flag/resolve.ts`: `OPENCODE_FLAGS` explicit/`all` first, then
+// `experimental.<key>`/`all_flags` config, then the channel default.
+
+/// Upstream `flag-channel.test.ts:29` png (68 decoded bytes).
+const FLAG_CHANNEL_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+/// sha256 of the decoded png bytes above (upstream `SessionBlob.hashBytes`).
+const FLAG_CHANNEL_PNG_SHA256: &str = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
+
+/// `spawn_server` variant with hermetic flag/provider env: channel and
+/// `OPENCODE_FLAGS` start unset (then `overrides` apply last), the global
+/// config dir is an empty fixture dir, and provider keys are stripped so
+/// prompt execution cannot dial out. `serve` is the server directory (and
+/// the session location), so its `opencode.json` is the project config the
+/// flag/media resolvers read.
+fn spawn_flag_server(serve: PathBuf, cleanup: PathBuf, overrides: &[(&str, &str)]) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let global_dir = cleanup.join(".flag-channel-global");
+    std::fs::create_dir_all(&global_dir).expect("create empty global config dir");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-config-{}.db", unique_suffix()));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
+    cmd.env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &serve)
+        .env("OPENCODE_RUST_GLOBAL_CONFIG_DIR", &global_dir)
+        .env_remove("OPENCODE_FLAGS")
+        .env_remove("OPENCODE_RUST_CHANNEL")
+        .env_remove("RUST_SHIM_CHANNEL")
+        .env_remove("OPENCODE_RUST_MEDIA_BLOB")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("OPENCODE_API_KEY")
+        .env_remove("OPENCODE_GO_API_KEY")
+        .env_remove("OPENROUTER_BASE_URL");
+    for (key, value) in overrides {
+        cmd.env(key, value);
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+    let mut server = Server {
+        child,
+        port: PORT,
+        cleanup,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+fn flag_field_str(body: &str, marker: &str) -> String {
+    let start = body
+        .find(marker)
+        .unwrap_or_else(|| panic!("marker {marker:?} not found in body: {body}"))
+        + marker.len();
+    let rest = &body[start..];
+    let end = rest
+        .find('"')
+        .unwrap_or_else(|| panic!("unterminated field after {marker:?} in body: {body}"));
+    rest[..end].to_string()
+}
+
+fn flag_create_session(port: u16) -> String {
+    let (status, body) = http_post(port, "/api/session", "{}");
+    assert_eq!(status, 200, "POST /api/session body: {body}");
+    flag_field_str(&body, "\"id\":\"")
+}
+
+/// Poll the message list under the media capability header until `needle`
+/// appears (prompt storage is the async `run_prompt` spawn). Returns the
+/// last body either way; caller assertions decide pass/fail.
+fn flag_poll_messages(port: u16, session_id: &str, needle: &str) -> String {
+    let cap: &[(&str, &str)] = &[("X-OpenCode-Capabilities", "experimental-media-uri")];
+    let path = format!("/api/session/{session_id}/message");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, _, body) = http_request_full("GET", port, &path, cap, None);
+        assert_eq!(status, 200, "GET messages body: {body}");
+        if body.contains(needle) || Instant::now() >= deadline {
+            return body;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Prompt with upstream's exact file (`flag-channel.test.ts:96`):
+/// `files:[{uri:"data:image/png;base64,…", name:"shot.png"}]`.
+fn flag_post_png_prompt(port: u16, session_id: &str) -> (u16, String) {
+    let body = format!(r#"{{"text":"store image","files":[{{"uri":"data:image/png;base64,{FLAG_CHANNEL_PNG_B64}","name":"shot.png"}}]}}"#);
+    http_post(port, &format!("/api/session/{session_id}/prompt"), &body)
+}
+
+/// media_blob ON leg (upstream dev): the prompt payload and the stored
+/// user message carry the `media:<sha256>` ref (mime/name/bytes, no inline
+/// base64) and the referenced blob serves at the media route.
+fn flag_assert_prompt_externalized(port: u16, session_id: &str, context: &str) {
+    let media_ref = format!("\"uri\":\"media:{FLAG_CHANNEL_PNG_SHA256}\"");
+    let (status, prompt) = flag_post_png_prompt(port, session_id);
+    assert_eq!(status, 200, "{context} prompt body: {prompt}");
+    assert_contains(&prompt, &media_ref, context);
+    assert_not_contains(&prompt, FLAG_CHANNEL_PNG_B64, context);
+
+    let messages = flag_poll_messages(port, session_id, &media_ref);
+    assert_contains(&messages, &media_ref, context);
+    assert_contains(&messages, "\"mime\":\"image/png\"", context);
+    assert_contains(&messages, "\"name\":\"shot.png\"", context);
+    assert_not_contains(&messages, FLAG_CHANNEL_PNG_B64, context);
+
+    let (status, body) = http_get(port, &format!("/api/experimental/media/{FLAG_CHANNEL_PNG_SHA256}"));
+    assert_eq!(status, 200, "{context} referenced media GET body: {body}");
+}
+
+/// media_blob OFF leg (upstream latest): the prompt payload and the stored
+/// user message retain the inline `data:` uri verbatim (no `media:` ref),
+/// and no referenced blob serves at the media route.
+fn flag_assert_prompt_inline(port: u16, session_id: &str, context: &str) {
+    let inline_uri = format!("\"data:image/png;base64,{FLAG_CHANNEL_PNG_B64}\"");
+    let (status, prompt) = flag_post_png_prompt(port, session_id);
+    assert_eq!(status, 200, "{context} prompt body: {prompt}");
+    assert_contains(&prompt, &inline_uri, context);
+    assert!(
+        !prompt.contains(&format!("\"uri\":\"media:{FLAG_CHANNEL_PNG_SHA256}\"")),
+        "{context} flag-off prompt must not mint a media: ref: {prompt}"
+    );
+
+    let messages = flag_poll_messages(port, session_id, FLAG_CHANNEL_PNG_B64);
+    assert_contains(&messages, FLAG_CHANNEL_PNG_B64, context);
+    assert!(
+        !messages.contains(&format!("\"uri\":\"media:{FLAG_CHANNEL_PNG_SHA256}\"")),
+        "{context} flag-off stored message must not expose a media: ref: {messages}"
+    );
+
+    let (status, body) = http_get(port, &format!("/api/experimental/media/{FLAG_CHANNEL_PNG_SHA256}"));
+    assert_eq!(status, 404, "{context} unreferenced media GET body: {body}");
+    assert_contains(&body, "\"_tag\":\"FileNotFoundError\"", context);
+}
+
+// Upstream flag.test.ts channel defaults on the wire: dev (and Rust's
+// unset-channel source-build default, `flag_channel_from`) reports
+// full_codemode/mcp_apps on; latest and any unknown channel report all
+// off; env_secrets is opt-in-only (off everywhere, even under the `all`
+// wildcard). `media_blob` is a registry flag but not a UI key, so it
+// never appears in `data` (r27 §3.1) — the prompt legs below carry it.
+#[test]
+fn flag_channel_endpoint_defaults_dev_latest_unknown_unset_and_all() {
+    for (label, channel, flags_env, expected_data) in [
+        (
+            "dev",
+            Some("dev"),
+            "",
+            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false}"#,
+        ),
+        (
+            "latest",
+            Some("latest"),
+            "",
+            r#"{"full_codemode":false,"mcp_apps":false,"env_secrets":false}"#,
+        ),
+        (
+            "unknown",
+            Some("unknown"),
+            "",
+            r#"{"full_codemode":false,"mcp_apps":false,"env_secrets":false}"#,
+        ),
+        ("unset", None, "", r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false}"#),
+        (
+            "latest+all",
+            Some("latest"),
+            "all",
+            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false}"#,
+        ),
+    ] {
+        let root = temp_root("flagchannel");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        let mut overrides: Vec<(&str, &str)> = vec![("OPENCODE_FLAGS", flags_env)];
+        if let Some(channel) = channel {
+            overrides.push(("OPENCODE_RUST_CHANNEL", channel));
+        }
+        let server = spawn_flag_server(project.clone(), root, &overrides);
+
+        let (status, body) = http_get(server.port, "/api/experimental/flag");
+        assert_eq!(status, 200, "flag endpoint ({label}) body: {body}");
+        assert_contains(&body, &project.display().to_string(), "flag endpoint location");
+        // Exact substring pins both values and upstream UI key order.
+        assert_contains(&body, &format!("\"data\":{expected_data}"), "flag endpoint data");
+        assert_not_contains(&body, "\"media_blob\"", "flag endpoint reports UI keys only");
+    }
+}
+
+// Upstream flag-channel.test.ts core scenario, black-box: with no config
+// and no env overrides the channel default decides `media_blob` (dev on,
+// latest off); `OPENCODE_FLAGS` then flips it either way on a spawned
+// server (explicit `media_blob` on latest, `-media_blob` on dev).
+#[test]
+fn flag_channel_media_blob_prompt_channel_defaults_and_env_overrides() {
+    for (label, channel, flags_env, externalized) in [
+        ("dev default", "dev", "", true),
+        ("latest default", "latest", "", false),
+        ("latest + media_blob", "latest", "media_blob", true),
+        ("dev + -media_blob", "dev", "-media_blob", false),
+    ] {
+        let root = temp_root("flagprompt");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        let server = spawn_flag_server(project, root, &[("OPENCODE_RUST_CHANNEL", channel), ("OPENCODE_FLAGS", flags_env)]);
+        let session_id = flag_create_session(server.port);
+        if externalized {
+            flag_assert_prompt_externalized(server.port, &session_id, label);
+        } else {
+            flag_assert_prompt_inline(server.port, &session_id, label);
+        }
+    }
+}
+
+// Upstream `flag/resolve.ts` precedence on the prompt leg: `OPENCODE_FLAGS`
+// (explicit, then the `all` wildcard) beats explicit
+// `experimental.media_blob` config, `-media_blob` excludes even under
+// `all`, and config `all_flags:true` enables `media_blob` only when the
+// env layer is silent. These legs expose the pre-fix divergence where the
+// config-only media gate let explicit config beat `OPENCODE_FLAGS`.
+#[test]
+fn flag_media_blob_env_precedence_over_config_and_wildcards_prompt() {
+    for (label, channel, flags_env, config, externalized) in [
+        (
+            "env media_blob beats config false",
+            "latest",
+            "media_blob",
+            r#"{"experimental":{"media_blob":false}}"#,
+            true,
+        ),
+        (
+            "env -media_blob beats config true",
+            "dev",
+            "-media_blob",
+            r#"{"experimental":{"media_blob":true}}"#,
+            false,
+        ),
+        (
+            "env all beats config false",
+            "latest",
+            "all",
+            r#"{"experimental":{"media_blob":false}}"#,
+            true,
+        ),
+        (
+            "env all,-media_blob beats config true",
+            "latest",
+            "all,-media_blob",
+            r#"{"experimental":{"media_blob":true}}"#,
+            false,
+        ),
+        (
+            "config all_flags enables on latest",
+            "latest",
+            "",
+            r#"{"experimental":{"all_flags":true}}"#,
+            true,
+        ),
+        (
+            "env all,-media_blob beats config all_flags",
+            "latest",
+            "all,-media_blob",
+            r#"{"experimental":{"all_flags":true}}"#,
+            false,
+        ),
+    ] {
+        let root = temp_root("flagprec");
+        let project = root.join("project");
+        write_file(&project.join("opencode.json"), config);
+        let server = spawn_flag_server(project, root, &[("OPENCODE_RUST_CHANNEL", channel), ("OPENCODE_FLAGS", flags_env)]);
+        let session_id = flag_create_session(server.port);
+        if externalized {
+            flag_assert_prompt_externalized(server.port, &session_id, label);
+        } else {
+            flag_assert_prompt_inline(server.port, &session_id, label);
+        }
+    }
+}

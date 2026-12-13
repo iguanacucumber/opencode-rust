@@ -89,12 +89,16 @@
 //!    upstream assertions (string; snapshot checkpoint decodes to
 //!    non-empty bytes when the screen has content — the only shape
 //!    `persistent-pty.test.ts` asserts, no exact VT bytes anywhere).
-//! 2. Post-spawn resize is record-only (R29-4): the create size is a
-//!    real initial winsize when the `script`+fd-scrubbing-wrapper
-//!    chain is present at spawn, but the server holds no PTY master
-//!    fd afterwards, so a later resize changes only the recorded
-//!    size visible in Info/`attached.info` — the running child never
-//!    sees it (no `TIOCSWINSZ`).
+//! 2. Post-spawn resize (R30-4): on master-backed terminals (unix
+//!    `portable-pty` spawn, preferred for sized creates) a later
+//!    resize is a real `TIOCSWINSZ` through the retained master —
+//!    the running child observes it (`stty size` legs in
+//!    `tests/official_pty.rs`) — AND the recorded size changes, so
+//!    the `resized` broadcasts and `info.size` asserted below hold
+//!    either way. On the `script`+fd-scrubbing-wrapper fallback
+//!    (real initial winsize only) and the stdio fallback, resize
+//!    stays record-only: no master fd is held, so only the recorded
+//!    size visible in Info/`attached.info` changes.
 //! 3. (Fixed r27) Phantom controller after sole-controller detach:
 //!    `attach_promote_latest_locked` now clears `state.controller`
 //!    when no subscribers remain, matching upstream
