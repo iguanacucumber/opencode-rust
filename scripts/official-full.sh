@@ -16,16 +16,16 @@
 # Runner assignment (actual delegate FILES lists, not class alone):
 #   A files -> upstream-a        (18 A; upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
-#   C-runner twelve -> upstream-c (artifact, codemode-api, job, machine-workspace-routes, provider,
+#   C-runner thirteen -> upstream-c (artifact, client-mcp, codemode-api, job, machine-workspace-routes, provider,
 #                                 remote-access, rpc-handler-errors, session-shell, vcs,
 #                                 video-generate, voice, worktree)
 #   other runnable C in upstream-b.sh FILES -> upstream-b
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; cors, integration-policy =
 #      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
-#   remaining C -> NOT-RUN       (26 files, structural reason per row)
+#   remaining C -> NOT-RUN       (24 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 72 for 69 files (43 unique runnable + 26 NOT-RUN).
+# runner mentions total 74 for 69 files (45 unique runnable + 24 NOT-RUN).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -65,7 +65,7 @@ ROWS=(
 	"auth.test.ts|C|NOT-RUN|Direct ServerAuth unit import; no HTTP surface mints or forges tokens (r10 No)"
 	"automation.test.ts|A|upstream-a|Black-box HTTP via ServerFetch/startServer/ServerProcess; no injection (official A)"
 	"browser-tunnel.test.ts|C|NOT-RUN|Browser plugin RPC + WS StreamWire frames; unshimmed ServerProcess.start (r10 No)"
-	"client-mcp.test.ts|C|NOT-RUN|Layer.build createRoutes service graph; recording MCP-over-WS host (r10 No)"
+	"client-mcp.test.ts|C|upstream-c|Shim WS frame bridge + fake Mcp/Tool/LocationLifecycle services; Rust client-direction handshake/tools (r26 6/6, 1 leg TS-boot without process gate)"
 	"codemode-api.test.ts|C|upstream-c|Shim createRoutes HttpRouter forwards to dedicated Rust (codemode-api 1/1); Rust /api/codemode/fetch transport parity"
 	"config.test.ts|A|upstream-a|Real HTTP via startServer; opencode.json on disk; schema decode assertion-side only"
 	"cors.test.ts|C|upstream-b|Direct isAllowedCorsOrigin unit (r10 No); in upstream-b.sh FILES but vacuous TS evidence, Rust not under test"
@@ -94,7 +94,7 @@ ROWS=(
 	"permission-duplicate-id.test.ts|A|upstream-a|Client/handler HTTP only"
 	"permission-saved.test.ts|A|upstream-a|Client/handler HTTP only; Schema assertion-side"
 	"persistent-pty-handoff.test.ts|C|NOT-RUN|Direct makePersistentPtyHandoff + core PersistentPty + TestClock; no HTTP (r10 No)"
-	"persistent-pty.test.ts|C|NOT-RUN|ServerProcess.start unshimmed; fakeDaemon injection; native PTY binary; WS connect (r10 No)"
+	"persistent-pty.test.ts|C|upstream-a|ServerProcess shim forwards pty root/handoff to Rust daemon; attach framing/selection/title parity (r26 7/7 gated)"
 	"process.test.ts|C|NOT-RUN|ServerProcess.start frontend-transform callback SUT; direct ServerAuth; raw node:net smuggling (r10 No)"
 	"provider.test.ts|C|upstream-c|Shim createRoutes fake SdkPlugins pending registry + provider pending filter; Rust config provider served (r21 1/1)"
 	"pty-socket.property.test.ts|C|NOT-RUN|Direct runPtySocket with fake Effect Socket; fast-check property test (r10 No)"
@@ -238,7 +238,7 @@ print_table() {
 	printf 'Runner mentions: upstream-a %s files, upstream-b %s files, upstream-c %s files, NOT-RUN %s files.\n' \
 		"$n_arun" "$n_brun" "$n_crun" "$n_notrun"
 	printf 'Note: model.test.ts is in both upstream-a.sh and upstream-b.sh FILES (counted in both mentions);\n'
-	printf '      C-runner twelve artifact/codemode-api/job/machine-workspace-routes/provider/remote-access/rpc-handler-errors/session-shell/vcs/\n'
+	printf '      C-runner thirteen artifact/client-mcp/codemode-api/job/machine-workspace-routes/provider/remote-access/rpc-handler-errors/session-shell/vcs/\n'
 	printf '      video-generate/voice/worktree -> upstream-c; remaining C -> NOT-RUN.\n'
 	printf '\n'
 	printf '## Per-file classification (%s)\n' "$total"

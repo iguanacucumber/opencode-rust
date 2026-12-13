@@ -202,7 +202,18 @@ struct OutputBuffer {
     capacity: usize,
     /// Reader threads that have reached EOF (one per drained pipe).
     eof_readers: u32,
+    /// Shell-set title from the last complete OSC 0/2 sequence in the
+    /// appended output (`None` after an empty OSC 0/2, mirroring the
+    /// upstream daemon actor's `osc_title` handling).
+    shell_title: Option<String>,
+    /// Unmatched OSC tail carried across appends (`ESC ] …` with no BEL
+    /// or ST yet, or a lone trailing ESC).
+    osc_pending: Vec<u8>,
 }
+
+/// Cap on a carried unterminated OSC sequence; longer garbage tails are
+/// dropped instead of growing without bound.
+const OSC_PENDING_CAP: usize = 8192;
 
 impl OutputBuffer {
     fn with_capacity(capacity: usize) -> Self {
@@ -211,12 +222,71 @@ impl OutputBuffer {
             total: 0,
             capacity,
             eof_readers: 0,
+            shell_title: None,
+            osc_pending: Vec::new(),
+        }
+    }
+
+    /// Scan `data` (previous partial tail + fresh chunk) for OSC 0/2
+    /// title sequences (`ESC ] 0;title BEL`, `ESC ] 2;title ST`, …),
+    /// updating `shell_title`; any unterminated tail is kept in
+    /// `osc_pending` for the next append.
+    fn scan_osc_titles(&mut self, chunk: &[u8]) {
+        let mut data = std::mem::take(&mut self.osc_pending);
+        data.extend_from_slice(chunk);
+        let mut i = 0usize;
+        while i < data.len() {
+            let Some(rel) = data[i..].iter().position(|b| *b == 0x1b) else {
+                break;
+            };
+            let esc = i + rel;
+            if esc + 1 >= data.len() {
+                // Lone trailing ESC: may open an OSC next chunk.
+                self.osc_pending = data[esc..].to_vec();
+                return;
+            }
+            if data[esc + 1] != b']' {
+                i = esc + 2;
+                continue;
+            }
+            // OSC: find BEL or ST (ESC \) terminator.
+            let mut term: Option<(usize, usize)> = None;
+            let mut j = esc + 2;
+            while j < data.len() {
+                match data[j] {
+                    0x07 => {
+                        term = Some((j, j + 1));
+                        break;
+                    }
+                    0x1b if j + 1 < data.len() && data[j + 1] == b'\\' => {
+                        term = Some((j, j + 2));
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            let Some((term_start, next)) = term else {
+                if data.len() - esc <= OSC_PENDING_CAP {
+                    self.osc_pending = data[esc..].to_vec();
+                }
+                return;
+            };
+            let content = &data[esc + 2..term_start];
+            if let Some(semi) = content.iter().position(|b| *b == b';') {
+                let code = &content[..semi];
+                if code == b"0" || code == b"2" {
+                    let title = String::from_utf8_lossy(&content[semi + 1..]).into_owned();
+                    self.shell_title = if title.is_empty() { None } else { Some(title) };
+                }
+            }
+            i = next;
         }
     }
 
     /// Append `chunk`, evicting front bytes past capacity; returns the
     /// new absolute next write offset (`total`).
     fn append(&mut self, chunk: &[u8]) -> u64 {
+        self.scan_osc_titles(chunk);
         self.total = self.total.saturating_add(chunk.len() as u64);
         if self.capacity == 0 {
             self.bytes.clear();
@@ -282,6 +352,83 @@ pub struct PtyHandle {
     /// Number of reader threads draining this child's pipes (0 when the
     /// child was spawned without captured output).
     output_readers: u32,
+    /// Upstream-connect attachment/controller state (see
+    /// [`HandleAttachState`]); shared by all clones of this handle.
+    attach: Arc<Mutex<HandleAttachState>>,
+}
+
+/// One attached subscriber in [`HandleAttachState`]: broadcast events are
+/// daemon-shaped JSON values (`controller_changed` with
+/// `attachment_id`, `resized` with `checkpoint_base64`) queued on a
+/// std channel; the local WS handler polls it on its 10 ms tick and
+/// the daemon `serve_subscribe` loop drains it between output polls.
+struct AttachSubscriber {
+    events: std::sync::mpsc::Sender<serde_json::Value>,
+    controller: bool,
+    last_control: u64,
+}
+
+/// Controller/attachment registry for one terminal, mirroring the
+/// upstream daemon actor (`packages/process-daemon/src/service.rs`):
+/// one controller at a time, a generation counter bumped on every
+/// controller change, `control`/`input` from any subscriber promotes
+/// that subscriber, and detaching the controller promotes the
+/// subscriber with the latest `last_control`.
+#[derive(Default)]
+struct HandleAttachState {
+    controller: Option<String>,
+    generation: u64,
+    subscribers: HashMap<String, AttachSubscriber>,
+}
+
+/// Granted role + generation + broadcast receiver from
+/// [`PtyHandle::attach_subscribe`].
+pub(crate) struct AttachGrant {
+    pub controller: bool,
+    pub generation: u64,
+    pub events: std::sync::mpsc::Receiver<serde_json::Value>,
+}
+
+fn attach_broadcast_locked(state: &mut HandleAttachState, event: &serde_json::Value) {
+    let mut failed: Vec<String> = Vec::new();
+    for (id, sub) in state.subscribers.iter() {
+        if sub.events.send(event.clone()).is_err() {
+            failed.push(id.clone());
+        }
+    }
+    if failed.is_empty() {
+        return;
+    }
+    let controller_dropped = failed.iter().any(|id| state.controller.as_deref() == Some(id.as_str()));
+    for id in &failed {
+        state.subscribers.remove(id);
+    }
+    if controller_dropped {
+        state.generation = state.generation.saturating_add(1);
+        let promoted = attach_promote_latest_locked(state);
+        let changed = serde_json::json!({
+            "type": "controller_changed",
+            "attachment_id": promoted,
+            "generation": state.generation,
+        });
+        for sub in state.subscribers.values() {
+            let _ = sub.events.send(changed.clone());
+        }
+    }
+}
+
+fn attach_promote_latest_locked(state: &mut HandleAttachState) -> Option<String> {
+    let best = state
+        .subscribers
+        .iter()
+        .max_by_key(|(_, sub)| sub.last_control)
+        .map(|(id, _)| id.clone())?;
+    if let Some(sub) = state.subscribers.get_mut(&best) {
+        sub.controller = true;
+        sub.last_control = state.generation;
+    }
+    state.controller = Some(best.clone());
+    Some(best)
 }
 
 impl PtyHandle {
@@ -308,6 +455,7 @@ impl PtyHandle {
             size: Arc::new(Mutex::new(TerminalSize::default())),
             output,
             output_readers,
+            attach: Arc::new(Mutex::new(HandleAttachState::default())),
         }
     }
 
@@ -408,6 +556,214 @@ impl PtyHandle {
         snapshot_text(&self.retained_output())
     }
 
+    /// Shell-set title parsed from OSC 0/2 sequences in the captured
+    /// output (upstream daemon `osc_title`), if any. Cleared when the
+    /// shell emits an empty OSC 0/2 title.
+    #[must_use]
+    pub fn shell_title(&self) -> Option<String> {
+        lock(&self.output).shell_title.clone()
+    }
+
+    /// Exit code of the direct child once it has exited (`None` while
+    /// running, after signal death, or when unpollable).
+    #[must_use]
+    pub fn exit_code(&self) -> Option<i32> {
+        lock(&self.child).try_wait().ok().flatten().and_then(|status| status.code())
+    }
+
+    /// Foreground process name for this terminal. On Linux this walks
+    /// `/proc`: candidates are the child pid and its descendants, and
+    /// the deepest (then highest-pid) process's `comm` wins — the
+    /// stdio-pipe analogue of upstream's PTY foreground-group scan
+    /// (`foreground_process` in the process-daemon), so
+    /// `sh -c "…; cat"` reports `"cat"`. `None` off Linux or when no
+    /// candidate process remains.
+    #[must_use]
+    pub fn foreground_process(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            foreground_process_linux(self.pid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.pid;
+            None
+        }
+    }
+
+    /// Close the child's stdin (the stdio analogue of a terminal EOF):
+    /// a shell blocked in `read` sees EOF and exits, as a canonical
+    /// PTY `^D` at line start would cause.
+    pub fn close_stdin(&self) {
+        let mut stdin = lock(&self.stdin);
+        *stdin = None;
+    }
+
+    /// Register one upstream-connect attachment. Mirrors the daemon
+    /// actor's `Attach`: a requested controller fails when another
+    /// controller holds the terminal and `takeover` is false,
+    /// otherwise it demotes the previous controller, bumps the
+    /// generation when the controller changes, and broadcasts
+    /// `controller_changed` to every subscriber (including the new
+    /// one). Observers register without a broadcast.
+    pub(crate) fn attach_subscribe(&self, attachment_id: &str, requested_controller: bool, takeover: bool) -> Result<AttachGrant, String> {
+        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+        let mut state = lock(&self.attach);
+        if requested_controller {
+            if let Some(current) = state.controller.clone() {
+                if current != attachment_id && !takeover {
+                    return Err(format!("terminal already has controller {current}"));
+                }
+                if current != attachment_id {
+                    if let Some(prev) = state.subscribers.get_mut(&current) {
+                        prev.controller = false;
+                    }
+                }
+            }
+            if state.controller.as_deref() != Some(attachment_id) {
+                state.generation = state.generation.saturating_add(1);
+                state.controller = Some(attachment_id.to_owned());
+            }
+        }
+        let granted = requested_controller;
+        let last_control = if granted { state.generation } else { 0 };
+        state.subscribers.insert(
+            attachment_id.to_owned(),
+            AttachSubscriber {
+                events: tx,
+                controller: granted,
+                last_control,
+            },
+        );
+        if granted {
+            let changed = serde_json::json!({
+                "type": "controller_changed",
+                "attachment_id": state.controller.clone(),
+                "generation": state.generation,
+            });
+            attach_broadcast_locked(&mut state, &changed);
+        }
+        Ok(AttachGrant {
+            controller: granted,
+            generation: state.generation,
+            events: rx,
+        })
+    }
+
+    /// Remove an attachment (socket disconnect). When the departing
+    /// attachment held control, the generation bumps and the
+    /// latest-control subscriber is promoted, with a
+    /// `controller_changed` broadcast to the survivors.
+    pub(crate) fn detach_subscriber(&self, attachment_id: &str) {
+        let mut state = lock(&self.attach);
+        let Some(removed) = state.subscribers.remove(attachment_id) else {
+            return;
+        };
+        if removed.controller && state.controller.as_deref() == Some(attachment_id) {
+            state.generation = state.generation.saturating_add(1);
+            let promoted = attach_promote_latest_locked(&mut state);
+            let changed = serde_json::json!({
+                "type": "controller_changed",
+                "attachment_id": promoted,
+                "generation": state.generation,
+            });
+            attach_broadcast_locked(&mut state, &changed);
+        }
+    }
+
+    /// `control`/`input` activity (daemon `Control` actor message):
+    /// requires the attachment to be subscribed; promotes it to
+    /// controller when it is not already (broadcasting
+    /// `controller_changed`), then resizes when the size changed
+    /// (broadcasting `resized`). Returns `Err` for unknown attachments.
+    pub(crate) fn attach_control(&self, attachment_id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let size_changed = self.size() != TerminalSize::new(cols, rows);
+        let mut state = lock(&self.attach);
+        if !state.subscribers.contains_key(attachment_id) {
+            return Err(format!("attachment {attachment_id} is not subscribed"));
+        }
+        if state.controller.as_deref() != Some(attachment_id) {
+            if let Some(current) = state.controller.clone() {
+                if let Some(prev) = state.subscribers.get_mut(&current) {
+                    prev.controller = false;
+                }
+            }
+            state.generation = state.generation.saturating_add(1);
+            state.controller = Some(attachment_id.to_owned());
+            let generation = state.generation;
+            if let Some(sub) = state.subscribers.get_mut(attachment_id) {
+                sub.controller = true;
+                sub.last_control = generation;
+            }
+            let changed = serde_json::json!({
+                "type": "controller_changed",
+                "attachment_id": attachment_id,
+                "generation": state.generation,
+            });
+            attach_broadcast_locked(&mut state, &changed);
+        }
+        if size_changed {
+            drop(state);
+            self.set_size(TerminalSize::new(cols, rows));
+            let mut state = lock(&self.attach);
+            let resized = serde_json::json!({
+                "type": "resized",
+                "cols": cols,
+                "rows": rows,
+                "generation": state.generation,
+                "checkpoint_base64": "",
+            });
+            attach_broadcast_locked(&mut state, &resized);
+        }
+        Ok(())
+    }
+
+    /// `resize` activity (daemon `Resize` actor message): authorized
+    /// when `attachment_id` is the controller, or `None` while no
+    /// controller exists. Records the size and always broadcasts
+    /// `resized` (upstream `Resize` does not gate on change).
+    pub(crate) fn attach_resize(&self, attachment_id: Option<&str>, cols: u16, rows: u16) -> Result<(), String> {
+        {
+            let state = lock(&self.attach);
+            let authorized = match attachment_id {
+                None => state.controller.is_none(),
+                Some(id) => state.controller.as_deref() == Some(id),
+            };
+            if !authorized {
+                return Err("attachment is not the terminal controller".to_owned());
+            }
+        }
+        self.set_size(TerminalSize::new(cols, rows));
+        let mut state = lock(&self.attach);
+        let resized = serde_json::json!({
+            "type": "resized",
+            "cols": cols,
+            "rows": rows,
+            "generation": state.generation,
+            "checkpoint_base64": "",
+        });
+        attach_broadcast_locked(&mut state, &resized);
+        Ok(())
+    }
+
+    /// Whether `attachment_id` may write/resize under the daemon
+    /// `authorize_controller` rule: the controller itself, or `None`
+    /// while no controller exists.
+    #[must_use]
+    pub(crate) fn attach_authorized(&self, attachment_id: Option<&str>) -> bool {
+        let state = lock(&self.attach);
+        match attachment_id {
+            None => state.controller.is_none(),
+            Some(id) => state.controller.as_deref() == Some(id),
+        }
+    }
+
+    /// Current controller generation (0 before any controller).
+    #[must_use]
+    pub(crate) fn attach_generation(&self) -> u64 {
+        lock(&self.attach).generation
+    }
+
     /// `true` once every output reader thread has reached EOF (child
     /// exited and its pipes drained into the ring).
     #[must_use]
@@ -431,6 +787,96 @@ impl PtyHandle {
                 child.wait().map(|_| ())
             }
         }
+    }
+}
+
+/// Linux `/proc` foreground scan for a stdio child: among the child
+/// pid and its descendants pick the deepest (then highest pid) and
+/// report its `comm`. Mirrors upstream's deepest-in-group pick
+/// without a PTY foreground group to consult.
+#[cfg(target_os = "linux")]
+fn foreground_process_linux(root_pid: u32) -> Option<String> {
+    let mut parents: HashMap<u32, u32> = HashMap::new();
+    let mut names: HashMap<u32, String> = HashMap::new();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(open) = stat.find('(') else { continue };
+        let Some(close) = stat.rfind(')') else { continue };
+        if close <= open + 1 {
+            continue;
+        }
+        let name = stat[open + 1..close].to_owned();
+        let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        // rest[0] = state, rest[1] = ppid, rest[2] = pgrp.
+        let Some(ppid) = rest.get(1).and_then(|v| v.parse::<u32>().ok()) else {
+            continue;
+        };
+        parents.insert(pid, ppid);
+        names.insert(pid, name);
+    }
+    let depth_of = |mut pid: u32| -> Option<usize> {
+        let mut depth = 0usize;
+        loop {
+            if pid == root_pid {
+                return Some(depth);
+            }
+            pid = *parents.get(&pid)?;
+            depth += 1;
+            if depth > 64 {
+                return None;
+            }
+        }
+    };
+    let mut best: Option<(usize, u32, String)> = None;
+    for (pid, name) in &names {
+        let Some(depth) = depth_of(*pid) else { continue };
+        let candidate = (depth, *pid, name.clone());
+        if best.as_ref().is_none_or(|b| (candidate.0, candidate.1) > (b.0, b.1)) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, name)| name)
+}
+
+/// Session -> selected terminal (`current` in upstream core
+/// `PersistentPty`): set when a controller attaches or any
+/// subscriber performs control/input activity (core `command()`),
+/// or an HTTP resize lands. Read paths validate the id still names
+/// a terminal of that session before using it.
+static PERSISTENT_SELECTION: std::sync::LazyLock<Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Record `pty_id` as `session_id`'s selected (current) terminal.
+pub fn persistent_select(session_id: &str, pty_id: &str) {
+    if session_id.is_empty() || pty_id.is_empty() {
+        return;
+    }
+    PERSISTENT_SELECTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_id.to_owned(), pty_id.to_owned());
+}
+
+/// The selected terminal for a session, if any.
+#[must_use]
+pub fn persistent_selected(session_id: &str) -> Option<String> {
+    PERSISTENT_SELECTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .cloned()
+}
+
+/// Drop a selection when it still points at `pty_id`.
+pub fn persistent_clear_selection(session_id: &str, pty_id: &str) {
+    let mut guard = PERSISTENT_SELECTION.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.get(session_id).is_some_and(|v| v == pty_id) {
+        guard.remove(session_id);
     }
 }
 
@@ -852,47 +1298,240 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
     .await;
 }
 
+/// Connection parameters for one persistent-PTY WebSocket attach,
+/// parsed by the route handler from the connect query
+/// (`cursor`/`attachment_id`/`role`/`takeover`/`input_protocol`)
+/// plus the attach-time `Info` value the route already computed.
+#[derive(Debug, Clone)]
+pub struct PersistentAttachParams {
+    /// Absolute replay cursor (upstream `cursor`, default 0).
+    pub cursor: u64,
+    /// Attachment id (`attachment_id` query or a generated id).
+    pub attachment_id: String,
+    /// Requested role is controller (`role` absent or `controller`).
+    pub role_controller: bool,
+    /// `takeover=true` query flag.
+    pub takeover: bool,
+    /// Framed input negotiated (`input_protocol=1`).
+    pub framed_input: bool,
+    /// Process-time `Info` value (routes-built); refreshed from the
+    /// live handle/daemon before the `attached` frame is sent.
+    pub info: serde_json::Value,
+    /// Owning session id for selection recording (may be empty).
+    pub session_id: String,
+}
+
+fn ws_text_json(value: &serde_json::Value) -> Message {
+    Message::Text(serde_json::to_string(value).unwrap_or_default().into())
+}
+
+/// Close frame for a terminal that cannot be attached (upstream
+/// server handler queues `CloseEvent(4404, "terminal unavailable")`
+/// when the daemon attach fails).
+pub fn terminal_unavailable_close() -> Message {
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: 4404,
+        reason: "terminal unavailable".into(),
+    }))
+}
+
+/// Upgrade-then-close handler for attaches naming a missing
+/// terminal (upstream upgrades first, then closes 4404).
+pub async fn ws_handler_terminal_unavailable(mut ws: WebSocket) {
+    let _ = ws.send(terminal_unavailable_close()).await;
+}
+
+/// Convert one daemon-shaped broadcast event (as stored in
+/// [`AttachState`]) to the upstream WebSocket shape:
+/// `controller_changed.attachment_id` -> `attachmentID` (omitted when
+/// null), `resized.checkpoint_base64` -> `checkpoint`, `exited`
+/// `exit_code`/`final_offset` -> `exitCode`/`finalOffset`.
+pub(crate) fn daemon_event_to_ws(event: &serde_json::Value) -> serde_json::Value {
+    let ty = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ty {
+        "controller_changed" => {
+            let mut out = serde_json::json!({"type": "controller_changed"});
+            if let Some(id) = event.get("attachment_id").and_then(|v| v.as_str()) {
+                out["attachmentID"] = serde_json::json!(id);
+            }
+            out["generation"] = event.get("generation").cloned().unwrap_or(serde_json::json!(0));
+            out
+        }
+        "resized" => serde_json::json!({
+            "type": "resized",
+            "cols": event.get("cols").cloned().unwrap_or(serde_json::json!(0)),
+            "rows": event.get("rows").cloned().unwrap_or(serde_json::json!(0)),
+            "generation": event.get("generation").cloned().unwrap_or(serde_json::json!(0)),
+            "checkpoint": event.get("checkpoint_base64").cloned().unwrap_or(serde_json::json!("")),
+        }),
+        "exited" => {
+            let mut out = serde_json::json!({"type": "exited"});
+            if let Some(code) = event.get("exit_code").and_then(|v| v.as_i64()) {
+                out["exitCode"] = serde_json::json!(code);
+            }
+            out["finalOffset"] = event.get("final_offset").cloned().unwrap_or(serde_json::json!(0));
+            out
+        }
+        _ => event.clone(),
+    }
+}
+
+/// Parse one input-protocol-1 frame: byte 0 = type (0 control,
+/// 1 input), BE u16 cols at 1, BE u16 rows at 3, payload at 5.
+/// `None` for short frames, unknown types, or zero dimensions
+/// (upstream server handler ignores those).
+fn parse_framed_input(bytes: &[u8]) -> Option<(u8, u16, u16)> {
+    if bytes.len() < 5 {
+        return None;
+    }
+    let ty = bytes[0];
+    if ty != 0 && ty != 1 {
+        return None;
+    }
+    let cols = u16::from_be_bytes([bytes[1], bytes[2]]);
+    let rows = u16::from_be_bytes([bytes[3], bytes[4]]);
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    Some((ty, cols, rows))
+}
+
+/// Effective title for an attach-time Info value given the handle's
+/// current shell (OSC) title: user title wins, then shell title,
+/// then the Info title captured at route time.
+fn attached_effective_title(info: &serde_json::Value, shell_title: Option<String>) -> String {
+    if let Some(user) = info.get("userTitle").and_then(|v| v.as_str()) {
+        if !user.is_empty() {
+            return user.to_owned();
+        }
+    }
+    if let Some(shell) = shell_title {
+        return shell;
+    }
+    info.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned()
+}
+
 /// Attach one WebSocket to an existing persistent hub terminal
-/// ([`PtyHandle`]): replay retained output from absolute `cursor`,
-/// then stream live output and forward input to the same child.
+/// ([`PtyHandle`]), speaking the upstream connect protocol
+/// (`packages/server/src/handlers/persistent-pty.ts`): first an
+/// `attached` JSON frame (attachmentID, inputProtocol, refreshed
+/// Info, granted role, generation, replay offsets), then the replay
+/// range `[max(cursor, head), tail)` as one **binary** frame, then
+/// `replay_complete`; live output follows as binary frames and
+/// daemon events (`resized`/`controller_changed`/`title_changed`/
+/// `foreground_process_changed`/`exited`) as JSON text frames.
+/// String frames are therefore always JSON, never raw shell output.
 ///
-/// Replay semantics mirror the upstream daemon subscribe path
-/// (`packages/server/src/handlers/persistent-pty.ts` connect:
-/// `cursor` defaults to `0`, the daemon clamps to the oldest retained
-/// offset, replay bytes precede live output, and only then is the
-/// attachment activated): the retained range
-/// `[max(cursor, head), tail)` is sent first as one frame
-/// (text/binary via [`output_frame`]), and every later byte the
-/// reader threads append is forwarded in offset order (polled from
-/// the ring every 10 ms; the read-and-advance under the ring lock
-/// means bytes appended during replay are neither lost nor
-/// duplicated). A `cursor` past the next write offset closes the
-/// socket immediately and leaves the child untouched. Text/binary
-/// input frames are written to the child's stdin (a JSON resize
-/// frame recognised by [`parse_resize`] is recorded only, as in
-/// [`ws_handler`]).
+/// Input: with `input_protocol=1`, frames are the 5-byte-header
+/// control/input shapes (see [`parse_framed_input`]); without it,
+/// raw text/binary frames are input bytes. Both paths run the
+/// daemon `control` (+bytes) semantics via
+/// [`PtyHandle::attach_control`]: the sender is promoted to
+/// controller (broadcasting `controller_changed`), a size change
+/// broadcasts `resized`, and the session selection is recorded. A
+/// lone `0x04` input byte closes the child's stdin instead of being
+/// written (the stdio analogue of canonical-mode `^D` EOF, which
+/// ends a `read` in the shell).
 ///
-/// Deliberate divergences from upstream's socket protocol: no
-/// `attached` / `replay_complete` JSON frames (replay is raw output
-/// frames immediately followed by live ones), no controller/takeover
-/// gating (any attached socket may write), and no framed-input
-/// (input-protocol 1) decoding — binary frames are forwarded
-/// verbatim. Disconnect detaches only this socket: the hub child and
-/// its ring survive (unlike [`ws_handler`], which kills its fresh
-/// per-connection child). The socket is registered in the live-socket
-/// registry for reload closes (1012) exactly like [`ws_handler`].
-#[allow(dead_code)] // route wiring (`persistent_connect`) is the integrator's step
-pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, cursor: u64) {
+/// Replay semantics are unchanged from the daemon subscribe path:
+/// cursor replay first (no re-run), bytes appended during replay
+/// are neither lost nor duplicated (ring read-and-advance under the
+/// output lock, polled every 10 ms). A cursor past the next write
+/// offset, or a controller attach refused by the takeover rule,
+/// closes with 4404 `terminal unavailable`. Disconnect detaches
+/// only this socket (promoting the next controller): the hub child
+/// and its ring survive. The socket is registered in the
+/// live-socket registry for reload closes (1012) like [`ws_handler`].
+pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: PersistentAttachParams) {
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
     let socket_id = register_pty_socket(close_tx);
 
-    let Some(range) = handle.read_range(cursor) else {
-        let _ = ws.send(Message::Close(None)).await;
+    let Some(range) = handle.read_range(params.cursor) else {
+        let _ = ws.send(terminal_unavailable_close()).await;
         unregister_pty_socket(socket_id);
         return;
     };
+    let grant = match handle.attach_subscribe(&params.attachment_id, params.role_controller, params.takeover) {
+        Ok(grant) => grant,
+        Err(_) => {
+            let _ = ws.send(terminal_unavailable_close()).await;
+            unregister_pty_socket(socket_id);
+            return;
+        }
+    };
+    if grant.controller {
+        persistent_select(&params.session_id, &handle.id);
+    }
+
+    // Attach-time Info, refreshed from the live handle.
+    let mut info = params.info.clone();
+    if !info.is_object() {
+        let (command, args) = match handle.cmd.split_first() {
+            Some((first, rest)) => (first.clone(), rest.to_vec()),
+            None => (DEFAULT_SHELL.to_owned(), Vec::new()),
+        };
+        info = serde_json::json!({
+            "id": handle.id,
+            "title": "",
+            "command": command,
+            "args": args,
+            "cwd": handle.cwd.display().to_string(),
+            "status": handle.status(),
+            "pid": handle.pid,
+            "sessionID": params.session_id,
+            "userTitle": serde_json::Value::Null,
+            "foregroundProcess": serde_json::Value::Null,
+            "size": {"cols": 80, "rows": 24},
+            "output": {"head": 0, "tail": 0},
+        });
+    }
+    let size = handle.size();
+    let info_title = attached_effective_title(&info, handle.shell_title());
+    if let Some(obj) = info.as_object_mut() {
+        obj.insert("id".to_string(), serde_json::json!(handle.id));
+        obj.insert("pid".to_string(), serde_json::json!(handle.pid));
+        obj.insert("status".to_string(), serde_json::json!(handle.status()));
+        obj.insert("size".to_string(), serde_json::json!({"cols": size.cols, "rows": size.rows}));
+        obj.insert("output".to_string(), handle.output_value());
+        let foreground = handle.foreground_process();
+        obj.insert(
+            "foregroundProcess".to_string(),
+            foreground.map_or(serde_json::Value::Null, |name| serde_json::json!(name)),
+        );
+        obj.insert("title".to_string(), serde_json::json!(info_title));
+        if !params.session_id.is_empty() {
+            obj.insert("sessionID".to_string(), serde_json::json!(params.session_id));
+        }
+    }
+
+    let attached_frame = serde_json::json!({
+        "type": "attached",
+        "attachmentID": params.attachment_id,
+        "inputProtocol": if params.framed_input { 1 } else { 0 },
+        "info": info,
+        "role": if grant.controller { "controller" } else { "observer" },
+        "generation": grant.generation,
+        "replay": {
+            "requestedOffset": range.requested_offset,
+            "availableOffset": range.available_offset,
+            "endOffset": range.end_offset,
+            "truncated": range.truncated,
+        },
+    });
+    let replay_complete = serde_json::json!({
+        "type": "replay_complete",
+        "endOffset": range.end_offset,
+    });
     let mut last_offset = range.end_offset;
-    if !range.bytes.is_empty() && ws.send(output_frame(&range.bytes)).await.is_err() {
+    let mut send_failed = ws.send(ws_text_json(&attached_frame)).await.is_err();
+    if !send_failed && !range.bytes.is_empty() {
+        send_failed = ws.send(Message::Binary(range.bytes.clone().into())).await.is_err();
+    }
+    if !send_failed {
+        send_failed = ws.send(ws_text_json(&replay_complete)).await.is_err();
+    }
+    if send_failed {
+        handle.detach_subscriber(&params.attachment_id);
         unregister_pty_socket(socket_id);
         return;
     }
@@ -910,8 +1549,13 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, cursor: u
         }
     });
 
+    let events_rx = grant.events;
+    let mut last_title = attached_effective_title(&info, handle.shell_title());
+    let mut last_foreground = handle.foreground_process();
+    let mut tick_count: u64 = 0;
     let mut sent_close_frame = false;
-    loop {
+    let mut exited_sent = false;
+    'outer: loop {
         tokio::select! {
             biased;
             close_code = close_rx.recv() => {
@@ -933,16 +1577,64 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, cursor: u
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         let text = text.to_string();
-                        if let Some(size) = parse_resize(&text) {
-                            handle.set_size(size);
+                        if params.framed_input {
+                            let bytes = text.into_bytes();
+                            if let Some((ty, cols, rows)) = parse_framed_input(&bytes) {
+                                if handle.attach_control(&params.attachment_id, cols, rows).is_ok() {
+                                    persistent_select(&params.session_id, &handle.id);
+                                    if ty == 1 {
+                                        let payload = &bytes[5..];
+                                        if payload == [4] {
+                                            handle.close_stdin();
+                                        } else if input_tx.send(payload.to_vec()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             continue;
                         }
-                        if input_tx.send(text.into_bytes()).await.is_err() {
+                        if let Some(size) = parse_resize(&text) {
+                            handle.set_size(size);
+                            persistent_select(&params.session_id, &handle.id);
+                            continue;
+                        }
+                        let current = handle.size();
+                        if handle.attach_control(&params.attachment_id, current.cols, current.rows).is_ok() {
+                            persistent_select(&params.session_id, &handle.id);
+                        }
+                        let bytes = text.into_bytes();
+                        if bytes == [4] {
+                            handle.close_stdin();
+                        } else if input_tx.send(bytes).await.is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
-                        if input_tx.send(bytes.to_vec()).await.is_err() {
+                        let bytes = bytes.to_vec();
+                        if params.framed_input {
+                            if let Some((ty, cols, rows)) = parse_framed_input(&bytes) {
+                                if handle.attach_control(&params.attachment_id, cols, rows).is_ok() {
+                                    persistent_select(&params.session_id, &handle.id);
+                                    if ty == 1 {
+                                        let payload = &bytes[5..];
+                                        if payload == [4] {
+                                            handle.close_stdin();
+                                        } else if input_tx.send(payload.to_vec()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let current = handle.size();
+                        if handle.attach_control(&params.attachment_id, current.cols, current.rows).is_ok() {
+                            persistent_select(&params.session_id, &handle.id);
+                        }
+                        if bytes == [4] {
+                            handle.close_stdin();
+                        } else if input_tx.send(bytes).await.is_err() {
                             break;
                         }
                     }
@@ -955,22 +1647,74 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, cursor: u
                 }
             }
             _tick = tokio::time::sleep(Duration::from_millis(10)) => {
+                tick_count = tick_count.saturating_add(1);
+                // Broadcast events (controller/resized) queued on the
+                // std channel since the last tick.
+                loop {
+                    match events_rx.try_recv() {
+                        Ok(event) => {
+                            if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() {
+                                break 'outer;
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
                 let Some(range) = handle.read_range(last_offset) else {
                     break;
                 };
                 if !range.bytes.is_empty() {
                     last_offset = range.end_offset;
-                    if ws.send(output_frame(&range.bytes)).await.is_err() {
+                    if ws.send(Message::Binary(range.bytes.clone().into())).await.is_err() {
                         break;
                     }
                 }
+                let title = attached_effective_title(&info, handle.shell_title());
+                if title != last_title {
+                    last_title = title.clone();
+                    let frame = serde_json::json!({"type": "title_changed", "title": title});
+                    if ws.send(ws_text_json(&frame)).await.is_err() {
+                        break;
+                    }
+                }
+                if tick_count % 10 == 0 {
+                    let foreground = handle.foreground_process();
+                    if foreground != last_foreground {
+                        last_foreground = foreground.clone();
+                        let frame = serde_json::json!({
+                            "type": "foreground_process_changed",
+                            "process": foreground,
+                        });
+                        if ws.send(ws_text_json(&frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 if !handle.is_alive() && handle.output_complete() && last_offset >= handle.output_tail() {
+                    if !exited_sent {
+                        exited_sent = true;
+                        let mut frame = serde_json::json!({"type": "exited"});
+                        if let Some(code) = handle.exit_code() {
+                            frame["exitCode"] = serde_json::json!(code);
+                        }
+                        frame["finalOffset"] = serde_json::json!(last_offset);
+                        let _ = ws.send(ws_text_json(&frame)).await;
+                    }
                     break;
                 }
             }
         }
     }
 
+    handle.detach_subscriber(&params.attachment_id);
+    if exited_sent {
+        // Upstream core removes a terminal that exits while visible
+        // (attached): forget the meta (the child is already exited).
+        if let Some(num) = handle.id.strip_prefix("pty_persistent_").and_then(|s| s.parse::<u64>().ok()) {
+            let _ = crate::routes_misc::persistent_daemon_terminate(num);
+        }
+    }
     unregister_pty_socket(socket_id);
     if !sent_close_frame {
         let _ = ws.send(Message::Close(None)).await;
@@ -1217,6 +1961,88 @@ mod tests {
         assert!(hub.kill("pty_aaa"));
         assert!(hub.kill("pty_bbb"));
         assert!(hub.is_empty());
+    }
+
+    #[test]
+    fn osc_titles_parse_from_appended_output_across_chunks() {
+        let hub = PtyHub::new();
+        let id = hub.create(sleep_cmd(), cwd()).expect("create");
+        let handle = hub.get(&id).expect("registered");
+        assert_eq!(handle.shell_title(), None);
+        handle.append_output(b"hi\x1b]2;from-shell\x07ready");
+        assert_eq!(handle.shell_title().as_deref(), Some("from-shell"));
+        // OSC 0 with ST terminator, split across appends.
+        handle.append_output(b"\x1b]0;split-");
+        handle.append_output(b"title\x1b\\rest");
+        assert_eq!(handle.shell_title().as_deref(), Some("split-title"));
+        // Other OSC codes do not touch the title.
+        handle.append_output(b"\x1b]8;;http://example.test\x1b\\link");
+        assert_eq!(handle.shell_title().as_deref(), Some("split-title"));
+        // Empty OSC 2 clears the shell title.
+        handle.append_output(b"\x1b]2;\x07");
+        assert_eq!(handle.shell_title(), None);
+        assert!(hub.kill(&id));
+    }
+
+    #[test]
+    fn attach_control_promotes_observer_and_detach_repromotes() {
+        fn drain(rx: &std::sync::mpsc::Receiver<serde_json::Value>) -> Vec<serde_json::Value> {
+            let mut out = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                out.push(event);
+            }
+            out
+        }
+        let hub = PtyHub::new();
+        let id = hub.create(sleep_cmd(), cwd()).expect("create");
+        let handle = hub.get(&id).expect("registered");
+
+        let obs = handle.attach_subscribe("obs", false, false).expect("observer attach");
+        assert!(!obs.controller);
+        let ctrl = handle.attach_subscribe("ctrl", true, false).expect("controller attach");
+        assert!(ctrl.controller);
+        assert_eq!(ctrl.generation, 1);
+        // A second controller without takeover is refused.
+        assert!(handle.attach_subscribe("other", true, false).is_err());
+        let _ = drain(&obs.events);
+        let _ = drain(&ctrl.events);
+
+        // Observer control activity promotes it (generation bumps,
+        // both subscribers see controller_changed, size recorded).
+        handle.attach_control("obs", 90, 25).expect("observer control");
+        assert_eq!(handle.size(), TerminalSize::new(90, 25));
+        let obs_events = drain(&obs.events);
+        assert!(
+            obs_events
+                .iter()
+                .any(|e| e["type"] == "controller_changed" && e["attachment_id"] == "obs" && e["generation"] == 2),
+            "observer sees its promotion: {obs_events:?}"
+        );
+        let ctrl_events = drain(&ctrl.events);
+        assert!(
+            ctrl_events
+                .iter()
+                .any(|e| e["type"] == "controller_changed" && e["attachment_id"] == "obs"),
+            "previous controller sees demotion broadcast: {ctrl_events:?}"
+        );
+        assert!(
+            ctrl_events
+                .iter()
+                .any(|e| e["type"] == "resized" && e["cols"] == 90 && e["rows"] == 25)
+        );
+
+        // Detaching the controller re-promotes the latest-control
+        // remaining subscriber ("ctrl" attached as controller at
+        // generation 1, "obs" left) and broadcasts again.
+        handle.detach_subscriber("obs");
+        let ctrl_events = drain(&ctrl.events);
+        assert!(
+            ctrl_events
+                .iter()
+                .any(|e| e["type"] == "controller_changed" && e["attachment_id"] == "ctrl"),
+            "survivor re-promoted on detach: {ctrl_events:?}"
+        );
+        assert!(hub.kill(&id));
     }
 
     #[test]
@@ -1820,9 +2646,9 @@ impl PersistentPtyHub {
 // The in-process listener remains only for handoff-directory legacy
 // adoption when no root is configured. Daemon ops: `ping`/`own`/
 // `prepare_handoff`/`shutdown`/`list`/`get`/`snapshot`/`read_rows`/
-// `rename`/`terminate` plus `create_pty`/`write`/`input`/`resize`/
-// `subscribe` (streaming, see `serve_subscribe`). Unsupported:
-// `create_pipe`, `control`, `signal`, `wait`, `replay`,
+// `rename`/`terminate` plus `create_pty`/`write`/`input`/`control`/
+// `resize`/`subscribe` (streaming, see `serve_subscribe`). Unsupported:
+// `create_pipe`, `signal`, `wait`, `replay`,
 // `set_metadata` (upstream-style `unsupported request`). Terminals
 // are still stdio pipes, not real PTYs (module limitations): replay
 // fidelity is the daemon's bounded ring, resize is record-only.
@@ -2152,6 +2978,8 @@ impl DaemonTerminal {
         } else {
             self.command.iter().map(|c| serde_json::json!(c)).collect()
         };
+        let size = self.handle.size();
+        let foreground = self.handle.foreground_process();
         serde_json::json!({
             "id": self.id,
             "mode": "pty",
@@ -2165,11 +2993,16 @@ impl DaemonTerminal {
             "started_at": self.started_ms,
             "exited_at": serde_json::Value::Null,
             "pty": {
-                "title": self.user_title.clone().unwrap_or_else(|| self.title.clone()),
+                "title": self
+                    .user_title
+                    .clone()
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| self.handle.shell_title())
+                    .unwrap_or_else(|| self.title.clone()),
                 "user_title": self.user_title,
-                "foreground_process": serde_json::Value::Null,
-                "cols": self.cols,
-                "rows": self.rows,
+                "foreground_process": foreground,
+                "cols": size.cols,
+                "rows": size.rows,
             },
         })
     }
@@ -2190,8 +3023,41 @@ pub struct PersistentDaemon {
     hub: Arc<PtyHub>,
     /// Daemon-owned terminals by numeric protocol id.
     terminals: Mutex<HashMap<u64, DaemonTerminal>>,
-    /// Next numeric terminal id to assign (`create_pty`).
+    /// Next numeric terminal id to assign (`create_pty`). Upstream
+    /// ids are random 53-bit values, not sequential from 1.
     next_id: std::sync::atomic::AtomicU64,
+    /// Pid of the server process that spawned (or last claimed via a
+    /// handoff ticket) this daemon; the detached daemon exits when
+    /// it dies with no valid handoff ticket outstanding (upstream
+    /// owner-disconnect lifetime). 0 = unknown.
+    spawner_pid: Mutex<u32>,
+    /// A successor claimed this daemon via a handoff ticket at least
+    /// once (upstream ownership lifecycle is active).
+    owner_claimed: std::sync::atomic::AtomicBool,
+    /// A handoff ticket was prepared at least once.
+    handoff_prepared: std::sync::atomic::AtomicBool,
+}
+
+/// Parent pid of this process from `/proc/self/stat` (0 off Linux or
+/// on parse failure).
+fn current_parent_pid() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+            if let Some(close) = stat.rfind(')') {
+                let mut fields = stat[close + 1..].split_whitespace();
+                let _state = fields.next();
+                if let Some(ppid) = fields.next().and_then(|v| v.parse::<u32>().ok()) {
+                    return ppid;
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
 }
 
 impl PersistentDaemon {
@@ -2199,6 +3065,11 @@ impl PersistentDaemon {
     /// (no files written, no listener bound).
     #[must_use]
     pub fn new(directory: PathBuf, registration: PersistentDaemonRegistration) -> Self {
+        let raw = daemon_random_bytes(8);
+        let mut random_id = u64::from_le_bytes(raw.try_into().unwrap_or([1u8; 8])) & ((1u64 << 53) - 1);
+        if random_id == 0 {
+            random_id = 1;
+        }
         Self {
             directory,
             registration,
@@ -2206,8 +3077,43 @@ impl PersistentDaemon {
             running: std::sync::atomic::AtomicBool::new(false),
             hub: Arc::new(PtyHub::new()),
             terminals: Mutex::new(HashMap::new()),
-            next_id: std::sync::atomic::AtomicU64::new(1),
+            next_id: std::sync::atomic::AtomicU64::new(random_id),
+            spawner_pid: Mutex::new(current_parent_pid()),
+            owner_claimed: std::sync::atomic::AtomicBool::new(false),
+            handoff_prepared: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether the recorded spawner/owner server process has exited
+    /// (Linux `/proc` state `Z` counts as exited; unknown spawner
+    /// never reads exited).
+    fn spawner_exited(&self) -> bool {
+        let pid = *lock(&self.spawner_pid);
+        if pid <= 1 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => true,
+                Ok(stat) => match stat.rfind(')') {
+                    Some(close) => stat[close + 1..].split_whitespace().next() == Some("Z"),
+                    None => false,
+                },
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Whether a prepared handoff ticket is still valid (the daemon
+    /// must outlive its dead spawner until the successor claims or
+    /// the ticket expires).
+    fn handoff_ticket_valid(&self) -> bool {
+        let now = crate::types::now_ms().max(0) as u64;
+        lock(&self.ticket).as_ref().is_some_and(|(_, expires)| *expires > now)
     }
 
     fn own_terminal(&self, id: u64) -> Option<DaemonTerminal> {
@@ -2349,11 +3255,20 @@ impl PersistentDaemon {
     }
 
     fn own_snapshot(&self, terminal: &DaemonTerminal) -> serde_json::Value {
+        let text = terminal.handle.snapshot_text();
+        // No ghostty screen state exists in this stdio daemon; the
+        // snapshot text stands in as the checkpoint payload (non-empty
+        // whenever the screen has content, as upstream tests assert).
+        let checkpoint_base64 = if text.is_empty() {
+            String::new()
+        } else {
+            base64_encode(text.as_bytes())
+        };
         serde_json::json!({
             "type": "snapshot",
             "process": terminal.process_value(),
-            "text": terminal.handle.snapshot_text(),
-            "checkpoint_base64": "",
+            "text": text,
+            "checkpoint_base64": checkpoint_base64,
             "cursor_x": 0,
             "cursor_y": 0,
         })
@@ -2365,7 +3280,9 @@ impl PersistentDaemon {
         if lines.last() == Some(&"") {
             lines.pop();
         }
-        let want = rows.filter(|n| *n > 0).unwrap_or_else(|| u64::from(terminal.rows.max(1))) as usize;
+        let want = rows
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| u64::from(terminal.handle.size().rows.max(1))) as usize;
         if lines.len() > want {
             lines = lines[lines.len() - want..].to_vec();
         }
@@ -2388,6 +3305,7 @@ impl PersistentDaemon {
     /// `(ticket, expires_at_ms)`. Mirrors upstream `prepare_handoff`
     /// (120 s TTL, cached while valid).
     pub fn prepare_handoff(&self) -> (String, u64) {
+        self.handoff_prepared.store(true, std::sync::atomic::Ordering::Release);
         let now = crate::types::now_ms().max(0) as u64;
         let mut guard = lock(&self.ticket);
         if let Some((ticket, expires)) = guard.as_ref() {
@@ -2539,22 +3457,35 @@ impl PersistentDaemon {
         }
     }
 
-    /// Streaming `subscribe`: send a `subscribed` frame carrying the
-    /// replay range `[cursor, tail)` (base64), then `output` frames for
-    /// live bytes (10 ms ring poll), then an `exited` frame when the
-    /// child is done and the ring is drained. A reader thread on a
-    /// cloned stream handles interleaved `write`/`input`/`resize`
-    /// envelopes and `unsubscribe` until EOF. Cursor past the tail (or
-    /// unknown terminal) answers one `error` frame and closes.
+    /// Streaming `subscribe`: register the attachment (upstream
+    /// daemon `Attach` controller rules), send the `attached` frame
+    /// (`process`, granted `role`, `generation`, requested/available/
+    /// end offsets, `truncated`, `replay_base64`), then forward
+    /// broadcast events (`controller_changed`/`resized` queued by
+    /// [`PtyHandle::attach_control`] and peers), `output` frames for
+    /// live bytes (10 ms ring poll), polled `title_changed` /
+    /// `foreground_process_changed` frames, and a final `exited`
+    /// frame. A reader thread handles interleaved
+    /// `input`/`control`/`resize` envelopes. Cursor past the tail,
+    /// unknown terminal, or a refused controller attach answers one
+    /// `error` frame and closes.
     #[cfg(unix)]
     fn serve_subscribe(&self, mut stream: std::os::unix::net::UnixStream, token: String, request: &serde_json::Value) {
         let error = |message: &str| serde_json::json!({"type": "error", "message": message});
         let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
         let cursor = request
-            .get("cursor")
-            .or_else(|| request.get("offset"))
+            .get("offset")
+            .or_else(|| request.get("cursor"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let attachment_id = request
+            .get("attachment_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| daemon_random_hex(16));
+        let requested_controller = request.get("role").and_then(|v| v.as_str()) != Some("observer");
+        let takeover = request.get("takeover").and_then(|v| v.as_bool()).unwrap_or(false);
         let (handle, process) = match self.own_terminal(id) {
             Some(terminal) => (terminal.handle.clone(), terminal.process_value()),
             None => match crate::routes_misc::persistent_daemon_handle(id) {
@@ -2572,25 +3503,55 @@ impl PersistentDaemon {
             let _ = write_daemon_frame(&mut stream, &error("cursor past end of output"));
             return;
         };
-        let mut last_offset = range.end_offset;
-        let subscribed = serde_json::json!({
-            "type": "subscribed",
+        let grant = match handle.attach_subscribe(&attachment_id, requested_controller, takeover) {
+            Ok(grant) => grant,
+            Err(message) => {
+                let _ = write_daemon_frame(&mut stream, &error(&message));
+                return;
+            }
+        };
+        let mut last_title = process.pointer("/pty/title").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let mut last_foreground = process
+            .pointer("/pty/foreground_process")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let attached = serde_json::json!({
+            "type": "attached",
             "process": process,
-            "cursor": range.available_offset,
+            "role": if grant.controller { "controller" } else { "observer" },
+            "generation": grant.generation,
+            "requested_offset": range.requested_offset,
+            "available_offset": range.available_offset,
             "end_offset": range.end_offset,
             "truncated": range.truncated,
-            "data_base64": base64_encode(&range.bytes),
+            "replay_base64": base64_encode(&range.bytes),
         });
-        if write_daemon_frame(&mut stream, &subscribed).is_err() {
+        if write_daemon_frame(&mut stream, &attached).is_err() {
+            handle.detach_subscriber(&attachment_id);
             return;
         }
+        let mut last_offset = range.end_offset;
         // Reader thread: interleaved input/control frames on clones.
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Ok(mut reader) = stream.try_clone() {
             let reader_handle = handle.clone();
             let reader_stop = Arc::clone(&stop);
             let reader_token = token;
+            let reader_attachment = attachment_id.clone();
             std::thread::spawn(move || {
+                let dims = |req: &serde_json::Value, fallback: TerminalSize| -> (u16, u16) {
+                    let cols = req
+                        .get("cols")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u16::try_from(n).ok())
+                        .unwrap_or(fallback.cols);
+                    let rows = req
+                        .get("rows")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u16::try_from(n).ok())
+                        .unwrap_or(fallback.rows);
+                    (cols, rows)
+                };
                 loop {
                     let Ok(payload) = read_daemon_frame(&mut reader) else { break };
                     let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&payload) else {
@@ -2600,10 +3561,33 @@ impl PersistentDaemon {
                         break;
                     }
                     let req = envelope.get("request").cloned().unwrap_or(serde_json::Value::Null);
+                    let their_id = req
+                        .get("attachment_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(reader_attachment.as_str());
                     match req.get("op").and_then(|v| v.as_str()).unwrap_or("") {
-                        "write" | "input" => {
+                        "input" => {
                             if let Some(bytes) = Self::input_bytes(&req) {
-                                if reader_handle.write_input(&bytes).is_err() {
+                                let (cols, rows) = dims(&req, reader_handle.size());
+                                if reader_handle.attach_control(their_id, cols, rows).is_ok() {
+                                    if bytes == [4] {
+                                        reader_handle.close_stdin();
+                                    } else if reader_handle.write_input(&bytes).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        "control" => {
+                            let (cols, rows) = dims(&req, reader_handle.size());
+                            let _ = reader_handle.attach_control(their_id, cols, rows);
+                        }
+                        "write" => {
+                            if let Some(bytes) = Self::input_bytes(&req) {
+                                if bytes == [4] {
+                                    reader_handle.close_stdin();
+                                } else if reader_handle.write_input(&bytes).is_err() {
                                     break;
                                 }
                             }
@@ -2612,7 +3596,8 @@ impl PersistentDaemon {
                             let cols = req.get("cols").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok());
                             let rows = req.get("rows").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok());
                             if let (Some(cols), Some(rows)) = (cols, rows) {
-                                reader_handle.set_size(TerminalSize::new(cols, rows));
+                                let attachment = req.get("attachment_id").and_then(|v| v.as_str());
+                                let _ = reader_handle.attach_resize(attachment, cols, rows);
                             }
                         }
                         "unsubscribe" => break,
@@ -2622,10 +3607,55 @@ impl PersistentDaemon {
                 reader_stop.store(true, std::sync::atomic::Ordering::Release);
             });
         }
+        let events_rx = grant.events;
+        let mut tick: u64 = 0;
         loop {
             if stop.load(std::sync::atomic::Ordering::Acquire) {
+                handle.detach_subscriber(&attachment_id);
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
+            }
+            tick = tick.saturating_add(1);
+            loop {
+                match events_rx.try_recv() {
+                    Ok(event) => {
+                        if write_daemon_frame(&mut stream, &event).is_err() {
+                            handle.detach_subscriber(&attachment_id);
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty | std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            if tick % 10 == 0 {
+                let current = match self.own_terminal(id) {
+                    Some(terminal) => terminal.process_value(),
+                    None => crate::routes_misc::persistent_daemon_get(id).unwrap_or(serde_json::json!({})),
+                };
+                let title = current.pointer("/pty/title").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                if title != last_title {
+                    last_title = title.clone();
+                    let frame = serde_json::json!({"type": "title_changed", "title": title});
+                    if write_daemon_frame(&mut stream, &frame).is_err() {
+                        handle.detach_subscriber(&attachment_id);
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
+                let foreground = current
+                    .pointer("/pty/foreground_process")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                if foreground != last_foreground {
+                    last_foreground = foreground.clone();
+                    let frame = serde_json::json!({"type": "foreground_process_changed", "process": foreground});
+                    if write_daemon_frame(&mut stream, &frame).is_err() {
+                        handle.detach_subscriber(&attachment_id);
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
             }
             match handle.read_range(last_offset) {
                 Some(range) if !range.bytes.is_empty() => {
@@ -2639,21 +3669,32 @@ impl PersistentDaemon {
                         "data_base64": base64_encode(&range.bytes),
                     });
                     if write_daemon_frame(&mut stream, &frame).is_err() {
+                        handle.detach_subscriber(&attachment_id);
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         return;
                     }
                 }
                 Some(_) => {
                     if !handle.is_alive() && handle.output_complete() {
-                        let frame = serde_json::json!({"type": "exited", "id": id, "end_offset": last_offset});
+                        let frame = serde_json::json!({
+                            "type": "exited",
+                            "id": id,
+                            "exit_code": handle.exit_code(),
+                            "final_offset": last_offset,
+                            "exited_at": crate::types::now_ms().max(0),
+                        });
                         let _ = write_daemon_frame(&mut stream, &frame);
+                        handle.detach_subscriber(&attachment_id);
                         // Wake the reader thread + signal client EOF.
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                None => return,
+                None => {
+                    handle.detach_subscriber(&attachment_id);
+                    return;
+                }
             }
         }
     }
@@ -2701,9 +3742,18 @@ impl PersistentDaemon {
                 if instance_id != self.registration.instance_id {
                     return error("daemon instance_id mismatch");
                 }
-                if let Some(ticket) = request.get("ticket").and_then(|v| v.as_str()) {
-                    if !ticket.is_empty() && !self.claim_ticket_valid(ticket) {
+                let ticket_claim = request.get("ticket").and_then(|v| v.as_str()).filter(|ticket| !ticket.is_empty());
+                if let Some(ticket) = ticket_claim {
+                    if !self.claim_ticket_valid(ticket) {
                         return error("handoff ticket invalid or expired");
+                    }
+                    // Successor claim: the ticket is consumed and the
+                    // claiming server becomes the spawner whose death
+                    // ends the daemon (no ticket protects it now).
+                    *lock(&self.ticket) = None;
+                    self.owner_claimed.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(pid) = request.get("pid").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok()) {
+                        *lock(&self.spawner_pid) = pid;
                     }
                 }
                 *owner = true;
@@ -2765,19 +3815,82 @@ impl PersistentDaemon {
                 Ok(process) => (serde_json::json!({"type": "process", "process": process}), true),
                 Err(message) => error(&message),
             },
-            "write" | "input" => {
+            "write" => {
                 let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                 let handle = self
                     .own_terminal(id)
                     .map(|t| t.handle)
                     .or_else(|| crate::routes_misc::persistent_daemon_handle(id));
                 match (handle, Self::input_bytes(request)) {
-                    (Some(handle), Some(bytes)) => match handle.write_input(&bytes) {
-                        Ok(()) => (serde_json::json!({"type": "ok"}), true),
-                        Err(e) => error(&format!("terminal {id} write failed: {e}")),
-                    },
+                    (Some(handle), Some(bytes)) => {
+                        if bytes == [4] {
+                            handle.close_stdin();
+                            (serde_json::json!({"type": "ok"}), true)
+                        } else {
+                            match handle.write_input(&bytes) {
+                                Ok(()) => (serde_json::json!({"type": "ok"}), true),
+                                Err(e) => error(&format!("terminal {id} write failed: {e}")),
+                            }
+                        }
+                    }
                     (None, _) => error(&format!("terminal {id} not found")),
                     (_, None) => error("invalid request: missing input data"),
+                }
+            }
+            "control" | "input" => {
+                // Upstream `Control`/`Input` actor messages: promote the
+                // sending attachment to controller (+bytes for input).
+                let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let handle = self
+                    .own_terminal(id)
+                    .map(|t| t.handle)
+                    .or_else(|| crate::routes_misc::persistent_daemon_handle(id));
+                let Some(handle) = handle else {
+                    return error(&format!("terminal {id} not found"));
+                };
+                let attachment_id = request.get("attachment_id").and_then(|v| v.as_str()).map(str::to_owned);
+                let current = handle.size();
+                let cols = request
+                    .get("cols")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u16::try_from(n).ok())
+                    .unwrap_or(current.cols);
+                let rows = request
+                    .get("rows")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u16::try_from(n).ok())
+                    .unwrap_or(current.rows);
+                let promoted = match &attachment_id {
+                    Some(attachment) => handle.attach_control(attachment, cols, rows),
+                    None => {
+                        if handle.attach_authorized(None) {
+                            handle.set_size(TerminalSize::new(cols, rows));
+                            Ok(())
+                        } else {
+                            Err("attachment is not the terminal controller".to_owned())
+                        }
+                    }
+                };
+                if let Err(message) = promoted {
+                    return error(&message);
+                }
+                if op == "control" {
+                    (serde_json::json!({"type": "ok"}), true)
+                } else {
+                    match Self::input_bytes(request) {
+                        Some(bytes) => {
+                            if bytes == [4] {
+                                handle.close_stdin();
+                                (serde_json::json!({"type": "ok"}), true)
+                            } else {
+                                match handle.write_input(&bytes) {
+                                    Ok(()) => (serde_json::json!({"type": "ok"}), true),
+                                    Err(e) => error(&format!("terminal {id} write failed: {e}")),
+                                }
+                            }
+                        }
+                        None => error("invalid request: missing input data"),
+                    }
                 }
             }
             "resize" | "set_size" => {
@@ -2787,33 +3900,35 @@ impl PersistentDaemon {
                 let (Some(cols), Some(rows)) = (cols, rows) else {
                     return error("invalid request: resize requires cols and rows");
                 };
-                let mut found = false;
-                if self.own_terminal(id).is_some() {
-                    // Record-only (stdio child has no winsize ioctl);
-                    // the recorded size is what `get` reports.
-                    if let Some(mut t) = lock(&self.terminals).get_mut(&id) {
-                        t.cols = cols;
-                        t.rows = rows;
-                        t.handle.set_size(TerminalSize::new(cols, rows));
+                let handle = self
+                    .own_terminal(id)
+                    .map(|t| t.handle)
+                    .or_else(|| crate::routes_misc::persistent_daemon_handle(id));
+                let Some(handle) = handle else {
+                    return error(&format!("terminal {id} not found"));
+                };
+                let attachment_id = request.get("attachment_id").and_then(|v| v.as_str());
+                match handle.attach_resize(attachment_id.map(str::to_owned).as_deref(), cols, rows) {
+                    Ok(()) => {
+                        if let Some(mut t) = lock(&self.terminals).get_mut(&id) {
+                            t.cols = cols;
+                            t.rows = rows;
+                        }
+                        (serde_json::json!({"type": "ok"}), true)
                     }
-                    found = true;
-                } else if let Some(handle) = crate::routes_misc::persistent_daemon_handle(id) {
-                    handle.set_size(TerminalSize::new(cols, rows));
-                    found = true;
-                }
-                if found {
-                    (serde_json::json!({"type": "ok"}), true)
-                } else {
-                    error(&format!("terminal {id} not found"))
+                    Err(message) => error(&message),
                 }
             }
             "subscribe" => {
                 // Single-frame form (the socket path streams via
-                // serve_subscribe): replay range for `cursor`.
+                // serve_subscribe): the upstream `Attached` frame
+                // shape. No subscriber is registered for a one-shot
+                // request, so the role reads `observer` at the
+                // terminal's current generation.
                 let id = request.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                 let cursor = request
-                    .get("cursor")
-                    .or_else(|| request.get("offset"))
+                    .get("offset")
+                    .or_else(|| request.get("cursor"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 let resolved = self.own_terminal(id).map(|t| (t.handle.clone(), t.process_value())).or_else(|| {
@@ -2828,12 +3943,15 @@ impl PersistentDaemon {
                     Some((handle, process)) => match handle.read_range(cursor) {
                         Some(range) => (
                             serde_json::json!({
-                                "type": "subscribed",
+                                "type": "attached",
                                 "process": process,
-                                "cursor": range.available_offset,
+                                "role": "observer",
+                                "generation": handle.attach_generation(),
+                                "requested_offset": range.requested_offset,
+                                "available_offset": range.available_offset,
                                 "end_offset": range.end_offset,
                                 "truncated": range.truncated,
-                                "data_base64": base64_encode(&range.bytes),
+                                "replay_base64": base64_encode(&range.bytes),
                             }),
                             true,
                         ),
@@ -2875,7 +3993,7 @@ impl PersistentDaemon {
                 }
             }
             // Still unsupported (upstream ops with no local analogue):
-            // pipe processes (`create_pipe`), `control`/`signal`
+            // pipe processes (`create_pipe`), `signal`
             // (no job control on stdio children), `wait` (poll `get`
             // lifecycle instead), `replay` (use `subscribe` cursor /
             // `read_rows`), `set_metadata`. Answered upstream-style
@@ -3096,21 +4214,80 @@ pub fn scan_daemon_registrations(root: &Path) -> Vec<(PathBuf, PersistentDaemonR
         .collect()
 }
 
+/// Whether a scanned registration may be adopted by this process:
+/// its own registrations always; otherwise only daemons whose
+/// parent is init (orphaned by a dead server — restart adoption
+/// without an explicit handoff) or unreadable on non-Linux systems.
+/// A daemon still parented by a *live foreign* server belongs to
+/// that server: a second server sharing the root must not adopt it
+/// (upstream isolation between independent servers).
+fn daemon_registration_adoptable(registration: &PersistentDaemonRegistration) -> bool {
+    if registration.pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", registration.pid)) else {
+            return true;
+        };
+        let Some(close) = stat.rfind(')') else { return true };
+        let mut fields = stat[close + 1..].split_whitespace();
+        let _state = fields.next();
+        match fields.next().and_then(|v| v.parse::<u32>().ok()) {
+            Some(ppid) => ppid <= 1 || ppid == std::process::id(),
+            None => true,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Claim an inherited handoff daemon once per process: send the
+/// ticket-bearing `own` so the daemon consumes the ticket and
+/// records this process as its spawner (upstream replacement claims
+/// ownership at boot, before serving). No-op without a handoff
+/// directory configured.
+fn claim_inherited_handoff(registration: &PersistentDaemonRegistration) {
+    static HANDOFF_CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if persistent_handoff_directory_from_env().is_none() {
+        return;
+    }
+    if HANDOFF_CLAIMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let ticket = env_nonempty(PTY_HANDOFF_TICKET_ENV).unwrap_or_default();
+    let _ = daemon_request_once(
+        registration,
+        &serde_json::json!({
+            "op": "own",
+            "instance_id": registration.instance_id,
+            "ticket": ticket,
+            "pid": std::process::id(),
+        }),
+    );
+}
+
 /// The registration a server should talk to, if any: an inherited
 /// handoff directory first (when its registration parses at protocol
-/// 9), else the first registration under `OPENCODE_RUST_PTY_ROOT`.
+/// 9), else the first adoptable registration under
+/// `OPENCODE_RUST_PTY_ROOT` (see [`daemon_registration_adoptable`]).
 /// Never creates files and never spawns.
 #[must_use]
 pub fn daemon_registration_from_env() -> Option<(PathBuf, PersistentDaemonRegistration)> {
     if let Some(dir) = persistent_handoff_directory_from_env() {
         if let Some(reg) = PersistentDaemonRegistration::read_from(&dir) {
             if reg.protocol == PERSISTENT_DAEMON_PROTOCOL_VERSION {
+                claim_inherited_handoff(&reg);
                 return Some((dir, reg));
             }
         }
     }
     let root = persistent_pty_root_from_env()?;
-    scan_daemon_registrations(&root).into_iter().next()
+    scan_daemon_registrations(&root)
+        .into_iter()
+        .find(|(_, reg)| daemon_registration_adoptable(reg))
 }
 
 #[cfg(unix)]
@@ -3215,7 +4392,10 @@ pub fn ensure_external_daemon() -> Option<(PathBuf, PersistentDaemonRegistration
     spawn_detached_pty_daemon(&root).ok()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(found) = scan_daemon_registrations(&root).into_iter().find(|(_, reg)| daemon_ping_ok(reg)) {
+        if let Some(found) = scan_daemon_registrations(&root)
+            .into_iter()
+            .find(|(_, reg)| daemon_registration_adoptable(reg) && daemon_ping_ok(reg))
+        {
             return Some(found);
         }
         if Instant::now() >= deadline {
@@ -3326,35 +4506,123 @@ pub fn run_pty_daemon(root: PathBuf) -> i32 {
             eprintln!("pty-daemon: socket already owned or bind failed");
             return 1;
         }
-        // Resident: park until the shutdown op flips `running`.
+        // Resident: park until the shutdown op flips `running`, or
+        // the spawner/owner server exits with no valid handoff
+        // ticket outstanding (upstream owner-disconnect lifetime:
+        // a predecessor's prepared ticket protects the daemon until
+        // a successor claims it or it expires).
         while daemon.is_running() {
+            // Death-exit only once the upstream ownership lifecycle
+            // is active (a handoff was prepared or claimed): a daemon
+            // whose spawner simply died unclaimed keeps serving for
+            // root-scan adoption, per the pre-existing Rust semantics.
+            let lifecycle_active = daemon.owner_claimed.load(std::sync::atomic::Ordering::Acquire)
+                || daemon.handoff_prepared.load(std::sync::atomic::Ordering::Acquire);
+            if lifecycle_active && daemon.spawner_exited() && !daemon.handoff_ticket_valid() {
+                daemon.shutdown();
+                break;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
         0
     }
 }
 
-/// Attach one WebSocket to a daemon-owned terminal (root mode):
-/// bridge the daemon `subscribe` stream (replay from `cursor`, then
-/// live `output` frames) to WebSocket text/binary frames, and WS
-/// input to `write`/`resize` frames on the same daemon connection.
-/// Disconnect detaches only — the daemon child and ring survive.
-pub async fn ws_handler_daemon(mut ws: WebSocket, registration: PersistentDaemonRegistration, daemon_id: u64, cursor: u64) {
+/// Project a daemon `ProcessInfo` value to the upstream
+/// `PersistentPty.Info` shape used in the WS `attached` frame
+/// (mirrors routes_misc `daemon_process_to_info`).
+fn process_info_to_ws_info(process: &serde_json::Value) -> serde_json::Value {
+    let num = process.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let command_items: Vec<String> = process
+        .get("command")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let (command, args) = match command_items.split_first() {
+        Some((first, rest)) => (first.clone(), rest.to_vec()),
+        None => (DEFAULT_SHELL.to_owned(), Vec::new()),
+    };
+    let pty = process.get("pty").cloned().unwrap_or(serde_json::json!({}));
+    let user_title = pty.get("user_title").cloned().unwrap_or(serde_json::Value::Null);
+    let title = match &user_title {
+        serde_json::Value::String(t) if !t.is_empty() => t.clone(),
+        _ => pty.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+    };
+    let status = process
+        .pointer("/lifecycle/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("exited")
+        .to_owned();
+    serde_json::json!({
+        "id": format!("pty_persistent_{num}"),
+        "title": title,
+        "command": command,
+        "args": args,
+        "cwd": process.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
+        "status": status,
+        "pid": process.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
+        "sessionID": process.get("group_id").and_then(|v| v.as_str()).unwrap_or(""),
+        "userTitle": user_title,
+        "foregroundProcess": pty.get("foreground_process").cloned().unwrap_or(serde_json::Value::Null),
+        "size": {
+            "cols": pty.get("cols").and_then(|v| v.as_u64()).unwrap_or(80),
+            "rows": pty.get("rows").and_then(|v| v.as_u64()).unwrap_or(24),
+        },
+        "output": {
+            "head": process.get("output_head").and_then(|v| v.as_u64()).unwrap_or(0),
+            "tail": process.get("output_tail").and_then(|v| v.as_u64()).unwrap_or(0),
+        },
+    })
+}
+
+/// Attach one WebSocket to a daemon-owned terminal (root mode),
+/// speaking the upstream connect protocol end to end: the bridge
+/// subscribes with `offset`/`attachment_id`/`role`/`takeover`,
+/// turns the daemon `attached` frame into the WS `attached` JSON
+/// frame (Info projected from the daemon `ProcessInfo`), forwards
+/// the replay as one binary frame plus `replay_complete`, then
+/// streams live `output` as binary frames and daemon events as
+/// WS-shaped JSON text frames. Framed input (protocol 1) maps to
+/// daemon `control`/`input` ops; unframed input maps to `input` at
+/// the attach-time size (upstream core `pty.input`). Disconnect
+/// detaches only — the daemon child and ring survive. A daemon
+/// refusal before `attached` closes 4404 `terminal unavailable`.
+pub async fn ws_handler_daemon(
+    mut ws: WebSocket,
+    registration: PersistentDaemonRegistration,
+    daemon_id: u64,
+    params: PersistentAttachParams,
+) {
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
     let socket_id = register_pty_socket(close_tx);
     #[cfg(not(unix))]
     {
-        let _ = (registration, daemon_id, cursor);
+        let _ = (registration, daemon_id, params);
         let _ = ws.send(Message::Close(None)).await;
         unregister_pty_socket(socket_id);
     }
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
+        enum BridgeMsg {
+            Attached {
+                info: serde_json::Value,
+                controller: bool,
+                generation: u64,
+                requested: u64,
+                available: u64,
+                end: u64,
+                truncated: bool,
+                replay: Vec<u8>,
+            },
+            Output(Vec<u8>),
+            Event(serde_json::Value),
+            Failed,
+        }
         let mut stream = match UnixStream::connect(&registration.socket) {
             Ok(s) => s,
             Err(_) => {
-                let _ = ws.send(Message::Close(None)).await;
+                let _ = ws.send(terminal_unavailable_close()).await;
                 unregister_pty_socket(socket_id);
                 return;
             }
@@ -3365,27 +4633,34 @@ pub async fn ws_handler_daemon(mut ws: WebSocket, registration: PersistentDaemon
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
         let subscribe = serde_json::json!({
             "token": registration.token,
-            "request": {"op": "subscribe", "id": daemon_id, "cursor": cursor},
+            "request": {
+                "op": "subscribe",
+                "id": daemon_id,
+                "offset": params.cursor,
+                "attachment_id": params.attachment_id,
+                "role": if params.role_controller { "controller" } else { "observer" },
+                "takeover": params.takeover,
+            },
         });
         if write_daemon_frame(&mut stream, &subscribe).is_err() {
-            let _ = ws.send(Message::Close(None)).await;
+            let _ = ws.send(terminal_unavailable_close()).await;
             unregister_pty_socket(socket_id);
             return;
         }
-        let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(OUTPUT_CHANNEL_CAPACITY);
+        let (bridge_tx, mut bridge_rx) = mpsc::channel::<BridgeMsg>(OUTPUT_CHANNEL_CAPACITY);
         let (input_tx, mut input_rx) = mpsc::channel::<serde_json::Value>(INPUT_CHANNEL_CAPACITY);
-        // Output reader thread: subscribed/output frames -> channel;
-        // an error/exited/EOF frame ends the stream.
+        // Reader thread: daemon frames -> bridge messages.
         let mut reader = match stream.try_clone() {
             Ok(s) => s,
             Err(_) => {
-                let _ = ws.send(Message::Close(None)).await;
+                let _ = ws.send(terminal_unavailable_close()).await;
                 unregister_pty_socket(socket_id);
                 return;
             }
         };
         let reader_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader_stop_thread = Arc::clone(&reader_stop);
+        let reader_requested_controller = params.role_controller;
         std::thread::spawn(move || {
             loop {
                 let Ok(payload) = read_daemon_frame_retry(&mut reader, &reader_stop_thread) else {
@@ -3394,19 +4669,66 @@ pub async fn ws_handler_daemon(mut ws: WebSocket, registration: PersistentDaemon
                 let Ok(frame) = serde_json::from_slice::<serde_json::Value>(&payload) else {
                     break;
                 };
-                match frame.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                    "subscribed" | "output" => {
+                let ty = frame.get("type").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                let msg = match ty.as_str() {
+                    "attached" => {
+                        let process = frame.get("process").cloned().unwrap_or(serde_json::json!({}));
+                        BridgeMsg::Attached {
+                            info: process_info_to_ws_info(&process),
+                            controller: frame.get("role").and_then(|v| v.as_str()) == Some("controller"),
+                            generation: frame.get("generation").and_then(|v| v.as_u64()).unwrap_or(0),
+                            requested: frame.get("requested_offset").and_then(|v| v.as_u64()).unwrap_or(0),
+                            available: frame.get("available_offset").and_then(|v| v.as_u64()).unwrap_or(0),
+                            end: frame.get("end_offset").and_then(|v| v.as_u64()).unwrap_or(0),
+                            truncated: frame.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false),
+                            replay: frame
+                                .get("replay_base64")
+                                .and_then(|v| v.as_str())
+                                .and_then(base64_decode)
+                                .unwrap_or_default(),
+                        }
+                    }
+                    "subscribed" => {
+                        // Legacy internal daemon shape.
+                        let process = frame.get("process").cloned().unwrap_or(serde_json::json!({}));
+                        BridgeMsg::Attached {
+                            info: process_info_to_ws_info(&process),
+                            controller: reader_requested_controller,
+                            generation: 0,
+                            requested: 0,
+                            available: frame.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0),
+                            end: frame.get("end_offset").and_then(|v| v.as_u64()).unwrap_or(0),
+                            truncated: frame.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false),
+                            replay: frame
+                                .get("data_base64")
+                                .and_then(|v| v.as_str())
+                                .and_then(base64_decode)
+                                .unwrap_or_default(),
+                        }
+                    }
+                    "output" => {
                         let decoded = frame
                             .get("data_base64")
                             .and_then(|v| v.as_str())
                             .and_then(base64_decode)
                             .unwrap_or_default();
-                        if !decoded.is_empty() && output_tx.blocking_send(decoded).is_err() {
-                            break;
+                        if decoded.is_empty() {
+                            continue;
                         }
+                        BridgeMsg::Output(decoded)
                     }
-                    "error" | "exited" => break,
-                    _ => {}
+                    "resized" | "controller_changed" | "title_changed" | "foreground_process_changed" => BridgeMsg::Event(frame),
+                    "exited" => BridgeMsg::Event(frame),
+                    "error" => BridgeMsg::Failed,
+                    _ => continue,
+                };
+                let done = matches!(msg, BridgeMsg::Failed)
+                    || matches!(&msg, BridgeMsg::Event(f) if f.get("type").and_then(|v| v.as_str()) == Some("exited"));
+                if bridge_tx.blocking_send(msg).is_err() {
+                    break;
+                }
+                if done {
+                    break;
                 }
             }
         });
@@ -3427,8 +4749,25 @@ pub async fn ws_handler_daemon(mut ws: WebSocket, registration: PersistentDaemon
             let _ = writer.shutdown(std::net::Shutdown::Write);
         });
 
+        let pty_id = format!("pty_persistent_{daemon_id}");
+        let mut fallback_cols = params
+            .info
+            .pointer("/size/cols")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(80);
+        let mut fallback_rows = params
+            .info
+            .pointer("/size/rows")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(24);
+        let mut attached_done = false;
+        let mut pending_inputs: Vec<(serde_json::Value, bool)> = Vec::new();
+        let mut pending_outputs: Vec<Vec<u8>> = Vec::new();
+        let mut pending_events: Vec<serde_json::Value> = Vec::new();
         let mut sent_close_frame = false;
-        loop {
+        'outer: loop {
             tokio::select! {
                 biased;
                 close_code = close_rx.recv() => {
@@ -3442,29 +4781,138 @@ pub async fn ws_handler_daemon(mut ws: WebSocket, registration: PersistentDaemon
                     match message {
                         Some(Ok(Message::Text(text))) => {
                             let text = text.to_string();
-                            if let Some(size) = parse_resize(&text) {
-                                let req = serde_json::json!({"op": "resize", "id": daemon_id, "cols": size.cols, "rows": size.rows});
+                            let converted: Option<(serde_json::Value, bool)> = if params.framed_input {
+                                let bytes = text.into_bytes();
+                                parse_framed_input(&bytes).map(|(ty, cols, rows)| {
+                                    if ty == 0 {
+                                        (serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows}), true)
+                                    } else {
+                                        (serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])}), true)
+                                    }
+                                })
+                            } else if let Some(size) = parse_resize(&text) {
+                                Some((serde_json::json!({"op": "resize", "id": daemon_id, "attachment_id": params.attachment_id, "cols": size.cols, "rows": size.rows}), true))
+                            } else {
+                                Some((serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": fallback_cols, "rows": fallback_rows, "data_base64": base64_encode(text.as_bytes())}), true))
+                            };
+                            let Some((req, select)) = converted else { continue };
+                            if attached_done {
+                                persistent_select(&params.session_id, &pty_id);
                                 if input_tx.send(req).await.is_err() { break; }
-                                continue;
+                            } else {
+                                pending_inputs.push((req, select));
                             }
-                            let req = serde_json::json!({"op": "write", "id": daemon_id, "data": text});
-                            if input_tx.send(req).await.is_err() { break; }
                         }
                         Some(Ok(Message::Binary(bytes))) => {
-                            let req = serde_json::json!({"op": "write", "id": daemon_id, "data_base64": base64_encode(&bytes)});
-                            if input_tx.send(req).await.is_err() { break; }
+                            let bytes = bytes.to_vec();
+                            let converted: Option<(serde_json::Value, bool)> = if params.framed_input {
+                                parse_framed_input(&bytes).map(|(ty, cols, rows)| {
+                                    if ty == 0 {
+                                        (serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows}), true)
+                                    } else {
+                                        (serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])}), true)
+                                    }
+                                })
+                            } else {
+                                Some((serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": fallback_cols, "rows": fallback_rows, "data_base64": base64_encode(&bytes)}), true))
+                            };
+                            let Some((req, select)) = converted else { continue };
+                            if attached_done {
+                                persistent_select(&params.session_id, &pty_id);
+                                if input_tx.send(req).await.is_err() { break; }
+                            } else {
+                                pending_inputs.push((req, select));
+                            }
                         }
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                         Some(Ok(Message::Close(_))) | None => break,
                         Some(Err(_)) => break,
                     }
                 }
-                output = output_rx.recv() => {
-                    match output {
-                        Some(bytes) => {
-                            if ws.send(output_frame(&bytes)).await.is_err() { break; }
+                bridge = bridge_rx.recv() => {
+                    match bridge {
+                        None => {
+                            if !attached_done {
+                                let _ = ws.send(terminal_unavailable_close()).await;
+                                sent_close_frame = true;
+                            }
+                            break;
                         }
-                        None => break,
+                        Some(BridgeMsg::Failed) => {
+                            if !attached_done {
+                                let _ = ws.send(terminal_unavailable_close()).await;
+                                sent_close_frame = true;
+                            }
+                            break;
+                        }
+                        Some(BridgeMsg::Attached { info, controller, generation, requested, available, end, truncated, replay }) => {
+                            fallback_cols = info.pointer("/size/cols").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()).unwrap_or(fallback_cols);
+                            fallback_rows = info.pointer("/size/rows").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()).unwrap_or(fallback_rows);
+                            let session = if !params.session_id.is_empty() {
+                                params.session_id.clone()
+                            } else {
+                                info.get("sessionID").and_then(|v| v.as_str()).unwrap_or("").to_owned()
+                            };
+                            if controller {
+                                persistent_select(&session, &pty_id);
+                            }
+                            let frame = serde_json::json!({
+                                "type": "attached",
+                                "attachmentID": params.attachment_id,
+                                "inputProtocol": if params.framed_input { 1 } else { 0 },
+                                "info": info,
+                                "role": if controller { "controller" } else { "observer" },
+                                "generation": generation,
+                                "replay": {
+                                    "requestedOffset": requested,
+                                    "availableOffset": available,
+                                    "endOffset": end,
+                                    "truncated": truncated,
+                                },
+                            });
+                            if ws.send(ws_text_json(&frame)).await.is_err() { break; }
+                            if !replay.is_empty() && ws.send(Message::Binary(replay.into())).await.is_err() { break; }
+                            let complete = serde_json::json!({"type": "replay_complete", "endOffset": end});
+                            if ws.send(ws_text_json(&complete)).await.is_err() { break; }
+                            attached_done = true;
+                            for bytes in pending_outputs.drain(..) {
+                                if ws.send(Message::Binary(bytes.into())).await.is_err() { break 'outer; }
+                            }
+                            for (req, select) in pending_inputs.drain(..) {
+                                if select {
+                                    persistent_select(&session, &pty_id);
+                                }
+                                if input_tx.send(req).await.is_err() { break 'outer; }
+                            }
+                            let queued_events: Vec<serde_json::Value> = pending_events.drain(..).collect();
+                            for event in queued_events {
+                                let is_exited = event.get("type").and_then(|v| v.as_str()) == Some("exited");
+                                if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() { break 'outer; }
+                                if is_exited { break 'outer; }
+                            }
+                        }
+                        Some(BridgeMsg::Output(bytes)) => {
+                            if !attached_done {
+                                pending_outputs.push(bytes);
+                                continue;
+                            }
+                            if ws.send(Message::Binary(bytes.into())).await.is_err() { break; }
+                        }
+                        Some(BridgeMsg::Event(event)) => {
+                            if !attached_done {
+                                pending_events.push(event);
+                                continue;
+                            }
+                            let is_exited = event.get("type").and_then(|v| v.as_str()) == Some("exited");
+                            if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() { break; }
+                            if is_exited {
+                                // Visible exit: upstream core removes the
+                                // terminal (daemon terminate + local meta).
+                                let _ = daemon_request_once(&registration, &serde_json::json!({"op": "terminate", "id": daemon_id}));
+                                let _ = crate::routes_misc::persistent_daemon_terminate(daemon_id);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -3677,7 +5125,8 @@ mod daemon_layout_tests {
         );
         assert_eq!(resp["type"], "process", "create_pty process: {resp}");
         let process = resp["process"].clone();
-        assert_eq!(process["id"], 1, "first daemon id: {process}");
+        let term_id = process["id"].as_u64().expect("daemon id");
+        assert!(term_id != 0, "daemon id is a nonzero random value: {process}");
         assert!(process["pid"].as_u64().expect("pid") > 0, "child pid: {process}");
         assert_eq!(process["lifecycle"]["status"], "running");
         assert_eq!(process["pty"]["cols"], 100);
@@ -3686,14 +5135,14 @@ mod daemon_layout_tests {
         // write op feeds cat; poll snapshot until the echo lands.
         let (resp, _) = daemon.handle_request(
             &token,
-            &serde_json::json!({"op": "write", "id": 1, "data": "hello-daemon-ops\n"}),
+            &serde_json::json!({"op": "write", "id": term_id, "data": "hello-daemon-ops\n"}),
             guest,
         );
         assert_eq!(resp, serde_json::json!({"type": "ok"}), "write ok: {resp}");
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut text = String::new();
         loop {
-            let (snap, _) = daemon.handle_request(&token, &serde_json::json!({"op": "snapshot", "id": 1}), guest);
+            let (snap, _) = daemon.handle_request(&token, &serde_json::json!({"op": "snapshot", "id": term_id}), guest);
             text = snap["text"].as_str().unwrap_or("").to_owned();
             if text.contains("hello-daemon-ops") || Instant::now() >= deadline {
                 break;
@@ -3702,44 +5151,51 @@ mod daemon_layout_tests {
         }
         assert!(text.contains("hello-daemon-ops"), "snapshot shows written echo: {text:?}");
 
-        // subscribe (single-frame form): replay from cursor 0.
-        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "subscribe", "id": 1, "cursor": 0}), guest);
-        assert_eq!(resp["type"], "subscribed", "subscribe frame: {resp}");
-        let replay = base64_decode(resp["data_base64"].as_str().expect("data_base64")).expect("base64 replay");
+        // subscribe (single-frame form): upstream `Attached` shape,
+        // replay from cursor 0.
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "subscribe", "id": term_id, "cursor": 0}), guest);
+        assert_eq!(resp["type"], "attached", "subscribe frame: {resp}");
+        assert_eq!(resp["role"], "observer", "one-shot subscribe role: {resp}");
+        assert_eq!(resp["requested_offset"], 0, "subscribe requested offset: {resp}");
+        let replay = base64_decode(resp["replay_base64"].as_str().expect("replay_base64")).expect("base64 replay");
         assert!(
             String::from_utf8_lossy(&replay).contains("hello-daemon-ops"),
             "subscribe replay carries echo: {replay:?}"
         );
         // Cursor past the tail is an error, not a replay.
-        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "subscribe", "id": 1, "cursor": 999_999}), guest);
+        let (resp, _) = daemon.handle_request(
+            &token,
+            &serde_json::json!({"op": "subscribe", "id": term_id, "cursor": 999_999}),
+            guest,
+        );
         assert_eq!(resp["type"], "error", "past-tail cursor: {resp}");
 
         // resize records on the process projection.
         let (resp, _) = daemon.handle_request(
             &token,
-            &serde_json::json!({"op": "resize", "id": 1, "cols": 120, "rows": 40}),
+            &serde_json::json!({"op": "resize", "id": term_id, "cols": 120, "rows": 40}),
             guest,
         );
         assert_eq!(resp, serde_json::json!({"type": "ok"}));
-        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "get", "id": 1}), guest);
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "get", "id": term_id}), guest);
         assert_eq!(resp["process"]["pty"]["cols"], 120, "resized cols: {resp}");
         assert_eq!(resp["process"]["pty"]["rows"], 40);
 
         // list contains the owned terminal; input alias also writes.
         let (resp, _) = daemon.handle_request(
             &token,
-            &serde_json::json!({"op": "input", "id": 1, "data": "via-input-op\n"}),
+            &serde_json::json!({"op": "input", "id": term_id, "data": "via-input-op\n"}),
             guest,
         );
         assert_eq!(resp, serde_json::json!({"type": "ok"}));
         let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "list", "mode": "pty"}), guest);
         let processes = resp["processes"].as_array().expect("processes");
-        assert!(processes.iter().any(|p| p["id"] == 1), "list contains owned: {resp}");
+        assert!(processes.iter().any(|p| p["id"] == term_id), "list contains owned: {resp}");
 
         // read_rows projects screen lines including both echoes.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let (rows, _) = daemon.handle_request(&token, &serde_json::json!({"op": "read_rows", "id": 1}), guest);
+            let (rows, _) = daemon.handle_request(&token, &serde_json::json!({"op": "read_rows", "id": term_id}), guest);
             let lines = rows["lines"].as_array().cloned().unwrap_or_default();
             let joined: Vec<String> = lines.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect();
             if joined.iter().any(|l| l.contains("via-input-op")) || Instant::now() >= deadline {
@@ -3749,9 +5205,9 @@ mod daemon_layout_tests {
         }
 
         // terminate kills + forgets; get then 404s at protocol level.
-        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "terminate", "id": 1}), guest);
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "terminate", "id": term_id}), guest);
         assert_eq!(resp, serde_json::json!({"type": "ok"}));
-        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "get", "id": 1}), guest);
+        let (resp, _) = daemon.handle_request(&token, &serde_json::json!({"op": "get", "id": term_id}), guest);
         assert_eq!(resp["type"], "error", "terminated get: {resp}");
 
         // Unsupported ops still fail upstream-style.
@@ -4602,7 +6058,12 @@ pub fn ansi_strip(s: &str) -> String {
 }
 
 /// Project raw replay bytes to snapshot plain text: lossy UTF-8, then
-/// [`ansi_strip`], then carriage-return handling.
+/// [`ansi_strip`], then carriage-return handling. One stdio-transport
+/// artifact is also projected away: hub children run on pipes, so a
+/// child's `stty` invocation fails with `stty: 'standard input':
+/// Inappropriate ioctl for device` on stderr; on the real PTY this
+/// server emulates, `stty` succeeds silently and no such line reaches
+/// the screen.
 ///
 /// `\r\n` (the PTY's ONLCR line ending) collapses to `\n`. A lone `\r`
 /// rewinds the cursor to column 0 of the current line, so text after it
@@ -4640,7 +6101,11 @@ pub fn snapshot_text(replay: &[u8]) -> String {
         }
     }
     lines.push(current.into_iter().collect());
-    lines.join("\n")
+    lines
+        .into_iter()
+        .filter(|line| line != "stty: 'standard input': Inappropriate ioctl for device")
+        .collect::<Vec<String>>()
+        .join("\n")
 }
 
 impl PersistentPtyHub {
@@ -5468,6 +6933,24 @@ pub(crate) fn client_mcp_attach_tools(directory: &str, name: &str) -> Option<Vec
     client_mcp_attach_for(directory, name).map(|attach| attach.tools_snapshot())
 }
 
+/// Registered attach names for `directory`, sorted. Registry
+/// membership is the fully-handshaken proof: an attach registers
+/// only after `initialize` + `tools/list` succeed (see
+/// `CLIENT_MCP_ATTACHES`) and deregisters on socket end; closed
+/// sessions still awaiting deregistration are excluded.
+#[must_use]
+pub(crate) fn client_mcp_attaches(directory: &str) -> Vec<String> {
+    let registry = lock(&*CLIENT_MCP_ATTACHES);
+    let mut names: Vec<String> = registry
+        .iter()
+        .filter(|((dir, _), attach)| dir == directory && !attach.is_closed())
+        .map(|((_, name), _)| name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Relay seam for a future internal MCP caller (prompt loop /
 /// `Mcp.callTool` equivalent): send `tools/call` for `tool` to the
 /// host attached as `name` in `directory` and return its raw
@@ -5923,6 +7406,40 @@ mod client_mcp_lifecycle_tests {
             "silent host must fail on the startup timeout, got {result:?}"
         );
         assert_eq!(CLIENT_MCP_CLOSE_ATTACH_FAILED, 1011);
+    }
+
+    #[test]
+    fn client_mcp_attaches_lists_names_scoped_to_directory() {
+        let dir_a = "/tmp/opencode-client-mcp-enum-a";
+        let dir_b = "/tmp/opencode-client-mcp-enum-b";
+        let (alpha, _rx_a) = fake_attach("enumhost-alpha", dir_a, Duration::from_secs(2));
+        let (beta, _rx_b) = fake_attach("enumhost-beta", dir_a, Duration::from_secs(2));
+        let (gamma, _rx_g) = fake_attach("enumhost-gamma", dir_b, Duration::from_secs(2));
+
+        // Not registered (no completed handshake) -> not listed.
+        assert_eq!(client_mcp_attaches(dir_a), Vec::<String>::new());
+
+        register_client_mcp_attach(alpha.clone());
+        register_client_mcp_attach(beta.clone());
+        register_client_mcp_attach(gamma.clone());
+
+        assert_eq!(
+            client_mcp_attaches(dir_a),
+            vec!["enumhost-alpha".to_string(), "enumhost-beta".to_string()],
+            "only dir_a attaches, sorted"
+        );
+        assert_eq!(client_mcp_attaches(dir_b), vec!["enumhost-gamma".to_string()]);
+        assert_eq!(client_mcp_attaches("/tmp/opencode-client-mcp-enum-unused"), Vec::<String>::new());
+
+        // Closed sessions are excluded even before deregistration.
+        beta.fail_all("client MCP connection closed");
+        assert_eq!(client_mcp_attaches(dir_a), vec!["enumhost-alpha".to_string()]);
+
+        unregister_client_mcp_attach(&alpha);
+        unregister_client_mcp_attach(&beta);
+        unregister_client_mcp_attach(&gamma);
+        assert_eq!(client_mcp_attaches(dir_a), Vec::<String>::new());
+        assert_eq!(client_mcp_attaches(dir_b), Vec::<String>::new());
     }
 
     #[test]

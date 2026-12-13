@@ -2056,3 +2056,441 @@ fn mcp_resource_catalog_shape() {
     assert_contains(&body, "\"templates\":[]", "mcp.resource.catalog data.templates empty");
     assert_not_contains(&body, "\"data\":[]", "mcp.resource.catalog data must be catalog object, not []");
 }
+
+// ---- Round26-4: attached client-MCP tools in the prompt loop ----
+//
+// Upstream precedence/naming (core `mcp/index.ts:1388-1462`,
+// `tool/mcp.ts:28-30`, `tool/runtime.ts:377-382`): `Mcp.tools()` lets an
+// attached client's tools shadow a configured server's tool of the same
+// (`server`, `name`) pair, and the model-facing name is
+// `normalizedName(server) + "_" + normalizedName(tool)` where
+// normalization maps every char outside `[a-zA-Z0-9_-]` to `_` (so attach
+// `tui` advertising `open_terminal` surfaces as `tui_open_terminal`).
+// Rust session.rs (`attached_mcp_mapped_name`) mirrors that transform;
+// the attach name here is `echohost`, a configured local MCP server in
+// the fixture config (the shadow case — pty_ws exposes no list-names
+// fn, so candidate attach names derive from configured servers), and
+// the host advertises `echo_tool`, so the mock provider must be offered
+// exactly `echohost_echo_tool` and its call must relay to the WS host
+// as raw `echo_tool` with `_meta["ai.opencode/sessionID"]` stamped.
+//
+// Mock-provider harness adapted from tests/official_session_stream.rs
+// (`start_mock_provider`/`create_session`/`post_prompt`/`messages`):
+// OpenAI-compatible SSE over a local TcpListener, config-provider
+// fixture (`providers.mock` in opencode.json), prompt via
+// POST /api/session/{id}/prompt (spawns the loop; poll messages).
+
+use serde_json::{Value, json};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+struct CmPromptMock {
+    base_url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl CmPromptMock {
+    fn bodies(&self) -> Vec<String> {
+        self.requests.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+}
+
+fn cm_pm_data(value: Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+fn cm_pm_stop_chunks(text: &str) -> Vec<String> {
+    vec![
+        cm_pm_data(json!({"choices": [{"index": 0, "delta": {"content": text}}]})),
+        cm_pm_data(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})),
+        "data: [DONE]\n\n".to_string(),
+    ]
+}
+
+fn cm_pm_read_body(stream: &mut TcpStream) -> Option<String> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut length = 0usize;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = raw[header_end..].to_vec();
+    while body.len() < length {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&buf[..n]),
+        }
+    }
+    body.truncate(length);
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn cm_pm_write_chunk(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    write!(stream, "{:x}\r\n", bytes.len())?;
+    stream.write_all(bytes)?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()
+}
+
+fn cm_pm_start(responses: Vec<Vec<String>>) -> CmPromptMock {
+    let listener = TcpListener::bind((HOST, 0)).expect("bind prompt-loop mock provider");
+    let port = listener.local_addr().expect("mock provider address").port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let sink = requests.clone();
+    std::thread::spawn(move || {
+        for index in 0..responses.len().max(8) {
+            let Ok((mut stream, _)) = listener.accept() else { continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let Some(body) = cm_pm_read_body(&mut stream) else { continue };
+            sink.lock().unwrap_or_else(|err| err.into_inner()).push(body);
+            let parts = responses.get(index).cloned().unwrap_or_else(|| cm_pm_stop_chunks("fallback"));
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for part in &parts {
+                if cm_pm_write_chunk(&mut stream, part.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let _ = stream.flush();
+        }
+    });
+    CmPromptMock {
+        base_url: format!("http://{HOST}:{port}"),
+        requests,
+    }
+}
+
+/// Owned `(name, status, input.text, content[0].text)` of the first
+/// completed tool part in a messages response, if any.
+fn cm_pm_completed_tool(messages: &Value) -> Option<(String, String, String, String)> {
+    for message in messages["data"].as_array()? {
+        let Some(content) = message["content"].as_array() else { continue };
+        for part in content {
+            if part["type"] == "tool" && part["state"]["status"] == "completed" {
+                return Some((
+                    part["name"].as_str().unwrap_or("").to_string(),
+                    part["state"].to_string(),
+                    part["state"]["input"]["text"].as_str().unwrap_or("").to_string(),
+                    part["state"]["content"][0]["text"].as_str().unwrap_or("").to_string(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn cm_pm_has_stop_assistant(messages: &Value) -> bool {
+    messages["data"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|m| m["type"] == "assistant" && m["finish"] == "stop"))
+}
+
+/// Round26-4: a fake WS host attached as `echohost` (a configured local
+/// MCP server in the fixture config — the shadow case) advertising
+/// `echo_tool` surfaces in the prompt loop as `echohost_echo_tool`;
+/// the mock provider calls the mapped name, the call relays over WS as
+/// raw `echo_tool` with `_meta` sessionID, and the host's text result
+/// lands in session history (and replays to the provider's next step).
+#[test]
+fn client_mcp_attached_tool_surfaces_in_prompt_loop_and_relays_call() {
+    let tool_call_response = vec![
+        cm_pm_data(json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "call_cm_1", "type": "function",
+             "function": {"name": "echohost_echo_tool", "arguments": "{\"text\":\"hello\"}"}}
+        ]}}]})),
+        cm_pm_data(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let mock = cm_pm_start(vec![tool_call_response, cm_pm_stop_chunks("Done")]);
+    let config = json!({
+        "providers": {
+            "mock": {
+                "name": "Mock SSE Provider",
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": mock.base_url, "apiKey": "test-key", "fetchModels": false},
+                "models": {"mock-1": {"name": "Mock 1"}}
+            }
+        },
+        "mcp": {"servers": {"echohost": {"type": "local", "command": ["/bin/cat"]}}}
+    })
+    .to_string();
+    let server = spawn_with_dir(&config);
+
+    // Attach the fake host and complete the server-initiated handshake.
+    let ticket = mint_client_mcp_ticket(server.port, "echohost");
+    let dir = percent_encode_component(&server.directory.display().to_string());
+    let path = format!("/api/experimental/client-mcp?name=echohost&ticket={ticket}&location%5Bdirectory%5D={dir}");
+    let mut stream = ws_connect_cm(server.port, &path);
+    client_mcp_fake_host_handshake_cm(
+        &mut stream,
+        r#"[{"name":"echo_tool","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]"#,
+    );
+
+    // Host responder thread: the prompt loop runs without this test
+    // thread (prompt POST spawns server-side), so a thread owning the
+    // cloned socket records `tools/call` frames and replies with text.
+    let mut host_stream = stream.try_clone().expect("clone client-mcp stream for host thread");
+    let relay_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let host_stop = Arc::new(AtomicBool::new(false));
+    let thread_calls = relay_calls.clone();
+    let thread_stop = host_stop.clone();
+    let host_thread = std::thread::spawn(move || {
+        while !thread_stop.load(Ordering::SeqCst) {
+            let Some((opcode, payload)) = ws_recv_frame_cm(&mut host_stream, Duration::from_millis(500)) else {
+                continue;
+            };
+            if opcode != 1 {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            if text.contains("\"tools/call\"") {
+                thread_calls.lock().unwrap_or_else(|err| err.into_inner()).push(text.clone());
+                let id = client_mcp_frame_id_cm(&text);
+                client_mcp_reply_result_cm(
+                    &mut host_stream,
+                    &id,
+                    r#"{"content":[{"type":"text","text":"echoed hello"}],"isError":false}"#,
+                );
+            }
+        }
+    });
+
+    // Registration happens in-memory right after the tools/list reply;
+    // there is no HTTP surface to poll for it, so settle briefly (the
+    // session-create POST below adds further slack) before prompting.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let (status, body) = http_post(server.port, "/api/session", r#"{"model":{"id":"mock-1","providerID":"mock"}}"#);
+    assert_eq!(status, 200, "POST /api/session body: {body}");
+    let session_value: Value = serde_json::from_str(&body).expect("session response JSON");
+    let session_id = session_value["data"]["id"].as_str().expect("session id").to_string();
+
+    let (status, body) = http_post(
+        server.port,
+        &format!("/api/session/{session_id}/prompt"),
+        r#"{"text":"echo hello"}"#,
+    );
+    assert_eq!(status, 200, "POST prompt body: {body}");
+
+    // Poll history until the completed attached tool part and the final
+    // stop assistant are both stored.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut messages: Value;
+    loop {
+        let (status, body) = http_get(server.port, &format!("/api/session/{session_id}/message?order=asc&limit=200"));
+        assert_eq!(status, 200, "GET messages body: {body}");
+        messages = serde_json::from_str(&body).expect("messages response JSON");
+        if cm_pm_completed_tool(&messages).is_some() && cm_pm_has_stop_assistant(&messages) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for attached tool completion; last: {messages:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    host_stop.store(true, Ordering::SeqCst);
+    ws_send_close_cm(&mut stream);
+    drop(stream);
+    let _ = host_thread.join();
+
+    // History: mapped name, host input, host text result.
+    let (name, _state, input_text, content_text) = cm_pm_completed_tool(&messages).expect("completed attached tool part");
+    assert_eq!(
+        name, "echohost_echo_tool",
+        "tool part carries the upstream mapped name: {messages:#?}"
+    );
+    assert_eq!(input_text, "hello", "tool part input echoes the model arguments");
+    assert_eq!(content_text, "echoed hello", "tool part content carries the relayed host result");
+
+    // Provider saw the mapped tool exactly once in step 1 (attached
+    // shadows, no configured dupe) and the tool result replayed in
+    // step 2 under the same call id.
+    let bodies = mock.bodies();
+    assert!(
+        bodies.len() >= 2,
+        "mock provider must receive both prompt steps, got {} requests",
+        bodies.len()
+    );
+    assert_eq!(
+        bodies[0].matches("echohost_echo_tool").count(),
+        1,
+        "mapped attached tool offered once in step 1: {}",
+        bodies[0]
+    );
+    assert_contains(&bodies[1], "echoed hello", "step 2 replays the attached tool result");
+    assert_contains(&bodies[1], "call_cm_1", "step 2 tool result paired by call id");
+
+    // Relay: the WS host received tools/call for the RAW tool name with
+    // the calling session stamped in _meta and the model arguments.
+    let calls = relay_calls.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    assert_eq!(calls.len(), 1, "exactly one relayed tools/call expected, got {calls:?}");
+    let frame = &calls[0];
+    assert_contains(frame, "\"method\":\"tools/call\"", "relay frame method");
+    assert_contains(frame, "\"name\":\"echo_tool\"", "relay frame carries the raw (unmapped) tool name");
+    assert_contains(
+        frame,
+        &format!("\"ai.opencode/sessionID\":\"{session_id}\""),
+        "relay frame stamps _meta sessionID",
+    );
+    assert_contains(frame, "\"text\":\"hello\"", "relay frame carries model arguments");
+}
+
+/// Round26-7: sibling of
+/// `client_mcp_attached_tool_surfaces_in_prompt_loop_and_relays_call`
+/// where `echohost` is NOT in the fixture config (no `mcp` key at
+/// all — the attach-only case, upstream precedence with no configured
+/// entry). The mapped tool must still surface in the prompt loop via
+/// `client_mcp_attaches` enumeration and relay identically.
+#[test]
+fn client_mcp_attach_only_tool_surfaces_in_prompt_loop_and_relays_call() {
+    let tool_call_response = vec![
+        cm_pm_data(json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "call_cm_1", "type": "function",
+             "function": {"name": "echohost_echo_tool", "arguments": "{\"text\":\"hello\"}"}}
+        ]}}]})),
+        cm_pm_data(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let mock = cm_pm_start(vec![tool_call_response, cm_pm_stop_chunks("Done")]);
+    // No `mcp` entry: `echohost` exists only as a live WS attach.
+    let config = json!({
+        "providers": {
+            "mock": {
+                "name": "Mock SSE Provider",
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": mock.base_url, "apiKey": "test-key", "fetchModels": false},
+                "models": {"mock-1": {"name": "Mock 1"}}
+            }
+        }
+    })
+    .to_string();
+    let server = spawn_with_dir(&config);
+
+    // Attach the fake host and complete the server-initiated handshake.
+    let ticket = mint_client_mcp_ticket(server.port, "echohost");
+    let dir = percent_encode_component(&server.directory.display().to_string());
+    let path = format!("/api/experimental/client-mcp?name=echohost&ticket={ticket}&location%5Bdirectory%5D={dir}");
+    let mut stream = ws_connect_cm(server.port, &path);
+    client_mcp_fake_host_handshake_cm(
+        &mut stream,
+        r#"[{"name":"echo_tool","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]"#,
+    );
+
+    // Host responder thread: records `tools/call` frames and replies.
+    let mut host_stream = stream.try_clone().expect("clone client-mcp stream for host thread");
+    let relay_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let host_stop = Arc::new(AtomicBool::new(false));
+    let thread_calls = relay_calls.clone();
+    let thread_stop = host_stop.clone();
+    let host_thread = std::thread::spawn(move || {
+        while !thread_stop.load(Ordering::SeqCst) {
+            let Some((opcode, payload)) = ws_recv_frame_cm(&mut host_stream, Duration::from_millis(500)) else {
+                continue;
+            };
+            if opcode != 1 {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            if text.contains("\"tools/call\"") {
+                thread_calls.lock().unwrap_or_else(|err| err.into_inner()).push(text.clone());
+                let id = client_mcp_frame_id_cm(&text);
+                client_mcp_reply_result_cm(
+                    &mut host_stream,
+                    &id,
+                    r#"{"content":[{"type":"text","text":"echoed hello"}],"isError":false}"#,
+                );
+            }
+        }
+    });
+
+    // Registration happens in-memory right after the tools/list reply;
+    // settle briefly before prompting (as in the r26-4 sibling).
+    std::thread::sleep(Duration::from_millis(300));
+
+    let (status, body) = http_post(server.port, "/api/session", r#"{"model":{"id":"mock-1","providerID":"mock"}}"#);
+    assert_eq!(status, 200, "POST /api/session body: {body}");
+    let session_value: Value = serde_json::from_str(&body).expect("session response JSON");
+    let session_id = session_value["data"]["id"].as_str().expect("session id").to_string();
+
+    let (status, body) = http_post(
+        server.port,
+        &format!("/api/session/{session_id}/prompt"),
+        r#"{"text":"echo hello"}"#,
+    );
+    assert_eq!(status, 200, "POST prompt body: {body}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut messages: Value;
+    loop {
+        let (status, body) = http_get(server.port, &format!("/api/session/{session_id}/message?order=asc&limit=200"));
+        assert_eq!(status, 200, "GET messages body: {body}");
+        messages = serde_json::from_str(&body).expect("messages response JSON");
+        if cm_pm_completed_tool(&messages).is_some() && cm_pm_has_stop_assistant(&messages) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for attach-only tool completion; last: {messages:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    host_stop.store(true, Ordering::SeqCst);
+    ws_send_close_cm(&mut stream);
+    drop(stream);
+    let _ = host_thread.join();
+
+    let (name, _state, input_text, content_text) = cm_pm_completed_tool(&messages).expect("completed attached tool part");
+    assert_eq!(
+        name, "echohost_echo_tool",
+        "attach-only tool carries the upstream mapped name: {messages:#?}"
+    );
+    assert_eq!(input_text, "hello", "tool part input echoes the model arguments");
+    assert_eq!(content_text, "echoed hello", "tool part content carries the relayed host result");
+
+    let bodies = mock.bodies();
+    assert!(
+        bodies.len() >= 2,
+        "mock provider must receive both prompt steps, got {} requests",
+        bodies.len()
+    );
+    assert_eq!(
+        bodies[0].matches("echohost_echo_tool").count(),
+        1,
+        "mapped attach-only tool offered once in step 1: {}",
+        bodies[0]
+    );
+    assert_contains(&bodies[1], "echoed hello", "step 2 replays the attached tool result");
+    assert_contains(&bodies[1], "call_cm_1", "step 2 tool result paired by call id");
+
+    let calls = relay_calls.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    assert_eq!(calls.len(), 1, "exactly one relayed tools/call expected, got {calls:?}");
+    let frame = &calls[0];
+    assert_contains(frame, "\"method\":\"tools/call\"", "relay frame method");
+    assert_contains(frame, "\"name\":\"echo_tool\"", "relay frame carries the raw (unmapped) tool name");
+    assert_contains(
+        frame,
+        &format!("\"ai.opencode/sessionID\":\"{session_id}\""),
+        "relay frame stamps _meta sessionID",
+    );
+    assert_contains(frame, "\"text\":\"hello\"", "relay frame carries model arguments");
+}

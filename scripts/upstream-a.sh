@@ -80,6 +80,7 @@ FILES=(
 	message
 	permission-duplicate-id
 	permission-saved
+	persistent-pty
 	push-routes
 	session-create
 	session-delete-interactions
