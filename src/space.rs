@@ -1570,6 +1570,808 @@ mod tests {
         assert_eq!(entry_keys(&snap), ["b", "c"]);
         let _ = std::fs::remove_file(&path);
     }
+
+    // --- R42 direct-store mirrors of upstream `SpaceRows`
+    // (`packages/core/src/space.ts`) semantics exercised raw in
+    // `space-store.test.ts`. Rust has no public `remove`/`purge`/
+    // `floor` surface: the write path is `remove`, `purge_tombstones`
+    // (always at `TOMBSTONE_LIMIT`, no per-call limit argument) is
+    // the purge, and `SpaceState.floor` is the floor. Tests below
+    // therefore stage raw rows directly in the store (the analogue
+    // of upstream's `db.insert(SpaceTable)` / `SpaceRows.remove`
+    // staging) and then exercise the real purge, cadence, sync and
+    // subscribe paths. The wire outcomes at the real limit are
+    // also covered by `space_purge_floor_wire_leg` in
+    // `tests/official_experimental.rs`.
+
+    fn seeded_dead(count: u64, first_rev: u64, prefix: &str) -> Vec<(String, u64)> {
+        (0..count).map(|i| (format!("{prefix}{i}"), first_rev + i)).collect()
+    }
+
+    fn seed_dead(store: &SpaceStore, space: &str, dead: &[(String, u64)], head: u64) {
+        let mut inner = store.lock_inner();
+        let st = inner.spaces.entry(space.to_string()).or_default();
+        for (key, rev) in dead {
+            st.dead.insert(key.clone(), *rev);
+            if !st.order.contains(key) {
+                st.order.push(key.clone());
+            }
+        }
+        st.head = head;
+    }
+
+    fn dead_len(store: &SpaceStore, space: &str) -> usize {
+        store.lock_inner().spaces.get(space).map_or(0, |s| s.dead.len())
+    }
+
+    fn floor_of(store: &SpaceStore, space: &str) -> u64 {
+        store.lock_inner().spaces.get(space).map_or(0, |s| s.floor)
+    }
+
+    fn dead_rev(store: &SpaceStore, space: &str, key: &str) -> Option<u64> {
+        store.lock_inner().spaces.get(space).and_then(|s| s.dead.get(key).copied())
+    }
+
+    fn page_entry_keys(page: &SpacePage) -> Vec<&str> {
+        page.changes.iter().filter(|c| !c.deleted).map(|c| c.key.as_str()).collect()
+    }
+
+    fn page_deleted_keys(page: &SpacePage) -> Vec<&str> {
+        page.changes.iter().filter(|c| c.deleted).map(|c| c.key.as_str()).collect()
+    }
+
+    fn sync_all_typed(store: &SpaceStore, space: &str, cursor: Option<String>, limit: usize) -> Vec<SpacePage> {
+        let mut pages = Vec::new();
+        let mut cursor = cursor;
+        loop {
+            let page = store.sync_page(space, cursor.as_deref(), limit).expect("sync ok");
+            cursor = page.next.clone();
+            pages.push(page);
+            assert!(pages.len() <= 64, "sync_all runaway cursor chain");
+            if cursor.is_none() {
+                break;
+            }
+        }
+        pages
+    }
+
+    /// Upstream test follower semantics applied to typed pages: a
+    /// delta applies entries+deletions at once; after a snapshot's
+    /// last page (or before a delta), held keys no page held drop.
+    fn apply_typed_page(state: &mut BTreeMap<String, String>, snapshot: &mut Option<std::collections::BTreeSet<String>>, page: &SpacePage) {
+        if page.kind == PageKind::Delta {
+            if let Some(held) = snapshot.take() {
+                state.retain(|k, _| held.contains(k));
+            }
+        }
+        for c in &page.changes {
+            if !c.deleted {
+                state.insert(c.key.clone(), c.value.clone().expect("live row value"));
+            }
+        }
+        if page.kind == PageKind::Delta {
+            for c in &page.changes {
+                if c.deleted {
+                    state.remove(&c.key);
+                }
+            }
+        }
+        if page.kind == PageKind::Snapshot {
+            let held = snapshot.get_or_insert_with(std::collections::BTreeSet::new);
+            for c in &page.changes {
+                if !c.deleted {
+                    held.insert(c.key.clone());
+                }
+            }
+        }
+        if page.next.is_none() {
+            if let Some(held) = snapshot.take() {
+                state.retain(|k, _| held.contains(k));
+            }
+        }
+    }
+
+    fn current_state(store: &SpaceStore, space: &str, limit: usize) -> BTreeMap<String, String> {
+        let mut state = BTreeMap::new();
+        let mut snapshot = None;
+        for page in sync_all_typed(store, space, None, limit) {
+            apply_typed_page(&mut state, &mut snapshot, &page);
+        }
+        state
+    }
+
+    #[test]
+    fn purge_tombstones_noop_at_or_below_limit_keeps_newest_and_raises_floor() {
+        // Below the limit (here: a, b, c deleted, `d` live — the
+        // shape upstream purges with an explicit limit of 2): the
+        // real purge keeps everything and the floor stays 0.
+        let mut st = SpaceState {
+            head: 7,
+            live: [("d".to_string(), ("d".to_string(), 4))].into_iter().collect(),
+            dead: [("a".to_string(), 5), ("b".to_string(), 6), ("c".to_string(), 7)]
+                .into_iter()
+                .collect(),
+            order: ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect(),
+            floor: 0,
+            deletes_since_check: None,
+        };
+        purge_tombstones(&mut st);
+        assert_eq!(st.dead.len(), 3);
+        assert_eq!(st.floor, 0);
+        assert_eq!(st.head, 7);
+
+        // Above the limit: the oldest excess tombstones (revs 1, 2)
+        // are purged, the newest `TOMBSTONE_LIMIT` stay, the floor
+        // is the highest purged revision, and neither the head nor
+        // live rows move (upstream `SpaceRows.purge`).
+        let mut st = SpaceState {
+            head: 20_000,
+            live: [("survivor".to_string(), ("v".to_string(), 20_000))].into_iter().collect(),
+            dead: seeded_dead(TOMBSTONE_LIMIT as u64 + 2, 1, "t").into_iter().collect(),
+            order: Vec::new(),
+            floor: 0,
+            deletes_since_check: None,
+        };
+        purge_tombstones(&mut st);
+        assert_eq!(st.dead.len(), TOMBSTONE_LIMIT);
+        assert_eq!(st.floor, 2, "floor is the highest purged revision");
+        assert_eq!(st.head, 20_000, "purge does not move the head");
+        assert_eq!(st.live.get("survivor"), Some(&("v".to_string(), 20_000)));
+        assert!(!st.dead.contains_key("t0") && !st.dead.contains_key("t1"), "oldest purged");
+        assert_eq!(st.dead.get("t2"), Some(&3), "newest tombstones retained");
+
+        // No tombstones at all: a no-op, floor stays 0.
+        let mut empty = SpaceState::default();
+        purge_tombstones(&mut empty);
+        assert!(empty.dead.is_empty());
+        assert_eq!(empty.floor, 0);
+    }
+
+    #[test]
+    fn purge_tombstones_idempotent_and_floor_monotonic() {
+        let mut st = SpaceState {
+            head: TOMBSTONE_LIMIT as u64 + 1,
+            live: BTreeMap::new(),
+            dead: seeded_dead(TOMBSTONE_LIMIT as u64 + 1, 1, "t").into_iter().collect(),
+            order: Vec::new(),
+            floor: 0,
+            deletes_since_check: None,
+        };
+        purge_tombstones(&mut st);
+        assert_eq!((st.dead.len(), st.floor), (TOMBSTONE_LIMIT, 1));
+        let after_first = st.dead.clone();
+        // Idempotence: further purges at the limit change nothing.
+        purge_tombstones(&mut st);
+        purge_tombstones(&mut st);
+        assert_eq!(st.dead, after_first);
+        assert_eq!(st.floor, 1);
+
+        // The floor never moves backwards: one newer tombstone
+        // pushes the next-oldest retained tombstone out and the
+        // floor advances to its revision.
+        st.dead.insert("new".to_string(), TOMBSTONE_LIMIT as u64 + 2);
+        st.head = TOMBSTONE_LIMIT as u64 + 2;
+        purge_tombstones(&mut st);
+        assert_eq!(st.dead.len(), TOMBSTONE_LIMIT);
+        assert_eq!(st.floor, 2, "floor advanced to the newly purged revision");
+        assert!(!st.dead.contains_key("t1"), "rev 2 tombstone purged");
+
+        // Defensive monotonicity: even an (in reachable states
+        // impossible) state whose floor exceeds every tombstone
+        // revision keeps its floor — Rust takes `max(old, purged)`;
+        // in reachable states the purged revision always exceeds
+        // the old floor, matching upstream's overwrite.
+        let mut st = SpaceState {
+            head: TOMBSTONE_LIMIT as u64 + 1,
+            live: BTreeMap::new(),
+            dead: seeded_dead(TOMBSTONE_LIMIT as u64 + 1, 1, "t").into_iter().collect(),
+            order: Vec::new(),
+            floor: 5_000,
+            deletes_since_check: None,
+        };
+        purge_tombstones(&mut st);
+        assert_eq!(st.floor, 5_000, "floor never regresses");
+        assert_eq!(st.dead.len(), TOMBSTONE_LIMIT);
+    }
+
+    #[test]
+    fn remove_missing_or_dead_creates_no_revision_tombstone_or_purge_check() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        store.write("s", vec![set("a", "1")]).expect("seed write ok");
+        // As a previous process left them: 10005 tombstones past
+        // the limit, floor 0 (upstream cadence-leg staging).
+        seed_dead(&store, "s", &seeded_dead(10_005, 2, "seed"), 10_006);
+
+        // A set takes a revision but runs no purge check.
+        let resp = store.write("s", vec![set("x", "1")]).expect("set ok");
+        assert_eq!(resp["spaces"][0]["revision"], 10_007);
+        assert_eq!((dead_len(&store, "s"), floor_of(&store, "s")), (10_005, 0));
+
+        // `SpaceRows.remove` of a missing key: no revision, no
+        // tombstone, and (unlike a tombstone-creating delete) no
+        // purge check — the pre-seeded excess survives untouched.
+        let resp = store.write("s", vec![del("missing")]).expect("missing delete ok");
+        assert_eq!(resp["spaces"][0]["revision"], 10_007);
+        assert_eq!(store.head("s"), 10_007);
+        assert_eq!((dead_len(&store, "s"), floor_of(&store, "s")), (10_005, 0));
+        assert_eq!(dead_rev(&store, "s", "missing"), None);
+
+        // Deleting an already-dead key is likewise not a remove:
+        // no revision and no check.
+        let resp = store.write("s", vec![del("seed0")]).expect("dup delete ok");
+        assert_eq!(resp["spaces"][0]["revision"], 10_007);
+        assert_eq!((dead_len(&store, "s"), floor_of(&store, "s")), (10_005, 0));
+
+        // The first tombstone-creating delete does check (first
+        // check of this process): 10006 tombstones purge the
+        // oldest 6 (revs 2..=7), floor 7, head unmoved by the purge.
+        let resp = store.write("s", vec![del("a")]).expect("real delete ok");
+        assert_eq!(resp["spaces"][0]["revision"], 10_008);
+        assert_eq!((dead_len(&store, "s"), floor_of(&store, "s")), (TOMBSTONE_LIMIT, 7));
+        assert_eq!(dead_rev(&store, "s", "seed5"), None, "rev 7 purged");
+        assert_eq!(dead_rev(&store, "s", "seed6"), Some(8), "rev 8 retained");
+
+        // Missing remove on a never-written space: head/floor 0,
+        // no tombstone, and a delta from 0 is empty (the key is
+        // not reported deleted).
+        let resp = store.write("fresh", vec![del("never")]).expect("fresh delete ok");
+        assert_eq!(resp["spaces"][0]["revision"], 0);
+        assert_eq!(store.head("fresh"), 0);
+        assert_eq!((dead_len(&store, "fresh"), floor_of(&store, "fresh")), (0, 0));
+        let page = store.sync_page("fresh", Some(&format!("{epoch}.0")), 10).expect("sync ok");
+        assert_eq!(page.kind, PageKind::Delta);
+        assert!(page.changes.is_empty(), "missing key never appears as deleted");
+    }
+
+    #[test]
+    fn tombstone_check_first_delete_then_every_64th_tombstone_creating_delete() {
+        // Mirrors upstream `space-store.test.ts` cadence leg at
+        // store level: seeded raw tombstones past the limit, then
+        // only public writes drive the checks.
+        let store = SpaceStore::new();
+        seed_dead(&store, "app", &seeded_dead(10_005, 1, "t"), 10_005);
+        let counts = |store: &SpaceStore| (dead_len(store, "app"), floor_of(store, "app"));
+
+        // Sets and a missing delete run no check.
+        let sets: Vec<(String, Option<String>)> = (0..PURGE_INTERVAL + 2).map(|i| set(&format!("k{i}"), &i.to_string())).collect();
+        store.write("app", sets).expect("seed sets ok");
+        store.write("app", vec![del("missing")]).expect("missing delete ok");
+        assert_eq!(counts(&store), (TOMBSTONE_LIMIT + 5, 0));
+
+        // First tombstone-creating delete of this process checks:
+        // 10006 tombstones purge to the limit, floor = 6th rev.
+        store.write("app", vec![del("k0")]).expect("first delete ok");
+        assert_eq!(counts(&store), (TOMBSTONE_LIMIT, 6));
+
+        // 63 further tombstone-creating deletes do not check; the
+        // duplicate delete, the missing delete and the set in each
+        // batch create no tombstone and do not count.
+        for i in 0..PURGE_INTERVAL - 1 {
+            let key = format!("k{}", i + 1);
+            store
+                .write("app", vec![del(&key), del(&key), del("missing"), set("written", &i.to_string())])
+                .expect("cadence batch ok");
+        }
+        assert_eq!(counts(&store), (TOMBSTONE_LIMIT + PURGE_INTERVAL - 1, 6));
+
+        // The 64th since the check checks again.
+        store
+            .write("app", vec![del(&format!("k{PURGE_INTERVAL}"))])
+            .expect("64th delete ok");
+        assert_eq!(counts(&store), (TOMBSTONE_LIMIT, 6 + PURGE_INTERVAL as u64));
+
+        // One write creating PURGE_INTERVAL tombstones counts each
+        // of them and checks once after the batch commits.
+        let mut batch: Vec<(String, Option<String>)> = (0..PURGE_INTERVAL).map(|i| set(&format!("n{i}"), "1")).collect();
+        batch.extend((0..PURGE_INTERVAL).map(|i| del(&format!("n{i}"))));
+        store.write("app", batch).expect("interval batch ok");
+        assert_eq!(counts(&store), (TOMBSTONE_LIMIT, 6 + 2 * PURGE_INTERVAL as u64));
+    }
+
+    #[test]
+    fn cursor_below_floor_snapshots_at_and_above_floor_deltas() {
+        // Exact upstream staging outcome (`space-store.test.ts`
+        // floor leg): a,b,c,d at revs 1..4, `SpaceRows.remove`
+        // a,b,c (revs 5,6,7), `purge(db, space, 2)` keeps the
+        // newest two tombstones and floors at 5. Rust's purge has
+        // no limit argument, so the post-purge state is seeded
+        // directly; `purge_tombstones` derivation itself is pinned
+        // by the tests above.
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        {
+            let mut inner = store.lock_inner();
+            let st = inner.spaces.entry("app".to_string()).or_insert_with(|| SpaceState {
+                head: 7,
+                live: [("d".to_string(), ("d".to_string(), 4))].into_iter().collect(),
+                dead: [("b".to_string(), 6), ("c".to_string(), 7)].into_iter().collect(),
+                order: ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect(),
+                floor: 5,
+                deletes_since_check: None,
+            });
+            assert_eq!(st.floor, 5);
+        }
+
+        // Below the floor (4): a snapshot — a delta could no
+        // longer report that `a` was deleted at 5.
+        let below = store.sync("app", Some(format!("{epoch}.4")), 10).expect("sync ok");
+        assert_eq!(below["type"], "snapshot");
+        assert_eq!(below["revision"], 7);
+        assert_eq!(below["cursor"], format!("{epoch}.7"));
+        assert_eq!(below["entries"], json!([{"key": "d", "value": "d"}]));
+        assert!(below.get("deleted").is_none(), "snapshots carry no deleted");
+
+        // At the floor (5): a delta naming only retained tombstones.
+        let at = store.sync_page("app", Some(&format!("{epoch}.5")), 10).expect("sync ok");
+        assert_eq!(at.kind, PageKind::Delta);
+        assert_eq!(at.revision, 7);
+        assert_eq!(page_deleted_keys(&at), ["b", "c"]);
+        assert!(page_entry_keys(&at).is_empty());
+
+        // Above the floor (6) and at the head (7).
+        let above = store.sync_page("app", Some(&format!("{epoch}.6")), 10).expect("sync ok");
+        assert_eq!(above.kind, PageKind::Delta);
+        assert_eq!(page_deleted_keys(&above), ["c"]);
+        let head_page = store.sync_page("app", Some(&format!("{epoch}.7")), 10).expect("sync ok");
+        assert_eq!(head_page.kind, PageKind::Delta);
+        assert!(head_page.changes.is_empty());
+        assert_eq!(head_page.revision, 7);
+
+        // Paging a delta that starts at the floor crosses no
+        // snapshot boundary: limit-1 pages stay deltas and name
+        // exactly the retained tombstones in revision order.
+        let pages = sync_all_typed(&store, "app", Some(format!("{epoch}.5")), 1);
+        assert_eq!(pages.len(), 2);
+        assert!(pages.iter().all(|p| p.kind == PageKind::Delta));
+        assert_eq!(page_deleted_keys(&pages[0]), ["b"]);
+        assert_eq!(pages[0].revision, 6);
+        assert_eq!(pages[0].next.as_deref(), Some(format!("{epoch}.6").as_str()));
+        assert_eq!(page_deleted_keys(&pages[1]), ["c"]);
+        assert_eq!(pages[1].revision, 7);
+        assert!(pages[1].next.is_none());
+    }
+
+    #[test]
+    fn subscribe_below_floor_resyncs_at_floor_replays_retained() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        {
+            let mut inner = store.lock_inner();
+            inner.spaces.insert(
+                "app".to_string(),
+                SpaceState {
+                    head: 7,
+                    live: [("d".to_string(), ("d".to_string(), 4))].into_iter().collect(),
+                    dead: [("b".to_string(), 6), ("c".to_string(), 7)].into_iter().collect(),
+                    order: ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect(),
+                    floor: 5,
+                    deletes_since_check: None,
+                },
+            );
+        }
+
+        // Below the floor: one resync, then live changes still flow.
+        let (stream_id, mut rx) = store.attach();
+        store
+            .subscribe(
+                &stream_id,
+                &[SubscribeRequest {
+                    space: "app".into(),
+                    cursor: format!("{epoch}.4"),
+                }],
+            )
+            .expect("subscribe ok");
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["type"], "experimental.space.resync");
+        assert_eq!(frames[0]["data"], json!({"space": "app"}));
+        store.write("app", vec![set("e", "5")]).expect("live write ok");
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["type"], "experimental.space.updated");
+        assert_eq!(frames[0]["data"], json!({"space": "app", "key": "e", "value": "5", "revision": 8}));
+
+        // At the floor: catch-up replays the retained tombstones
+        // (as deleted frames) plus the live row written since —
+        // no resync.
+        let (stream_id, mut rx) = store.attach();
+        store
+            .subscribe(
+                &stream_id,
+                &[SubscribeRequest {
+                    space: "app".into(),
+                    cursor: format!("{epoch}.5"),
+                }],
+            )
+            .expect("subscribe ok");
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["type"], "experimental.space.deleted");
+        assert_eq!(frames[0]["data"], json!({"space": "app", "key": "b", "revision": 6}));
+        assert_eq!(frames[1]["data"], json!({"space": "app", "key": "c", "revision": 7}));
+        assert_eq!(frames[2]["data"], json!({"space": "app", "key": "e", "value": "5", "revision": 8}));
+    }
+
+    #[test]
+    fn delta_page_purged_meanwhile_following_next_snapshots() {
+        // Mirrors upstream "a delta page whose deletions were
+        // purged meanwhile comes back as a snapshot" at store
+        // level. The trigger there is raw `SpaceRows.remove(k2)`
+        // + `purge(db, app, 2)` between pages; Rust has no
+        // parameterised purge, so that post-purge state (k0 gone,
+        // floor 511) is seeded directly and the floor-crossing
+        // fallthrough in `build_page` is what is pinned here.
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        let ks: Vec<(String, Option<String>)> = (0..10).map(|i| set(&format!("k{i}"), &i.to_string())).collect();
+        store.write("app", ks).expect("seed k ok");
+        let us: Vec<(String, Option<String>)> = (0..500).map(|i| set(&format!("u{i}"), &i.to_string())).collect();
+        store.write("app", us).expect("seed u ok");
+        store.write("app", vec![del("k0"), del("k1")]).expect("delete k0 k1 ok");
+        assert_eq!(store.head("app"), 512);
+
+        // First delta page from the client's cursor (rev 10).
+        let first = store.sync_page("app", Some(&format!("{epoch}.10")), 500).expect("sync ok");
+        assert_eq!(first.kind, PageKind::Delta);
+        assert_eq!(first.revision, 510);
+        assert_eq!(first.cursor, format!("{epoch}.510"));
+        assert_eq!(first.next.as_deref(), Some(format!("{epoch}.510").as_str()));
+        assert_eq!(first.changes.len(), 500);
+        assert_eq!(page_entry_keys(&first).first(), Some(&"u0"));
+        assert_eq!(page_entry_keys(&first).last(), Some(&"u499"));
+        assert!(page_deleted_keys(&first).is_empty());
+
+        // Between pages: k2 is removed (rev 513) and its purge
+        // drops k0's tombstone, raising the floor past the
+        // in-flight delta cursor.
+        store.write("app", vec![del("k2")]).expect("delete k2 ok");
+        {
+            let mut inner = store.lock_inner();
+            let st = inner.spaces.get_mut("app").expect("app space");
+            assert_eq!(st.dead.remove("k0"), Some(511));
+            st.floor = 511;
+        }
+        assert_eq!(floor_of(&store, "app"), 511);
+
+        // Following `next` (510, now below the floor) snapshots
+        // instead of continuing the delta: 500 then 7 entries,
+        // exactly upstream's page shapes.
+        let rest = sync_all_typed(&store, "app", first.next.clone(), 500);
+        assert_eq!(rest.len(), 2);
+        assert!(rest.iter().all(|p| p.kind == PageKind::Snapshot));
+        assert_eq!(rest[0].revision, 503);
+        assert_eq!(rest[0].changes.len(), 500);
+        let expected_first: Vec<String> = (3..10).map(|i| format!("k{i}")).chain((0..493).map(|i| format!("u{i}"))).collect();
+        assert_eq!(
+            page_entry_keys(&rest[0]),
+            expected_first.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(rest[1].revision, 513);
+        let expected_second: Vec<String> = (493..500).map(|i| format!("u{i}")).collect();
+        assert_eq!(
+            page_entry_keys(&rest[1]),
+            expected_second.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert!(rest[1].next.is_none());
+
+        // A follower holding the pre-purge state converges to
+        // current, dropping k0/k1/k2.
+        let mut held: BTreeMap<String, String> = (0..10).map(|i| (format!("k{i}"), i.to_string())).collect();
+        let mut snapshot = None;
+        apply_typed_page(&mut held, &mut snapshot, &first);
+        for page in &rest {
+            apply_typed_page(&mut held, &mut snapshot, page);
+        }
+        assert_eq!(held, current_state(&store, "app", 500));
+        assert!(!held.contains_key("k0") && !held.contains_key("k1") && !held.contains_key("k2"));
+        assert_eq!(held.len(), 507);
+    }
+
+    #[test]
+    fn rewrite_after_purge_continues_revisions_without_reuse() {
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        store.write("app", vec![set("a", "1"), set("b", "2")]).expect("seed ok");
+        store.write("app", vec![del("a"), del("b")]).expect("delete ok");
+        // 10000 filler tombstones (revs 5..=10004) push the space
+        // past the limit; the real purge then drops a@3 and b@4.
+        seed_dead(&store, "app", &seeded_dead(10_000, 5, "f"), 10_004);
+        {
+            let mut inner = store.lock_inner();
+            let st = inner.spaces.get_mut("app").expect("app space");
+            purge_tombstones(st);
+            assert_eq!(st.floor, 4);
+            assert_eq!(st.head, 10_004, "purge does not move the head");
+            assert!(!st.dead.contains_key("a") && !st.dead.contains_key("b"));
+        }
+        assert_eq!(dead_len(&store, "app"), TOMBSTONE_LIMIT);
+
+        // Rewriting a purged key continues at head+1 — purged
+        // revisions 3/4 are never reissued.
+        let resp = store.write("app", vec![set("a", "back")]).expect("rewrite ok");
+        assert_eq!(resp["spaces"][0]["revision"], 10_005);
+        let delta = store.sync_page("app", Some(&format!("{epoch}.10004")), 10).expect("sync ok");
+        assert_eq!(delta.kind, PageKind::Delta);
+        assert_eq!(
+            delta.changes,
+            vec![PageChange {
+                key: "a".into(),
+                value: Some("back".into()),
+                revision: 10_005,
+                deleted: false
+            }]
+        );
+        let snap = store.sync_page("app", None, 10).expect("sync ok");
+        assert_eq!(page_entry_keys(&snap), ["a"], "b stays purged-gone, a revived");
+
+        // Deleting the rewritten key is a fresh tombstone at the
+        // next revision, visible to a delta from before the rewrite.
+        let resp = store.write("app", vec![del("a")]).expect("re-delete ok");
+        assert_eq!(resp["spaces"][0]["revision"], 10_006);
+        let delta = store.sync_page("app", Some(&format!("{epoch}.10004")), 10).expect("sync ok");
+        assert_eq!(delta.kind, PageKind::Delta);
+        assert_eq!(page_deleted_keys(&delta), ["a"]);
+        assert_eq!(delta.revision, 10_006);
+
+        // And a below-floor cursor still snapshots post-purge state.
+        let below = store.sync_page("app", Some(&format!("{epoch}.3")), 10).expect("sync ok");
+        assert_eq!(below.kind, PageKind::Snapshot);
+        assert_eq!(below.revision, 10_006);
+        assert!(below.changes.is_empty());
+    }
+
+    #[test]
+    fn floor_survives_restart_and_first_delete_rechecks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("opencode-space-floor-restart-{}-{nanos}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let epoch = {
+            let store = SpaceStore::with_persist_path(Some(path.clone()));
+            store
+                .write("app", vec![set("a", "a"), set("b", "b"), set("c", "c"), set("d", "d")])
+                .expect("seed ok");
+            store.write("app", vec![del("a"), del("b"), del("c")]).expect("delete ok");
+            seed_dead(&store, "app", &seeded_dead(9_999, 8, "f"), 10_006);
+            {
+                let mut inner = store.lock_inner();
+                let st = inner.spaces.get_mut("app").expect("app space");
+                purge_tombstones(st);
+                assert_eq!(st.floor, 6, "only a@5,b@6 purged past the limit");
+            }
+            // A public write persists the floor (and head).
+            store.write("app", vec![set("e", "e")]).expect("persist write ok");
+            store.epoch()
+        };
+
+        // Restart: same epoch and floor — below snapshots, at
+        // the floor deltas (upstream "after a restart too").
+        let store = SpaceStore::with_persist_path(Some(path.clone()));
+        assert_eq!(store.epoch(), epoch);
+        assert_eq!(store.head("app"), 10_007);
+        assert_eq!(floor_of(&store, "app"), 6);
+        let below = store.sync_page("app", Some(&format!("{epoch}.5")), 10).expect("sync ok");
+        assert_eq!(below.kind, PageKind::Snapshot);
+        assert_eq!(page_entry_keys(&below), ["d", "e"]);
+        let at = store.sync_page("app", Some(&format!("{epoch}.6")), 10).expect("sync ok");
+        assert_eq!(at.kind, PageKind::Delta);
+
+        // A restarted store checks on its first tombstone-creating
+        // delete: deleting z makes 10001 tombstones, the oldest
+        // retained (c@7) is purged and the floor advances to 7.
+        store.write("app", vec![set("z", "z")]).expect("set z ok");
+        assert_eq!(floor_of(&store, "app"), 6, "sets do not check");
+        store.write("app", vec![del("z")]).expect("delete z ok");
+        assert_eq!(floor_of(&store, "app"), 7);
+        assert_eq!(dead_len(&store, "app"), TOMBSTONE_LIMIT);
+        let below = store.sync_page("app", Some(&format!("{epoch}.6")), 10).expect("sync ok");
+        assert_eq!(below.kind, PageKind::Snapshot, "old floor is now below the floor");
+        assert_eq!(page_entry_keys(&below), ["d", "e"]);
+        let at = store.sync_page("app", Some(&format!("{epoch}.7")), 10).expect("sync ok");
+        assert_eq!(at.kind, PageKind::Delta);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn subscribe_write_serialisations_deliver_each_change_once_in_order() {
+        // Upstream stages "committed before the subscribe read,
+        // delivered after it" with `hold()`/`Deferred`, pausing a
+        // listener between commit and delivery. Rust has no such
+        // gate: `write_batch` commits and delivers under the one
+        // store lock (never held across `.await`), and `subscribe`
+        // plans and delivers under the same lock, synchronously.
+        // The committed-but-undelivered state is therefore
+        // unreachable — a concurrent sync/subscribe blocks until
+        // commit+delivery are both done. What remains pinnable
+        // is the observable outcome for each lock serialisation:
+        // every change is delivered exactly once, in revision
+        // order. (The paused-stream overlapping-subscribe and
+        // mid-catch-up-unsubscribe legs have no Rust pause point
+        // at all; the sequential resubscribe outcome is pinned
+        // in the third block.)
+        let frame_data = |frames: &[Value]| frames.iter().map(|f| f["data"].clone()).collect::<Vec<_>>();
+
+        // Write-before-subscribe: the committed change arrives
+        // once as catch-up, the next change once live.
+        {
+            let store = SpaceStore::new();
+            let epoch = store.epoch();
+            store.write("app", vec![set("k", "1")]).expect("seed ok");
+            store.write("app", vec![set("k", "2")]).expect("write-before-subscribe ok");
+            let (stream_id, mut rx) = store.attach();
+            store
+                .subscribe(
+                    &stream_id,
+                    &[SubscribeRequest {
+                        space: "app".into(),
+                        cursor: format!("{epoch}.1"),
+                    }],
+                )
+                .expect("subscribe ok");
+            store.write("app", vec![set("k", "3")]).expect("live write ok");
+            assert_eq!(
+                frame_data(&drain(&mut rx)),
+                vec![
+                    json!({"space": "app", "key": "k", "value": "2", "revision": 2}),
+                    json!({"space": "app", "key": "k", "value": "3", "revision": 3}),
+                ]
+            );
+        }
+
+        // Subscribe-before-write: both changes arrive live, once
+        // each, in revision order.
+        {
+            let store = SpaceStore::new();
+            let epoch = store.epoch();
+            store.write("app", vec![set("k", "1")]).expect("seed ok");
+            let (stream_id, mut rx) = store.attach();
+            store
+                .subscribe(
+                    &stream_id,
+                    &[SubscribeRequest {
+                        space: "app".into(),
+                        cursor: format!("{epoch}.1"),
+                    }],
+                )
+                .expect("subscribe ok");
+            assert!(drain(&mut rx).is_empty());
+            store.write("app", vec![set("k", "2"), set("k", "3")]).expect("live writes ok");
+            assert_eq!(
+                frame_data(&drain(&mut rx)),
+                vec![
+                    json!({"space": "app", "key": "k", "value": "2", "revision": 2}),
+                    json!({"space": "app", "key": "k", "value": "3", "revision": 3}),
+                ]
+            );
+        }
+
+        // Resubscribing the same space replaces its covered
+        // revision: catch-up replays from the cursor once, then
+        // the next change arrives once — not once per subscription.
+        {
+            let store = SpaceStore::new();
+            let epoch = store.epoch();
+            let (stream_id, mut rx) = store.attach();
+            store
+                .subscribe(
+                    &stream_id,
+                    &[SubscribeRequest {
+                        space: "app".into(),
+                        cursor: format!("{epoch}.0"),
+                    }],
+                )
+                .expect("first subscribe ok");
+            store.write("app", vec![set("k", "1")]).expect("write ok");
+            store
+                .subscribe(
+                    &stream_id,
+                    &[SubscribeRequest {
+                        space: "app".into(),
+                        cursor: format!("{epoch}.0"),
+                    }],
+                )
+                .expect("resubscribe ok");
+            store.write("app", vec![set("k", "2")]).expect("next write ok");
+            assert_eq!(
+                frame_data(&drain(&mut rx)),
+                vec![
+                    json!({"space": "app", "key": "k", "value": "1", "revision": 1}),
+                    json!({"space": "app", "key": "k", "value": "1", "revision": 1}),
+                    json!({"space": "app", "key": "k", "value": "2", "revision": 2}),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_crossing_writes_deliver_once_in_revision_order() {
+        // The concurrent legs upstream forces with `hold()` +
+        // Fibers ("writes sharing spaces take their locks in one
+        // order" and "concurrent writes reach a subscribed stream
+        // in revision order"): Rust takes the single store lock
+        // once per `write_batch`, so crossing space orders cannot
+        // deadlock and delivery (under the same lock) is in
+        // revision order. Exact per-write heads are scheduling-
+        // dependent without a gate, so this pins the scheduling-
+        // independent invariants: completion, dense per-space
+        // revisions, and stream frames exactly once in order.
+        let store = SpaceStore::new();
+        let epoch = store.epoch();
+        let (stream_id, mut rx) = store.attach();
+        store
+            .subscribe(
+                &stream_id,
+                &[
+                    SubscribeRequest {
+                        space: "app".into(),
+                        cursor: format!("{epoch}.0"),
+                    },
+                    SubscribeRequest {
+                        space: "other".into(),
+                        cursor: format!("{epoch}.0"),
+                    },
+                ],
+            )
+            .expect("subscribe ok");
+        assert!(drain(&mut rx).is_empty());
+
+        const WRITES_PER_THREAD: u64 = 25;
+        std::thread::scope(|scope| {
+            for tid in 0..2u64 {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 0..WRITES_PER_THREAD {
+                        let key = format!("t{tid}k{i}");
+                        let value = format!("v-{key}");
+                        let changes = if tid == 0 {
+                            vec![
+                                WriteChange::new("app", key.clone(), Some(value.clone())),
+                                WriteChange::new("other", key.clone(), Some(value)),
+                            ]
+                        } else {
+                            vec![
+                                WriteChange::new("other", key.clone(), Some(value.clone())),
+                                WriteChange::new("app", key.clone(), Some(value)),
+                            ]
+                        };
+                        store.write_batch(&changes).expect("crossing write ok");
+                    }
+                });
+            }
+        });
+
+        assert_eq!(store.head("app"), 2 * WRITES_PER_THREAD);
+        assert_eq!(store.head("other"), 2 * WRITES_PER_THREAD);
+
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len() as u64, 4 * WRITES_PER_THREAD, "each change delivered once");
+        for space in ["app", "other"] {
+            let revisions: Vec<u64> = frames
+                .iter()
+                .filter(|f| f["data"]["space"] == space)
+                .map(|f| f["data"]["revision"].as_u64().expect("revision"))
+                .collect();
+            assert_eq!(
+                revisions,
+                (1..=2 * WRITES_PER_THREAD).collect::<Vec<_>>(),
+                "{space} frames in revision order"
+            );
+            let snap = store.sync_page(space, None, 500).expect("sync ok");
+            assert_eq!(snap.kind, PageKind::Snapshot);
+            assert_eq!(snap.changes.len() as u64, 2 * WRITES_PER_THREAD);
+            let mut revs: Vec<u64> = snap.changes.iter().map(|c| c.revision).collect();
+            revs.sort_unstable();
+            assert_eq!(revs, (1..=2 * WRITES_PER_THREAD).collect::<Vec<_>>(), "{space} revisions dense");
+            for c in &snap.changes {
+                assert_eq!(c.value.as_deref(), Some(format!("v-{}", c.key).as_str()));
+            }
+        }
+    }
 }
 
 impl SpaceStore {
