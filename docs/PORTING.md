@@ -211,10 +211,10 @@ stores (see Limitations).
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **277/277 active pass, 0 fail, 11 pending** | `tests/official_*.rs`; **277 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 11 `#[ignore]` anchors; CI pass-rate block recomputes next run |
+| Rust ported official suites | **287/287 active pass, 0 fail, 11 pending** | `tests/official_*.rs`; **287 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 11 `#[ignore]` anchors; CI pass-rate block recomputes next run |
 | Upstream A | **44/44 pass, 0 fail** | re-verified result JSON for 19 files (`automation`, `config`, `heap-dump`, `session-*`, …) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
-| Upstream C-partial | **24/24 pass, 0 fail** | 10 files: `artifact` 1, `codemode-api` 1, `job` 1, `provider` 1, `remote-access` 3, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 24 cases, not 24 C files |
+| Upstream C-partial | **26/26 pass, 0 fail** | 11 files: `artifact` 1, `codemode-api` 1, `job` 1, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 — 26 cases, not 26 C files |
 | Live provider smokes | **PASS** | Go: `opencode-go/deepseek-v4.1-flash` → `smoke-ok` persisted (the first candidate `glm-5.2` was rejected as not included in the account's Go plan). OpenRouter: `openrouter/meta/muse-ember-1.1:free` → `smoke-ok` persisted. Both manual and key-gated. |
 | Release bench, startup/latency | **~57 ms** spawn→first `/api/info` (57.3 ms, round-19) | 2026-12-13, `docs/PERF.md` Round 19-6, release binary 10,026,488 B; `/api/model` 0.77 ms avg, `/api/info` 0.56 ms avg (n=100); startup predates the streaming parse and may change slightly — not re-benched, no new figure claimed |
 | Release steady idle RSS, post-catalog-refresh | **32.7 MiB (32,732 KiB)** release; **44.4 MiB (44,388 KiB)** debug | 2026-12-13, `docs/PERF.md` Round 19 catalog memory fix: streaming parse, 415 models, flat over 24 s; supersedes pre-fix ~108–109 MiB (historical) |
@@ -236,8 +236,8 @@ What these numbers do **not** mean:
   post-refresh pre-fix (`docs/PERF.md`, Round 19-6). Quote the pre-refresh
   figures only as startup-phase figures, never as steady idle RSS; the
   loaded TS server is not a like-for-like baseline either.
-- **C 24/24 is a runner ledger, not the strict C tally.** It is 24 passing
-  cases across 9 files; several are shim-assisted (createRoutes forwarder,
+- **C 26/26 is a runner ledger, not the strict C tally.** It is 26 passing
+  cases across 11 files; several are shim-assisted (createRoutes forwarder,
   Job/voice/artifact service intercepts). `remote-access` is 2 Rust-served
   HTTP tests plus one upstream `ServerProcess.start` policy leg, because the
   C runner leaves `RUST_SHIM_PROCESS` unset. The strict C classification remains
@@ -288,7 +288,7 @@ What these numbers do **not** mean:
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 277-test figure is hermetic and excludes these.
+   `docs/r17-video.md`). The 287-test figure is hermetic and excludes these.
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
    cache, `ps` instantaneous RSS; no peak/leak measurement. Current
    post-refresh steady idle is 32.7 MiB release / 44.4 MiB debug (streaming
@@ -311,9 +311,9 @@ What these numbers do **not** mean:
   `.route` registrations, 231 method bindings, 18 extra routes).
 - Pending count re-checked at HEAD with the anchored attribute grep:
   14 = 7 events + 4 experimental + 3 mcp. The three round-19 auth regressions
-  are active, so the ported suite is 277 active / 0 fail.
+  are active, so the ported suite is 287 active / 0 fail.
 - A/B/C sums from the cached result JSONs: A 44/44 across 19 files, B 42/42
-  across 13 files, C 24/24 across 10 files. Harness provenance and limits as in
+  across 13 files, C 26/26 across 11 files. Harness provenance and limits as in
   `docs/UPSTREAM-TESTS.md` "Round 19 re-verification".
 - Live smoke lines re-read from the recorded smoke outputs (Go:
   `deepseek-v4.1-flash` → `smoke-ok`; OpenRouter:

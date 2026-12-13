@@ -98,6 +98,7 @@ FILES=(
 	job
 	provider
 	remote-access
+	rpc-handler-errors
 	session-shell
 	vcs
 	video-generate

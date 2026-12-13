@@ -2877,6 +2877,42 @@ fn voice_grok_session_websocket_via_fake_xai() {
     assert_contains(&captured[0], "\"expires_after\":{\"seconds\":60}", "fake xAI mint body");
 }
 
+/// Round 23 stored-credential fallback: same fake-xAI mint as
+/// `voice_grok_session_websocket_via_fake_xai`, but with NO
+/// `XAI_API_KEY` in the server env (stripped by `start_server_inner`,
+/// not overridden). The key comes from a credential seeded via
+/// `POST /api/credential` for integration `xai` with a `key`-type
+/// value — upstream resolves exactly this connection
+/// (`packages/core/src/voice.ts:67-73,133-143,179-182`). The stored
+/// key must reach the fake only as the Bearer header, never in the
+/// voice response body.
+#[test]
+fn voice_grok_session_websocket_via_stored_xai_credential() {
+    let reply = r#"{"value":"ek_test","expires_at":1760000000}"#;
+    let mut mock = spawn_fake_http_server("POST /realtime/client_secrets", "application/json", reply.as_bytes().to_vec(), 1);
+    let server = start_server_with_env(&[("XAI_BASE_URL", mock.base_url.as_str())]);
+    mock.start();
+    let seeded = post_json(
+        server.port,
+        "/api/credential",
+        r#"{"integrationID":"xai","value":{"type":"key","key":"stored-xai-key"}}"#,
+    );
+    assert_eq!(seeded.status, 200, "seed xai credential body: {}", seeded.body);
+    let ws = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"grok-voice-3.0","transport":{"type":"websocket"}}"#,
+    );
+    assert_eq!(ws.status, 200, "voice websocket body: {}", ws.body);
+    assert_contains(&ws.body, "\"type\":\"websocket\"", "websocket transport type");
+    assert_contains(&ws.body, "\"token\":\"ek_test\"", "websocket token");
+    assert!(!ws.body.contains("stored-xai-key"), "stored key leaked in body: {}", ws.body);
+    let captured = mock.requests();
+    assert_eq!(captured.len(), 1, "fake xAI requests: {captured:?}");
+    assert!(captured[0].starts_with("POST /realtime/client_secrets"), "request: {}", captured[0]);
+    assert_contains(&captured[0], "Bearer stored-xai-key", "fake xAI bearer");
+}
+
 /// ACTIVE Round 22 (flipped leg (d) from the former ignored
 /// `voice_session_live_entitlement_legs_ignored` remainder). Upstream
 /// `voice.test.ts` error mapping (`handlers/voice.ts:37-42`:
