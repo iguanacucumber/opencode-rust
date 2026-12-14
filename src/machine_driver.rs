@@ -29,8 +29,42 @@
 //! race, `:698-707`): while that link lives there is no timeout, and
 //! a same-instance hello listing the process settles `started`
 //! first, pre-empting the grace.
+//!
+//! Drain (round44 S4, `driver.ts:427-526`, audit §G3/G4): pending
+//! RPCs are per-link. A same-instance replacement moves a
+//! pending-bearing previous link into the draining set for
+//! [`DRAIN_GRACE`] (5 s): its waiters keep waiting, RPC replies
+//! arriving on the draining socket *or* on the new current socket
+//! still settle them (`deliverPending`, `:530-537`), and process
+//! replies require the active socket even during drain (`:554-560`).
+//! A zero-pending previous link is lost at once (`:436`); a
+//! new-instance replacement loses the previous link and every
+//! draining link immediately (`:432-435`), failing their pending
+//! `Unknown`. Expiry fails the draining link's pending `Unknown`
+//! (`lose`, `:352-362` via the `:507-518` stop race). The transport
+//! half (holding the superseded WebSocket open during drain instead
+//! of the bare-1008-immediately close) lives in `tunnel_ws`'s claim
+//! path; early close the moment draining pending empties stays
+//! deferred there (the socket closes at grace expiry instead).
+//!
+//! Peer (round44 P1, `docs/r44-peer.md` §6, `driver.ts:942-961`):
+//! [`MachineDriver::peer_call`] rides the same shared-`req` pending
+//! core with no timeout (link loss ⇒ [`PeerError::Unknown`]),
+//! `peer` replies settle by `req` like other RPCs, and unsolicited
+//! `peer-closed{link}` deletes from the links set. On `ok`,
+//! `peer-accept`/`peer-connect` add their link and `peer-close`
+//! deletes it; the set is seeded from `hello.links` at registration
+//! ([`MachineDriver::seed_links`]) and cleared when the current
+//! link is lost (`lose`, `driver.ts:360`). Synthetic peer-close
+//! replays of ended links on reconnect (`driver.ts:491-503`,
+//! Machines-level `endedLinks`) are P2 and deliberately NOT
+//! implemented here: no producer records ended links yet.
+//! Deviation (doc §6): a reply of the wrong `type` for a peer waiter
+//! fails [`PeerError::PeerFailed`] `"unexpected reply"` instead of
+//! upstream's keep-waiting matcher — the raw-`Value` core cannot
+//! keep waiting (same class as the malformed-spawn rx deviation).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -39,9 +73,11 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::machine_wire::{
-    DirEntry, FailRequest, FileCall, FileInfo, FileType, FsError, ListedProcess, MAX_MESSAGE, OutStream, ProcessMsg, ReadResult, Signal,
-    SpawnSpec, attach_request, kill_request, parse_fs_reply, parse_process_reply, release_request, start_request, stdin_request,
+    DirEntry, FailRequest, FileCall, FileInfo, FileType, FsError, ListedProcess, MAX_MESSAGE, OutStream, PeerCall, PeerReply, ProcessMsg,
+    ReadResult, Signal, SpawnSpec, attach_request, kill_request, parse_fs_reply, parse_peer_closed, parse_peer_reply, parse_process_reply,
+    peer_request, release_request, start_request, stdin_request,
 };
+pub use crate::machine_wire::{SpawnOptions, StdinMode};
 
 /// Lock a std mutex, recovering the inner value from poison (the
 /// driver must not die because one waiter panicked).
@@ -54,6 +90,12 @@ fn mlock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// the 15 s clock starts at link loss, never at spawn — no timeout
 /// fires while that link lives and `started` never comes.
 pub const START_GRACE: Duration = Duration::from_secs(15);
+
+/// How long a replaced same-instance link drains for in-flight RPC
+/// replies (`DRAIN_GRACE`, `driver.ts:28-29`; stop race `:507-518`:
+/// `race(drained, sleep 5s)` then `lose`). Chosen only when the
+/// previous link still has pending waiters (`:436`).
+pub const DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 /// Why a driver RPC call could not settle: never sent (offline),
 /// the link died mid-call (`Unknown` upstream), or the deadline
@@ -224,6 +266,31 @@ impl std::fmt::Display for StdinError {
 
 impl std::error::Error for StdinError {}
 
+/// Why a peer call could not settle (`PeerFailed|NotSent|Unknown`,
+/// `driver.ts:102-110,227-230`): `PeerFailed{reason}` carries the
+/// worker's reply `message` verbatim (or `"unexpected reply"` for a
+/// wrong-typed answer, see the module deviation note); `NotSent` =
+/// never sent (offline, retry-safe); `Unknown` = sent, link lost
+/// mid-call (the worker-side operation may still complete).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerError {
+    PeerFailed { reason: String },
+    NotSent,
+    Unknown,
+}
+
+impl std::fmt::Display for PeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PeerFailed { reason } => write!(f, "{reason}"),
+            Self::NotSent => write!(f, "machine is offline, peer call not sent"),
+            Self::Unknown => write!(f, "lost connection to machine; the peer call's outcome is unknown"),
+        }
+    }
+}
+
+impl std::error::Error for PeerError {}
+
 /// Buffered output for one process: the merged stream plus each half,
 /// appended in `offset` order after dedup (`driver.ts:589-600`).
 #[derive(Debug, Default)]
@@ -258,8 +325,21 @@ pub struct ProcessState {
     /// makes the second write wait for the first reply (see
     /// `ProcessHandle::write_stdin`).
     stdin_gate: tokio::sync::Mutex<()>,
-    /// The single in-flight stdin waiter `(req, sender)`, if any.
-    stdin_pending: Mutex<Option<(u64, oneshot::Sender<Result<(), StdinError>>)>>,
+    /// The single in-flight stdin waiter `(req, socket_id, sender)`,
+    /// if any: tagged with the link it was sent on so drain/lose of
+    /// that link (and only that link) fails it `Unknown`.
+    stdin_pending: Mutex<Option<(u64, u64, oneshot::Sender<Result<(), StdinError>>)>>,
+    /// Upstream `endOnDone` (`driver.ts:790,798-799`): `false`
+    /// suppresses the EOF `write(null)` entirely.
+    end_on_done: bool,
+    /// Spawn-time kill signal (`driver.ts:715`): the fallback for
+    /// later kills (`:648-656`) and the stdin-loss stop (`:802-804`).
+    kill_signal: Signal,
+    /// Spawn-time `forceKillAfter` (scope-release escalation only,
+    /// `driver.ts:687`). Stored deferred: no scope-release path
+    /// exists in this driver yet, so explicit `kill()` never
+    /// escalates on it (audit §E3).
+    force_kill_after: Option<Duration>,
     /// Repeated on every new link until exit settles (`driver.ts:634-647`).
     kill_requested: Mutex<Option<Signal>>,
     /// `Some(true)` = merged view chosen, `Some(false)` = separate.
@@ -271,23 +351,26 @@ pub struct ProcessState {
 }
 
 impl ProcessState {
-    fn new(id: String, spec: &SpawnSpec) -> Self {
+    fn new(id: String, options: &SpawnOptions) -> Self {
         let (started, _) = watch::channel(None);
         let (exit, _) = watch::channel(None);
         Self {
             id,
-            argv: spec.argv.clone(),
-            cwd: spec.cwd.clone(),
-            env: spec.env.clone(),
-            stdin_enabled: spec.stdin,
-            output_file: spec.output_file.clone(),
-            has_queues: spec.output_file.is_none(),
+            argv: options.argv.clone(),
+            cwd: options.cwd.clone(),
+            env: options.env.clone(),
+            stdin_enabled: options.stdin.piped(),
+            output_file: options.output_file.clone(),
+            has_queues: options.output_file.is_none(),
             delivered: AtomicU64::new(0),
             buffers: Mutex::new(OutputBuffers::default()),
             started,
             exit,
             stdin_gate: tokio::sync::Mutex::new(()),
             stdin_pending: Mutex::new(None),
+            end_on_done: options.stdin.end_on_done(),
+            kill_signal: options.kill_signal,
+            force_kill_after: options.force_kill_after,
             kill_requested: Mutex::new(None),
             view_chosen: Mutex::new(None),
             dead: AtomicBool::new(false),
@@ -333,25 +416,73 @@ impl ProcessState {
 }
 
 /// The live link a driver calls over: the socket's outbound app
-/// channel (registered at hello-accept) plus the socket id so a
-/// superseded socket's exit cannot fail calls sent on its successor.
+/// channel (registered at hello-accept) plus the socket id and the
+/// hello `instance` (the same-instance drain / new-instance lose
+/// decision, `driver.ts:431-436`) so a superseded socket's exit
+/// cannot fail calls sent on its successor.
 struct DriverConn {
     socket_id: u64,
+    /// Recorded hello instance (the live comparison reads
+    /// `last_instance`, which persists across link loss).
+    #[allow(dead_code)]
+    instance: String,
     out_tx: mpsc::UnboundedSender<Vec<u8>>,
 }
 
+/// One in-flight RPC waiter, tagged with the link it was sent on
+/// (upstream `Pending`, `driver.ts:246-250`): drain keeps a link's
+/// entries alive, lose/new-instance/expiry fails exactly its own.
+struct PendingEntry {
+    socket_id: u64,
+    tx: oneshot::Sender<Value>,
+}
+
+/// A superseded same-instance link still draining for in-flight
+/// RPC replies (`drainLink`, `driver.ts:364-369`): removed when its
+/// pending empties is upstream's early exit (`:449-452`); here the
+/// entry expires at `expires_at` (`:507-518` stop race).
+struct DrainingLink {
+    expires_at: Instant,
+}
+
+/// What one [`MachineDriver::attach`] decided, for the wiring layer
+/// (`tunnel_ws` claim): whether the new hello's instance restarted
+/// the worker (reconcile via `on_connected_restarted`), and whether
+/// the previous link entered the drain set (its socket must stay
+/// open — bare-1008 close deferred to `expires_at` — instead of
+/// closing at once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnRegistration {
+    pub restarted: bool,
+    pub newly_draining: Option<(u64, Instant)>,
+}
+
 /// Per-machine driver state. `next_req` starts at 0 so the first
-/// `req` is 1 (`driver.ts:336`), shared by fs and update (and, later,
-/// stdin/peer/replays).
+/// `req` is 1 (`driver.ts:336`), shared by fs, stdin, update and
+/// peer/replays; the counter is per-driver while pending waiters
+/// are per-link (audit §G4).
 pub struct MachineDriver {
     machine: String,
     next_req: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    pending: Mutex<HashMap<u64, PendingEntry>>,
     conn: Mutex<Option<DriverConn>>,
+    /// Instance of the newest hello ever attached (`reported`,
+    /// `driver.ts:431`); persists across link loss.
+    last_instance: Mutex<Option<String>>,
+    /// Superseded same-instance links draining for RPC replies.
+    draining: Mutex<HashMap<u64, DrainingLink>>,
     /// Spawned processes by home-minted id; survives link loss.
     processes: Mutex<HashMap<String, Arc<ProcessState>>>,
     /// Worker capabilities from the newest hello (`"output-file"` gates spawnToFile).
     capabilities: Mutex<Vec<String>>,
+    /// Peer links currently up on the active connection
+    /// (`Link.links`, `driver.ts:266`): seeded from `hello.links` at
+    /// registration, added on accept/connect `ok`, deleted on
+    /// close `ok` and on unsolicited `peer-closed`, cleared on loss
+    /// of the current link. (Upstream also counts this set toward
+    /// `busy` hibernation safety, `driver.ts:325-332`; no Rust
+    /// consumer of `busy` exists yet — P1 non-goal.)
+    links: Mutex<HashSet<String>>,
     /// Bumped on every attach/lose so `spawn_with_grace` waiters
     /// recompute their deadline without polling a settled `started`.
     conn_gen: watch::Sender<u64>,
@@ -365,6 +496,7 @@ impl std::fmt::Debug for MachineDriver {
             .field("pending", &self.pending.lock().map_or(0, |pending| pending.len()))
             .field("connected", &self.conn.lock().map_or(false, |conn| conn.is_some()))
             .field("processes", &self.processes.lock().map_or(0, |processes| processes.len()))
+            .field("links", &self.links.lock().map_or(0, |links| links.len()))
             .finish()
     }
 }
@@ -377,8 +509,11 @@ impl MachineDriver {
             next_req: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
             conn: Mutex::new(None),
+            last_instance: Mutex::new(None),
+            draining: Mutex::new(HashMap::new()),
             processes: Mutex::new(HashMap::new()),
             capabilities: Mutex::new(Vec::new()),
+            links: Mutex::new(HashSet::new()),
             conn_gen,
         }
     }
@@ -414,49 +549,175 @@ impl MachineDriver {
     }
 
     /// Bind the live link at hello-accept, replacing any previous
-    /// one (a newer connection supersedes the old, `driver.ts:427`;
-    /// the first leg has no same-instance drain — S4 adds it).
-    /// Pending waiters and the req counter carry over: the worker
-    /// may still answer an in-flight req on the new socket. The
-    /// wiring layer follows with [`Self::on_connected`] to reconcile
-    /// processes against the new hello's listing.
-    fn attach(&self, socket_id: u64, out_tx: mpsc::UnboundedSender<Vec<u8>>) {
-        *self.conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(DriverConn { socket_id, out_tx });
+    /// one (a newer connection supersedes the old, `driver.ts:427`).
+    /// The disposition of the previous link follows the instance
+    /// comparison (`restarted = hello.instance !== reported`,
+    /// `:431`): a new instance loses the previous link and every
+    /// draining link at once (`:432-435`); the same instance moves a
+    /// pending-bearing previous link into the draining set for
+    /// `drain_grace` (`:436`, `:507-518`) and loses a zero-pending
+    /// one at once. Losing fails exactly that link's pending RPC
+    /// waiters (senders drop → `Lost`/`Unknown`) and its pending
+    /// stdin waiters (`Unknown`, never replayed). The wiring layer
+    /// follows with [`Self::on_connected`] /
+    /// [`Self::on_connected_restarted`] per the returned
+    /// [`ConnRegistration`] to reconcile processes.
+    fn attach(&self, socket_id: u64, instance: &str, out_tx: mpsc::UnboundedSender<Vec<u8>>, drain_grace: Duration) -> ConnRegistration {
+        self.sweep_expired_draining();
+        let previous = { mlock(&self.conn).take() };
+        let restarted = match mlock(&self.last_instance).as_deref() {
+            None => true,
+            Some(reported) => reported != instance,
+        };
+        *mlock(&self.last_instance) = Some(instance.to_owned());
+        *mlock(&self.conn) = Some(DriverConn {
+            socket_id,
+            instance: instance.to_owned(),
+            out_tx,
+        });
+        let mut newly_draining = None;
+        let previous_id = previous.as_ref().map(|prev| prev.socket_id).filter(|id| *id != socket_id);
+        if let Some(previous_id) = previous_id {
+            if restarted {
+                self.fail_link_pending(previous_id);
+            } else if self.link_has_pending(previous_id) {
+                let expires_at = Instant::now() + drain_grace;
+                mlock(&self.draining).insert(previous_id, DrainingLink { expires_at });
+                newly_draining = Some((previous_id, expires_at));
+            } else {
+                // Zero-pending previous: immediate lose (`:436`); only
+                // a stdin waiter could still be tagged to it.
+                self.fail_link_pending(previous_id);
+            }
+        }
+        if restarted {
+            // New instance: every draining link is lost too (`:432-435`).
+            let drained_ids: Vec<u64> = mlock(&self.draining).keys().copied().collect();
+            for drained_id in drained_ids {
+                mlock(&self.draining).remove(&drained_id);
+                self.fail_link_pending(drained_id);
+            }
+        }
         self.conn_gen.send_modify(|g| *g += 1);
+        ConnRegistration { restarted, newly_draining }
+    }
+
+    /// Whether any RPC or stdin waiter is still tagged to `socket_id`.
+    fn link_has_pending(&self, socket_id: u64) -> bool {
+        if mlock(&self.pending).values().any(|entry| entry.socket_id == socket_id) {
+            return true;
+        }
+        self.process_snapshot()
+            .iter()
+            .any(|state| matches!(mlock(&state.stdin_pending).as_ref(), Some((_, tagged, _)) if *tagged == socket_id))
+    }
+
+    /// Fail every waiter tagged to `socket_id`: RPC senders drop
+    /// (callers read `Lost` → `Unknown` upstream) and stdin waiters
+    /// settle [`StdinError::Unknown`] (unacknowledged input is never
+    /// replayed, `driver.ts:774-775`). Other links' waiters survive.
+    fn fail_link_pending(&self, socket_id: u64) {
+        let senders: Vec<oneshot::Sender<Value>> = {
+            let mut pending = mlock(&self.pending);
+            let tags: Vec<u64> = pending
+                .iter()
+                .filter(|(_, entry)| entry.socket_id == socket_id)
+                .map(|(req, _)| *req)
+                .collect();
+            tags.iter().filter_map(|req| pending.remove(req)).map(|entry| entry.tx).collect()
+        };
+        drop(senders);
+        for state in self.process_snapshot() {
+            let mut slot = mlock(&state.stdin_pending);
+            if matches!(slot.as_ref(), Some((_, tagged, _)) if *tagged == socket_id) {
+                let (_, _, sender) = slot.take().expect("checked present");
+                drop(slot);
+                let _ = sender.send(Err(StdinError::Unknown));
+            }
+        }
+    }
+
+    /// Expire draining links past their grace (`:507-518` stop race
+    /// firing): remove each and fail its pending `Unknown`. Called
+    /// on attach and on every socket-aware delivery so an
+    /// after-expiry reply finds no waiter.
+    fn sweep_expired_draining(&self) {
+        let now = Instant::now();
+        let expired: Vec<u64> = mlock(&self.draining)
+            .iter()
+            .filter(|(_, link)| link.expires_at <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for socket_id in expired {
+            self.expire_draining(socket_id);
+        }
+    }
+
+    /// Force-expire one draining link: fail its pending `Unknown`
+    /// and forget it. The wiring timer calls this at grace expiry;
+    /// a no-op when the socket is not draining.
+    pub fn expire_draining(&self, socket_id: u64) {
+        if mlock(&self.draining).remove(&socket_id).is_some() {
+            self.fail_link_pending(socket_id);
+            self.conn_gen.send_modify(|g| *g += 1);
+        }
+    }
+
+    /// Whether `socket_id` is the current link.
+    fn is_current_socket(&self, socket_id: u64) -> bool {
+        matches!(mlock(&self.conn).as_ref(), Some(conn) if conn.socket_id == socket_id)
+    }
+
+    /// Whether `socket_id` is a live (unexpired) draining link.
+    fn is_draining_socket(&self, socket_id: u64) -> bool {
+        mlock(&self.draining).contains_key(&socket_id)
+    }
+
+    /// The current link's socket id (stdin tagging).
+    fn current_socket_id(&self) -> Option<u64> {
+        mlock(&self.conn).as_ref().map(|conn| conn.socket_id)
     }
 
     /// The link serving `socket_id` ended: when it is still the
-    ///current link, detach and fail every pending waiter `Lost`
-    /// (their senders drop; `driver.ts` `lose`, §1.6.4). A
-    /// superseded socket's exit must not touch its successor's
-    /// calls, so a stale `socket_id` is a no-op.
+    /// current link, detach and fail its pending waiters `Lost`
+    /// (their senders drop; `driver.ts` `lose`, `:352-362`); when it
+    /// is a draining link, fail only its pending and forget it.
+    /// A stale `socket_id` (already lost at attach) is a no-op, so a
+    /// superseded socket's exit cannot touch its successor's calls.
     ///
-    /// Spawn extension (S4): pending stdin waiters fail `Unknown`
-    /// (unacknowledged input is never replayed) and every tracked
-    /// process records the loss instant (anchoring the start grace),
-    /// but processes themselves survive: `started`/`exit` settle only
-    /// via the grace deadline in `spawn_with_grace` or via
+    /// Spawn extension: pending stdin waiters on the lost link fail
+    /// `Unknown` (unacknowledged input is never replayed) and —
+    /// current-link loss only — every tracked process records the
+    /// loss instant (anchoring the start grace); processes
+    /// themselves survive: `started`/`exit` settle only via the
+    /// grace deadline in `spawn_with_grace` or via
     /// [`Self::on_connected`] reconcile on the next link.
     fn lose(&self, socket_id: u64) {
         let is_current = {
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = mlock(&self.conn);
             let current = matches!(conn.as_ref(), Some(c) if c.socket_id == socket_id);
             if current {
                 *conn = None;
             }
             current
         };
+        let was_draining = mlock(&self.draining).remove(&socket_id).is_some();
         if is_current {
-            self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.fail_link_pending(socket_id);
+            // The links set is per-connection (`Link.links`): loss of
+            // the current link clears it (`lose`, `driver.ts:360`);
+            // the next hello re-seeds via `seed_links`. A draining
+            // link's loss leaves the active set alone.
+            mlock(&self.links).clear();
             let now = Instant::now();
             for state in self.process_snapshot() {
-                if state.link_lost_since.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-                    *state.link_lost_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
-                }
-                if let Some((_, sender)) = state.stdin_pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = sender.send(Err(StdinError::Unknown));
+                if mlock(&state.link_lost_since).is_none() {
+                    *mlock(&state.link_lost_since) = Some(now);
                 }
             }
+            self.conn_gen.send_modify(|g| *g += 1);
+        } else if was_draining {
+            self.fail_link_pending(socket_id);
             self.conn_gen.send_modify(|g| *g += 1);
         }
     }
@@ -499,6 +760,9 @@ impl MachineDriver {
     /// `deliverPending`, `driver.ts:530-558`): process messages to
     /// [`Self::deliver_process`], RPC replies to their pending waiter
     /// by embedded `req`; unmatched ids/reqs are silently dropped.
+    /// No socket context: the message is treated as arriving on the
+    /// current link (compat entry point; the wiring uses
+    /// [`Self::deliver_app_from`]).
     pub fn deliver_app(&self, app: &[u8]) -> bool {
         let Ok(value) = serde_json::from_slice::<Value>(app) else {
             return false;
@@ -506,23 +770,67 @@ impl MachineDriver {
         self.deliver_value(&value)
     }
 
-    /// [`Self::deliver_app`] over an already-parsed message. Process
-    /// types (`started`/`failed`/`output`/`stdin`/`exit`) route to
-    /// [`Self::deliver_process`]; everything else keeps the RPC-core
-    /// rule: an unmatched or duplicate `req` matches nothing and is
-    /// silently dropped.
+    /// [`Self::deliver_app`] with the delivering socket's id: the
+    /// wiring route for one reassembled message from a specific
+    /// link (active or draining).
+    pub fn deliver_app_from(&self, socket_id: u64, app: &[u8]) -> bool {
+        let Ok(value) = serde_json::from_slice::<Value>(app) else {
+            return false;
+        };
+        self.deliver_value_from(Some(socket_id), &value)
+    }
+
+    /// [`Self::deliver_app`] over an already-parsed message (treated
+    /// as arriving on the current link).
     pub fn deliver_value(&self, value: &Value) -> bool {
+        self.deliver_value_from(None, value)
+    }
+
+    /// Socket-aware delivery (`receive`, `driver.ts:554-560`):
+    /// process types (`started`/`failed`/`output`/`stdin`/`exit`)
+    /// require the *active* socket even on a draining link — a
+    /// reply from any other socket is ignored. RPC replies
+    /// (`fs`/`update`/`peer`) may settle pending waiters of the
+    /// current link or of a live draining link, including a reply on
+    /// the active socket settling a draining entry (`deliverPending`,
+    /// `:530-537`); a reply from a stale socket, or after the drain
+    /// expired (swept first), matches nothing. Unsolicited
+    /// `peer-closed` deletes its link from the active set
+    /// (`:561-565`) from the current or a draining socket; a
+    /// malformed `peer-closed`/`peer` shape drops silently (`false`
+    /// here, never echoed — tunnel suppression is by type).
+    /// `source: None` means the compat current-link route.
+    pub fn deliver_value_from(&self, source: Option<u64>, value: &Value) -> bool {
+        self.sweep_expired_draining();
         let msg_type = crate::machine_wire::message_type(value);
         if matches!(msg_type, Some("started" | "failed" | "output" | "stdin" | "exit")) {
+            if source.is_some_and(|socket_id| !self.is_current_socket(socket_id)) {
+                return false;
+            }
             return parse_process_reply(value).is_some_and(|msg| self.deliver_process(msg));
         }
-        if !matches!(msg_type, Some("fs" | "update")) {
+        if msg_type == Some("peer-closed") {
+            if let Some(socket_id) = source
+                && !self.is_current_socket(socket_id)
+                && !self.is_draining_socket(socket_id)
+            {
+                return false;
+            }
+            return parse_peer_closed(value).is_some_and(|closed| self.deliver_peer_closed(&closed.link));
+        }
+        if !matches!(msg_type, Some("fs" | "update" | "peer")) {
+            return false;
+        }
+        if let Some(socket_id) = source
+            && !self.is_current_socket(socket_id)
+            && !self.is_draining_socket(socket_id)
+        {
             return false;
         }
         let Some(req) = value.get("req").and_then(Value::as_u64) else {
             return false;
         };
-        let sender = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&req);
+        let sender = mlock(&self.pending).remove(&req).map(|entry| entry.tx);
         match sender {
             Some(sender) => {
                 let _ = sender.send(value.clone());
@@ -542,16 +850,19 @@ impl MachineDriver {
         build: impl FnOnce(u64) -> Vec<u8>,
         timeout: Option<Duration>,
     ) -> Result<Value, DriverCallError> {
-        let out_tx = {
+        let current = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.as_ref().map(|c| c.out_tx.clone())
+            conn.as_ref().map(|c| (c.socket_id, c.out_tx.clone()))
         };
-        let Some(out_tx) = out_tx else {
+        let Some((socket_id, out_tx)) = current else {
             return Err(DriverCallError::Offline);
         };
         let req = self.alloc_req();
         let (tx, rx) = oneshot::channel::<Value>();
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(req, tx);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req, PendingEntry { socket_id, tx });
         // Waiter-exit cleanup: any exit path that did not consume the
         // reply (send failure, timeout, future dropped) removes the
         // pending entry; after delivery the remove is a no-op.
@@ -673,6 +984,104 @@ impl MachineDriver {
         .await
     }
 
+    /// One peer call over the shared pending core, with no timeout
+    /// (`driver.ts:942-961`): offline ⇒ [`PeerError::NotSent`]
+    /// before sending (no `req` consumed); link loss mid-call ⇒
+    /// [`PeerError::Unknown`]; an `ok:false` reply ⇒
+    /// [`PeerError::PeerFailed`] with the worker's `message`
+    /// verbatim. On `ok: true` the reply is returned and the links
+    /// set is updated first (`peer-accept`/`peer-connect` insert,
+    /// `peer-close` deletes — recorded on this driver's current set
+    /// even when the reply arrived on a draining link,
+    /// `driver.ts:952-957`). A reply whose `type` is not `"peer"`
+    /// fails `PeerFailed{"unexpected reply"}` (module deviation
+    /// note), and port `0` on allow/forward fails `PeerFailed`
+    /// before anything is sent. Synthetic peer-close replays on
+    /// reconnect (`driver.ts:491-503`) are P2 — not sent here.
+    pub async fn peer_call(self: &Arc<Self>, call: PeerCall) -> Result<PeerReply, PeerError> {
+        if !call.is_valid() {
+            return Err(PeerError::PeerFailed {
+                reason: "invalid port: 0".to_owned(),
+            });
+        }
+        let link = call.link().map(ToOwned::to_owned);
+        let insert_on_ok = matches!(call, PeerCall::Accept { .. } | PeerCall::Connect { .. });
+        let remove_on_ok = matches!(call, PeerCall::Close { .. });
+        let reply = match self
+            .call_raw(|req| serde_json::to_vec(&peer_request(&call, req)).unwrap_or_default(), None)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(DriverCallError::Offline) => return Err(PeerError::NotSent),
+            // Lost mid-call: sent, maybe applied worker-side.
+            Err(DriverCallError::Lost | DriverCallError::Timeout) => return Err(PeerError::Unknown),
+        };
+        let Some(reply) = parse_peer_reply(&reply) else {
+            return Err(PeerError::PeerFailed {
+                reason: "unexpected reply".to_owned(),
+            });
+        };
+        if !reply.ok {
+            return Err(PeerError::PeerFailed {
+                reason: reply.message.clone().unwrap_or_default(),
+            });
+        }
+        if let Some(link) = &link {
+            let mut links = mlock(&self.links);
+            if insert_on_ok {
+                links.insert(link.clone());
+            } else if remove_on_ok {
+                links.remove(link);
+            }
+        }
+        Ok(reply)
+    }
+
+    /// Seed the links set from this connection's `hello.links`
+    /// (replacing any prior set, `driver.ts:453-456` minus P2's
+    /// ended-links exclusion — no ended set exists yet): the wiring
+    /// (`tunnel_ws` claim) passes the accepted hello's links right
+    /// after binding the connection. Synthetic peer-close replays
+    /// for links ended while the worker was away
+    /// (`driver.ts:488-503`) are P2, deferred with the Machines
+    /// `endedLinks` recording that would feed them.
+    pub fn seed_links(&self, links: Vec<String>) {
+        *mlock(&self.links) = links.into_iter().collect();
+    }
+
+    /// Alias for [`Self::seed_links`] under doc §6's name.
+    pub fn set_links_seed(&self, links: Vec<String>) {
+        self.seed_links(links);
+    }
+
+    /// The peer links currently up on the active connection
+    /// (`links()`, `driver.ts:1022`): the active set, or empty when
+    /// offline/just lost.
+    #[must_use]
+    pub fn links(&self) -> HashSet<String> {
+        mlock(&self.links).clone()
+    }
+
+    /// How many peer links are currently up (trivial count over
+    /// [`Self::links`]; no `busy`/hibernation consumer exists in
+    /// Rust yet, and `machine_list` overlays do not read it — P1
+    /// exposes the count, nothing consumes it).
+    #[must_use]
+    pub fn link_count(&self) -> usize {
+        mlock(&self.links).len()
+    }
+
+    /// Record an unsolicited `peer-closed{link}`: delete the link
+    /// from the active set (`driver.ts:561-565`). Always consumed
+    /// (`true`) — a close for a link not in the set is dropped
+    /// silently, like an unmatched reply. (Upstream also fires the
+    /// connection's `closed` callback to forget ended links; that
+    /// Machines wiring is P2.)
+    pub fn deliver_peer_closed(&self, link: &str) -> bool {
+        mlock(&self.links).remove(link);
+        true
+    }
+
     /// Replace the worker capabilities from the newest hello; an
     /// `output-file` spawn is refused before sending without it
     /// (`driver.ts:676-681`).
@@ -692,7 +1101,18 @@ impl MachineDriver {
     /// sent; an `output_file` spec without the worker capability →
     /// [`SpawnError::Unsupported`] likewise before sending.
     pub async fn spawn(self: &Arc<Self>, spec: SpawnSpec) -> Result<ProcessHandle, SpawnError> {
-        self.spawn_with_grace(spec, START_GRACE).await
+        self.spawn_with_options(spec.into()).await
+    }
+
+    /// [`Self::spawn`] over the closed [`SpawnOptions`] struct
+    /// (round44 §I.5): upstream-unsupported combinations the types
+    /// cannot express (piped stdin + `outputFile`) fail
+    /// [`SpawnError::Unsupported`] before anything is registered or
+    /// sent; piped commands / `shell: true` / `additionalFds` /
+    /// missing `cwd` / other kill signals are unrepresentable in
+    /// the struct itself (`driver.ts:711-725`).
+    pub async fn spawn_with_options(self: &Arc<Self>, options: SpawnOptions) -> Result<ProcessHandle, SpawnError> {
+        self.spawn_with_options_grace(options, START_GRACE).await
     }
 
     /// [`Self::spawn`] with an explicit start grace (tests shorten it).
@@ -707,6 +1127,16 @@ impl MachineDriver {
     /// refusal settles [`SpawnError::Failed`] with the worker's
     /// message.
     pub async fn spawn_with_grace(self: &Arc<Self>, spec: SpawnSpec, grace: Duration) -> Result<ProcessHandle, SpawnError> {
+        self.spawn_with_options_grace(spec.into(), grace).await
+    }
+
+    /// Shared spawn core: validate options, gate on the live link
+    /// and the `output-file` capability, register + send `start`,
+    /// then await `started` under `grace` (see [`Self::spawn_with_grace`]).
+    async fn spawn_with_options_grace(self: &Arc<Self>, options: SpawnOptions, grace: Duration) -> Result<ProcessHandle, SpawnError> {
+        if let Err(what) = options.validate() {
+            return Err(SpawnError::Unsupported(format!("{what} not supported on {}", self.machine)));
+        }
         let out_tx = {
             let conn = mlock(&self.conn);
             conn.as_ref().map(|c| c.out_tx.clone())
@@ -714,16 +1144,16 @@ impl MachineDriver {
         let Some(out_tx) = out_tx else {
             return Err(SpawnError::NotSent);
         };
-        if spec.output_file.is_some() && !mlock(&self.capabilities).iter().any(|cap| cap == "output-file") {
+        if options.output_file.is_some() && !mlock(&self.capabilities).iter().any(|cap| cap == "output-file") {
             return Err(SpawnError::Unsupported(format!(
                 "{}'s worker does not support output-file; update opencode-worker on that machine",
                 self.machine
             )));
         }
         let id = crate::events::stream_id();
-        let state = Arc::new(ProcessState::new(id.clone(), &spec));
+        let state = Arc::new(ProcessState::new(id.clone(), &options));
         mlock(&self.processes).insert(id.clone(), Arc::clone(&state));
-        let frame = serde_json::to_vec(&start_request(&id, &spec)).unwrap_or_default();
+        let frame = serde_json::to_vec(&start_request(&id, &options.to_spec())).unwrap_or_default();
         if out_tx.send(frame).is_err() {
             self.gone(&state, SpawnError::Unknown);
             return Err(SpawnError::Unknown);
@@ -753,10 +1183,12 @@ impl MachineDriver {
     /// no output queues and no stdin: `output_so_far` and stdin writes
     /// fail [`ViewError::Unsupported`]/[`StdinError::Unsupported`].
     /// The capability gate still applies before anything is sent.
-    pub async fn spawn_to_file(self: &Arc<Self>, mut spec: SpawnSpec, output_file: impl Into<String>) -> Result<ProcessHandle, SpawnError> {
-        spec.output_file = Some(output_file.into());
-        spec.stdin = false;
-        self.spawn(spec).await
+    pub async fn spawn_to_file(self: &Arc<Self>, spec: SpawnSpec, output_file: impl Into<String>) -> Result<ProcessHandle, SpawnError> {
+        let mut options = SpawnOptions::from(spec);
+        options.output_file = Some(output_file.into());
+        options.stdin = StdinMode::Ignore;
+        options.kill_signal = Signal::Sigterm;
+        self.spawn_with_options(options).await
     }
 
     /// Wait for `started` to settle, or for `grace` to expire after
@@ -859,8 +1291,8 @@ impl MachineDriver {
             }
             ProcessMsg::StdinReply { req, ok, message, .. } => {
                 let mut slot = mlock(&state.stdin_pending);
-                if matches!(slot.as_ref(), Some((pending_req, _)) if *pending_req == req) {
-                    let (_, sender) = slot.take().expect("checked present");
+                if matches!(slot.as_ref(), Some((pending_req, _, _)) if *pending_req == req) {
+                    let (_, _, sender) = slot.take().expect("checked present");
                     drop(slot);
                     let result = if ok {
                         Ok(())
@@ -1106,15 +1538,41 @@ impl ProcessHandle {
         self.state.delivered.load(Ordering::SeqCst)
     }
 
+    /// The spawn-time kill signal (the fallback for later kills,
+    /// `driver.ts:648-656`).
+    #[must_use]
+    pub fn kill_signal(&self) -> Signal {
+        self.state.kill_signal
+    }
+
+    /// The spawn-time `forceKillAfter`, if any. Stored deferred:
+    /// upstream applies it only at scope release (`driver.ts:687`,
+    /// default 3 s there) and on explicit kills carrying one
+    /// (`:648-656`); no scope-release path exists in this driver
+    /// yet, so [`Self::kill`] never escalates on it (round44 §I.5).
+    #[must_use]
+    pub fn force_kill_after(&self) -> Option<Duration> {
+        self.state.force_kill_after
+    }
+
+    /// Upstream `endOnDone` for this process's stdin
+    /// (`driver.ts:790`): `false` suppresses the EOF frame.
+    #[must_use]
+    pub fn end_on_done(&self) -> bool {
+        self.state.end_on_done
+    }
+
     /// Kill the process once: records the request (re-sent by
     /// [`MachineDriver::on_connected`] on each new link until the
     /// exit settles, `driver.ts:634-647`) and sends one `kill` now
     /// when a link is live — no periodic resend on a live link and
     /// no `forceKillAfter` escalation: an explicit kill never
     /// escalates by default (upstream applies a `forceKillAfter`
-    /// default only at scope release, `:687`, and this API takes no
-    /// such parameter). No-op once settled gone (the requested
-    /// signal is still recorded for a racing reconnect).
+    /// default only at scope release, `:687`); a spawn-time
+    /// `force_kill_after` is stored on the process (see
+    /// [`Self::force_kill_after`]) but not wired, there being no
+    /// scope-release path here yet. No-op once settled gone (the
+    /// requested signal is still recorded for a racing reconnect).
     pub fn kill(&self, signal: Signal) {
         *mlock(&self.state.kill_requested) = Some(signal);
         if !self.state.dead.load(Ordering::SeqCst) {
@@ -1128,10 +1586,10 @@ impl ProcessHandle {
     /// (upstream fails it instead, `driver.ts:750-755` — same
     /// wire-visible order, different local error surface). An empty
     /// `data` chunked per call yields zero chunks, hence zero RPCs
-    /// (`driver.ts:783-789`). There is no `endOnDone` parameter on
-    /// this API, so EOF suppression for stream-sourced inputs
-    /// (`driver.ts:790,798-799`) cannot be expressed here; callers
-    /// that hold a sourced stream simply skip [`Self::write_eof`].
+    /// (`driver.ts:783-789`). EOF suppression for stream-sourced
+    /// inputs (`driver.ts:790,798-799`) is expressed at spawn time
+    /// via [`StdinMode::Source`] `end_on_done: false` and applied by
+    /// [`Self::write_eof`].
     /// A worker refusal surfaces as [`StdinError::Failed`] carrying
     /// the worker's message verbatim (never string-matched here);
     /// `NotSent`/`Unknown` also stop the process
@@ -1150,13 +1608,20 @@ impl ProcessHandle {
         Ok(())
     }
 
-    /// Close stdin with a single `data: null` frame (EOF, never replayed).
+    /// Close stdin with a single `data: null` frame (EOF, never
+    /// replayed) — unless the process was spawned with
+    /// `end_on_done: false` (`StdinMode::Source`), which suppresses
+    /// the EOF entirely and resolves `Ok` sending nothing
+    /// (`driver.ts:790`, audit §D4).
     pub async fn write_eof(&self) -> Result<(), StdinError> {
         if !self.state.has_queues {
             return Err(StdinError::Unsupported("output-file run has no stdin".to_owned()));
         }
         if !self.state.stdin_enabled {
             return Err(StdinError::Unsupported("stdin was not enabled for this process".to_owned()));
+        }
+        if !self.state.end_on_done {
+            return Ok(());
         }
         let _gate = self.state.stdin_gate.lock().await;
         self.write_stdin_chunk(None).await
@@ -1170,8 +1635,12 @@ impl ProcessHandle {
         }
         let req = self.driver.alloc_req();
         let (tx, rx) = oneshot::channel::<Result<(), StdinError>>();
+        // Tag with the sending link so drain/lose fails exactly the
+        // link whose waiter this is (u64::MAX when offline: the send
+        // below fails NotSent and clears the slot at once).
+        let socket_id = self.driver.current_socket_id().unwrap_or(u64::MAX);
         // Overwrites any stale waiter left by a dropped write future.
-        *mlock(&self.state.stdin_pending) = Some((req, tx));
+        *mlock(&self.state.stdin_pending) = Some((req, socket_id, tx));
         if !self.driver.send_value(&stdin_request(&self.state.id, req, data)) {
             self.clear_stdin_pending(req);
             self.stop_after_stdin_loss();
@@ -1192,22 +1661,24 @@ impl ProcessHandle {
 
     fn clear_stdin_pending(&self, req: u64) {
         let mut slot = mlock(&self.state.stdin_pending);
-        if matches!(slot.as_ref(), Some((pending_req, _)) if *pending_req == req) {
+        if matches!(slot.as_ref(), Some((pending_req, _, _)) if *pending_req == req) {
             *slot = None;
         }
     }
 
     /// Mirror upstream's stdin tap: unacknowledged input stops the
-    /// process (recorded SIGTERM, re-sent on the next link).
+    /// process with the spawn-time kill signal (default SIGTERM,
+    /// recorded and re-sent on the next link; `driver.ts:802-804`
+    /// uses the default killSignal with no forceKillAfter).
     fn stop_after_stdin_loss(&self) {
         if self.state.dead.load(Ordering::SeqCst) {
             return;
         }
         let mut requested = mlock(&self.state.kill_requested);
         if requested.is_none() {
-            *requested = Some(Signal::Sigterm);
+            *requested = Some(self.state.kill_signal);
         }
-        let signal = (*requested).unwrap_or(Signal::Sigterm);
+        let signal = (*requested).unwrap_or(self.state.kill_signal);
         drop(requested);
         self.driver.send_value(&kill_request(&self.state.id, signal));
     }
@@ -1242,9 +1713,14 @@ pub fn live_driver(machine: &str) -> Option<Arc<MachineDriver>> {
 }
 
 /// Register the link serving `machine` at hello-accept (`tunnel_ws`
-/// claim point). Replaces any previous link for the machine.
-pub fn register_conn(machine: &str, socket_id: u64, out_tx: mpsc::UnboundedSender<Vec<u8>>) {
-    driver_for(machine).attach(socket_id, out_tx);
+/// claim point), with the hello's `instance` for the
+/// same-instance drain / new-instance lose decision
+/// (`driver.ts:431-436`). Replaces any previous link; the returned
+/// [`ConnRegistration`] tells the wiring whether the worker
+/// restarted (reconcile restarted) and whether the previous socket
+/// entered the drain set (defer its bare-1008 close to the expiry).
+pub fn register_conn(machine: &str, socket_id: u64, instance: &str, out_tx: mpsc::UnboundedSender<Vec<u8>>) -> ConnRegistration {
+    driver_for(machine).attach(socket_id, instance, out_tx, DRAIN_GRACE)
 }
 
 /// The link `socket_id` serving `machine` ended: fail its pending
@@ -1270,7 +1746,7 @@ mod tests {
     fn fake_driver(machine: &str) -> (Arc<MachineDriver>, mpsc::UnboundedReceiver<Vec<u8>>) {
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let driver = driver_for(machine);
-        driver.attach(1, out_tx);
+        driver.attach(1, "inst-a", out_tx, DRAIN_GRACE);
         (driver, out_rx)
     }
 
@@ -1543,7 +2019,7 @@ mod tests {
         // Reconnect with a new socket; the stale socket's late lose
         // must not fail calls on the successor.
         let (out_tx2, mut rx2) = mpsc::unbounded_channel::<Vec<u8>>();
-        driver.attach(2, out_tx2);
+        driver.attach(2, "inst-a", out_tx2, DRAIN_GRACE);
         let pending = Arc::clone(&driver);
         let task = tokio::spawn(async move { pending.fs_call(FileCall::Stat { path: "/a".into() }).await });
         let frame = rx2.recv().await.expect("frame on new socket");
@@ -1772,7 +2248,7 @@ mod tests {
         let id = value.get("id").and_then(Value::as_str).expect("id").to_owned();
         driver.lose(1);
         let (out_tx2, mut rx2) = mpsc::unbounded_channel::<Vec<u8>>();
-        driver.attach(2, out_tx2);
+        driver.attach(2, "inst-a", out_tx2, DRAIN_GRACE);
         driver.on_connected(&[ListedProcess::Running {
             id: id.clone(),
             pid: 2718,
@@ -2110,7 +2586,7 @@ mod tests {
             data: b"abc".to_vec(),
         }));
         let (out_tx2, mut rx2) = mpsc::unbounded_channel::<Vec<u8>>();
-        driver.attach(2, out_tx2);
+        driver.attach(2, "inst-a", out_tx2, DRAIN_GRACE);
         let listed = vec![
             ListedProcess::Running {
                 id: "unknown-running".into(),
@@ -2158,7 +2634,7 @@ mod tests {
         let handle = spawn_started(&driver, &mut rx, spawn_spec(false), 92).await;
         let _id = handle.id().to_owned();
         let (out_tx2, mut rx2) = mpsc::unbounded_channel::<Vec<u8>>();
-        driver.attach(2, out_tx2);
+        driver.attach(2, "inst-a", out_tx2, DRAIN_GRACE);
         driver.on_connected(&[]);
         assert_eq!(handle.wait_exit().await, Err(SpawnError::ProcessLost(ProcessLostReason::Missing)));
         assert!(!handle.is_running());
@@ -2172,7 +2648,7 @@ mod tests {
         let _frame = rx.recv().await.expect("start frame");
         driver.lose(1);
         let (out_tx2, _rx2) = mpsc::unbounded_channel::<Vec<u8>>();
-        driver.attach(2, out_tx2);
+        driver.attach(2, "inst-a", out_tx2, DRAIN_GRACE);
         driver.on_connected(&[]);
         let settled = tokio::time::timeout(Duration::from_secs(5), task).await.expect("spawn settles");
         assert_eq!(settled.expect("task").unwrap_err(), SpawnError::NotSent);
@@ -2184,7 +2660,7 @@ mod tests {
         let handle = spawn_started(&driver, &mut rx, spawn_spec(false), 93).await;
         let id = handle.id().to_owned();
         let (out_tx2, mut rx2) = mpsc::unbounded_channel::<Vec<u8>>();
-        driver.attach(2, out_tx2);
+        driver.attach(2, "inst-a", out_tx2, DRAIN_GRACE);
         driver.on_connected_restarted(&[
             ListedProcess::Running {
                 id: "stranger".into(),
@@ -2260,10 +2736,478 @@ mod tests {
     async fn spawn_lands_on_current_conn_after_replacement() {
         let (driver, mut rx1) = fake_driver("drv-spawn-secondlink");
         let (out_tx2, mut rx2) = mpsc::unbounded_channel::<Vec<u8>>();
-        register_conn("drv-spawn-secondlink", 2, out_tx2);
+        let registration = register_conn("drv-spawn-secondlink", 2, "inst-a", out_tx2);
+        assert!(!registration.restarted, "same instance re-register is not a restart");
         assert!(Arc::ptr_eq(&driver, &driver_for("drv-spawn-secondlink")));
         let handle = spawn_started(&driver, &mut rx2, spawn_spec(false), 95).await;
         assert!(rx1.try_recv().is_err(), "first conn gets nothing (second-link spawn)");
         assert!(handle.is_running());
+    }
+
+    // ---- round44 S4: per-link pending + drain (§I.6) ----
+
+    #[tokio::test]
+    async fn same_instance_replacement_pending_survives_reply_on_new_conn() {
+        let (driver, mut rx1) = fake_driver("drv-drain-same");
+        let pending = Arc::clone(&driver);
+        let task = tokio::spawn(async move { pending.fs_call(FileCall::Stat { path: "/a".into() }).await });
+        let req = req_of(&rx1.recv().await.expect("frame on conn1"));
+        assert_eq!(driver.pending_count(), 1);
+        let (out_tx2, _rx2) = mpsc::unbounded_channel::<Vec<u8>>();
+        let registration = driver.attach(2, "inst-a", out_tx2, DRAIN_GRACE);
+        assert!(!registration.restarted, "same instance is not a restart");
+        assert_eq!(
+            registration.newly_draining.map(|(id, _)| id),
+            Some(1),
+            "pending-bearing previous link drains (driver.ts:436)"
+        );
+        assert_eq!(driver.pending_count(), 1, "pending survives same-instance replacement");
+        assert!(!task.is_finished(), "waiter keeps waiting during drain");
+        // Reply on the NEW conn settles the draining entry (deliverPending :530-537).
+        assert!(driver.deliver_value_from(
+            Some(2),
+            &serde_json::json!({"type": "fs", "req": req, "ok": true, "result": {"type": "file", "size": 3, "mtimeMs": 9}})
+        ));
+        assert_eq!(
+            task.await.expect("task").expect("pending settles on new conn"),
+            FsOutcome::Stat(FileInfo {
+                file_type: FileType::File,
+                size: 3,
+                mtime_ms: 9.0
+            })
+        );
+        assert_eq!(driver.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn new_instance_replacement_pending_fails_unknown_immediately() {
+        let (driver, mut rx1) = fake_driver("drv-drain-restart");
+        let pending = Arc::clone(&driver);
+        let task = tokio::spawn(async move { pending.fs_call(FileCall::List { path: "/d".into() }).await });
+        let _req = req_of(&rx1.recv().await.expect("frame on conn1"));
+        let (out_tx2, _rx2) = mpsc::unbounded_channel::<Vec<u8>>();
+        let registration = driver.attach(2, "inst-b", out_tx2, DRAIN_GRACE);
+        assert!(registration.restarted, "new instance is a restart (driver.ts:431)");
+        assert_eq!(registration.newly_draining, None, "new instance never drains (:432-435)");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("waiter settles at once")
+                .expect("task"),
+            Err(FileError::failed_transient("/d", "Unknown")),
+            "previous pending fails Unknown immediately on new instance"
+        );
+        assert_eq!(driver.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn drain_reply_on_old_conn_delivers_but_process_reply_ignored() {
+        let (driver, mut rx1) = fake_driver("drv-drain-oldconn");
+        let handle = spawn_started(&driver, &mut rx1, spawn_spec(true), 300).await;
+        let id = handle.id().to_owned();
+        // One fs pending on conn1, then same-instance replacement (drain).
+        let pending = Arc::clone(&driver);
+        let task = tokio::spawn(async move { pending.fs_call(FileCall::Stat { path: "/a".into() }).await });
+        let req = req_of(&rx1.recv().await.expect("fs frame"));
+        let (out_tx2, mut rx2) = mpsc::unbounded_channel::<Vec<u8>>();
+        let registration = driver.attach(2, "inst-a", out_tx2, DRAIN_GRACE);
+        assert_eq!(registration.newly_draining.map(|(id, _)| id), Some(1));
+        // Process reply on the draining socket: ignored (requires active, :554-560).
+        assert!(!driver.deliver_value_from(
+            Some(1),
+            &serde_json::json!({"type": "output", "id": id, "offset": 0, "stream": "stdout", "data": "aGVsbG8="})
+        ));
+        assert_eq!(handle.delivered(), 0, "draining process output ignored");
+        // RPC reply on the draining socket still settles its waiter (:530-537).
+        assert!(driver.deliver_value_from(
+            Some(1),
+            &serde_json::json!({"type": "fs", "req": req, "ok": true, "result": {"type": "file", "size": 1, "mtimeMs": 0}})
+        ));
+        assert!(task.await.expect("task").is_ok(), "draining RPC reply delivers");
+        // The same output on the active socket lands.
+        assert!(driver.deliver_value_from(
+            Some(2),
+            &serde_json::json!({"type": "output", "id": id, "offset": 0, "stream": "stdout", "data": "aGVsbG8="})
+        ));
+        assert_eq!(handle.delivered(), 5);
+        deliver_exit(&driver, &id, serde_json::json!({"type": "exit", "bytes": 5, "code": 0}));
+        assert_eq!(handle.wait_exit().await.expect("exit").outcome, ExitOutcome::Exited(0));
+        assert_eq!(
+            frame_value(&rx2.recv().await.expect("release on conn2")),
+            serde_json::json!({"type": "release", "id": id})
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_expiry_drops_late_reply_and_fails_waiter_unknown() {
+        let (driver, mut rx1) = fake_driver("drv-drain-expiry");
+        let pending = Arc::clone(&driver);
+        let task = tokio::spawn(async move { pending.fs_call(FileCall::Stat { path: "/a".into() }).await });
+        let req = req_of(&rx1.recv().await.expect("frame on conn1"));
+        let (out_tx2, _rx2) = mpsc::unbounded_channel::<Vec<u8>>();
+        let registration = driver.attach(2, "inst-a", out_tx2, Duration::from_millis(60));
+        assert_eq!(registration.newly_draining.map(|(id, _)| id), Some(1), "short drain entered");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // After expiry a reply on either socket matches nothing (swept).
+        assert!(!driver.deliver_value_from(
+            Some(1),
+            &serde_json::json!({"type": "fs", "req": req, "ok": true, "result": {"type": "file", "size": 1, "mtimeMs": 0}})
+        ));
+        assert!(!driver.deliver_value_from(
+            Some(2),
+            &serde_json::json!({"type": "fs", "req": req, "ok": true, "result": {"type": "file", "size": 1, "mtimeMs": 0}})
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("waiter settles at expiry")
+                .expect("task"),
+            Err(FileError::failed_transient("/a", "Unknown")),
+            "drain expiry fails pending Unknown (lose, :352-362)"
+        );
+        assert_eq!(driver.pending_count(), 0);
+    }
+
+    // ---- round44 P1: peer dispatch + links set (docs/r44-peer.md §6) ----
+
+    fn peer_frame(req: u64, ok: bool, message: Option<&str>) -> Vec<u8> {
+        let value = match message {
+            Some(message) => serde_json::json!({"type": "peer", "req": req, "ok": ok, "message": message}),
+            None => serde_json::json!({"type": "peer", "req": req, "ok": ok}),
+        };
+        serde_json::to_vec(&value).expect("peer reply encodes")
+    }
+
+    /// One peer call answered `ok:true`; returns (frame value, reply).
+    async fn peer_ok_roundtrip(
+        driver: &Arc<MachineDriver>,
+        rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        call: PeerCall,
+    ) -> (Value, PeerReply) {
+        let pending = Arc::clone(driver);
+        let task = tokio::spawn(async move { pending.peer_call(call).await });
+        let frame = frame_value(&rx.recv().await.expect("peer frame sent"));
+        let req = frame.get("req").and_then(Value::as_u64).expect("peer req");
+        assert!(driver.deliver_app(&peer_frame(req, true, None)), "peer ok settles req {req}");
+        let reply = task.await.expect("task").expect("peer ok settles");
+        (frame, reply)
+    }
+
+    #[tokio::test]
+    async fn peer_call_success_shared_counter_fs_peer_update_and_errors() {
+        // Offline: NotSent before sending, no req consumed.
+        let offline = driver_for("drv-peer-offline");
+        assert_eq!(
+            offline.peer_call(PeerCall::Revoke { token: "t".into() }).await,
+            Err(PeerError::NotSent)
+        );
+        assert_eq!(offline.next_req_peek(), 1, "offline peer call consumes no req");
+        assert!(offline.links().is_empty());
+
+        let (driver, mut rx) = fake_driver("drv-peer-ok");
+        // fs = req 1 (shared counter).
+        let pending = Arc::clone(&driver);
+        let fs_task = tokio::spawn(async move { pending.fs_call(FileCall::Stat { path: "/a".into() }).await });
+        assert_eq!(req_of(&rx.recv().await.expect("fs frame")), 1);
+        assert!(driver.deliver_app(&fs_ok(1, serde_json::json!({"type": "file", "size": 1, "mtimeMs": 0}))));
+        assert!(fs_task.await.expect("task").is_ok());
+        // peer-accept = req 2, exact frame; ok adds the link.
+        let (frame, reply) = peer_ok_roundtrip(
+            &driver,
+            &mut rx,
+            PeerCall::Accept {
+                link: "l1".into(),
+                key: "k-other".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            frame,
+            serde_json::json!({"type": "peer-accept", "req": 2, "link": "l1", "key": "k-other"})
+        );
+        assert_eq!(
+            reply,
+            PeerReply {
+                req: 2,
+                ok: true,
+                message: None
+            }
+        );
+        assert_eq!(driver.links(), HashSet::from(["l1".to_owned()]));
+        // update = req 3 on the same counter.
+        let pending = Arc::clone(&driver);
+        let upd_task = tokio::spawn(async move { pending.call_update("0.4.0", "force", Duration::from_secs(30)).await });
+        let frame = rx.recv().await.expect("update frame");
+        assert_eq!(req_of(&frame), 3, "fs=1, peer=2, update=3 share one counter");
+        assert!(driver.deliver_app(br#"{"type":"update","req":3,"ok":true}"#));
+        assert!(upd_task.await.expect("task").is_ok());
+        // ok:false -> PeerFailed{reason} verbatim; links unchanged.
+        let pending = Arc::clone(&driver);
+        let task = tokio::spawn(async move {
+            pending
+                .peer_call(PeerCall::Connect {
+                    link: "l2".into(),
+                    key: "k".into(),
+                })
+                .await
+        });
+        let req = req_of(&rx.recv().await.expect("connect frame"));
+        assert!(driver.deliver_app(&peer_frame(req, false, Some("dial failed"))));
+        assert_eq!(
+            task.await.expect("task"),
+            Err(PeerError::PeerFailed {
+                reason: "dial failed".into()
+            })
+        );
+        assert_eq!(driver.links(), HashSet::from(["l1".to_owned()]), "failed connect adds no link");
+        // Wrong-typed reply (fs answer to a peer req) -> unexpected reply
+        // (documented deviation: raw-Value core cannot keep waiting).
+        let pending = Arc::clone(&driver);
+        let task = tokio::spawn(async move { pending.peer_call(PeerCall::Revoke { token: "t".into() }).await });
+        let req = req_of(&rx.recv().await.expect("revoke frame"));
+        assert!(
+            driver.deliver_app(&fs_ok(req, Value::Null)),
+            "fs-typed reply settles the raw waiter"
+        );
+        assert_eq!(
+            task.await.expect("task"),
+            Err(PeerError::PeerFailed {
+                reason: "unexpected reply".into()
+            })
+        );
+        // Port 0 is refused before sending: no frame, no req consumed.
+        let peek = driver.next_req_peek();
+        assert_eq!(
+            driver
+                .peer_call(PeerCall::Allow {
+                    link: "l1".into(),
+                    token: "t".into(),
+                    port: 0
+                })
+                .await,
+            Err(PeerError::PeerFailed {
+                reason: "invalid port: 0".into()
+            })
+        );
+        assert_eq!(driver.next_req_peek(), peek);
+        assert!(rx.try_recv().is_err(), "invalid port sends nothing");
+    }
+
+    #[tokio::test]
+    async fn peer_links_transitions_seed_accept_connect_close_and_peer_closed() {
+        let (driver, mut rx) = fake_driver("drv-peer-links");
+        driver.seed_links(vec!["seed1".into()]);
+        assert_eq!(driver.links(), HashSet::from(["seed1".to_owned()]));
+        assert_eq!(driver.link_count(), 1);
+        driver.set_links_seed(vec!["seed1".into(), "seed2".into()]);
+        assert_eq!(driver.link_count(), 2, "set_links_seed alias re-seeds (replaces)");
+        // accept ok adds, connect ok adds.
+        peer_ok_roundtrip(
+            &driver,
+            &mut rx,
+            PeerCall::Accept {
+                link: "l2".into(),
+                key: "k".into(),
+            },
+        )
+        .await;
+        assert!(driver.links().contains("l2"));
+        peer_ok_roundtrip(
+            &driver,
+            &mut rx,
+            PeerCall::Connect {
+                link: "l3".into(),
+                key: "k".into(),
+            },
+        )
+        .await;
+        assert!(driver.links().contains("l3"));
+        // close ok deletes only its link.
+        let (frame, _) = peer_ok_roundtrip(&driver, &mut rx, PeerCall::Close { link: "l2".into() }).await;
+        assert_eq!(frame.get("type").and_then(Value::as_str), Some("peer-close"));
+        assert!(!driver.links().contains("l2") && driver.links().contains("l3"));
+        // Unsolicited peer-closed deletes; direct deliver_peer_closed too.
+        assert!(driver.deliver_value(&serde_json::json!({"type": "peer-closed", "link": "l3"})));
+        assert!(!driver.links().contains("l3"));
+        assert!(driver.deliver_peer_closed("seed1"));
+        assert!(!driver.links().contains("seed1"));
+        assert!(driver.deliver_peer_closed("ghost"), "unknown link close is consumed (dropped)");
+        // Malformed peer-closed drops silently, set untouched.
+        assert!(!driver.deliver_value(&serde_json::json!({"type": "peer-closed"})));
+        assert!(!driver.deliver_value(&serde_json::json!({"type": "peer-closed", "link": 7})));
+        assert_eq!(driver.links(), HashSet::from(["seed2".to_owned()]));
+        // Draining leg: peer pending on conn1, same-instance replacement,
+        // reply on the new conn settles and records on the active set
+        // (driver.ts:952-957, machine.test.ts draining accept).
+        let pending = Arc::clone(&driver);
+        let task = tokio::spawn(async move {
+            pending
+                .peer_call(PeerCall::Accept {
+                    link: "l-drain".into(),
+                    key: "k".into(),
+                })
+                .await
+        });
+        let req = req_of(&rx.recv().await.expect("drain peer frame"));
+        let (out_tx2, _rx2) = mpsc::unbounded_channel::<Vec<u8>>();
+        let registration = driver.attach(2, "inst-a", out_tx2, DRAIN_GRACE);
+        assert_eq!(registration.newly_draining.map(|(id, _)| id), Some(1));
+        assert!(driver.deliver_value_from(Some(2), &serde_json::json!({"type": "peer", "req": req, "ok": true})));
+        assert!(task.await.expect("task").is_ok());
+        assert!(driver.links().contains("l-drain"), "draining accept ok records on the active set");
+        // Loss of the current link clears the set (driver.ts:360).
+        driver.lose(2);
+        assert!(driver.links().is_empty() && driver.link_count() == 0);
+    }
+
+    #[tokio::test]
+    async fn peer_unknown_req_dropped_and_link_loss_unknown() {
+        let (driver, mut rx) = fake_driver("drv-peer-loss");
+        driver.seed_links(vec!["seed".into()]);
+        let pending = Arc::clone(&driver);
+        let task = tokio::spawn(async move { pending.peer_call(PeerCall::Close { link: "seed".into() }).await });
+        let _req = req_of(&rx.recv().await.expect("peer frame"));
+        // Unknown-req peer reply matches nothing; waiter keeps waiting.
+        assert!(!driver.deliver_app(&peer_frame(999, true, None)));
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "unknown-req reply does not settle the peer waiter");
+        assert_eq!(driver.pending_count(), 1);
+        // Link loss mid-peer -> Unknown, links cleared, late reply dropped.
+        driver.lose(1);
+        assert_eq!(task.await.expect("task"), Err(PeerError::Unknown));
+        assert!(driver.links().is_empty(), "current-link loss clears the set");
+        assert!(
+            !driver.deliver_app(&peer_frame(_req, true, None)),
+            "late peer reply matches nothing"
+        );
+    }
+
+    // ---- round44 §I.5: SpawnOptions ----
+
+    fn spawn_options(stdin: StdinMode) -> SpawnOptions {
+        SpawnOptions {
+            argv: vec!["/bin/echo".into(), "hi".into()],
+            cwd: "/work".into(),
+            env: std::collections::BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+            stdin,
+            kill_signal: Signal::Sigterm,
+            force_kill_after: None,
+            output_file: None,
+        }
+    }
+
+    /// Spawn via options to a started handle, returning (handle, start-frame id).
+    async fn spawn_options_started(
+        driver: &Arc<MachineDriver>,
+        rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        options: SpawnOptions,
+        pid: u64,
+    ) -> (ProcessHandle, String) {
+        let expected_piped = options.stdin.piped();
+        let pending = Arc::clone(driver);
+        let task = tokio::spawn(async move { pending.spawn_with_options(options).await });
+        let value = frame_value(&rx.recv().await.expect("start frame"));
+        assert_eq!(value.get("stdin"), Some(&Value::Bool(expected_piped)), "start stdin flag");
+        let id = value.get("id").and_then(Value::as_str).expect("start id").to_owned();
+        assert!(driver.deliver_value(&serde_json::json!({"type": "started", "id": id, "pid": pid})));
+        let handle = task.await.expect("task").expect("spawn settles");
+        (handle, id)
+    }
+
+    #[tokio::test]
+    async fn spawn_options_validation_table_and_exact_frames() {
+        let (driver, mut rx) = fake_driver("drv-options");
+        // Unsupported combos: piped stdin + outputFile -> Unsupported, nothing sent.
+        for stdin in [
+            StdinMode::Pipe,
+            StdinMode::Source { end_on_done: true },
+            StdinMode::Source { end_on_done: false },
+        ] {
+            let options = SpawnOptions {
+                stdin,
+                output_file: Some("/out.log".into()),
+                ..spawn_options(stdin)
+            };
+            assert_eq!(
+                driver.spawn_with_options(options).await.unwrap_err(),
+                SpawnError::Unsupported("stdin is not supported on drv-options".into()),
+                "{stdin:?} + outputFile must fail Unsupported"
+            );
+            assert!(rx.try_recv().is_err(), "unsupported combo sends nothing");
+        }
+        // Ignore: stdin:false, no outputFile key.
+        let (handle, id) = spawn_options_started(&driver, &mut rx, spawn_options(StdinMode::Ignore), 401).await;
+        assert_eq!(handle.kill_signal(), Signal::Sigterm);
+        assert_eq!(handle.force_kill_after(), None);
+        assert!(handle.end_on_done());
+        assert_eq!(
+            handle.write_stdin(b"x").await,
+            Err(StdinError::Unsupported("stdin was not enabled for this process".into()))
+        );
+        deliver_exit(&driver, &id, serde_json::json!({"type": "exit", "bytes": 0, "code": 0}));
+        assert!(handle.wait_exit().await.is_ok());
+        let _release = rx.recv().await.expect("release");
+        // Pipe: stdin:true; spawn-time signal/force stored; explicit
+        // kill sends exactly the caller's signal (no escalation wired).
+        let options = SpawnOptions {
+            stdin: StdinMode::Pipe,
+            kill_signal: Signal::Sigint,
+            force_kill_after: Some(Duration::from_secs(7)),
+            ..spawn_options(StdinMode::Pipe)
+        };
+        let (handle, id) = spawn_options_started(&driver, &mut rx, options, 402).await;
+        assert_eq!(handle.kill_signal(), Signal::Sigint);
+        assert_eq!(
+            handle.force_kill_after(),
+            Some(Duration::from_secs(7)),
+            "force_kill_after stored (deferred scope-release wiring)"
+        );
+        handle.kill(Signal::Sigterm);
+        assert_eq!(
+            frame_value(&rx.recv().await.expect("kill frame")),
+            serde_json::json!({"type": "kill", "id": id, "signal": "SIGTERM"}),
+            "explicit kill sends caller signal, no force escalation"
+        );
+        deliver_exit(&driver, &id, serde_json::json!({"type": "exit", "bytes": 0, "code": 0}));
+        assert!(handle.wait_exit().await.is_ok());
+        let _release = rx.recv().await.expect("release");
+        // Source{end_on_done:false}: stdin:true and EOF suppressed (no frame).
+        let (handle, id) = spawn_options_started(&driver, &mut rx, spawn_options(StdinMode::Source { end_on_done: false }), 403).await;
+        assert!(!handle.end_on_done());
+        assert_eq!(handle.write_eof().await, Ok(()));
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err(), "end_on_done:false suppresses the EOF frame (driver.ts:790)");
+        deliver_exit(&driver, &id, serde_json::json!({"type": "exit", "bytes": 0, "code": 0}));
+        assert!(handle.wait_exit().await.is_ok());
+        let _release = rx.recv().await.expect("release");
+        // Source{end_on_done:true}: EOF frame sent (data null).
+        let (handle, id) = spawn_options_started(&driver, &mut rx, spawn_options(StdinMode::Source { end_on_done: true }), 404).await;
+        assert!(handle.end_on_done());
+        let eof_handle = handle.clone();
+        let task = tokio::spawn(async move { eof_handle.write_eof().await });
+        let eof = frame_value(&rx.recv().await.expect("eof frame"));
+        assert_eq!(eof.get("data"), Some(&Value::Null));
+        let req = eof.get("req").and_then(Value::as_u64).expect("eof req");
+        assert!(driver.deliver_value(&serde_json::json!({"type": "stdin", "id": id, "req": req, "ok": true})));
+        assert_eq!(task.await.expect("task"), Ok(()));
+        deliver_exit(&driver, &id, serde_json::json!({"type": "exit", "bytes": 0, "code": 0}));
+        assert!(handle.wait_exit().await.is_ok());
+        let _release = rx.recv().await.expect("release");
+        // outputFile + Ignore (spawnToFile shape): exact frame keys.
+        driver.set_capabilities(vec!["output-file".into()]);
+        let options = SpawnOptions {
+            output_file: Some("/tmp/x.log".into()),
+            ..spawn_options(StdinMode::Ignore)
+        };
+        let pending = Arc::clone(&driver);
+        let task = tokio::spawn(async move { pending.spawn_with_options(options).await });
+        let frame = frame_value(&rx.recv().await.expect("start frame"));
+        assert_eq!(frame.get("stdin"), Some(&Value::Bool(false)));
+        assert_eq!(frame.get("outputFile").and_then(Value::as_str), Some("/tmp/x.log"));
+        let id = frame.get("id").and_then(Value::as_str).expect("id").to_owned();
+        assert!(driver.deliver_value(&serde_json::json!({"type": "started", "id": id, "pid": 405})));
+        let handle405 = task.await.expect("task").expect("spawn ok");
+        deliver_exit(&driver, &id, serde_json::json!({"type": "exit", "bytes": 3, "code": 0}));
+        assert_eq!(handle405.wait_exit().await.expect("exit").bytes, 3);
     }
 }
