@@ -2800,12 +2800,15 @@ pub fn link_handshakes_in_flight() -> usize {
 /// and send (the home→worker injection the machine driver uses).
 /// The per-machine `req` counter and pending-RPC map live in
 /// `crate::machine_driver` (keyed by machine, surviving socket
-/// replacement), not here.
+/// replacement), not here. A `draining` entry keeps its machine
+/// claim (its RPC replies still route to the driver) while its
+/// bare-1008 close waits out the driver's drain grace.
 struct LinkSocketEntry {
     close_tx: mpsc::UnboundedSender<u16>,
     machine: Option<String>,
     hello: Option<LinkHello>,
     out_tx: mpsc::UnboundedSender<Vec<u8>>,
+    draining: bool,
 }
 
 static LINK_SOCKETS: std::sync::LazyLock<Mutex<HashMap<u64, LinkSocketEntry>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -2850,6 +2853,50 @@ pub fn machine_iroh_link_conn_count() -> usize {
     IROH_LINK_CONNS.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
+/// Upstream Iroh route selection (`iroh.ts:137-150` `describe`):
+/// the selected path wins; otherwise direct (`!isRelay`) before
+/// relayed, then the lowest round trip. Inputs are
+/// `(is_selected, is_relay, rtt)` per open path; the result is
+/// `(path, rtt_ms)` with upstream's `"direct"`/`"relayed"`
+/// literals (schema `Machine.Transport`) and the rtt truncated to
+/// integer milliseconds exactly like the JS binding
+/// (`rtt().as_millis() as i64`). `None` when no path is open yet
+/// (upstream then omits `route`).
+fn select_iroh_route(paths: &[(bool, bool, Duration)]) -> Option<(&'static str, u64)> {
+    let chosen = paths
+        .iter()
+        .find(|(selected, _, _)| *selected)
+        .or_else(|| paths.iter().min_by_key(|(_, is_relay, rtt)| (*is_relay, rtt.as_millis())))?;
+    let path = if chosen.1 { "relayed" } else { "direct" };
+    #[allow(clippy::cast_sign_loss)]
+    let rtt_ms = chosen.2.as_millis() as u64;
+    Some((path, rtt_ms))
+}
+
+/// The current route snapshot of one live Iroh connection
+/// ([`select_iroh_route`] over `conn.paths()`), or `None` when the
+/// socket id is not a live Iroh-served link (websocket sockets
+/// never register here) or no path is open yet. Read at
+/// hello-accept for the stored status overlay and again at
+/// machine-list time for freshness (upstream reads `describe()`
+/// on each status read).
+#[must_use]
+pub(crate) fn iroh_conn_paths(socket_id: u64) -> Option<(&'static str, u64)> {
+    let conn = iroh_link_conn(socket_id)?;
+    iroh_route_from_conn_snapshot(&conn)
+}
+
+/// [`select_iroh_route`] over one connection's current
+/// `conn.paths()` snapshot.
+fn iroh_route_from_conn_snapshot(conn: &iroh::endpoint::Connection) -> Option<(&'static str, u64)> {
+    let snapshot: Vec<(bool, bool, Duration)> = conn
+        .paths()
+        .iter()
+        .map(|path| (path.is_selected(), path.is_relay(), path.rtt()))
+        .collect();
+    select_iroh_route(&snapshot)
+}
+
 fn register_link_socket(sender: mpsc::UnboundedSender<u16>, out_sender: mpsc::UnboundedSender<Vec<u8>>) -> u64 {
     let id = LINK_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
     LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -2859,6 +2906,7 @@ fn register_link_socket(sender: mpsc::UnboundedSender<u16>, out_sender: mpsc::Un
             machine: None,
             hello: None,
             out_tx: out_sender,
+            draining: false,
         },
     );
     id
@@ -2873,12 +2921,20 @@ fn register_link_socket(sender: mpsc::UnboundedSender<u16>, out_sender: mpsc::Un
 /// with `CLOSE`, `driver.ts:427-437` + `machine.ts:210-218` — the
 /// T13 "second connection in place of its first" leg). No mux
 /// GOAWAY precedes it: the protocol-3 carrier has no mux frames,
-/// and upstream's close is the bare WS close. The same-instance
-/// pending-RPC drain (`driver.ts` `DRAIN_GRACE`) has no counterpart
-/// yet (S4): pending fs/update waiters carry over to the new link in
-/// the per-machine driver (`crate::machine_driver`), whose replies
-/// may arrive on either socket. Returns how many prior sockets were
-/// signalled.
+/// and upstream's close is the bare WS close.
+///
+/// Drain (round44 S4, `driver.ts:431-436,507-518`): the driver
+/// decides per replacement — a new hello `instance` loses every
+/// prior at once (bare 1008 now, reconcile restarted); the same
+/// instance with pending RPCs on the previous link drains for
+/// `DRAIN_GRACE` instead: the prior socket keeps its claim (marked
+/// `draining`, replies still routed socket-aware) and its 1008 is
+/// deferred to a timer at the drain expiry, which also expires the
+/// driver's draining entry. A zero-pending previous link closes at
+/// once exactly as before (the T13 shape). Deferred slice:
+/// upstream closes a drained socket early when its pending empties
+/// (`race(drained, sleep)`, `:507-518`); here it closes at expiry.
+/// Returns how many prior sockets were signalled *now*.
 fn claim_link_socket_machine(id: u64, machine: &str, hello: LinkHello) -> usize {
     // Registration hooks (§4.2): the driver learns this hello's
     // capabilities (the spawn-to-file `output-file` gate depends on
@@ -2886,33 +2942,100 @@ fn claim_link_socket_machine(id: u64, machine: &str, hello: LinkHello) -> usize 
     // `driver.ts:462-484`) right after the conn is bound below.
     let capabilities = hello.capabilities.clone();
     let processes = hello.processes.clone();
-    let (priors, out_tx): (Vec<mpsc::UnboundedSender<u16>>, mpsc::UnboundedSender<Vec<u8>>) = {
+    // Round44 P1: hello.links seeds the driver's peer-links set at
+    // registration (`driver.ts:453-456`); previously parsed and
+    // dropped here. Synthetic peer-close replays for ended links
+    // (P2, `driver.ts:491-503`) are not sent at claim.
+    let links = hello.links.clone();
+    let instance = hello.instance.clone();
+    let (priors, out_tx): (Vec<(u64, mpsc::UnboundedSender<u16>)>, mpsc::UnboundedSender<Vec<u8>>) = {
         let mut guard = LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.get_mut(&id) else {
             return 0;
         };
         entry.machine = Some(machine.to_owned());
         entry.hello = Some(hello);
+        entry.draining = false;
         let out_tx = entry.out_tx.clone();
-        // Superseded priors lose their claim as they are signalled,
-        // so a repeated claim cannot signal them twice.
-        let mut priors = Vec::new();
-        for (other_id, other) in guard.iter_mut() {
-            if *other_id != id && other.machine.as_deref() == Some(machine) {
-                other.machine = None;
-                other.hello = None;
-                priors.push(other.close_tx.clone());
-            }
-        }
+        // Priors keep their claim until the driver decides each
+        // one's disposition below (drain vs lose-now); a repeated
+        // claim then cannot signal a loser twice (its claim is
+        // cleared before signalling).
+        let priors = guard
+            .iter()
+            .filter(|(other_id, other)| **other_id != id && other.machine.as_deref() == Some(machine))
+            .map(|(other_id, other)| (*other_id, other.close_tx.clone()))
+            .collect();
         (priors, out_tx)
     };
-    // Bind the per-machine driver to this link (hello-accept):
-    // fs/update calls now ride this socket's outbound channel.
-    crate::machine_driver::register_conn(machine, id, out_tx);
+    // Bind the per-machine driver to this link (hello-accept) with
+    // the hello instance: fs/update calls now ride this socket's
+    // outbound channel, and the driver fails/drains the previous
+    // link's pending per the instance comparison.
+    let registration = crate::machine_driver::register_conn(machine, id, &instance, out_tx);
     let driver = crate::machine_driver::driver_for(machine);
     driver.set_capabilities(capabilities);
-    driver.on_connected(&processes);
-    priors.iter().filter(|sender| sender.send(LINK_CLOSE_CODE).is_ok()).count()
+    driver.seed_links(links);
+    if registration.restarted {
+        driver.on_connected_restarted(&processes);
+    } else {
+        driver.on_connected(&processes);
+    }
+    // Dispose of priors: lose-now -> clear claim + bare 1008;
+    // newly-draining -> keep claim marked draining, 1008 at expiry;
+    // already-draining (same instance again) -> untouched, its
+    // expiry timer is already running.
+    let mut signal_now: Vec<mpsc::UnboundedSender<u16>> = Vec::new();
+    let mut drain_timer: Option<(u64, Instant)> = None;
+    {
+        let mut guard = LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+        for (prior_id, close_tx) in &priors {
+            let Some(entry) = guard.get_mut(prior_id) else {
+                continue;
+            };
+            if entry.machine.as_deref() != Some(machine) {
+                continue;
+            }
+            let newly = !registration.restarted && registration.newly_draining.is_some_and(|(drained_id, _)| drained_id == *prior_id);
+            if entry.draining && !registration.restarted {
+                // Already draining from an earlier same-instance
+                // replacement: keep claim + running timer.
+            } else if newly {
+                entry.draining = true;
+                drain_timer = registration.newly_draining;
+            } else {
+                entry.machine = None;
+                entry.hello = None;
+                entry.draining = false;
+                signal_now.push(close_tx.clone());
+            }
+        }
+    }
+    let signalled = signal_now.iter().filter(|sender| sender.send(LINK_CLOSE_CODE).is_ok()).count();
+    if let Some((drained_id, expires_at)) = drain_timer {
+        let machine_owned = machine.to_owned();
+        let remaining = expires_at.saturating_duration_since(Instant::now());
+        tokio::spawn(async move {
+            tokio::time::sleep(remaining).await;
+            crate::machine_driver::driver_for(&machine_owned).expire_draining(drained_id);
+            let close_tx = {
+                let mut guard = LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.get_mut(&drained_id) {
+                    Some(entry) if entry.draining && entry.machine.as_deref() == Some(machine_owned.as_str()) => {
+                        entry.machine = None;
+                        entry.hello = None;
+                        entry.draining = false;
+                        Some(entry.close_tx.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(close_tx) = close_tx {
+                let _ = close_tx.send(LINK_CLOSE_CODE);
+            }
+        });
+    }
+    signalled
 }
 
 fn unregister_link_socket(id: u64) {
@@ -2941,13 +3064,15 @@ fn link_socket_machine(id: u64) -> Option<String> {
 
 /// The hello of the socket currently serving `machine`, if any
 /// (claimed at hello-accept; see [`claim_link_socket_machine`]).
+/// A draining superseded socket never wins: the claimant's hello
+/// is the live one.
 #[must_use]
 pub fn live_machine_hello(machine: &str) -> Option<LinkHello> {
     LINK_SOCKETS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .find(|entry| entry.machine.as_deref() == Some(machine))
+        .find(|entry| !entry.draining && entry.machine.as_deref() == Some(machine))
         .and_then(|entry| entry.hello.clone())
 }
 
@@ -2997,22 +3122,28 @@ pub enum MachineUpdateError {
 }
 
 /// Deliver one reassembled worker→home application message to the
-/// serving machine's driver (`crate::machine_driver`): `fs` and
-/// `update` replies whose `req` matches settle that waiter (upstream
-/// `deliverPending`), and spawn-leg replies (`started` / `failed` /
-/// `output` / `exit` / `stdin`) are parsed by
-/// [`crate::machine_wire::parse_process_reply`] and handed to
-/// `deliver_process`. Echo suppression is type-based in the responder
-/// (see `handle_frame`): every message of these consumed families is
-/// never echoed — including unmatched/unknown-id process messages
-/// (the driver returns `false`, upstream drops them silently,
-/// `driver.ts:530-558`) and malformed spawn-family JSON (parse
-/// `None`: dropped silently, link stays open — a deviation from
-/// upstream's codec-fail→link-end, chosen over killing the link for
-/// a worker bug; cf. the existing garbage legs). Unknown other
-/// types (the documented `peer-*` remainder, `ping`, …) keep the
-/// echo stand-in and are not delivered here. Returns whether a
-/// waiter/process settled.
+/// serving machine's driver (`crate::machine_driver`), socket-aware
+/// (`deliver_value_from`): `fs`, `update` and `peer` replies whose
+/// `req` matches settle that waiter on the shared pending counter
+/// (upstream `deliverPending` — replies on a draining socket, or on
+/// the active socket for a draining waiter, still land),
+/// spawn-leg replies (`started` / `failed` / `output` / `exit` /
+/// `stdin`) settle only from the active socket (a draining socket's
+/// process replies are ignored, `driver.ts:554-560`), and
+/// unsolicited `peer-closed{link}` deletes the link from the
+/// driver's links set (`deliver_peer_closed`, `:561-565`) from the
+/// current or a draining socket. Echo suppression is type-based in
+/// the responder (see `handle_frame`): every message of these
+/// consumed families — `fs`/`update`/`peer`/`peer-closed` plus the
+/// spawn family — is never echoed, including unmatched/unknown-id
+/// process messages and malformed peer/process shapes (the driver
+/// returns `false`, upstream drops them silently,
+/// `driver.ts:530-558`; malformed shapes drop silently with the
+/// link staying open — the spawn-family deviation noted here
+/// applies to peer shapes too, no echo). Unknown other types
+/// (`ping`, … — the peer remainder is gone in P1) keep the echo
+/// stand-in and are not delivered here. Returns whether a
+/// waiter/process/link settled.
 fn deliver_machine_app(socket_id: u64, app: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(app) else {
         return false;
@@ -3020,24 +3151,21 @@ fn deliver_machine_app(socket_id: u64, app: &[u8]) -> bool {
     let Some(msg_type) = crate::machine_wire::message_type(&value) else {
         return false;
     };
-    let is_rpc = matches!(msg_type, "fs" | "update");
+    let is_rpc = matches!(msg_type, "fs" | "update" | "peer");
     let is_process = matches!(msg_type, "started" | "failed" | "output" | "exit" | "stdin");
-    if !is_rpc && !is_process {
+    let is_peer_closed = msg_type == "peer-closed";
+    if !is_rpc && !is_process && !is_peer_closed {
         return false;
     }
     let Some(machine) = link_socket_machine(socket_id) else {
         return false;
     };
     let driver = crate::machine_driver::driver_for(&machine);
-    if is_rpc {
-        return driver.deliver_value(&value);
-    }
-    match crate::machine_wire::parse_process_reply(&value) {
-        Some(msg) => driver.deliver_process(msg),
-        // Malformed spawn-family message: dropped silently, never
-        // echoed (the responder suppresses by type); see above.
-        None => false,
-    }
+    // Socket-aware: RPC replies may settle current+draining pending;
+    // process replies require this socket to be the active one. A
+    // malformed spawn-family message parses to no delivery inside
+    // the driver (dropped silently, never echoed; see above).
+    driver.deliver_value_from(Some(socket_id), &value)
 }
 
 /// Ask the worker currently serving `machine` to update to
@@ -3557,14 +3685,15 @@ pub enum LinkHelloRefusal {
 ///    then close, other hello failures close silently;
 /// 6. Frames loop: every further reassembled application payload
 ///    that is not a second hello is echoed back as one Frames
-///    message (the stand-in's remainder, e.g. `ping`/`peer-*`),
-///    except `update`/`fs` replies and the spawn family
-///    (`started`/`failed`/`output`/`exit`/`stdin`), which are
-///    captured for delivery in the run loop
+///    message (the stand-in's remainder, e.g. `ping`), except
+///    `update`/`fs`/`peer` replies, unsolicited `peer-closed`, and
+///    the spawn family (`started`/`failed`/`output`/`exit`/`stdin`),
+///    which are captured for delivery in the run loop
 ///    ([`MachineLinkResponder::take_open_app`],
 ///    `crate::machine_driver`) and never echoed (upstream settles
 ///    the request with the first answer and logs later progress;
-///    unmatched/malformed process messages are dropped silently).
+///    unmatched/malformed process or peer messages are dropped
+///    silently — round44 P1 removed the `peer-*` echo remainder).
 ///
 /// Rekeying at 2^20 messages per direction and snapshot/resume
 /// (library-level, live-transport) are wired here; mux
@@ -4020,17 +4149,18 @@ impl MachineLinkResponder {
         }
         // Open: a second hello is refused by the worker codec
         // upstream; anything else is echoed by this slice's driver
-        // stand-in, except `update`/`fs` replies and the spawn
+        // stand-in, except `update`/`fs`/`peer` replies,
+        // unsolicited `peer-closed` (round44 P1), and the spawn
         // family (`started`/`failed`/`output`/`exit`/`stdin`) —
         // captured for the run loop's delivery to the machine driver
         // and never echoed (echoing would also burn a send nonce the
         // worker never reads). Suppression is by `type` alone: an
         // unmatched/unknown-id process message and a malformed
-        // spawn-family message (parse `None` downstream) are dropped
-        // silently here too, not echoed (§1.6.1; malformed-spawn
-        // deviation noted at `deliver_machine_app`). Unknown other
-        // types (the documented `peer-*` remainder, `ping`, …) keep
-        // the echo verbatim.
+        // spawn- or peer-family message (parse `None` downstream)
+        // are dropped silently here too, not echoed (§1.6.1;
+        // malformed-spawn deviation noted at `deliver_machine_app`
+        // now also covers malformed peer shapes). Unknown other
+        // types (`ping`, …) keep the echo verbatim.
         let parsed = serde_json::from_slice::<Value>(&app).ok();
         let msg_type = parsed
             .as_ref()
@@ -4041,7 +4171,7 @@ impl MachineLinkResponder {
         self.open_app = Some(app.clone());
         if matches!(
             msg_type.as_deref(),
-            Some("update" | "fs" | "started" | "failed" | "output" | "exit" | "stdin")
+            Some("update" | "fs" | "peer" | "peer-closed" | "started" | "failed" | "output" | "exit" | "stdin")
         ) {
             return Ok(MachineLinkReply {
                 send: Vec::new(),
@@ -4452,7 +4582,7 @@ async fn machine_link_ws_run(
                         // Bind the HTTP machine store to this link:
                         // paired key persisted, invite spent on a
                         // fresh join, hello overlay live.
-                        crate::routes_misc::machine_link_accepted(socket_id, &machine, &hello, key, "websocket");
+                        crate::routes_misc::machine_link_accepted(socket_id, &machine, &hello, key, "websocket", None);
                     }
                     let mut fresh = LinkKeepalive::new();
                     // `heard` starts true, so this first tick pings.
@@ -4701,7 +4831,10 @@ async fn machine_iroh_conn_serve(
                             (session.machine().map(str::to_owned), session.hello().cloned(), session.worker_key())
                         {
                             claim_link_socket_machine(socket_id, &machine, hello.clone());
-                            crate::routes_misc::machine_link_accepted(socket_id, &machine, &hello, key, "iroh");
+                            // Route snapshot at accept (refreshed at
+                            // list time via `iroh_conn_paths`).
+                            let route = iroh_conn_paths(socket_id);
+                            crate::routes_misc::machine_link_accepted(socket_id, &machine, &hello, key, "iroh", route);
                         }
                     }
                 }
@@ -6351,6 +6484,9 @@ mod tests {
         // registered on this responder's machine), and malformed:
         // dropped silently by type, link stays open (deviation from
         // upstream codec-fail link-end, see `deliver_machine_app`).
+        // Round44 P1 flips the former peer echo pin: `peer` replies
+        // and unsolicited `peer-closed` (valid or malformed) are
+        // likewise consumed by type, never echoed.
         for payload in [
             br#"{"type":"started","id":"nope","pid":1000}"#.as_slice(),
             br#"{"type":"failed","id":"nope","request":"start","message":"boom"}"#.as_slice(),
@@ -6358,22 +6494,25 @@ mod tests {
             br#"{"type":"stdin","id":"nope","req":99,"ok":true}"#.as_slice(),
             br#"{"type":"exit","id":"nope","bytes":0,"code":0}"#.as_slice(),
             br#"{"type":"started","id":123}"#.as_slice(),
+            br#"{"type":"peer","req":99,"ok":true}"#.as_slice(),
+            br#"{"type":"peer","req":99,"ok":false,"message":"boom"}"#.as_slice(),
+            br#"{"type":"peer-closed","link":"l1"}"#.as_slice(),
+            br#"{"type":"peer-closed"}"#.as_slice(),
+            br#"{"type":"peer","ok":true}"#.as_slice(),
         ] {
             let sealed = frames_encrypt(&mut transport, payload);
             let reply = responder.handle_carrier_message(&sealed).unwrap();
             assert!(
                 reply.send.is_empty() && !reply.close_after,
-                "spawn family must not echo: {}",
+                "spawn/peer family must not echo: {}",
                 String::from_utf8_lossy(payload)
             );
-            assert!(responder.is_open(), "link stays open after dropped spawn message");
+            assert!(responder.is_open(), "link stays open after dropped spawn/peer message");
             assert_eq!(responder.take_open_app().as_deref(), Some(payload), "captured for driver delivery");
         }
-        // Unknown other types keep the documented echo remainder.
-        for payload in [
-            br#"{"type":"ping"}"#.as_slice(),
-            br#"{"type":"peer-closed","link":"l1"}"#.as_slice(),
-        ] {
+        // Unknown other types keep the echo remainder (`ping` only —
+        // the peer remainder is gone).
+        for payload in [br#"{"type":"ping"}"#.as_slice()] {
             let sealed = frames_encrypt(&mut transport, payload);
             let reply = responder.handle_carrier_message(&sealed).unwrap();
             assert_eq!(reply.send.len(), 1, "echo remainder: {}", String::from_utf8_lossy(payload));
@@ -6416,7 +6555,87 @@ mod tests {
         ));
         assert!(!deliver_machine_app(socket_id, br#"{"type":"ping"}"#));
         assert!(!deliver_machine_app(socket_id, b"not json"));
+        // Peer family (P1): unknown-req replies and malformed shapes
+        // drop (false here; echo suppression is by type in the
+        // responder), while a well-formed unsolicited peer-closed is
+        // consumed even for an unseeded link.
+        assert!(!deliver_machine_app(socket_id, br#"{"type":"peer","req":99,"ok":true}"#));
+        assert!(!deliver_machine_app(socket_id, br#"{"type":"peer-closed"}"#));
+        assert!(!deliver_machine_app(socket_id, br#"{"type":"peer","ok":true}"#));
+        assert!(deliver_machine_app(socket_id, br#"{"type":"peer-closed","link":"ghost"}"#));
         unregister_link_socket(socket_id);
+    }
+
+    #[tokio::test]
+    async fn link_peer_call_lands_on_current_conn_after_replacement_and_peer_closed_dispatches() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let machine = "tape-peer";
+        let hello = |links: Vec<String>| LinkHello {
+            protocol: 3,
+            os: "linux".to_owned(),
+            arch: "x64".to_owned(),
+            home: "/home/worker".to_owned(),
+            shell: None,
+            instance: "inst-peer".to_owned(),
+            processes: Vec::new(),
+            links,
+            version: None,
+            capabilities: Vec::new(),
+        };
+        let (close_tx1, _close_rx1) = mpsc::unbounded_channel::<u16>();
+        let (out_tx1, mut rx1) = mpsc::unbounded_channel::<Vec<u8>>();
+        let sock1 = register_link_socket(close_tx1, out_tx1);
+        claim_link_socket_machine(sock1, machine, hello(vec!["seed1".to_owned()]));
+        let driver = crate::machine_driver::driver_for(machine);
+        assert_eq!(driver.links(), HashSet::from(["seed1".to_owned()]), "claim seeds hello.links");
+        // Same-instance replacement: sock2 becomes the current conn.
+        let (close_tx2, _close_rx2) = mpsc::unbounded_channel::<u16>();
+        let (out_tx2, mut rx2) = mpsc::unbounded_channel::<Vec<u8>>();
+        let sock2 = register_link_socket(close_tx2, out_tx2);
+        claim_link_socket_machine(sock2, machine, hello(vec!["seed1".to_owned()]));
+        // peer_call lands on the current conn only.
+        let pending = std::sync::Arc::clone(&driver);
+        let task = tokio::spawn(async move {
+            pending
+                .peer_call(crate::machine_wire::PeerCall::Accept {
+                    link: "l-new".to_owned(),
+                    key: "k-other".to_owned(),
+                })
+                .await
+        });
+        let frame: Value = serde_json::from_slice(&rx2.recv().await.expect("peer frame on current conn")).expect("parses");
+        assert_eq!(frame["type"], "peer-accept");
+        assert_eq!(frame["link"], "l-new");
+        assert!(rx1.try_recv().is_err(), "superseded conn gets no peer frame");
+        let req = frame["req"].as_u64().expect("req");
+        // Unknown-req peer reply on the current conn matches nothing.
+        assert!(!deliver_machine_app(sock2, br#"{"type":"peer","req":9999,"ok":true}"#));
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        // Correct reply dispatched by req settles; accept-ok adds the link.
+        let reply = format!(r#"{{"type":"peer","req":{req},"ok":true}}"#);
+        assert!(deliver_machine_app(sock2, reply.as_bytes()));
+        assert_eq!(
+            task.await.expect("task"),
+            Ok(crate::machine_wire::PeerReply {
+                req,
+                ok: true,
+                message: None
+            })
+        );
+        assert!(driver.links().contains("l-new") && driver.links().contains("seed1"));
+        // Unsolicited peer-closed on the current conn deletes its link.
+        assert!(deliver_machine_app(sock2, br#"{"type":"peer-closed","link":"seed1"}"#));
+        assert!(!driver.links().contains("seed1"));
+        // Malformed peer shapes drop silently, set untouched.
+        assert!(!deliver_machine_app(sock2, br#"{"type":"peer-closed"}"#));
+        assert!(!deliver_machine_app(sock2, br#"{"type":"peer","ok":true}"#));
+        assert!(driver.links().contains("l-new"));
+        // A stale socket's peer-closed must not delete (no longer serving).
+        assert!(!deliver_machine_app(sock1, br#"{"type":"peer-closed","link":"l-new"}"#));
+        assert!(driver.links().contains("l-new"));
+        unregister_link_socket(sock2);
+        unregister_link_socket(sock1);
     }
 
     #[test]
@@ -6808,6 +7027,126 @@ mod tests {
         assert_eq!(machine_link_socket_count(), before);
     }
 
+    #[tokio::test]
+    async fn link_claim_new_instance_restarts_processes_and_closes_prior_now() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let before = machine_link_socket_count();
+        let machine = "tape-restart-claim";
+        let hello = |instance: &str| LinkHello {
+            protocol: 3,
+            os: "linux".to_owned(),
+            arch: "x64".to_owned(),
+            home: "/home/worker".to_owned(),
+            shell: None,
+            instance: instance.to_owned(),
+            processes: Vec::new(),
+            links: Vec::new(),
+            version: Some("0.2.0".to_owned()),
+            capabilities: Vec::new(),
+        };
+        let (close1_tx, mut close1_rx) = mpsc::unbounded_channel::<u16>();
+        let (out1_tx, mut out1_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let sock1 = register_link_socket(close1_tx, out1_tx);
+        assert_eq!(claim_link_socket_machine(sock1, machine, hello("inst-a")), 0);
+        // A started process on link 1.
+        let driver = crate::machine_driver::driver_for(machine);
+        let spawn_driver = Arc::clone(&driver);
+        let spec = crate::machine_wire::SpawnSpec {
+            argv: vec!["/bin/echo".to_owned()],
+            cwd: "/work".to_owned(),
+            env: std::collections::BTreeMap::new(),
+            stdin: false,
+            output_file: None,
+        };
+        let spawn_task = tokio::spawn(async move { spawn_driver.spawn(spec).await });
+        let start: Value = serde_json::from_slice(&out1_rx.recv().await.expect("start frame")).expect("start parses");
+        let pid_id = start.get("id").and_then(Value::as_str).expect("start id").to_owned();
+        let started = serde_json::to_vec(&json!({"type": "started", "id": pid_id, "pid": 777})).unwrap();
+        assert!(deliver_machine_app(sock1, &started), "started settles on link 1");
+        let handle = spawn_task.await.expect("spawn task").expect("spawn ok");
+        assert!(handle.is_running());
+        // Link 2 with a NEW instance: claim restarts (driver.ts:431) —
+        // prior closes bare 1008 now and the process is lost Restarted.
+        let (close2_tx, _close2_rx) = mpsc::unbounded_channel::<u16>();
+        let sock2 = register_link_socket(close2_tx, mpsc::unbounded_channel::<Vec<u8>>().0);
+        assert_eq!(
+            claim_link_socket_machine(sock2, machine, hello("inst-b")),
+            1,
+            "new-instance prior signalled now"
+        );
+        assert_eq!(close1_rx.try_recv(), Ok(LINK_CLOSE_CODE), "prior socket bare 1008");
+        assert_eq!(
+            handle.wait_exit().await,
+            Err(crate::machine_driver::SpawnError::ProcessLost(
+                crate::machine_driver::ProcessLostReason::Restarted
+            )),
+            "instance-change claim took the restarted reconcile path"
+        );
+        assert_eq!(
+            live_machine_hello(machine).map(|h| h.instance),
+            Some("inst-b".to_owned()),
+            "claimant hello is live"
+        );
+        unregister_link_socket(sock1);
+        unregister_link_socket(sock2);
+        assert_eq!(machine_link_socket_count(), before);
+    }
+
+    #[tokio::test]
+    async fn link_claim_same_instance_pending_defers_prior_close_and_delivers_via_old_socket() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let before = machine_link_socket_count();
+        let machine = "tape-drain-claim";
+        let hello = |instance: &str| LinkHello {
+            protocol: 3,
+            os: "linux".to_owned(),
+            arch: "x64".to_owned(),
+            home: "/home/worker".to_owned(),
+            shell: None,
+            instance: instance.to_owned(),
+            processes: Vec::new(),
+            links: Vec::new(),
+            version: Some("0.2.0".to_owned()),
+            capabilities: Vec::new(),
+        };
+        let (close1_tx, mut close1_rx) = mpsc::unbounded_channel::<u16>();
+        let (out1_tx, mut out1_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let sock1 = register_link_socket(close1_tx, out1_tx);
+        assert_eq!(claim_link_socket_machine(sock1, machine, hello("inst-a")), 0);
+        // An fs call in flight on link 1 (pending at replacement).
+        let driver = crate::machine_driver::driver_for(machine);
+        let call_driver = Arc::clone(&driver);
+        let task = tokio::spawn(async move { call_driver.fs_call(crate::machine_wire::FileCall::Stat { path: "/a".into() }).await });
+        let frame: Value = serde_json::from_slice(&out1_rx.recv().await.expect("fs frame")).expect("fs parses");
+        let req = frame.get("req").and_then(Value::as_u64).expect("fs req");
+        // Link 2 same instance: prior drains — no 1008 now.
+        let (close2_tx, _close2_rx) = mpsc::unbounded_channel::<u16>();
+        let sock2 = register_link_socket(close2_tx, mpsc::unbounded_channel::<Vec<u8>>().0);
+        assert_eq!(
+            claim_link_socket_machine(sock2, machine, hello("inst-a")),
+            0,
+            "same-instance pending prior is not signalled now (drain)"
+        );
+        assert_eq!(
+            close1_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "draining socket stays open during the grace window"
+        );
+        // Its RPC reply arriving on the OLD socket still settles the waiter.
+        let reply = serde_json::to_vec(&json!({"type": "fs", "req": req, "ok": true, "result": {"type": "file", "size": 4, "mtimeMs": 1}}))
+            .unwrap();
+        assert!(deliver_machine_app(sock1, &reply), "draining-socket RPC reply delivers");
+        assert!(task.await.expect("fs task").is_ok(), "waiter settles during drain");
+        assert_eq!(
+            live_machine_hello(machine).map(|h| h.instance),
+            Some("inst-a".to_owned()),
+            "claimant hello wins over the draining one"
+        );
+        unregister_link_socket(sock1);
+        unregister_link_socket(sock2);
+        assert_eq!(machine_link_socket_count(), before);
+    }
+
     /// Admitted responder+initiator pair for an arbitrary machine name
     /// (`link_admitted` pins `"ws1"`; the spawn duplex test needs a
     /// machine unique to its driver so parallel registry tests cannot
@@ -7144,12 +7483,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn iroh_route_selection_upstream_order() {
+        use std::time::Duration as D;
+        // No open path: upstream omits `route`.
+        assert_eq!(select_iroh_route(&[]), None);
+        // Selected wins even when relayed/slower than a direct path.
+        assert_eq!(
+            select_iroh_route(&[(false, false, D::from_millis(1)), (true, true, D::from_millis(90))]),
+            Some(("relayed", 90))
+        );
+        // No selected: direct before relayed regardless of rtt.
+        assert_eq!(
+            select_iroh_route(&[(false, true, D::from_millis(1)), (false, false, D::from_millis(50))]),
+            Some(("direct", 50))
+        );
+        // Among directs: lowest rtt; sub-ms truncation like the binding.
+        assert_eq!(
+            select_iroh_route(&[
+                (false, false, D::from_micros(900)),
+                (false, false, D::from_micros(300)),
+                (false, true, D::from_micros(100)),
+            ]),
+            Some(("direct", 0))
+        );
+        // Relay-only: lowest relay rtt, integer ms.
+        assert_eq!(
+            select_iroh_route(&[(false, true, D::from_millis(12)), (false, true, D::from_millis(7))]),
+            Some(("relayed", 7))
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn iroh_serve_loopback_duplex_spawn_and_close_live() {
         use crate::machine_driver::ExitOutcome;
         use crate::machine_wire::SpawnSpec;
         let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
         let machine = "iroh-tape-1";
+        // The HTTP store record `machine_add` would have created:
+        // hello-accept binds its stored status overlay there.
+        crate::routes_misc::seed_machine_record_for_test(machine);
         let sockets_before = machine_link_socket_count();
         let config = iroh_test_config(machine);
         let home_pub = config.home_public_key();
@@ -7183,6 +7556,34 @@ mod tests {
         }
         assert!(claimed, "hello-accept claims the socket registry over iroh");
         assert!(machine_iroh_link_conn_count() >= 1, "iroh close registry holds the conn");
+        // Route/rtt (r44 blocker 2): the live conn yields a paths
+        // snapshot a moment after accept at the latest, and the
+        // list-time overlay over the stored status carries
+        // route.path ∈ {direct, relayed} with a numeric rtt ≥ 0.
+        let mut route: Option<(&str, u64)> = None;
+        for _ in 0..100 {
+            for (socket_id, _conn) in iroh_link_conns_snapshot() {
+                if let Some(found) = iroh_conn_paths(socket_id) {
+                    route = Some(found);
+                    break;
+                }
+            }
+            if route.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (route_path, route_rtt) = route.expect("iroh conn paths yield a route after accept");
+        assert!(matches!(route_path, "direct" | "relayed"), "route path literal: {route_path}");
+        let stored = crate::routes_misc::machine_live_status(machine).expect("stored online status after iroh accept");
+        let overlaid = crate::routes_misc::machine_route_overlay(&stored, Some((route_path, route_rtt)));
+        assert_eq!(overlaid.pointer("/connection/type"), Some(&json!("iroh")));
+        assert_eq!(overlaid.pointer("/connection/route/path"), Some(&json!(route_path)));
+        let rtt = overlaid
+            .pointer("/connection/route/rtt")
+            .and_then(Value::as_i64)
+            .expect("route rtt is an integer number");
+        assert!(rtt >= 0, "route rtt non-negative: {rtt}");
         let driver = crate::machine_driver::live_driver(machine).expect("driver live after iroh claim");
         assert_eq!(driver.capabilities(), ["output-file"]);
 

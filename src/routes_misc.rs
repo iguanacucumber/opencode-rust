@@ -13445,12 +13445,21 @@ fn record_proven_worker_key(rec: &mut MachineRecord, key_b64: &str) {
 /// on the Iroh carrier) goes live until the socket drops. Called
 /// from the link run loop at hello-accept
 /// (`tunnel_ws::machine_link_ws_run` / the Iroh serve loop).
+///
+/// `route` is the Iroh path snapshot at accept time
+/// (`(path, rtt_ms)` with upstream's `"direct"`/`"relayed"`
+/// literals, schema `Machine.Transport`) for the Iroh carrier and
+/// `None` on WebSocket (whose transport carries no route): stored
+/// as `connection.route` on iroh statuses. List reads refresh it
+/// live via [`machine_route_overlay`] (upstream reads the route
+/// from `conn.paths()` on each status read, `iroh.ts:137-150`).
 pub(crate) fn machine_link_accepted(
     socket_id: u64,
     machine: &str,
     hello: &crate::tunnel_ws::LinkHello,
     worker_key: [u8; 32],
     connection_type: &str,
+    route: Option<(&str, u64)>,
 ) {
     let mut status = json!({
         "type": "online",
@@ -13461,7 +13470,13 @@ pub(crate) fn machine_link_accepted(
         map.insert("version".to_owned(), json!(version));
     }
     if let Some(map) = status.as_object_mut() {
-        map.insert("connection".to_owned(), json!({"type": connection_type}));
+        let mut connection = json!({"type": connection_type});
+        if let Some((path, rtt_ms)) = route
+            && let Some(conn_map) = connection.as_object_mut()
+        {
+            conn_map.insert("route".to_owned(), json!({"path": path, "rtt": rtt_ms}));
+        }
+        map.insert("connection".to_owned(), connection);
     }
     let key_b64 = base64url(&worker_key);
     let mut guard = lock_machines();
@@ -13520,6 +13535,126 @@ pub(crate) fn machine_link_dropped(socket_id: u64, machine: &str) {
     if rec.live_socket == Some(socket_id) {
         rec.live_socket = None;
         rec.online_status = None;
+    }
+}
+
+/// The stored live `online` status overlay for `machine`, if any
+/// (in-crate tests / diagnostics; list reads apply the fresh-route
+/// overlay on top of this snapshot, see [`machine_route_overlay`]).
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn machine_live_status(name: &str) -> Option<Value> {
+    lock_machines()
+        .iter()
+        .find(|m| m.name == name)
+        .and_then(|m| m.online_status.clone())
+}
+
+/// Test-only: insert an empty machine record so a tunnel_ws
+/// loopback serve test's hello-accept binds a stored status
+/// (`machine_link_accepted` no-ops for unknown names, as in
+/// production where `machine_add` creates the record first).
+#[cfg(test)]
+pub(crate) fn seed_machine_record_for_test(name: &str) {
+    let mut guard = lock_machines();
+    guard.retain(|m| m.name != name);
+    guard.push(MachineRecord {
+        name: name.to_owned(),
+        reach: json!([]),
+        invite_secret: String::new(),
+        invite_expires: 0,
+        invite_replace: false,
+        worker_key: None,
+        live_socket: None,
+        online_status: None,
+        refusal: None,
+    });
+}
+
+/// List-time Iroh route freshness (upstream `describe()` is read on
+/// each status read, `iroh.ts:137-150`): when `route` is a live
+/// `conn.paths()` snapshot for this machine's iroh connection, the
+/// returned status carries it as `connection.route`; anything else
+/// (websocket carrier, paths momentarily empty, no live conn)
+/// returns the stored status unchanged.
+pub(crate) fn machine_route_overlay(status: &Value, route: Option<(&str, u64)>) -> Value {
+    let Some((path, rtt_ms)) = route else {
+        return status.clone();
+    };
+    if status.pointer("/connection/type").and_then(Value::as_str) != Some("iroh") {
+        return status.clone();
+    }
+    let mut out = status.clone();
+    if let Some(conn) = out.pointer_mut("/connection").and_then(Value::as_object_mut) {
+        conn.insert("route".to_owned(), json!({"path": path, "rtt": rtt_ms}));
+    }
+    out
+}
+
+#[cfg(test)]
+mod machine_route_tests {
+    use super::*;
+
+    fn hello() -> crate::tunnel_ws::LinkHello {
+        crate::tunnel_ws::LinkHello {
+            protocol: 3,
+            os: "linux".to_owned(),
+            arch: "x64".to_owned(),
+            home: "/home/worker".to_owned(),
+            shell: Some("sh".to_owned()),
+            instance: "inst-route-test".to_owned(),
+            processes: Vec::new(),
+            links: Vec::new(),
+            version: Some("0.2.0".to_owned()),
+            capabilities: Vec::new(),
+        }
+    }
+
+    fn seed_record(name: &str) {
+        let mut guard = lock_machines();
+        guard.retain(|m| m.name != name);
+        guard.push(MachineRecord {
+            name: name.to_owned(),
+            reach: json!([]),
+            invite_secret: String::new(),
+            invite_expires: 0,
+            invite_replace: false,
+            worker_key: None,
+            live_socket: None,
+            online_status: None,
+            refusal: None,
+        });
+    }
+
+    #[test]
+    fn accepted_iroh_overlay_carries_route_and_websocket_does_not() {
+        // Iroh accept with a route snapshot: connection.route set
+        // with upstream literals and integer-ms rtt.
+        seed_record("route-iroh");
+        machine_link_accepted(991, "route-iroh", &hello(), [9u8; 32], "iroh", Some(("direct", 3)));
+        let status = machine_live_status("route-iroh").expect("iroh status stored");
+        assert_eq!(status.pointer("/connection/type"), Some(&json!("iroh")));
+        assert_eq!(status.pointer("/connection/route/path"), Some(&json!("direct")));
+        assert_eq!(status.pointer("/connection/route/rtt"), Some(&json!(3)));
+        // Websocket accept passes no route: no route key at all.
+        seed_record("route-ws");
+        machine_link_accepted(992, "route-ws", &hello(), [9u8; 32], "websocket", None);
+        let status = machine_live_status("route-ws").expect("ws status stored");
+        assert_eq!(status.pointer("/connection/type"), Some(&json!("websocket")));
+        assert!(status.pointer("/connection/route").is_none(), "ws must carry no route: {status}");
+    }
+
+    #[test]
+    fn list_overlay_refreshes_route_only_for_iroh() {
+        let stored = json!({"type": "online", "os": "linux", "arch": "x64", "connection": {"type": "iroh"}});
+        let refreshed = machine_route_overlay(&stored, Some(("relayed", 42)));
+        assert_eq!(refreshed.pointer("/connection/route/path"), Some(&json!("relayed")));
+        assert_eq!(refreshed.pointer("/connection/route/rtt"), Some(&json!(42)));
+        // No live snapshot: stored status unchanged.
+        assert_eq!(machine_route_overlay(&stored, None), stored);
+        // Websocket statuses never gain a route.
+        let ws = json!({"type": "online", "os": "linux", "arch": "x64", "connection": {"type": "websocket"}});
+        assert_eq!(machine_route_overlay(&ws, Some(("direct", 1))), ws);
     }
 }
 
@@ -13735,8 +13870,14 @@ async fn machine_list(State(s): State<crate::AppState>, headers: HeaderMap) -> i
     let data: Vec<Value> = guard
         .iter()
         .map(|rec| {
+            // Iroh route freshness: override the accept-time snapshot
+            // with the live conn's current selected path when the
+            // connection is still registered (paths can appear or
+            // change after hello-accept, e.g. a redial whose paths
+            // the home reports a moment later).
+            let fresh_route = rec.live_socket.and_then(crate::tunnel_ws::iroh_conn_paths);
             let status = if let Some(online) = &rec.online_status {
-                online.clone()
+                machine_route_overlay(online, fresh_route)
             } else if let Some(reason) = &rec.refusal {
                 json!({"type": "incompatible", "reason": reason})
             } else if rec.worker_key.is_some() {
@@ -13818,10 +13959,15 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
     // Iroh reach append (upstream `handlers/machine.ts:684-688`:
     // validate payload reach → maybe-bind → append
     // `{type:"iroh"}` after caller URLs → join-length recheck below).
-    // The append happens only when this node's home endpoint binds
-    // (bounded wait); bind failure/timeout keeps the WS-only reach,
-    // upstream's fallback. The appended list is what the join carries,
-    // what the store keeps, and what the response returns.
+    // Record this directory's `experimental.machine_relays` before the
+    // first bind attempt (idempotent; ignored once bound) so the
+    // endpoint preset and the appended entry agree — the entry gains
+    // `"relays":[…]` only under a non-empty custom config. The append
+    // happens only when this node's home endpoint binds (bounded
+    // wait); bind failure/timeout keeps the WS-only reach, upstream's
+    // fallback. The appended list is what the join carries, what the
+    // store keeps, and what the response returns.
+    crate::machine_iroh::init_home_relays(&s.directory);
     let mut reach_with_iroh = reach_arr.clone();
     let bound = tokio::time::timeout(std::time::Duration::from_secs(5), crate::machine_iroh::home_endpoint())
         .await
@@ -14656,6 +14802,153 @@ async fn machine_file_list(
         }
     }
     Json(json!({"data": entries})).into_response()
+}
+
+/// Lenient base64 for the write body's `bytes` field: standard
+/// alphabet via [`base64_decode`], also accepting the base64url
+/// alphabet (`-`/`_`) a JSON shim may emit instead.
+fn machine_write_bytes_decode(text: &str) -> Option<Vec<u8>> {
+    let translated: String = text
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            other => other,
+        })
+        .collect();
+    base64_decode(&translated)
+}
+
+/// `POST /api/experimental/machine/file/write` (r44 blocker 1):
+/// Rust-only bridge endpoint — upstream has NO HTTP file-write
+/// route (`handlers/machine.ts` serves ticket/read/list only;
+/// `files.write` is the in-process `Machines.get().files` surface),
+/// so the machine-iroh shim proxies that surface here. Shape
+/// mirrors the read/list routes: the machine path as
+/// `?path=<machine>:<rest>` (or a JSON body `path`, optionally
+/// split `machine` + `/absolute|~/…` path) and the bytes as a
+/// JSON `{"bytes": "<base64>"}` body (a non-JSON body is taken as
+/// the raw bytes). Ticket/auth gating is exactly
+/// `machine_file_read`'s (stateless `?ticket=` for the exact path
+/// text, else Basic; both 401s verbatim), then the machines flag
+/// gate. A live machine's write goes over the driver
+/// (`fs_call(FileCall::Write)`, whose `MAX_MESSAGE` precheck bounds
+/// the size); §1.5 errors map via [`machine_worker_error`] exactly
+/// as read/list (write-class refusals never surface as
+/// NotFound/WrongKind — the driver maps them to `Failed`). No
+/// local-alias fallback for machines: registered-but-offline is
+/// the 503 offline body, an unknown name the 404
+/// `MachineNotFoundError`. Workspace paths keep the read/list
+/// local confined behaviour (the workspace registry is local
+/// disk), writing via `machine_resolve` + `fs::write`.
+/// Success is `200 {"data": null}` (the void write result).
+async fn machine_file_write(
+    State(s): State<crate::AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    // Body first only to locate the path text (the ticket HMAC
+    // binds it) and the bytes; auth/gate/parse order below then
+    // mirrors `machine_file_read` exactly.
+    let parsed = serde_json::from_slice::<Value>(&body).ok().filter(|v| v.is_object());
+    let body_text = parsed.as_ref().and_then(|v| {
+        let path = v.get("path").and_then(Value::as_str)?;
+        Some(match v.get("machine").and_then(Value::as_str) {
+            Some(machine) if path.starts_with('/') || path.starts_with('~') => format!("{machine}:{path}"),
+            _ => path.to_owned(),
+        })
+    });
+    let bytes: Result<Vec<u8>, &'static str> = if let Some(obj) = &parsed {
+        match obj.get("bytes") {
+            Some(Value::String(text)) => machine_write_bytes_decode(text).ok_or("bytes must be a base64 string"),
+            Some(_) => Err("bytes must be a base64 string"),
+            None => Err("bytes is required and must be a base64 string"),
+        }
+    } else {
+        Ok(body.to_vec())
+    };
+    let Some(text) = machine_path_text(&q).or(body_text) else {
+        return bad_request("path is required and must be a string");
+    };
+    // Ticket/auth first (upstream read order), then flag gate.
+    if let Some(password) = server_password() {
+        if let Some(ticket) = q.get("ticket") {
+            if !machine_ticket_valid(ticket, &text, &password, crate::types::now_ms()) {
+                return err_status(
+                    StatusCode::UNAUTHORIZED,
+                    crate::types::err_body(
+                        "UnauthorizedError",
+                        "File ticket is invalid, expired or for another path",
+                        Vec::new(),
+                    ),
+                );
+            }
+        } else if !basic_auth_matches(&headers, &password) {
+            return err_status(
+                StatusCode::UNAUTHORIZED,
+                crate::types::err_body("UnauthorizedError", "Authentication required", Vec::new()),
+            );
+        }
+    }
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let (kind, rest) = match parse_machine_path(&text) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(message) => return bad_request(message),
+    };
+    let offline = |name: &str| {
+        err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                &format!("machine {name} is offline"),
+                vec![("service", json!(name))],
+            ),
+        )
+    };
+    match &kind {
+        MachinePrefix::Workspace(_) => {
+            let (machine, target) = match machine_resolve(&s, &kind, &rest, &text) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match std::fs::write(&target, &bytes) {
+                Ok(()) => Json(json!({"data": null})).into_response(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => file_not_found(&text),
+                Err(e) => machine_serve_error(&machine, &text, &e),
+            }
+        }
+        MachinePrefix::Machine(name) => {
+            if !machine_registered(name) {
+                return machine_not_found(name);
+            }
+            let Some((name, driver)) = machine_worker_driver(&kind) else {
+                return offline(name);
+            };
+            let Some(path) = machine_worker_path(&name, &rest) else {
+                return offline(&name);
+            };
+            use crate::machine_driver::FsOutcome;
+            match driver.fs_call(crate::machine_wire::FileCall::Write { path, bytes }).await {
+                Ok(FsOutcome::Unit) => Json(json!({"data": null})).into_response(),
+                Ok(_) => err_status(
+                    StatusCode::CONFLICT,
+                    crate::types::err_body(
+                        "ConflictError",
+                        &format!("{name} could not serve {text}: unexpected write result"),
+                        vec![("resource", json!(text))],
+                    ),
+                ),
+                Err(e) => machine_worker_error(&name, &text, "File", e),
+            }
+        }
+    }
 }
 
 static PUSH_DEVICES: Mutex<Vec<Value>> = Mutex::new(Vec::new());
@@ -16382,6 +16675,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/machine/file/ticket", post(machine_file_ticket))
         .route("/api/experimental/machine/file/read", get(machine_file_read))
         .route("/api/experimental/machine/file/list", get(machine_file_list))
+        .route("/api/experimental/machine/file/write", post(machine_file_write))
         .route(
             "/api/experimental/machine/link",
             get(machine_link_upgrade).post(machine_link_upgrade).head(machine_link_upgrade),

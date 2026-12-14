@@ -5897,3 +5897,235 @@ fn machine_routes_shell_delete_kills_via_worker_leg() {
     assert_eq!(status, 200, "machine shell delete list body: {body}");
     assert_contains(&body, "\"data\":[]", "machine shell delete record gone");
 }
+
+// ---------------------------------------------------------------------------
+// Round44 iroh-probe blocker 1 legs: `POST
+// /api/experimental/machine/file/write` — the Rust-only HTTP bridge
+// for the worker `files.write` surface (upstream has no HTTP write
+// route; `handlers/machine.ts` serves ticket/read/list only). The
+// snow fake worker answers `fs` write frames; §1.5 mapping mirrors
+// the read legs, except write-class refusals (`not_found`) map to
+// `Failed` (driver `allowsRefusal` is false for write) → 409.
+// ---------------------------------------------------------------------------
+
+/// Fire a machine file write on a background thread (the test
+/// thread then plays the worker: receive the `fs` frame, reply, join).
+fn machine_routes_file_write_async(port: u16, path: &str, body: &str) -> std::thread::JoinHandle<(u16, String)> {
+    let path = path.to_owned();
+    let body = body.to_owned();
+    std::thread::spawn(move || http_request_auth("POST", port, &path, Some(&body), Some(AUTH)))
+}
+
+/// Worker-served file write end to end: the home sends
+/// `{type:"fs", req, call:"write", path, bytes}` over the link, the
+/// worker's `result:null` reply serves `200 {"data":null}`, and
+/// write refusals map §1.5-style (403 permission causes, 409
+/// otherwise). Gating mirrors file/read: a present `?ticket=` is
+/// validated for the exact path text in place of Basic, a bad
+/// ticket is 401 before anything reaches the worker.
+#[test]
+fn machine_routes_file_write_via_worker_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_j, home, secret, _b, _jj) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [41u8; 32], "gpu", "file-write");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "file-write");
+
+    // Mint a read ticket for the write path text (the stateless
+    // ticket binds the exact path; the write gate reuses it).
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/file/ticket",
+        Some("{\"path\":\"gpu:/note.bin\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "machine file write ticket mint body: {body}");
+    let url = json_string_after(&body, "\"url\":\"");
+    let ticket = url
+        .split_once("&ticket=")
+        .map(|(_, t)| t.to_owned())
+        .unwrap_or_else(|| panic!("machine file write ticket url carries no ticket: {url}"));
+
+    // Bad ticket (Basic present so the global gate passes and the
+    // handler's ticket branch decides): 401, nothing sent to worker.
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/file/write?path=gpu:/note.bin&ticket=forged",
+        Some("{\"bytes\":\"aGk=\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 401, "machine file write bad-ticket body: {body}");
+    assert_contains(&body, "\"UnauthorizedError\"", "machine file write bad-ticket tag");
+    assert_contains(
+        &body,
+        "File ticket is invalid, expired or for another path",
+        "machine file write bad-ticket message",
+    );
+    machine_routes_no_frame(&mut ws, "file-write: bad ticket sent nothing");
+
+    // No credentials at all: 401 before the handler.
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        "/api/experimental/machine/file/write?path=gpu:/note.bin",
+        Some("{\"bytes\":\"aGk=\"}"),
+    );
+    assert_eq!(status, 401, "machine file write unauthenticated body: {body}");
+    assert_contains(&body, "\"UnauthorizedError\"", "machine file write unauthenticated tag");
+
+    // --- write ok via ?path= + JSON bytes ---
+    let payload = b"hello\x00world";
+    let payload_b64 = base64_encode(payload);
+    let write_body = format!("{{\"bytes\":\"{payload_b64}\"}}");
+    let pending = machine_routes_file_write_async(server.port, "/api/experimental/machine/file/write?path=gpu:/note.bin", &write_body);
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file write request", "write");
+    assert_contains(&request, "\"path\":\"/note.bin\"", "machine_routes file write path");
+    assert_contains(&request, &format!("\"bytes\":\"{payload_b64}\""), "machine_routes file write bytes");
+    machine_routes_answer_fs(&mut ws, &mut transport, &request, ",\"ok\":true,\"result\":null");
+    let (status, body) = pending.join().expect("machine_routes file write thread");
+    assert_eq!(status, 200, "machine_routes file write body: {body}");
+    assert_contains(&body, "\"data\":null", "machine_routes file write success shape");
+    machine_routes_no_frame(&mut ws, "file write: fs reply not echoed");
+
+    // --- write ok via body {machine, path, bytes} (no query) ---
+    let second_body = format!(
+        "{{\"machine\":\"gpu\",\"path\":\"/second.bin\",\"bytes\":\"{}\"}}",
+        base64_encode(b"second")
+    );
+    let pending = machine_routes_file_write_async(server.port, "/api/experimental/machine/file/write", &second_body);
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file write body-path request", "write");
+    assert_contains(&request, "\"path\":\"/second.bin\"", "machine_routes file write body path");
+    machine_routes_answer_fs(&mut ws, &mut transport, &request, ",\"ok\":true,\"result\":null");
+    let (status, body) = pending.join().expect("machine_routes file write body-path thread");
+    assert_eq!(status, 200, "machine_routes file write body-path body: {body}");
+
+    // --- write ok with the minted ticket for the exact path ---
+    let ticket_path = format!("/api/experimental/machine/file/write?path=gpu:/note.bin&ticket={ticket}");
+    let pending = machine_routes_file_write_async(server.port, &ticket_path, &write_body);
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file write ticket request", "write");
+    machine_routes_answer_fs(&mut ws, &mut transport, &request, ",\"ok\":true,\"result\":null");
+    let (status, body) = pending.join().expect("machine_routes file write ticket thread");
+    assert_eq!(status, 200, "machine_routes file write ticket body: {body}");
+
+    // --- write failed+EACCES -> 403 ---
+    let pending = machine_routes_file_write_async(
+        server.port,
+        "/api/experimental/machine/file/write?path=gpu:/locked",
+        "{\"bytes\":\"aGk=\"}",
+    );
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file write eacces request", "write");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":false,\"error\":{\"kind\":\"failed\",\"message\":\"EACCES: permission denied\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes file write eacces thread");
+    assert_eq!(status, 403, "machine_routes file write eacces body: {body}");
+    assert_contains(&body, "\"ForbiddenError\"", "machine_routes file write eacces tag");
+    assert_contains(
+        &body,
+        "gpu could not serve gpu:/locked: EACCES: permission denied",
+        "machine_routes file write eacces message",
+    );
+
+    // --- write failed (other) -> 409 {resource:text} ---
+    let pending = machine_routes_file_write_async(
+        server.port,
+        "/api/experimental/machine/file/write?path=gpu:/weird",
+        "{\"bytes\":\"aGk=\"}",
+    );
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file write failed request", "write");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":false,\"error\":{\"kind\":\"failed\",\"message\":\"disk exploded\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes file write failed thread");
+    assert_eq!(status, 409, "machine_routes file write failed body: {body}");
+    assert_contains(&body, "\"ConflictError\"", "machine_routes file write failed tag");
+    assert_contains(&body, "\"resource\":\"gpu:/weird\"", "machine_routes file write failed resource");
+
+    // --- write not_found refusal -> 409, not 404: write-class
+    // calls allow no refusal (driver allowsRefusal), so the
+    // worker's message surfaces as a Failed cause.
+    let pending = machine_routes_file_write_async(
+        server.port,
+        "/api/experimental/machine/file/write?path=gpu:/gone",
+        "{\"bytes\":\"aGk=\"}",
+    );
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file write not_found request", "write");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":false,\"error\":{\"kind\":\"not_found\",\"message\":\"no such directory\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes file write not_found thread");
+    assert_eq!(status, 409, "machine_routes file write not_found body: {body}");
+    assert_contains(&body, "\"ConflictError\"", "machine_routes file write not_found tag");
+    assert_contains(
+        &body,
+        "gpu could not serve gpu:/gone: no such directory",
+        "machine_routes file write not_found message",
+    );
+}
+
+/// Offline/unknown write legs: a registered machine with no live
+/// link is the 503 offline body (`ServiceUnavailableError`,
+/// service = machine name — no local-alias fallback for writes),
+/// an unregistered name is 404 `MachineNotFoundError`, and auth
+/// precedes both (401 with no credentials / a bad ticket).
+#[test]
+fn machine_routes_file_write_offline_and_unknown_legs() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let _added = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/file/write?path=gpu:/note",
+        Some("{\"bytes\":\"aGk=\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 503, "machine file write offline body: {body}");
+    assert_contains(&body, "\"ServiceUnavailableError\"", "machine file write offline tag");
+    assert_contains(&body, "\"service\":\"gpu\"", "machine file write offline service");
+    assert_contains(&body, "machine gpu is offline", "machine file write offline message");
+
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/file/write?path=nopebox:/note",
+        Some("{\"bytes\":\"aGk=\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 404, "machine file write unknown body: {body}");
+    assert_contains(&body, "\"MachineNotFoundError\"", "machine file write unknown tag");
+    assert_contains(&body, "nopebox", "machine file write unknown name");
+
+    // Auth precedes the offline leg: no credentials -> 401.
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        "/api/experimental/machine/file/write?path=gpu:/note",
+        Some("{\"bytes\":\"aGk=\"}"),
+    );
+    assert_eq!(status, 401, "machine file write offline unauthenticated body: {body}");
+    assert_contains(&body, "\"UnauthorizedError\"", "machine file write offline unauthenticated tag");
+}

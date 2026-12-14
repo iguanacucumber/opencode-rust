@@ -8,11 +8,16 @@
 //! The spawn leg (`start`/`started`/`output`/`stdin`/`attach`/`kill`/
 //! `release`/`exit`, round43 Leg S) is typed below: home→worker builders
 //! return raw JSON values and worker→home messages parse through
-//! [`parse_process_reply`]. Correlation is by the embedded `req`
+//! [`parse_process_reply`]. The peer leg (round44 P1, `docs/r44-peer.md`
+//! §6) types the 8 home→worker `peer-*` calls ([`PeerCall`], builders
+//! [`PeerCall::to_wire`]/[`peer_request`]) and their worker→home answers
+//! ([`PeerReply`] via [`parse_peer_reply`], unsolicited [`PeerClosed`] via
+//! [`parse_peer_closed`]). Correlation is by the embedded `req`
 //! (per-machine counter, `machine_driver`) for RPCs and by the
 //! home-minted process `id` for process messages, never by order.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -261,6 +266,158 @@ pub fn update_request(req: u64, version: &str, mode: Option<&str>) -> Value {
         map.insert("mode".to_owned(), json!(mode));
     }
     obj
+}
+
+/// One home→worker peer call, before it is given a `req`
+/// (`wire.ts:193-210`, union member of `ToWorker` at `:232` via `:110`
+/// `{req}`): the home links two *workers* over Iroh, then grants single
+/// file transfers and port forwards on that link (`wire.ts:189-192` —
+/// file bytes and forwarded streams never traverse the home connection).
+/// `link` is the home-minted `PeerLink` brand (`wire.ts:64-66`, a plain
+/// `String` here), `key` the other worker's paired key (also its Iroh
+/// endpoint id), `token` a home-minted per-grant bearer string, and
+/// `port` a `Port` (`wire.ts:109`, `1..=65535` — `u16` bounds the top;
+/// port `0` is rejected by [`Self::is_valid`] and by
+/// `machine_driver::MachineDriver::peer_call` before anything is sent).
+/// `peer-revoke` is the only variant carrying no `link`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerCall {
+    Accept { link: String, key: String },
+    Connect { link: String, key: String },
+    Receive { link: String, token: String, path: String },
+    Send { link: String, token: String, path: String },
+    Allow { link: String, token: String, port: u16 },
+    Forward { link: String, token: String, port: u16 },
+    Revoke { token: String },
+    Close { link: String },
+}
+
+impl PeerCall {
+    /// The wire `type` literal (`wire.ts:195-208`).
+    #[must_use]
+    pub const fn call_name(&self) -> &'static str {
+        match self {
+            Self::Accept { .. } => "peer-accept",
+            Self::Connect { .. } => "peer-connect",
+            Self::Receive { .. } => "peer-receive",
+            Self::Send { .. } => "peer-send",
+            Self::Allow { .. } => "peer-allow",
+            Self::Forward { .. } => "peer-forward",
+            Self::Revoke { .. } => "peer-revoke",
+            Self::Close { .. } => "peer-close",
+        }
+    }
+
+    /// The peer link this call names; `None` only for `peer-revoke`
+    /// (`wire.ts:207` carries `token` alone).
+    #[must_use]
+    pub fn link(&self) -> Option<&str> {
+        match self {
+            Self::Accept { link, .. }
+            | Self::Connect { link, .. }
+            | Self::Receive { link, .. }
+            | Self::Send { link, .. }
+            | Self::Allow { link, .. }
+            | Self::Forward { link, .. }
+            | Self::Close { link } => Some(link),
+            Self::Revoke { .. } => None,
+        }
+    }
+
+    /// Wire validity the types cannot express: `port` in `1..=65535`
+    /// (`wire.ts:109`); `u16` already bounds the top, so only `0`
+    /// fails. Every other variant is valid as constructed.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        match self {
+            Self::Allow { port, .. } | Self::Forward { port, .. } => is_valid_port(*port),
+            _ => true,
+        }
+    }
+
+    /// The exact home→worker JSON object for `req`
+    /// (`{type:"peer-*", req, ...}`, `wire.ts:193-210`).
+    #[must_use]
+    pub fn to_wire(&self, req: u64) -> Value {
+        match self {
+            Self::Accept { link, key } => json!({"type": "peer-accept", "req": req, "link": link, "key": key}),
+            Self::Connect { link, key } => json!({"type": "peer-connect", "req": req, "link": link, "key": key}),
+            Self::Receive { link, token, path } => json!({"type": "peer-receive", "req": req, "link": link, "token": token, "path": path}),
+            Self::Send { link, token, path } => json!({"type": "peer-send", "req": req, "link": link, "token": token, "path": path}),
+            Self::Allow { link, token, port } => json!({"type": "peer-allow", "req": req, "link": link, "token": token, "port": port}),
+            Self::Forward { link, token, port } => json!({"type": "peer-forward", "req": req, "link": link, "token": token, "port": port}),
+            Self::Revoke { token } => json!({"type": "peer-revoke", "req": req, "token": token}),
+            Self::Close { link } => json!({"type": "peer-close", "req": req, "link": link}),
+        }
+    }
+}
+
+/// Whether `port` is a wire `Port` (`wire.ts:109`: `1..=65535`).
+#[must_use]
+pub const fn is_valid_port(port: u16) -> bool {
+    port >= 1
+}
+
+/// The home→worker frame for one peer `call` under `req`
+/// ([`PeerCall::to_wire`]); free-function builder mirroring
+/// [`update_request`]/[`start_request`].
+#[must_use]
+pub fn peer_request(call: &PeerCall, req: u64) -> Value {
+    call.to_wire(req)
+}
+
+/// The one answer to a peer request (`wire.ts:154-155`):
+/// `{type:"peer", req, ok:true}` or `{..., ok:false, message}` — no
+/// other payload fields ever.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerReply {
+    pub req: u64,
+    pub ok: bool,
+    /// The worker's failure message; present iff not `ok`.
+    pub message: Option<String>,
+}
+
+/// Parse a worker→home message as a `peer` reply; `None` when it is not
+/// one (other `type`, missing/invalid `req`/`ok`, `ok:false` without a
+/// string `message`, or a wrong-typed `message` on `ok:true`). The
+/// `ok:true` variant carries no `message` key upstream (`wire.ts:154`);
+/// its absence (or `null`) tolerates to `None`, mirroring the `stdin`
+/// reply leniency in [`parse_process_reply`] (`wire.ts:130`).
+#[must_use]
+pub fn parse_peer_reply(value: &Value) -> Option<PeerReply> {
+    if value.get("type").and_then(Value::as_str) != Some("peer") {
+        return None;
+    }
+    let req = value.get("req").and_then(Value::as_u64)?;
+    let ok = value.get("ok").and_then(Value::as_bool)?;
+    let message = if ok {
+        opt_str(value, "message")?
+    } else {
+        Some(req_str(value, "message")?)
+    };
+    Some(PeerReply { req, ok, message })
+}
+
+/// An unsolicited `peer-closed` (`wire.ts:157`): *a link that was up
+/// ended, on either side* — no `req`, sent by the worker when its side
+/// of the link ends for any reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerClosed {
+    pub link: String,
+}
+
+/// Parse a worker→home message as `peer-closed`; `None` when it is not
+/// one or `link` is missing/not a string. (Doc §6 sketched
+/// `Option<String>`; the typed [`PeerClosed`] mirrors [`FsReply`]/
+/// [`ProcessMsg`] here.)
+#[must_use]
+pub fn parse_peer_closed(value: &Value) -> Option<PeerClosed> {
+    if value.get("type").and_then(Value::as_str) != Some("peer-closed") {
+        return None;
+    }
+    Some(PeerClosed {
+        link: req_str(value, "link")?,
+    })
 }
 
 /// The signals a home can send to a worker process (`wire.ts:37-38`).
@@ -522,6 +679,128 @@ pub struct SpawnSpec {
     pub env: BTreeMap<String, String>,
     pub stdin: bool,
     pub output_file: Option<String>,
+}
+
+/// How a spawn's stdin is fed (`driver.ts:716-721`): the upstream
+/// normalization is `stream = stdin ?? "ignore"`, `piped = stream ===
+/// "pipe" || isStream`, and anything else (`"inherit"`, fd numbers)
+/// is `unsupported("stdin is")`. The closed enum makes those
+/// upstream-unsupported modes unrepresentable here: [`StdinMode::Pipe`]
+/// is the `"pipe"` shorthand, [`StdinMode::Source`] is a live stream
+/// source carrying upstream's `endOnDone` flag (default `true` for
+/// the string/Stream shorthands, `:716-719`), and
+/// [`StdinMode::Ignore`] is `"ignore"`. `Source{end_on_done: false}`
+/// suppresses the EOF `write(null)` on both normal completion and
+/// producer error (`:790,798-799`, audit §D4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StdinMode {
+    #[default]
+    Ignore,
+    Pipe,
+    Source {
+        end_on_done: bool,
+    },
+}
+
+impl StdinMode {
+    /// Whether the wire `start` frame carries `stdin: true`
+    /// (`piped`, `driver.ts:720`).
+    #[must_use]
+    pub const fn piped(self) -> bool {
+        matches!(self, Self::Pipe | Self::Source { .. })
+    }
+
+    /// Upstream `endOnDone`: shorthand modes default `true`
+    /// (`driver.ts:716-719`); a `Source` carries its own flag.
+    #[must_use]
+    pub const fn end_on_done(self) -> bool {
+        match self {
+            Self::Source { end_on_done } => end_on_done,
+            Self::Ignore | Self::Pipe => true,
+        }
+    }
+}
+
+/// The closed spawn-options struct (`driver.ts:711-725` restrictions,
+/// audit §I.5/F1-F6): a single command (`argv`, never a piped
+/// composition), a required `cwd` string, the closed [`Signal`]
+/// enum, and the [`StdinMode`] enum — so piped commands, `shell:
+/// true`, `additionalFds`, a missing `cwd`, and non-listed kill
+/// signals are unrepresentable rather than runtime errors. The
+/// remaining runtime restriction is [`Self::validate`]'s
+/// piped-stdin + `outputFile` combination (upstream `spawnToFile`
+/// hardcodes `stdin: false`, `driver.ts:859`).
+///
+/// `force_kill_after` mirrors upstream's scope-release escalation
+/// (`driver.ts:687`, default 3 s there only): this slice stores it
+/// on the process and documents it deferred — no scope-release path
+/// exists in the Rust driver yet, and an explicit `kill()` never
+/// escalates without one (audit §E3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnOptions {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+    pub stdin: StdinMode,
+    pub kill_signal: Signal,
+    pub force_kill_after: Option<Duration>,
+    pub output_file: Option<String>,
+}
+
+impl SpawnOptions {
+    /// The legacy wire shape this options value sends: piped stdin
+    /// modes carry `stdin: true`, `Ignore` carries `false`
+    /// (`driver.ts:720,737`).
+    #[must_use]
+    pub fn to_spec(&self) -> SpawnSpec {
+        SpawnSpec {
+            argv: self.argv.clone(),
+            cwd: self.cwd.clone(),
+            env: self.env.clone(),
+            stdin: self.stdin.piped(),
+            output_file: self.output_file.clone(),
+        }
+    }
+
+    /// Runtime restrictions the closed types cannot express: a
+    /// piped stdin mode combined with `outputFile` (upstream
+    /// `spawnToFile` forces `stdin: false`, `driver.ts:859`).
+    /// Returns the upstream `unsupported(what)` phrase (`"stdin is"`,
+    /// `driver.ts:348-349,721`); the driver wraps it as
+    /// `"{what} not supported on {machine}"`. An empty `cwd` is
+    /// *not* rejected (upstream passes it through; the worker may
+    /// refuse the start, audit §A5), and an empty `argv` likewise
+    /// passes through to the worker.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.output_file.is_some() && self.stdin.piped() {
+            return Err("stdin is");
+        }
+        Ok(())
+    }
+}
+
+impl From<SpawnSpec> for SpawnOptions {
+    fn from(spec: SpawnSpec) -> Self {
+        Self::from(&spec)
+    }
+}
+
+impl From<&SpawnSpec> for SpawnOptions {
+    /// Legacy compat: the `stdin: bool` shorthand maps to
+    /// `Pipe`/`Ignore` (upstream string-shorthand semantics,
+    /// `driver.ts:716-720`), the kill signal defaults to `SIGTERM`
+    /// (`:715`), and no force-kill escalation is requested.
+    fn from(spec: &SpawnSpec) -> Self {
+        Self {
+            argv: spec.argv.clone(),
+            cwd: spec.cwd.clone(),
+            env: spec.env.clone(),
+            stdin: if spec.stdin { StdinMode::Pipe } else { StdinMode::Ignore },
+            kill_signal: Signal::Sigterm,
+            force_kill_after: None,
+            output_file: spec.output_file.clone(),
+        }
+    }
 }
 
 /// Worker stdin writes are chunked at 64 KiB (`driver.ts:33`, the
@@ -1033,6 +1312,159 @@ mod tests {
     }
 
     #[test]
+    fn peer_call_wire_shapes_exact_all_eight() {
+        let cases: Vec<(PeerCall, Value)> = vec![
+            (
+                PeerCall::Accept {
+                    link: "l1".into(),
+                    key: "k-other".into(),
+                },
+                json!({"type": "peer-accept", "req": 1, "link": "l1", "key": "k-other"}),
+            ),
+            (
+                PeerCall::Connect {
+                    link: "l1".into(),
+                    key: "k-other".into(),
+                },
+                json!({"type": "peer-connect", "req": 2, "link": "l1", "key": "k-other"}),
+            ),
+            (
+                PeerCall::Receive {
+                    link: "l1".into(),
+                    token: "tok".into(),
+                    path: "/dst".into(),
+                },
+                json!({"type": "peer-receive", "req": 3, "link": "l1", "token": "tok", "path": "/dst"}),
+            ),
+            (
+                PeerCall::Send {
+                    link: "l1".into(),
+                    token: "tok".into(),
+                    path: "/src".into(),
+                },
+                json!({"type": "peer-send", "req": 4, "link": "l1", "token": "tok", "path": "/src"}),
+            ),
+            (
+                PeerCall::Allow {
+                    link: "l1".into(),
+                    token: "tok".into(),
+                    port: 8080,
+                },
+                json!({"type": "peer-allow", "req": 5, "link": "l1", "token": "tok", "port": 8080}),
+            ),
+            (
+                PeerCall::Forward {
+                    link: "l1".into(),
+                    token: "tok".into(),
+                    port: 9090,
+                },
+                json!({"type": "peer-forward", "req": 6, "link": "l1", "token": "tok", "port": 9090}),
+            ),
+            (
+                PeerCall::Revoke { token: "tok".into() },
+                json!({"type": "peer-revoke", "req": 7, "token": "tok"}),
+            ),
+            (
+                PeerCall::Close { link: "l1".into() },
+                json!({"type": "peer-close", "req": 8, "link": "l1"}),
+            ),
+        ];
+        for (call, wire) in &cases {
+            let req = wire.get("req").and_then(Value::as_u64).expect("req");
+            assert_eq!(call.to_wire(req), *wire, "{call:?} to_wire");
+            assert_eq!(peer_request(call, req), *wire, "{call:?} peer_request");
+            assert_eq!(call.call_name(), wire.get("type").and_then(Value::as_str).expect("type"));
+            assert!(call.is_valid(), "{call:?} valid");
+        }
+        assert_eq!(
+            PeerCall::Accept {
+                link: "l1".into(),
+                key: "k".into()
+            }
+            .link(),
+            Some("l1")
+        );
+        assert_eq!(PeerCall::Revoke { token: "t".into() }.link(), None, "revoke carries no link");
+        assert_eq!(PeerCall::Close { link: "l1".into() }.link(), Some("l1"));
+        // Port bounds (wire.ts:109): u16 caps the top; 0 is invalid.
+        assert!(is_valid_port(1) && is_valid_port(65_535) && !is_valid_port(0));
+        assert!(
+            !PeerCall::Allow {
+                link: "l1".into(),
+                token: "t".into(),
+                port: 0
+            }
+            .is_valid()
+        );
+        assert!(
+            !PeerCall::Forward {
+                link: "l1".into(),
+                token: "t".into(),
+                port: 0
+            }
+            .is_valid()
+        );
+    }
+
+    #[test]
+    fn peer_reply_and_closed_parse_ok_err_and_malformed() {
+        assert_eq!(
+            parse_peer_reply(&json!({"type": "peer", "req": 7, "ok": true})),
+            Some(PeerReply {
+                req: 7,
+                ok: true,
+                message: None
+            })
+        );
+        // ok:true tolerates absent/null message (upstream variant has none).
+        assert_eq!(
+            parse_peer_reply(&json!({"type": "peer", "req": 7, "ok": true, "message": null})),
+            Some(PeerReply {
+                req: 7,
+                ok: true,
+                message: None
+            })
+        );
+        assert_eq!(
+            parse_peer_reply(&json!({"type": "peer", "req": 8, "ok": false, "message": "no such file"})),
+            Some(PeerReply {
+                req: 8,
+                ok: false,
+                message: Some("no such file".into())
+            })
+        );
+        for value in [
+            json!({"type": "peer", "req": 8, "ok": false}),               // failure without message
+            json!({"type": "peer", "req": 8, "ok": false, "message": 3}), // message wrong type
+            json!({"type": "peer", "req": 8, "ok": true, "message": 3}),  // ok message wrong type
+            json!({"type": "peer", "ok": true}),                          // no req
+            json!({"type": "peer", "req": -1, "ok": true}),               // negative req
+            json!({"type": "peer", "req": 1}),                            // no ok
+            json!({"type": "peer-closed", "link": "l1"}),                 // unsolicited, not a reply
+            json!({"type": "fs", "req": 1, "ok": true, "result": null}),  // fs reply, not peer
+            json!({"req": 1, "ok": true}),                                // no type
+            Value::Null,
+            json!([1, 2]),
+        ] {
+            assert_eq!(parse_peer_reply(&value), None, "must not parse as peer reply: {value}");
+        }
+        assert_eq!(
+            parse_peer_closed(&json!({"type": "peer-closed", "link": "l1"})),
+            Some(PeerClosed { link: "l1".into() })
+        );
+        for value in [
+            json!({"type": "peer-closed"}),            // no link
+            json!({"type": "peer-closed", "link": 7}), // link wrong type
+            json!({"type": "peer-closed", "link": null}),
+            json!({"type": "peer", "req": 1, "ok": true}), // reply, not closed
+            json!({"link": "l1"}),                         // no type
+            Value::Null,
+        ] {
+            assert_eq!(parse_peer_closed(&value), None, "must not parse as peer-closed: {value}");
+        }
+    }
+
+    #[test]
     fn message_type_tag_extraction() {
         assert_eq!(message_type(&json!({"type": "fs"})), Some("fs"));
         assert_eq!(message_type(&json!({"type": "ping"})), Some("ping"));
@@ -1219,6 +1651,99 @@ mod tests {
         );
         assert_eq!(release_request("p1"), json!({"type": "release", "id": "p1"}));
         assert_eq!(STDIN_CHUNK, 64 * 1024);
+    }
+
+    #[test]
+    fn spawn_options_modes_validation_and_spec_mapping() {
+        // StdinMode wire truth: only Pipe/Source are piped (driver.ts:720);
+        // endOnDone defaults true for shorthands (:716-719).
+        assert!(!StdinMode::Ignore.piped() && StdinMode::Ignore.end_on_done());
+        assert!(StdinMode::Pipe.piped() && StdinMode::Pipe.end_on_done());
+        assert!(StdinMode::Source { end_on_done: true }.piped());
+        assert!(StdinMode::Source { end_on_done: true }.end_on_done());
+        assert!(!StdinMode::Source { end_on_done: false }.end_on_done());
+        assert_eq!(StdinMode::default(), StdinMode::Ignore);
+
+        let base = SpawnOptions {
+            argv: vec!["/bin/echo".into()],
+            cwd: "/work".into(),
+            env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+            stdin: StdinMode::Ignore,
+            kill_signal: Signal::Sigterm,
+            force_kill_after: None,
+            output_file: None,
+        };
+        // Valid combos map to the exact legacy spec/start frame.
+        for (stdin, wire_stdin) in [
+            (StdinMode::Ignore, false),
+            (StdinMode::Pipe, true),
+            (StdinMode::Source { end_on_done: true }, true),
+            (StdinMode::Source { end_on_done: false }, true),
+        ] {
+            let options = SpawnOptions { stdin, ..base.clone() };
+            assert_eq!(options.validate(), Ok(()), "{stdin:?} without outputFile validates");
+            let spec = options.to_spec();
+            assert_eq!(spec.stdin, wire_stdin, "{stdin:?} to_spec stdin");
+            assert_eq!(
+                start_request("p1", &spec),
+                json!({"type": "start", "id": "p1", "argv": ["/bin/echo"], "cwd": "/work", "env": {"A": "1"}, "stdin": wire_stdin}),
+                "{stdin:?} start frame"
+            );
+        }
+        // outputFile + Ignore is the spawnToFile shape: valid, stdin false.
+        let file_options = SpawnOptions {
+            output_file: Some("/out.log".into()),
+            ..base.clone()
+        };
+        assert_eq!(file_options.validate(), Ok(()));
+        assert_eq!(
+            start_request("p1", &file_options.to_spec()),
+            json!({"type": "start", "id": "p1", "argv": ["/bin/echo"], "cwd": "/work", "env": {"A": "1"}, "stdin": false, "outputFile": "/out.log"})
+        );
+        // Unsupported combo: piped stdin with outputFile (driver.ts:859
+        // forces stdin:false for outputFile runs) -> upstream phrase.
+        for stdin in [
+            StdinMode::Pipe,
+            StdinMode::Source { end_on_done: true },
+            StdinMode::Source { end_on_done: false },
+        ] {
+            let options = SpawnOptions {
+                stdin,
+                output_file: Some("/out.log".into()),
+                ..base.clone()
+            };
+            assert_eq!(options.validate(), Err("stdin is"), "{stdin:?} + outputFile rejected");
+        }
+        // Empty cwd passes through upstream (audit A5): no rejection.
+        assert_eq!(
+            SpawnOptions {
+                cwd: String::new(),
+                ..base.clone()
+            }
+            .validate(),
+            Ok(())
+        );
+        // From<SpawnSpec>: bool shorthand -> Pipe/Ignore, SIGTERM, no escalation.
+        let spec = SpawnSpec {
+            argv: vec!["/bin/cat".into()],
+            cwd: "/w".into(),
+            env: BTreeMap::new(),
+            stdin: true,
+            output_file: Some("/o".into()),
+        };
+        let from_owned = SpawnOptions::from(spec.clone());
+        let from_ref = SpawnOptions::from(&spec);
+        assert_eq!(from_owned, from_ref);
+        assert_eq!(from_ref.stdin, StdinMode::Pipe);
+        assert_eq!(from_ref.kill_signal, Signal::Sigterm);
+        assert_eq!(from_ref.force_kill_after, None);
+        // Round-trip through to_spec preserves the legacy shape exactly.
+        assert_eq!(from_ref.to_spec(), spec);
+        let quiet = SpawnOptions::from(SpawnSpec {
+            stdin: false,
+            ..spec.clone()
+        });
+        assert_eq!(quiet.stdin, StdinMode::Ignore);
     }
 
     #[test]
