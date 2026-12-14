@@ -791,3 +791,14 @@ full matrix A 57/57 · B 42/42 · C 36/36; machine-iroh.test.ts ungated
 **12/12** (130 expects) against Rust Iroh endpoint — file stays
 C-class NOT-RUN in the official ledger (TS-fixture legs), transport
 interop proven (docs/r44-iroh-probe.md).
+
+## Round 46 addendum — 2026-12-13 17:47 UTC (release, sha `0d67d8d9…`)
+
+Peer P2 orchestration + P3 `machine.*` tools + spawn HTTP bridge.
+Bench (`scripts/bench-release.sh`, BENCH_PORT=15481): startup
+57.175 ms, pre-refresh idle RSS 27,892 KiB, `/api/model` 0.312 ms
+avg (p95 0.501, n=100), `/api/info` **0.181 ms avg** (p95 0.210,
+n=100). Binary 24,009,888 B, sha256
+`0d67d8d92caa2ea41dbd1c60342d83c2435df158033f514a23edf08232a8e027`. Unit suite 1155 pass;
+official_experimental 55, permissions 8, mcp 36 — 0 fail. Live Go
+smoke exit 0 (docs/r45-live-smoke.md).
