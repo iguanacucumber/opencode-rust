@@ -2148,15 +2148,26 @@ fn space_sse() {
     assert_eq!(status, 204, "space unsubscribe never body: {body}");
     drop(reader);
     drop(plain);
-    let (status, body) = http_request_auth(
-        "POST",
-        server.port,
-        "/api/experimental/space/subscribe",
-        Some(&format!(
-            "{{\"stream\":\"{reader_stream}\",\"spaces\":[{{\"space\":\"app\",\"cursor\":\"{epoch}.3\"}}]}}"
-        )),
-        Some(AUTH),
-    );
+    // The server notices the client close asynchronously (transport
+    // poll), so poll until the closed stream reads as gone instead
+    // of asserting on the first response (CI-load race).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (status, body) = loop {
+        let (status, body) = http_request_auth(
+            "POST",
+            server.port,
+            "/api/experimental/space/subscribe",
+            Some(&format!(
+                "{{\"stream\":\"{reader_stream}\",\"spaces\":[{{\"space\":\"app\",\"cursor\":\"{epoch}.3\"}}]}}"
+            )),
+            Some(AUTH),
+        );
+        if status == 400 || std::time::Instant::now() >= deadline {
+            break (status, body);
+        }
+        assert_eq!(status, 204, "space subscribe while close propagates body: {body}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     assert_eq!(status, 400, "space subscribe closed stream body: {body}");
     assert_contains(&body, "\"stream_not_found\"", "space subscribe closed stream kind");
     assert_contains(&body, "\"field\":\"stream\"", "space subscribe closed stream field");
