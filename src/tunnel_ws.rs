@@ -2944,9 +2944,13 @@ fn claim_link_socket_machine(id: u64, machine: &str, hello: LinkHello) -> usize 
     let processes = hello.processes.clone();
     // Round44 P1: hello.links seeds the driver's peer-links set at
     // registration (`driver.ts:453-456`); previously parsed and
-    // dropped here. Synthetic peer-close replays for ended links
-    // (P2, `driver.ts:491-503`) are not sent at claim.
-    let links = hello.links.clone();
+    // dropped here. Round45 P2: links this home ended while the
+    // worker was away are excluded from the seed ("left out before
+    // anything counts them", `driver.ts:437-439,453-456`) and
+    // replayed as synthetic peer-closes once the connection is
+    // served (`driver.ts:488-503`, spawn below).
+    let ended_links = crate::machine_driver::ended_links(machine);
+    let links: Vec<String> = hello.links.iter().filter(|link| !ended_links.contains(link)).cloned().collect();
     let instance = hello.instance.clone();
     let (priors, out_tx): (Vec<(u64, mpsc::UnboundedSender<u16>)>, mpsc::UnboundedSender<Vec<u8>>) = {
         let mut guard = LINK_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2981,6 +2985,14 @@ fn claim_link_socket_machine(id: u64, machine: &str, hello: LinkHello) -> usize 
     } else {
         driver.on_connected(&processes);
     }
+    // P2 replay, at the hello-accept claim point (upstream
+    // `Machines.connect` passes `closeLinks` + `linkClosed` into
+    // `driver.connect`, `machines.ts:566-570`): fire-and-forget
+    // synthetic `peer-close` per ended link on the shared `req`
+    // counter; any answer forgets it, link loss keeps it queued.
+    // A home that never ended a link queues none, so a live link
+    // the worker reconnects with is left alone.
+    crate::machine_driver::spawn_peer_close_replays(machine, ended_links);
     // Dispose of priors: lose-now -> clear claim + bare 1008;
     // newly-draining -> keep claim marked draining, 1008 at expiry;
     // already-draining (same instance again) -> untouched, its
@@ -6636,6 +6648,63 @@ mod tests {
         assert!(driver.links().contains("l-new"));
         unregister_link_socket(sock2);
         unregister_link_socket(sock1);
+    }
+
+    #[tokio::test]
+    async fn link_claim_replays_ended_peer_close_and_excludes_it_from_seed() {
+        // Round45 P2 (driver.ts:488-503): at hello-accept the claim
+        // seeds hello.links minus links queued ended for this
+        // machine, and spawns synthetic peer-close replays whose
+        // answer forgets the queued link.
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let machine = "tape-peer-replay";
+        crate::machine_driver::record_ended_link(machine, "ended-1");
+        let (close_tx, _close_rx) = mpsc::unbounded_channel::<u16>();
+        let (out_tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let socket_id = register_link_socket(close_tx, out_tx);
+        let hello = LinkHello {
+            protocol: 3,
+            os: "linux".to_owned(),
+            arch: "x64".to_owned(),
+            home: "/home/worker".to_owned(),
+            shell: None,
+            instance: "inst-peer-replay".to_owned(),
+            processes: Vec::new(),
+            links: vec!["ended-1".to_owned(), "live-1".to_owned()],
+            version: None,
+            capabilities: Vec::new(),
+        };
+        claim_link_socket_machine(socket_id, machine, hello);
+        let driver = crate::machine_driver::driver_for(machine);
+        assert_eq!(
+            driver.links(),
+            HashSet::from(["live-1".to_owned()]),
+            "ended link excluded from the hello seed"
+        );
+        // The replay frame arrives on the new conn: synthetic
+        // peer-close on the shared counter (fresh driver: req 1).
+        let frame: Value = serde_json::from_slice(
+            &tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("replay frame within 5s")
+                .expect("replay frame sent"),
+        )
+        .expect("frame parses");
+        assert_eq!(frame["type"], "peer-close");
+        assert_eq!(frame["link"], "ended-1");
+        assert_eq!(frame["req"], 1);
+        let reply = format!(r#"{{"type":"peer","req":{},"ok":true}}"#, frame["req"].as_u64().expect("req"));
+        assert!(deliver_machine_app(socket_id, reply.as_bytes()), "replay answer settles");
+        // The spawned replay forgets the ended link once answered.
+        for _ in 0..200 {
+            if crate::machine_driver::ended_links(machine).is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(crate::machine_driver::ended_links(machine).is_empty(), "answered replay forgets");
+        assert_eq!(driver.links(), HashSet::from(["live-1".to_owned()]));
+        unregister_link_socket(socket_id);
     }
 
     #[test]

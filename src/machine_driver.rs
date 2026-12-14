@@ -55,14 +55,27 @@
 //! `peer-accept`/`peer-connect` add their link and `peer-close`
 //! deletes it; the set is seeded from `hello.links` at registration
 //! ([`MachineDriver::seed_links`]) and cleared when the current
-//! link is lost (`lose`, `driver.ts:360`). Synthetic peer-close
-//! replays of ended links on reconnect (`driver.ts:491-503`,
-//! Machines-level `endedLinks`) are P2 and deliberately NOT
-//! implemented here: no producer records ended links yet.
+//! link is lost (`lose`, `driver.ts:360`).
 //! Deviation (doc §6): a reply of the wrong `type` for a peer waiter
 //! fails [`PeerError::PeerFailed`] `"unexpected reply"` instead of
 //! upstream's keep-waiting matcher — the raw-`Value` core cannot
 //! keep waiting (same class as the malformed-spawn rx deviation).
+//!
+//! Machines peer orchestration + replay (round45 P2, doc §P2,
+//! `machines.ts:340-475,655-710`): the registry free functions
+//! [`peer_link`]/[`peer_copy`]/[`peer_forward`]/[`peer_unforward`]/
+//! [`peer_revoke`] hold the pair map (sorted-pair key), per-pair
+//! lock, forwards map and ended-links queues. Ended links are
+//! recorded by the routes layer on machine removal / key
+//! replacement ([`take_peer_links_for_machine`] +
+//! [`record_ended_link`]) and closed best-effort bounded by
+//! [`PEER_CLOSE_WAIT`] ([`end_peer_links`]); on reconnect the claim
+//! path spawns [`spawn_peer_close_replays`] (synthetic `peer-close`
+//! on the shared `req` counter, `driver.ts:491-503`). Unsolicited
+//! `peer-closed` also forgets an ended link via the per-driver
+//! closed hook set by the registry (`driver.ts:170,445,497,563`).
+//! `busy`/hibernation reporting (`driver.ts:325-332`) is NOT
+//! implemented: no Rust consumer exists (doc §P2 non-goal).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -291,6 +304,69 @@ impl std::fmt::Display for PeerError {
 
 impl std::error::Error for PeerError {}
 
+/// How long a best-effort peer close/revoke waits for the worker's
+/// answer before the home abandons it (`PEER_CLOSE_WAIT`,
+/// `machines.ts:191,310-311,371-378`): abandonment only — the
+/// worker-side operation may still complete, which is why
+/// `lostAnswer`/`maybeListening` recovery exists (and why an
+/// unsolicited `peer-closed` later still forgets the ended link).
+pub const PEER_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// Why a Machines-level peer operation failed (`Machines.PeerError`
+/// = `NotFound | Machine.PeerFailed | Machine.NotSent |
+/// Machine.Unknown`, `machines.ts:111`): the driver-level
+/// [`PeerError`] plus the machine attribution upstream's tagged
+/// errors carry, and `NotFound` for an unknown/removed machine
+/// (`paired`/`changed`, `machines.ts:313-338`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachinesPeerError {
+    NotFound { machine: String },
+    PeerFailed { machine: String, reason: String },
+    NotSent { machine: String },
+    Unknown { machine: String },
+}
+
+/// Alias under the other plausible word order.
+#[allow(dead_code)]
+pub type PeerMachinesError = MachinesPeerError;
+
+impl MachinesPeerError {
+    fn peer_failed(machine: &str, reason: impl Into<String>) -> Self {
+        Self::PeerFailed {
+            machine: machine.to_owned(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Attribute a driver-level [`PeerError`] to `machine`.
+    fn from_driver(machine: &str, error: PeerError) -> Self {
+        match error {
+            PeerError::PeerFailed { reason } => Self::peer_failed(machine, reason),
+            PeerError::NotSent => Self::NotSent {
+                machine: machine.to_owned(),
+            },
+            PeerError::Unknown => Self::Unknown {
+                machine: machine.to_owned(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for MachinesPeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { machine } => write!(f, "no such machine: {machine}"),
+            Self::PeerFailed { machine, reason } => write!(f, "{machine}: {reason}"),
+            Self::NotSent { machine } => write!(f, "{machine} is offline, peer call not sent"),
+            Self::Unknown { machine } => {
+                write!(f, "lost connection to {machine}; the peer call's outcome is unknown")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MachinesPeerError {}
+
 /// Buffered output for one process: the merged stream plus each half,
 /// appended in `offset` order after dedup (`driver.ts:589-600`).
 #[derive(Debug, Default)]
@@ -483,6 +559,14 @@ pub struct MachineDriver {
     /// `busy` hibernation safety, `driver.ts:325-332`; no Rust
     /// consumer of `busy` exists yet — P1 non-goal.)
     links: Mutex<HashSet<String>>,
+    /// Told with the link id as the worker reports one over
+    /// (unsolicited `peer-closed`): upstream's per-connection
+    /// `closed` callback (`driver.ts:170,445,497,563`, wired from
+    /// Machines `linkClosed` to `forgetEndedLink`). The registry
+    /// sets it (see [`MachineDriver::ensure_registry_closed_hook`])
+    /// to forget ended links queued for this machine; `None` on a
+    /// driver no registry path has touched.
+    closed_hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     /// Bumped on every attach/lose so `spawn_with_grace` waiters
     /// recompute their deadline without polling a settled `started`.
     conn_gen: watch::Sender<u64>,
@@ -497,6 +581,7 @@ impl std::fmt::Debug for MachineDriver {
             .field("connected", &self.conn.lock().map_or(false, |conn| conn.is_some()))
             .field("processes", &self.processes.lock().map_or(0, |processes| processes.len()))
             .field("links", &self.links.lock().map_or(0, |links| links.len()))
+            .field("closed_hook", &self.closed_hook.lock().map_or(false, |hook| hook.is_some()))
             .finish()
     }
 }
@@ -514,6 +599,7 @@ impl MachineDriver {
             processes: Mutex::new(HashMap::new()),
             capabilities: Mutex::new(Vec::new()),
             links: Mutex::new(HashSet::new()),
+            closed_hook: Mutex::new(None),
             conn_gen,
         }
     }
@@ -996,8 +1082,8 @@ impl MachineDriver {
     /// `driver.ts:952-957`). A reply whose `type` is not `"peer"`
     /// fails `PeerFailed{"unexpected reply"}` (module deviation
     /// note), and port `0` on allow/forward fails `PeerFailed`
-    /// before anything is sent. Synthetic peer-close replays on
-    /// reconnect (`driver.ts:491-503`) are P2 — not sent here.
+    /// before anything is sent. (Synthetic peer-close replays on
+    /// reconnect live in the registry layer below, not here.)
     pub async fn peer_call(self: &Arc<Self>, call: PeerCall) -> Result<PeerReply, PeerError> {
         if !call.is_valid() {
             return Err(PeerError::PeerFailed {
@@ -1038,13 +1124,13 @@ impl MachineDriver {
     }
 
     /// Seed the links set from this connection's `hello.links`
-    /// (replacing any prior set, `driver.ts:453-456` minus P2's
-    /// ended-links exclusion — no ended set exists yet): the wiring
+    /// (replacing any prior set, `driver.ts:453-456`): the wiring
     /// (`tunnel_ws` claim) passes the accepted hello's links right
-    /// after binding the connection. Synthetic peer-close replays
-    /// for links ended while the worker was away
-    /// (`driver.ts:488-503`) are P2, deferred with the Machines
-    /// `endedLinks` recording that would feed them.
+    /// after binding the connection, already filtered of ended
+    /// links queued for this machine (P2: "links this home ended
+    /// while the worker was away are not links of this connection",
+    /// `driver.ts:437-455`), whose synthetic peer-close replays
+    /// [`spawn_peer_close_replays`] sends on the new connection.
     pub fn seed_links(&self, links: Vec<String>) {
         *mlock(&self.links) = links.into_iter().collect();
     }
@@ -1072,14 +1158,42 @@ impl MachineDriver {
     }
 
     /// Record an unsolicited `peer-closed{link}`: delete the link
-    /// from the active set (`driver.ts:561-565`). Always consumed
-    /// (`true`) — a close for a link not in the set is dropped
-    /// silently, like an unmatched reply. (Upstream also fires the
-    /// connection's `closed` callback to forget ended links; that
-    /// Machines wiring is P2.)
+    /// from the active set (`driver.ts:561-565`) and fire the
+    /// closed hook so the registry forgets an ended link queued
+    /// for this machine (`linkClosed` → `forgetEndedLink`,
+    /// `driver.ts:563` + `machines.ts:341-346,569`). Always
+    /// consumed (`true`) — a close for a link not in the set is
+    /// dropped silently, like an unmatched reply.
     pub fn deliver_peer_closed(&self, link: &str) -> bool {
         mlock(&self.links).remove(link);
+        let hook = { mlock(&self.closed_hook).clone() };
+        if let Some(hook) = hook {
+            hook(link);
+        }
         true
+    }
+
+    /// Set (or clear) the unsolicited-peer-closed callback
+    /// (`ConnectOptions.linkClosed`, passed per connection
+    /// upstream; held per driver here since the Rust driver is
+    /// per-machine for life). The registry installs its
+    /// ended-link forgetting hook via `driver_for`; tests may
+    /// replace it.
+    #[allow(dead_code)] // P3/test seam: registry installs via driver_for
+    pub fn set_peer_closed_hook(&self, hook: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        *mlock(&self.closed_hook) = hook;
+    }
+
+    /// Install the registry's ended-link forgetting hook if none
+    /// is set (`forgetEndedLink` for this machine). Called by
+    /// [`driver_for`] so every registry-touched driver reports
+    /// unsolicited closes into the ended-links queue.
+    fn ensure_registry_closed_hook(self: &Arc<Self>) {
+        let mut slot = mlock(&self.closed_hook);
+        if slot.is_none() {
+            let machine = self.machine.clone();
+            *slot = Some(Arc::new(move |link: &str| forget_ended_link(&machine, link)));
+        }
     }
 
     /// Replace the worker capabilities from the newest hello; an
@@ -1093,6 +1207,21 @@ impl MachineDriver {
     #[must_use]
     pub fn capabilities(&self) -> Vec<String> {
         mlock(&self.capabilities).clone()
+    }
+
+    /// The handle for the tracked process `id`, if this driver still
+    /// tracks it (round45 generic-spawn HTTP bridge). `&Arc<Self>`
+    /// because [`ProcessHandle`] owns an `Arc<MachineDriver>` (the
+    /// same receiver as [`Self::spawn`]). Settled exits are removed
+    /// from the table, so an exited process reads `None` here even
+    /// though a previously returned handle still reports its exit;
+    /// callers that must poll past exit retain the handle.
+    #[must_use]
+    pub fn process(self: &Arc<Self>, id: &str) -> Option<ProcessHandle> {
+        self.process_lookup(id).map(|state| ProcessHandle {
+            driver: Arc::clone(self),
+            state,
+        })
     }
 
     /// Spawn a process on the current link and await `started` with
@@ -1499,6 +1628,16 @@ impl ProcessHandle {
         }
     }
 
+    /// Non-blocking peek at the settled exit (round45 generic-spawn
+    /// HTTP bridge): `Some(Ok(info))` once the worker's `exit`
+    /// settled, `Some(Err(..))` once settled gone, `None` while
+    /// unsettled — the clone of the outcome [`Self::wait_exit`]
+    /// awaits, without waiting.
+    #[must_use]
+    pub fn exit_info(&self) -> Option<Result<ExitInfo, SpawnError>> {
+        self.state.exit_outcome()
+    }
+
     /// Snapshot of buffered output for `view`. The first choice locks
     /// the view: after `All`, either half fails (and vice versa) with
     /// [`ViewError::ViewConflict`]. Buffered bytes stay readable
@@ -1691,14 +1830,20 @@ fn unexpected_result(call: &FileCall, path: &str) -> FileError {
 static DRIVERS: LazyLock<Mutex<HashMap<String, Arc<MachineDriver>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The driver for `machine`, created on first use and kept for the
-/// process lifetime (counter monotonic across reconnects).
+/// process lifetime (counter monotonic across reconnects). Every
+/// returned driver carries the registry's ended-link closed hook
+/// (installed once, [`MachineDriver::ensure_registry_closed_hook`]).
 #[must_use]
 pub fn driver_for(machine: &str) -> Arc<MachineDriver> {
-    let mut guard = DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(machine.to_owned())
-        .or_insert_with(|| Arc::new(MachineDriver::new(machine)))
-        .clone()
+    let driver = {
+        let mut guard = DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(machine.to_owned())
+            .or_insert_with(|| Arc::new(MachineDriver::new(machine)))
+            .clone()
+    };
+    driver.ensure_registry_closed_hook();
+    driver
 }
 
 /// The driver for `machine` iff a link is live (hello accepted and
@@ -1733,6 +1878,629 @@ pub fn conn_lost(machine: &str, socket_id: u64) {
     if let Some(driver) = driver {
         driver.lose(socket_id);
     }
+}
+
+// ---- Machines peer orchestration + replay (round45 P2) ----
+//
+// Mirrors `Machines` above the driver (`machines.ts:205-475,
+// 655-710`): all peer policy — pair reuse, per-pair locking,
+// grant tokens, `unchanged`/`changed`, `lostAnswer`/
+// `maybeListening` recovery, ended-link recording and replay —
+// lives here over [`MachineDriver::peer_call`]. P3 (the
+// `machine.copy/move/forward/unforward` tools) consumes exactly
+// these free functions; there is no HTTP surface (upstream has
+// none either).
+
+/// The pair map (`links`, `machines.ts:261`): sorted pair key
+/// (`[from, to].toSorted().join(" ")`, `:447`) → home-minted
+/// `PeerLink`. Counts only while both workers report it up.
+static PEER_PAIR_LINKS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Per-pair locks (`linking`, `machines.ts:265`): one async mutex
+/// per sorted pair, held across stale-close + accept/connect.
+static PEER_PAIR_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Links this home ended on purpose per surviving machine, whose
+/// worker may have been away through the close (`endedLinks`,
+/// `machines.ts:264`). A restart starts with none, so a live link
+/// this home never ended is left alone on reconnect (`:1113-1155`
+/// upstream test).
+static PEER_ENDED_LINKS: LazyLock<Mutex<HashMap<String, HashSet<String>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One recorded port forward (`forwards`, `machines.ts:282-285`):
+/// the two machine drivers plus the grant token to revoke.
+struct PeerForwardRecord {
+    from_machine: String,
+    to_machine: String,
+    from: Arc<MachineDriver>,
+    to: Arc<MachineDriver>,
+    token: String,
+}
+
+static PEER_FORWARDS: LazyLock<Mutex<HashMap<String, PeerForwardRecord>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The sorted pair key (`[fromID, toID].toSorted().join(" ")`,
+/// `machines.ts:447`); machine names never contain a space.
+fn peer_pair_key(a: &str, b: &str) -> String {
+    let (first, second) = if a <= b { (a, b) } else { (b, a) };
+    format!("{first} {second}")
+}
+
+fn peer_pair_lock(pair: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut guard = mlock(&PEER_PAIR_LOCKS);
+    guard
+        .entry(pair.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Mint one grant token: 32 random bytes → base64url
+/// (`randomBytes(32).toString("base64url")`, `machines.ts:203`).
+/// Entropy mirrors `routes_misc::random_bytes` (`/dev/urandom`,
+/// private there); the encoding reuses the public
+/// `machine_noise::base64url_encode`. The token is a bearer
+/// grant — never logged.
+fn peer_token() -> String {
+    use std::io::Read as _;
+    let mut buf = [0u8; 32];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut buf);
+    }
+    crate::machine_noise::base64url_encode(&buf)
+}
+
+/// One peer link this home made between two machines, and the keys
+/// they wore when it was made (`SharedLink`, `machines.ts:206-214`).
+struct SharedPeerLink {
+    id: String,
+    from_id: String,
+    to_id: String,
+    from: Arc<MachineDriver>,
+    to: Arc<MachineDriver>,
+    from_key: String,
+    to_key: String,
+}
+
+/// `paired` (`machines.ts:313-320`): the machine must be known
+/// (routes record exists → else `NotFound`) and paired (a proven
+/// worker key → else `PeerFailed{"not paired"}`). The key lookup
+/// goes through the routes store accessor
+/// (`routes_misc::machine_worker_key`, outer `None` = no record).
+fn paired_machine(id: &str) -> Result<(Arc<MachineDriver>, String), MachinesPeerError> {
+    match crate::routes_misc::machine_worker_key(id) {
+        None => Err(MachinesPeerError::NotFound { machine: id.to_owned() }),
+        Some(None) => Err(MachinesPeerError::peer_failed(id, "not paired")),
+        Some(Some(key)) => Ok((driver_for(id), key)),
+    }
+}
+
+/// Whether both ends of `shared` are still the machines, wearing
+/// the keys, that its link was made for (`unchanged`,
+/// `machines.ts:322-327`): the routes record still exists, wears
+/// the captured key, and resolves to the same driver instance.
+fn shared_unchanged(shared: &SharedPeerLink) -> bool {
+    matches!(crate::routes_misc::machine_worker_key(&shared.from_id), Some(Some(ref key)) if key == &shared.from_key)
+        && matches!(crate::routes_misc::machine_worker_key(&shared.to_id), Some(Some(ref key)) if key == &shared.to_key)
+        && Arc::ptr_eq(&driver_for(&shared.from_id), &shared.from)
+        && Arc::ptr_eq(&driver_for(&shared.to_id), &shared.to)
+}
+
+/// The error for a link whose ends changed while it was being made
+/// (`changed`, `machines.ts:329-338`): `NotFound` for the first end
+/// whose record is gone, else `PeerFailed{"the machine was paired
+/// again while linking"}` attributed to the end that changed
+/// (the `from` end wins when it mismatches, as upstream).
+fn shared_changed(shared: &SharedPeerLink) -> MachinesPeerError {
+    for id in [&shared.from_id, &shared.to_id] {
+        if crate::routes_misc::machine_worker_key(id).is_none() {
+            return MachinesPeerError::NotFound { machine: (*id).clone() };
+        }
+    }
+    let from_changed = !Arc::ptr_eq(&driver_for(&shared.from_id), &shared.from)
+        || !matches!(crate::routes_misc::machine_worker_key(&shared.from_id), Some(Some(ref key)) if key == &shared.from_key);
+    let repaired = if from_changed { &shared.from_id } else { &shared.to_id };
+    MachinesPeerError::peer_failed(repaired, "the machine was paired again while linking")
+}
+
+/// Whether a failed call lost its answer (`lostAnswer`,
+/// `machines.ts:223-228`): the error is `Unknown` — the worker may
+/// still be doing what it was asked, as with a transfer's send.
+fn lost_answer(error: &PeerError) -> bool {
+    matches!(error, PeerError::Unknown)
+}
+
+/// Revoke one grant, bounded by `wait` and ignoring every outcome
+/// (`revoke`, `machines.ts:310-311`: timeout `PEER_CLOSE_WAIT`,
+/// then ignore). Abandonment only: the worker may still process
+/// the revoke after the home stops waiting.
+async fn revoke_bounded(driver: &Arc<MachineDriver>, token: &str, wait: Duration) {
+    let _ = tokio::time::timeout(wait, driver.peer_call(PeerCall::Revoke { token: token.to_owned() })).await;
+}
+
+/// Record `link` as ended-for-`machine` (`recordEndedLinks` insert,
+/// `machines.ts:349-359`): queued for replay on the machine's next
+/// connection until the worker answers a close or reports
+/// `peer-closed`. Unconditional — callers pass surviving machines;
+/// the checked filter lives in [`live_endings`].
+pub fn record_ended_link(machine: &str, link: &str) {
+    mlock(&PEER_ENDED_LINKS)
+        .entry(machine.to_owned())
+        .or_default()
+        .insert(link.to_owned());
+}
+
+/// Links queued as ended for `machine` (`endedLinks.get(machine)`,
+/// sorted for deterministic replay order).
+#[must_use]
+pub fn ended_links(machine: &str) -> Vec<String> {
+    let mut links: Vec<String> = mlock(&PEER_ENDED_LINKS)
+        .get(machine)
+        .map_or_else(Vec::new, |set| set.iter().cloned().collect());
+    links.sort();
+    links
+}
+
+/// Forget one queued ended link (`forgetEndedLink`,
+/// `machines.ts:340-346`): delete it, dropping the machine's
+/// queue entry when it empties.
+pub fn forget_ended_link(machine: &str, link: &str) {
+    let mut queues = mlock(&PEER_ENDED_LINKS);
+    let Some(pending) = queues.get_mut(machine) else {
+        return;
+    };
+    pending.remove(link);
+    if pending.is_empty() {
+        queues.remove(machine);
+    }
+}
+
+/// Drop every ended link queued for `machine` (upstream
+/// `endedLinks.delete(machine)` on removal, `machines.ts:510`).
+pub fn forget_ended_links_for_machine(machine: &str) {
+    mlock(&PEER_ENDED_LINKS).remove(machine);
+}
+
+/// Record before close, skipping machines no longer known
+/// (`recordEndedLinks` liveness filter: `instances.get(id) !==
+/// item.machine` skips; here: no routes record, e.g. a machine
+/// removed mid-flight): returns the live endings and queues each
+/// link ended for its machine.
+fn live_endings(ending: &[(String, String)]) -> Vec<(String, String)> {
+    let mut live = Vec::new();
+    for (machine, link) in ending {
+        // Outer `None` = no routes record (removed machine). The
+        // routes lock is never held across a registry lock here:
+        // the accessor clones out and releases before recording.
+        if crate::routes_misc::machine_worker_key(machine).is_none() {
+            continue;
+        }
+        record_ended_link(machine, link);
+        live.push((machine.clone(), link.clone()));
+    }
+    live
+}
+
+/// Tell the machines keeping these links that they are over
+/// (`endLinks`, `machines.ts:365-382`): record first, then
+/// best-effort `peer-close` to each, bounded by `wait`, all
+/// concurrently. Any worker *answer* forgets the link — `Ok`, or
+/// `PeerFailed` (a worker without Iroh answers `ok:false`); only
+/// `NotSent`/`Unknown`/timeout keeps it queued for reconnect
+/// replay. Errors are otherwise ignored (`Effect.ignore`).
+async fn end_peer_links_with_wait(ending: &[(String, String)], wait: Duration) {
+    let live = live_endings(ending);
+    if live.is_empty() {
+        return;
+    }
+    let mut closes = tokio::task::JoinSet::new();
+    for (machine, link) in live {
+        closes.spawn(async move {
+            let driver = driver_for(&machine);
+            let answered = tokio::time::timeout(wait, driver.peer_call(PeerCall::Close { link: link.clone() })).await;
+            let forget = matches!(answered, Ok(Ok(_)) | Ok(Err(PeerError::PeerFailed { .. })));
+            if forget {
+                forget_ended_link(&machine, &link);
+            }
+        });
+    }
+    while closes.join_next().await.is_some() {}
+}
+
+/// [`end_peer_links_with_wait`] at the production bound
+/// [`PEER_CLOSE_WAIT`] (`machines.ts:191`).
+pub async fn end_peer_links(ending: &[(String, String)]) {
+    end_peer_links_with_wait(ending, PEER_CLOSE_WAIT).await
+}
+
+/// The mapped link for a pair, if any (`links.get(pair)`,
+/// `machines.ts:451`).
+#[must_use]
+pub fn peer_pair_link(a: &str, b: &str) -> Option<String> {
+    mlock(&PEER_PAIR_LINKS).get(&peer_pair_key(a, b)).cloned()
+}
+
+/// The links `machine` had, each with the machine that stays on
+/// it, taken out of the pair map so none is reused meanwhile
+/// (`takeLinks`, `machines.ts:397-408`): returns
+/// `(survivor_machine, link)` pairs. Records nothing and sends
+/// nothing — the caller records ([`record_ended_link`]) before
+/// closing, mirroring removal/re-pair (`:514-522,642-646`).
+pub fn take_peer_links_for_machine(machine: &str) -> Vec<(String, String)> {
+    let mut pairs = mlock(&PEER_PAIR_LINKS);
+    let taken: Vec<String> = pairs
+        .keys()
+        .filter(|pair| pair.split(' ').any(|end| end == machine))
+        .cloned()
+        .collect();
+    let mut ending = Vec::new();
+    for pair in taken {
+        let Some(link) = pairs.remove(&pair) else {
+            continue;
+        };
+        for end in pair.split(' ') {
+            if end != machine {
+                ending.push((end.to_owned(), link.clone()));
+            }
+        }
+    }
+    ending
+}
+
+/// Forget every forward involving `machine` without sending
+/// (`forgetForwards`, `machines.ts:390-395`): removal and
+/// key-replacement drop forwards silently (their grants die with
+/// the link/machine ending).
+pub fn forget_peer_forwards_for_machine(machine: &str) {
+    mlock(&PEER_FORWARDS).retain(|_, forward| forward.from_machine != machine && forward.to_machine != machine);
+}
+
+/// Replay queued closes on a fresh connection (`driver.ts:488-503`
+/// synthetic closes, fed by `closeLinks` in `machines.ts:566-570`):
+/// one `peer-close` per link on the shared `req` counter with no
+/// timeout. Any `peer` reply — `Ok` or `PeerFailed` (a pending/
+/// absent link or a no-Iroh worker) — forgets the link;
+/// `NotSent`/`Unknown` (link loss `fail` is a no-op upstream)
+/// keeps it queued. Returns the links still queued, in input
+/// order. Concurrent: every frame is sent up front, as upstream
+/// registers every synthetic pending entry in the connect step.
+async fn replay_peer_links(machine: &str, links: &[String]) -> Vec<String> {
+    if links.is_empty() {
+        return Vec::new();
+    }
+    let mut replays = tokio::task::JoinSet::new();
+    for link in links {
+        let machine = machine.to_owned();
+        let link = link.clone();
+        replays.spawn(async move {
+            let driver = driver_for(&machine);
+            let forget = matches!(
+                driver.peer_call(PeerCall::Close { link: link.clone() }).await,
+                Ok(_) | Err(PeerError::PeerFailed { .. })
+            );
+            if forget {
+                forget_ended_link(&machine, &link);
+            }
+            (link, forget)
+        });
+    }
+    let mut forgotten = HashSet::new();
+    while let Some(Ok((link, forget))) = replays.join_next().await {
+        if forget {
+            forgotten.insert(link);
+        }
+    }
+    links.iter().filter(|link| !forgotten.contains(*link)).cloned().collect()
+}
+
+/// Fire-and-forget replay at hello-accept (`Machines.connect`
+/// passing `closeLinks` + `linkClosed`, `machines.ts:566-570`):
+/// spawn [`replay_peer_links`] for the snapshot and return at
+/// once — the connection's reply pump (tunnel run loop) settles
+/// the synthetic closes through the shared pending core. No
+/// runtime (a synchronous claim in tests): the links stay queued
+/// and the next async claim replays them. Links are forgotten by
+/// the replay itself on any answer; unsolicited `peer-closed`
+/// forgets via the driver closed hook.
+pub fn spawn_peer_close_replays(machine: &str, links: Vec<String>) {
+    if links.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let machine = machine.to_owned();
+        handle.spawn(async move {
+            replay_peer_links(&machine, &links).await;
+        });
+    }
+}
+
+/// Link `from` dials and `to` accepts, reused while both still
+/// have it (`link`, `machines.ts:440-475`), at the production
+/// close bound [`PEER_CLOSE_WAIT`]: returns the home-minted
+/// `PeerLink`. Same machine ⇒ `PeerFailed{"both ends are on the
+/// same machine"}` (`:443-444`); unpaired end ⇒ `paired` errors.
+/// Under the per-pair lock: reuse the mapped link iff both
+/// workers currently report it up (`:452`), else close the stale
+/// one and mint a new UUID, run `peer-accept` (to) + `peer-connect`
+/// (from) concurrently — the copy/forward **source dials** (`:459-460`,
+/// pinned by upstream `machines.test.ts:904-907`) — on error close
+/// both ends, then verify nothing changed mid-flight (`unchanged`,
+/// `:467-469`; else end the pair + `changed`, `:329-338`).
+/// Deviation: `tokio::join!` waits for both ends (upstream's
+/// `Effect.all` interrupts the loser) — a slow sibling delays the
+/// cleanup close but cannot change its outcome.
+#[allow(dead_code)] // P3 consumer lands separately
+pub async fn peer_link(from: &str, to: &str) -> Result<String, MachinesPeerError> {
+    Ok(peer_link_with_wait(from, to, PEER_CLOSE_WAIT).await?.id)
+}
+
+async fn peer_link_with_wait(from: &str, to: &str, wait: Duration) -> Result<SharedPeerLink, MachinesPeerError> {
+    if from == to {
+        return Err(MachinesPeerError::peer_failed(from, "both ends are on the same machine"));
+    }
+    let (from_driver, from_key) = paired_machine(from)?;
+    let (to_driver, to_key) = paired_machine(to)?;
+    let pair = peer_pair_key(from, to);
+    let pair_lock = peer_pair_lock(&pair);
+    let _pair_guard = pair_lock.lock_owned().await;
+    let mut ends = SharedPeerLink {
+        id: String::new(),
+        from_id: from.to_owned(),
+        to_id: to.to_owned(),
+        from: from_driver,
+        to: to_driver,
+        from_key,
+        to_key,
+    };
+    // Scoped so no std guard is ever held across an await below
+    // (the pair tokio lock is the only guard carried).
+    let current = { mlock(&PEER_PAIR_LINKS).get(&pair).cloned() };
+    if let Some(current) = current {
+        if ends.from.links().contains(&current) && ends.to.links().contains(&current) {
+            ends.id = current;
+            return Ok(ends);
+        }
+        end_peer_links_with_wait(&[(from.to_owned(), current.clone()), (to.to_owned(), current.clone())], wait).await;
+        mlock(&PEER_PAIR_LINKS).remove(&pair);
+    }
+    let next = crate::events::stream_id();
+    let (accept_result, connect_result) = tokio::join!(
+        ends.to.peer_call(PeerCall::Accept {
+            link: next.clone(),
+            key: ends.from_key.clone(),
+        }),
+        ends.from.peer_call(PeerCall::Connect {
+            link: next.clone(),
+            key: ends.to_key.clone(),
+        }),
+    );
+    if let Err(error) = accept_result {
+        end_peer_links_with_wait(&[(from.to_owned(), next.clone()), (to.to_owned(), next)], wait).await;
+        return Err(MachinesPeerError::from_driver(to, error));
+    }
+    if let Err(error) = connect_result {
+        end_peer_links_with_wait(&[(from.to_owned(), next.clone()), (to.to_owned(), next)], wait).await;
+        return Err(MachinesPeerError::from_driver(from, error));
+    }
+    ends.id = next;
+    // A removal or re-pair while the workers were being linked
+    // leaves a link nothing tracks: close it on whichever end is
+    // still there instead of keeping a zombie (`:465-469`).
+    if !shared_unchanged(&ends) {
+        end_peer_links_with_wait(&[(from.to_owned(), ends.id.clone()), (to.to_owned(), ends.id.clone())], wait).await;
+        return Err(shared_changed(&ends));
+    }
+    mlock(&PEER_PAIR_LINKS).insert(pair, ends.id.clone());
+    Ok(ends)
+}
+
+/// Copy one file from one machine to another over their peer link,
+/// which it opens when there is none (`copy`, `machines.ts:655-669`),
+/// at the production revoke bound. Bytes flow worker↔worker; the
+/// home sees only the two `peer` acks.
+#[allow(dead_code)] // P3 consumer lands separately
+pub async fn peer_copy(from_machine: &str, from_path: &str, to_machine: &str, to_path: &str) -> Result<(), MachinesPeerError> {
+    peer_copy_with_wait(from_machine, from_path, to_machine, to_path, PEER_CLOSE_WAIT).await
+}
+
+async fn peer_copy_with_wait(
+    from_machine: &str,
+    from_path: &str,
+    to_machine: &str,
+    to_path: &str,
+    wait: Duration,
+) -> Result<(), MachinesPeerError> {
+    let shared = peer_link_with_wait(from_machine, to_machine, wait).await?;
+    let grant = peer_token();
+    let (receive_result, send_result) = tokio::join!(
+        shared.to.peer_call(PeerCall::Receive {
+            link: shared.id.clone(),
+            token: grant.clone(),
+            path: to_path.to_owned(),
+        }),
+        shared.from.peer_call(PeerCall::Send {
+            link: shared.id.clone(),
+            token: grant.clone(),
+            path: from_path.to_owned(),
+        }),
+    );
+    let mut errors: Vec<(&str, PeerError)> = Vec::new();
+    if let Err(error) = receive_result {
+        errors.push((to_machine, error));
+    }
+    if let Err(error) = send_result {
+        errors.push((from_machine, error));
+    }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    // A lost answer is no failure to revoke over: the transfer
+    // goes on between the workers, but the home call still fails
+    // `Unknown` (upstream `machines.test.ts:994-1021` pins both).
+    // Any definite refusal (or interrupt upstream) revokes the
+    // receive so it does not outlive the send meant for it
+    // (`:665-667`). Rust deviation: both calls are joined to
+    // completion (upstream interrupts the sibling), so
+    // `lostAnswer` here means *every* observed error is `Unknown`
+    // and the returned error is the first definite one if any.
+    let all_lost = errors.iter().all(|(_, error)| lost_answer(error));
+    if !all_lost {
+        revoke_bounded(&shared.to, &grant, wait).await;
+    }
+    let (machine, error) = errors.iter().find(|(_, error)| !lost_answer(error)).unwrap_or(&errors[0]);
+    Err(MachinesPeerError::from_driver(machine, error.clone()))
+}
+
+/// Map `from`'s loopback port to `to`'s over their peer link,
+/// returning the forward's id (`forward`, `machines.ts:670-700`),
+/// at the production revoke bound.
+#[allow(dead_code)] // P3 consumer lands separately
+pub async fn peer_forward(from_machine: &str, from_port: u16, to_machine: &str, to_port: u16) -> Result<String, MachinesPeerError> {
+    peer_forward_with_wait(from_machine, from_port, to_machine, to_port, PEER_CLOSE_WAIT).await
+}
+
+async fn peer_forward_with_wait(
+    from_machine: &str,
+    from_port: u16,
+    to_machine: &str,
+    to_port: u16,
+    wait: Duration,
+) -> Result<String, MachinesPeerError> {
+    let shared = peer_link_with_wait(from_machine, to_machine, wait).await?;
+    let grant = peer_token();
+    // Sequential grant: allow on the far end, then listen on the
+    // near end, then re-check `unchanged` (`:673-677`).
+    if let Err(error) = shared
+        .to
+        .peer_call(PeerCall::Allow {
+            link: shared.id.clone(),
+            token: grant.clone(),
+            port: to_port,
+        })
+        .await
+    {
+        // A listener may already be up on either worker when the
+        // connection is lost (`maybeListening`: interrupted or
+        // lost answer, `:230-231,678-685`), so both ends are
+        // revoked then; a definite refusal revokes only the far
+        // end. (An interrupted — dropped — Rust future runs no
+        // cleanup: deviation, no `onError` survives a drop.)
+        if lost_answer(&error) {
+            tokio::join!(revoke_bounded(&shared.to, &grant, wait), revoke_bounded(&shared.from, &grant, wait),);
+        } else {
+            revoke_bounded(&shared.to, &grant, wait).await;
+        }
+        return Err(MachinesPeerError::from_driver(to_machine, error));
+    }
+    if let Err(error) = shared
+        .from
+        .peer_call(PeerCall::Forward {
+            link: shared.id.clone(),
+            token: grant.clone(),
+            port: from_port,
+        })
+        .await
+    {
+        if lost_answer(&error) {
+            tokio::join!(revoke_bounded(&shared.to, &grant, wait), revoke_bounded(&shared.from, &grant, wait),);
+        } else {
+            revoke_bounded(&shared.to, &grant, wait).await;
+        }
+        return Err(MachinesPeerError::from_driver(from_machine, error));
+    }
+    if !shared_unchanged(&shared) {
+        // The listen was granted to a worker that no longer
+        // belongs here: take it back on both ends and end the
+        // pair (`:687-696`). The pair map entry is left in place
+        // (upstream deletes nothing here); the closing below
+        // empties both drivers' link sets, so the next `link`
+        // treats it as stale and remakes it.
+        tokio::join!(revoke_bounded(&shared.to, &grant, wait), revoke_bounded(&shared.from, &grant, wait),);
+        end_peer_links_with_wait(
+            &[
+                (from_machine.to_owned(), shared.id.clone()),
+                (to_machine.to_owned(), shared.id.clone()),
+            ],
+            wait,
+        )
+        .await;
+        return Err(shared_changed(&shared));
+    }
+    let id = crate::events::stream_id();
+    mlock(&PEER_FORWARDS).insert(
+        id.clone(),
+        PeerForwardRecord {
+            from_machine: from_machine.to_owned(),
+            to_machine: to_machine.to_owned(),
+            from: Arc::clone(&shared.from),
+            to: Arc::clone(&shared.to),
+            token: grant,
+        },
+    );
+    Ok(id)
+}
+
+/// Ends a forward (`unforward`, `machines.ts:701-710`): forget it
+/// and revoke both ends, bounded by [`PEER_CLOSE_WAIT`]. False
+/// when there was no such forward. Revoke outcomes are ignored,
+/// upstream (`revoke` ends in `Effect.ignore`), so this fails
+/// only in the type, never in practice.
+#[allow(dead_code)] // P3 consumer lands separately
+pub async fn peer_unforward(id: &str) -> Result<bool, MachinesPeerError> {
+    peer_unforward_with_wait(id, PEER_CLOSE_WAIT).await
+}
+
+async fn peer_unforward_with_wait(id: &str, wait: Duration) -> Result<bool, MachinesPeerError> {
+    let Some(forward) = mlock(&PEER_FORWARDS).remove(id) else {
+        return Ok(false);
+    };
+    tokio::join!(
+        revoke_bounded(&forward.from, &forward.token, wait),
+        revoke_bounded(&forward.to, &forward.token, wait),
+    );
+    Ok(true)
+}
+
+/// Revoke one grant on `machine`, bounded by [`PEER_CLOSE_WAIT`]
+/// (`revoke`, `machines.ts:310-311`): a timeout is `Unknown`
+/// (abandoned — the worker may still process it); a definite
+/// answer maps through [`MachinesPeerError::from_driver`].
+#[allow(dead_code)] // P3 consumer lands separately
+pub async fn peer_revoke(machine: &str, token: &str) -> Result<(), MachinesPeerError> {
+    peer_revoke_with_wait(machine, token, PEER_CLOSE_WAIT).await
+}
+
+async fn peer_revoke_with_wait(machine: &str, token: &str, wait: Duration) -> Result<(), MachinesPeerError> {
+    let driver = driver_for(machine);
+    match tokio::time::timeout(wait, driver.peer_call(PeerCall::Revoke { token: token.to_owned() })).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(MachinesPeerError::from_driver(machine, error)),
+        Err(_) => Err(MachinesPeerError::Unknown {
+            machine: machine.to_owned(),
+        }),
+    }
+}
+
+/// Test-only: seed the pair map directly (sorted key) so routes
+/// removal/re-pair recording tests need no live link ceremony.
+#[cfg(test)]
+pub(crate) fn seed_peer_link_for_test(a: &str, b: &str, link: &str) {
+    mlock(&PEER_PAIR_LINKS).insert(peer_pair_key(a, b), link.to_owned());
+}
+
+/// Test-only: seed a forward record directly (drivers resolved by
+/// name) so forgetting-on-removal tests need no forward ceremony.
+#[cfg(test)]
+pub(crate) fn seed_peer_forward_for_test(id: &str, from: &str, to: &str, token: &str) {
+    mlock(&PEER_FORWARDS).insert(
+        id.to_owned(),
+        PeerForwardRecord {
+            from_machine: from.to_owned(),
+            to_machine: to.to_owned(),
+            from: driver_for(from),
+            to: driver_for(to),
+            token: token.to_owned(),
+        },
+    );
 }
 
 #[cfg(test)]
@@ -3080,6 +3848,636 @@ mod tests {
             !driver.deliver_app(&peer_frame(_req, true, None)),
             "late peer reply matches nothing"
         );
+    }
+
+    // ---- round45 P2: Machines orchestration + replay ----
+    //
+    // In-process fake pair (upstream `machines.test.ts:1170-1195`
+    // `driven` + fake worker): two `fake_driver`s whose outbound
+    // frames the test answers through `deliver_app`. Machines are
+    // seeded into the routes store (record + proven key) under
+    // per-test unique names — the driver/pair/ended registries are
+    // process-global. No black-box leg exists (doc §5): upstream
+    // has no HTTP copy/forward trigger either.
+
+    const P2_WAIT: Duration = Duration::from_millis(500);
+
+    fn seed_paired_machine(name: &str, key_byte: u8) -> String {
+        crate::routes_misc::seed_machine_record_for_test(name);
+        let key = [key_byte; 32];
+        let hello = crate::tunnel_ws::LinkHello {
+            protocol: 3,
+            os: "linux".to_owned(),
+            arch: "x64".to_owned(),
+            home: "/home/worker".to_owned(),
+            shell: Some("sh".to_owned()),
+            instance: "inst-p2".to_owned(),
+            processes: Vec::new(),
+            links: Vec::new(),
+            version: None,
+            capabilities: Vec::new(),
+        };
+        crate::routes_misc::machine_link_accepted(77, name, &hello, key, "websocket", None);
+        let key_b64 = crate::machine_noise::base64url_encode(&key);
+        assert_eq!(
+            crate::routes_misc::machine_worker_key(name),
+            Some(Some(key_b64.clone())),
+            "seeded paired key is readable through the accessor"
+        );
+        key_b64
+    }
+
+    fn fake_paired_driver(name: &str, key_byte: u8) -> (Arc<MachineDriver>, mpsc::UnboundedReceiver<Vec<u8>>, String) {
+        let key = seed_paired_machine(name, key_byte);
+        let (driver, rx) = fake_driver(name);
+        (driver, rx, key)
+    }
+
+    async fn recv_frame(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Value {
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("frame within 5s")
+            .expect("frame sent");
+        frame_value(&frame)
+    }
+
+    fn reply_peer(driver: &Arc<MachineDriver>, frame: &Value, ok: bool, message: Option<&str>) -> bool {
+        let req = frame.get("req").and_then(Value::as_u64).expect("frame req");
+        driver.deliver_app(&peer_frame(req, ok, message))
+    }
+
+    async fn await_outcome<T>(task: tokio::task::JoinHandle<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("task settles within 5s")
+            .expect("task")
+    }
+
+    /// Drive one `peer_link_with_wait` accept+connect exchange to
+    /// success, asserting the concurrent frame shapes (sender
+    /// dials: connect carries the receiver's key, accept the
+    /// sender's, both name the same minted link). Returns
+    /// `(link, accept_frame, connect_frame)`.
+    async fn peer_link_ok(
+        from_name: &str,
+        to_name: &str,
+        from_driver: &Arc<MachineDriver>,
+        from_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        to_driver: &Arc<MachineDriver>,
+        to_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        from_key: &str,
+        to_key: &str,
+    ) -> (String, Value, Value) {
+        let from_owned = from_name.to_owned();
+        let to_owned = to_name.to_owned();
+        let task = tokio::spawn(async move { peer_link_with_wait(&from_owned, &to_owned, P2_WAIT).await });
+        let accept = recv_frame(to_rx).await;
+        let connect = recv_frame(from_rx).await;
+        assert_eq!(accept.get("type").and_then(Value::as_str), Some("peer-accept"));
+        assert_eq!(accept.get("key").and_then(Value::as_str), Some(from_key), "accept names sender key");
+        assert_eq!(connect.get("type").and_then(Value::as_str), Some("peer-connect"));
+        assert_eq!(
+            connect.get("key").and_then(Value::as_str),
+            Some(to_key),
+            "connect names receiver key"
+        );
+        let link = accept.get("link").and_then(Value::as_str).expect("accept link").to_owned();
+        assert_eq!(
+            connect.get("link").and_then(Value::as_str),
+            Some(link.as_str()),
+            "same link both ends"
+        );
+        assert!(reply_peer(to_driver, &accept, true, None));
+        assert!(reply_peer(from_driver, &connect, true, None));
+        let shared = await_outcome(task).await.expect("link settles");
+        assert_eq!(shared.id, link);
+        (link, accept, connect)
+    }
+
+    /// A linked fake pair: `(from_name, to_name, from_driver, from_rx, from_key, to_driver, to_rx, to_key, link)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn linked_pair(
+        prefix: &str,
+        from_byte: u8,
+        to_byte: u8,
+    ) -> (
+        String,
+        String,
+        Arc<MachineDriver>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        String,
+        Arc<MachineDriver>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        String,
+        String,
+    ) {
+        let from_name = format!("{prefix}-a");
+        let to_name = format!("{prefix}-b");
+        let (from_driver, mut from_rx, _from_key) = fake_paired_driver(&from_name, from_byte);
+        let (to_driver, mut to_rx, _to_key) = fake_paired_driver(&to_name, to_byte);
+        let from_key = crate::routes_misc::machine_worker_key(&from_name).unwrap().unwrap();
+        let to_key = crate::routes_misc::machine_worker_key(&to_name).unwrap().unwrap();
+        let (link, _, _) = peer_link_ok(
+            &from_name,
+            &to_name,
+            &from_driver,
+            &mut from_rx,
+            &to_driver,
+            &mut to_rx,
+            &from_key,
+            &to_key,
+        )
+        .await;
+        (from_name, to_name, from_driver, from_rx, from_key, to_driver, to_rx, to_key, link)
+    }
+
+    #[tokio::test]
+    async fn peer_link_concurrent_shapes_then_reuse_sends_no_frames() {
+        let from_name = "drv-p2-link-a";
+        let to_name = "drv-p2-link-b";
+        let (from_driver, mut from_rx, from_key) = fake_paired_driver(from_name, 11);
+        let (to_driver, mut to_rx, to_key) = fake_paired_driver(to_name, 12);
+        let (link, accept, connect) = peer_link_ok(
+            from_name,
+            to_name,
+            &from_driver,
+            &mut from_rx,
+            &to_driver,
+            &mut to_rx,
+            &from_key,
+            &to_key,
+        )
+        .await;
+        assert_eq!(link.len(), 36, "home-minted UUID link: {link}");
+        assert_eq!(
+            accept,
+            serde_json::json!({"type": "peer-accept", "req": 1, "link": link, "key": from_key})
+        );
+        assert_eq!(
+            connect,
+            serde_json::json!({"type": "peer-connect", "req": 1, "link": link, "key": to_key})
+        );
+        assert!(from_driver.links().contains(&link) && to_driver.links().contains(&link));
+        assert_eq!(peer_pair_link(from_name, to_name).as_deref(), Some(link.as_str()));
+        assert_eq!(
+            peer_pair_link(to_name, from_name).as_deref(),
+            Some(link.as_str()),
+            "sorted pair key"
+        );
+        // Reuse: same pair, both report it up -> same link, no new
+        // frames on either wire, no req consumed (machines.ts:452).
+        let reused = tokio::time::timeout(Duration::from_secs(2), peer_link_with_wait(from_name, to_name, P2_WAIT))
+            .await
+            .expect("reuse settles at once")
+            .expect("reuse ok");
+        assert_eq!(reused.id, link);
+        assert!(from_rx.try_recv().is_err() && to_rx.try_recv().is_err(), "reuse sends no frames");
+        assert_eq!(from_driver.next_req_peek(), 2);
+        assert_eq!(to_driver.next_req_peek(), 2);
+    }
+
+    #[tokio::test]
+    async fn peer_link_refusals_same_machine_unpaired_and_unknown() {
+        assert_eq!(
+            peer_link_with_wait("drv-p2-same", "drv-p2-same", P2_WAIT)
+                .await
+                .map(|shared| shared.id),
+            Err(MachinesPeerError::peer_failed("drv-p2-same", "both ends are on the same machine"))
+        );
+        seed_paired_machine("drv-p2-ref-from", 21);
+        crate::routes_misc::seed_machine_record_for_test("drv-p2-ref-unpaired");
+        assert_eq!(
+            peer_link_with_wait("drv-p2-ref-from", "drv-p2-ref-unpaired", P2_WAIT)
+                .await
+                .map(|shared| shared.id),
+            Err(MachinesPeerError::peer_failed("drv-p2-ref-unpaired", "not paired"))
+        );
+        assert_eq!(
+            peer_link_with_wait("drv-p2-ref-from", "drv-p2-ref-unknown", P2_WAIT)
+                .await
+                .map(|shared| shared.id),
+            Err(MachinesPeerError::NotFound {
+                machine: "drv-p2-ref-unknown".into()
+            })
+        );
+        assert_eq!(crate::routes_misc::machine_worker_key("drv-p2-ref-unknown"), None);
+    }
+
+    #[tokio::test]
+    async fn peer_link_connect_failure_closes_both_ends() {
+        let from_name = "drv-p2-fail-a";
+        let to_name = "drv-p2-fail-b";
+        let (from_driver, mut from_rx, _from_key) = fake_paired_driver(from_name, 31);
+        let (to_driver, mut to_rx, _to_key) = fake_paired_driver(to_name, 32);
+        let task = tokio::spawn(async move { peer_link_with_wait(from_name, to_name, P2_WAIT).await });
+        let accept = recv_frame(&mut to_rx).await;
+        let connect = recv_frame(&mut from_rx).await;
+        let link = accept.get("link").and_then(Value::as_str).expect("link").to_owned();
+        assert!(reply_peer(&to_driver, &accept, true, None));
+        assert!(reply_peer(&from_driver, &connect, false, Some("dial failed")));
+        // Failure closes the half-made link on both ends
+        // (`endPair`, machines.ts:463): close frames, one answered
+        // ok:false (any answer forgets the ended link), one ok.
+        let close_to = recv_frame(&mut to_rx).await;
+        let close_from = recv_frame(&mut from_rx).await;
+        for frame in [&close_to, &close_from] {
+            assert_eq!(frame.get("type").and_then(Value::as_str), Some("peer-close"));
+            assert_eq!(frame.get("link").and_then(Value::as_str), Some(link.as_str()));
+        }
+        assert!(reply_peer(&to_driver, &close_to, false, Some("no iroh")));
+        assert!(reply_peer(&from_driver, &close_from, true, None));
+        assert_eq!(
+            await_outcome(task).await.map(|shared| shared.id),
+            Err(MachinesPeerError::peer_failed(from_name, "dial failed"))
+        );
+        assert_eq!(peer_pair_link(from_name, to_name), None, "failed link is not mapped");
+        assert!(
+            ended_links(from_name).is_empty() && ended_links(to_name).is_empty(),
+            "answers forget"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_link_stale_pair_is_closed_and_remade() {
+        let (from_name, to_name, from_driver, mut from_rx, _fk, to_driver, mut to_rx, _tk, old_link) =
+            linked_pair("drv-p2-stale", 41, 42).await;
+        // Both workers lose the link (unsolicited closes): the map
+        // still points at it, but reuse requires both drivers to
+        // report it up (machines.ts:452), so it is ended + remade.
+        assert!(from_driver.deliver_peer_closed(&old_link));
+        assert!(to_driver.deliver_peer_closed(&old_link));
+        let (task_from, task_to) = (from_name.clone(), to_name.clone());
+        let task = tokio::spawn(async move { peer_link_with_wait(&task_from, &task_to, P2_WAIT).await });
+        // Stale close first, on both ends, naming the old link.
+        let close_to = recv_frame(&mut to_rx).await;
+        let close_from = recv_frame(&mut from_rx).await;
+        assert_eq!(close_to.get("link").and_then(Value::as_str), Some(old_link.as_str()));
+        assert_eq!(close_from.get("link").and_then(Value::as_str), Some(old_link.as_str()));
+        assert!(reply_peer(&to_driver, &close_to, true, None));
+        assert!(reply_peer(&from_driver, &close_from, true, None));
+        // Then a fresh accept+connect pair under a new link.
+        let accept = recv_frame(&mut to_rx).await;
+        let connect = recv_frame(&mut from_rx).await;
+        let new_link = accept.get("link").and_then(Value::as_str).expect("new link").to_owned();
+        assert_ne!(new_link, old_link);
+        assert_eq!(connect.get("link").and_then(Value::as_str), Some(new_link.as_str()));
+        assert!(reply_peer(&to_driver, &accept, true, None));
+        assert!(reply_peer(&from_driver, &connect, true, None));
+        let shared = await_outcome(task).await.expect("relink settles");
+        assert_eq!(shared.id, new_link);
+        assert_eq!(peer_pair_link(&from_name, &to_name).as_deref(), Some(new_link.as_str()));
+        assert!(ended_links(&from_name).is_empty() && ended_links(&to_name).is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_link_changed_midflight_ends_pair_and_errors() {
+        let from_name = "drv-p2-changed-a";
+        let to_name = "drv-p2-changed-b";
+        let (from_driver, mut from_rx, _fk) = fake_paired_driver(from_name, 51);
+        let (to_driver, mut to_rx, _tk) = fake_paired_driver(to_name, 52);
+        let task = tokio::spawn(async move { peer_link_with_wait(from_name, to_name, P2_WAIT).await });
+        let accept = recv_frame(&mut to_rx).await;
+        let connect = recv_frame(&mut from_rx).await;
+        // Re-pair the from machine (fresh record, key None) while
+        // its connect is in flight: `unchanged` must fail.
+        crate::routes_misc::seed_machine_record_for_test(from_name);
+        assert!(reply_peer(&to_driver, &accept, true, None));
+        assert!(reply_peer(&from_driver, &connect, true, None));
+        let close_to = recv_frame(&mut to_rx).await;
+        let close_from = recv_frame(&mut from_rx).await;
+        assert_eq!(close_to.get("type").and_then(Value::as_str), Some("peer-close"));
+        assert_eq!(close_from.get("type").and_then(Value::as_str), Some("peer-close"));
+        assert!(reply_peer(&to_driver, &close_to, true, None));
+        assert!(reply_peer(&from_driver, &close_from, true, None));
+        assert_eq!(
+            await_outcome(task).await.map(|shared| shared.id),
+            Err(MachinesPeerError::peer_failed(
+                from_name,
+                "the machine was paired again while linking"
+            ))
+        );
+        assert_eq!(peer_pair_link(from_name, to_name), None, "changed link never enters the pair map");
+    }
+
+    #[tokio::test]
+    async fn peer_copy_happy_revoke_on_send_failure_and_lost_answer() {
+        // Happy: concurrent receive(to) + send(from), one token.
+        let (from_name, to_name, from_driver, mut from_rx, _fk, to_driver, mut to_rx, _tk, link) =
+            linked_pair("drv-p2-copy-ok", 61, 62).await;
+        let task = tokio::spawn(async move { peer_copy_with_wait(&from_name, "/a", &to_name, "/b", P2_WAIT).await });
+        let receive = recv_frame(&mut to_rx).await;
+        let send = recv_frame(&mut from_rx).await;
+        let token = receive.get("token").and_then(Value::as_str).expect("token").to_owned();
+        assert_eq!(token.len(), 43, "32 random bytes base64url");
+        assert_eq!(
+            receive,
+            serde_json::json!({"type": "peer-receive", "req": 2, "link": link, "token": token, "path": "/b"})
+        );
+        assert_eq!(
+            send,
+            serde_json::json!({"type": "peer-send", "req": 2, "link": link, "token": token, "path": "/a"})
+        );
+        assert!(reply_peer(&to_driver, &receive, true, None));
+        assert!(reply_peer(&from_driver, &send, true, None));
+        assert_eq!(await_outcome(task).await, Ok(()));
+
+        // Send refused (missing source): the receive is revoked
+        // with the same token and the refusal surfaces
+        // (machines.ts:665-667, upstream test :927-945).
+        let (from_name, to_name, from_driver, mut from_rx, _fk, to_driver, mut to_rx, _tk, _link) =
+            linked_pair("drv-p2-copy-fail", 63, 64).await;
+        let (task_from, task_to) = (from_name.clone(), to_name.clone());
+        let task = tokio::spawn(async move { peer_copy_with_wait(&task_from, "/missing", &task_to, "/b", P2_WAIT).await });
+        let receive = recv_frame(&mut to_rx).await;
+        let grant = receive.get("token").and_then(Value::as_str).expect("token").to_owned();
+        let send = recv_frame(&mut from_rx).await;
+        assert!(reply_peer(&to_driver, &receive, true, None));
+        assert!(reply_peer(&from_driver, &send, false, Some("no such file")));
+        let revoke = recv_frame(&mut to_rx).await;
+        assert_eq!(revoke.get("type").and_then(Value::as_str), Some("peer-revoke"));
+        assert_eq!(revoke.get("token").and_then(Value::as_str), Some(grant.as_str()));
+        assert!(reply_peer(&to_driver, &revoke, true, None));
+        assert_eq!(
+            await_outcome(task).await,
+            Err(MachinesPeerError::peer_failed(&from_name, "no such file"))
+        );
+        assert!(from_rx.try_recv().is_err(), "revoke targets only the receiver");
+
+        // Lost answer: send never answered, link dies -> Unknown,
+        // NO revoke (the transfer goes on between the workers;
+        // upstream machines.test.ts:994-1021 pins Unknown + bytes).
+        let (from_name, to_name, from_driver, mut from_rx, _fk, to_driver, mut to_rx, _tk, _link) =
+            linked_pair("drv-p2-copy-lost", 65, 66).await;
+        let (task_from, task_to) = (from_name.clone(), to_name.clone());
+        let task = tokio::spawn(async move { peer_copy_with_wait(&task_from, "/a", &task_to, "/c", P2_WAIT).await });
+        let receive = recv_frame(&mut to_rx).await;
+        let _send = recv_frame(&mut from_rx).await;
+        assert!(reply_peer(&to_driver, &receive, true, None));
+        from_driver.lose(1);
+        assert_eq!(
+            await_outcome(task).await,
+            Err(MachinesPeerError::Unknown {
+                machine: from_name.clone()
+            })
+        );
+        assert!(to_rx.try_recv().is_err(), "lost answer must not revoke the receive");
+    }
+
+    #[tokio::test]
+    async fn peer_forward_happy_reuses_link_and_unforward_revokes_both() {
+        let (from_name, to_name, from_driver, mut from_rx, _fk, to_driver, mut to_rx, _tk, link) = linked_pair("drv-p2-fwd", 71, 72).await;
+        // Drive one forward grant exchange; returns (id, token).
+        async fn forward_ok(
+            from_name: &str,
+            to_name: &str,
+            from_driver: &Arc<MachineDriver>,
+            from_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+            to_driver: &Arc<MachineDriver>,
+            to_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+            link: &str,
+        ) -> (String, String) {
+            let from_owned = from_name.to_owned();
+            let to_owned = to_name.to_owned();
+            let task = tokio::spawn(async move { peer_forward_with_wait(&from_owned, 3000, &to_owned, 8000, P2_WAIT).await });
+            let allow = recv_frame(to_rx).await;
+            assert_eq!(
+                allow.get("type").and_then(Value::as_str),
+                Some("peer-allow"),
+                "no new accept frame: link reused"
+            );
+            assert_eq!(allow.get("link").and_then(Value::as_str), Some(link));
+            assert_eq!(allow.get("port").and_then(Value::as_u64), Some(8000));
+            let token = allow.get("token").and_then(Value::as_str).expect("token").to_owned();
+            assert!(reply_peer(to_driver, &allow, true, None));
+            let listen = recv_frame(from_rx).await;
+            assert_eq!(listen.get("type").and_then(Value::as_str), Some("peer-forward"));
+            assert_eq!(listen.get("port").and_then(Value::as_u64), Some(3000));
+            assert_eq!(listen.get("token").and_then(Value::as_str), Some(token.as_str()));
+            assert!(reply_peer(from_driver, &listen, true, None));
+            (await_outcome(task).await.expect("forward settles"), token)
+        }
+        let (id1, token1) = forward_ok(&from_name, &to_name, &from_driver, &mut from_rx, &to_driver, &mut to_rx, &link).await;
+        let (id2, token2) = forward_ok(&from_name, &to_name, &from_driver, &mut from_rx, &to_driver, &mut to_rx, &link).await;
+        assert_ne!(id1, id2);
+        assert_ne!(token1, token2, "each forward mints a fresh grant");
+        // Unforward: revoke both ends with the first token.
+        let task_id = id1.clone();
+        let task = tokio::spawn(async move { peer_unforward_with_wait(&task_id, P2_WAIT).await });
+        let revoke_from = recv_frame(&mut from_rx).await;
+        let revoke_to = recv_frame(&mut to_rx).await;
+        for frame in [&revoke_from, &revoke_to] {
+            assert_eq!(frame.get("type").and_then(Value::as_str), Some("peer-revoke"));
+            assert_eq!(frame.get("token").and_then(Value::as_str), Some(token1.as_str()));
+        }
+        assert!(reply_peer(&from_driver, &revoke_from, true, None));
+        assert!(reply_peer(&to_driver, &revoke_to, true, None));
+        assert_eq!(await_outcome(task).await, Ok(true));
+        assert_eq!(
+            peer_unforward_with_wait(&id1, P2_WAIT).await,
+            Ok(false),
+            "second unforward finds nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_forward_refusal_and_lost_answer_revoke_scope() {
+        // Definite refusal on the listen: revoke the far end only
+        // (`maybeListening` false, machines.ts:680-685).
+        let (from_name, to_name, from_driver, mut from_rx, _fk, to_driver, mut to_rx, _tk, _link) =
+            linked_pair("drv-p2-fwd-ref", 73, 74).await;
+        let (task_from, task_to) = (from_name.clone(), to_name.clone());
+        let task = tokio::spawn(async move { peer_forward_with_wait(&task_from, 3000, &task_to, 8000, P2_WAIT).await });
+        let allow = recv_frame(&mut to_rx).await;
+        assert!(reply_peer(&to_driver, &allow, true, None));
+        let listen = recv_frame(&mut from_rx).await;
+        assert!(reply_peer(&from_driver, &listen, false, Some("listen failed")));
+        let revoke = recv_frame(&mut to_rx).await;
+        assert_eq!(revoke.get("type").and_then(Value::as_str), Some("peer-revoke"));
+        assert!(reply_peer(&to_driver, &revoke, true, None));
+        assert_eq!(
+            await_outcome(task).await,
+            Err(MachinesPeerError::peer_failed(&from_name, "listen failed"))
+        );
+        assert!(from_rx.try_recv().is_err(), "definite refusal revokes only the far end");
+
+        // Lost answer on the allow: `maybeListening` -> both ends
+        // revoked (the far end is offline here, so its revoke is
+        // an immediate NotSent with no frame; the near revoke is
+        // observable). Home call fails Unknown (upstream :1013).
+        let (from_name, to_name, _from_driver, mut from_rx, _fk, to_driver, mut to_rx, _tk, _link) =
+            linked_pair("drv-p2-fwd-lost", 75, 76).await;
+        let (task_from, task_to) = (from_name.clone(), to_name.clone());
+        let task = tokio::spawn(async move { peer_forward_with_wait(&task_from, 3000, &task_to, 8000, P2_WAIT).await });
+        let _allow = recv_frame(&mut to_rx).await;
+        to_driver.lose(1);
+        let revoke = recv_frame(&mut from_rx).await;
+        assert_eq!(
+            revoke.get("type").and_then(Value::as_str),
+            Some("peer-revoke"),
+            "near end revoked on lost answer"
+        );
+        let from_driver = _from_driver;
+        assert!(reply_peer(&from_driver, &revoke, true, None));
+        assert_eq!(
+            await_outcome(task).await,
+            Err(MachinesPeerError::Unknown { machine: to_name.clone() })
+        );
+        assert!(to_rx.try_recv().is_err(), "offline far end gets no revoke frame");
+    }
+
+    #[tokio::test]
+    async fn peer_forward_changed_midflight_revokes_and_ends_pair() {
+        let (from_name, to_name, from_driver, mut from_rx, _fk, to_driver, mut to_rx, _tk, link) =
+            linked_pair("drv-p2-fwd-changed", 77, 78).await;
+        let (task_from, task_to) = (from_name.clone(), to_name.clone());
+        let task = tokio::spawn(async move { peer_forward_with_wait(&task_from, 3000, &task_to, 8000, P2_WAIT).await });
+        let allow = recv_frame(&mut to_rx).await;
+        assert!(reply_peer(&to_driver, &allow, true, None));
+        let listen = recv_frame(&mut from_rx).await;
+        // Ends change after the listen lands: `unchanged` fails.
+        crate::routes_misc::seed_machine_record_for_test(&from_name);
+        assert!(reply_peer(&from_driver, &listen, true, None));
+        // Both grants revoked, then the pair ended (machines.ts:689-696).
+        let revoke_to = recv_frame(&mut to_rx).await;
+        let revoke_from = recv_frame(&mut from_rx).await;
+        assert_eq!(revoke_to.get("type").and_then(Value::as_str), Some("peer-revoke"));
+        assert_eq!(revoke_from.get("type").and_then(Value::as_str), Some("peer-revoke"));
+        assert!(reply_peer(&to_driver, &revoke_to, true, None));
+        assert!(reply_peer(&from_driver, &revoke_from, true, None));
+        let close_to = recv_frame(&mut to_rx).await;
+        let close_from = recv_frame(&mut from_rx).await;
+        assert_eq!(close_to.get("link").and_then(Value::as_str), Some(link.as_str()));
+        assert_eq!(close_from.get("link").and_then(Value::as_str), Some(link.as_str()));
+        assert!(reply_peer(&to_driver, &close_to, true, None));
+        assert!(reply_peer(&from_driver, &close_from, true, None));
+        assert_eq!(
+            await_outcome(task).await,
+            Err(MachinesPeerError::peer_failed(
+                &from_name,
+                "the machine was paired again while linking"
+            ))
+        );
+        assert!(!from_driver.links().contains(&link) && !to_driver.links().contains(&link));
+        assert!(ended_links(&from_name).is_empty() && ended_links(&to_name).is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_revoke_bounded_wait_seam_and_production_bound() {
+        assert_eq!(PEER_CLOSE_WAIT, Duration::from_secs(5), "production bound (machines.ts:191)");
+        let (driver, mut rx, _key) = fake_paired_driver("drv-p2-revoke", 81);
+        // Answer within the (shortened) bound: Ok.
+        let task = tokio::spawn(async move { peer_revoke_with_wait("drv-p2-revoke", "tok-ok", P2_WAIT).await });
+        let frame = recv_frame(&mut rx).await;
+        assert_eq!(frame.get("type").and_then(Value::as_str), Some("peer-revoke"));
+        assert_eq!(frame.get("token").and_then(Value::as_str), Some("tok-ok"));
+        assert!(reply_peer(&driver, &frame, true, None));
+        assert_eq!(await_outcome(task).await, Ok(()));
+        // Never answered: the shortened 50ms bound abandons it as
+        // Unknown (the 2s outer timeout proves the seam bound, not
+        // the 5s production one) and drops the pending entry.
+        let task = tokio::spawn(async move { peer_revoke_with_wait("drv-p2-revoke", "tok-silent", Duration::from_millis(50)).await });
+        let frame = recv_frame(&mut rx).await;
+        let req = frame.get("req").and_then(Value::as_u64).expect("revoke req");
+        assert_eq!(
+            await_outcome(task).await,
+            Err(MachinesPeerError::Unknown {
+                machine: "drv-p2-revoke".into()
+            })
+        );
+        assert!(
+            !driver.deliver_app(&peer_frame(req, true, None)),
+            "timed-out revoke leaves no pending entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_replay_forgets_on_any_answer_keeps_on_lost_and_hook_forgets() {
+        // Ok forgets, on the shared counter (req 2 after a req-1
+        // revoke roundtrip); the seeded live link is untouched.
+        let (driver, mut rx, _key) = fake_paired_driver("drv-p2-replay-ok", 83);
+        peer_ok_roundtrip(&driver, &mut rx, PeerCall::Revoke { token: "tok-seed".into() }).await;
+        record_ended_link("drv-p2-replay-ok", "ended-ok");
+        driver.seed_links(vec!["ended-ok".into(), "live-1".into()]);
+        let task = tokio::spawn(async move { replay_peer_links("drv-p2-replay-ok", &["ended-ok".to_owned()]).await });
+        let frame = recv_frame(&mut rx).await;
+        assert_eq!(
+            frame,
+            serde_json::json!({"type": "peer-close", "req": 2, "link": "ended-ok"}),
+            "synthetic replay rides the shared req counter"
+        );
+        assert!(reply_peer(&driver, &frame, true, None));
+        assert_eq!(await_outcome(task).await, Vec::<String>::new());
+        assert!(ended_links("drv-p2-replay-ok").is_empty());
+        assert_eq!(driver.links(), HashSet::from(["live-1".to_owned()]));
+
+        // PeerFailed (no-Iroh worker) also forgets (driver.ts:494-497).
+        let (driver, mut rx, _key) = fake_paired_driver("drv-p2-replay-pf", 84);
+        record_ended_link("drv-p2-replay-pf", "ended-pf");
+        let task = tokio::spawn(async move { replay_peer_links("drv-p2-replay-pf", &["ended-pf".to_owned()]).await });
+        let frame = recv_frame(&mut rx).await;
+        assert!(reply_peer(&driver, &frame, false, Some("no iroh")));
+        assert_eq!(await_outcome(task).await, Vec::<String>::new());
+        assert!(ended_links("drv-p2-replay-pf").is_empty());
+
+        // Lost (link dies mid-replay) keeps it queued for the next
+        // reconnect (`fail` no-op, driver.ts:500).
+        let (driver, mut rx, _key) = fake_paired_driver("drv-p2-replay-lost", 85);
+        record_ended_link("drv-p2-replay-lost", "ended-lost");
+        let task = tokio::spawn(async move { replay_peer_links("drv-p2-replay-lost", &["ended-lost".to_owned()]).await });
+        let _frame = recv_frame(&mut rx).await;
+        driver.lose(1);
+        assert_eq!(await_outcome(task).await, vec!["ended-lost".to_owned()]);
+        assert_eq!(ended_links("drv-p2-replay-lost"), vec!["ended-lost".to_owned()]);
+
+        // Unsolicited peer-closed forgets via the registry hook
+        // (driver.ts:561-565 -> linkClosed -> forgetEndedLink).
+        let (driver, _rx, _key) = fake_paired_driver("drv-p2-replay-hook", 86);
+        record_ended_link("drv-p2-replay-hook", "ended-u");
+        assert!(driver.deliver_value(&serde_json::json!({"type": "peer-closed", "link": "ended-u"})));
+        assert!(
+            ended_links("drv-p2-replay-hook").is_empty(),
+            "hook forgets on unsolicited peer-closed"
+        );
+
+        // Nothing queued -> nothing sent (a home that never ended
+        // a link leaves the worker's live link alone).
+        let (driver, mut rx, _key) = fake_paired_driver("drv-p2-replay-none", 87);
+        driver.seed_links(vec!["live-1".into()]);
+        assert_eq!(replay_peer_links("drv-p2-replay-none", &[]).await, Vec::<String>::new());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(driver.links(), HashSet::from(["live-1".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn peer_ended_links_take_record_close_sequence_for_removed_machine() {
+        // Mirrors the routes removal sequence (machines.ts:514-522):
+        // take -> record for the survivor -> end the survivor's
+        // side only; the removed end gets no frame.
+        let (from_name, to_name, _from_driver, mut from_rx, _fk, to_driver, mut to_rx, _tk, link) =
+            linked_pair("drv-p2-remove", 91, 92).await;
+        seed_peer_forward_for_test("fwd-p2-remove", &from_name, &to_name, "tok-rm");
+        let ending = take_peer_links_for_machine(&from_name);
+        assert_eq!(ending, vec![(to_name.clone(), link.clone())]);
+        for (survivor, ended) in &ending {
+            record_ended_link(survivor, ended);
+        }
+        forget_peer_forwards_for_machine(&from_name);
+        forget_ended_links_for_machine(&from_name);
+        assert_eq!(ended_links(&to_name), vec![link.clone()]);
+        assert_eq!(peer_pair_link(&from_name, &to_name), None);
+        assert_eq!(
+            peer_unforward_with_wait("fwd-p2-remove", P2_WAIT).await,
+            Ok(false),
+            "removal forgets forwards silently"
+        );
+        let task = tokio::spawn(async move { end_peer_links_with_wait(&ending, P2_WAIT).await });
+        let close = recv_frame(&mut to_rx).await;
+        assert_eq!(close.get("type").and_then(Value::as_str), Some("peer-close"));
+        assert_eq!(close.get("link").and_then(Value::as_str), Some(link.as_str()));
+        assert!(reply_peer(&to_driver, &close, true, None));
+        await_outcome(task).await;
+        assert!(ended_links(&to_name).is_empty(), "answered close forgets the ended link");
+        assert!(from_rx.try_recv().is_err(), "removed machine receives no peer-close");
     }
 
     // ---- round44 §I.5: SpawnOptions ----
