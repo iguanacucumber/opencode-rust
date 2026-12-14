@@ -226,7 +226,7 @@ stores (see Limitations).
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **342/342 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **342 active** incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19; pending = 10 `#[ignore]` anchors (5 events + 2 experimental + 3 mcp); recomputed at HEAD `a29c5a5` by anchored grep (352 `#[test]`/`#[tokio::test]` attrs − 10 ignores = 342), matching CI run 49136948079 on `a8a8651` (success) and the bot block at `0f12f86` (342/342) |
+| Rust ported official suites | **357/357 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **357 active** (incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19, machine-routes pins and shell-over-worker legs added r42–r45); pending = 10 `#[ignore]` anchors (5 events + 2 experimental + 3 mcp); recomputed at HEAD `b46e9be` by anchored grep (367 `#[test]`/`#[tokio::test]` attrs − 10 ignores = 357), matching CI run 49297363103 on `74fe1b3` (success) and the bot block at `b46e9be` (357/357) |
 | Upstream A | **57/57 pass, 0 fail** | 22 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot) and `browser-tunnel` 2 gated (r42); arithmetic vs the r36 ledger: 51/51 (20 files) + `process` 4 + `browser-tunnel` 2 = 57/57 (22 files) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
 | Upstream C-partial | **36/36 pass, 0 fail** | 15 files (upstream-c `FILES=` list, grep-counted): `artifact` 1, `client-mcp` 6, `codemode-api` 1, `job` 1, `machine-workspace-routes` 2, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 = 36 (per-file passes sum to 36 in the cached `upstream-c.json`, verified this round) |
@@ -318,10 +318,10 @@ What these numbers do **not** mean:
    `scripts/official-full.sh` lists the per-file reason; this is separate from
    the 10 pending ported Rust tests.
 5. **10 structural pending ported tests.** Breakdown (anchored
-   `^\s*#\[ignore\b` grep at HEAD `a29c5a5`, recomputed this round —
-   352 `#[test]`/`#[tokio::test]` attrs in `tests/official_*.rs`
-   − 10 pending = 342 active, matching CI run 49136948079 on
-   `a8a8651` and the bot block at `0f12f86`): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
+   `^\s*#\[ignore\b` grep at HEAD `b46e9be`, recomputed in r45 —
+   367 `#[test]`/`#[tokio::test]` attrs in `tests/official_*.rs`
+   − 10 pending = 357 active, matching CI run 49297363103 on
+   `74fe1b3` and the bot block at `b46e9be`): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
    TS-internal injections, 1 live-xAI voice entitlement), 2 in
    `tests/official_experimental.rs` (Iroh, workerd machine link;
    space-store wire leg active, LayerNode remainder documented there),
@@ -333,19 +333,23 @@ What these numbers do **not** mean:
    children with pre-attach replay-ring capture (r23, see PTY above);
    `PersistentPtyHub` itself spawns nothing (bookkeeping only). Winsize
    is real — initial and post-spawn `TIOCSWINSZ` + `SIGWINCH` — on the
-   master-backed `portable-pty` path (`src/pty_ws.rs`); resize stays
-   record-only on the `script` fallback (initial size only, via `stty`)
-   and with no winsize on the stdio fallback. Snapshot/`resized`
-   `checkpoint` is a `base64(snapshot_text)` approximation
-   (`src/pty_ws.rs::snapshot_checkpoint_base64`,
-   `tests/official_pty_socket.rs`), not serialized ghostty VT state.
+   master-backed `portable-pty` path (`src/pty_ws.rs`); the `script`
+   fallback also resizes for real on Linux (r42: `/proc` slave discovery
+   + `stty`, child-observed) and stays record-only off-Linux/no-`stty`;
+   the stdio fallback has no winsize (record-only). Snapshot/`resized`
+   `checkpoint` is a segment-equivalent VT repaint via alacritty_terminal
+   (r42, `VtFeed`/`checkpoint_base64` in `src/pty_ws.rs`; `snapshot_text`
+   now only feeds the `text` field), not byte-identical ghostty VT state
+   (waiver W3 in `docs/r45-waivers.md`).
    The defect layer has landed bounded (r33/r37: outermost middleware
    rewrites empty 500s to generic `UnknownError` with redacted-route
    logging + malformed-JSON → `InvalidRequestError{kind:"Payload"}`,
    `src/main.rs::defect_response_middleware`, `docs/r33-defect.md`,
-   `docs/r37-defect-legs.md`): panic catching stays inert in release
-   (`panic = "abort"`), only `SQLITE_FULL` maps to its upstream message,
-   and upstream `defect-response.test.ts` remains NOT-RUN. Machine
+   `docs/r37-defect-legs.md`): since r43 the release profile is
+   `panic = "unwind"` so panic catching is live in release (redacted),
+   permanent storage codes (13/8/11/26/14) propagate typed messages at
+   sync sites (transient 5/6/10 swallow+log), and upstream
+   `defect-response.test.ts` remains NOT-RUN (connection-affine). Machine
    routes still use a static duplicate store; space has no upstream
    DB/offline layer; automation has no background scheduler (lazy tick);
    artifact has only the local provider; config providers dispatch by
@@ -357,9 +361,11 @@ What these numbers do **not** mean:
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 342-test figure (352 attrs − 10 anchored
-   ignores at HEAD `a29c5a5`; CI run 49136948079 on `a8a8651` success,
-   bot block at `0f12f86` 342/342) is hermetic and excludes these.
+   `docs/r17-video.md`). The 357-test figure (367 attrs − 10 anchored
+   ignores at HEAD `b46e9be`; CI run 49297363103 on `74fe1b3` success,
+   bot block at `b46e9be` 357/357) is hermetic and excludes these.
+   Live Go smoke re-verified r45 (`docs/r45-live-smoke.md`): exit 0,
+   `deepseek-v4.1-flash` persisted (glm-5.2 leg provider-entitlement).
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
    cache, `ps` instantaneous RSS; no peak/leak measurement. Current
    post-refresh steady idle is 21,940 KiB release (Arc interning, 415
@@ -386,15 +392,16 @@ What these numbers do **not** mean:
   `src/routes_misc.rs`, and `src/providers/config_provider.rs`/`go.rs`.
 - Route count from `docs/route-coverage.md` (212 registered / 0 missing; 176
   `.route` registrations, 231 method bindings, 18 extra routes).
-- Pending count re-checked at HEAD `a29c5a5` with the anchored grep
+- Pending count re-checked at HEAD `b46e9be` with the anchored grep
   (`^\s*#\[ignore\b` over `tests/official_*.rs`, plus a
   `#[test]`/`#[tokio::test]` attr count): 10 = 5 events + 2 experimental
-  + 3 mcp (352 attrs − 10 anchored ignores = 342 active). The three
+  + 3 mcp (367 attrs − 10 anchored ignores = 357 active). The three
   round-19 auth regressions are active, so the ported suite is
-  342 active / 0 fail — corroborated by CI run 49136948079 on
-  `a8a8651` (success, `gh run view` verified this round) and the bot
-  block at `0f12f86` (342/342).
-- A/B/C sums are recorded ledgers, not re-run this round: A 57/57
+  357 active / 0 fail — corroborated by CI run 49297363103 on
+  `74fe1b3` (success, `gh run view` verified in r44) and the bot
+  block at `b46e9be` (357/357).
+- A/B/C sums re-run in r44 after the tmpfs harness restore
+  (`docs/r44-harness-restore.md`, full matrix exit 0): A 57/57
   across 22 files, B 42/42 across 13 files, C 36/36 across 15 files.
   File counts grep-verified against the `FILES=` lists in
   `scripts/upstream-{a,b,c}.sh` (22/13/15) and `scripts/official-full.sh`
