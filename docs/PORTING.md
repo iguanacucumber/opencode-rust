@@ -69,7 +69,7 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
 
 ## Follow-ups
 
-- Plugin JS runtime, voice, machine/push: routes exist, implementations pending (see official-classification.md). Space sync landed as in-memory `SpaceStore` in src/space.rs (no persistence). PTY WS transport landed in src/pty_ws.rs with a real PTY via `script(1)` for the ordinary spawn (round 9; initial winsize via `stty`), post-spawn resize is real on master-backed terminals (r30 `portable-pty`), record-only on fallbacks, and persistent-PTY snapshot/read now read the `PtyHub` handle's pre-attach replay ring (2 MiB cap, wired round 23; `PersistentPtyHub` spawns nothing and is not the route backing store).
+- Plugin JS runtime: E-min RPC slice landed r47 (local Promise-flavour plugin files, `ctx.rpc.register`); full plugin host (tools/hooks/Effect/npm) pending (see `docs/r47-waivers-final.md`). Voice, machine/push: routes exist, implementations pending (see official-classification.md). Space sync landed as in-memory `SpaceStore` in src/space.rs (no persistence). PTY WS transport landed in src/pty_ws.rs with a real PTY via `script(1)` for the ordinary spawn (round 9; initial winsize via `stty`), post-spawn resize is real on master-backed terminals (r30 `portable-pty`), record-only on fallbacks, and persistent-PTY snapshot/read now read the `PtyHub` handle's pre-attach replay ring (2 MiB cap, wired round 23; `PersistentPtyHub` spawns nothing and is not the route backing store).
 - B-class residuals (round-10 list; 19/42 B-class tests still fail against real TS servers in the final round-9 B run — 23/42 pass, up from 20/42 at round 8 and 13/42 at round 6; behavioral-parity gaps behind routes that are now all registered (212/212), so registration alone does not close these). Per file, first failing assert in the final-run logs (categories carried from docs/r8-b-analysis.md where the locus is unchanged):
   - `fetch.test.ts` (7/14 fail): missing-folder loop now fails at `/api/session/global/form` 200 vs expected 404 (`:56`; earlier endpoints in that loop now pass); custom-CORS test at `:301` (preflight status/allow-headers parity — Rust now receives the dedicated config, so this is Rust-side); OpenAI OAuth occupy-port tests ×3 at `:453`/`:466`/`:479` (class C, wontfix upstream-b); session-view test at `:516`; pending-session routing test at `:588`. Flipped to pass in round 9: session-interrupt 404 test and the Basic-auth (`password`) test.
   - `fs.test.ts` (3/5 fail): test 1 MCP-reuse 5 s timeout (no assert frame; MCP spawn-on-location-load still missing, or mark wontfix-C); test 2 Range/conditional at `:216` (If-Modified-Since → 304 vs 200); test 4 HEAD/abort fd-count at `:405` (class C — fds of the bun process). Watch and downloads tests now pass.
@@ -95,14 +95,16 @@ numbers. No Rust/upstream suite was run for this docs pass.
 
 ### Architecture
 
-One standalone Rust binary, edition 2024, MSRV 1.89, `#[tokio::main]` runtime
+One standalone Rust binary, edition 2024, MSRV 1.91, `#[tokio::main]` runtime
 with axum 0.8 (`src/main.rs:1856`, `Cargo.toml`). The axum `Router` is built in
 `src/main.rs` and `src/routes_misc.rs`; route handlers share an `AppState`
 (`src/main.rs:48`): model `Registry`, session `Engine`, event `Bus`,
 served directory, pre-serialized `/api/model` body, PTY hubs, `SpaceStore`,
 optional password, pairing store and service status. Config, locations,
 events, MCP, worktree/vcs, pairing and service-status sit around that core;
-there is still no JS runtime in the process.
+the only JS execution in the process is the E-min plugin-RPC slice
+(per-location QuickJS threads, `src/plugin_rpc.rs`, Promise-flavour
+`ctx.rpc.register` only — landed r47; no full plugin host).
 
 | Layer | Main implementation | Round-19 state |
 |---|---|---|
@@ -226,7 +228,7 @@ stores (see Limitations).
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **357/357 active pass, 0 fail, 10 pending** | `tests/official_*.rs`; **357 active** (incl. 3 auth regressions (`official_experimental.rs`: machine file-ticket mint auth, session-cookie HMAC auth, credential activation scope) + 5 session-stream tests (`official_session_stream.rs`) added in round 19, machine-routes pins and shell-over-worker legs added r42–r45); pending = 10 `#[ignore]` anchors (5 events + 2 experimental + 3 mcp); recomputed at HEAD `b46e9be` by anchored grep (367 `#[test]`/`#[tokio::test]` attrs − 10 ignores = 357), matching CI run 49297363103 on `74fe1b3` (success) and the bot block at `b46e9be` (357/357) |
+| Rust ported official suites | **366 active pass expected, 0 fail, 7 pending** | `tests/official_*.rs`; **366 active** (incl. 3 auth regressions, 5 session-stream tests, machine-routes pins, shell/spawn legs r42–r45, RPC trio flipped r47, phase-0 known-method leg, windows-share leg); pending = 7 `#[ignore]` anchors (5 events + 2 experimental + 0 mcp); recomputed in r47 by anchored grep (373 `#[test]`/`#[tokio::test]` attrs − 7 ignores = 366); last bot-confirmed block 361/361 at `487a8c8`, bot recomputes on this push |
 | Upstream A | **57/57 pass, 0 fail** | 22 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot) and `browser-tunnel` 2 gated (r42); arithmetic vs the r36 ledger: 51/51 (20 files) + `process` 4 + `browser-tunnel` 2 = 57/57 (22 files) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
 | Upstream C-partial | **36/36 pass, 0 fail** | 15 files (upstream-c `FILES=` list, grep-counted): `artifact` 1, `client-mcp` 6, `codemode-api` 1, `job` 1, `machine-workspace-routes` 2, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 = 36 (per-file passes sum to 36 in the cached `upstream-c.json`, verified this round) |
@@ -316,17 +318,17 @@ What these numbers do **not** mean:
    graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh,
    native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host.
    `scripts/official-full.sh` lists the per-file reason; this is separate from
-   the 10 pending ported Rust tests.
-5. **10 structural pending ported tests.** Breakdown (anchored
-   `^\s*#\[ignore\b` grep at HEAD `b46e9be`, recomputed in r45 —
-   367 `#[test]`/`#[tokio::test]` attrs in `tests/official_*.rs`
-   − 10 pending = 357 active, matching CI run 49297363103 on
-   `74fe1b3` and the bot block at `b46e9be`): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
+   the 7 pending ported Rust tests.
+5. **7 structural pending ported tests.** Breakdown (anchored
+   `^\s*#\[ignore\b` grep, recomputed in r47 —
+   373 `#[test]`/`#[tokio::test]` attrs in `tests/official_*.rs`
+   − 7 pending = 366 active): 5 in `tests/official_events.rs` (4 Effect/EventFeed/SSE
    TS-internal injections, 1 live-xAI voice entitlement), 2 in
-   `tests/official_experimental.rs` (Iroh, workerd machine link;
+   `tests/official_experimental.rs` (Iroh-fixture, workerd machine link;
    space-store wire leg active, LayerNode remainder documented there),
-   3 in `tests/official_mcp.rs` (plugin RPC registry
-   defects; upstream `rpc-handler-errors` is shim-covered).
+   0 in `tests/official_mcp.rs` (RPC trio flipped in r47 via the E-min
+   plugin-RPC slice: handler/schema defects genuine, method_not_found
+   differentiation genuine).
    Several bodies are placeholders; removing an `#[ignore]` is only a flip
    when the body asserts Rust-served behavior.
 6. **Subsystem fidelity gaps.** Persistent-PTY routes run on live `PtyHub`
@@ -361,9 +363,9 @@ What these numbers do **not** mean:
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 357-test figure (367 attrs − 10 anchored
-   ignores at HEAD `b46e9be`; CI run 49297363103 on `74fe1b3` success,
-   bot block at `b46e9be` 357/357) is hermetic and excludes these.
+   `docs/r17-video.md`). The 366-test figure (373 attrs − 7 anchored
+   ignores, recomputed r47; last bot-confirmed block 361/361 at
+   `487a8c8`) is hermetic and excludes these.
    Live Go smoke re-verified r45 (`docs/r45-live-smoke.md`): exit 0,
    `deepseek-v4.1-flash` persisted (glm-5.2 leg provider-entitlement).
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
@@ -392,14 +394,13 @@ What these numbers do **not** mean:
   `src/routes_misc.rs`, and `src/providers/config_provider.rs`/`go.rs`.
 - Route count from `docs/route-coverage.md` (212 registered / 0 missing; 176
   `.route` registrations, 231 method bindings, 18 extra routes).
-- Pending count re-checked at HEAD `b46e9be` with the anchored grep
+- Pending count re-checked in r47 with the anchored grep
   (`^\s*#\[ignore\b` over `tests/official_*.rs`, plus a
-  `#[test]`/`#[tokio::test]` attr count): 10 = 5 events + 2 experimental
-  + 3 mcp (367 attrs − 10 anchored ignores = 357 active). The three
+  `#[test]`/`#[tokio::test]` attr count): 7 = 5 events + 2 experimental
+  + 0 mcp (373 attrs − 7 anchored ignores = 366 active). The three
   round-19 auth regressions are active, so the ported suite is
-  357 active / 0 fail — corroborated by CI run 49297363103 on
-  `74fe1b3` (success, `gh run view` verified in r44) and the bot
-  block at `b46e9be` (357/357).
+  366 active / 0 fail locally — CI/bot corroboration on this push
+  (last confirmed block: 361/361 at `487a8c8`).
 - A/B/C sums re-run in r44 after the tmpfs harness restore
   (`docs/r44-harness-restore.md`, full matrix exit 0): A 57/57
   across 22 files, B 42/42 across 13 files, C 36/36 across 15 files.
