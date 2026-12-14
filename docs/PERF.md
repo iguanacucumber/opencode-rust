@@ -802,3 +802,16 @@ n=100). Binary 24,009,888 B, sha256
 `0d67d8d92caa2ea41dbd1c60342d83c2435df158033f514a23edf08232a8e027`. Unit suite 1155 pass;
 official_experimental 55, permissions 8, mcp 36 — 0 fail. Live Go
 smoke exit 0 (docs/r45-live-smoke.md).
+
+## Round 47 addendum — 2026-12-13 18:25 UTC (release, sha `22696ad5…`)
+
+E-min plugin-RPC slice (rquickjs) + RPC phase-0 dispatch fix +
+windows-share refusals. Bench (`scripts/bench-release.sh`,
+BENCH_PORT=15491): startup 56.590 ms, pre-refresh idle RSS
+29,300 KiB, `/api/model` 0.321 ms avg (p95 0.482, n=100),
+`/api/info` **0.201 ms avg** (p95 0.264, n=100). Binary
+25,451,056 B (+1,441,168 B vs r46: QuickJS slice, inside the
++8 MiB gate from docs/r47-rpc-slice.md), sha256
+`22696ad5041076603fc837379e47b2b1376ad33d0f3f2af1eaa395cd07592241`.
+Unit suite 1171 pass; official_mcp 40 (trio flipped genuine),
+official_pty browser 10 — 0 fail.
