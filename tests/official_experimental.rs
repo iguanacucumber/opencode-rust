@@ -6481,3 +6481,187 @@ fn machine_spawn_error_legs() {
     assert_eq!(status, 400, "machine spawn missing-machine body: {body}");
     assert_contains(&body, "\"InvalidRequestError\"", "machine spawn missing-machine tag");
 }
+
+// ---- machine.* agent tools, black-box prompt-loop leg (round46 P3) ----
+//
+// Upstream `tool-machine.test.ts` drives `machine.list` through the
+// tool registry; the Rust equivalent is a scripted provider issuing a
+// `machine_list` tool call in a real prompt loop against a server
+// with one paired (snow-initiator) fake worker online. The direct
+// two-worker peer copy legs run in-process in `src/tools.rs` tests
+// (the fake-worker harness there answers peer frames); the snow
+// initiator here cannot answer peer frames, so copy/forward stay
+// unit-covered.
+
+/// Spawn variant of `start_server_with_config` with a password, so
+/// the machine add/handshake helpers (AUTH) and the mock-provider
+/// session prompt run against the same server.
+fn start_server_with_config_and_password(opencode_json: &str) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-experimental-toolcfg-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for config+password server");
+    std::fs::write(directory.join("opencode.json"), opencode_json).expect("write fixture opencode.json");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-experimental-toolcfg-{suffix}.db"));
+    let child = spawn_server_child(&directory, &db_path, Some("secret"));
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+fn read_scripted_mock_request(stream: &mut TcpStream) -> Option<String> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut length = 0usize;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = raw[header_end..].to_vec();
+    while body.len() < length {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&buf[..n]),
+        }
+    }
+    body.truncate(length);
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn write_scripted_chunk(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    write!(stream, "{:x}\r\n", bytes.len())?;
+    stream.write_all(bytes)?;
+    stream.write_all(b"\r\n")
+}
+
+/// Scripted OpenAI-compatible SSE mock (pattern:
+/// `tests/official_permissions.rs`): serves `responses[index]` as
+/// SSE events per request and captures every request body.
+fn start_scripted_tool_mock_provider(responses: Vec<Vec<String>>) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind((HOST, 0)).expect("bind scripted mock provider");
+    let port = listener.local_addr().expect("scripted mock address").port();
+    let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    std::thread::spawn(move || {
+        for index in 0..responses.len().max(8) {
+            let Ok((mut stream, _)) = listener.accept() else { continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let Some(body) = read_scripted_mock_request(&mut stream) else {
+                continue;
+            };
+            sink.lock().unwrap_or_else(|err| err.into_inner()).push(body);
+            let events = responses.get(index).cloned().unwrap_or_else(|| {
+                vec![
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fallback\"}}]}\n\n".to_string(),
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ]
+            });
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for event in &events {
+                if write_scripted_chunk(&mut stream, event.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+    });
+    (format!("http://{HOST}:{port}"), captured)
+}
+
+#[test]
+fn machine_tool_list_prompt_loop_leg() {
+    let tool_call = vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_machine_list\",\"type\":\"function\",\"function\":{\"name\":\"machine_list\",\"arguments\":\"{}\"}}]}}]}\n\n".to_string(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n".to_string(),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let stop = vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done\"}}]}\n\n".to_string(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let (mock_url, captured) = start_scripted_tool_mock_provider(vec![tool_call, stop]);
+    let config = r#"{"providers":{"mockprov":{"name":"Mock Provider","package":"aisdk:@ai-sdk/openai-compatible","settings":{"apiKey":"secret","baseURL":"MOCK_URL","fetchModels":false},"models":{"mock-1":{}}}},"experimental":{"machines":true}}"#
+        .replace("MOCK_URL", &mock_url);
+    let server = start_server_with_config_and_password(&config);
+
+    // Pair one fake worker over the snow initiator (online status).
+    let (_join, home, secret, _body, _join_json) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [7u8; 32], "gpu", "tool-list");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "tool-list");
+
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/session",
+        Some(r#"{"model":{"id":"mock-1","providerID":"mockprov"}}"#),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "machine tool session create body: {body}");
+    let session_id = json_id_with_prefix(&body, "ses_");
+
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        &format!("/api/session/{session_id}/prompt"),
+        Some(r#"{"text":"list the machines"}"#),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "machine tool prompt body: {body}");
+
+    // Poll until the final stop assistant lands carrying the tool part.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let messages = loop {
+        let (status, body) = http_request_auth(
+            "GET",
+            server.port,
+            &format!("/api/session/{session_id}/message?order=asc&limit=200"),
+            None,
+            Some(AUTH),
+        );
+        assert_eq!(status, 200, "machine tool messages body: {body}");
+        if body.contains("machine_list") && body.contains("\"finish\":\"stop\"") {
+            break body;
+        }
+        if Instant::now() >= deadline {
+            panic!("machine tool list: timed out waiting for tool result; last messages: {body}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // The provider was offered machine_list, and the executed tool
+    // result in the session names the online machine.
+    let captured = captured.lock().unwrap_or_else(|err| err.into_inner());
+    assert!(!captured.is_empty(), "scripted provider captured no request");
+    assert_contains(&captured[0], "machine_list", "machine_list offered to the provider");
+    assert_contains(&messages, "\"name\":\"machine_list\"", "machine_list tool part name");
+    assert_contains(&messages, "gpu", "machine_list result contains the paired machine");
+    assert_contains(&messages, "online", "machine_list result status online");
+}

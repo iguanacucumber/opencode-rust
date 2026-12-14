@@ -73,6 +73,40 @@ pub fn tool_defs() -> Vec<ToolDef> {
             description: "Search the web for a query and return matching titles, URLs, and snippets.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"count":{"type":"integer","default":5}},"required":["query"]}),
         },
+        // Machine tools (round46 P3, upstream `tool/plugin/machine.ts`):
+        // registered under the `machine` editor namespace upstream; the
+        // provider-facing name is the flattened effective name
+        // `machine_<tool>` (`tool/runtime.ts:379-382` `effectiveName`:
+        // `${namespace}_${name}`), matching Rust's attached-MCP mapped
+        // names (`session.rs` `attached_mcp_mapped_name`). Descriptions
+        // are upstream's verbatim. Visibility is gated on the machines
+        // flag in [`visible_tool_defs`]; [`tool_defs`] stays the full
+        // unconditional catalog other callers (usage accounting) read.
+        ToolDef {
+            name: "machine_list".into(),
+            description: "List the machines: each one's name (`id`) and `status`: `online` with its system, chip and worker version (`os`, `arch`, `version`), `offline`, `unpaired` while it is still waiting to join, or `incompatible` with the `reason` its worker was refused.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{}}),
+        },
+        ToolDef {
+            name: "machine_copy".into(),
+            description: "Copy one file between two machines, or between a machine and this server. A path names a machine (`gpu:~/data.bin`) or this server (`/tmp/data.bin`, `local:~/data.bin`); two machines transfer directly, while a transfer with this server streams through the server. Only single files, not directories.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"from":{"type":"string","description":"The file to read: a machine path such as `gpu:~/data.bin`, or on this server such as `/tmp/data.bin`."},"to":{"type":"string","description":"Where it goes: on a machine such as `pro:/srv/data.bin`, or on this server such as `/tmp/data.bin` (or `local:~/data.bin`). Its directory must exist; a file there is replaced."}},"required":["from","to"]}),
+        },
+        ToolDef {
+            name: "machine_move".into(),
+            description: "Move one file between two machines, or between a machine and this server. A path names a machine (`gpu:~/data.bin`) or this server (`/tmp/data.bin`, `local:~/data.bin`); two machines transfer directly, while a transfer with this server streams through the server. The source is removed once the copy is written. Only single files, not directories.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"from":{"type":"string","description":"The file to read: a machine path such as `gpu:~/data.bin`, or on this server such as `/tmp/data.bin`."},"to":{"type":"string","description":"Where it goes: on a machine such as `pro:/srv/data.bin`, or on this server such as `/tmp/data.bin` (or `local:~/data.bin`). Its directory must exist; a file there is replaced."}},"required":["from","to"]}),
+        },
+        ToolDef {
+            name: "machine_forward".into(),
+            description: "Map a loopback port on one machine to a loopback port on another: each connection to `from` reaches `to`, directly between the two machines, until `machine_unforward` or either machine disconnects. Returns the forward's id.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"from":{"type":"object","description":"The machine and loopback port to listen on","properties":{"machine":{"type":"string"},"port":{"type":"integer","minimum":1,"maximum":65535}},"required":["machine","port"]},"to":{"type":"object","description":"The machine and loopback port each connection reaches","properties":{"machine":{"type":"string"},"port":{"type":"integer","minimum":1,"maximum":65535}},"required":["machine","port"]}},"required":["from","to"]}),
+        },
+        ToolDef {
+            name: "machine_unforward".into(),
+            description: "End a forward `machine_forward` started.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"id":{"type":"string","description":"The id `machine.forward` returned"}},"required":["id"]}),
+        },
     ]
 }
 
@@ -1698,6 +1732,17 @@ pub fn tool_permission_action(name: &str) -> &str {
         "bash" | "shell" => "shell",
         "write" | "edit" => "edit",
         "list" => "read",
+        // Machine tools: the catalog-filter action is the (flattened)
+        // effective name, upstream's default for registrations without
+        // an explicit permission option (`tool/AGENTS.md:53`). The leaf
+        // asserts themselves use read/edit/machine_forward — see
+        // `machine_tool_permission_requests`. Dotted codemode aliases
+        // canonicalize to the same action.
+        "machine.list" => "machine_list",
+        "machine.copy" => "machine_copy",
+        "machine.move" => "machine_move",
+        "machine.forward" => "machine_forward",
+        "machine.unforward" => "machine_unforward",
         other => other,
     }
 }
@@ -1745,6 +1790,47 @@ fn permission_site(url: &str) -> Vec<String> {
 /// empty derives no resources, so managed policy cannot match it — the
 /// tool itself then reports the missing argument, exactly as before.
 pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPermissionRequest {
+    // Machine tools (round46 P3): the single-request form returns the
+    // primary leaf assert — `read` on the source for copy/move,
+    // `machine_forward` for forward, none for list/unforward (upstream
+    // asserts nothing there). The full upstream assert sequence is
+    // `machine_tool_permission_requests`, which the session prompt loop
+    // evaluates in order; when the transfer is invalid before any
+    // assert would run (unresolvable path, no machine, same machine),
+    // the request carries no resources so managed policy cannot preempt
+    // the tool's own validation error.
+    if let Some(canonical) = canonical_machine_tool_name(name) {
+        let empty = |action: &str| ToolPermissionRequest {
+            action: action.to_string(),
+            resources: Vec::new(),
+            save: Vec::new(),
+        };
+        return match canonical {
+            "machine_copy" | "machine_move" => match machine_transfer_pair(args, cwd) {
+                Some((source, _)) => ToolPermissionRequest {
+                    action: "read".to_string(),
+                    resources: vec![source.resource.clone()],
+                    save: vec![machine_always_resource(&source)],
+                },
+                None => empty("read"),
+            },
+            "machine_forward" => match parse_machine_forward_input(args) {
+                Ok(forward) => {
+                    let resource = format!(
+                        "{}:{} {}:{}",
+                        forward.from_machine, forward.from_port, forward.to_machine, forward.to_port
+                    );
+                    ToolPermissionRequest {
+                        action: "machine_forward".to_string(),
+                        resources: vec![resource.clone()],
+                        save: vec![resource],
+                    }
+                }
+                Err(_) => empty("machine_forward"),
+            },
+            _ => empty(canonical),
+        };
+    }
     let action = tool_permission_action(name).to_string();
     let file_resource = |given: &str| resource_name(cwd, &resolve(cwd, given), given);
     let (resources, save): (Vec<String>, Vec<String>) = match name {
@@ -1902,9 +1988,835 @@ pub fn filter_denied_tool_defs_with<F: Fn(&str, &str) -> Option<String>>(defs: V
 /// configuration documents, via
 /// `crate::routes_misc::policy_match_effect`.
 pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
-    filter_denied_tool_defs_with(tool_defs(), |action, resource| {
+    // Machines gate (upstream plugin early return, `machine.ts:51`):
+    // with the flag off the machine tools are not registered at all.
+    // (`config::feature_flag_data` exposes only the UI flag keys, so
+    // the resolved `machines` key comes from the same helper the
+    // machine routes gate on.) The Rust server always runs the local
+    // environment, so upstream's second conjunct
+    // (`environment.id === Environment.localID`) always holds here.
+    let machines_on = crate::routes_misc::machines_enabled(directory);
+    let defs = tool_defs()
+        .into_iter()
+        .filter(|def| machines_on || !is_machine_tool(&def.name))
+        .collect();
+    filter_denied_tool_defs_with(defs, |action, resource| {
         crate::routes_misc::policy_match_effect(directory, action, resource)
     })
+}
+
+// --- Machine tools (round46 P3, upstream `tool/plugin/machine.ts`) ---
+//
+// Naming: upstream registers `list/copy/move/forward/unforward` in the
+// `machine` editor namespace; the direct model name is the flattened
+// effective name `machine_<tool>` (`tool/runtime.ts:379-382`,
+// `tool/AGENTS.md:34`), matching Rust's attached-MCP mapped names.
+// The dotted codemode paths (`machine.list`, ...) are accepted as
+// aliases in dispatch.
+//
+// Permission mapping (upstream asserts, in order, inside `transfer`
+// and `forward`): `external_directory` on each external target's
+// directory contents, `read` on the source (save `always(source)`),
+// `edit` on the target via `FileWrite.authorize` (save
+// `always(target)`), `edit` on the source for a move, and
+// `machine_forward` on `"{from} {to}"` for forward (save = the same
+// resource). Rust's prompt loop evaluates ONE managed-policy request
+// per call, so `machine_tool_permission_requests` returns that exact
+// sequence and the session loop evaluates each in order (deny blocks,
+// auto-deny asks per request). Deviations: the external-directory
+// save candidate is the directory contents resource itself (upstream
+// saves the project root's contents when one is found); a path the
+// transfer validation rejects up front yields no requests, preserving
+// upstream's validation-before-approval ordering against the Rust
+// loop's policy-first shape.
+
+/// Canonical direct name for a machine tool call, accepting the
+/// dotted codemode alias (`machine.list` etc.) as well.
+#[must_use]
+pub fn canonical_machine_tool_name(name: &str) -> Option<&'static str> {
+    match name {
+        "machine_list" | "machine.list" => Some("machine_list"),
+        "machine_copy" | "machine.copy" => Some("machine_copy"),
+        "machine_move" | "machine.move" => Some("machine_move"),
+        "machine_forward" | "machine.forward" => Some("machine_forward"),
+        "machine_unforward" | "machine.unforward" => Some("machine_unforward"),
+        _ => None,
+    }
+}
+
+/// Whether `name` calls a machine tool (direct or dotted alias).
+#[must_use]
+pub fn is_machine_tool(name: &str) -> bool {
+    canonical_machine_tool_name(name).is_some()
+}
+
+/// Where a machine-tool path lives: this server (local) or a paired
+/// machine. Workspace sandbox environments (`wrk_...:`) are not
+/// resolved by the Rust tool layer (deviation: upstream relays those
+/// through the server; the Rust session is always the local env and
+/// has no workspace environment to read through).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MachinePathEnv {
+    Local,
+    Machine(String),
+}
+
+/// A resolved machine-transfer path (`FileAccess.Target` equivalent):
+/// the absolute path on its environment plus the upstream `resource`
+/// string — `<machine>:<abs>` for machines, the cwd-relative (or
+/// absolute, when external) path for local targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedMachinePath {
+    pub env: MachinePathEnv,
+    pub absolute: String,
+    pub resource: String,
+    /// Local targets inside the session cwd (upstream "internal"):
+    /// no external-directory approval applies.
+    pub internal: bool,
+}
+
+impl ResolvedMachinePath {
+    #[must_use]
+    pub fn machine_name(&self) -> Option<&str> {
+        match &self.env {
+            MachinePathEnv::Local => None,
+            MachinePathEnv::Machine(name) => Some(name),
+        }
+    }
+}
+
+/// Upstream `Machine.Name` (`schema/machine.ts:16-19`): `^[a-z][a-z0-9-]{1,62}$`, never `local`.
+fn valid_machine_transfer_name(name: &str) -> bool {
+    if name == "local" || !(2..=63).contains(&name.len()) {
+        return false;
+    }
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Upstream machine-like prefix (`environment/path.ts:57`): 2+ chars,
+/// no separators, letter first (uppercase/underscore typos included).
+fn machine_like_prefix(prefix: &str) -> bool {
+    prefix.len() >= 2
+        && prefix.len() <= 63
+        && prefix.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && prefix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Whether `rest` is rooted for an environment prefix
+/// (`environment/path.ts:70-77` `rooted`, POSIX shapes).
+fn env_rooted_rest(rest: &str) -> bool {
+    !rest.starts_with("//") && (rest.starts_with('/') || rest.starts_with('~'))
+}
+
+/// Lexically normalize an absolute POSIX path (`.`/`..` folded, never
+/// escaping the root).
+fn normalize_posix_absolute(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Lexically normalize an absolute Windows drive path (forward-slash
+/// resource form, `environment/path.ts:93-97`).
+fn normalize_windows_drive_absolute(path: &str) -> String {
+    let slashed = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in slashed.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                // Never pop the drive component.
+                if parts.len() > 1 {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() { "/".to_string() } else { parts.join("/") }
+}
+
+fn posix_dirname(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(index) => path[..index].to_string(),
+    }
+}
+
+fn posix_join(dir: &str, name: &str) -> String {
+    if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") }
+}
+
+fn no_machine_named(name: &str) -> String {
+    format!("No machine named {name:?}.")
+}
+
+fn machine_not_absolute(machine: &str) -> String {
+    let windows = crate::tunnel_ws::live_machine_hello(machine).is_some_and(|hello| hello.os == "windows");
+    if windows {
+        format!(
+            "Machine paths are absolute or start with ~/: write {machine}:C:\\\u{2026} or {machine}:~/\u{2026} (for a local folder with that name, start with ./)"
+        )
+    } else {
+        format!(
+            "Machine paths are absolute or start with ~/: write {machine}:/\u{2026} or {machine}:~/\u{2026} (for a local folder with that name, start with ./)"
+        )
+    }
+}
+
+fn server_home_dir() -> Option<String> {
+    std::env::var("HOME").ok().filter(|home| !home.is_empty())
+}
+
+/// Lexically absolutize + normalize a local path (no fs touch).
+fn normalize_local_absolute(cwd: &Path, written: &Path) -> PathBuf {
+    let joined = if written.is_absolute() {
+        written.to_path_buf()
+    } else {
+        cwd.join(written)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn local_path_resource(cwd_abs: &Path, absolute: &Path) -> (String, bool) {
+    if let Ok(rel) = absolute.strip_prefix(cwd_abs) {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let rel = if rel.is_empty() { ".".to_string() } else { rel };
+        // Reserved prefixes stay escaped even when internal
+        // (`EnvironmentPath.local`): a folder named like an
+        // environment path must not read back as one.
+        let escaped = match rel.split_once(':') {
+            Some((prefix, rest))
+                if (valid_machine_transfer_name(prefix) || prefix == "local" || prefix.starts_with("wrk_")) && env_rooted_rest(rest) =>
+            {
+                format!("./{rel}")
+            }
+            _ => rel,
+        };
+        (escaped, true)
+    } else {
+        (absolute.to_string_lossy().replace('\\', "/"), false)
+    }
+}
+
+fn resolve_local_machine_path(written: &str, cwd: &Path) -> Result<ResolvedMachinePath, String> {
+    let expanded = if written == "~" || written.starts_with("~/") {
+        let home = server_home_dir().ok_or_else(|| "Cannot expand `~`: this server has no home directory".to_string())?;
+        if written == "~" {
+            home
+        } else {
+            format!("{}/{}", home.trim_end_matches('/'), &written[2..])
+        }
+    } else {
+        written.to_string()
+    };
+    let cwd_abs = normalize_local_absolute(cwd, Path::new(""));
+    let absolute = normalize_local_absolute(cwd, Path::new(&expanded));
+    let (resource, internal) = local_path_resource(&cwd_abs, &absolute);
+    Ok(ResolvedMachinePath {
+        env: MachinePathEnv::Local,
+        absolute: absolute.to_string_lossy().replace('\\', "/"),
+        resource,
+        internal,
+    })
+}
+
+fn resolve_prefixed_machine_path(machine: &str, rest: &str) -> Result<ResolvedMachinePath, String> {
+    let absolute = if rest == "~" || rest.starts_with("~/") || rest.starts_with("~\\") {
+        let home = crate::tunnel_ws::live_machine_hello(machine)
+            .map(|hello| hello.home)
+            .ok_or_else(|| format!("Machine {machine:?} is not connected; its home directory is unknown"))?;
+        if rest == "~" {
+            normalize_posix_absolute(&home)
+        } else {
+            let joined = rest[2..].replace('\\', "/");
+            normalize_posix_absolute(&format!("{}/{}", home.trim_end_matches(['/', '\\']), joined))
+        }
+    } else if rest.starts_with('/') {
+        normalize_posix_absolute(rest)
+    } else if rest.len() >= 3
+        && rest.as_bytes()[1] == b':'
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && matches!(rest.as_bytes()[2], b'/' | b'\\')
+    {
+        normalize_windows_drive_absolute(rest)
+    } else if rest.starts_with('\\') {
+        rest.to_string()
+    } else {
+        return Err(machine_not_absolute(machine));
+    };
+    Ok(ResolvedMachinePath {
+        resource: format!("{machine}:{absolute}"),
+        absolute,
+        env: MachinePathEnv::Machine(machine.to_string()),
+        internal: false,
+    })
+}
+
+/// Resolve one transfer path the way upstream `FileAccess.resolve`
+/// does for the server's own Location (`file-access.ts` `place` +
+/// `environment/path.ts` `typed`/`parse`): `<machine>:/abs`,
+/// `<machine>:~/x` (home from the worker's live hello), `local:/abs`
+/// / `local:~/x` (this server), a plain absolute/relative path (this
+/// server, `~` = server home), with unknown-machine and
+/// not-absolute refusals for machine-like text. Machine records are
+/// consulted for known/unknown; rooted text on an unknown machine is
+/// refused by name, non-rooted text on an unknown prefix falls back
+/// to a plain local path, exactly as upstream `typed`.
+pub(crate) fn resolve_machine_transfer_path(text: &str, cwd: &Path) -> Result<ResolvedMachinePath, String> {
+    if text.is_empty() {
+        return Err("path is required".to_string());
+    }
+    if text.contains('\0') {
+        return Err(format!("Invalid path: {text:?}"));
+    }
+    let prefixed = text
+        .split_once(':')
+        .filter(|(prefix, rest)| prefix.len() >= 2 && !rest.starts_with("//"));
+    if let Some((prefix, rest)) = prefixed {
+        if prefix == "local" {
+            if env_rooted_rest(rest) {
+                return resolve_local_machine_path(rest, cwd);
+            }
+            return Err(machine_not_absolute("local"));
+        }
+        if valid_machine_transfer_name(prefix) {
+            let rooted = env_rooted_rest(rest)
+                || (rest.len() >= 3
+                    && rest.as_bytes()[1] == b':'
+                    && rest.as_bytes()[0].is_ascii_alphabetic()
+                    && matches!(rest.as_bytes()[2], b'/' | b'\\'))
+                || rest.starts_with('\\');
+            if rooted {
+                if crate::routes_misc::machine_worker_key(prefix).is_none() {
+                    return Err(no_machine_named(prefix));
+                }
+                return resolve_prefixed_machine_path(prefix, rest);
+            }
+            if crate::routes_misc::machine_worker_key(prefix).is_some() {
+                return Err(machine_not_absolute(prefix));
+            }
+            // Unknown prefix + relative rest: a plain local path.
+            return resolve_local_machine_path(text, cwd);
+        }
+        if machine_like_prefix(prefix) && env_rooted_rest(rest) {
+            return Err(no_machine_named(prefix));
+        }
+    }
+    resolve_local_machine_path(text, cwd)
+}
+
+/// `FileAccess.always(target)`: the save rule for a file assert —
+/// every file on the target's machine, `"*"` locally.
+fn machine_always_resource(target: &ResolvedMachinePath) -> String {
+    target
+        .machine_name()
+        .map_or_else(|| "*".to_string(), |machine| format!("{machine}:*"))
+}
+
+/// The `external_directory` resource for a target (`kind: "file"`
+/// boundary: its directory's contents), or `None` when the target is
+/// internal to the session cwd on this server.
+fn external_directory_resource(target: &ResolvedMachinePath) -> Option<String> {
+    if target.internal {
+        return None;
+    }
+    let contents = format!("{}/*", posix_dirname(&target.absolute));
+    Some(match target.machine_name() {
+        Some(machine) => format!("{machine}:{contents}"),
+        None => contents,
+    })
+}
+
+/// Both transfer paths resolved, when the upstream validation
+/// sequence would reach the permission asserts (at least one machine
+/// path, different environments). `None` otherwise — execution then
+/// produces the validation failure itself.
+fn machine_transfer_pair(args: &Value, cwd: &Path) -> Option<(ResolvedMachinePath, ResolvedMachinePath)> {
+    let from = non_empty_str_arg(args, "from")?;
+    let to = non_empty_str_arg(args, "to")?;
+    let source = resolve_machine_transfer_path(from, cwd).ok()?;
+    let target = resolve_machine_transfer_path(to, cwd).ok()?;
+    if source.machine_name().is_none() && target.machine_name().is_none() {
+        return None;
+    }
+    if source.env == target.env {
+        return None;
+    }
+    Some((source, target))
+}
+
+/// The upstream permission assert sequence for one machine-tool call
+/// (see the mapping table at the section head).
+#[must_use]
+pub fn machine_tool_permission_requests(name: &str, args: &Value, cwd: &Path) -> Vec<ToolPermissionRequest> {
+    let Some(canonical) = canonical_machine_tool_name(name) else {
+        return Vec::new();
+    };
+    match canonical {
+        "machine_copy" | "machine_move" => {
+            let Some((source, target)) = machine_transfer_pair(args, cwd) else {
+                return Vec::new();
+            };
+            let mut requests = Vec::new();
+            // `authorizeExternal` batches both targets into one assert
+            // (deduped, first-seen order; skipped when neither is
+            // external).
+            let externals: Vec<String> = [&source, &target].iter().filter_map(|t| external_directory_resource(t)).collect();
+            if !externals.is_empty() {
+                let externals: Vec<String> = {
+                    let mut seen: Vec<String> = Vec::new();
+                    for external in externals {
+                        if !seen.contains(&external) {
+                            seen.push(external);
+                        }
+                    }
+                    seen
+                };
+                requests.push(ToolPermissionRequest {
+                    action: "external_directory".to_string(),
+                    resources: externals.clone(),
+                    save: externals,
+                });
+            }
+            requests.push(ToolPermissionRequest {
+                action: "read".to_string(),
+                resources: vec![source.resource.clone()],
+                save: vec![machine_always_resource(&source)],
+            });
+            requests.push(ToolPermissionRequest {
+                action: "edit".to_string(),
+                resources: vec![target.resource.clone()],
+                save: vec![machine_always_resource(&target)],
+            });
+            if canonical == "machine_move" {
+                requests.push(ToolPermissionRequest {
+                    action: "edit".to_string(),
+                    resources: vec![source.resource.clone()],
+                    save: vec![machine_always_resource(&source)],
+                });
+            }
+            requests
+        }
+        "machine_forward" => match parse_machine_forward_input(args) {
+            Ok(forward) => {
+                let resource = format!(
+                    "{}:{} {}:{}",
+                    forward.from_machine, forward.from_port, forward.to_machine, forward.to_port
+                );
+                vec![ToolPermissionRequest {
+                    action: "machine_forward".to_string(),
+                    resources: vec![resource.clone()],
+                    save: vec![resource],
+                }]
+            }
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Parsed `machine_forward` input (`ForwardInput` schema).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MachineForwardInput {
+    pub from_machine: String,
+    pub from_port: u64,
+    pub to_machine: String,
+    pub to_port: u64,
+}
+
+fn parse_machine_port(value: Option<&Value>, field: &str) -> Result<u64, String> {
+    let port = value
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok())))
+        .filter(|port| (1..=65_535).contains(port))
+        .ok_or_else(|| format!("{field}.port: port must be an integer between 1 and 65535"))?;
+    Ok(port)
+}
+
+/// Validate forward input against the upstream schemas (`Port`:
+/// `Machines.Name` + port 1..=65535 — wildcard/reserved names are
+/// refused before any permission assert, `tool-machine.test.ts`).
+fn parse_machine_forward_input(args: &Value) -> Result<MachineForwardInput, String> {
+    let endpoint = |field: &str| -> Result<(String, u64), String> {
+        let obj = args
+            .get(field)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{field}: must be an object with machine and port"))?;
+        let machine = obj
+            .get("machine")
+            .and_then(Value::as_str)
+            .filter(|name| valid_machine_transfer_name(name))
+            .ok_or_else(|| format!("{field}.machine: invalid machine name"))?;
+        let port = parse_machine_port(obj.get("port"), field)?;
+        Ok((machine.to_string(), port))
+    };
+    let (from_machine, from_port) = endpoint("from")?;
+    let (to_machine, to_port) = endpoint("to")?;
+    Ok(MachineForwardInput {
+        from_machine,
+        from_port,
+        to_machine,
+        to_port,
+    })
+}
+
+fn machine_list_text() -> String {
+    serde_json::json!({"machines": crate::routes_misc::machine_list_data()}).to_string()
+}
+
+/// Execute one machine tool (async: the peer and fs legs are driver
+/// RPCs; the session prompt loop awaits this directly, never blocking
+/// a worker). `Err` is the `ToolFailure` message upstream would
+/// surface: validation failures verbatim, other failures wrapped as
+/// `Unable to copy|move {from} to {to}` / `Unable to forward the port`
+/// per upstream `mapError`. The `Ok` text is upstream's model
+/// content: the `Copied/Moved ...` / `Forwarding ...` sentence, or
+/// the stringified output JSON for list/unforward.
+pub async fn execute_machine_tool(name: &str, args: &Value, cwd: &Path) -> Result<String, String> {
+    match canonical_machine_tool_name(name) {
+        Some("machine_list") => Ok(machine_list_text()),
+        Some("machine_unforward") => {
+            let id = non_empty_str_arg(args, "id").ok_or_else(|| "id: a forward id is required".to_string())?;
+            let removed = crate::machine_driver::peer_unforward(id).await.map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({"removed": removed}).to_string())
+        }
+        Some("machine_forward") => {
+            let forward = parse_machine_forward_input(args)?;
+            let from = format!("{}:{}", forward.from_machine, forward.from_port);
+            let to = format!("{}:{}", forward.to_machine, forward.to_port);
+            let id = crate::machine_driver::peer_forward(
+                &forward.from_machine,
+                u16::try_from(forward.from_port).map_err(|_| "Unable to forward the port".to_string())?,
+                &forward.to_machine,
+                u16::try_from(forward.to_port).map_err(|_| "Unable to forward the port".to_string())?,
+            )
+            .await
+            .map_err(|_| "Unable to forward the port".to_string())?;
+            Ok(format!("Forwarding {from} to {to} ({id})."))
+        }
+        Some("machine_copy") => machine_transfer(args, cwd, false).await,
+        Some("machine_move") => machine_transfer(args, cwd, true).await,
+        _ => Err(format!("unknown tool {name}")),
+    }
+}
+
+async fn machine_transfer(args: &Value, cwd: &Path, r#move: bool) -> Result<String, String> {
+    let from_raw = non_empty_str_arg(args, "from").ok_or_else(|| "from: a source path is required".to_string())?;
+    let to_raw = non_empty_str_arg(args, "to").ok_or_else(|| "to: a destination path is required".to_string())?;
+    let wrap = || format!("Unable to {} {from_raw} to {to_raw}", if r#move { "move" } else { "copy" });
+    let source = resolve_machine_transfer_path(from_raw, cwd).map_err(|_| wrap())?;
+    let target = resolve_machine_transfer_path(to_raw, cwd).map_err(|_| wrap())?;
+    // Upstream `transfer()` validation, in order. The availability
+    // check ("this server has no local filesystem") is unreachable in
+    // Rust: the server always runs the local environment, which is
+    // always available.
+    if source.machine_name().is_none() && target.machine_name().is_none() {
+        return Err("At least one path must be on a machine, such as `gpu:~/file`.".to_string());
+    }
+    if source.env == target.env {
+        return Err(
+            "Source and destination must be on different machines (or one on this server); use the shell tool to copy or move files within one machine."
+                .to_string(),
+        );
+    }
+    let verb = if r#move { "Moved" } else { "Copied" };
+    let result = format!("{verb} {} to {}.", source.resource, target.resource);
+    if let (Some(from_machine), Some(to_machine)) = (source.machine_name(), target.machine_name()) {
+        // Direct path: two paired workers transfer over their peer
+        // link; the home sees only the acks (`Machines.copy`).
+        let (from_machine, to_machine) = (from_machine.to_string(), to_machine.to_string());
+        crate::machine_driver::peer_copy(&from_machine, &source.absolute, &to_machine, &target.absolute)
+            .await
+            .map_err(|_| wrap())?;
+        if r#move {
+            let driver = crate::machine_driver::driver_for(&from_machine);
+            driver
+                .fs_call(crate::machine_wire::FileCall::Remove {
+                    path: source.absolute.clone(),
+                })
+                .await
+                .map_err(|_| wrap())?;
+        }
+        return Ok(result);
+    }
+    // Relay path: one side is this server, so bytes stream through it.
+    relay_machine_copy(&source, &target, r#move).await.map_err(|error| match error {
+        RelayMachineError::Tool(message) => message,
+        RelayMachineError::Other(_) => wrap(),
+    })?;
+    Ok(result)
+}
+
+/// Relay chunk size. Upstream sizes chunks by `transferPolicy`
+/// (`machines.ts:105-109,539-556`: 64 KiB public-relayed, 256 KiB
+/// custom-relayed, 4 MiB direct, each re-evaluated per chunk with
+/// home-global bulk permits); the Rust driver exposes no
+/// transfer-policy accessor, so the custom-relay value is the
+/// constant here (deviation: no relayed/direct re-evaluation, no
+/// permits).
+const MACHINE_RELAY_CHUNK_BYTES: usize = 256 * 1024;
+
+#[allow(dead_code)] // the Other payload is diagnostic only; upstream wraps it away
+enum RelayMachineError {
+    /// Upstream `ToolFailure` from the relay guards, surfaced verbatim.
+    Tool(String),
+    /// Any other failure: wrapped `Unable to copy|move ...` upstream.
+    Other(String),
+}
+
+fn relay_other(error: impl std::fmt::Display) -> RelayMachineError {
+    RelayMachineError::Other(error.to_string())
+}
+
+async fn relay_type_following(target: &ResolvedMachinePath) -> Result<Option<crate::machine_wire::FileType>, RelayMachineError> {
+    use crate::machine_wire::FileType;
+    match &target.env {
+        MachinePathEnv::Local => match tokio::fs::metadata(&target.absolute).await {
+            Ok(meta) => Ok(Some(if meta.is_dir() {
+                FileType::Directory
+            } else if meta.is_file() {
+                FileType::File
+            } else {
+                FileType::Other
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(relay_other(error)),
+        },
+        MachinePathEnv::Machine(name) => {
+            let Some(driver) = crate::machine_driver::live_driver(name) else {
+                return Err(RelayMachineError::Other(format!("machine {name} is offline")));
+            };
+            match driver
+                .fs_call(crate::machine_wire::FileCall::Stat {
+                    path: target.absolute.clone(),
+                })
+                .await
+            {
+                Ok(crate::machine_driver::FsOutcome::Stat(info)) => Ok(Some(info.file_type)),
+                Ok(_) => Err(RelayMachineError::Other("unexpected stat result".to_string())),
+                Err(crate::machine_driver::FileError::NotFound { .. }) => Ok(None),
+                Err(error) => Err(RelayMachineError::Other(format!("{error:?}"))),
+            }
+        }
+    }
+}
+
+async fn relay_read_chunk(target: &ResolvedMachinePath, offset: u64, length: usize) -> Result<Vec<u8>, RelayMachineError> {
+    match &target.env {
+        MachinePathEnv::Local => {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            let mut file = tokio::fs::File::open(&target.absolute).await.map_err(relay_other)?;
+            file.seek(std::io::SeekFrom::Start(offset)).await.map_err(relay_other)?;
+            let mut buf = vec![0u8; length];
+            let mut read = 0usize;
+            while read < length {
+                match file.read(&mut buf[read..]).await.map_err(relay_other)? {
+                    0 => break,
+                    n => read += n,
+                }
+            }
+            buf.truncate(read);
+            Ok(buf)
+        }
+        MachinePathEnv::Machine(name) => {
+            let Some(driver) = crate::machine_driver::live_driver(name) else {
+                return Err(RelayMachineError::Other(format!("machine {name} is offline")));
+            };
+            match driver
+                .fs_call(crate::machine_wire::FileCall::Read {
+                    path: target.absolute.clone(),
+                    range: Some(crate::machine_wire::ReadRange {
+                        offset,
+                        length: length as u64,
+                    }),
+                })
+                .await
+            {
+                Ok(crate::machine_driver::FsOutcome::Read { bytes, .. }) => Ok(bytes),
+                Ok(_) => Err(RelayMachineError::Other("unexpected read result".to_string())),
+                Err(error) => Err(RelayMachineError::Other(format!("{error:?}"))),
+            }
+        }
+    }
+}
+
+async fn relay_write_chunk(target: &ResolvedMachinePath, path: &str, bytes: &[u8], first: bool) -> Result<(), RelayMachineError> {
+    match &target.env {
+        MachinePathEnv::Local => {
+            use tokio::io::AsyncWriteExt;
+            if first {
+                tokio::fs::write(path, bytes).await.map_err(relay_other)
+            } else {
+                let mut file = tokio::fs::OpenOptions::new().append(true).open(path).await.map_err(relay_other)?;
+                file.write_all(bytes).await.map_err(relay_other)
+            }
+        }
+        MachinePathEnv::Machine(name) => {
+            let Some(driver) = crate::machine_driver::live_driver(name) else {
+                return Err(RelayMachineError::Other(format!("machine {name} is offline")));
+            };
+            let call = if first {
+                crate::machine_wire::FileCall::Write {
+                    path: path.to_string(),
+                    bytes: bytes.to_vec(),
+                }
+            } else {
+                crate::machine_wire::FileCall::Append {
+                    path: path.to_string(),
+                    bytes: bytes.to_vec(),
+                }
+            };
+            match driver.fs_call(call).await {
+                Ok(crate::machine_driver::FsOutcome::Unit) => Ok(()),
+                Ok(_) => Err(RelayMachineError::Other("unexpected write result".to_string())),
+                Err(error) => Err(RelayMachineError::Other(format!("{error:?}"))),
+            }
+        }
+    }
+}
+
+async fn relay_move(target: &ResolvedMachinePath, from: &str, to: &str) -> Result<(), RelayMachineError> {
+    match &target.env {
+        MachinePathEnv::Local => tokio::fs::rename(from, to).await.map_err(relay_other),
+        MachinePathEnv::Machine(name) => {
+            let Some(driver) = crate::machine_driver::live_driver(name) else {
+                return Err(RelayMachineError::Other(format!("machine {name} is offline")));
+            };
+            match driver
+                .fs_call(crate::machine_wire::FileCall::Move {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                })
+                .await
+            {
+                Ok(crate::machine_driver::FsOutcome::Unit) => Ok(()),
+                Ok(_) => Err(RelayMachineError::Other("unexpected move result".to_string())),
+                Err(error) => Err(RelayMachineError::Other(format!("{error:?}"))),
+            }
+        }
+    }
+}
+
+async fn relay_remove(target: &ResolvedMachinePath, path: &str) -> Result<(), RelayMachineError> {
+    match &target.env {
+        MachinePathEnv::Local => tokio::fs::remove_file(path).await.map_err(relay_other),
+        MachinePathEnv::Machine(name) => {
+            let Some(driver) = crate::machine_driver::live_driver(name) else {
+                return Err(RelayMachineError::Other(format!("machine {name} is offline")));
+            };
+            match driver
+                .fs_call(crate::machine_wire::FileCall::Remove { path: path.to_string() })
+                .await
+            {
+                Ok(crate::machine_driver::FsOutcome::Unit) => Ok(()),
+                Ok(_) => Err(RelayMachineError::Other("unexpected remove result".to_string())),
+                Err(error) => Err(RelayMachineError::Other(format!("{error:?}"))),
+            }
+        }
+    }
+}
+
+/// Through-server relay (`relayCopy`, `machine.ts:114-184`): guards,
+/// then chunked read -> sibling temp (`.opencode-copy-<uuid>.tmp` in
+/// the target directory) -> move into place, temp removed on failure
+/// (errors ignored), source removed after a move. Deviations:
+/// upstream's `writeStream` fast path (direct write where the target
+/// environment supports it) is not used — the Rust driver exposes no
+/// write-stream capability, so the temp path always runs; and a
+/// dropped future mid-chunk may leave the temp behind (upstream's
+/// uninterruptible writes + `onExit` cleanup have no Rust analogue).
+async fn relay_machine_copy(source: &ResolvedMachinePath, target: &ResolvedMachinePath, r#move: bool) -> Result<(), RelayMachineError> {
+    use crate::machine_wire::FileType;
+    match relay_type_following(source).await? {
+        Some(FileType::File) => {}
+        None => return Err(RelayMachineError::Other("source not found".to_string())),
+        Some(kind) => {
+            return Err(RelayMachineError::Tool(format!(
+                "Source {} is a {}, not a file.",
+                source.resource,
+                kind.as_str()
+            )));
+        }
+    }
+    let directory = posix_dirname(&target.absolute);
+    let directory_target = ResolvedMachinePath {
+        env: target.env.clone(),
+        absolute: directory.clone(),
+        resource: target.resource.clone(),
+        internal: false,
+    };
+    if relay_type_following(&directory_target).await? != Some(FileType::Directory) {
+        return Err(RelayMachineError::Tool(format!(
+            "Destination directory for {} does not exist.",
+            target.resource
+        )));
+    }
+    if relay_type_following(target).await? == Some(FileType::Directory) {
+        return Err(RelayMachineError::Tool(format!(
+            "Destination {} is a directory, not a file.",
+            target.resource
+        )));
+    }
+    let temporary = posix_join(&directory, &format!(".opencode-copy-{}.tmp", crate::events::stream_id()));
+    let mut created = false;
+    let mut moved = false;
+    let streamed: Result<(), RelayMachineError> = async {
+        let mut offset: u64 = 0;
+        loop {
+            let bytes = relay_read_chunk(source, offset, MACHINE_RELAY_CHUNK_BYTES).await?;
+            if bytes.is_empty() {
+                break;
+            }
+            let short = bytes.len() < MACHINE_RELAY_CHUNK_BYTES;
+            relay_write_chunk(target, &temporary, &bytes, !created).await?;
+            created = true;
+            offset += bytes.len() as u64;
+            if short {
+                break;
+            }
+        }
+        if !created {
+            relay_write_chunk(target, &temporary, &[], true).await?;
+            created = true;
+        }
+        relay_move(target, &temporary, &target.absolute).await?;
+        moved = true;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = streamed {
+        if created && !moved {
+            let _ = relay_remove(target, &temporary).await;
+        }
+        return Err(error);
+    }
+    if r#move {
+        relay_remove(source, &source.absolute).await?;
+    }
+    Ok(())
 }
 
 pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
@@ -2441,6 +3353,13 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
             let count = usize_arg(args, "count").unwrap_or(5);
             run_websearch(query, count)
         }
+        // `machine_list` has no driver RPC behind it (a store read),
+        // so the sync dispatcher can serve it directly for non-session
+        // callers; the session prompt loop routes every machine tool
+        // through the async executor when the flag is on. The other
+        // machine tools need driver RPCs and fall through to the
+        // unknown-tool error here.
+        "machine_list" | "machine.list" if crate::routes_misc::machines_enabled(&cwd.to_string_lossy()) => machine_list_text(),
         other => format!("Error: unknown tool {other}"),
     }
 }
@@ -4554,5 +5473,498 @@ mod range_content_type_tests {
             "File not found: nope/inner.txt"
         );
         cleanup(&dir);
+    }
+}
+
+#[cfg(test)]
+mod machine_tool_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn test_dir(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("opencode-machine-tool-test-{}-{name}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn seed_paired_machine(name: &str, home: &str, key_byte: u8) {
+        crate::routes_misc::seed_machine_record_for_test(name);
+        let hello = crate::tunnel_ws::LinkHello {
+            protocol: 3,
+            os: "linux".to_owned(),
+            arch: "x64".to_owned(),
+            home: home.to_owned(),
+            shell: Some("sh".to_owned()),
+            instance: format!("inst-{name}"),
+            processes: Vec::new(),
+            links: Vec::new(),
+            version: Some("0.2.0".to_owned()),
+            capabilities: Vec::new(),
+        };
+        crate::routes_misc::machine_link_accepted(77, name, &hello, [key_byte; 32], "websocket", None);
+        crate::tunnel_ws::seed_live_machine_hello_for_test(name, hello);
+    }
+
+    #[test]
+    fn machine_tool_defs_gated_by_machines_flag() {
+        let names = |defs: Vec<ToolDef>| defs.into_iter().map(|d| d.name).collect::<Vec<_>>();
+        let machine_names = vec![
+            "machine_list".to_string(),
+            "machine_copy".to_string(),
+            "machine_move".to_string(),
+            "machine_forward".to_string(),
+            "machine_unforward".to_string(),
+        ];
+        // The unconditional catalog carries the five tools.
+        let all = names(tool_defs());
+        for name in &machine_names {
+            assert!(all.contains(name), "tool_defs must carry {name}: {all:?}");
+        }
+
+        let off = test_dir("flag-off");
+        std::fs::write(off.join("opencode.json"), r#"{"experimental":{"machines":false}}"#).expect("write off config");
+        let visible_off = names(visible_tool_defs(&off.to_string_lossy()));
+        for name in &machine_names {
+            assert!(!visible_off.contains(name), "flag off must hide {name}: {visible_off:?}");
+        }
+        assert!(visible_off.contains(&"bash".to_string()), "{visible_off:?}");
+
+        let on = test_dir("flag-on");
+        std::fs::write(on.join("opencode.json"), r#"{"experimental":{"machines":true}}"#).expect("write on config");
+        let visible_on = names(visible_tool_defs(&on.to_string_lossy()));
+        let offered: Vec<String> = visible_on.iter().filter(|n| machine_names.contains(n)).cloned().collect();
+        assert_eq!(
+            offered, machine_names,
+            "flag on offers the five machine tools in registration order"
+        );
+
+        let _ = std::fs::remove_dir_all(&off);
+        let _ = std::fs::remove_dir_all(&on);
+    }
+
+    #[test]
+    fn machine_path_resolution_table() {
+        seed_paired_machine("mtgpu1", "/home/worker", 1);
+        let cwd = test_dir("paths");
+        let abs = |text: &str| resolve_machine_transfer_path(text, &cwd).expect("path resolves");
+
+        let gpu = abs("mtgpu1:/data/a.bin");
+        assert_eq!(gpu.env, MachinePathEnv::Machine("mtgpu1".to_string()));
+        assert_eq!(gpu.absolute, "/data/a.bin");
+        assert_eq!(gpu.resource, "mtgpu1:/data/a.bin");
+
+        let gpu_home = abs("mtgpu1:~/x.bin");
+        assert_eq!(gpu_home.absolute, "/home/worker/x.bin");
+        assert_eq!(gpu_home.resource, "mtgpu1:/home/worker/x.bin");
+        assert_eq!(abs("mtgpu1:~").absolute, "/home/worker");
+
+        let local_abs = abs("/tmp/mt-outside/a.bin");
+        assert_eq!(local_abs.env, MachinePathEnv::Local);
+        assert_eq!(local_abs.resource, "/tmp/mt-outside/a.bin");
+        assert!(!local_abs.internal);
+
+        let local_rel = abs("a.bin");
+        assert_eq!(local_rel.absolute, cwd.join("a.bin").to_string_lossy());
+        assert_eq!(local_rel.resource, "a.bin");
+        assert!(local_rel.internal);
+
+        assert_eq!(abs("local:/srv/a.bin").resource, "/srv/a.bin");
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            let local_home = abs("local:~/a.bin");
+            assert_eq!(local_home.absolute, format!("{}/a.bin", home.trim_end_matches('/')));
+        }
+
+        // Not-absolute machine-relative text on a known machine.
+        let err = resolve_machine_transfer_path("mtgpu1:relative", &cwd).expect_err("relative machine path refused");
+        assert!(err.contains("Machine paths are absolute"), "{err}");
+        // Unknown machine, rooted and uppercase-typo shapes.
+        let err = resolve_machine_transfer_path("zzzunknown9:/a.bin", &cwd).expect_err("unknown machine refused");
+        assert!(err.contains("No machine named \"zzzunknown9\""), "{err}");
+        let err = resolve_machine_transfer_path("MTGPU1:/a.bin", &cwd).expect_err("uppercase machine refused");
+        assert!(err.contains("No machine named \"MTGPU1\""), "{err}");
+        // Unknown prefix with relative rest falls back to a plain path.
+        let plain = abs("ghost9:relative");
+        assert_eq!(plain.env, MachinePathEnv::Local);
+        assert_eq!(plain.resource, "ghost9:relative");
+
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn machine_permission_requests_match_upstream_sequence() {
+        seed_paired_machine("mtgpu3", "/home/worker", 3);
+        let cwd = test_dir("perm-work");
+        let outside = test_dir("perm-outside");
+        let to = outside.join("b.bin");
+        let args = json!({"from": "mtgpu3:/data/a.bin", "to": to.to_string_lossy()});
+
+        let copy = machine_tool_permission_requests("machine_copy", &args, &cwd);
+        let shape: Vec<(String, String, String)> = copy
+            .iter()
+            .map(|r| (r.action.clone(), r.resources.join(" "), r.save.join(" ")))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (
+                    "external_directory".to_string(),
+                    format!("mtgpu3:/data/* {}/*", posix_dirname(&to.to_string_lossy())),
+                    format!("mtgpu3:/data/* {}/*", posix_dirname(&to.to_string_lossy()))
+                ),
+                ("read".to_string(), "mtgpu3:/data/a.bin".to_string(), "mtgpu3:*".to_string()),
+                ("edit".to_string(), to.to_string_lossy().into_owned(), "*".to_string()),
+            ]
+        );
+
+        let moved = machine_tool_permission_requests("machine_move", &args, &cwd);
+        assert_eq!(moved.len(), 4, "{moved:?}");
+        assert_eq!(moved[3].action, "edit");
+        assert_eq!(moved[3].resources, vec!["mtgpu3:/data/a.bin".to_string()]);
+        assert_eq!(moved[3].save, vec!["mtgpu3:*".to_string()]);
+
+        // The single-request form is the primary (read) assert.
+        let single = tool_permission_request("machine_copy", &args, &cwd);
+        assert_eq!(single.action, "read");
+        assert_eq!(single.resources, vec!["mtgpu3:/data/a.bin".to_string()]);
+
+        // Forward: one machine_forward assert, resource "{from} {to}".
+        let forward_args = json!({"from": {"machine": "mtgpu3", "port": 3000}, "to": {"machine": "mtpro3", "port": 8000}});
+        let forward = machine_tool_permission_requests("machine_forward", &forward_args, &cwd);
+        assert_eq!(forward.len(), 1, "{forward:?}");
+        assert_eq!(forward[0].action, "machine_forward");
+        assert_eq!(forward[0].resources, vec!["mtgpu3:3000 mtpro3:8000".to_string()]);
+        assert_eq!(forward[0].save, forward[0].resources);
+
+        // Same-machine transfer: validation precedes approval upstream,
+        // so no requests derive.
+        let same = json!({"from": "mtgpu3:/data/a.bin", "to": "mtgpu3:/data/b.bin"});
+        assert!(machine_tool_permission_requests("machine_copy", &same, &cwd).is_empty());
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn machine_transfer_validation_and_forward_schema_errors() {
+        seed_paired_machine("mtgpu2", "/home/worker", 2);
+        let cwd = test_dir("valid-work");
+
+        let err = execute_machine_tool("machine_copy", &json!({"from": "/tmp/a.bin", "to": "/tmp/b.bin"}), &cwd)
+            .await
+            .expect_err("both-local refused");
+        assert_eq!(err, "At least one path must be on a machine, such as `gpu:~/file`.");
+
+        let err = execute_machine_tool("machine_move", &json!({"from": "mtgpu2:/a.bin", "to": "mtgpu2:/b.bin"}), &cwd)
+            .await
+            .expect_err("same-machine refused");
+        assert!(err.contains("Source and destination must be on different machines"), "{err}");
+
+        for bad in [
+            json!({"from": {"machine": "*", "port": 3000}, "to": {"machine": "mtgpu2", "port": 8000}}),
+            json!({"from": {"machine": "mtpro2", "port": 3000}, "to": {"machine": "local", "port": 8000}}),
+        ] {
+            let err = execute_machine_tool("machine_forward", &bad, &cwd)
+                .await
+                .expect_err("invalid forward machine refused before permission");
+            assert!(err.contains(".machine:"), "{err}");
+            assert!(machine_tool_permission_requests("machine_forward", &bad, &cwd).is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    // ---- in-process fake workers (upstream fixture pattern) ----
+
+    type FakeFiles = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+    #[derive(Default)]
+    struct FakePeerNet {
+        receives: HashMap<(String, String), (String, String)>,
+        connects: Vec<String>,
+    }
+
+    fn fake_reply_ok(req: u64, ty: &str, result: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({"type": ty, "req": req, "ok": true, "result": result})).expect("encode reply")
+    }
+
+    fn fake_handle(
+        machine: &str,
+        frame: &Value,
+        files: &FakeFiles,
+        dirs: &Arc<Mutex<HashSet<String>>>,
+        all: &Arc<Mutex<HashMap<String, FakeFiles>>>,
+        net: &Arc<Mutex<FakePeerNet>>,
+        received: &Arc<Mutex<Vec<String>>>,
+    ) -> Option<Vec<u8>> {
+        let ty = frame.get("type").and_then(Value::as_str)?.to_string();
+        let req = frame.get("req").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(rest) = ty.strip_prefix("peer-") {
+            received.lock().expect("received lock").push(ty.clone());
+            match rest {
+                "connect" => net.lock().expect("net lock").connects.push(machine.to_string()),
+                "receive" => {
+                    let link = frame.get("link").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let token = frame.get("token").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let path = frame.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+                    net.lock()
+                        .expect("net lock")
+                        .receives
+                        .insert((link, token), (machine.to_string(), path));
+                }
+                "send" => {
+                    let link = frame.get("link").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let token = frame.get("token").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let path = frame.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let grant = net.lock().expect("net lock").receives.remove(&(link, token));
+                    if let Some((to_machine, to_path)) = grant {
+                        let bytes = files.lock().expect("files lock").get(&path).cloned().unwrap_or_default();
+                        let target_files = all.lock().expect("all lock").get(&to_machine).cloned();
+                        if let Some(target_files) = target_files {
+                            target_files.lock().expect("files lock").insert(to_path, bytes);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Some(serde_json::to_vec(&json!({"type": "peer", "req": req, "ok": true})).expect("encode peer reply"));
+        }
+        if ty != "fs" {
+            return None;
+        }
+        let call = frame.get("call").and_then(Value::as_str).unwrap_or_default();
+        let path = frame.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+        let err = |message: &str| {
+            serde_json::to_vec(&json!({"type": "fs", "req": req, "ok": false, "error": {"kind": "not_found", "message": message}}))
+                .expect("encode fs error")
+        };
+        let info = |kind: &str, size: usize| json!({"type": kind, "size": size, "mtimeMs": 0});
+        match call {
+            "stat" => {
+                if dirs.lock().expect("dirs lock").contains(&path) {
+                    Some(fake_reply_ok(req, "fs", info("directory", 0)))
+                } else if let Some(bytes) = files.lock().expect("files lock").get(&path) {
+                    let size = bytes.len();
+                    Some(fake_reply_ok(req, "fs", info("file", size)))
+                } else {
+                    Some(err("no such file"))
+                }
+            }
+            "read" => {
+                let Some(bytes) = files.lock().expect("files lock").get(&path).cloned() else {
+                    return Some(err("no such file"));
+                };
+                let (offset, length) = frame
+                    .get("range")
+                    .map(|range| {
+                        (
+                            range.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            range.get("length").and_then(Value::as_u64).unwrap_or(usize::MAX as u64) as usize,
+                        )
+                    })
+                    .unwrap_or((0, bytes.len()));
+                let slice = if offset >= bytes.len() {
+                    Vec::new()
+                } else {
+                    bytes[offset..usize::min(offset.saturating_add(length), bytes.len())].to_vec()
+                };
+                Some(fake_reply_ok(
+                    req,
+                    "fs",
+                    json!({"info": info("file", bytes.len()), "bytes": crate::pty_ws::base64_encode(&slice)}),
+                ))
+            }
+            "write" | "append" => {
+                let bytes = frame
+                    .get("bytes")
+                    .and_then(Value::as_str)
+                    .and_then(crate::pty_ws::base64_decode)
+                    .unwrap_or_default();
+                let mut guard = files.lock().expect("files lock");
+                if call == "append" {
+                    guard.entry(path).or_default().extend_from_slice(&bytes);
+                } else {
+                    guard.insert(path, bytes);
+                }
+                Some(fake_reply_ok(req, "fs", Value::Null))
+            }
+            "remove" => {
+                files.lock().expect("files lock").remove(&path);
+                Some(fake_reply_ok(req, "fs", Value::Null))
+            }
+            "move" => {
+                let from = frame.get("from").and_then(Value::as_str).unwrap_or_default();
+                let to = frame.get("to").and_then(Value::as_str).unwrap_or_default().to_string();
+                let moved = files.lock().expect("files lock").remove(from);
+                if let Some(bytes) = moved {
+                    files.lock().expect("files lock").insert(to, bytes);
+                }
+                Some(fake_reply_ok(req, "fs", Value::Null))
+            }
+            _ => Some(fake_reply_ok(req, "fs", Value::Null)),
+        }
+    }
+
+    fn spawn_fake_worker(
+        machine: &str,
+        all: &Arc<Mutex<HashMap<String, FakeFiles>>>,
+        net: &Arc<Mutex<FakePeerNet>>,
+    ) -> (FakeFiles, Arc<Mutex<Vec<String>>>) {
+        let files: FakeFiles = Arc::new(Mutex::new(HashMap::new()));
+        all.lock().expect("all lock").insert(machine.to_string(), files.clone());
+        let dirs = Arc::new(Mutex::new(HashSet::from([
+            "/".to_string(),
+            "/data".to_string(),
+            "/srv".to_string(),
+        ])));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        crate::machine_driver::register_conn(machine, 1, &format!("inst-{machine}"), out_tx);
+        let driver = crate::machine_driver::driver_for(machine);
+        let (files_c, dirs_c, all_c, net_c, received_c) = (files.clone(), dirs, all.clone(), net.clone(), received.clone());
+        let machine_owned = machine.to_string();
+        tokio::spawn(async move {
+            while let Some(frame_bytes) = out_rx.recv().await {
+                let Ok(frame) = serde_json::from_slice::<Value>(&frame_bytes) else {
+                    continue;
+                };
+                if let Some(reply) = fake_handle(&machine_owned, &frame, &files_c, &dirs_c, &all_c, &net_c, &received_c) {
+                    driver.deliver_app(&reply);
+                }
+            }
+        });
+        (files, received)
+    }
+
+    async fn run_machine_tool(name: &str, args: Value, cwd: &Path) -> Result<String, String> {
+        tokio::time::timeout(Duration::from_secs(15), execute_machine_tool(name, &args, cwd))
+            .await
+            .expect("machine tool timed out")
+    }
+
+    #[tokio::test]
+    async fn relay_copy_machine_to_local_and_local_to_machine() {
+        seed_paired_machine("mtrelay1", "/home/worker", 11);
+        let net = Arc::new(Mutex::new(FakePeerNet::default()));
+        let all = Arc::new(Mutex::new(HashMap::new()));
+        let (files, _) = spawn_fake_worker("mtrelay1", &all, &net);
+        let payload: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        files
+            .lock()
+            .expect("files lock")
+            .insert("/data/big.bin".to_string(), payload.clone());
+
+        let cwd = test_dir("relay-work");
+        let out_dir = test_dir("relay-out");
+        let out = out_dir.join("big.bin");
+        let text = run_machine_tool(
+            "machine_copy",
+            json!({"from": "mtrelay1:/data/big.bin", "to": out.to_string_lossy()}),
+            &cwd,
+        )
+        .await
+        .expect("relay copy settles");
+        assert_eq!(text, format!("Copied mtrelay1:/data/big.bin to {}.", out.to_string_lossy()));
+        assert_eq!(tokio::fs::read(&out).await.expect("read relayed output"), payload);
+        let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
+            .expect("read out dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".opencode-copy-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp relay files left: {leftovers:?}");
+
+        // Relay guard: a directory source refuses before any bytes move.
+        let err = run_machine_tool("machine_copy", json!({"from": "mtrelay1:/data", "to": out.to_string_lossy()}), &cwd)
+            .await
+            .expect_err("directory source refused");
+        assert_eq!(err, "Source mtrelay1:/data is a directory, not a file.");
+
+        // Local -> machine move removes the local source after the copy.
+        let source_local = cwd.join("local.bin");
+        std::fs::write(&source_local, b"moved-bytes").expect("write local source");
+        let text = run_machine_tool(
+            "machine_move",
+            json!({"from": source_local.to_string_lossy(), "to": "mtrelay1:/srv/moved.bin"}),
+            &cwd,
+        )
+        .await
+        .expect("relay move settles");
+        // The local source is inside the session cwd, so its resource
+        // is the cwd-relative path (upstream internal rule).
+        assert_eq!(text, "Moved local.bin to mtrelay1:/srv/moved.bin.");
+        assert!(!source_local.exists(), "move must remove the local source");
+        assert_eq!(
+            files.lock().expect("files lock").get("/srv/moved.bin").map(Vec::as_slice),
+            Some(b"moved-bytes".as_slice())
+        );
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[tokio::test]
+    async fn direct_peer_copy_and_move_between_fake_workers() {
+        seed_paired_machine("mtpeer1", "/home/worker", 21);
+        seed_paired_machine("mtpeer2", "/home/worker", 22);
+        let net = Arc::new(Mutex::new(FakePeerNet::default()));
+        let all = Arc::new(Mutex::new(HashMap::new()));
+        let (from_files, from_received) = spawn_fake_worker("mtpeer1", &all, &net);
+        let (to_files, _) = spawn_fake_worker("mtpeer2", &all, &net);
+        from_files
+            .lock()
+            .expect("files lock")
+            .insert("/data/a.bin".to_string(), b"weights".to_vec());
+
+        let cwd = test_dir("direct-work");
+        let text = run_machine_tool(
+            "machine_copy",
+            json!({"from": "mtpeer1:/data/a.bin", "to": "mtpeer2:/srv/a.bin"}),
+            &cwd,
+        )
+        .await
+        .expect("direct copy settles");
+        assert_eq!(text, "Copied mtpeer1:/data/a.bin to mtpeer2:/srv/a.bin.");
+        assert_eq!(
+            to_files.lock().expect("files lock").get("/srv/a.bin").map(Vec::as_slice),
+            Some(b"weights".as_slice())
+        );
+        assert!(
+            from_files.lock().expect("files lock").contains_key("/data/a.bin"),
+            "copy keeps source"
+        );
+
+        let text = run_machine_tool(
+            "machine_move",
+            json!({"from": "mtpeer1:/data/a.bin", "to": "mtpeer2:/srv/b.bin"}),
+            &cwd,
+        )
+        .await
+        .expect("direct move settles");
+        assert_eq!(text, "Moved mtpeer1:/data/a.bin to mtpeer2:/srv/b.bin.");
+        assert_eq!(
+            to_files.lock().expect("files lock").get("/srv/b.bin").map(Vec::as_slice),
+            Some(b"weights".as_slice())
+        );
+        assert!(
+            !from_files.lock().expect("files lock").contains_key("/data/a.bin"),
+            "move removes source"
+        );
+
+        let received = from_received.lock().expect("received lock").clone();
+        assert_eq!(
+            received.iter().filter(|ty| ty.as_str() == "peer-connect").count(),
+            1,
+            "one peer link serves both transfers: {received:?}"
+        );
+        assert!(received.iter().any(|ty| ty == "peer-send"), "{received:?}");
+
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

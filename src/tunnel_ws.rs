@@ -3080,12 +3080,39 @@ fn link_socket_machine(id: u64) -> Option<String> {
 /// is the live one.
 #[must_use]
 pub fn live_machine_hello(machine: &str) -> Option<LinkHello> {
-    LINK_SOCKETS
+    let found = LINK_SOCKETS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
         .find(|entry| !entry.draining && entry.machine.as_deref() == Some(machine))
-        .and_then(|entry| entry.hello.clone())
+        .and_then(|entry| entry.hello.clone());
+    if found.is_some() {
+        return found;
+    }
+    #[cfg(test)]
+    {
+        TEST_LIVE_HELLOS.lock().unwrap_or_else(|e| e.into_inner()).get(machine).cloned()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+static TEST_LIVE_HELLOS: std::sync::LazyLock<Mutex<HashMap<String, LinkHello>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Test-only: record `hello` for `machine` so [`live_machine_hello`]
+/// resolves in-crate (round46 P3 machine-tool path tests need the
+/// hello `home` without a socket; the claim path itself is private).
+/// Deliberately NOT a LINK_SOCKETS entry: a fake socket would
+/// pollute the real registry counts other tests assert on.
+#[cfg(test)]
+pub(crate) fn seed_live_machine_hello_for_test(machine: &str, hello: LinkHello) {
+    TEST_LIVE_HELLOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(machine.to_owned(), hello);
 }
 
 /// Signal the socket currently serving `machine` (if any) to close

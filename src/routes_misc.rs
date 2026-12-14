@@ -13970,20 +13970,16 @@ fn machine_not_found(name: &str) -> axum::response::Response {
     )
 }
 
-async fn machine_list(State(s): State<crate::AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Some(resp) = machines_auth_gate(&s, &headers) {
-        return resp;
-    }
-    if let Some(resp) = machines_gate(&s) {
-        return resp;
-    }
+/// The machine list entries (`[{id, status}]`, sorted by name) shared
+/// by the HTTP list route and the `machine_list` agent tool
+/// (round46 P3): one data path, statuses including online (hello
+/// overlay + live Iroh route freshness), incompatible (refusal),
+/// offline (paired, no connection) and unpaired (known, never joined).
+#[must_use]
+pub(crate) fn machine_list_data() -> Vec<Value> {
     let mut guard = lock_machines();
     guard.sort_by(|a, b| a.name.cmp(&b.name));
-    // Upstream `machines.ts` `status`: a live hello reads `online`
-    // with its overlay; a refused last hello reads `incompatible`;
-    // a paired machine with no connection reads `offline`; a known
-    // name no worker has joined reads `unpaired`.
-    let data: Vec<Value> = guard
+    guard
         .iter()
         .map(|rec| {
             // Iroh route freshness: override the accept-time snapshot
@@ -14003,8 +13999,17 @@ async fn machine_list(State(s): State<crate::AppState>, headers: HeaderMap) -> i
             };
             json!({"id": rec.name, "status": status})
         })
-        .collect();
-    Json(json!({"data": data})).into_response()
+        .collect()
+}
+
+async fn machine_list(State(s): State<crate::AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(resp) = machines_auth_gate(&s, &headers) {
+        return resp;
+    }
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    Json(json!({"data": machine_list_data()})).into_response()
 }
 
 async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body: axum::body::Bytes) -> impl IntoResponse {

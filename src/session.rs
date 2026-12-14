@@ -3294,62 +3294,80 @@ impl Engine {
                     // Attached MCP tools assert under their mapped name
                     // with `resources: ["*"]`/`save: ["*"]` (upstream
                     // McpTool `permission.assert`, tool/mcp.ts:105-111);
-                    // local tools keep their derived request.
-                    let request = match attached_mcp.iter().find(|(attached, _)| attached.mapped_name == call.name) {
-                        Some((attached, _)) => tools::ToolPermissionRequest {
-                            action: attached.mapped_name.clone(),
-                            resources: vec!["*".to_string()],
-                            save: vec!["*".to_string()],
-                        },
-                        None => tools::tool_permission_request(&call.name, &call.input, &cwd),
-                    };
-                    match tools::decide_tool_policy(&self.directory, &request) {
-                        tools::ToolPolicyDecision::Deny { message, .. } => {
-                            permission_block = Some(("permission.rejected".to_string(), message));
+                    // local tools keep their derived request. Machine
+                    // tools (round46 P3) yield the upstream assert
+                    // sequence (external_directory, read, edit, ...),
+                    // each evaluated in order below — the closest Rust
+                    // shape to upstream's per-assert `Permission.assert`
+                    // calls (see the mapping table in tools.rs).
+                    let requests: Vec<tools::ToolPermissionRequest> =
+                        match attached_mcp.iter().find(|(attached, _)| attached.mapped_name == call.name) {
+                            Some((attached, _)) => vec![tools::ToolPermissionRequest {
+                                action: attached.mapped_name.clone(),
+                                resources: vec!["*".to_string()],
+                                save: vec!["*".to_string()],
+                            }],
+                            None if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&self.directory) => {
+                                tools::machine_tool_permission_requests(&call.name, &call.input, &cwd)
+                            }
+                            None => vec![tools::tool_permission_request(&call.name, &call.input, &cwd)],
+                        };
+                    for request in &requests {
+                        if permission_block.is_some() || lock_unpoisoned(&self.cancelled).contains(session_id) {
+                            break;
                         }
-                        tools::ToolPolicyDecision::Ask { save_denied } => {
-                            let save = if save_denied { Vec::new() } else { request.save.clone() };
-                            let request_id = gen_id("per");
-                            let wire = permission_request_wire(
-                                &request_id,
-                                session_id,
-                                &request.action,
-                                serde_json::json!(request.resources),
-                                serde_json::json!(save),
-                                serde_json::json!({}),
-                                Some(serde_json::json!({"type": "tool", "messageID": assistant_id, "id": call.id})),
-                                None,
-                            );
-                            // Register before publishing so a reply racing
-                            // the `permission.asked` event finds the
-                            // request (and its waiter) already in place.
-                            let mut reply_rx = crate::routes_misc::register_permission_request(wire.clone());
-                            self.bus.session_event("permission.asked", session_id, wire.clone());
-                            self.record_event(session_id, "permission.asked", &wire);
-                            match wait_permission_reply(&self.cancelled, session_id, &mut reply_rx).await {
-                                PermissionWaitOutcome::Allowed => {}
-                                PermissionWaitOutcome::Rejected(feedback) => {
-                                    permission_block = Some((
-                                        "permission.rejected".to_string(),
-                                        feedback.unwrap_or_else(|| format!("Permission {} was rejected", request.action)),
-                                    ));
-                                }
-                                PermissionWaitOutcome::TimedOut => {
-                                    crate::routes_misc::cancel_permission_request(session_id, &request_id);
-                                    permission_block = Some((
-                                        "permission.rejected".to_string(),
-                                        format!("Permission {} needs approval, and nobody is present to give it", request.action),
-                                    ));
-                                }
-                                PermissionWaitOutcome::Interrupted => {
-                                    crate::routes_misc::cancel_permission_request(session_id, &request_id);
-                                    // The cancelled set holds this session,
-                                    // so the part selection below settles
-                                    // this call (and the step) as aborted.
+                        match tools::decide_tool_policy(&self.directory, request) {
+                            tools::ToolPolicyDecision::Deny { message, .. } => {
+                                permission_block = Some(("permission.rejected".to_string(), message));
+                                break;
+                            }
+                            tools::ToolPolicyDecision::Ask { save_denied } => {
+                                let save = if save_denied { Vec::new() } else { request.save.clone() };
+                                let request_id = gen_id("per");
+                                let wire = permission_request_wire(
+                                    &request_id,
+                                    session_id,
+                                    &request.action,
+                                    serde_json::json!(request.resources),
+                                    serde_json::json!(save),
+                                    serde_json::json!({}),
+                                    Some(serde_json::json!({"type": "tool", "messageID": assistant_id, "id": call.id})),
+                                    None,
+                                );
+                                // Register before publishing so a reply racing
+                                // the `permission.asked` event finds the
+                                // request (and its waiter) already in place.
+                                let mut reply_rx = crate::routes_misc::register_permission_request(wire.clone());
+                                self.bus.session_event("permission.asked", session_id, wire.clone());
+                                self.record_event(session_id, "permission.asked", &wire);
+                                match wait_permission_reply(&self.cancelled, session_id, &mut reply_rx).await {
+                                    PermissionWaitOutcome::Allowed => {}
+                                    PermissionWaitOutcome::Rejected(feedback) => {
+                                        permission_block = Some((
+                                            "permission.rejected".to_string(),
+                                            feedback.unwrap_or_else(|| format!("Permission {} was rejected", request.action)),
+                                        ));
+                                        break;
+                                    }
+                                    PermissionWaitOutcome::TimedOut => {
+                                        crate::routes_misc::cancel_permission_request(session_id, &request_id);
+                                        permission_block = Some((
+                                            "permission.rejected".to_string(),
+                                            format!("Permission {} needs approval, and nobody is present to give it", request.action),
+                                        ));
+                                        break;
+                                    }
+                                    PermissionWaitOutcome::Interrupted => {
+                                        crate::routes_misc::cancel_permission_request(session_id, &request_id);
+                                        // The cancelled set holds this session,
+                                        // so the part selection below settles
+                                        // this call (and the step) as aborted.
+                                        break;
+                                    }
                                 }
                             }
+                            tools::ToolPolicyDecision::Allow { .. } => {}
                         }
-                        tools::ToolPolicyDecision::Allow { .. } => {}
                     }
                 }
                 let part = if finish == "length" {
@@ -3463,6 +3481,48 @@ impl Engine {
                                 }
                             }
                             Err(error) => tool_error_part(&call.id, &call.name, input, "tool.execution", &error, started, now_ms(), true),
+                        }
+                    }
+                } else if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&self.directory) {
+                    // Machine tools (round46 P3): peer/fs driver RPCs
+                    // are async, so await the executor here in the
+                    // prompt loop (like attached-MCP relay above)
+                    // rather than bridging a blocking call onto a
+                    // worker. A cancel that landed mid-call settles
+                    // aborted, as with the relay branch.
+                    match tools::execute_machine_tool(&call.name, &call.input, &cwd).await {
+                        Ok(text) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
+                            successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
+                            completed_tool_part(&call.id, &call.name, input, &text, started, now_ms())
+                        }
+                        Ok(_) => {
+                            cancelled_during_tools = true;
+                            tool_error_part(
+                                &call.id,
+                                &call.name,
+                                input,
+                                "aborted",
+                                "Tool execution interrupted",
+                                started,
+                                now_ms(),
+                                false,
+                            )
+                        }
+                        Err(message) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
+                            tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true)
+                        }
+                        Err(_) => {
+                            cancelled_during_tools = true;
+                            tool_error_part(
+                                &call.id,
+                                &call.name,
+                                input,
+                                "aborted",
+                                "Tool execution interrupted",
+                                started,
+                                now_ms(),
+                                false,
+                            )
                         }
                     }
                 } else {
