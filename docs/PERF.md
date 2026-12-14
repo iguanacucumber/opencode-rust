@@ -776,3 +776,18 @@ isolated, docs/r42-iroh.md) plus unwind tables and all r43
 features. Unit suite 1112 pass; official_experimental 50,
 official_pty 72, socket 13, security 31, config 18 — 0 fail.
 Upstream spots config 9/9, env-secret 1/1, flag 5/5 PASS.
+
+## Round 44 addendum — 2026-12-13 13:28 UTC (release, sha `e3edcdbd…`)
+
+Peer P1 dispatch, S4 drain/options, custom Iroh relays, worker
+file-write endpoint, iroh status route/rtt. Bench
+(`scripts/bench-release.sh`, BENCH_PORT=15471): startup 57.101 ms,
+pre-refresh idle RSS 28,900 KiB, `/api/model` 0.281 ms avg (p95
+0.422, n=100), `/api/info` **0.155 ms avg** (p95 0.198, n=100).
+Binary 23,663,136 B, sha256
+`e3edcdbdefe06821447e9e2264a08071984678375567ce88ae4836b2309f7845`.
+Upstream: harness restored after tmpfs wipe (docs/r44-harness-restore.md),
+full matrix A 57/57 · B 42/42 · C 36/36; machine-iroh.test.ts ungated
+**12/12** (130 expects) against Rust Iroh endpoint — file stays
+C-class NOT-RUN in the official ledger (TS-fixture legs), transport
+interop proven (docs/r44-iroh-probe.md).
