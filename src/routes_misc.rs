@@ -10666,6 +10666,62 @@ async fn mcp_resource_catalog(State(s): State<crate::AppState>) -> Json<Value> {
 /// `Browser.Definition`, `plugin-browser/src/rpc.ts:750-751`).
 const BROWSER_RPC_ID: &str = "experimental.browser";
 
+/// Browser methods (`Browser.Definition` methods,
+/// `rpc.ts:753-778`), in definition order.
+const BROWSER_RPC_METHODS: &[&str] = &[
+    "attach",
+    "state",
+    "command",
+    "result",
+    "tunnel.ticket",
+    "tunnel.grant",
+    "tunnel.open",
+    "tunnel.read",
+    "tunnel.write",
+    "tunnel.close",
+];
+
+/// One RPC definition known to dispatch before any plugin
+/// registry exists (upstream `Rpc.Definition {id, methods}`,
+/// `schema/src/rpc.ts`). Phase-0 lookup table
+/// (`docs/r47-rpc-slice.md` §2/§4): the future per-location
+/// registry plugs into `rpc_lookup` below; today the only
+/// entry is the built-in browser one.
+struct RpcDefinition {
+    id: &'static str,
+    methods: &'static [&'static str],
+}
+
+const RPC_DEFINITIONS: &[RpcDefinition] = &[RpcDefinition {
+    id: BROWSER_RPC_ID,
+    methods: BROWSER_RPC_METHODS,
+}];
+
+/// Dispatch lookup outcome, in upstream order
+/// (`core/src/rpc.ts:111-114`): id-miss before method-miss.
+enum RpcLookup {
+    UnknownId,
+    UnknownMethod,
+    Known(&'static RpcDefinition),
+}
+
+/// Resolve `(rpc_id, method)` against the built-in definitions. The
+/// browser definition is location-independent (its executor below
+/// keeps its existing per-method location resolution); non-browser
+/// ids return `UnknownId` here and `rpc_call` routes them to the
+/// per-location plugin registry (`crate::plugin_rpc`), which keys
+/// its lookup by the same resolved location (spec §4/§6.2).
+fn rpc_lookup(_location_directory: &str, rpc_id: &str, method: &str) -> RpcLookup {
+    let Some(definition) = RPC_DEFINITIONS.iter().find(|definition| definition.id == rpc_id) else {
+        return RpcLookup::UnknownId;
+    };
+    if definition.methods.contains(&method) {
+        RpcLookup::Known(definition)
+    } else {
+        RpcLookup::UnknownMethod
+    }
+}
+
 /// Declared browser-method error (`connection.ts` `call.error(
 /// "unavailable", msg, {})`): HTTP 400 `RpcError` with `data: {}`
 /// (the encoded `errors.unavailable` struct, `rpc.ts:732`;
@@ -10687,6 +10743,99 @@ fn rpc_invalid_input(message: String) -> axum::response::Response {
         Json(json!({"_tag": "RpcError", "type": "rpc.invalid_input", "message": message})),
     )
         .into_response()
+}
+
+/// Unknown/closed rpcID (core `rpc.ts:109-112` `rpc.unavailable`;
+/// `handlers/rpc.ts:14-21` maps it to RpcError 400).
+fn rpc_unavailable(rpc_id: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"_tag": "RpcError", "type": "rpc.unavailable", "message": format!("RPC is unavailable: {rpc_id}")})),
+    )
+        .into_response()
+}
+
+/// Known rpcID, unknown method (core `rpc.ts:113-114`
+/// `rpc.method_not_found`; same RpcError 400 mapping).
+fn rpc_method_not_found(rpc_id: &str, method: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"_tag": "RpcError", "type": "rpc.method_not_found", "message": format!("Unknown RPC method: {rpc_id}.{method}")})),
+    )
+        .into_response()
+}
+
+/// Plugin handler defect (core `rpc.ts:127-131` `catchDefect` +
+/// `handlers/rpc.ts:24-28` outer catch): HTTP 500 with the fixed
+/// `rpc.internal` body. The defect text is logged server-side by the
+/// caller and never reaches this body (§2.1 of the slice spec).
+fn rpc_internal_error() -> axum::response::Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"_tag": "RpcInternalError", "type": "rpc.internal", "message": "RPC call failed"})),
+    )
+        .into_response()
+}
+
+/// Output encode failure (core `rpc.ts:139-141`
+/// `rpc.invalid_output`; `handlers/rpc.ts:14-15` keeps the
+/// RpcInternalError 500 mapping but preserves the type).
+fn rpc_invalid_output(message: String) -> axum::response::Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"_tag": "RpcInternalError", "type": "rpc.invalid_output", "message": message})),
+    )
+        .into_response()
+}
+
+/// Declared plugin error (`handlers/rpc.ts:17-21`: RpcError 400 with
+/// `data` included only when defined).
+fn rpc_declared_error(error_type: String, message: String, data: Option<Value>) -> axum::response::Response {
+    let mut body = json!({"_tag": "RpcError", "type": error_type, "message": message});
+    if let Some(data) = data {
+        body.as_object_mut()
+            .expect("rpc declared error body is an object")
+            .insert("data".to_string(), data);
+    }
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+/// Non-browser dispatch: the per-location plugin registry
+/// (`crate::plugin_rpc`, docs/r47-rpc-slice.md §6) owns lookup,
+/// body parse, and execution on its JS thread; this layer only maps
+/// the outcome to the §2.1 wire shapes above. Runs on
+/// `spawn_blocking` because the channel wait blocks.
+async fn rpc_plugin_dispatch(
+    location_directory: String,
+    rpc_id: String,
+    method: String,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let (loc, id, meth) = (location_directory, rpc_id.clone(), method.clone());
+    let joined = tokio::task::spawn_blocking(move || crate::plugin_rpc::dispatch(&loc, &id, &meth, &body)).await;
+    let dispatch = match joined {
+        Ok(dispatch) => dispatch,
+        Err(error) => {
+            tracing::error!(target: "plugin_rpc", rpcID = %rpc_id, method = %method, error = %error, "rpc handler failed");
+            return rpc_internal_error();
+        }
+    };
+    match dispatch {
+        crate::plugin_rpc::PluginDispatch::UnknownId => rpc_unavailable(&rpc_id),
+        crate::plugin_rpc::PluginDispatch::UnknownMethod => rpc_method_not_found(&rpc_id, &method),
+        crate::plugin_rpc::PluginDispatch::InvalidInput(message) => rpc_invalid_input(message),
+        crate::plugin_rpc::PluginDispatch::Outcome(outcome) => match outcome {
+            crate::plugin_rpc::PluginOutcome::Ok(Some(value)) => Json(json!({"output": value})).into_response(),
+            crate::plugin_rpc::PluginOutcome::Ok(None) => Json(json!({})).into_response(),
+            crate::plugin_rpc::PluginOutcome::DeclaredError { error_type, message, data } => rpc_declared_error(error_type, message, data),
+            crate::plugin_rpc::PluginOutcome::InvalidInput(message) => rpc_invalid_input(message),
+            crate::plugin_rpc::PluginOutcome::InvalidOutput(message) => rpc_invalid_output(message),
+            crate::plugin_rpc::PluginOutcome::Defect(detail) => {
+                tracing::error!(target: "plugin_rpc", rpcID = %rpc_id, method = %method, defect = %detail, "rpc handler failed");
+                rpc_internal_error()
+            }
+        },
+    }
 }
 
 /// `(sessionID, connectionID)` from a browser RPC `input`
@@ -10874,16 +11023,22 @@ async fn rpc_call(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     body: axum::body::Bytes,
 ) -> impl axum::response::IntoResponse {
-    // Rust-alone browser surface only: the JS plugin host is not
-    // run, so every other id — and every method outside the
-    // implemented set — keeps the empty-registry reply
-    // (upstream missing-entry check, core rpc.ts:112; `broken`
-    // handler/schema defects need an in-process registration,
-    // rpc-handler-errors.test.ts:41-50, and stay structural).
-    // Implemented methods are the exact `Browser.Definition` ids
-    // (`rpc.ts:753-778`): `attach` / `state` / `command` /
-    // `result` / `tunnel.ticket` / `tunnel.grant` / `tunnel.open`
-    // / `tunnel.read` / `tunnel.write` / `tunnel.close`.
+    // Phase-0 dispatch (docs/r47-rpc-slice.md §2; upstream
+    // `core/src/rpc.ts:109-114`): resolve the location, then look
+    // the id up before the method, and both before the body
+    // parse — an unknown id keeps the empty-registry reply
+    // `rpc.unavailable` even with a malformed body, while a
+    // known id with an unknown method is `rpc.method_not_found`.
+    // `rpc_lookup` knows only the built-in browser definition
+    // (`RPC_DEFINITIONS`); non-browser ids go to the per-location
+    // Promise-plugin registry (`crate::plugin_rpc`), where a JS
+    // plugin registers the id/method and handler/schema defects
+    // occur in-process (rpc-handler-errors.test.ts:41-50).
+    // Implemented browser methods are the exact
+    // `Browser.Definition` ids (`rpc.ts:753-778`): `attach` /
+    // `state` / `command` / `result` / `tunnel.ticket` /
+    // `tunnel.grant` / `tunnel.open` / `tunnel.read` /
+    // `tunnel.write` / `tunnel.close`.
     // Divergences from upstream dispatch, by design for the
     // Rust-alone slice (no JS execution):
     // - `attach` registers + parks here (upstream
@@ -10912,24 +11067,16 @@ async fn rpc_call(
     //   `command` control, or queue pre-attachment for delivery
     //   at registration); absent = fetch the parked `Command`
     //   (`selectPendingCommand`, `connection.ts:339-350`).
-    const METHODS: [&str; 10] = [
-        "attach",
-        "state",
-        "command",
-        "result",
-        "tunnel.ticket",
-        "tunnel.grant",
-        "tunnel.open",
-        "tunnel.read",
-        "tunnel.write",
-        "tunnel.close",
-    ];
-    if rpc_id != BROWSER_RPC_ID || !METHODS.contains(&method.as_str()) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"_tag": "RpcError", "type": "rpc.unavailable", "message": format!("RPC is unavailable: {rpc_id}")})),
-        )
-            .into_response();
+    let pairs = crate::parse_raw_query(raw_query.as_deref().unwrap_or(""));
+    let location_directory = crate::config::resolve_location_dir(&s.directory, &pairs);
+    match rpc_lookup(&location_directory, &rpc_id, &method) {
+        // Non-browser ids fall through to the per-location plugin
+        // registry (`crate::plugin_rpc`), which repeats the same
+        // id-then-method lookup against its meta mirror before any
+        // body parse (docs/r47-rpc-slice.md §2/§6.2).
+        RpcLookup::UnknownId => return rpc_plugin_dispatch(location_directory, rpc_id, method, body).await,
+        RpcLookup::UnknownMethod => return rpc_method_not_found(&rpc_id, &method),
+        RpcLookup::Known(_) => {}
     }
     let payload: Value = if body.is_empty() {
         json!({})
@@ -11273,7 +11420,7 @@ async fn rpc_call(
             attachment.close_legacy_tunnel(&tunnel_id);
             Json(json!({})).into_response()
         }
-        _ => unreachable!("METHODS gate above"),
+        _ => unreachable!("rpc_lookup Known gate above"),
     }
 }
 
@@ -13772,6 +13919,98 @@ mod machine_route_tests {
             "removed machine's own ended queue is dropped (:510)"
         );
     }
+
+    // ---- round47: Windows share/device rests (machine-routes.test.ts
+    // "refuses Windows network shares and device paths with 400 before
+    // asking the machine") ----
+
+    #[tokio::test]
+    async fn machine_path_windows_share_refusals_carry_specific_400() {
+        // The exact nine paths from the upstream leg: share/device
+        // forms get the WindowsShareNotAllowed message; the `//`
+        // forms get upstream's generic parse refusal (both are 400
+        // InvalidRequestError{field:"path"}).
+        let share_refused = [
+            r"win:\\attacker\share\a.png",
+            r"win:/\attacker\share\a.png",
+            r"win:\/attacker/share/a.png",
+            r"win:\\?\UNC\attacker\share\a.png",
+            r"win:\\?\C:\a.png",
+            r"win:\\.\C:\a.png",
+        ];
+        for text in share_refused {
+            let resp = parse_machine_path(text).expect_err("share/device rest must be refused");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{text}");
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("error body bytes");
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains("InvalidRequestError"), "{text}: {body}");
+            assert!(body.contains("\"field\":\"path\""), "{text}: {body}");
+            assert!(
+                body.contains("Windows network shares and device paths are not read on machines:"),
+                "{text}: {body}"
+            );
+            assert!(body.contains("Write win:C:"), "{text}: {body}");
+        }
+        let generic_refused = [
+            "win://attacker/share/a.png",
+            "win://./C:/a.png",
+            "win://?/C:/a.png",
+            r"win:\a.png",
+            "win:C:a.png",
+            "win:relative/a.png",
+        ];
+        for text in generic_refused {
+            let resp = parse_machine_path(text).expect_err("rest must be refused");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{text}");
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("error body bytes");
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains("InvalidRequestError"), "{text}: {body}");
+            assert!(body.contains("\"field\":\"path\""), "{text}: {body}");
+            assert!(
+                !body.contains("Windows network shares and device paths are not read"),
+                "{text} keeps the generic parse refusal: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn machine_path_drive_and_tilde_rests_parse_verbatim() {
+        // Drive-absolute and `~\` rests parse for machine prefixes
+        // (upstream rootedness) and keep their separators untouched;
+        // workspace prefixes take neither.
+        for (text, want_rest) in [
+            (r"win:C:\a.png", r"C:\a.png"),
+            ("win:C:/a.png", "C:/a.png"),
+            (r"win:~\a.png", r"~\a.png"),
+            ("win:~/a.png", "~/a.png"),
+            ("win:~", "~"),
+            ("win:/a.png", "/a.png"),
+            (r"win:/dir/a\b.png", r"/dir/a\b.png"),
+        ] {
+            let (kind, rest) = parse_machine_path(text).unwrap_or_else(|_| panic!("{text} must parse"));
+            assert!(matches!(kind, MachinePrefix::Machine(_)), "{text}");
+            assert_eq!(rest, want_rest, "{text}");
+        }
+        let resp = parse_machine_path(r"wrk_abc123:C:\a.png").expect_err("workspace takes no drive rest");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // Share predicate table (any two-separator mix).
+        for (rest, want) in [
+            (r"\\host\share", true),
+            ("/\\host", true),
+            ("\\/host", true),
+            ("//host", true),
+            (r"\host", false),
+            ("/host", false),
+            ("~", false),
+            ("", false),
+        ] {
+            assert_eq!(windows_share_rest(rest), want, "{rest:?}");
+        }
+        assert!(is_windows_drive_rest(r"C:\a.png"));
+        assert!(is_windows_drive_rest("C:/a.png"));
+        assert!(!is_windows_drive_rest("C:a.png"));
+        assert!(!is_windows_drive_rest("/a.png"));
+    }
 }
 
 /// Dial a stored machine over iroh: resolves the machine's stored
@@ -14406,6 +14645,7 @@ async fn machine_workspace_get(State(s): State<crate::AppState>, Path(name): Pat
     machine_workspace_response(status, value)
 }
 
+#[derive(Debug)]
 enum MachinePrefix {
     Workspace(String),
     Machine(String),
@@ -14420,6 +14660,37 @@ fn machine_path_invalid(text: &str) -> axum::response::Response {
             vec![("field", json!("path"))],
         ),
     )
+}
+
+/// Whether a machine rest starts with two separators in any mix
+/// (`\\`, `\/`, `/\`, `//`): a Windows network share or device path
+/// (`\\server\share`, `\\?\…`, `\\.\…`) — upstream
+/// `EnvironmentPath.resolvePrefixed` `rejectWindowsShare` regex
+/// (`environment/path.ts`) as the server's file routes apply it
+/// (`handlers/machine.ts` `locate`).
+fn windows_share_rest(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    bytes.len() >= 2 && matches!(bytes[..2], [b'/', b'/'] | [b'/', b'\\'] | [b'\\', b'/'] | [b'\\', b'\\'])
+}
+
+/// Upstream `WindowsShareNotAllowed` → `InvalidRequestError{field:"path"}`
+/// (`machine-routes.test.ts` "refuses Windows network shares and device
+/// paths with 400 before asking the machine").
+fn machine_windows_share_invalid(text: &str, machine: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::BAD_REQUEST,
+        crate::types::err_body(
+            "InvalidRequestError",
+            &format!("Windows network shares and device paths are not read on machines: {text:?}. Write {machine}:C:\\… or {machine}:~/…"),
+            vec![("field", json!("path"))],
+        ),
+    )
+}
+
+/// Windows drive-absolute rest (`C:\…`, `C:/…`): upstream machine parse
+/// rootedness (`[A-Za-z]:[\\/]`); a bare drive (`C:sub`) stays refused.
+fn is_windows_drive_rest(rest: &str) -> bool {
+    rest.len() >= 3 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':' && matches!(rest.as_bytes()[2], b'/' | b'\\')
 }
 
 fn parse_machine_path(text: &str) -> Result<(MachinePrefix, String), axum::response::Response> {
@@ -14439,7 +14710,18 @@ fn parse_machine_path(text: &str) -> Result<(MachinePrefix, String), axum::respo
     } else {
         return Err(machine_path_invalid(text));
     };
-    if !(rest.starts_with('/') || rest.starts_with('~')) {
+    // Share/device rests are refused with upstream's specific 400
+    // before the machine is ever asked. (`//` stays on the generic
+    // parse refusal above, exactly as upstream
+    // `EnvironmentPath.parse` rejects it before `resolvePrefixed`
+    // runs.) Machine prefixes only: a workspace sandbox resolves
+    // rests by POSIX rules upstream, where the share check never
+    // fires.
+    if matches!(kind, MachinePrefix::Machine(_)) && windows_share_rest(rest) {
+        return Err(machine_windows_share_invalid(text, prefix));
+    }
+    let drive_ok = matches!(kind, MachinePrefix::Machine(_)) && is_windows_drive_rest(rest);
+    if !(rest.starts_with('/') || rest.starts_with('~') || drive_ok) {
         return Err(machine_path_invalid(text));
     }
     Ok((kind, rest.to_owned()))
@@ -14632,7 +14914,10 @@ fn machine_worker_path(name: &str, rest: &str) -> Option<String> {
     } else if let Some(joined) = rest.strip_prefix("~/") {
         let home = home.trim_end_matches('/');
         Some(format!("{home}/{joined}"))
-    } else if rest.starts_with('/') {
+    } else if let Some(joined) = rest.strip_prefix("~\\") {
+        let home = home.trim_end_matches(['/', '\\']);
+        Some(format!("{home}/{joined}"))
+    } else if rest.starts_with('/') || is_windows_drive_rest(rest) {
         Some(rest.to_owned())
     } else {
         None

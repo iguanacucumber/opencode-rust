@@ -3445,18 +3445,19 @@ fn browser_rpc_legacy_open_read_write_close_roundtrip() {
     assert_eq!(status, 400, "read after close body: {body}");
     assert_contains(&body, "Browser tunnel is closed or unknown.", "read after close message");
 
-    // Unknown method on the known id keeps rpc.unavailable
-    // (`attach` itself is implemented since r37, covered below).
+    // Unknown method on the known id is rpc.method_not_found
+    // (upstream dispatch id-miss precedes method-miss; fixed r47
+    // phase-0). `attach` itself is implemented since r37, below.
     let (status, body) = browser_rpc(
         server.port,
         "bogus.method",
         &format!("{{\"sessionID\":\"{session_id}\",\"connectionID\":\"{connection_id}\",\"version\":4}}"),
     );
     assert_eq!(status, 400, "unknown method body: {body}");
-    assert_contains(&body, "\"type\":\"rpc.unavailable\"", "unknown method unavailable type");
+    assert_contains(&body, "\"type\":\"rpc.method_not_found\"", "unknown method type");
     assert_contains(
         &body,
-        "\"message\":\"RPC is unavailable: experimental.browser\"",
+        "\"message\":\"Unknown RPC method: experimental.browser.bogus.method\"",
         "unknown method message",
     );
 }

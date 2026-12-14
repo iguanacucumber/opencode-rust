@@ -5687,6 +5687,100 @@ fn machine_routes_file_read_worker_disconnect_mid_call() {
     assert_contains(&body, "machine gpu is offline", "machine_routes file disconnect message");
 }
 
+/// Round47 residual from `docs/r47-waivers-final.md` §1.4.5:
+/// `machine-routes.test.ts` "refuses Windows network shares and
+/// device paths with 400 before asking the machine" (leg `:368`,
+/// first assert `:427`). A paired win32 machine is online; all nine
+/// upstream share/device paths × read/list answer 400
+/// `InvalidRequestError{field:"path"}` (the first with the
+/// WindowsShareNotAllowed message), and no `fs` frame ever reaches
+/// the worker. A drive-absolute rest on the same machine still
+/// reaches the worker verbatim (positive control).
+#[test]
+fn machine_routes_windows_share_refused_before_asking() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_j, home, secret, _b, _jj) = machine_routes_add(
+        &server,
+        "win",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [23u8; 32], "win", "file-winshare");
+    const WIN32_HELLO: &[u8] = br#"{"type":"hello","protocol":3,"os":"win32","arch":"x64","home":"C:\\Users\\worker","instance":"11111111-2222-4333-8444-555555555555","processes":[],"version":"0.2.0"}"#;
+    machine_routes_send_frames(&mut ws, &mut transport, WIN32_HELLO);
+    machine_routes_ping_echo(&mut ws, &mut transport, "file-winshare");
+
+    // Query-value encoding: keep the readable set verbatim, %XX the
+    // rest (backslashes and the `?` in `//?/…` must not reach the
+    // request line raw).
+    fn enc(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'-' | b'_') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    // The exact upstream path table (`machine-routes.test.ts`):
+    // network shares, mixed separators, and the `\\?\` / `\\.\`
+    // device forms of both UNC and drive paths.
+    let paths = [
+        r"win:\\attacker\share\a.png",
+        r"win:/\attacker\share\a.png",
+        r"win:\/attacker/share/a.png",
+        "win://attacker/share/a.png",
+        r"win:\\?\UNC\attacker\share\a.png",
+        r"win:\\?\C:\a.png",
+        r"win:\\.\C:\a.png",
+        "win://./C:/a.png",
+        "win://?/C:/a.png",
+    ];
+    let mut first_body = String::new();
+    for path in paths {
+        for action in ["read", "list"] {
+            let url = format!("/api/experimental/machine/file/{action}?path={}", enc(path));
+            let (status, body) = http_request_auth("GET", server.port, &url, None, Some(AUTH));
+            assert_eq!(status, 400, "machine_routes winshare {action} {path} body: {body}");
+            assert_contains(&body, "\"InvalidRequestError\"", "machine_routes winshare tag");
+            assert_contains(&body, "\"field\":\"path\"", "machine_routes winshare field");
+            if first_body.is_empty() {
+                first_body = body;
+            }
+        }
+    }
+    assert_contains(
+        &first_body,
+        "Windows network shares and device paths are not read",
+        "machine_routes winshare first message",
+    );
+    // Upstream `asked.filter(type === "fs")` is empty: the refusals
+    // above never produced a worker frame.
+    machine_routes_no_frame(&mut ws, "file-winshare: share paths never asked");
+
+    // Positive control: a drive-absolute rest reaches the same
+    // worker verbatim and its reply serves the HTTP read.
+    let pending = machine_routes_file_async(
+        server.port,
+        &format!("/api/experimental/machine/file/read?path={}", enc(r"win:C:\a.png")),
+    );
+    let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file winshare drive request", "read");
+    assert_contains(&request, r#""path":"C:\\a.png""#, "machine_routes winshare drive path verbatim");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &request,
+        ",\"ok\":true,\"result\":{\"info\":{\"type\":\"file\",\"size\":2,\"mtimeMs\":1700000000000},\"bytes\":\"aGk=\"}",
+    );
+    let (status, body) = pending.join().expect("machine_routes winshare drive thread");
+    assert_eq!(status, 200, "machine_routes winshare drive body: {body}");
+    assert_eq!(body, "hi", "machine_routes winshare drive serves worker bytes");
+}
+
 // ---------------------------------------------------------------------------
 // Round43 shell-over-worker legs (docs/r43-shell-trigger.md §3, option B):
 // `POST /api/shell` with a `machine:<name>:/abs` cwd spawns
