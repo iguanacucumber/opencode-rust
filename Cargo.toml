@@ -45,6 +45,13 @@ alacritty_terminal = { version = "=0.26.0", default-features = false }
 # scratch configuration (`/tmp/opencode/r42-iroh/iroh-min`), i.e. no
 # default metrics/portmapper/tls-ring-ml-kem extras.
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
+# Embedded JS engine for Promise-flavour plugin RPC (src/plugin_rpc.rs;
+# docs/r47-rpc-slice.md §6, docs/r47-js-engine.md §7). Exact pin =0.15.0
+# (QuickJS-NG 0.18.0 via cc at build time only; MSRV 1.87). `loader` enables
+# bare-specifier interception (Resolver/Loader traits, no extra crates) —
+# the one feature beyond the r47 scratch probe's default-features config,
+# required for ESM import bare-specifier mapping (§6.6 MUST 1).
+rquickjs = { version = "=0.15.0", features = ["loader"] }
 
 [dev-dependencies]
 # Black-box machine-link interop test (tests/official_experimental.rs

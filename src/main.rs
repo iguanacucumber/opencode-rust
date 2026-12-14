@@ -15,6 +15,7 @@ mod mcp_runtime;
 mod oauth_callback;
 mod options;
 mod pairing;
+mod plugin_rpc;
 mod providers;
 mod pty_ws;
 mod routes_misc;

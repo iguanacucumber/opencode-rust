@@ -9,9 +9,12 @@
 //! bare `/api/info` shape, the empty located `/api/mcp` and
 //! `/api/plugin` list shapes, the located `/api/mcp/resource` empty
 //! catalog, any-length experimental-MCP DELETE routing, the
-//! MCP-App not-offered-tool 403, and empty-registry
-//! `rpc.unavailable` for an unknown RPC id. Everything needing a real MCP
-//! registry, plugin RPC registry, a JS CodeMode runtime, auth beyond
+//! MCP-App not-offered-tool 403, empty-registry
+//! `rpc.unavailable` for an unknown RPC id, and the plugin-RPC
+//! handler-errors trio against a fixture server carrying a
+//! Promise-flavour broken plugin (`BROKEN_PLUGIN_JS` below).
+//! Everything needing a real MCP
+//! registry, a JS CodeMode runtime, auth beyond
 //! the password gate, or a service-status
 //! state machine is `#[ignore]`d with a
 //! pointer to the upstream test and to the notes doc; ignored
@@ -43,6 +46,65 @@ const HOST: &str = "127.0.0.1";
 /// (src/config.rs:1606-1618,2148), so this file is the config input the
 /// routes owner is expected to enforce.
 const PROVIDER_USE_DENY_ALL_CONFIG: &str = r#"{"policies":[{"action":"provider.use","resource":"*","effect":"deny"}]}"#;
+
+/// Promise-flavour transcription of the upstream Effect fixture
+/// (rpc-handler-errors.test.ts:12-26,41-50; §8.2 of
+/// docs/r47-rpc-slice.md): the `handler` method throws
+/// Error("private handler detail") and the `schema` method's
+/// Standard-Schema validate throws Error("private schema detail")
+/// during input parse. Served from a directory-form configured
+/// plugin (`./broken-plugin`, upstream drops configured files).
+/// Divergences: Promise flavour only (Effect plugins refused at
+/// load), and a Standard-Schema validate throw maps to the defect
+/// 500 here — upstream maps that subcase to a typed
+/// `rpc.invalid_input` (core/src/rpc.ts:204-211; §6.4 divergence).
+const BROKEN_PLUGIN_JS: &str = r#"export default {
+  id: "broken-rpc",
+  setup: async (ctx) => {
+    await ctx.rpc.register(
+      {
+        id: "broken",
+        methods: {
+          handler: { input: { type: "string" }, output: { type: "string" } },
+          schema: {
+            input: {
+              "~standard": {
+                version: 1,
+                vendor: "broken-test",
+                validate: () => {
+                  throw new Error("private schema detail");
+                },
+              },
+            },
+            output: { type: "string" },
+          },
+        },
+        events: {},
+      },
+      {
+        handler: async () => {
+          throw new Error("private handler detail");
+        },
+        schema: async (input) => input,
+      },
+    );
+  },
+};
+"#;
+
+/// Fixture server for the RPC trio: temp location dir carrying
+/// `broken-plugin/index.js` plus an `opencode.json` whose only entry
+/// is the directory-form plugin `./broken-plugin`. The bare
+/// `start_server()` (no fixture) keeps `broken` unknown and
+/// `rpc.unavailable` — see `rpc_unknown_id_error_shape`.
+fn start_server_with_broken_plugin() -> Server {
+    start_server_with_files_pw_v(
+        Some(r#"{"plugins":["./broken-plugin"]}"#),
+        None,
+        None,
+        &[("broken-plugin/index.js", BROKEN_PLUGIN_JS)],
+    )
+}
 
 /// Serializes tests in this binary: every server binds the same fixed
 /// `PORT`, so holding this lock for a server's whole lifetime keeps
@@ -109,12 +171,33 @@ fn start_server_with_config_pw(opencode_json: Option<&str>, password: Option<&st
 }
 
 fn start_server_with_config_pw_v(opencode_json: Option<&str>, password: Option<&str>, version: Option<&str>) -> Server {
+    start_server_with_files_pw_v(opencode_json, password, version, &[])
+}
+
+/// Fixture spawn also writing extra files (relative paths under the
+/// temp location directory, parent dirs created) before spawn — the
+/// pre-spawn form the plugin-RPC fixture needs (§8.1 of
+/// docs/r47-rpc-slice.md): files must exist when the server first
+/// reads config, not be patched in afterwards.
+fn start_server_with_files_pw_v(
+    opencode_json: Option<&str>,
+    password: Option<&str>,
+    version: Option<&str>,
+    files: &[(&str, &str)],
+) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory for official-mcp server");
     if let Some(content) = opencode_json {
         std::fs::write(directory.join("opencode.json"), content).expect("write fixture opencode.json");
+    }
+    for (relative, content) in files {
+        let path = directory.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create fixture parent directory");
+        }
+        std::fs::write(&path, content).expect("write fixture file");
     }
     let db_path = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}.db"));
 
@@ -1811,11 +1894,13 @@ fn codemode_opencode_scheme_self_router_with_credential() {
 
 /// Derived from upstream dispatch (core/src/rpc.ts:110-114): unknown
 /// rpcID -> RpcError 400 rpc.unavailable "RPC is unavailable: {rpcID}"
-/// (handlers/rpc.ts:14-21). Rust has no plugin RPC registry, so every
-/// id is unknown and the missing-entry check fires before the method
-/// check — this leg is honestly assertable today (`rpc_call`,
-/// routes_misc.rs). The known-id/unknown-method leg needs a registered
-/// id and stays ignored below (`rpc_unknown_id_or_method_error_shape`).
+/// (handlers/rpc.ts:14-21). This bare server registers no plugins, so
+/// every non-browser id is unknown and the missing-entry check fires
+/// before the method check (`rpc_call`, routes_misc.rs). The known
+/// (built-in browser) id's unknown-method leg is
+/// `rpc_known_id_unknown_method_error_shape` below; the plugin-id
+/// `broken/nope` leg is `rpc_unknown_id_or_method_error_shape`
+/// (fixture server).
 #[test]
 fn rpc_unknown_id_error_shape() {
     let server = start_server();
@@ -1839,25 +1924,62 @@ fn rpc_unknown_id_error_shape() {
     );
 }
 
-// ---- Ignored: upstream rpc-handler-errors.test.ts (+ unknown method) ----
-
-/// rpc-handler-errors.test.ts:28-76 (method="handler") — a plugin RPC
-/// handler that dies with Error("private handler detail") must return
-/// HTTP 500 exactly {_tag:"RpcInternalError", type:"rpc.internal",
-/// message:"RPC call failed"} and must not leak the defect text.
-/// Upstream registers Broken in-process first
-/// (`sdk.register(define(... ctx.rpc.register(Broken, handler dies)))`,
-/// rpc-handler-errors.test.ts:40-56); Rust has no plugin RPC
-/// registration surface, so `broken` is an unknown id and `rpc_call`
-/// (routes_misc.rs) correctly returns 400 rpc.unavailable for it —
-/// no generic upstream rule maps id `broken` or method `handler` to a
-/// defect (core rpc.ts catchDefect only wraps a registered handler).
-/// Real body below fails at its first assertion (probe vs existing
-/// binary: status 400, expected 500). Structural, not a stub fix.
+/// Known-id leg of the same dispatch (core/src/rpc.ts:111-114): the
+/// method is checked only after the id hits, so an unknown method on
+/// the one built-in registered id today (`experimental.browser`,
+/// `RPC_DEFINITIONS` in routes_misc.rs) is RpcError 400
+/// rpc.method_not_found "Unknown RPC method: {rpcID}.{method}"
+/// (handlers/rpc.ts:14-21) — NOT rpc.unavailable. Lookup also
+/// precedes the body parse (docs/r47-rpc-slice.md §2 step 4), so a
+/// malformed body cannot mask it. The plugin-id `broken/nope` leg is
+/// `rpc_unknown_id_or_method_error_shape` below (fixture server).
 #[test]
-#[ignore = "pending: no plugin RPC registry to register defect handler broken/handler (upstream rpc-handler-errors.test.ts:41-50 registers it in-process); rpc_call empty-registry 400 rpc.unavailable is correct for unregistered id; first failure: status 400 != 500; see docs/official-mcp-notes.md P1"]
-fn rpc_handler_defect_is_500_without_leaking_detail() {
+fn rpc_known_id_unknown_method_error_shape() {
     let server = start_server();
+    let (status, body) = http_post(server.port, "/api/rpc/experimental.browser/nope", r#"{"input":"hello"}"#);
+    assert_eq!(status, 400, "POST /api/rpc/experimental.browser/nope body: {body}");
+    assert_contains(&body, "\"_tag\":\"RpcError\"", "rpc unknown method tag");
+    assert_contains(&body, "\"type\":\"rpc.method_not_found\"", "rpc unknown method type");
+    assert_contains(
+        &body,
+        "\"message\":\"Unknown RPC method: experimental.browser.nope\"",
+        "rpc unknown method message",
+    );
+    assert_not_contains(&body, "\"type\":\"rpc.unavailable\"", "rpc unknown method is not unavailable");
+    // Generic-rule guard: any unknown method on the known id, dynamic message.
+    let (status, body) = http_post(server.port, "/api/rpc/experimental.browser/bogus.method", r#"{"input":"hello"}"#);
+    assert_eq!(status, 400, "POST /api/rpc/experimental.browser/bogus.method body: {body}");
+    assert_contains(&body, "\"type\":\"rpc.method_not_found\"", "rpc unknown method type (generic)");
+    assert_contains(
+        &body,
+        "\"message\":\"Unknown RPC method: experimental.browser.bogus.method\"",
+        "rpc unknown method message (generic)",
+    );
+    // Lookup precedes body parse: malformed JSON still reports the method.
+    let (status, body) = http_post(server.port, "/api/rpc/experimental.browser/nope", "not json");
+    assert_eq!(status, 400, "POST /api/rpc/experimental.browser/nope malformed body: {body}");
+    assert_contains(
+        &body,
+        "\"type\":\"rpc.method_not_found\"",
+        "rpc unknown method type (malformed body)",
+    );
+}
+
+// ---- Active: upstream rpc-handler-errors.test.ts (fixture plugin) ----
+
+/// rpc-handler-errors.test.ts:28-76 (method="handler") — against the
+/// fixture server (`start_server_with_broken_plugin`, a Promise
+/// transcription of the upstream in-process registration at
+/// rpc-handler-errors.test.ts:12-26,41-50): the plugin handler throws
+/// Error("private handler detail"), and the host must return HTTP 500
+/// exactly {_tag:"RpcInternalError", type:"rpc.internal",
+/// message:"RPC call failed"} without leaking the defect text
+/// (core/src/rpc.ts catchDefect; handlers/rpc.ts:14-28). On a bare
+/// server `broken` is unregistered and correctly 400
+/// rpc.unavailable (the active leg above).
+#[test]
+fn rpc_handler_defect_is_500_without_leaking_detail() {
+    let server = start_server_with_broken_plugin();
     let (status, body) = http_post(server.port, "/api/rpc/broken/handler", r#"{"input":"hello"}"#);
     assert_eq!(status, 500, "POST /api/rpc/broken/handler defect body: {body}");
     assert_contains(&body, "\"_tag\":\"RpcInternalError\"", "rpc defect tag");
@@ -1867,19 +1989,18 @@ fn rpc_handler_defect_is_500_without_leaking_detail() {
 }
 
 /// rpc-handler-errors.test.ts:28-76 (method="schema") — same 500 body
-/// when the Schema.String input filter itself throws
-/// Error("private schema detail"); the throw escapes parsing as a
-/// defect, so the generic internal error (not rpc.invalid_input)
-/// is returned and nothing leaks. Upstream `broken/schema` only
-/// defects because Broken was registered in-process with that
-/// throwing filter (:16-23,41-50); Rust has no registry and no
-/// input-schema evaluation, so `broken` is unknown -> 400
-/// rpc.unavailable (probe vs existing binary), and no generic rule
-/// maps method `schema` to a defect. Structural remainder.
+/// when the input-schema filter itself throws
+/// Error("private schema detail") during parse, before the handler
+/// runs: the throw escapes parsing as a defect, so the generic
+/// internal error (not rpc.invalid_input) is returned and nothing
+/// leaks. The fixture transcription puts the throwing filter in a
+/// Standard-Schema `validate`, whose throw the slice maps to defect
+/// (§6.4 divergence: upstream maps the Standard-Schema subcase to a
+/// typed rpc.invalid_input, core/src/rpc.ts:204-211; the wire outcome
+/// asserted here is the Effect-filter defect shape at :16-23).
 #[test]
-#[ignore = "pending: no plugin RPC registry/input-schema evaluation to register throwing broken/schema filter (upstream rpc-handler-errors.test.ts:16-23,41-50); first failure: status 400 != 500; see docs/official-mcp-notes.md P1"]
 fn rpc_schema_defect_is_500_without_leaking_detail() {
-    let server = start_server();
+    let server = start_server_with_broken_plugin();
     let (status, body) = http_post(server.port, "/api/rpc/broken/schema", r#"{"input":"hello"}"#);
     assert_eq!(status, 500, "POST /api/rpc/broken/schema defect body: {body}");
     assert_contains(&body, "\"_tag\":\"RpcInternalError\"", "rpc schema-defect tag");
@@ -1895,21 +2016,15 @@ fn rpc_schema_defect_is_500_without_leaking_detail() {
 /// "Unknown RPC method: {rpcID}.{name}" (core/src/rpc.ts:113-114).
 /// handlers/rpc.ts:14-21 maps both to RpcError (HTTP 400,
 /// protocol/src/errors.ts:21-29), unlike the 500 RpcInternalError
-/// defect shape above. Rust's rpc_call (routes_misc.rs) has no plugin
-/// RPC registry, so every id is unknown: round12 made the message
-/// dynamic "RPC is unavailable: {rpcID}" (rpcID, not method) — the
-/// unknown-id half below passes and is extracted as the active
-/// `rpc_unknown_id_error_shape` above. First failure is the second
-/// leg: "broken" is a known id only when a plugin registered it
-/// (upstream rpc-handler-errors.test.ts registers Broken with
-/// handler/schema methods, :12-26,41-50 — `nope` is not among them);
-/// with no registry the missing-entry check (core rpc.ts:112)
-/// correctly precedes the method check (:113-114), so Rust cannot
-/// honestly return rpc.method_not_found for broken/nope. Structural.
+/// defect shape above. Against the fixture server the plugin
+/// registers `broken` with handler/schema methods
+/// (rpc-handler-errors.test.ts:12-26,41-50 — `nope` is not among
+/// them), so leg 1 stays rpc.unavailable (also extracted as the
+/// active bare-server `rpc_unknown_id_error_shape` above) and leg 2
+/// is the genuine id-hit/method-miss rpc.method_not_found.
 #[test]
-#[ignore = "pending: unknown-id leg extracted active (rpc_unknown_id_error_shape) but no plugin RPC registry knows id broken, so no rpc.method_not_found differentiation; first failure: broken/nope type rpc.unavailable != rpc.method_not_found; derived core/rpc.ts:110-114 + handlers/rpc.ts:14-21; see docs/official-mcp-notes.md P1"]
 fn rpc_unknown_id_or_method_error_shape() {
-    let server = start_server();
+    let server = start_server_with_broken_plugin();
     let (status, body) = http_post(server.port, "/api/rpc/nope/method", r#"{"input":"hello"}"#);
     assert_eq!(status, 400, "POST /api/rpc/nope/method body: {body}");
     assert_contains(&body, "\"_tag\":\"RpcError\"", "rpc unknown id tag");
