@@ -13378,7 +13378,29 @@ struct MachineRecord {
     refusal: Option<Value>,
 }
 
+impl MachineRecord {
+    /// The proven worker key (base64url), if paired: accessor
+    /// only, no behavior change (round45 P2 `paired()` lookup).
+    #[must_use]
+    pub(crate) fn worker_key(&self) -> Option<&str> {
+        self.worker_key.as_deref()
+    }
+}
+
 static MACHINES: Mutex<Vec<MachineRecord>> = Mutex::new(Vec::new());
+
+/// The proven worker key for `machine` (round45 P2): outer `None`
+/// = no such machine record, `Some(None)` = known but never
+/// paired, `Some(Some(key))` = paired under `key` (base64url).
+/// Read by the peer orchestration's `paired()` lookup in
+/// `machine_driver`; no behavior change.
+#[must_use]
+pub(crate) fn machine_worker_key(name: &str) -> Option<Option<String>> {
+    lock_machines()
+        .iter()
+        .find(|m| m.name == name)
+        .map(|rec| rec.worker_key().map(ToOwned::to_owned))
+}
 
 fn lock_machines() -> MutexGuard<'static, Vec<MachineRecord>> {
     MACHINES.lock().unwrap_or_else(|e| e.into_inner())
@@ -13433,8 +13455,36 @@ fn machine_registered(name: &str) -> bool {
 /// any pending invite untouched.
 fn record_proven_worker_key(rec: &mut MachineRecord, key_b64: &str) {
     if rec.worker_key.as_deref() != Some(key_b64) {
+        // Re-pairing under a *different* key (round45 P2, upstream
+        // `join` :638-646): the old key's worker is another worker,
+        // so peer links involving this machine are taken out of
+        // the pair map and recorded ended for each survivor
+        // BEFORE any close is sent, and its forwards are
+        // forgotten. The best-effort closes run after this
+        // synchronous step (upstream `ensuring endLinks` :646):
+        // spawned when a runtime is current, else left queued in
+        // `endedLinks` for replay on the survivor's next
+        // hello-accept. Deviation: upstream also disconnects the
+        // old worker here (`machine.disconnect`, :640); Rust's
+        // claim path supersedes the socket when the *new* worker
+        // says hello, and this recording seam adds no disconnect.
+        let replaced = rec.worker_key.is_some();
         rec.invite_secret.clear();
         rec.worker_key = Some(key_b64.to_owned());
+        if replaced {
+            let ending = crate::machine_driver::take_peer_links_for_machine(&rec.name);
+            crate::machine_driver::forget_peer_forwards_for_machine(&rec.name);
+            for (survivor, link) in &ending {
+                crate::machine_driver::record_ended_link(survivor, link);
+            }
+            if !ending.is_empty()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    crate::machine_driver::end_peer_links(&ending).await;
+                });
+            }
+        }
     }
 }
 
@@ -13655,6 +13705,72 @@ mod machine_route_tests {
         // Websocket statuses never gain a route.
         let ws = json!({"type": "online", "os": "linux", "arch": "x64", "connection": {"type": "websocket"}});
         assert_eq!(machine_route_overlay(&ws, Some(("direct", 1))), ws);
+    }
+
+    // ---- round45 P2: ended-links recording on remove / re-pair ----
+
+    #[test]
+    fn replaced_worker_key_records_survivor_ended_link_and_forgets_pair() {
+        seed_record("rm-p2-old");
+        seed_record("rm-p2-survivor");
+        machine_link_accepted(1, "rm-p2-old", &hello(), [1u8; 32], "websocket", None);
+        machine_link_accepted(2, "rm-p2-survivor", &hello(), [2u8; 32], "websocket", None);
+        assert_eq!(
+            machine_worker_key("rm-p2-old"),
+            Some(Some(base64url(&[1u8; 32]))),
+            "accessor reads the proven key"
+        );
+        assert_eq!(machine_worker_key("rm-p2-unknown"), None, "accessor outer None for unknown names");
+        crate::machine_driver::seed_peer_link_for_test("rm-p2-old", "rm-p2-survivor", "link-rm-p2-1");
+        crate::machine_driver::seed_peer_forward_for_test("fwd-rm-p2-1", "rm-p2-old", "rm-p2-survivor", "tok");
+        // Re-pair under a new key (upstream join :638-646): the
+        // survivor's link is recorded ended BEFORE any close, the
+        // pair entry is taken, the forward is forgotten. This
+        // synchronous context has no runtime, so the best-effort
+        // closes stay queued for reconnect replay.
+        machine_link_accepted(3, "rm-p2-old", &hello(), [3u8; 32], "websocket", None);
+        assert_eq!(
+            crate::machine_driver::ended_links("rm-p2-survivor"),
+            vec!["link-rm-p2-1".to_owned()]
+        );
+        assert_eq!(crate::machine_driver::peer_pair_link("rm-p2-old", "rm-p2-survivor"), None);
+        assert_eq!(machine_worker_key("rm-p2-old"), Some(Some(base64url(&[3u8; 32]))), "new key stored");
+        // Same-key re-pair (the same worker again) leaves a fresh
+        // link and the queued record untouched (:638 early return).
+        crate::machine_driver::seed_peer_link_for_test("rm-p2-old", "rm-p2-survivor", "link-rm-p2-2");
+        machine_link_accepted(4, "rm-p2-old", &hello(), [3u8; 32], "websocket", None);
+        assert_eq!(
+            crate::machine_driver::peer_pair_link("rm-p2-old", "rm-p2-survivor").as_deref(),
+            Some("link-rm-p2-2")
+        );
+        assert_eq!(
+            crate::machine_driver::ended_links("rm-p2-survivor"),
+            vec!["link-rm-p2-1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn machine_removed_records_survivor_ended_links_before_close() {
+        seed_record("rm-p2-gone");
+        seed_record("rm-p2-stays");
+        machine_link_accepted(11, "rm-p2-gone", &hello(), [4u8; 32], "websocket", None);
+        machine_link_accepted(12, "rm-p2-stays", &hello(), [5u8; 32], "websocket", None);
+        crate::machine_driver::seed_peer_link_for_test("rm-p2-gone", "rm-p2-stays", "link-rm-p2-gone");
+        crate::machine_driver::record_ended_link("rm-p2-gone", "stale-ended");
+        // The handler's record step (machines.ts:514-515): take +
+        // record for the survivor, forget the removed machine's
+        // own ended queue; closes run afterwards in the handler.
+        let ending = machine_removed_record_ended_links("rm-p2-gone");
+        assert_eq!(ending, vec![("rm-p2-stays".to_owned(), "link-rm-p2-gone".to_owned())]);
+        assert_eq!(
+            crate::machine_driver::ended_links("rm-p2-stays"),
+            vec!["link-rm-p2-gone".to_owned()]
+        );
+        assert_eq!(crate::machine_driver::peer_pair_link("rm-p2-gone", "rm-p2-stays"), None);
+        assert!(
+            crate::machine_driver::ended_links("rm-p2-gone").is_empty(),
+            "removed machine's own ended queue is dropped (:510)"
+        );
     }
 }
 
@@ -14026,6 +14142,26 @@ async fn machine_name_get_no_route() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
+/// Record-before-close step of machine removal (round45 P2,
+/// upstream `Machines.remove` `:514-522`): take this machine's
+/// peer links out of the pair map, record each survivor's link
+/// ended (queued for replay if the survivor is away), forget
+/// forwards involving the machine and the machine's own ended
+/// queue (`endedLinks.delete(machine)`, `:510`). The handler
+/// then deletes the record, closes the removed machine's socket,
+/// and runs the best-effort survivor closes (`endLinks`,
+/// upstream `ensuring` `:522`) — recording strictly precedes
+/// every close/unlink frame.
+pub(crate) fn machine_removed_record_ended_links(name: &str) -> Vec<(String, String)> {
+    let ending = crate::machine_driver::take_peer_links_for_machine(name);
+    for (survivor, link) in &ending {
+        crate::machine_driver::record_ended_link(survivor, link);
+    }
+    crate::machine_driver::forget_peer_forwards_for_machine(name);
+    crate::machine_driver::forget_ended_links_for_machine(name);
+    ending
+}
+
 async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<String>, headers: HeaderMap) -> impl IntoResponse {
     if let Some(resp) = machines_auth_gate(&s, &headers) {
         return resp;
@@ -14033,6 +14169,10 @@ async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<Strin
     if let Some(resp) = machines_gate(&s) {
         return resp;
     }
+    // Record ended links for survivors BEFORE closing/unlinking
+    // anything (upstream :514-515 records inside the lock; the
+    // closes run after, `ensuring endLinks` :522).
+    let ending = machine_removed_record_ended_links(&name);
     let existed = {
         let mut guard = lock_machines();
         let before = guard.len();
@@ -14041,8 +14181,12 @@ async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<Strin
     };
     if existed {
         // Removal ends the machine and its live link at once
-        // (upstream `Machines.remove`): bare 1008 close.
-        crate::tunnel_ws::close_live_machine_socket(&name);
+        // (upstream `Machines.remove`): bare 1008 close. The
+        // survivor's peer close is best-effort and bounded
+        // (`PEER_CLOSE_WAIT`); answers forget the ended link,
+        // silence leaves it queued for reconnect replay.
+        let _ = crate::tunnel_ws::close_live_machine_socket(&name);
+        crate::machine_driver::end_peer_links(&ending).await;
         StatusCode::NO_CONTENT.into_response()
     } else {
         machine_not_found(&name)
@@ -14949,6 +15093,391 @@ async fn machine_file_write(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Round45 generic spawn HTTP bridge (r45 machine-link probe item 1):
+// `POST /api/experimental/machine/spawn` + output/stdin/delete polling
+// legs. Rust-only bridge surface — upstream has NO such HTTP route
+// (upstream spawning is the in-process `ChildProcessSpawner` over
+// `driver.ts`; the only HTTP machine surface is
+// ticket/read/list/update), so this mirrors the r44 `file/write`
+// precedent exactly: Basic auth like the file handlers' fallback
+// branch (NO ticket exemption — the shim calls with Basic), the
+// machines-flag gate, `{data: …}` envelopes, and the §1.5-style
+// error bodies. It exists because the /api/shell route maps
+// argv→`sh -c` string, which loses argv fidelity over the link
+// (probe T1 `:390`); these legs hand the argv array to
+// `MachineDriver::spawn` untouched.
+//
+// `SpawnError` → HTTP mapping (spawn leg):
+//   NotSent        → 503 `ServiceUnavailableError{service:name}`
+//                    "machine {name} is offline" (never sent)
+//   Unknown        → 503 `ServiceUnavailableError{service:name}`
+//                    (link lost mid-start; may have started)
+//   ProcessLost(_) → 503 `ServiceUnavailableError{service:name}`
+//   Failed(msg)    → 409 `ConflictError{resource:name}` with the
+//                    worker's message, or 403 `ForbiddenError` when
+//                    it matches the permission regex the file legs
+//                    use (`machine_worker_error`)
+//   Unsupported(m) → 400 `InvalidRequestError` (incl. the
+//                    `output-file` capability gate inside the driver)
+//
+// `StdinError` → HTTP mapping (stdin leg):
+//   NotSent/Unknown → 503 `ServiceUnavailableError{service:name}`
+//   Failed(msg)     → 409 `ConflictError{resource:id}`
+//   Unsupported(m)  → 400 `InvalidRequestError`
+//
+// `ViewError` → HTTP mapping (output leg):
+//   ViewConflict(m) → 409 `ConflictError{resource:id}`
+//   Unsupported(m)  → 400 `InvalidRequestError` (outputFile runs)
+//   ProcessLost(e)  → the `SpawnError` mapping above
+// ---------------------------------------------------------------------------
+
+/// Handles spawned through the HTTP bridge, keyed by driver process
+/// id. Retained past exit (unlike the driver's own table, which
+/// drops a process when its exit settles) so output polling can
+/// still report buffered bytes + the settled exit afterwards; the
+/// value carries the owning machine so a `?machine=` mismatch reads
+/// as not-found. Mirrors `SHELL_MACHINE_HANDLES`.
+static MACHINE_SPAWN_HANDLES: std::sync::LazyLock<Mutex<HashMap<String, (String, crate::machine_driver::ProcessHandle)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_machine_spawn_handles() -> MutexGuard<'static, HashMap<String, (String, crate::machine_driver::ProcessHandle)>> {
+    MACHINE_SPAWN_HANDLES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Basic gate for the spawn bridge: the file handlers' fallback
+/// branch verbatim (password set → `Basic opencode:<password>` or
+/// 401 `UnauthorizedError` "Authentication required"; no ticket
+/// exemption, no pairing-token path).
+fn machine_spawn_basic_gate(headers: &HeaderMap) -> Option<axum::response::Response> {
+    let password = server_password()?;
+    if basic_auth_matches(headers, &password) {
+        return None;
+    }
+    Some(err_status(
+        StatusCode::UNAUTHORIZED,
+        crate::types::err_body("UnauthorizedError", "Authentication required", Vec::new()),
+    ))
+}
+
+fn machine_spawn_offline(name: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::types::err_body(
+            "ServiceUnavailableError",
+            &format!("machine {name} is offline"),
+            vec![("service", json!(name))],
+        ),
+    )
+}
+
+fn machine_spawn_not_found(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "NotFoundError",
+            &format!("Machine process not found: {id}"),
+            vec![("resource", json!(id))],
+        ),
+    )
+}
+
+/// §1.5-style mapping of a driver [`crate::machine_driver::SpawnError`]
+/// (table in the section comment above).
+fn machine_spawn_error(name: &str, error: crate::machine_driver::SpawnError) -> axum::response::Response {
+    use crate::machine_driver::SpawnError;
+    let message = error.to_string();
+    match error {
+        SpawnError::NotSent => machine_spawn_offline(name),
+        SpawnError::Unknown | SpawnError::ProcessLost(_) => err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body("ServiceUnavailableError", &message, vec![("service", json!(name))]),
+        ),
+        SpawnError::Failed(message) => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("eacces")
+                || lower.contains("eperm")
+                || lower.contains("permission denied")
+                || lower.contains("access is denied")
+            {
+                err_status(
+                    StatusCode::FORBIDDEN,
+                    crate::types::err_body("ForbiddenError", &message, Vec::new()),
+                )
+            } else {
+                err_status(
+                    StatusCode::CONFLICT,
+                    crate::types::err_body("ConflictError", &message, vec![("resource", json!(name))]),
+                )
+            }
+        }
+        SpawnError::Unsupported(message) => bad_request(&message),
+    }
+}
+
+/// Mapping of a driver [`crate::machine_driver::StdinError`] (table
+/// in the section comment above).
+fn machine_spawn_stdin_error(name: &str, id: &str, error: crate::machine_driver::StdinError) -> axum::response::Response {
+    use crate::machine_driver::StdinError;
+    let message = error.to_string();
+    match error {
+        StdinError::NotSent => machine_spawn_offline(name),
+        StdinError::Unknown => err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body("ServiceUnavailableError", &message, vec![("service", json!(name))]),
+        ),
+        StdinError::Failed(message) => err_status(
+            StatusCode::CONFLICT,
+            crate::types::err_body("ConflictError", &message, vec![("resource", json!(id))]),
+        ),
+        StdinError::Unsupported(message) => bad_request(&message),
+    }
+}
+
+/// Shared gate chain for the id-addressed spawn legs: Basic auth,
+/// machines flag, explicit `?machine=` (400 when missing, 404
+/// `MachineNotFoundError` when unregistered), then the process
+/// handle — the bridge registry first (retains exited processes),
+/// then the live driver's table ([`crate::machine_driver::MachineDriver::process`],
+/// adopted into the registry so its exit stays pollable). Unknown
+/// id (or a machine mismatch) is the 404 spawn-not-found body.
+fn machine_spawn_lookup(
+    s: &crate::AppState,
+    headers: &HeaderMap,
+    q: &HashMap<String, String>,
+    id: &str,
+) -> Result<(String, crate::machine_driver::ProcessHandle), axum::response::Response> {
+    if let Some(resp) = machine_spawn_basic_gate(headers) {
+        return Err(resp);
+    }
+    if let Some(resp) = machines_gate(s) {
+        return Err(resp);
+    }
+    let Some(name) = q.get("machine") else {
+        return Err(bad_request("machine is required and must be a string"));
+    };
+    if !machine_registered(name) {
+        return Err(machine_not_found(name));
+    }
+    if let Some((owner, handle)) = lock_machine_spawn_handles().get(id) {
+        if owner == name {
+            return Ok((name.clone(), handle.clone()));
+        }
+        return Err(machine_spawn_not_found(id));
+    }
+    if let Some(driver) = crate::machine_driver::live_driver(name)
+        && let Some(handle) = driver.process(id)
+    {
+        lock_machine_spawn_handles().insert(id.to_owned(), (name.clone(), handle.clone()));
+        return Ok((name.clone(), handle));
+    }
+    Err(machine_spawn_not_found(id))
+}
+
+/// `POST /api/experimental/machine/spawn` — generic argv-preserving
+/// spawn (see the section comment). Body:
+/// `{machine, argv[], cwd, env?{str:str}, stdin?:bool, outputFile?:string}`;
+/// the machine is named in the body only (no query variant). Unknown
+/// fields are ignored (bridge forward-compat). Awaits the driver's
+/// `started` (grace semantics in `MachineDriver::spawn`) and answers
+/// `200 {"data":{"id":…,"pid":…}}`.
+async fn machine_spawn_create(State(s): State<crate::AppState>, headers: HeaderMap, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) = machine_spawn_basic_gate(&headers) {
+        return resp;
+    }
+    if let Some(resp) = machines_gate(&s) {
+        return resp;
+    }
+    let parsed = match serde_json::from_slice::<Value>(&body) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => return bad_request("request body must be a JSON object"),
+    };
+    let obj = parsed.as_object().unwrap();
+    let Some(name) = obj.get("machine").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return bad_request("machine is required and must be a string");
+    };
+    let Some(argv_values) = obj.get("argv").and_then(Value::as_array) else {
+        return bad_request("argv is required and must be a non-empty array of strings");
+    };
+    if argv_values.is_empty() {
+        return bad_request("argv is required and must be a non-empty array of strings");
+    }
+    let mut argv: Vec<String> = Vec::with_capacity(argv_values.len());
+    for value in argv_values {
+        let Some(arg) = value.as_str() else {
+            return bad_request("argv is required and must be a non-empty array of strings");
+        };
+        argv.push(arg.to_owned());
+    }
+    let Some(cwd) = obj.get("cwd").and_then(Value::as_str) else {
+        return bad_request("cwd is required and must be a string");
+    };
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    match obj.get("env") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(fields)) => {
+            for (key, value) in fields {
+                let Some(text) = value.as_str() else {
+                    return bad_request("env must be an object of string values");
+                };
+                env.insert(key.clone(), text.to_owned());
+            }
+        }
+        Some(_) => return bad_request("env must be an object of string values"),
+    }
+    let stdin = match obj.get("stdin") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return bad_request("stdin must be a boolean"),
+    };
+    let output_file = match obj.get("outputFile") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return bad_request("outputFile must be a string"),
+    };
+    if !machine_registered(name) {
+        return machine_not_found(name);
+    }
+    let Some(driver) = crate::machine_driver::live_driver(name).map(|d| (name.to_owned(), d)) else {
+        return machine_spawn_offline(name);
+    };
+    let (name, driver) = driver;
+    let spec = crate::machine_wire::SpawnSpec {
+        argv,
+        cwd: cwd.to_owned(),
+        env,
+        stdin,
+        output_file,
+    };
+    let handle = match driver.spawn(spec).await {
+        Ok(handle) => handle,
+        Err(error) => return machine_spawn_error(&name, error),
+    };
+    let pid = match handle.pid().await {
+        Ok(pid) => pid,
+        Err(error) => return machine_spawn_error(&name, error),
+    };
+    let id = handle.id().to_owned();
+    lock_machine_spawn_handles().insert(id.clone(), (name, handle));
+    Json(json!({"data": {"id": id, "pid": pid}})).into_response()
+}
+
+/// `GET /api/experimental/machine/spawn/{id}/output?machine=<name>&stream=all|stdout|stderr`
+/// — whole-buffer snapshot so far (the bridge is poll-based; there
+/// is no cursor: buffered bytes stay readable after exit). The
+/// driver's view-choice lock applies per process: the first read
+/// locks `all` vs separate halves, and a conflicting later read is
+/// a 409 (the shim polls `all` only). `delivered` is the merged
+/// byte offset regardless of view. `exit` appears only once settled:
+/// `{"code":N}` or `{"signal":"…"}`.
+async fn machine_spawn_output(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    use crate::machine_driver::{ExitOutcome, OutputView, ViewError};
+    let (name, handle) = match machine_spawn_lookup(&s, &headers, &q, &id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let view = match q.get("stream").map(String::as_str) {
+        None | Some("all") => OutputView::All,
+        Some("stdout") => OutputView::Stdout,
+        Some("stderr") => OutputView::Stderr,
+        Some(_) => return bad_request("stream must be one of: all, stdout, stderr"),
+    };
+    let bytes = match handle.output_so_far(view) {
+        Ok(bytes) => bytes,
+        Err(ViewError::ViewConflict(message)) => {
+            return err_status(
+                StatusCode::CONFLICT,
+                crate::types::err_body("ConflictError", &message, vec![("resource", json!(id))]),
+            );
+        }
+        Err(ViewError::Unsupported(message)) => return bad_request(&message),
+        Err(ViewError::ProcessLost(error)) => return machine_spawn_error(&name, error),
+    };
+    let mut data = json!({
+        "bytes": base64_encode(&bytes),
+        "delivered": handle.delivered(),
+        "running": handle.is_running(),
+    });
+    if let Some(Ok(info)) = handle.exit_info() {
+        let exit = match &info.outcome {
+            ExitOutcome::Exited(code) => json!({"code": code}),
+            ExitOutcome::Killed(signal) => json!({"signal": signal}),
+        };
+        if let Some(map) = data.as_object_mut() {
+            map.insert("exit".to_string(), exit);
+            map.insert("running".to_string(), json!(false));
+        }
+    }
+    Json(json!({"data": data})).into_response()
+}
+
+/// `POST /api/experimental/machine/spawn/{id}/stdin?machine=<name>` —
+/// body `{bytes:<base64>}` writes stdin (chunked by the driver) or
+/// `{eof:true}` closes it (`data:null` frame); `eof:true` wins when
+/// both are present. Success is `200 {"data":null}`.
+async fn machine_spawn_stdin(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let (name, handle) = match machine_spawn_lookup(&s, &headers, &q, &id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let parsed = match serde_json::from_slice::<Value>(&body) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => return bad_request("request body must be a JSON object"),
+    };
+    let obj = parsed.as_object().unwrap();
+    let eof = match obj.get("eof") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return bad_request("eof must be a boolean"),
+    };
+    if eof {
+        return match handle.write_eof().await {
+            Ok(()) => Json(json!({"data": null})).into_response(),
+            Err(error) => machine_spawn_stdin_error(&name, &id, error),
+        };
+    }
+    let bytes = match obj.get("bytes") {
+        Some(Value::String(text)) => match machine_write_bytes_decode(text) {
+            Some(bytes) => bytes,
+            None => return bad_request("bytes must be a base64 string"),
+        },
+        _ => return bad_request("bytes is required and must be a base64 string"),
+    };
+    match handle.write_stdin(&bytes).await {
+        Ok(()) => Json(json!({"data": null})).into_response(),
+        Err(error) => machine_spawn_stdin_error(&name, &id, error),
+    }
+}
+
+/// `DELETE /api/experimental/machine/spawn/{id}?machine=<name>` —
+/// SIGTERM through the driver handle; `200 {"data":null}` (the kill
+/// is recorded and re-sent on reconnect by the driver, never
+/// awaited here).
+async fn machine_spawn_delete(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let (_name, handle) = match machine_spawn_lookup(&s, &headers, &q, &id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    handle.kill(crate::machine_wire::Signal::Sigterm);
+    Json(json!({"data": null})).into_response()
 }
 
 static PUSH_DEVICES: Mutex<Vec<Value>> = Mutex::new(Vec::new());
@@ -16676,6 +17205,10 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/machine/file/read", get(machine_file_read))
         .route("/api/experimental/machine/file/list", get(machine_file_list))
         .route("/api/experimental/machine/file/write", post(machine_file_write))
+        .route("/api/experimental/machine/spawn", post(machine_spawn_create))
+        .route("/api/experimental/machine/spawn/{id}", delete(machine_spawn_delete))
+        .route("/api/experimental/machine/spawn/{id}/output", get(machine_spawn_output))
+        .route("/api/experimental/machine/spawn/{id}/stdin", post(machine_spawn_stdin))
         .route(
             "/api/experimental/machine/link",
             get(machine_link_upgrade).post(machine_link_upgrade).head(machine_link_upgrade),

@@ -6129,3 +6129,344 @@ fn machine_routes_file_write_offline_and_unknown_legs() {
     assert_eq!(status, 401, "machine file write offline unauthenticated body: {body}");
     assert_contains(&body, "\"UnauthorizedError\"", "machine file write offline unauthenticated tag");
 }
+
+// ---------------------------------------------------------------------------
+// Round45 generic spawn bridge legs: `POST
+// /api/experimental/machine/spawn` (+ output/stdin/delete) — the
+// Rust-only HTTP surface that preserves argv over the link (upstream
+// has no such HTTP route; the /api/shell route's `sh -c` mapping is
+// what T1 died on). The snow fake worker captures `start` frames and
+// answers `started`/`stdin`/`exit` like a real worker; polling legs
+// go through the HTTP output endpoint.
+// ---------------------------------------------------------------------------
+
+/// Fire a machine spawn POST on a background thread (the test thread
+/// then plays the worker: receive the `start` frame, reply, join).
+fn machine_spawn_async(port: u16, body: &str) -> std::thread::JoinHandle<(u16, String)> {
+    let body = body.to_owned();
+    std::thread::spawn(move || http_request_auth("POST", port, "/api/experimental/machine/spawn", Some(&body), Some(AUTH)))
+}
+
+/// Fire a machine stdin POST on a background thread (the test thread
+/// then plays the worker: receive the `stdin` frame, reply, join).
+fn machine_spawn_stdin_async(port: u16, id: &str, machine: &str, body: &str) -> std::thread::JoinHandle<(u16, String)> {
+    let path = format!("/api/experimental/machine/spawn/{id}/stdin?machine={machine}");
+    let body = body.to_owned();
+    std::thread::spawn(move || http_request_auth("POST", port, &path, Some(&body), Some(AUTH)))
+}
+
+/// Receive one home→worker frame and return its raw JSON text.
+fn machine_spawn_recv_frame(ws: &mut MachineLinkBbWs, transport: &mut snow::TransportState, label: &str) -> String {
+    let frame = machine_routes_recv_frames(ws, transport, label);
+    String::from_utf8_lossy(&frame).into_owned()
+}
+
+/// Poll the spawn output endpoint until the body contains `needle`.
+fn machine_spawn_poll_output(port: u16, id: &str, machine: &str, stream: &str, needle: &str) -> String {
+    let path = format!("/api/experimental/machine/spawn/{id}/output?machine={machine}&stream={stream}");
+    let mut body = String::new();
+    for _ in 0..50 {
+        let (status, b) = http_request_auth("GET", port, &path, None, Some(AUTH));
+        assert_eq!(status, 200, "machine spawn output poll {path} body: {b}");
+        body = b;
+        if body.contains(needle) {
+            return body;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("machine spawn output poll: {path} never contained {needle:?}: {body}");
+}
+
+/// Happy path: argv/cwd/env/stdin reach the worker EXACTLY (no
+/// `sh -c`), `started` answers `{id,pid}`, merged output polls back
+/// interleaved by offset, stdin bytes + EOF round-trip, a code exit
+/// reports `exit{code}` with the bytes still readable, and a worker
+/// start refusal maps to 409.
+#[test]
+fn machine_spawn_via_worker_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_j, home, secret, _b, _jj) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [45u8; 32], "gpu", "spawn");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "spawn");
+
+    // --- spawn: argv fidelity (the T1 leg) ---
+    let pending = machine_spawn_async(
+        server.port,
+        "{\"machine\":\"gpu\",\"argv\":[\"/bin/echo\",\"over the link\"],\"cwd\":\"/work\",\"env\":{\"BRIDGE\":\"1\"},\"stdin\":true}",
+    );
+    let start = machine_spawn_recv_frame(&mut ws, &mut transport, "spawn start frame");
+    assert_contains(&start, "\"type\":\"start\"", "machine spawn start type");
+    assert_contains(
+        &start,
+        "\"argv\":[\"/bin/echo\",\"over the link\"]",
+        "machine spawn start argv exact (no sh -c)",
+    );
+    assert_contains(&start, "\"cwd\":\"/work\"", "machine spawn start cwd");
+    assert_contains(&start, "\"env\":{\"BRIDGE\":\"1\"}", "machine spawn start env");
+    assert_contains(&start, "\"stdin\":true", "machine spawn start stdin flag");
+    assert!(!start.contains("outputFile"), "machine spawn start has no outputFile: {start}");
+    let proc_id = json_string_after(&start, "\"id\":\"");
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"started\",\"id\":\"{proc_id}\",\"pid\":4242}}").as_bytes(),
+    );
+    let (status, body) = pending.join().expect("machine spawn create thread");
+    assert_eq!(status, 200, "machine spawn create body: {body}");
+    assert_contains(&body, &format!("\"id\":\"{proc_id}\""), "machine spawn create id");
+    assert_contains(&body, "\"pid\":4242", "machine spawn create pid");
+
+    // --- output: interleaved stdout/stderr chunks by merged offset ---
+    for (offset, stream, data) in [
+        (0u64, "stdout", b"over ".as_slice()),
+        (5, "stderr", b"warn ".as_slice()),
+        (10, "stdout", b"the link\n".as_slice()),
+    ] {
+        let frame = format!(
+            "{{\"type\":\"output\",\"id\":\"{proc_id}\",\"offset\":{offset},\"stream\":\"{stream}\",\"data\":\"{}\"}}",
+            base64_encode(data)
+        );
+        machine_routes_send_frames(&mut ws, &mut transport, frame.as_bytes());
+    }
+    let expected_b64 = base64_encode(b"over warn the link\n");
+    let body = machine_spawn_poll_output(server.port, &proc_id, "gpu", "all", &expected_b64);
+    assert_contains(&body, &format!("\"bytes\":\"{expected_b64}\""), "machine spawn output merged bytes");
+    assert_contains(&body, "\"delivered\":19", "machine spawn output delivered");
+    assert_contains(&body, "\"running\":true", "machine spawn output running");
+    assert!(!body.contains("\"exit\""), "machine spawn output has no exit while running: {body}");
+
+    // --- stdin bytes round-trip ---
+    let stdin_b64 = base64_encode(b"hello stdin");
+    let pending = machine_spawn_stdin_async(server.port, &proc_id, "gpu", &format!("{{\"bytes\":\"{stdin_b64}\"}}"));
+    let frame = machine_spawn_recv_frame(&mut ws, &mut transport, "spawn stdin frame");
+    assert_contains(&frame, "\"type\":\"stdin\"", "machine spawn stdin frame type");
+    assert_contains(&frame, &format!("\"id\":\"{proc_id}\""), "machine spawn stdin frame id");
+    assert_contains(&frame, &format!("\"data\":\"{stdin_b64}\""), "machine spawn stdin frame data");
+    let req = json_i64_after(&frame, "\"req\":");
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"stdin\",\"id\":\"{proc_id}\",\"req\":{req},\"ok\":true}}").as_bytes(),
+    );
+    let (status, body) = pending.join().expect("machine spawn stdin thread");
+    assert_eq!(status, 200, "machine spawn stdin body: {body}");
+    assert_contains(&body, "\"data\":null", "machine spawn stdin success shape");
+
+    // --- stdin EOF round-trip (data:null frame) ---
+    let pending = machine_spawn_stdin_async(server.port, &proc_id, "gpu", "{\"eof\":true}");
+    let frame = machine_spawn_recv_frame(&mut ws, &mut transport, "spawn stdin eof frame");
+    assert_contains(&frame, "\"type\":\"stdin\"", "machine spawn stdin eof frame type");
+    assert_contains(&frame, "\"data\":null", "machine spawn stdin eof data null");
+    let req = json_i64_after(&frame, "\"req\":");
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"stdin\",\"id\":\"{proc_id}\",\"req\":{req},\"ok\":true}}").as_bytes(),
+    );
+    let (status, body) = pending.join().expect("machine spawn stdin eof thread");
+    assert_eq!(status, 200, "machine spawn stdin eof body: {body}");
+    assert_contains(&body, "\"data\":null", "machine spawn stdin eof success shape");
+
+    // --- exit code 3: running false, exit{code}, bytes retained ---
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"exit\",\"id\":\"{proc_id}\",\"bytes\":19,\"code\":3}}").as_bytes(),
+    );
+    let release = machine_spawn_recv_frame(&mut ws, &mut transport, "spawn exit release frame");
+    assert_contains(&release, "\"type\":\"release\"", "machine spawn exit release type");
+    let body = machine_spawn_poll_output(server.port, &proc_id, "gpu", "all", "\"exit\":{\"code\":3}");
+    assert_contains(&body, "\"running\":false", "machine spawn exited running false");
+    assert_contains(
+        &body,
+        &format!("\"bytes\":\"{expected_b64}\""),
+        "machine spawn exited bytes retained",
+    );
+
+    // --- worker start refusal -> 409 ConflictError{resource:name} ---
+    let pending = machine_spawn_async(server.port, "{\"machine\":\"gpu\",\"argv\":[\"/nope\"],\"cwd\":\"/work\"}");
+    let frame = machine_spawn_recv_frame(&mut ws, &mut transport, "spawn refused start frame");
+    let refused_id = json_string_after(&frame, "\"id\":\"");
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"failed\",\"id\":\"{refused_id}\",\"request\":\"start\",\"message\":\"no such binary\"}}").as_bytes(),
+    );
+    let (status, body) = pending.join().expect("machine spawn refused thread");
+    assert_eq!(status, 409, "machine spawn refused body: {body}");
+    assert_contains(&body, "\"ConflictError\"", "machine spawn refused tag");
+    assert_contains(&body, "no such binary", "machine spawn refused message");
+    assert_contains(&body, "\"resource\":\"gpu\"", "machine spawn refused resource");
+}
+
+/// Separate-view + kill legs on a fresh spawn (the first output read
+/// locks the view): `stream=stdout` returns only stdout bytes, a
+/// later `stream=all` is the 409 view-conflict pin, DELETE sends the
+/// SIGTERM kill frame, and a signal exit reports `exit{signal}`.
+#[test]
+fn machine_spawn_stdout_view_and_kill_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (_j, home, secret, _b, _jj) = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let (mut ws, mut transport) = machine_routes_handshake(server.port, &home, secret, [46u8; 32], "gpu", "spawn-view");
+    machine_routes_send_frames(&mut ws, &mut transport, MACHINE_ROUTES_HELLO_V2);
+    machine_routes_ping_echo(&mut ws, &mut transport, "spawn-view");
+
+    let pending = machine_spawn_async(server.port, "{\"machine\":\"gpu\",\"argv\":[\"/bin/cat\"],\"cwd\":\"/work\"}");
+    let frame = machine_spawn_recv_frame(&mut ws, &mut transport, "spawn view start frame");
+    assert_contains(&frame, "\"argv\":[\"/bin/cat\"]", "machine spawn view argv");
+    assert_contains(&frame, "\"stdin\":false", "machine spawn view stdin default false");
+    let proc_id = json_string_after(&frame, "\"id\":\"");
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"started\",\"id\":\"{proc_id}\",\"pid\":777}}").as_bytes(),
+    );
+    let (status, body) = pending.join().expect("machine spawn view thread");
+    assert_eq!(status, 200, "machine spawn view create body: {body}");
+
+    for (offset, stream, data) in [(0u64, "stdout", b"out\n".as_slice()), (4, "stderr", b"err\n".as_slice())] {
+        let frame = format!(
+            "{{\"type\":\"output\",\"id\":\"{proc_id}\",\"offset\":{offset},\"stream\":\"{stream}\",\"data\":\"{}\"}}",
+            base64_encode(data)
+        );
+        machine_routes_send_frames(&mut ws, &mut transport, frame.as_bytes());
+    }
+    let stdout_b64 = base64_encode(b"out\n");
+    let body = machine_spawn_poll_output(server.port, &proc_id, "gpu", "stdout", &stdout_b64);
+    assert_contains(&body, &format!("\"bytes\":\"{stdout_b64}\""), "machine spawn stdout-only bytes");
+    assert_contains(&body, "\"running\":true", "machine spawn stdout running");
+
+    // View lock: after separate-half reads, `all` conflicts (409).
+    let (status, body) = http_request_auth(
+        "GET",
+        server.port,
+        &format!("/api/experimental/machine/spawn/{proc_id}/output?machine=gpu&stream=all"),
+        None,
+        Some(AUTH),
+    );
+    assert_eq!(status, 409, "machine spawn view-conflict body: {body}");
+    assert_contains(&body, "\"ConflictError\"", "machine spawn view-conflict tag");
+    assert_contains(
+        &body,
+        "read either all, or stdout and stderr, not both",
+        "machine spawn view-conflict message",
+    );
+
+    // --- DELETE kills via the driver (SIGTERM frame) ---
+    let (status, body) = http_request_auth(
+        "DELETE",
+        server.port,
+        &format!("/api/experimental/machine/spawn/{proc_id}?machine=gpu"),
+        None,
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "machine spawn delete body: {body}");
+    assert_contains(&body, "\"data\":null", "machine spawn delete shape");
+    let kill = machine_spawn_recv_frame(&mut ws, &mut transport, "spawn kill frame");
+    assert_contains(&kill, "\"type\":\"kill\"", "machine spawn kill type");
+    assert_contains(&kill, &format!("\"id\":\"{proc_id}\""), "machine spawn kill id");
+    assert_contains(&kill, "\"signal\":\"SIGTERM\"", "machine spawn kill signal");
+
+    // --- signal exit reports exit{signal} ---
+    machine_routes_send_frames(
+        &mut ws,
+        &mut transport,
+        format!("{{\"type\":\"exit\",\"id\":\"{proc_id}\",\"bytes\":8,\"code\":null,\"signal\":\"SIGTERM\"}}").as_bytes(),
+    );
+    let _release = machine_spawn_recv_frame(&mut ws, &mut transport, "spawn signal exit release frame");
+    let body = machine_spawn_poll_output(server.port, &proc_id, "gpu", "stdout", "\"exit\":{\"signal\":\"SIGTERM\"}");
+    assert_contains(&body, "\"running\":false", "machine spawn signal exit running false");
+}
+
+/// Error legs with no live worker: unknown machine 404, registered
+/// offline 503, no-auth 401, empty argv 400, unknown process id 404
+/// (output + delete), and a missing `?machine=` 400.
+#[test]
+fn machine_spawn_error_legs() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let _added = machine_routes_add(
+        &server,
+        "gpu",
+        "[{\"type\":\"url\",\"url\":\"wss://example.com/api/experimental/machine/link\"}]",
+    );
+    let valid = "{\"machine\":\"gpu\",\"argv\":[\"/bin/echo\",\"hi\"],\"cwd\":\"/work\"}";
+
+    // Unknown machine -> 404 MachineNotFoundError.
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/spawn",
+        Some("{\"machine\":\"nopebox\",\"argv\":[\"/bin/echo\"],\"cwd\":\"/work\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 404, "machine spawn unknown body: {body}");
+    assert_contains(&body, "\"MachineNotFoundError\"", "machine spawn unknown tag");
+    assert_contains(&body, "nopebox", "machine spawn unknown name");
+
+    // Registered but offline -> 503 offline shape.
+    let (status, body) = http_request_auth("POST", server.port, "/api/experimental/machine/spawn", Some(valid), Some(AUTH));
+    assert_eq!(status, 503, "machine spawn offline body: {body}");
+    assert_contains(&body, "\"ServiceUnavailableError\"", "machine spawn offline tag");
+    assert_contains(&body, "\"service\":\"gpu\"", "machine spawn offline service");
+    assert_contains(&body, "machine gpu is offline", "machine spawn offline message");
+
+    // No credentials -> 401 (Basic-required, no ticket exemption).
+    let (status, body) = http_request("POST", server.port, "/api/experimental/machine/spawn", Some(valid));
+    assert_eq!(status, 401, "machine spawn unauthenticated body: {body}");
+    assert_contains(&body, "\"UnauthorizedError\"", "machine spawn unauthenticated tag");
+    assert_contains(&body, "Authentication required", "machine spawn unauthenticated message");
+
+    // Empty argv -> 400 InvalidRequestError (validation precedes the
+    // offline leg).
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine/spawn",
+        Some("{\"machine\":\"gpu\",\"argv\":[],\"cwd\":\"/work\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "machine spawn empty-argv body: {body}");
+    assert_contains(&body, "\"InvalidRequestError\"", "machine spawn empty-argv tag");
+
+    // Unknown process id -> 404 on output and delete.
+    let (status, body) = http_request_auth(
+        "GET",
+        server.port,
+        "/api/experimental/machine/spawn/nope/output?machine=gpu",
+        None,
+        Some(AUTH),
+    );
+    assert_eq!(status, 404, "machine spawn output unknown-id body: {body}");
+    assert_contains(&body, "\"NotFoundError\"", "machine spawn output unknown-id tag");
+    assert_contains(&body, "\"resource\":\"nope\"", "machine spawn output unknown-id resource");
+
+    let (status, body) = http_request_auth(
+        "DELETE",
+        server.port,
+        "/api/experimental/machine/spawn/nope?machine=gpu",
+        None,
+        Some(AUTH),
+    );
+    assert_eq!(status, 404, "machine spawn delete unknown-id body: {body}");
+    assert_contains(&body, "\"NotFoundError\"", "machine spawn delete unknown-id tag");
+
+    // Missing ?machine= -> 400.
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/machine/spawn/nope/output", None, Some(AUTH));
+    assert_eq!(status, 400, "machine spawn missing-machine body: {body}");
+    assert_contains(&body, "\"InvalidRequestError\"", "machine spawn missing-machine tag");
+}
