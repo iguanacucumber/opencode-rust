@@ -1555,7 +1555,36 @@ pub(crate) async fn reconcile_automation_event_watches(state: &crate::AppState) 
     }
 }
 
+const AUTOMATION_LEADER_NAME: &str = "automations";
+const AUTOMATION_LEADER_TTL_MS: i64 = 1_500;
+
+fn automation_leader_owner() -> &'static str {
+    static OWNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OWNER.get_or_init(|| crate::types::gen_id("lead"))
+}
+
+/// Reload automation rows from shared storage (follower reads while another
+/// process owns the scheduler lease).
+fn sync_automations_from_db(db: &crate::storage::Db) {
+    let Ok(rows) = db.list_automations() else {
+        return;
+    };
+    let mut guard = lock_automations();
+    *guard = rows;
+}
+
 pub(crate) async fn tick_automations(s: &crate::AppState) {
+    let now_lease = crate::types::now_ms();
+    let owner = automation_leader_owner();
+    let leader = s
+        .engine
+        .db
+        .claim_automation_leader(AUTOMATION_LEADER_NAME, owner, AUTOMATION_LEADER_TTL_MS, now_lease)
+        .unwrap_or(false);
+    if !leader {
+        sync_automations_from_db(&s.engine.db);
+        return;
+    }
     // The global tick lock only serializes selection/claim plus the cheap
     // expired/disabled transitions. Long shell/code/model actions execute in
     // detached per-id tasks after the lock is released, so one slow action
