@@ -1,0 +1,1537 @@
+use super::*;
+
+// --- generate / video / blob / media (error slices per docs/r3-generate-notes.md) ---
+
+pub(crate) static VIDEO_JOBS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+pub(crate) fn lock_video_jobs() -> MutexGuard<'static, Vec<Value>> {
+    VIDEO_JOBS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn has_any_credential() -> bool {
+    const KEYS: [&str; 9] = [
+        "OPENCODE_API_KEY",
+        "OPENCODE_GO_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
+    ];
+    KEYS.iter().any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()))
+}
+
+pub(crate) fn model_ref(body: &Value) -> Result<(String, String), axum::response::Response> {
+    let model = body.get("model").cloned().unwrap_or(Value::Null);
+    if model.is_null() {
+        return Err(err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("model is required"),
+        ));
+    }
+    let provider = model.get("providerID").and_then(|v| v.as_str());
+    let mid = model.get("id").and_then(|v| v.as_str());
+    match (provider, mid) {
+        (Some(p), Some(m)) if !p.is_empty() && !m.is_empty() => Ok((p.to_owned(), m.to_owned())),
+        _ => Err(err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("model.providerID and model.id are required"),
+        )),
+    }
+}
+
+pub(crate) fn resolve_generate_model(
+    s: &crate::AppState,
+    provider_id: &str,
+    model_id: &str,
+    capability: &str,
+) -> Result<crate::types::ModelInfo, axum::response::Response> {
+    let found = s.registry.model(provider_id, model_id);
+    match found {
+        Some(m) if m.model_type.eq_ignore_ascii_case(capability) => Ok(m),
+        Some(other) => Err(err_status(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            crate::types::err_body(
+                "UnsupportedModelError",
+                &format!("{provider_id}/{model_id} is a {} model, not a {capability} model", other.model_type),
+                vec![
+                    ("providerID", json!(provider_id)),
+                    ("modelID", json!(model_id)),
+                    ("capability", json!(capability)),
+                ],
+            ),
+        )),
+        None => Err(err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "ModelNotFoundError",
+                &format!("Model not found: {provider_id}/{model_id}"),
+                vec![("providerID", json!(provider_id)), ("modelID", json!(model_id))],
+            ),
+        )),
+    }
+}
+
+pub(crate) fn generate_unavailable(message: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::types::err_body("ServiceUnavailableError", message, Vec::new()),
+    )
+}
+
+pub(crate) async fn run_text_generation_traced(
+    s: &crate::AppState,
+    model: &crate::types::ModelInfo,
+    prompt: &str,
+    trace_headers: &[(String, String)],
+) -> Result<String, axum::response::Response> {
+    // docs/r4-generate-notes.md §2: handler-side resolution (above) already
+    // pinned the chat model; delegate the provider call to
+    // `providers::generate_text` with a "provider/model" ref (first-`/`
+    // split there keeps slashes in model ids intact). Whole call bounded
+    // by one 30s deadline (create + collect).
+    let reference = format!("{}/{}", model.provider_id, model.model_id);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        crate::providers::generate_text_traced(&s.registry, &reference, prompt, None, trace_headers),
+    )
+    .await;
+    match result {
+        Ok(Ok((text, _usage))) => Ok(text),
+        Ok(Err(crate::providers::GenerateError::NoModel)) => {
+            Err(generate_unavailable("No model specified and no supported model is available"))
+        }
+        Ok(Err(crate::providers::GenerateError::ModelNotFound { providerID: p, modelID: m })) => Err(err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "ModelNotFoundError",
+                &format!("Model not found: {p}/{m}"),
+                vec![("providerID", json!(p)), ("modelID", json!(m))],
+            ),
+        )),
+        Ok(Err(crate::providers::GenerateError::Provider { providerID: p, message })) => Err(err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body(
+                "ProviderRequestError",
+                &message,
+                vec![("providerID", json!(p)), ("reason", json!("provider"))],
+            ),
+        )),
+        Err(_) => Err(err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body(
+                "ProviderRequestError",
+                "provider request timed out",
+                vec![("providerID", json!(model.provider_id)), ("reason", json!("provider"))],
+            ),
+        )),
+    }
+}
+
+pub(crate) async fn generate_text_handler(
+    State(s): State<crate::AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let Some(prompt) = parsed.get("prompt").and_then(|v| v.as_str()) else {
+        // Upstream decode failure shape (`schema-error.test.ts:50-52`):
+        // 400 InvalidRequestError{kind:"Payload"}. Malformed JSON lands
+        // here too (`body_json` falls back to `{}`), matching upstream's
+        // `request.json()` catch -> Payload branch.
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                "prompt is required and must be a string",
+                vec![("kind", json!("Payload"))],
+            ),
+        )
+        .into_response();
+    };
+    let prompt = prompt.to_owned();
+    let model = match parsed.get("model") {
+        Some(m) if !m.is_null() => match model_ref(&parsed) {
+            Ok((p, mid)) => match resolve_generate_model(&s, &p, &mid, "chat") {
+                Ok(found) => found,
+                Err(resp) => return resp.into_response(),
+            },
+            Err(resp) => return resp.into_response(),
+        },
+        _ => {
+            let base_config = crate::config::base_config_for(&s.directory);
+            let (dp, dm) = match crate::providers::generate_request_model(&base_config, &parsed) {
+                Ok(v) => v,
+                Err(_) => s.engine.default_model(),
+            };
+            match s.registry.model(&dp, &dm) {
+                Some(found) if found.model_type.eq_ignore_ascii_case("chat") => {
+                    if !has_any_credential() {
+                        return generate_unavailable("Generation credentials are unavailable").into_response();
+                    }
+                    found
+                }
+                _ => {
+                    return generate_unavailable("No model specified and no supported model is available").into_response();
+                }
+            }
+        }
+    };
+    let trace = crate::providers::traceparent_headers(&headers);
+    match run_text_generation_traced(&s, &model, &prompt, &trace).await {
+        Ok(text) => Json(json!({"data": {"text": text}})).into_response(),
+        Err(resp) => resp.into_response(),
+    }
+}
+
+pub(crate) async fn generate_image_handler(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    if parsed.get("prompt").and_then(|v| v.as_str()).is_none() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("prompt is required and must be a string"),
+        )
+        .into_response();
+    }
+    let (p, mid) = match model_ref(&parsed) {
+        Ok(v) => v,
+        Err(resp) => return resp.into_response(),
+    };
+    let _model = match resolve_generate_model(&s, &p, &mid, "image") {
+        Ok(m) => m,
+        Err(resp) => return resp.into_response(),
+    };
+    if !has_any_credential() {
+        return generate_unavailable("Generation credentials are unavailable").into_response();
+    }
+    err_status(
+        StatusCode::BAD_GATEWAY,
+        crate::types::err_body(
+            "ProviderRequestError",
+            "image generation provider is unavailable in this server",
+            vec![("providerID", json!(p)), ("reason", json!("provider"))],
+        ),
+    )
+    .into_response()
+}
+
+pub(crate) async fn generate_decisions_handler(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    // Schema-level presence, then duplicate-name check BEFORE model resolution (handlers/generate.ts).
+    if parsed.get("input").and_then(|v| v.as_array()).is_none() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("input is required and must be an array"),
+        )
+        .into_response();
+    }
+    let Some(questions) = parsed.get("questions").and_then(|v| v.as_array()) else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("questions is required and must be an array"),
+        )
+        .into_response();
+    };
+    if questions.is_empty() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("questions must have at least one question"),
+        )
+        .into_response();
+    }
+    let mut names: Vec<String> = Vec::new();
+    for q in questions {
+        let Some(n) = q.get("name").and_then(|v| v.as_str()) else {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::invalid_request("each question requires a name"),
+            )
+            .into_response();
+        };
+        if names.iter().any(|x| x == n) {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    "Decision question names must be unique",
+                    vec![("field", json!("questions"))],
+                ),
+            )
+            .into_response();
+        }
+        names.push(n.to_owned());
+    }
+    let (p, mid) = match model_ref(&parsed) {
+        Ok(v) => v,
+        Err(resp) => return resp.into_response(),
+    };
+    let _model = match resolve_generate_model(&s, &p, &mid, "decision") {
+        Ok(m) => m,
+        Err(resp) => return resp.into_response(),
+    };
+    if !has_any_credential() {
+        return generate_unavailable("Generation credentials are unavailable").into_response();
+    }
+    err_status(
+        StatusCode::BAD_GATEWAY,
+        crate::types::err_body(
+            "ProviderRequestError",
+            "decision generation provider is unavailable in this server",
+            vec![("providerID", json!(p)), ("reason", json!("provider"))],
+        ),
+    )
+    .into_response()
+}
+
+pub(crate) fn valid_video_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("video_") else { return false };
+    rest.len() == 26
+        && rest.is_ascii()
+        && rest[..12].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        && rest[12..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+pub(crate) fn make_video_id() -> String {
+    let hex_part = format!("{:012x}", (crate::types::now_ms() as u64) & 0xffff_ffff_ffff);
+    let generated = crate::types::gen_id("v");
+    let suffix = &generated[2..];
+    let tail: String = suffix.chars().take(14).collect();
+    format!("video_{hex_part}{tail}")
+}
+
+pub(crate) const VIDEO_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const VIDEO_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const VIDEO_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+pub(crate) fn video_not_found(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "VideoNotFoundError",
+            &format!("Video not found: {id}"),
+            vec![("videoID", json!(id))],
+        ),
+    )
+}
+
+pub(crate) fn video_job(id: &str) -> Option<Value> {
+    lock_video_jobs()
+        .iter()
+        .find(|j| j.get("id").and_then(|v| v.as_str()) == Some(id))
+        .cloned()
+}
+
+pub(crate) fn openrouter_video_model(model_id: &str) -> crate::types::ModelInfo {
+    crate::types::ModelInfo {
+        id: model_id.to_owned(),
+        model_id: model_id.to_owned(),
+        provider_id: "openrouter".into(),
+        model_type: "video".into(),
+        family: None,
+        name: model_id.to_owned(),
+        package: None,
+        settings: json!({}).into(),
+        headers: BTreeMap::new().into(),
+        capabilities: json!({}).into(),
+        variants: Vec::new().into(),
+        cost: None,
+        limit: None,
+        enabled: true,
+        status: None,
+    }
+}
+
+/// Video models may be absent from the cached registry (the fallback
+/// catalog has none and the live catalog only carries chat/image models);
+/// OpenRouter's `/videos/models` list is not consulted here. Accept any
+/// openrouter slug as a video request and reuse the shared resolver for
+/// catalogued models so non-video model types still fail with 422.
+pub(crate) fn resolve_video_model(
+    s: &crate::AppState,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<crate::types::ModelInfo, axum::response::Response> {
+    if provider_id.eq_ignore_ascii_case("openrouter") && s.registry.model(provider_id, model_id).is_none() {
+        return Ok(openrouter_video_model(model_id));
+    }
+    resolve_generate_model(s, provider_id, model_id, "video")
+}
+
+pub(crate) fn openrouter_provider_for(model: &crate::types::ModelInfo) -> crate::providers::openrouter::OpenRouterProvider {
+    let mut provider = crate::providers::openrouter::OpenRouterProvider::from_env();
+    // An explicit environment override (used by local probes/tests) wins;
+    // otherwise honor the model's configured base URL.
+    if std::env::var("OPENROUTER_BASE_URL").ok().filter(|v| !v.is_empty()).is_none() {
+        if let Some(base) = model
+            .settings
+            .get("baseURL")
+            .or_else(|| model.settings.get("baseUrl"))
+            .and_then(Value::as_str)
+            .filter(|base| !base.is_empty())
+        {
+            provider.base_url = base.to_owned();
+        }
+    }
+    provider
+}
+
+pub(crate) fn video_provider_failure(provider_id: &str, message: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::BAD_GATEWAY,
+        crate::types::err_body(
+            "ProviderRequestError",
+            message,
+            vec![("providerID", json!(provider_id)), ("reason", json!("provider"))],
+        ),
+    )
+}
+
+pub(crate) fn video_status_error(status: &Value) -> String {
+    if let Some(error) = status.get("error") {
+        if let Some(message) = error.as_str().filter(|message| !message.is_empty()) {
+            return message.to_owned();
+        }
+        if let Some(message) = error.get("message").and_then(Value::as_str).filter(|message| !message.is_empty()) {
+            return message.to_owned();
+        }
+    }
+    status
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .unwrap_or("video generation failed")
+        .to_owned()
+}
+
+pub(crate) fn finish_video_job_failed(state: &crate::AppState, id: &str, reason: &str, error: &str) {
+    {
+        let mut jobs = lock_video_jobs();
+        if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
+            job["status"] = json!("failed");
+            job["error"] = json!(error);
+            job["reason"] = json!(reason);
+        }
+    }
+    if let Some(done) = state.jobs.finish(id, crate::job::JobStatus::Error) {
+        crate::job::publish_updated(&state.bus, &done);
+    }
+}
+
+pub(crate) fn finish_video_job_cancelled(id: &str) {
+    let mut jobs = lock_video_jobs();
+    if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
+        job["status"] = json!("failed");
+        job["error"] = json!("The video generation was cancelled");
+        job["reason"] = json!("cancelled");
+    }
+}
+
+pub(crate) fn store_video_output(state: &crate::AppState, id: &str, bytes: &[u8], mime: &str) -> Result<(), String> {
+    if bytes.len() > VIDEO_MAX_BYTES {
+        return Err("video output exceeds 512 MiB".into());
+    }
+    let hash = crate::storage::sha256_hex(bytes);
+    let blob_id = make_blob_id();
+    state
+        .engine
+        .db
+        .put_catalog2_with_blob(&blob_id, &hash, bytes, mime, None, None, Some("video"), None)
+        .map_err(|e| format!("blob storage unavailable: {e}"))?;
+    {
+        let mut jobs = lock_video_jobs();
+        if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
+            job["status"] = json!("completed");
+            job["blobs"] = json!([{"id": blob_id, "mime": mime, "bytes": bytes.len()}]);
+        }
+    }
+    if let Some(done) = state.jobs.finish(id, crate::job::JobStatus::Completed) {
+        crate::job::publish_updated(&state.bus, &done);
+    }
+    Ok(())
+}
+
+pub(crate) async fn download_video_output(
+    provider: &crate::providers::openrouter::OpenRouterProvider,
+    url: &str,
+) -> Result<(Vec<u8>, String), String> {
+    let mut request = provider.client.get(url);
+    if let Some(key) = provider.api_key.as_deref().filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let resp = request.send().await.map_err(|e| format!("video download failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("video download {status}"));
+    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or(value).trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("video/mp4")
+        .to_owned();
+    let bytes = resp.bytes().await.map_err(|e| format!("read video download failed: {e}"))?;
+    if bytes.len() > VIDEO_MAX_BYTES {
+        return Err("video output exceeds 512 MiB".into());
+    }
+    Ok((bytes.to_vec(), mime))
+}
+
+pub(crate) async fn poll_video_job(
+    state: crate::AppState,
+    id: String,
+    polling_url: String,
+    provider: crate::providers::openrouter::OpenRouterProvider,
+    interval: std::time::Duration,
+    timeout: std::time::Duration,
+) {
+    let started = std::time::Instant::now();
+    let mut last_error = String::new();
+    loop {
+        tokio::time::sleep(interval).await;
+        if started.elapsed() >= timeout {
+            let message = if last_error.is_empty() {
+                "video generation timed out".to_owned()
+            } else {
+                format!("video generation timed out: {last_error}")
+            };
+            finish_video_job_failed(&state, &id, "unknown", &message);
+            return;
+        }
+        let status = match provider.video_status(&polling_url).await {
+            Ok(status) => status,
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
+        match status.get("status").and_then(Value::as_str).unwrap_or_default() {
+            "completed" => {
+                let Some(url) = status
+                    .get("unsigned_urls")
+                    .and_then(Value::as_array)
+                    .and_then(|urls| urls.first())
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.is_empty())
+                else {
+                    finish_video_job_failed(&state, &id, "unknown", "video generation returned no output");
+                    return;
+                };
+                match download_video_output(&provider, url).await {
+                    Ok((bytes, mime)) => {
+                        if let Err(error) = store_video_output(&state, &id, &bytes, &mime) {
+                            finish_video_job_failed(&state, &id, "unknown", &error);
+                        }
+                    }
+                    Err(error) => finish_video_job_failed(&state, &id, "unknown", &error),
+                }
+                return;
+            }
+            "failed" | "cancelled" | "expired" => {
+                let reason = status.get("status").and_then(Value::as_str).unwrap_or("failed");
+                let error = video_status_error(&status);
+                finish_video_job_failed(&state, &id, reason, &error);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn start_video_job(
+    s: &crate::AppState,
+    provider: crate::providers::openrouter::OpenRouterProvider,
+    model: &crate::types::ModelInfo,
+    prompt: &str,
+) -> Result<Value, axum::response::Response> {
+    start_video_job_with_owner(s, provider, model, prompt, None, None).await
+}
+
+pub(crate) async fn start_video_job_with_owner(
+    s: &crate::AppState,
+    provider: crate::providers::openrouter::OpenRouterProvider,
+    model: &crate::types::ModelInfo,
+    prompt: &str,
+    session_id: Option<String>,
+    path: Option<String>,
+) -> Result<Value, axum::response::Response> {
+    if !model.provider_id.eq_ignore_ascii_case("openrouter") {
+        return Err(video_provider_failure(
+            &model.provider_id,
+            "video generation provider is unavailable in this server",
+        ));
+    }
+    let started = provider
+        .video_start(&model.model_id, prompt)
+        .await
+        .map_err(|error| video_provider_failure(&model.provider_id, &error.to_string()))?;
+    let polling_url = started
+        .get("polling_url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| video_provider_failure(&model.provider_id, "video provider returned no polling_url"))?
+        .to_owned();
+    let id = make_video_id();
+    lock_video_jobs().push(json!({
+        "id": id.clone(),
+        "status": "running",
+        "pollingURL": polling_url.clone(),
+        "providerID": model.provider_id.clone(),
+        "model": model.model_id.clone(),
+        "prompt": prompt,
+    }));
+    let path = path.unwrap_or_else(|| format!("{id}.mp4"));
+    let poll_handle = tokio::spawn(poll_video_job(
+        s.clone(),
+        id.clone(),
+        polling_url,
+        provider,
+        VIDEO_POLL_INTERVAL,
+        VIDEO_POLL_TIMEOUT,
+    ));
+    let abort = poll_handle.abort_handle();
+    let cancel_id = id.clone();
+    let job = s.jobs.start(crate::job::JobStart {
+        id: id.clone(),
+        session_id: session_id.unwrap_or_else(|| crate::job::GLOBAL_SESSION_ID.to_owned()),
+        title: Some(path.clone()),
+        spec: crate::job::JobSpec::Video { path },
+        background: true,
+        cancel: Some(Box::new(move || {
+            abort.abort();
+            finish_video_job_cancelled(&cancel_id);
+        })),
+    });
+    crate::job::publish_updated(&s.bus, &job);
+    Ok(json!({"id": id, "status": "running"}))
+}
+
+pub(crate) fn video_job_wire(s: &crate::AppState, job: &Value) -> Value {
+    let id = job.get("id").and_then(Value::as_str).unwrap_or_default();
+    match job.get("status").and_then(Value::as_str).unwrap_or("running") {
+        "completed" => {
+            let mut blobs = Vec::new();
+            if let Some(stored) = job.get("blobs").and_then(Value::as_array) {
+                for blob in stored {
+                    let Some(blob_id) = blob.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    match s.engine.db.get_catalog_wire(blob_id) {
+                        Ok(Some(wire)) => blobs.push(blob_wire_from_db(wire)),
+                        _ => blobs.push(blob.clone()),
+                    }
+                }
+            }
+            json!({"id": id, "status": "completed", "blobs": blobs})
+        }
+        status @ ("failed" | "error") => json!({
+            "id": id,
+            "status": status,
+            "error": job.get("error").and_then(Value::as_str).unwrap_or("video generation failed"),
+            "reason": job.get("reason").and_then(Value::as_str).unwrap_or("unknown"),
+        }),
+        _ => json!({"id": id, "status": "running"}),
+    }
+}
+
+pub(crate) async fn generate_video_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) =
+        crate::profile_service_unavailable_message(&s, "video-generation", "Video generation is not available in this runtime")
+    {
+        return resp;
+    }
+    let parsed = body_json(&body);
+    let Some(prompt) = parsed.get("prompt").and_then(|v| v.as_str()) else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("prompt is required and must be a string"),
+        )
+        .into_response();
+    };
+    let prompt = prompt.to_owned();
+    let (p, mid) = match model_ref(&parsed) {
+        Ok(v) => v,
+        Err(resp) => return resp.into_response(),
+    };
+    let model = match resolve_video_model(&s, &p, &mid) {
+        Ok(m) => m,
+        Err(resp) => return resp.into_response(),
+    };
+    let provider = openrouter_provider_for(&model);
+    if provider.api_key.as_deref().filter(|key| !key.is_empty()).is_none() {
+        return generate_unavailable("Generation credentials are unavailable").into_response();
+    }
+    let session_id = parsed
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let path = parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    match start_video_job_with_owner(&s, provider, &model, &prompt, session_id, path).await {
+        Ok(data) => Json(json!({"data": data})).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+pub(crate) async fn generate_video_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(resp) =
+        crate::profile_service_unavailable_message(&s, "video-generation", "Video generation is not available in this runtime")
+    {
+        return resp;
+    }
+    if !valid_video_id(&id) {
+        return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid video id")).into_response();
+    }
+    match video_job(&id) {
+        Some(job) => Json(json!({"data": video_job_wire(&s, &job)})).into_response(),
+        None => video_not_found(&id),
+    }
+}
+
+pub(crate) fn valid_blob_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("blob_") else { return false };
+    rest.len() == 26
+        && rest.is_ascii()
+        && rest[..12].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        && rest[12..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Maximum accepted raw blob upload body (aligned with `VIDEO_MAX_BYTES`).
+/// Applied as a route-level `DefaultBodyLimit` on `POST /api/experimental/blob`
+/// so large media blobs work while the rest of the API keeps axum's 2 MiB
+/// default limit.
+pub(crate) const BLOB_MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const BLOB_LIST_DEFAULT_LIMIT: usize = 50;
+pub(crate) const BLOB_LIST_MAX_LIMIT: usize = 1000;
+
+pub(crate) fn make_blob_id() -> String {
+    // Upstream `Blob.ID.create` uses descending identifier time ordering so
+    // newest-first list tiebreaks (`created DESC, id ASC`) put newer blobs
+    // first even when two are created within the same millisecond.
+    static LAST: Mutex<(i64, u64)> = Mutex::new((0, 0));
+    let now = crate::types::now_ms();
+    let counter = {
+        let mut state = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 == now {
+            state.1 = state.1.wrapping_add(1).max(1);
+        } else {
+            state.0 = now;
+            state.1 = 1;
+        }
+        state.1
+    };
+    let current = ((now as u64).wrapping_shl(12)).wrapping_add(counter) & 0xffff_ffff_ffff;
+    let hex_part = format!("{:012x}", (!current) & 0xffff_ffff_ffff);
+    let generated = crate::types::gen_id("b");
+    let suffix = &generated[2..];
+    let tail: String = suffix.chars().take(14).collect();
+    format!("blob_{hex_part}{tail}")
+}
+
+pub(crate) fn blob_not_found(id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body("BlobNotFoundError", &format!("Blob not found: {id}"), vec![("blobID", json!(id))]),
+    )
+}
+
+pub(crate) fn blob_malformed() -> axum::response::Response {
+    err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid blob id"))
+}
+
+pub(crate) fn blob_internal_error(error: impl std::fmt::Display) -> axum::response::Response {
+    err_status(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        crate::types::err_body("UnknownError", &error.to_string(), Vec::new()),
+    )
+}
+
+pub(crate) fn blob_unavailable(error: impl std::fmt::Display) -> axum::response::Response {
+    err_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::types::err_body(
+            "ServiceUnavailableError",
+            &format!("Blob storage unavailable: {error}"),
+            vec![("service", json!("blob"))],
+        ),
+    )
+}
+
+/// Storage wire rows include the internal `hash` and legacy integer `size`
+/// fields; upstream `Blob.Info` does not permit either (`additionalProperties:
+/// false`, and `size` there is an optional `{width,height}` object).
+pub(crate) fn blob_wire_from_db(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("hash");
+        obj.remove("size");
+    }
+    v
+}
+
+/// `Blob.Info.type` from the final mime prefix (docs/r8-media-notes.md §3.2).
+pub(crate) fn blob_type_for_mime(mime: &str) -> String {
+    if mime.starts_with("image/") {
+        "image".to_string()
+    } else if mime.starts_with("video/") {
+        "video".to_string()
+    } else if mime.starts_with("audio/") {
+        "audio".to_string()
+    } else {
+        "file".to_string()
+    }
+}
+
+pub(crate) fn detect_blob_type(bytes: &[u8], name: Option<&str>) -> (String, String) {
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return ("video".to_string(), "video/mp4".to_string());
+    }
+    if bytes.starts_with(b"\x89PNG") {
+        return ("image".to_string(), "image/png".to_string());
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return ("image".to_string(), "image/jpeg".to_string());
+    }
+    if bytes.starts_with(b"GIF8") {
+        return ("image".to_string(), "image/gif".to_string());
+    }
+    let ext = name.and_then(|n| n.rsplit('.').next()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" => ("video".to_string(), "video/mp4".to_string()),
+        "webm" => ("video".to_string(), "video/webm".to_string()),
+        "mov" => ("video".to_string(), "video/quicktime".to_string()),
+        "png" => ("image".to_string(), "image/png".to_string()),
+        "jpg" | "jpeg" => ("image".to_string(), "image/jpeg".to_string()),
+        "gif" => ("image".to_string(), "image/gif".to_string()),
+        "webp" => ("image".to_string(), "image/webp".to_string()),
+        "mp3" => ("audio".to_string(), "audio/mpeg".to_string()),
+        "wav" => ("audio".to_string(), "audio/wav".to_string()),
+        _ => ("file".to_string(), "application/octet-stream".to_string()),
+    }
+}
+
+/// Opaque list cursor: unpadded base64url of the upstream ListAnchor JSON
+/// `{sessionID?, mime?, time, id, direction}`. The anchor carries the filter
+/// of the page that produced it.
+pub(crate) fn blob_cursor_encode(session_id: Option<&str>, mime: Option<&str>, time: i64, id: &str, direction: &str) -> String {
+    let mut obj = serde_json::Map::new();
+    if let Some(session_id) = session_id {
+        obj.insert("sessionID".to_string(), json!(session_id));
+    }
+    if let Some(mime) = mime {
+        obj.insert("mime".to_string(), json!(mime));
+    }
+    obj.insert("time".to_string(), json!(time));
+    obj.insert("id".to_string(), json!(id));
+    obj.insert("direction".to_string(), json!(direction));
+    let payload = serde_json::to_vec(&Value::Object(obj)).unwrap_or_default();
+    base64url(&payload)
+}
+
+/// Strict base64url decode mirroring upstream `Base64Url.decode` (accepts
+/// padded or unpadded URL-safe alphabet, rejects invalid characters/framing).
+pub(crate) fn blob_base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let stripped: String = input.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    if stripped.is_empty() {
+        return None;
+    }
+    let len = stripped.len();
+    if stripped.ends_with('=') {
+        if len % 4 != 0 {
+            return None;
+        }
+    } else if len % 4 == 1 {
+        return None;
+    }
+    if !stripped
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
+    {
+        return None;
+    }
+    if let Some(eq) = stripped.find('=') {
+        if stripped.len() - eq > 2 || !stripped[eq..].bytes().all(|b| b == b'=') {
+            return None;
+        }
+    }
+    let mut sanitized = stripped.replace('-', "+").replace('_', "/");
+    match len % 4 {
+        2 => sanitized.push_str("=="),
+        3 => sanitized.push('='),
+        _ => {}
+    }
+    base64_decode(&sanitized)
+}
+
+pub(crate) fn blob_cursor_decode(input: &str) -> Option<crate::storage::BlobListAnchor> {
+    let bytes = blob_base64url_decode(input)?;
+    let text = String::from_utf8(bytes).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let obj = value.as_object()?;
+    let time = obj.get("time")?.as_i64()?;
+    let id = obj.get("id")?.as_str()?;
+    if !valid_blob_id(id) {
+        return None;
+    }
+    let previous = match obj.get("direction")?.as_str()? {
+        "previous" => true,
+        "next" => false,
+        _ => return None,
+    };
+    let session_id = match obj.get("sessionID") {
+        None => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return None,
+    };
+    let mime = match obj.get("mime") {
+        None => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return None,
+    };
+    Some(crate::storage::BlobListAnchor {
+        session_id,
+        mime,
+        time,
+        id: id.to_string(),
+        previous,
+    })
+}
+
+pub(crate) async fn blob_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
+    let anchor = match q.get("cursor") {
+        Some(cursor) => match blob_cursor_decode(cursor) {
+            Some(anchor) => Some(anchor),
+            None => {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::err_body("InvalidCursorError", "Invalid cursor", Vec::new()),
+                )
+                .into_response();
+            }
+        },
+        None => None,
+    };
+    let limit = match q.get("limit") {
+        None => BLOB_LIST_DEFAULT_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=BLOB_LIST_MAX_LIMIT).contains(&n) => n,
+            _ => {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::err_body(
+                        "InvalidRequestError",
+                        &format!("invalid limit: {raw:?}"),
+                        vec![("kind", json!("Query")), ("field", json!("limit"))],
+                    ),
+                )
+                .into_response();
+            }
+        },
+    };
+    // A cursor carries its page's filter and overrides query sessionID/mime
+    // (upstream blob-store.ts:119-120).
+    let (session_filter, mime_filter) = match &anchor {
+        Some(anchor) => (anchor.session_id.clone(), anchor.mime.clone()),
+        None => (q.get("sessionID").cloned(), q.get("mime").cloned()),
+    };
+    let rows = match s
+        .engine
+        .db
+        .list_catalog_wire_page(session_filter.as_deref(), mime_filter.as_deref(), limit, anchor.as_ref())
+    {
+        Ok(rows) => rows,
+        Err(e) => return blob_internal_error(e).into_response(),
+    };
+    let page: Vec<Value> = rows.into_iter().map(blob_wire_from_db).collect();
+    let mut cursor_obj = serde_json::Map::new();
+    if let Some(first) = page.first() {
+        let time = first.pointer("/time/created").and_then(Value::as_i64).unwrap_or(0);
+        let id = first.get("id").and_then(Value::as_str).unwrap_or_default();
+        cursor_obj.insert(
+            "previous".to_string(),
+            json!(blob_cursor_encode(
+                session_filter.as_deref(),
+                mime_filter.as_deref(),
+                time,
+                id,
+                "previous"
+            )),
+        );
+    }
+    if let Some(last) = page.last() {
+        let time = last.pointer("/time/created").and_then(Value::as_i64).unwrap_or(0);
+        let id = last.get("id").and_then(Value::as_str).unwrap_or_default();
+        cursor_obj.insert(
+            "next".to_string(),
+            json!(blob_cursor_encode(
+                session_filter.as_deref(),
+                mime_filter.as_deref(),
+                time,
+                id,
+                "next"
+            )),
+        );
+    }
+    Json(json!({"data": page, "cursor": Value::Object(cursor_obj)})).into_response()
+}
+
+pub(crate) async fn blob_create(
+    State(s): State<crate::AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
+    let limit = BLOB_MAX_UPLOAD_BYTES as u64;
+    if crate::upload::content_length_exceeds(&headers, limit) {
+        return crate::upload::payload_too_large_response(limit);
+    }
+    if let Some(sid) = q.get("sessionID") {
+        if !session_exists(&s, sid) {
+            return err_status(
+                StatusCode::NOT_FOUND,
+                crate::types::err_body(
+                    "SessionNotFoundError",
+                    &format!("Session not found: {sid}"),
+                    vec![("sessionID", json!(sid))],
+                ),
+            )
+            .into_response();
+        }
+    }
+    let name = q.get("name").cloned();
+    // Stream to a bounded temp file (512 MiB cap) while hashing incrementally;
+    // the guard removes the temp file on body error, limit rejection or
+    // disconnect before a DB transaction is ever started.
+    let temp = match crate::upload::stream_body_to_temp(body, &std::env::temp_dir(), "opencode-rust-blob", limit).await {
+        Ok(temp) => temp,
+        Err(crate::upload::BodyReadError::TooLarge { limit }) => {
+            return crate::upload::payload_too_large_response(limit);
+        }
+        Err(crate::upload::BodyReadError::Stream(message)) => {
+            tracing::warn!("blob upload body failed: {message}");
+            return crate::upload::invalid_payload_response("Failed to read request body");
+        }
+        Err(crate::upload::BodyReadError::Io(error)) => {
+            return blob_unavailable(format!("upload temp file: {error}")).into_response();
+        }
+    };
+    let (_, mut mime) = detect_blob_type(temp.prefix(), name.as_deref());
+    // Sniff/extension detection wins; only its octet-stream fallback defers
+    // to the claimed Content-Type header (docs/r8-media-notes.md §4 create:
+    // sniffed ?? header ?? octet-stream), preserving existing wire shapes.
+    if mime == "application/octet-stream" {
+        if let Some(claimed) = header_str(&headers, "content-type") {
+            let claimed = claimed.trim().to_owned();
+            if !claimed.is_empty() {
+                mime = claimed;
+            }
+        }
+    }
+    let blob_type = blob_type_for_mime(&mime);
+    let hash = temp.sha256.clone();
+    let blob_id = make_blob_id();
+    let temp_path = temp.path().to_path_buf();
+    let size = temp.size as i64;
+    let session_id = q.get("sessionID").cloned();
+    let db = s.engine.db.clone();
+    let insert_id = blob_id.clone();
+    let insert_hash = hash.clone();
+    let insert_mime = mime.clone();
+    let insert_name = name.clone();
+    let insert_type = blob_type.clone();
+    // Bytes are streamed from the temp file into SQLite incremental blob I/O
+    // inside the same transaction as the catalog row (DB-first atomic insert);
+    // no full-body buffer is retained in memory.
+    let inserted = tokio::task::spawn_blocking(move || {
+        db.put_catalog2_with_blob_file(
+            &insert_id,
+            &insert_hash,
+            &temp_path,
+            size,
+            &insert_mime,
+            insert_name.as_deref(),
+            session_id.as_deref(),
+            Some(&insert_type),
+            None,
+        )
+    })
+    .await;
+    match inserted {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return blob_unavailable(e).into_response(),
+        Err(join_error) => {
+            tracing::error!("blob insert task failed: {join_error}");
+            return blob_unavailable("blob insert task failed").into_response();
+        }
+    }
+    drop(temp);
+    match s.engine.db.get_catalog_wire(&blob_id) {
+        Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
+        Ok(None) => blob_unavailable("stored blob row disappeared").into_response(),
+        Err(e) => blob_unavailable(e).into_response(),
+    }
+}
+
+pub(crate) async fn blob_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
+    if !valid_blob_id(&id) {
+        return blob_malformed().into_response();
+    }
+    match s.engine.db.get_catalog_wire(&id) {
+        Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
+        Ok(None) => blob_not_found(&id).into_response(),
+        Err(e) => blob_internal_error(e).into_response(),
+    }
+}
+
+pub(crate) async fn blob_patch(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
+    if !valid_blob_id(&id) {
+        return blob_malformed().into_response();
+    }
+    let parsed = body_json(&body);
+    if let Some(metadata) = parsed.get("metadata") {
+        if !metadata.is_null() {
+            let rendered = serde_json::to_string(metadata).unwrap_or_default();
+            if rendered.len() > 102400 {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::err_body(
+                        "InvalidRequestError",
+                        "metadata must be at most 102400 bytes as JSON",
+                        vec![("field", json!("metadata"))],
+                    ),
+                )
+                .into_response();
+            }
+        }
+    }
+    let name_patch: Option<Option<String>> = match parsed.get("name") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(name)) => Some(Some(name.clone())),
+        Some(_) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    "name must be a string or null",
+                    vec![("field", json!("name"))],
+                ),
+            )
+            .into_response();
+        }
+    };
+    let metadata_patch: Option<Option<Value>> = match parsed.get("metadata") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Object(metadata)) => Some(Some(Value::Object(metadata.clone()))),
+        Some(_) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    "metadata must be an object or null",
+                    vec![("field", json!("metadata"))],
+                ),
+            )
+            .into_response();
+        }
+    };
+    let patched = s.engine.db.patch_catalog_full(
+        &id,
+        name_patch.as_ref().map(|name| name.as_deref()),
+        metadata_patch.as_ref().map(|metadata| metadata.as_ref()),
+        crate::types::now_ms(),
+    );
+    match patched {
+        Ok(false) => return blob_not_found(&id).into_response(),
+        Ok(true) => {}
+        Err(e) => return blob_internal_error(e).into_response(),
+    }
+    match s.engine.db.get_catalog_wire(&id) {
+        Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
+        Ok(None) => blob_not_found(&id).into_response(),
+        Err(e) => blob_internal_error(e).into_response(),
+    }
+}
+
+pub(crate) async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
+    if !valid_blob_id(&id) {
+        return blob_malformed().into_response();
+    }
+    match s.engine.db.get_catalog(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return blob_not_found(&id).into_response(),
+        Err(e) => return blob_internal_error(e).into_response(),
+    }
+    // `Db::delete_catalog` (one transaction) removes refs keyed by this
+    // catalog id, the catalog row, and — only when no other catalog row and
+    // no ref (bare-hash or catalog-id keyed) still names the bytes — the
+    // shared `blobs` row itself. Keeping the bytes drop inside that same
+    // transaction preserves upstream's shared-file semantics without a
+    // delete-vs-upload race on the content hash.
+    if let Err(e) = s.engine.db.delete_catalog(&id) {
+        return blob_internal_error(e).into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Upstream `ContentHeaders.download` content-type rule: html/js/xml-ish
+/// types are downgraded to inert text/plain so a browser never renders them
+/// as an active document on the server's origin.
+pub(crate) fn blob_content_type(mime: &str) -> String {
+    let lower = mime.to_ascii_lowercase();
+    let is_word = |b: Option<&u8>| b.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+    let prefix_match = ["text/html", "text/javascript", "application/javascript", "application/x-javascript"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix) && !is_word(lower.as_bytes().get(prefix.len())));
+    let markup_match = ["/xml", "+xml"].iter().any(|needle| {
+        lower
+            .match_indices(needle)
+            .any(|(idx, _)| !is_word(lower.as_bytes().get(idx + needle.len())))
+    });
+    if prefix_match || markup_match {
+        "text/plain; charset=utf-8".to_string()
+    } else {
+        mime.to_string()
+    }
+}
+
+pub(crate) async fn blob_content(State(s): State<crate::AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
+    if !valid_blob_id(&id) {
+        return blob_malformed().into_response();
+    }
+    let (wire, bytes) = match s.engine.db.get_catalog_content_wire(&id) {
+        Ok(Some(found)) => found,
+        Ok(None) => return blob_not_found(&id).into_response(),
+        Err(e) => return blob_internal_error(e).into_response(),
+    };
+    let info = blob_wire_from_db(wire);
+    let etag = format!("\"{id}\"");
+    let mime = info.get("mime").and_then(|v| v.as_str()).unwrap_or("application/octet-stream");
+    let mut hs: Vec<(String, String)> = vec![
+        ("content-type".to_string(), blob_content_type(mime)),
+        ("content-disposition".to_string(), "attachment".to_string()),
+        (
+            "content-security-policy".to_string(),
+            "default-src 'none'; img-src 'self'; media-src 'self'; sandbox".to_string(),
+        ),
+        ("referrer-policy".to_string(), "no-referrer".to_string()),
+        ("x-content-type-options".to_string(), "nosniff".to_string()),
+        ("etag".to_string(), etag.clone()),
+        ("accept-ranges".to_string(), "bytes".to_string()),
+        ("cache-control".to_string(), "private, max-age=31536000, immutable".to_string()),
+    ];
+    if let Some(inm) = header_str(&headers, "if-none-match") {
+        if inm.split(',').any(|tag| tag.trim() == "*" || strip_weak(tag) == strip_weak(&etag)) {
+            return bytes_response(StatusCode::NOT_MODIFIED, hs, Vec::new());
+        }
+    }
+    let size = bytes.len() as u64;
+    if let Some(range_header) = header_str(&headers, "range") {
+        // If-Range takes only a strong exact match; anything else serves the
+        // whole body (RFC 9110 13.1.5).
+        let if_range_ok = match header_str(&headers, "if-range") {
+            None => true,
+            Some(value) => value.trim() == etag,
+        };
+        if if_range_ok {
+            match parse_byte_range(&range_header, size) {
+                ByteRange::Range { start, end } => {
+                    let slice = bytes[start as usize..=end as usize].to_vec();
+                    hs.push(("content-range".to_string(), format!("bytes {start}-{end}/{size}")));
+                    hs.push(("content-length".to_string(), slice.len().to_string()));
+                    return bytes_response(StatusCode::PARTIAL_CONTENT, hs, slice);
+                }
+                ByteRange::Unsatisfiable => {
+                    let mut headers_416 = hs;
+                    headers_416.push(("content-range".to_string(), format!("bytes */{size}")));
+                    return bytes_response(StatusCode::RANGE_NOT_SATISFIABLE, headers_416, Vec::new());
+                }
+                ByteRange::Undefined => {}
+            }
+        }
+    }
+    hs.push(("content-length".to_string(), size.to_string()));
+    bytes_response(StatusCode::OK, hs, bytes)
+}
+
+/// Whether a stored blob is referenced (upstream media route serves only
+/// referenced blobs). Delegates to `Db::blob_referenced`, which bridges
+/// both `blob_refs` keyings in one query: refs keyed by the bare hash
+/// (media path, `session::externalize_attachments` `add_ref`) and refs
+/// keyed by any catalog `blob_…` id naming this hash (catalog path).
+pub(crate) fn media_blob_referenced(s: &crate::AppState, hash: &str) -> bool {
+    s.engine.db.blob_referenced(hash)
+}
+
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut n: u32 = 0;
+        for (i, b) in chunk.iter().enumerate() {
+            n |= (*b as u32) << (16 - 8 * i);
+        }
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub(crate) fn media_unavailable_text(mime: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("[media unavailable: {name} ({mime})]"),
+        None => format!("[media unavailable: {mime}]"),
+    }
+}
+
+/// `X-OpenCode-Capabilities` opt-in for `media:` refs (upstream
+/// `wantsMediaRefs`: comma tokens, trimmed, case-insensitive).
+pub(crate) fn wants_media_refs(headers: &HeaderMap) -> bool {
+    header_str(headers, "x-opencode-capabilities")
+        .map(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("experimental-media-uri")))
+        .unwrap_or(false)
+}
+
+pub(crate) fn media_ref_hash_of(value: &str) -> Option<&str> {
+    let hash = value.strip_prefix("media:")?;
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(hash)
+}
+
+/// Rewrite one wire message's media for the reading client (upstream
+/// `keepRefs` when `keep_refs`, else `hydrate`): user `files[]` refs stay
+/// refs (gaining `bytes`) only for opted-in clients while
+/// `experimental.media_blob` is on; otherwise refs inline to `data`.
+///
+/// Upstream split (core `session/blob.ts`): `keepRefs`/`loadMeta`
+/// (`:173-205`) and the media route `read` (`:226-244`) serve only blobs a
+/// `blob_ref` names — gone/unreferenced become the placeholder / 404 —
+/// while plain `hydrate`/`load` (`:61-74,106-136`) inlines any stored blob
+/// by hash existence alone, with no ref check. This fn follows upstream
+/// exactly: the `keep_refs` branches gate on `media_blob_referenced`, the
+/// plain inline branches intentionally do not (docs/r20-storage.md G5
+/// overstated the plain case; `media.test.ts:262-266` asserts the orphan
+/// placeholder only for the opted-in client plus route 404). Inline files
+/// become refs only when their blob is stored *and referenced* — offering
+/// an unreferenced stored blob as `media:<hash>` would hand the client a
+/// ref the media route 404s (upstream `keepRefs` never converts inline
+/// files to refs at all; the conversion here is retained for referenced
+/// blobs only, where the route can serve them).
+pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, keep_refs: bool) {
+    let unavailable_file = |file: &mut Value| {
+        let mime = file.get("mime").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let name = file.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+        if let Some(obj) = file.as_object_mut() {
+            obj.remove("uri");
+            obj.remove("bytes");
+            obj.insert(
+                "data".to_string(),
+                json!(base64_encode(media_unavailable_text(&mime, name.as_deref()).as_bytes())),
+            );
+            obj.insert("mime".to_string(), json!("text/plain"));
+            obj.entry("source".to_string()).or_insert_with(|| json!({"type": "inline"}));
+        }
+    };
+    if let Some(files) = wire.get_mut("files").and_then(|v| v.as_array_mut()) {
+        for file in files.iter_mut() {
+            let uri = file.get("uri").and_then(|v| v.as_str()).map(str::to_owned);
+            if let Some(uri) = uri {
+                if let Some(hash) = media_ref_hash_of(&uri) {
+                    let hash = hash.to_owned();
+                    let stored = s.engine.db.get_blob(&hash).ok().flatten();
+                    if keep_refs {
+                        if stored.is_some() && media_blob_referenced(s, &hash) {
+                            if let Some(obj) = file.as_object_mut() {
+                                obj.insert("bytes".to_string(), json!(stored.map(|(b, _)| b.len()).unwrap_or(0)));
+                            }
+                        } else {
+                            unavailable_file(file);
+                        }
+                    } else if let Some((bytes, _)) = stored {
+                        // Plain `hydrate`: upstream inlines by blob existence
+                        // alone (no ref check) — deliberate, see fn docstring.
+                        if let Some(obj) = file.as_object_mut() {
+                            obj.remove("uri");
+                            obj.remove("bytes");
+                            obj.insert("data".to_string(), json!(base64_encode(&bytes)));
+                        }
+                    } else {
+                        unavailable_file(file);
+                    }
+                    continue;
+                }
+            }
+            if keep_refs {
+                if let Some(data) = file.get("data").and_then(|v| v.as_str()).map(str::to_owned) {
+                    if let Some(bytes) = base64_decode(&data) {
+                        let hash = crate::storage::sha256_hex(&bytes);
+                        if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) && media_blob_referenced(s, &hash) {
+                            if let Some(obj) = file.as_object_mut() {
+                                obj.remove("data");
+                                obj.insert("uri".to_string(), json!(format!("media:{hash}")));
+                                obj.insert("bytes".to_string(), json!(bytes.len()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(content) = wire.get_mut("content").and_then(|v| v.as_array_mut()) {
+        for part in content.iter_mut() {
+            if part.get("type").and_then(|v| v.as_str()) != Some("tool") {
+                continue;
+            }
+            let Some(items) = part.pointer_mut("/state/content").and_then(|v| v.as_array_mut()) else {
+                continue;
+            };
+            for item in items {
+                if item.get("type").and_then(|v| v.as_str()) != Some("file") {
+                    continue;
+                }
+                let Some(uri) = item.get("uri").and_then(|v| v.as_str()).map(str::to_owned) else {
+                    continue;
+                };
+                if let Some(hash) = media_ref_hash_of(&uri) {
+                    let hash = hash.to_owned();
+                    let stored = s.engine.db.get_blob(&hash).ok().flatten();
+                    if keep_refs && stored.is_some() && media_blob_referenced(s, &hash) {
+                        continue;
+                    }
+                    if !keep_refs {
+                        // Plain `hydrate` (tool items): existence-only inline,
+                        // as upstream — deliberate, see fn docstring.
+                        if let Some((bytes, _)) = stored {
+                            let mime = item.get("mime").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("uri".to_string(), json!(format!("data:{mime};base64,{}", base64_encode(&bytes))));
+                            }
+                            continue;
+                        }
+                    }
+                    let mime = item.get("mime").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    let name = item.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+                    *item = json!({"type": "text", "text": media_unavailable_text(&mime, name.as_deref())});
+                } else if keep_refs {
+                    if let Some(payload) = uri.strip_prefix("data:").and_then(|u| u.split_once(',')).map(|(_, p)| p.to_owned()) {
+                        if let Some(bytes) = base64_decode(&payload) {
+                            let hash = crate::storage::sha256_hex(&bytes);
+                            if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) && media_blob_referenced(s, &hash) {
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert("uri".to_string(), json!(format!("media:{hash}")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn media_get(State(s): State<crate::AppState>, headers: HeaderMap, Path(hash): Path<String>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
+    let valid = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+    if !valid {
+        return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid media hash")).into_response();
+    }
+    // Serve from the durable content-addressed byte store (`Db` blobs),
+    // referenced blobs only (upstream `SessionBlob.read`): a stored but
+    // unreferenced blob reads as missing, with the same JSON 404 below —
+    // never an HTML fallback page, so generated clients see
+    // `application/json` here. The flag is not consulted: the route
+    // serves referenced blobs regardless of `experimental.media_blob`.
+    let found = match s.engine.db.get_blob(&hash) {
+        Ok(found) => found,
+        Err(e) => {
+            return err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("UnknownError", &e.to_string(), Vec::new()),
+            )
+            .into_response();
+        }
+    };
+    let Some((bytes, stored_mime)) = found else {
+        return err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "FileNotFoundError",
+                &format!("Media blob not found: {hash}"),
+                vec![("path", json!(format!("/api/experimental/media/{hash}")))],
+            ),
+        )
+        .into_response();
+    };
+    if !media_blob_referenced(&s, &hash) {
+        return err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "FileNotFoundError",
+                &format!("Media blob not found: {hash}"),
+                vec![("path", json!(format!("/api/experimental/media/{hash}")))],
+            ),
+        )
+        .into_response();
+    }
+    // Inline only raster images; every other stored mime is octet-stream
+    // (docs/r8-media-notes.md §4 media.get).
+    let mime_core = stored_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let content_type = match mime_core.as_str() {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => mime_core,
+        _ => "application/octet-stream".to_string(),
+    };
+    let etag = format!("\"{hash}\"");
+    let hs: Vec<(String, String)> = vec![
+        ("content-type".to_string(), content_type),
+        ("etag".to_string(), etag.clone()),
+        ("content-disposition".to_string(), "attachment".to_string()),
+        ("cache-control".to_string(), "private, max-age=31536000, immutable".to_string()),
+        (
+            "content-security-policy".to_string(),
+            "default-src 'none'; img-src 'self'; media-src 'self'; sandbox".to_string(),
+        ),
+        ("referrer-policy".to_string(), "no-referrer".to_string()),
+        ("x-content-type-options".to_string(), "nosniff".to_string()),
+    ];
+    if let Some(inm) = header_str(&headers, "if-none-match") {
+        if inm.split(',').any(|tag| tag.trim() == "*" || strip_weak(tag) == strip_weak(&etag)) {
+            return bytes_response(StatusCode::NOT_MODIFIED, hs, Vec::new());
+        }
+    }
+    let mut hs = hs;
+    hs.push(("content-length".to_string(), bytes.len().to_string()));
+    bytes_response(StatusCode::OK, hs, bytes)
+}
