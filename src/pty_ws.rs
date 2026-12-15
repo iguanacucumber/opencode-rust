@@ -1924,6 +1924,15 @@ fn normal_close_frame() -> Message {
     }))
 }
 
+/// Close frame carrying an explicit code and reason (ordinary connect
+/// `4404` "session exited"/"session not found").
+fn reason_close_frame(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
 /// Run one stdio shell over an established WebSocket until either side
 /// ends.
 ///
@@ -2565,6 +2574,186 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
     // next attach / snapshot (persistent-terminal semantics).
 }
 
+/// WebSocket handler for the ordinary `/api/pty/{ptyID}/connect` route.
+///
+/// Attaches to the existing hub child ([`PtyHandle`]) using the same
+/// subscriber/replay machinery as [`ws_handler_attached`], but speaks
+/// the ordinary PTY transport protocol (`handlers/pty.ts` +
+/// `PtyProtocol`): retained output is replayed as raw terminal chunks
+/// (valid UTF-8 as text, otherwise binary), followed by one binary
+/// cursor meta frame (`0x00` + `{"cursor":N}`), followed by live output
+/// as raw text/binary chunks. Text and binary input frames are forwarded
+/// to the child's stdin (`decodeInput` semantics: invalid UTF-8 binary
+/// input is dropped); a JSON resize frame recognised by [`parse_resize`]
+/// (e.g. `{"cols":120,"rows":40}`) is applied through
+/// [`PtyHandle::set_size`] instead of being written to the terminal.
+///
+/// `cursor`: `None` replays the full retained buffer, `Some(-1)` starts
+/// at the current end, and a non-negative offset replays from that
+/// absolute output offset (clamped to the retained ring). Disconnect
+/// detaches only this socket: the hub child and its replay ring survive
+/// for reconnects. An exited session closes with `4404` `"session exited"`
+/// before any frame; a session that vanished before attach closes `4404`
+/// `"session not found"`.
+pub async fn ws_handler_ordinary(mut ws: WebSocket, handle: PtyHandle, cursor: Option<i64>) {
+    let (close_tx, mut close_rx) = mpsc::unbounded_channel::<u16>();
+    let socket_id = register_pty_socket(close_tx);
+
+    if !handle.is_alive() {
+        let _ = ws.send(reason_close_frame(4404, "session exited")).await;
+        unregister_pty_socket(socket_id);
+        return;
+    }
+    let attachment_id = crate::types::gen_id("attach");
+    let grant = match handle.attach_subscribe(&attachment_id, false, false) {
+        Ok(grant) => grant,
+        Err(_) => {
+            let _ = ws.send(reason_close_frame(4404, "session not found")).await;
+            unregister_pty_socket(socket_id);
+            return;
+        }
+    };
+    // Keep the broadcast receiver alive for the lifetime of this
+    // attachment; ordinary clients do not consume persistent daemon
+    // broadcast frames, but dropping it would make the hub treat the
+    // subscriber as disconnected.
+    let _events = grant.events;
+    if !handle.is_alive() {
+        let _ = ws.send(reason_close_frame(4404, "session exited")).await;
+        handle.detach_subscriber(&attachment_id);
+        unregister_pty_socket(socket_id);
+        return;
+    }
+
+    let tail = handle.output_tail();
+    let from = match cursor {
+        Some(-1) => tail,
+        Some(n) if n >= 0 => u64::try_from(n).unwrap_or(0),
+        _ => 0,
+    };
+    let (replay, replay_end) = if from > tail {
+        (Vec::new(), tail)
+    } else {
+        match handle.read_range(from) {
+            Some(range) => (range.bytes, range.end_offset),
+            None => (Vec::new(), tail),
+        }
+    };
+    let mut last_offset = replay_end;
+    let mut send_failed = false;
+    if !replay.is_empty() && ws.send(output_frame(&replay)).await.is_err() {
+        send_failed = true;
+    }
+    if !send_failed {
+        // Cursor meta frame: 0x00 byte followed by UTF-8 JSON.
+        let meta = serde_json::json!({"cursor": replay_end}).to_string();
+        let mut frame = Vec::with_capacity(meta.len() + 1);
+        frame.push(0);
+        frame.extend_from_slice(meta.as_bytes());
+        if ws.send(Message::Binary(frame.into())).await.is_err() {
+            send_failed = true;
+        }
+    }
+    if send_failed {
+        handle.detach_subscriber(&attachment_id);
+        unregister_pty_socket(socket_id);
+        return;
+    }
+
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(INPUT_CHANNEL_CAPACITY);
+    let writer_handle = handle.clone();
+    std::thread::spawn(move || {
+        while let Some(bytes) = input_rx.blocking_recv() {
+            if writer_handle.write_input(&bytes).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut sent_close_frame = false;
+    let mut client_close_received = false;
+    'outer: loop {
+        tokio::select! {
+            biased;
+            close_code = close_rx.recv() => {
+                if let Some(code) = close_code {
+                    let _ = ws.send(pty_close_frame(code)).await;
+                    sent_close_frame = true;
+                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                        while let Some(Ok(message)) = ws.next().await {
+                            if matches!(message, Message::Close(_)) {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                }
+                break 'outer;
+            }
+            message = ws.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        let text = text.to_string();
+                        if let Some(size) = parse_resize(&text) {
+                            handle.set_size(size);
+                            continue;
+                        }
+                        if input_tx.send(text.into_bytes()).await.is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let bytes = bytes.to_vec();
+                        // `PtyProtocol.decodeInput` decodes binary frames
+                        // as fatal UTF-8 and drops invalid input.
+                        if std::str::from_utf8(&bytes).is_ok() && input_tx.send(bytes).await.is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) => {
+                        client_close_received = true;
+                        break 'outer;
+                    }
+                    None => break 'outer,
+                    Some(Err(err)) => {
+                        tracing::debug!("pty_ws: ordinary websocket receive ended: {err}");
+                        break 'outer;
+                    }
+                }
+            }
+            _tick = tokio::time::sleep(Duration::from_millis(10)) => {
+                let Some(range) = handle.read_range(last_offset) else {
+                    break 'outer;
+                };
+                if !range.bytes.is_empty() {
+                    last_offset = range.end_offset;
+                    if ws.send(output_frame(&range.bytes)).await.is_err() {
+                        break 'outer;
+                    }
+                }
+                if !handle.is_alive() && handle.output_complete() && last_offset >= handle.output_tail() {
+                    let _ = ws.send(normal_close_frame()).await;
+                    sent_close_frame = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    handle.detach_subscriber(&attachment_id);
+    unregister_pty_socket(socket_id);
+    if sent_close_frame {
+        // Close frame already sent (normal exit or location reload).
+    } else if client_close_received {
+        // Drive tungstenite's queued close echo onto the wire.
+        let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
+    } else {
+        let _ = ws.send(Message::Close(None)).await;
+    }
+    drop(input_tx);
+}
+
 /// Lifetime of a connect ticket, in seconds (matches the `expires_in: 300`
 /// reported by the connect-token routes).
 pub const TICKET_TTL_SECS: u64 = 300;
@@ -2572,9 +2761,20 @@ pub const TICKET_TTL_SECS: u64 = 300;
 /// Lifetime of a connect ticket.
 pub const TICKET_TTL: Duration = Duration::from_secs(TICKET_TTL_SECS);
 
-/// Store of single-use PTY connect tickets, mapping ticket -> `(pty_id,
-/// expiry)`. Minting returns a `ticket_...` id ([`crate::types::gen_id`])
-/// bound to one PTY session; a connect attempt must present it to [`TicketStore::consume`].
+/// Scoped ticket stored in [`TicketStore`]: bound to a PTY id and the
+/// request location directory (upstream `PtyTicket` target + directory).
+#[derive(Debug, Clone)]
+struct ScopedTicket {
+    pty_id: String,
+    directory: String,
+    expiry: Instant,
+}
+
+/// Store of single-use PTY connect tickets, mapping ticket -> binding +
+/// expiry. Minting returns a `ticket_...` id ([`crate::types::gen_id`])
+/// bound to one PTY session (legacy [`TicketStore::mint`]) or to one
+/// PTY session + directory ([`TicketStore::mint_scoped`]); a connect
+/// attempt must present it to the matching consume method.
 ///
 /// Consumption semantics (upstream behaviour for a wrong-pty attempt is
 /// unverified, so this is the documented choice):
@@ -2584,14 +2784,17 @@ pub const TICKET_TTL: Duration = Duration::from_secs(TICKET_TTL_SECS);
 /// - An expired ticket (expiry `<= now`, i.e. at or after `mint + 300s`)
 ///   is rejected *and* removed on sight. Expired entries are also pruned
 ///   opportunistically on every mint.
-/// - A ticket presented for the wrong PTY is rejected but **not** removed
-///   or consumed: a misrouted or mistyped attempt does not burn the
-///   legitimate ticket, which stays usable by the correct PTY until it
-///   expires (or is pruned on a later mint).
+/// - A ticket presented for the wrong PTY (or, for scoped tickets, the
+///   wrong directory) is rejected but **not** removed or consumed: a
+///   misrouted or mistyped attempt does not burn the legitimate ticket,
+///   which stays usable by the correct target until it expires (or is
+///   pruned on a later mint).
 /// - An unknown ticket is rejected; there is nothing to remove.
 pub struct TicketStore {
-    /// Live tickets by id: ticket -> `(pty_id, expiry instant)`.
+    /// Legacy live tickets by id: ticket -> `(target, expiry instant)`.
     pub inner: Mutex<HashMap<String, (String, Instant)>>,
+    /// Scoped tickets by id: ticket -> `(pty_id, directory, expiry)`.
+    scoped: Mutex<HashMap<String, ScopedTicket>>,
 }
 
 impl Default for TicketStore {
@@ -2606,11 +2809,16 @@ impl TicketStore {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            scoped: Mutex::new(HashMap::new()),
         }
     }
 
     fn prune_expired(inner: &mut HashMap<String, (String, Instant)>, now: Instant) {
         inner.retain(|_, (_, expiry)| *expiry > now);
+    }
+
+    fn prune_scoped_expired(inner: &mut HashMap<String, ScopedTicket>, now: Instant) {
+        inner.retain(|_, ticket| ticket.expiry > now);
     }
 
     /// Mint a ticket for `pty_id`, expiring [`TICKET_TTL`] from now.
@@ -2662,11 +2870,68 @@ impl TicketStore {
         true
     }
 
+    /// Mint a ticket bound to `pty_id` *and* `directory`, expiring
+    /// [`TICKET_TTL`] from now. Used by the ordinary `/api/pty` connect
+    /// flow so a ticket minted for one location cannot be replayed in
+    /// another.
+    #[must_use]
+    pub fn mint_scoped(&self, pty_id: &str, directory: &str) -> String {
+        self.mint_scoped_at(pty_id, directory, Instant::now())
+    }
+
+    /// Like [`TicketStore::mint_scoped`], stamped at the injected `now`.
+    #[must_use]
+    pub fn mint_scoped_at(&self, pty_id: &str, directory: &str, now: Instant) -> String {
+        let expiry = now + TICKET_TTL;
+        let mut scoped = lock(&self.scoped);
+        Self::prune_scoped_expired(&mut scoped, now);
+        loop {
+            let ticket = crate::types::gen_id("ticket");
+            if !scoped.contains_key(&ticket) {
+                scoped.insert(
+                    ticket.clone(),
+                    ScopedTicket {
+                        pty_id: pty_id.to_owned(),
+                        directory: directory.to_owned(),
+                        expiry,
+                    },
+                );
+                return ticket;
+            }
+        }
+    }
+
+    /// Consume a scoped `ticket` for `pty_id` + `directory` at the
+    /// current instant. Single-use; expiry removes; a wrong binding is
+    /// rejected without burning the ticket.
+    pub fn consume_scoped(&self, ticket: &str, pty_id: &str, directory: &str) -> bool {
+        self.consume_scoped_at(ticket, pty_id, directory, Instant::now())
+    }
+
+    /// Like [`TicketStore::consume_scoped`], evaluated at the injected
+    /// `now` (deterministic tests / clock injection).
+    pub fn consume_scoped_at(&self, ticket: &str, pty_id: &str, directory: &str, now: Instant) -> bool {
+        let mut scoped = lock(&self.scoped);
+        let Some(bound) = scoped.get(ticket).cloned() else {
+            return false;
+        };
+        if bound.expiry <= now {
+            scoped.remove(ticket);
+            return false;
+        }
+        if bound.pty_id != pty_id || bound.directory != directory {
+            // Wrong binding: rejected, but the ticket is NOT consumed.
+            return false;
+        }
+        scoped.remove(ticket);
+        true
+    }
+
     /// Number of stored tickets (including expired ones not yet pruned
     /// by a mint or a consume attempt).
     #[must_use]
     pub fn len(&self) -> usize {
-        lock(&self.inner).len()
+        lock(&self.inner).len() + lock(&self.scoped).len()
     }
 
     /// Whether no tickets are stored.
@@ -2937,6 +3202,25 @@ mod tests {
             "ticket still usable by the correct PTY after a wrong-PTY attempt"
         );
         assert!(!store.consume(&ticket, "pty_right"), "and only once");
+    }
+
+    #[test]
+    fn scoped_ticket_binds_pty_and_directory_single_use() {
+        let store = TicketStore::new();
+        let ticket = store.mint_scoped("pty_1", "/work/a");
+        assert_eq!(store.len(), 1);
+
+        assert!(!store.consume_scoped(&ticket, "pty_1", "/work/b"), "wrong directory rejected");
+        assert!(!store.consume_scoped(&ticket, "pty_2", "/work/a"), "wrong PTY rejected");
+        assert_eq!(store.len(), 1, "wrong-binding attempts do not burn the ticket");
+        assert!(store.consume_scoped(&ticket, "pty_1", "/work/a"), "matching binding consumes once");
+        assert!(store.is_empty());
+        assert!(!store.consume_scoped(&ticket, "pty_1", "/work/a"), "replay fails");
+
+        let t0 = Instant::now();
+        let stale = store.mint_scoped_at("pty_1", "/work/a", t0);
+        assert!(!store.consume_scoped_at(&stale, "pty_1", "/work/a", t0 + TICKET_TTL));
+        assert!(store.is_empty(), "expired scoped ticket removed on consume attempt");
     }
 
     #[test]

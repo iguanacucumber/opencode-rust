@@ -228,7 +228,7 @@ fn http_delete(port: u16, path: &str) -> (u16, String) {
 }
 
 fn try_http_request(method: &str, port: u16, path: &str, body: Option<&str>) -> std::io::Result<(u16, String)> {
-    try_http_request_with_header(method, port, path, body, None)
+    try_http_request_with_headers(method, port, path, body, &[])
 }
 
 fn try_http_request_with_header(
@@ -237,6 +237,17 @@ fn try_http_request_with_header(
     path: &str,
     body: Option<&str>,
     extra_header: Option<&str>,
+) -> std::io::Result<(u16, String)> {
+    let headers: Vec<&str> = extra_header.into_iter().collect();
+    try_http_request_with_headers(method, port, path, body, &headers)
+}
+
+fn try_http_request_with_headers(
+    method: &str,
+    port: u16,
+    path: &str,
+    body: Option<&str>,
+    extra_headers: &[&str],
 ) -> std::io::Result<(u16, String)> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
@@ -249,7 +260,7 @@ fn try_http_request_with_header(
         request.push_str("Content-Type: application/json\r\n");
         request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
     }
-    if let Some(header) = extra_header {
+    for header in extra_headers {
         request.push_str(header);
         request.push_str("\r\n");
     }
@@ -259,6 +270,10 @@ fn try_http_request_with_header(
     stream.write_all(request.as_bytes())?;
     let raw = read_response(&mut stream)?;
     parse_response(&raw)
+}
+
+fn http_request_with_headers(port: u16, method: &str, path: &str, body: Option<&str>, headers: &[&str]) -> (u16, String) {
+    try_http_request_with_headers(method, port, path, body, headers).unwrap_or_else(|err| panic!("{method} {path} failed: {err}"))
 }
 
 fn read_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
@@ -466,13 +481,12 @@ fn worktree_list_shape() {
     assert_eq!(body.trim(), "[]", "worktree list bare array after refresh");
 }
 
-// --- /api/pty CRUD shape stubs (pty-transport.test.ts, fetch.test.ts) ---
+// --- /api/pty CRUD (pty-transport.test.ts, fetch.test.ts) ---
 
-/// `routes_misc` synthesizes PTY shapes without storing processes:
-/// create -> `status: "running"`, `pid: 0`, echoing title/command/args/cwd;
-/// get/update -> `status: "exited"`; delete -> 204; connect-token ->
-/// `{"ticket": "ticket_...", "expires_in": 300}`. Upstream drives a real
-/// `/bin/sh` over a websocket (see ignored transport cases below).
+/// Real hub-backed ordinary CRUD: create spawns `/bin/sh` with a real
+/// pid, get/update report the live running Info, connect-token mints a
+/// scoped ticket behind the `x-opencode-ticket: 1` guard, delete kills
+/// and removes the session.
 #[test]
 fn pty_crud_shape_stubs() {
     let server = start_server();
@@ -492,21 +506,23 @@ fn pty_crud_shape_stubs() {
     assert_contains(&body, &format!("\"cwd\":\"{dir}\""), "pty create cwd");
     assert_contains(&body, "\"title\":\"term\"", "pty create title");
     assert_contains(&body, "\"status\":\"running\"", "pty create status");
-    assert_contains(&body, "\"pid\":0", "pty create pid stub");
+    let pid = extract_u64_field(&body, "pid");
+    assert!(pid > 0, "pty create real pid: {body}");
 
     let path = format!("/api/pty/{id}");
     let (status, body) = http_get(server.port, &path);
     assert_eq!(status, 200, "GET {path} body: {body}");
     assert_contains(&body, &format!("\"id\":\"{id}\""), "pty get id");
-    assert_contains(&body, "\"status\":\"exited\"", "pty get status stub");
+    assert_contains(&body, "\"status\":\"running\"", "pty get live status");
+    assert_contains(&body, &format!("\"pid\":{pid}"), "pty get real pid");
 
     let (status, body) = http_put(server.port, &path, "{\"title\":\"renamed\"}");
     assert_eq!(status, 200, "PUT {path} body: {body}");
     assert_contains(&body, "\"title\":\"renamed\"", "pty update title");
-    assert_contains(&body, "\"status\":\"exited\"", "pty update status stub");
+    assert_contains(&body, "\"status\":\"running\"", "pty update live status");
 
     let token_path = format!("/api/pty/{id}/connect-token");
-    let (status, body) = http_post(server.port, &token_path, "{}");
+    let (status, body) = http_post_with_header(server.port, &token_path, "{}", "x-opencode-ticket: 1");
     assert_eq!(status, 200, "POST {token_path} body: {body}");
     let ticket = extract_field(&body, "ticket");
     assert!(ticket.starts_with("ticket_"), "ticket prefix: {ticket}");
@@ -514,21 +530,16 @@ fn pty_crud_shape_stubs() {
 
     let (status, body) = http_delete(server.port, &path);
     assert_eq!(status, 204, "DELETE {path} body: {body}");
+    let (status, _body) = http_get(server.port, &path);
+    assert_eq!(status, 404, "GET {path} after delete");
 }
 
-// --- /api/pty HTTP surface, granular (round 4) ---
-//
-// Granted cases split out of `pty_crud_shape_stubs` above. Upstream
-// shapes are cited inline; where the stateless stubs in `routes_misc.rs`
-// diverge from upstream the verified stub shape is asserted and the
-// divergence flagged — flip those assertions when the hub wiring in
-// docs/r4-pty-notes.md (item 2) lands. WS frame behaviour stays in the
-// ignored cases below.
+// --- /api/pty HTTP surface, granular (round 4, hub-backed) ---
 
 /// Create echoes command/args/cwd/title under a located `data` wrapper,
-/// with a fresh `pty_...` id and `status: "running"`
+/// with a fresh `pty_...` id, a real child pid, and `status: "running"`
 /// (pty-transport.test.ts:36 create; fetch.test.ts POST /api/pty ->
-/// `{data: {id}}`). `pid: 0` is the stub: the HTTP plane spawns nothing.
+/// `{data: {id}}`).
 #[test]
 fn pty_create_shape_fields_echo_command_cwd_args_title() {
     let server = start_server();
@@ -550,12 +561,17 @@ fn pty_create_shape_fields_echo_command_cwd_args_title() {
     assert_contains(&body, &format!("\"cwd\":\"{dir}\""), "pty create cwd echo");
     assert_contains(&body, "\"title\":\"term\"", "pty create title echo");
     assert_contains(&body, "\"status\":\"running\"", "pty create status");
-    assert_contains(&body, "\"pid\":0", "pty create pid stub");
+    let pid = extract_u64_field(&body, "pid");
+    assert!(pid > 0, "pty create pid is the real child pid: {body}");
+
+    let (status, _body) = http_delete(server.port, &format!("/api/pty/{id}"));
+    assert_eq!(status, 204, "cleanup DELETE /api/pty/{id}");
 }
 
-/// Defaults: an empty create body echoes `title: "pty"`, `command: ""`,
-/// `args: []`, and the server directory as cwd (routes_misc `pty_create`
-/// fallbacks), and successive creates mint distinct ids.
+/// Defaults: an empty create body resolves the default shell, title
+/// `Terminal <last4>`, `args: []`, and the server directory as cwd
+/// (upstream core `Pty.create`), and successive creates mint distinct
+/// ids.
 #[test]
 fn pty_create_defaults_and_distinct_ids() {
     let server = start_server();
@@ -565,24 +581,26 @@ fn pty_create_defaults_and_distinct_ids() {
     assert_eq!(status, 200, "POST /api/pty defaults body: {body}");
     let first = extract_field(&body, "id");
     assert!(first.starts_with("pty_"), "pty default id prefix: {first}");
-    assert_contains(&body, "\"title\":\"pty\"", "pty create default title");
-    assert_contains(&body, "\"command\":\"\"", "pty create default command");
+    assert_contains(&body, "\"title\":\"Terminal ", "pty create default title");
     assert_contains(&body, "\"args\":[]", "pty create default args");
     assert_contains(&body, &format!("\"cwd\":\"{dir}\""), "pty create default cwd is server directory");
     assert_contains(&body, "\"status\":\"running\"", "pty create default status");
+    assert!(extract_u64_field(&body, "pid") > 0, "pty create default real pid: {body}");
+    let command = extract_field(&body, "command");
+    assert!(!command.is_empty(), "pty create default command resolved: {body}");
 
     let (status, body) = http_post(server.port, "/api/pty", "{}");
     assert_eq!(status, 200, "POST /api/pty second body: {body}");
     let second = extract_field(&body, "id");
     assert_ne!(first, second, "successive pty creates must mint distinct ids");
+    let _ = http_delete(server.port, &format!("/api/pty/{first}"));
+    let _ = http_delete(server.port, &format!("/api/pty/{second}"));
 }
 
-/// List after create. Upstream lists live terminals, so the created id
-/// should appear here; the local `list_pty` stub is stateless and always
-/// answers `data: []` (divergence flagged — flip to contains-created
-/// when hub-backed listing lands).
+/// List returns live hub entries (not a constant `[]`), including exited
+/// sessions retained until removal.
 #[test]
-fn pty_list_shape_after_create_stub_retains_nothing() {
+fn pty_list_contains_created_hub_entry() {
     let server = start_server();
     let dir = server.directory.display().to_string();
 
@@ -590,7 +608,7 @@ fn pty_list_shape_after_create_stub_retains_nothing() {
     assert_eq!(status, 200, "GET /api/pty before create body: {body}");
     assert_contains(&body, "\"data\":[]", "pty list before create");
 
-    let create = format!("{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"sleep 30\"],\"cwd\":\"{dir}\"}}");
+    let create = format!("{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"sleep 30\"],\"cwd\":\"{dir}\",\"title\":\"listed\"}}");
     let (status, body) = http_post(server.port, "/api/pty", &create);
     assert_eq!(status, 200, "POST /api/pty body: {body}");
     let id = extract_field(&body, "id");
@@ -599,18 +617,21 @@ fn pty_list_shape_after_create_stub_retains_nothing() {
     let (status, body) = http_get(server.port, "/api/pty");
     assert_eq!(status, 200, "GET /api/pty after create body: {body}");
     assert_contains(&body, "\"location\"", "pty list location wrapper");
-    assert_contains(
-        &body,
-        "\"data\":[]",
-        "pty list stub after create (upstream would contain the created id)",
-    );
+    assert_contains(&body, &format!("\"id\":\"{id}\""), "pty list contains created id");
+    assert_contains(&body, "\"title\":\"listed\"", "pty list carries created title");
+    assert_contains(&body, "\"status\":\"running\"", "pty list carries live status");
+
+    let (status, _body) = http_delete(server.port, &format!("/api/pty/{id}"));
+    assert_eq!(status, 204, "cleanup DELETE /api/pty/{id}");
+    let (status, body) = http_get(server.port, "/api/pty");
+    assert_eq!(status, 200, "GET /api/pty after delete body: {body}");
+    assert!(!body.contains(&id), "deleted pty leaves the list: {body}");
 }
 
 /// Connect-token shape: located `{ticket: "ticket_...", expires_in: 300}`
-/// (fetch.test.ts POST /api/pty/{id}/connect-token -> `{data: {ticket}}`;
-/// pty-transport.test.ts:50 consumes `token.data.ticket`). The stub mints
-/// without storing, so no consumption is asserted here — that needs the
-/// WS connect route (ignored cases below). Successive mints differ.
+/// behind the `x-opencode-ticket: 1` mint guard (fetch.test.ts POST
+/// /api/pty/{id}/connect-token -> `{data: {ticket}}`;
+/// pty-transport.test.ts:50 consumes `token.data.ticket`).
 #[test]
 fn pty_connect_token_shape() {
     let server = start_server();
@@ -622,17 +643,185 @@ fn pty_connect_token_shape() {
     let id = extract_field(&body, "id");
 
     let token_path = format!("/api/pty/{id}/connect-token");
-    let (status, body) = http_post(server.port, &token_path, "{}");
+    let (status, body) = http_post_with_header(server.port, &token_path, "{}", "x-opencode-ticket: 1");
     assert_eq!(status, 200, "POST {token_path} body: {body}");
     let ticket = extract_field(&body, "ticket");
     assert!(ticket.starts_with("ticket_"), "ticket prefix: {ticket}");
     assert_contains(&body, "\"expires_in\":300", "pty connect-token expires_in");
     assert_contains(&body, "\"location\"", "pty connect-token location wrapper");
 
-    let (status, body) = http_post(server.port, &token_path, "{}");
+    let (status, body) = http_post_with_header(server.port, &token_path, "{}", "x-opencode-ticket: 1");
     assert_eq!(status, 200, "POST {token_path} again body: {body}");
     let second = extract_field(&body, "ticket");
     assert_ne!(ticket, second, "successive connect-tokens must differ");
+    let _ = http_delete(server.port, &format!("/api/pty/{id}"));
+}
+
+/// Connect-token guards (`handlers/pty.ts`): missing/wrong
+/// `x-opencode-ticket` header or disallowed Origin -> 403 `ForbiddenError`
+/// `"Invalid PTY connect token request"`; valid header with missing id ->
+/// 404 `PtyNotFoundError`; same-host Origin passes.
+#[test]
+fn pty_connect_token_guards_header_origin_and_missing_id() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_ordinary_pty(server.port, &dir);
+    let token_path = format!("/api/pty/{id}/connect-token");
+
+    for headers in [
+        vec![],
+        vec!["x-opencode-ticket: 0"],
+        vec!["x-opencode-ticket: 1", "Origin: https://evil.example"],
+        vec!["x-opencode-ticket: 1", "Origin: https://untrusted.invalid"],
+    ] {
+        let (status, body) = http_request_with_headers(server.port, "POST", &token_path, Some("{}"), &headers);
+        assert_eq!(status, 403, "POST {token_path} headers {headers:?} body: {body}");
+        assert_contains(&body, "\"_tag\":\"ForbiddenError\"", "connect-token guard _tag");
+        assert_contains(
+            &body,
+            "\"message\":\"Invalid PTY connect token request\"",
+            "connect-token guard upstream message",
+        );
+        assert!(!body.contains("\"ticket\""), "guard must not mint a ticket: {body}");
+    }
+
+    let same_host = format!("Origin: http://{HOST}:{}", server.port);
+    let headers = ["x-opencode-ticket: 1", same_host.as_str()];
+    let (status, body) = http_request_with_headers(server.port, "POST", &token_path, Some("{}"), &headers);
+    assert_eq!(status, 200, "same-host origin passes guard body: {body}");
+    assert!(extract_field(&body, "ticket").starts_with("ticket_"));
+
+    let missing = "/api/pty/pty_missing/connect-token";
+    let (status, body) = http_post_with_header(server.port, missing, "{}", "x-opencode-ticket: 1");
+    assert_eq!(status, 404, "POST {missing} with guard header body: {body}");
+    assert_contains(&body, "\"_tag\":\"PtyNotFoundError\"", "missing id token _tag");
+    assert_contains(&body, "\"ptyID\":\"pty_missing\"", "missing id token ptyID");
+    assert_contains(
+        &body,
+        "\"message\":\"PTY session not found: pty_missing\"",
+        "missing id token message",
+    );
+
+    let (status, body) = http_post(server.port, missing, "{}");
+    assert_eq!(status, 403, "POST {missing} without guard header body: {body}");
+    assert_contains(&body, "\"_tag\":\"ForbiddenError\"", "missing id without header _tag");
+
+    let _ = http_delete(server.port, &format!("/api/pty/{id}"));
+}
+
+/// Create threads env/cwd/title to the real child; an exited session
+/// stays observable with its exit code until removed; unknown ids 404.
+#[test]
+fn pty_create_env_cwd_and_exit_status_lifecycle() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let marker = server.directory.join("env-marker.txt");
+    let script = format!("printf '%s' \"$PTY_ENV_MARKER\" > {}; exec sleep 30", marker.display());
+    let create = serde_json::json!({
+        "command": "/bin/sh",
+        "args": ["-c", script],
+        "cwd": dir,
+        "env": {"PTY_ENV_MARKER": "env-ok"},
+        "title": "env-term"
+    })
+    .to_string();
+    let (status, body) = http_post(server.port, "/api/pty", &create);
+    assert_eq!(status, 200, "POST /api/pty env body: {body}");
+    let id = extract_field(&body, "id");
+    assert_contains(&body, "\"title\":\"env-term\"", "env create title");
+    assert_contains(&body, "\"command\":\"/bin/sh\"", "env create command");
+    assert_contains(&body, &format!("\"cwd\":\"{dir}\""), "env create cwd");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&marker).ok().as_deref() == Some("env-ok") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "child never observed env PTY_ENV_MARKER=env-ok");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let path = format!("/api/pty/{id}");
+    let (status, _body) = http_delete(server.port, &path);
+    assert_eq!(status, 204, "DELETE {path} env session");
+
+    let create = format!("{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"exit 7\"],\"cwd\":\"{dir}\",\"title\":\"exit-term\"}}");
+    let (status, body) = http_post(server.port, "/api/pty", &create);
+    assert_eq!(status, 200, "POST /api/pty exit body: {body}");
+    let exited_id = extract_field(&body, "id");
+    let path = format!("/api/pty/{exited_id}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = http_get(server.port, &path);
+        assert_eq!(status, 200, "GET {path} polling exit body: {body}");
+        if body.contains("\"status\":\"exited\"") {
+            assert_contains(&body, "\"exitCode\":7", "exited session carries exitCode");
+            break;
+        }
+        assert!(Instant::now() < deadline, "session never exited: {body}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let (status, body) = http_get(server.port, "/api/pty");
+    assert_eq!(status, 200, "GET /api/pty with exited session body: {body}");
+    assert_contains(&body, &format!("\"id\":\"{exited_id}\""), "exited session retained in list");
+    assert_contains(&body, "\"exitCode\":7", "exited session list carries exitCode");
+    let (status, _body) = http_delete(server.port, &path);
+    assert_eq!(status, 204, "DELETE {path} exited session");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 404, "GET {path} after deleting exited session body: {body}");
+}
+
+/// Tickets are single-use and bound to ptyID+directory: a wrong directory
+/// or wrong PTY is 403 without burning the ticket; replay is 403; a
+/// valid-bound ticket for a deleted session reaches the 404 pre-upgrade.
+#[test]
+fn pty_connect_ticket_is_bound_to_pty_and_directory() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_ordinary_pty(server.port, &dir);
+    let other = create_ordinary_pty(server.port, &dir);
+    let dir_q = format!("location%5Bdirectory%5D={dir}");
+    let token_path = format!("/api/pty/{id}/connect-token?{dir_q}");
+
+    let (status, body) = http_post_with_header(server.port, &token_path, "{}", "x-opencode-ticket: 1");
+    assert_eq!(status, 200, "mint scoped ticket body: {body}");
+    let ticket = extract_field(&body, "ticket");
+
+    // Wrong location directory -> 403, ticket not consumed.
+    let wrong_dir = format!("/api/pty/{id}/connect?ticket={ticket}&location%5Bdirectory%5D=/tmp");
+    let (status, body) = http_get(server.port, &wrong_dir);
+    assert_eq!(status, 403, "wrong-directory ticket body: {body}");
+
+    // Wrong PTY id -> 403, ticket not consumed.
+    let wrong_pty = format!("/api/pty/{other}/connect?ticket={ticket}&{dir_q}");
+    let (status, body) = http_get(server.port, &wrong_pty);
+    assert_eq!(status, 403, "wrong-pty ticket body: {body}");
+
+    // Disallowed Origin with a valid ticket -> 403 before consuming.
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}&{dir_q}");
+    let (status, body) = http_request_with_headers(server.port, "GET", &path, None, &["Origin: https://evil.example"]);
+    assert_eq!(status, 403, "wrong-origin connect body: {body}");
+
+    // Correct binding still upgrades 101.
+    let (stream, status_line) = ws_connect(server.port, &path, &[]);
+    assert!(status_line.contains("101"), "scoped ticket connects: {status_line}");
+    drop(stream);
+
+    // Replay of the consumed ticket -> 403.
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 403, "replayed scoped ticket body: {body}");
+
+    // Valid-bound ticket after delete -> 404 PtyNotFoundError.
+    let deleted_ticket = mint_ordinary_connect_ticket(server.port, &other);
+    let delete_path = format!("/api/pty/{other}");
+    let (status, _body) = http_delete(server.port, &delete_path);
+    assert_eq!(status, 204, "DELETE {delete_path}");
+    let path = format!("/api/pty/{other}/connect?ticket={deleted_ticket}");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 404, "valid ticket after delete body: {body}");
+    assert_contains(&body, "\"_tag\":\"PtyNotFoundError\"", "connect-after-delete _tag");
+    assert_contains(&body, &format!("\"ptyID\":\"{other}\""), "connect-after-delete ptyID");
+
+    let _ = http_delete(server.port, &format!("/api/pty/{id}"));
 }
 
 // --- Ordinary PTY connect ticket gate (round 8, active) ---
@@ -773,16 +962,14 @@ fn pty_connect_with_minted_ticket_passes_ticket_gate() {
 /// get errors: pty-transport.test.ts:176 expects the client get to
 /// reject once the terminal is killed, and workerd.test.ts:340 pins
 /// `Pty.NotFoundError` for an unknown id (a still-registered exited
-/// terminal instead GETs 200 "exited", pty-transport.test.ts:114). The
-/// stub `pty_get` synthesizes 200 "exited" for any id — deleted or
-/// never-created alike — so that verified shape is asserted here and
-/// the 404 divergence flagged.
+/// terminal GETs 200 "exited"; a deleted or never-created id 404s with
+/// the bare upstream `PtyNotFoundErrorEncoded` body).
 #[test]
-fn pty_delete_then_get_stub_shape() {
+fn pty_delete_then_get_404_and_unknown_404() {
     let server = start_server();
     let dir = server.directory.display().to_string();
 
-    let create = format!("{{\"command\":\"/bin/sh\",\"cwd\":\"{dir}\"}}");
+    let create = format!("{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"sleep 30\"],\"cwd\":\"{dir}\"}}");
     let (status, body) = http_post(server.port, "/api/pty", &create);
     assert_eq!(status, 200, "POST /api/pty body: {body}");
     let id = extract_field(&body, "id");
@@ -792,15 +979,28 @@ fn pty_delete_then_get_stub_shape() {
     assert_eq!(status, 204, "DELETE {path} body: {body}");
 
     let (status, body) = http_get(server.port, &path);
-    assert_eq!(status, 200, "GET {path} after delete (stub) body: {body}");
-    assert_contains(&body, &format!("\"id\":\"{id}\""), "pty get after delete id echo");
-    assert_contains(&body, "\"status\":\"exited\"", "pty get after delete status stub");
+    assert_eq!(status, 404, "GET {path} after delete body: {body}");
+    assert_contains(&body, "\"_tag\":\"PtyNotFoundError\"", "pty get after delete _tag");
+    assert_contains(&body, &format!("\"ptyID\":\"{id}\""), "pty get after delete ptyID");
+    assert_contains(
+        &body,
+        &format!("\"message\":\"PTY session not found: {id}\""),
+        "pty get after delete message",
+    );
 
     let missing = "/api/pty/pty_doesnotexist";
     let (status, body) = http_get(server.port, missing);
-    assert_eq!(status, 200, "GET {missing} (stub) body: {body}");
-    assert_contains(&body, "\"id\":\"pty_doesnotexist\"", "pty get unknown id echo");
-    assert_contains(&body, "\"status\":\"exited\"", "pty get unknown status stub");
+    assert_eq!(status, 404, "GET {missing} body: {body}");
+    assert_contains(&body, "\"_tag\":\"PtyNotFoundError\"", "pty get unknown _tag");
+    assert_contains(&body, "\"ptyID\":\"pty_doesnotexist\"", "pty get unknown ptyID");
+
+    let (status, body) = http_delete(server.port, missing);
+    assert_eq!(status, 404, "DELETE {missing} body: {body}");
+    assert_contains(&body, "\"_tag\":\"PtyNotFoundError\"", "pty delete unknown _tag");
+
+    let (status, body) = http_put(server.port, missing, "{\"title\":\"x\"}");
+    assert_eq!(status, 404, "PUT {missing} body: {body}");
+    assert_contains(&body, "\"_tag\":\"PtyNotFoundError\"", "pty update unknown _tag");
 }
 
 // --- /api/experimental/persistent-pty control plane (round 6, active) ---
@@ -1418,6 +1618,86 @@ fn create_interactive_ordinary_pty(port: u16, dir: &str) -> String {
     id
 }
 
+/// Creates an ordinary hub-backed PTY running `/bin/sh -c script`.
+fn create_ordinary_script_pty(port: u16, dir: &str, script: &str, title: &str) -> String {
+    let body = serde_json::json!({
+        "command": "/bin/sh",
+        "args": ["-c", script],
+        "cwd": dir,
+        "title": title,
+    })
+    .to_string();
+    let (status, resp) = http_post(port, "/api/pty", &body);
+    assert_eq!(status, 200, "POST /api/pty script body: {resp}");
+    let id = extract_field(&resp, "id");
+    assert!(id.starts_with("pty_"), "script pty id prefix: {id}");
+    id
+}
+
+/// Reads ordinary PTY frames until the binary cursor meta frame
+/// (`0x00` + `{"cursor":N}`), returning accumulated raw output and the
+/// absolute cursor. Panics on close or timeout before the meta frame.
+fn ws_read_until_cursor(stream: &mut TcpStream, timeout: Duration) -> (String, u64) {
+    let deadline = Instant::now() + timeout;
+    let mut output = String::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for ordinary PTY cursor frame");
+        let Some((opcode, payload)) = ws_recv_frame_bytes(stream, remaining) else {
+            panic!("EOF waiting for ordinary PTY cursor frame; output so far: {output:?}");
+        };
+        match opcode {
+            8 => panic!("close before ordinary PTY cursor frame; output: {output:?}"),
+            1 => output.push_str(&String::from_utf8_lossy(&payload)),
+            2 => {
+                if payload.first() == Some(&0) {
+                    let value: serde_json::Value = serde_json::from_slice(&payload[1..]).expect("cursor meta frame is JSON");
+                    let cursor = value
+                        .get("cursor")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or_else(|| panic!("cursor meta frame: {}", String::from_utf8_lossy(&payload[1..])));
+                    return (output, cursor);
+                }
+                output.push_str(&String::from_utf8_lossy(&payload));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Waits for a server close frame, discarding any output frames before it.
+fn ws_wait_close(stream: &mut TcpStream, timeout: Duration) -> (u16, String) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for close frame");
+        let Some((opcode, payload)) = ws_recv_frame_bytes(stream, remaining) else {
+            panic!("EOF before close frame");
+        };
+        if opcode == 8 {
+            let code = payload
+                .get(0..2)
+                .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+                .unwrap_or(1005);
+            let reason = String::from_utf8_lossy(payload.get(2..).unwrap_or(&[])).into_owned();
+            return (code, reason);
+        }
+    }
+}
+
+/// Waits until the server echoes a close frame or ends the TCP stream.
+fn ws_wait_close_or_eof(stream: &mut TcpStream, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match ws_recv_frame_bytes(stream, remaining.max(Duration::from_millis(1))) {
+            Some((8, _)) | None => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
 /// Create ordinary PTY, mint a ticket (`x-opencode-ticket: 1` mint
 /// guard via `mint_ordinary_connect_ticket`), then WS-connect with
 /// `?ticket=` -> 101 upgrade (upstream pty-transport.test.ts connect;
@@ -1472,15 +1752,12 @@ fn pty_ws_send_echo_hello_ws_receives_output() {
     );
 }
 
-// --- WebSocket PTY transport: flipped + structural (pty-socket / pty-transport) ---
+// --- WebSocket PTY transport: hub attach (pty-socket / pty-transport) ---
 
 /// Upstream: pty-socket.test.ts:46 — input delivered in order, detach on
-/// client close (1000). Round 11 real body over the public WS surface:
-/// the internal detach callback is not exposed, so detach is asserted
-/// by its externally visible effects — the server answers the client
-/// close (1000) with its own close frame/EOF, and the per-connection
-/// shell does not survive it (a variable exported on the first
-/// connection is gone on a fresh one, which spawns a new child).
+/// client close (1000). The hub child survives the client disconnect;
+/// a reconnect attaches to the same process and its exported shell
+/// state is still present (replay carries earlier output too).
 #[test]
 fn pty_socket_delivers_input_in_order_and_detaches_on_client_close() {
     let server = start_server();
@@ -1508,57 +1785,39 @@ fn pty_socket_delivers_input_in_order_and_detaches_on_client_close() {
     ws_send_text(&mut stream, "export PTY_ORDER_VAR=order-var\n");
     let _ = ws_recv_until(&mut stream, "PTY_ORDER_VAR=order-var", Duration::from_secs(5));
     ws_send_close(&mut stream);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_close_or_eof = false;
-    while Instant::now() < deadline {
-        match ws_recv_frame(&mut stream, deadline - Instant::now()) {
-            Some((8, _)) | None => {
-                saw_close_or_eof = true;
-                break;
-            }
-            Some(_) => {}
-        }
-    }
-    assert!(saw_close_or_eof, "server ends the connection after client close (1000)");
+    assert!(
+        ws_wait_close_or_eof(&mut stream, Duration::from_secs(5)),
+        "server ends the connection after client close (1000)"
+    );
     drop(stream);
 
-    // Detached child is gone server-side: a reconnect spawns a fresh
-    // shell that never saw the export. The needle is the produced
-    // output form; the typed line does not contain it contiguously.
+    // The hub child survives disconnect: a reconnect attaches to the
+    // same shell whose exported state is still present.
     let ticket = mint_ordinary_connect_ticket(server.port, &id);
     let path = format!("/api/pty/{id}/connect?ticket={ticket}");
     let (mut stream, _) = ws_connect(server.port, &path, &[]);
     ws_send_text(&mut stream, "echo \"var:${PTY_ORDER_VAR:-gone}\"\n");
-    // Needle is the produced-output form only: the echoed input line
-    // contains `var:${…:-gone}`, never contiguous `var:gone`.
-    let received = ws_recv_until(&mut stream, "var:gone", Duration::from_secs(5));
+    let received = ws_recv_until(&mut stream, "var:order-var", Duration::from_secs(5));
     assert!(
-        received.contains("var:gone") && !received.contains("var:order-var"),
-        "fresh connection after client-close detach has no exported state: {received:?}"
+        received.contains("var:order-var") && !received.contains("var:gone"),
+        "reconnect attaches to the surviving hub shell with exported state: {received:?}"
     );
 }
 
 /// Upstream: pty-socket.test.ts:58 — queued output written through the
-/// close frame, nothing after close, then detach. Round 11 real body:
-/// a one-shot command (`echo queued-one; echo queued-two`) exits on
-/// its own, so the ws handler's output channel drains both queued
-/// lines before the output EOF ends the loop and the handler sends
-/// its close frame. Asserted: both lines (in order) arrive before
-/// opcode 8, and no frame follows the close.
+/// close frame, nothing after close, then detach. The hub child drains
+/// both queued lines before the exit close frame; both lines arrive in
+/// order before opcode 8, and no frame follows the close.
 #[test]
 fn pty_socket_writes_queued_output_through_close_frame_and_detaches() {
     let server = start_server();
     let dir = server.directory.display().to_string();
-    let create = format!(
-        "{{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"echo queued-one; echo queued-two\"],\"cwd\":\"{dir}\",\"title\":\"term-queued\"}}"
-    );
-    let (status, body) = http_post(server.port, "/api/pty", &create);
-    assert_eq!(status, 200, "POST /api/pty (one-shot) body: {body}");
-    let id = extract_field(&body, "id");
+    let id = create_interactive_ordinary_pty(server.port, &dir);
     let ticket = mint_ordinary_connect_ticket(server.port, &id);
     let path = format!("/api/pty/{id}/connect?ticket={ticket}");
     let (mut stream, _) = ws_connect(server.port, &path, &[]);
 
+    ws_send_text(&mut stream, "echo queued-one; echo queued-two; exit\n");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut received = String::new();
     let mut at_close: Option<String> = None;
@@ -1586,31 +1845,13 @@ fn pty_socket_writes_queued_output_through_close_frame_and_detaches() {
     );
 }
 
-/// Upstream: pty-socket.test.ts:70 — socket read failure while the outbox
-/// drain is blocked still detaches (run dies). Round-15 wire body:
-/// flood the outbox past every buffer, then hard-close the client.
-/// Buffering assessment (probed against the local binary): the server
-/// is NOT unbounded — the output channel feeding `ws_handler` holds
-/// 256 chunks x 8KiB = 2MiB (`OUTPUT_CHANNEL_CAPACITY` /
-/// `READ_CHUNK_BYTES` in `pty_ws`), and the remaining sinks (child
-/// stdout pipe, script PTY, kernel socket buffers) are all bounded
-/// far below 64MiB, so a 200KB flood — or even 1-4MiB, which the probe
-/// saw fully absorbed in <0.1s with the client never reading — cannot
-/// block the drain, while 16MiB had still not completed after 8s
-/// unread. `head -c 64MiB | tr` therefore cannot complete while this
-/// client never reads: its trailing `echo done > outbox-done.txt`
-/// side-channel marker is the blocked-drain precondition, asserted
-/// absent below. Dropping the socket (no close frame; unread data
-/// makes the kernel RST) then fails the server's blocked send / next
-/// receive, so `ws_handler` breaks its loop and kills the child.
-/// Asserted externally: HTTP stays responsive during the block, a
-/// fresh connection to the same PTY works with none of the old
-/// shell's state, HTTP GET reports "exited" (stub shape: `pty_get`
-/// synthesizes "exited" for any id — flagged, not by itself proof of
-/// death), and the done marker never appears (the killed pipeline
-/// never completed).
+/// Upstream: pty-socket.test.ts:70 — socket failure still detaches the
+/// subscriber. Hub-backed ordinary connect: dropping the client socket
+/// without a close frame detaches only that attachment; the hub child
+/// survives and a reconnect attaches to the same process with its
+/// exported state and replay intact.
 #[test]
-fn pty_socket_detaches_when_socket_fails_while_outbox_drain_blocked() {
+fn pty_socket_abrupt_drop_detaches_and_preserves_hub_child() {
     let server = start_server();
     let dir = server.directory.display().to_string();
     let id = create_interactive_ordinary_pty(server.port, &dir);
@@ -1620,73 +1861,42 @@ fn pty_socket_detaches_when_socket_fails_while_outbox_drain_blocked() {
 
     ws_send_text(&mut stream, "export PTY_OUTBOX_VAR=outbox-var\n");
     let _ = ws_recv_until(&mut stream, "PTY_OUTBOX_VAR=outbox-var", Duration::from_secs(5));
-
-    let done_marker = server.directory.join("outbox-done.txt");
-    let _ = std::fs::remove_file(&done_marker);
-    ws_send_text(
-        &mut stream,
-        "head -c 67108864 /dev/zero | tr '\\0' A; echo done > outbox-done.txt\n",
-    );
-    // Never read from this socket again: the drain must block once the
-    // bounded buffers fill. If 64MiB were merely buffered, the marker
-    // (written only after the pipeline completes) would appear well
-    // within this window (the probe absorbed 4MiB in <0.1s).
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline && !done_marker.exists() {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        !done_marker.exists(),
-        "precondition: outbox drain blocked (64MiB flood cannot complete while client never reads)"
-    );
-    let (status, body) = http_get(server.port, "/api/info");
-    assert_eq!(status, 200, "server HTTP responsive while one outbox drain is blocked: {body}");
-
-    // Socket failure: drop without a close frame. Std exposes no
-    // SO_LINGER, but the unread flood data makes the close an RST.
-    drop(stream);
-
     let get_path = format!("/api/pty/{id}");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let (status, body) = http_get(server.port, &get_path);
-        assert_eq!(status, 200, "GET {get_path} after blocked-outbox failure body: {body}");
-        if body.contains("\"status\":\"exited\"") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "pty status never exited after failure: {body}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let (_, before) = http_get(server.port, &get_path);
+    let pid = extract_u64_field(&before, "pid");
 
-    // Detached server-side: a fresh connection spawns a fresh shell
-    // with none of the old connection's exported state.
+    // Socket failure: drop without a close frame.
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(150));
+    let (status, body) = http_get(server.port, "/api/info");
+    assert_eq!(status, 200, "server HTTP responsive after socket drop: {body}");
+
+    let (status, body) = http_get(server.port, &get_path);
+    assert_eq!(status, 200, "GET {get_path} after abrupt drop body: {body}");
+    assert_contains(&body, "\"status\":\"running\"", "hub child survives abrupt socket drop");
+    assert_contains(&body, &format!("\"pid\":{pid}"), "same hub child pid after detach");
+
+    // Reconnect attaches to the same shell, exporting state preserved.
     let ticket = mint_ordinary_connect_ticket(server.port, &id);
     let path = format!("/api/pty/{id}/connect?ticket={ticket}");
     let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    let (replay, _cursor) = ws_read_until_cursor(&mut stream, Duration::from_secs(5));
+    assert!(
+        replay.contains("PTY_OUTBOX_VAR=outbox-var"),
+        "reconnect replays earlier output: {replay:?}"
+    );
     ws_send_text(&mut stream, "echo \"var:${PTY_OUTBOX_VAR:-gone}\"\n");
-    let received = ws_recv_until(&mut stream, "var:gone", Duration::from_secs(5));
+    let received = ws_recv_until(&mut stream, "var:outbox-var", Duration::from_secs(5));
     assert!(
-        received.contains("var:gone") && !received.contains("var:outbox-var"),
-        "fresh connection after blocked-outbox detach has no exported state: {received:?}"
+        received.contains("var:outbox-var") && !received.contains("var:gone"),
+        "reconnect after abrupt drop attaches to surviving hub shell: {received:?}"
     );
-    assert!(
-        !done_marker.exists(),
-        "killed flooded pipeline never wrote its done marker after detach"
-    );
+    let _ = http_delete(server.port, &get_path);
 }
 
 /// Upstream: pty-socket.test.ts:80 — interrupting the run detaches.
-/// Round-15 wire body: the upstream interrupt is an internal
-/// run/AbortSignal seam with no HTTP equivalent, modelled here as
-/// abrupt transport loss mid-session — drop the `TcpStream` with NO
-/// close frame (std exposes no SO_LINGER; any unread prompt data
-/// makes Linux send RST, otherwise FIN — both surface to
-/// `ws_handler` as `ws.next()` None/Err, breaking its loop and
-/// killing the per-connection child). Asserted by external effects:
-/// HTTP GET reports "exited" (stub shape: `pty_get` synthesizes
-/// "exited" for any id, so this pins the wire contract rather than
-/// proving death by itself) and a fresh connection to the same PTY
-/// works with none of the old shell's state.
+/// Modelled as abrupt transport loss mid-session: the handler detaches
+/// only the socket, leaving the hub child running for a reconnect.
 #[test]
 fn pty_socket_detaches_when_interrupted() {
     let server = start_server();
@@ -1705,32 +1915,25 @@ fn pty_socket_detaches_when_interrupted() {
 
     // Interrupt = hard transport loss: no close frame, just drop.
     drop(stream);
+    std::thread::sleep(Duration::from_millis(150));
 
     let get_path = format!("/api/pty/{id}");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let (status, body) = http_get(server.port, &get_path);
-        assert_eq!(status, 200, "GET {get_path} after interrupt body: {body}");
-        if body.contains("\"status\":\"exited\"") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "pty status never exited after interrupt: {body}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let (status, body) = http_get(server.port, &get_path);
+    assert_eq!(status, 200, "GET {get_path} after interrupt body: {body}");
+    assert_contains(&body, "\"status\":\"running\"", "hub child survives transport interrupt");
 
-    // Detached server-side: a new connection to the same PTY works
-    // and spawns a fresh shell without the old exported state.
+    // A new connection to the same PTY attaches to the same shell
+    // with the old exported state preserved.
     let ticket = mint_ordinary_connect_ticket(server.port, &id);
     let path = format!("/api/pty/{id}/connect?ticket={ticket}");
     let (mut stream, _) = ws_connect(server.port, &path, &[]);
     ws_send_text(&mut stream, "echo \"var:${PTY_INTERRUPT_VAR:-gone}\"\n");
-    // Needle is the produced-output form only: the echoed input line
-    // contains `var:${…:-gone}`, never contiguous `var:gone`.
-    let received = ws_recv_until(&mut stream, "var:gone", Duration::from_secs(5));
+    let received = ws_recv_until(&mut stream, "var:interrupt-var", Duration::from_secs(5));
     assert!(
-        received.contains("var:gone") && !received.contains("var:interrupt-var"),
-        "fresh connection after interrupt-detach has no exported state: {received:?}"
+        received.contains("var:interrupt-var") && !received.contains("var:gone"),
+        "reconnect after interrupt attaches to surviving hub shell: {received:?}"
     );
+    let _ = http_delete(server.port, &get_path);
 }
 
 /// Upstream: pty-socket.property.test.ts:234 — 300 fast-check runs:
@@ -1833,96 +2036,207 @@ fn pty_socket_property_ordering_detach_once_and_termination() {
 /// Upstream: pty-transport.test.ts:13 — replay, text and binary input,
 /// resize via `pty.update`, reconnect replay ending in a cursor frame,
 /// quit -> close 1000, status "exited", reconnect to exited -> 4404
-/// "session exited" with no frames. Round 11 real body over the public
-/// WS surface, asserting the verified local equivalents and flagging
-/// the divergences explicitly: text and binary frames both reach the
-/// child's stdin; a `{"cols":..,"rows":..}` resize text frame is
-/// intercepted record-only by `pty_ws::parse_resize` (never written to
-/// stdin, and the running program's size never changes — no ioctl);
-/// quitting the shell ends the connection with a server close frame
-/// (bare `Close(None)`, so no wire 1000/"session exited" payload);
-/// there is no replay buffer and no cursor frame — a reconnect spawns
-/// a fresh child (hence no 4404) and does not replay earlier output.
+/// "session exited" with no frames. Hub-backed ordinary connect attaches
+/// to the existing child: output is retained and replayed on reconnect,
+/// the cursor meta frame carries the replay end offset, HTTP resize
+/// reaches the running child through `PtyHandle::set_size`, and quit
+/// ends the process for good (exited session stays until delete).
 #[test]
 fn pty_transport_preserves_replay_text_binary_resize_reconnect_and_exit() {
     let server = start_server();
     let dir = server.directory.display().to_string();
-    let id = create_interactive_ordinary_pty(server.port, &dir);
+    let script = "stty -echo; printf 'ready\\n'; while IFS= read -r line; do case \"$line\" in size) stty size;; quit) exit 0;; *) printf 'reply:%s\\n' \"$line\";; esac; done";
+    let id = create_ordinary_script_pty(server.port, &dir, script, "transport");
+
     let ticket = mint_ordinary_connect_ticket(server.port, &id);
     let path = format!("/api/pty/{id}/connect?ticket={ticket}");
-    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    let (mut first, _) = ws_connect(server.port, &path, &[]);
+    let (mut initial, _cursor) = ws_read_until_cursor(&mut first, Duration::from_secs(5));
+    if !initial.contains("ready") {
+        initial.push_str(&ws_recv_until(&mut first, "ready", Duration::from_secs(5)));
+    }
+    assert!(initial.contains("ready"), "ready output observed: {initial:?}");
 
     // Text input.
-    ws_send_text(&mut stream, "echo text-marker\n");
-    let received = ws_recv_until(&mut stream, "text-marker", Duration::from_secs(5));
-    assert!(received.contains("text-marker"), "text input reaches the shell: {received:?}");
+    ws_send_text(&mut first, "text-input\n");
+    let received = ws_recv_until(&mut first, "reply:text-input", Duration::from_secs(5));
+    assert!(received.contains("reply:text-input"), "text input reaches the shell: {received:?}");
 
-    // Binary input is forwarded to stdin verbatim and executes.
-    ws_send_binary(&mut stream, b"echo binary-marker\n");
-    let received = ws_recv_until(&mut stream, "binary-marker", Duration::from_secs(5));
-    assert!(received.contains("binary-marker"), "binary input reaches the shell: {received:?}");
-
-    // Resize frame: intercepted record-only, not shell input (the
-    // post-resize accumulation must not echo the JSON or a shell
-    // "not found" error for it), and the shell keeps working.
-    ws_send_text(&mut stream, "{\"cols\":120,\"rows\":40}");
-    ws_send_text(&mut stream, "echo resize-after\n");
-    let received = ws_recv_until(&mut stream, "resize-after", Duration::from_secs(5));
-    assert!(received.contains("resize-after"), "shell alive after resize frame: {received:?}");
+    // Binary input (valid UTF-8) is forwarded to stdin and executes.
+    ws_send_binary(&mut first, b"binary-input\n");
+    let received = ws_recv_until(&mut first, "reply:binary-input", Duration::from_secs(5));
     assert!(
-        !received.contains("cols") && !received.contains("not found"),
-        "resize frame was not forwarded to the shell stdin: {received:?}"
+        received.contains("reply:binary-input"),
+        "binary input reaches the shell: {received:?}"
     );
 
-    // Quit: the shell exits, output EOF ends the handler loop, and
-    // the server sends its close frame.
-    ws_send_text(&mut stream, "exit\n");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_close = false;
-    while Instant::now() < deadline {
-        match ws_recv_frame(&mut stream, deadline - Instant::now()) {
-            Some((8, _)) => {
-                saw_close = true;
-                break;
-            }
-            Some(_) => {}
-            None => break,
-        }
-    }
-    assert!(saw_close, "quit -> server close frame after shell exit");
-    drop(stream);
+    // Resize via HTTP pty.update: applies for real to the running child.
+    let put_path = format!("/api/pty/{id}");
+    let (status, body) = http_put(
+        server.port,
+        &put_path,
+        "{\"title\":\"transport-renamed\",\"size\":{\"cols\":93,\"rows\":31}}",
+    );
+    assert_eq!(status, 200, "PUT {put_path} body: {body}");
+    assert_contains(&body, "\"title\":\"transport-renamed\"", "update title response");
+    ws_send_text(&mut first, "size\n");
+    let received = ws_recv_until(&mut first, "31 93", Duration::from_secs(5));
+    assert!(received.contains("31 93"), "post-update winsize observed by child: {received:?}");
 
-    // Status after quit: the stub `pty_get` always reports "exited".
-    let path = format!("/api/pty/{id}");
-    let (status, body) = http_get(server.port, &path);
-    assert_eq!(status, 200, "GET {path} after quit body: {body}");
-    assert_contains(&body, "\"status\":\"exited\"", "pty status after quit (stub)");
+    // Close the first socket cleanly.
+    ws_send_close(&mut first);
+    assert!(
+        ws_wait_close_or_eof(&mut first, Duration::from_secs(5)),
+        "server ends first connection after client close"
+    );
+    drop(first);
 
-    // Reconnect diverges from upstream: no replay, no cursor frame,
-    // no 4404 — the hub record still exists, so a fresh ticket
-    // upgrades and spawns a new shell. Drain briefly and assert the
-    // earlier marker is NOT replayed, then prove the new shell works.
+    // Reconnect replays earlier output and ends the replay with a cursor
+    // meta frame; live output continues on the same process.
     let ticket = mint_ordinary_connect_ticket(server.port, &id);
     let path = format!("/api/pty/{id}/connect?ticket={ticket}");
-    let (mut stream, _) = ws_connect(server.port, &path, &[]);
-    let deadline = Instant::now() + Duration::from_millis(800);
-    let mut drained = String::new();
-    while Instant::now() < deadline {
-        match ws_recv_frame(&mut stream, deadline - Instant::now()) {
-            Some((8, _)) | None => break,
-            Some((_, payload)) => drained.push_str(&payload),
+    let (mut second, _) = ws_connect(server.port, &path, &[]);
+    let (replay, reconnect_cursor) = ws_read_until_cursor(&mut second, Duration::from_secs(5));
+    assert!(
+        replay.contains("reply:text-input") && replay.contains("reply:binary-input") && replay.contains("31 93"),
+        "reconnect replay contains earlier output: {replay:?}"
+    );
+    assert!(reconnect_cursor > 0, "cursor meta frame carries replay end offset");
+    ws_send_text(&mut second, "reconnected\n");
+    let received = ws_recv_until(&mut second, "reply:reconnected", Duration::from_secs(5));
+    assert!(
+        received.contains("reply:reconnected"),
+        "reconnected live output arrives: {received:?}"
+    );
+
+    // Quit: the shell exits and the handler closes with 1000.
+    ws_send_text(&mut second, "quit\n");
+    let (code, reason) = ws_wait_close(&mut second, Duration::from_secs(5));
+    assert_eq!(code, 1000, "quit -> close 1000");
+    assert!(reason.is_empty(), "normal exit close has empty reason: {reason:?}");
+    drop(second);
+
+    // Status and exit code after quit.
+    let path = format!("/api/pty/{id}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = http_get(server.port, &path);
+        assert_eq!(status, 200, "GET {path} after quit body: {body}");
+        if body.contains("\"status\":\"exited\"") {
+            assert_contains(&body, "\"exitCode\":0", "exited session exitCode");
+            assert_contains(&body, "\"title\":\"transport-renamed\"", "renamed title persisted");
+            break;
         }
+        assert!(Instant::now() < deadline, "pty status never exited after quit: {body}");
+        std::thread::sleep(Duration::from_millis(25));
     }
+
+    // Reconnect to the exited session: upgrade then close 4404
+    // "session exited" with no output frames.
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut exited, status_line) = ws_connect(server.port, &path, &[]);
+    assert!(status_line.contains("101"), "exited session still upgrades: {status_line}");
+    let Some((opcode, payload)) = ws_recv_frame_bytes(&mut exited, Duration::from_secs(5)) else {
+        panic!("expected close frame for exited session");
+    };
+    assert_eq!(opcode, 8, "first frame for exited session is a close frame");
+    let close_code = u16::from_be_bytes([payload[0], payload[1]]);
+    assert_eq!(close_code, 4404, "exited session closes 4404");
+    assert_eq!(String::from_utf8_lossy(&payload[2..]), "session exited");
+    drop(exited);
+
+    let delete_path = format!("/api/pty/{id}");
+    let (status, _body) = http_delete(server.port, &delete_path);
+    assert_eq!(status, 204, "cleanup DELETE {delete_path}");
+}
+
+/// Cursor replay semantics: omitted replays retained output, `-1` tails
+/// from the current end, and an absolute offset replays only bytes
+/// produced after that offset.
+#[test]
+fn pty_connect_cursor_and_tail_replay_offsets() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let script = "stty -echo; while IFS= read -r line; do printf 'reply:%s\\n' \"$line\"; done";
+    let id = create_ordinary_script_pty(server.port, &dir, script, "cursor-replay");
+
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut first, _) = ws_connect(server.port, &path, &[]);
+    let _ = ws_read_until_cursor(&mut first, Duration::from_secs(5));
+    ws_send_text(&mut first, "alpha\n");
+    let received = ws_recv_until(&mut first, "reply:alpha", Duration::from_secs(5));
+    assert!(received.contains("reply:alpha"), "alpha reply: {received:?}");
+    ws_send_close(&mut first);
+    let _ = ws_wait_close_or_eof(&mut first, Duration::from_secs(5));
+    drop(first);
+
+    // cursor=-1 starts at the current end: no replay text, cursor > 0.
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}&cursor=-1");
+    let (mut second, _) = ws_connect(server.port, &path, &[]);
+    let (replay, before_beta) = ws_read_until_cursor(&mut second, Duration::from_secs(5));
+    assert!(replay.is_empty(), "cursor=-1 tails from current end with no replay: {replay:?}");
+    assert!(before_beta > 0, "tail cursor reflects prior output: {before_beta}");
+    ws_send_text(&mut second, "beta\n");
+    let received = ws_recv_until(&mut second, "reply:beta", Duration::from_secs(5));
+    assert!(received.contains("reply:beta"), "beta reply: {received:?}");
+    ws_send_close(&mut second);
+    let _ = ws_wait_close_or_eof(&mut second, Duration::from_secs(5));
+    drop(second);
+
+    // Replaying from the pre-beta offset yields only beta output.
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}&cursor={before_beta}");
+    let (mut third, _) = ws_connect(server.port, &path, &[]);
+    let (replay, after_beta) = ws_read_until_cursor(&mut third, Duration::from_secs(5));
     assert!(
-        !drained.contains("text-marker"),
-        "no replay on reconnect (divergence: fresh spawn, no replay buffer): {drained:?}"
+        replay.contains("reply:beta"),
+        "offset replay contains output produced after cursor: {replay:?}"
     );
-    ws_send_text(&mut stream, "echo reconnect-marker\n");
-    let received = ws_recv_until(&mut stream, "reconnect-marker", Duration::from_secs(5));
     assert!(
-        received.contains("reconnect-marker"),
-        "reconnected fresh shell answers (divergence: no 4404): {received:?}"
+        !replay.contains("reply:alpha"),
+        "offset replay excludes output before cursor: {replay:?}"
     );
+    assert!(after_beta > before_beta, "cursor advanced past beta output");
+    ws_send_close(&mut third);
+    let _ = ws_wait_close_or_eof(&mut third, Duration::from_secs(5));
+    drop(third);
+
+    let (status, _body) = http_delete(server.port, &format!("/api/pty/{id}"));
+    assert_eq!(status, 204, "cleanup DELETE cursor session");
+}
+
+/// Ordinary `pty.update` validation: title must be a string, size must
+/// be positive integer cols/rows; valid updates apply to the live child.
+#[test]
+fn pty_update_validates_payload_and_updates_title() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_ordinary_pty(server.port, &dir);
+    let path = format!("/api/pty/{id}");
+
+    for body in [
+        "{\"size\":{\"cols\":0,\"rows\":10}}",
+        "{\"size\":{\"cols\":10,\"rows\":0}}",
+        "{\"size\":null}",
+        "{\"title\":123}",
+    ] {
+        let (status, resp) = http_put(server.port, &path, body);
+        assert_eq!(status, 400, "PUT {path} invalid {body} body: {resp}");
+        assert_contains(&resp, "\"_tag\":\"InvalidRequestError\"", "invalid update _tag");
+    }
+
+    let (status, body) = http_put(server.port, &path, "{\"title\":\"updated-title\"}");
+    assert_eq!(status, 200, "PUT {path} title body: {body}");
+    assert_contains(&body, "\"title\":\"updated-title\"", "update title applied");
+    let (status, body) = http_get(server.port, &path);
+    assert_eq!(status, 200, "GET {path} after update body: {body}");
+    assert_contains(&body, "\"title\":\"updated-title\"", "updated title visible via get");
+
+    let (status, _body) = http_delete(server.port, &path);
+    assert_eq!(status, 204, "cleanup DELETE {path}");
 }
 
 /// Upstream: pty-transport.test.ts:131 — location reload closes the socket
