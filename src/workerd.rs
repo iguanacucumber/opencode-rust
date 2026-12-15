@@ -1,0 +1,2300 @@
+//! Workerd profile substrate: Durable Object storage, alarms, the server
+//! replacement graph, an in-memory `WebSocketPair`, and the machine-link
+//! server loop over that pair.
+//!
+//! This is a bounded Rust slice of the upstream workerd profile described in
+//! `packages/server/src/workerd.ts` and
+//! `packages/server/src/workerd-machine-link.ts`. It intentionally does not
+//! embed a JavaScript isolate or workerd runtime: the storage/alarm semantics,
+//! service replacement graph, pair socket semantics and a real Noise link over
+//! a pair are implemented and tested, while the standalone binary's SQLite
+//! session database still lives in its regular file DB.
+
+#![allow(dead_code)]
+
+use crate::tunnel_ws::{LinkHello, MachineLinkConfig, MachineLinkRefused, MachineLinkReply, MachineLinkResponder};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, watch};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Durable Object storage: bounded in-memory KV + alarms + transactions.
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_KEY_BYTES: usize = 2_048;
+pub const DEFAULT_MAX_VALUE_BYTES: usize = 128 * 1024;
+pub const DEFAULT_MAX_ENTRIES: usize = 10_000;
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_LIST_LIMIT: usize = 10_000;
+pub const DEFAULT_LIST_LIMIT: usize = 1_000;
+
+/// Bounds enforced by [`DurableObjectStorage`] so an in-memory Durable Object
+/// cannot grow without limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageLimits {
+    pub max_key_bytes: usize,
+    pub max_value_bytes: usize,
+    pub max_entries: usize,
+    pub max_total_bytes: usize,
+    pub max_list_limit: usize,
+}
+
+impl Default for StorageLimits {
+    fn default() -> Self {
+        Self {
+            max_key_bytes: DEFAULT_MAX_KEY_BYTES,
+            max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
+            max_entries: DEFAULT_MAX_ENTRIES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_list_limit: DEFAULT_MAX_LIST_LIMIT,
+        }
+    }
+}
+
+/// Errors returned by Durable Object storage operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageError {
+    EmptyKey,
+    KeyTooLong { len: usize, max: usize },
+    ValueTooLarge { len: usize, max: usize },
+    EntryLimit { max: usize },
+    MemoryLimit { bytes: usize, max: usize },
+    InvalidPersistPath(String),
+    Io(String),
+    Codec(String),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyKey => write!(f, "Durable Object storage key must not be empty"),
+            Self::KeyTooLong { len, max } => {
+                write!(f, "Durable Object storage key of {len} bytes exceeds {max}-byte maximum")
+            }
+            Self::ValueTooLarge { len, max } => {
+                write!(f, "Durable Object storage value of {len} bytes exceeds {max}-byte maximum")
+            }
+            Self::EntryLimit { max } => write!(f, "Durable Object storage entry limit of {max} reached"),
+            Self::MemoryLimit { bytes, max } => {
+                write!(f, "Durable Object storage would use {bytes} bytes, exceeding {max}-byte limit")
+            }
+            Self::InvalidPersistPath(path) => write!(f, "Durable Object storage path is invalid: {path}"),
+            Self::Io(err) => write!(f, "Durable Object storage I/O error: {err}"),
+            Self::Codec(err) => write!(f, "Durable Object storage snapshot is invalid: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+/// Options for [`DurableObjectStorage::list`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListOptions {
+    pub prefix: Option<String>,
+    pub reverse: bool,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StorageInner {
+    entries: BTreeMap<String, Vec<u8>>,
+    total_bytes: usize,
+    alarm: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedStorage {
+    version: u32,
+    entries: BTreeMap<String, Vec<u8>>,
+    alarm: Option<i64>,
+}
+
+/// Transactional view over a Durable Object storage working copy.
+pub struct StorageTxn<'a> {
+    inner: &'a mut StorageInner,
+    limits: StorageLimits,
+}
+
+impl StorageTxn<'_> {
+    fn validate_key(&self, key: &str) -> Result<(), StorageError> {
+        if key.is_empty() {
+            return Err(StorageError::EmptyKey);
+        }
+        if key.len() > self.limits.max_key_bytes {
+            return Err(StorageError::KeyTooLong {
+                len: key.len(),
+                max: self.limits.max_key_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.validate_key(key)?;
+        Ok(self.inner.entries.get(key).cloned())
+    }
+
+    pub fn put(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        self.validate_key(key)?;
+        put_into(&mut self.inner.entries, &mut self.inner.total_bytes, key, value, self.limits)
+    }
+
+    pub fn delete(&mut self, key: &str) -> Result<bool, StorageError> {
+        self.validate_key(key)?;
+        Ok(delete_from(&mut self.inner.entries, &mut self.inner.total_bytes, key))
+    }
+
+    pub fn list(&self, options: &ListOptions) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+        list_from(&self.inner.entries, options, self.limits)
+    }
+
+    pub fn set_alarm(&mut self, at_ms: i64) -> Result<(), StorageError> {
+        self.inner.alarm = Some(at_ms);
+        Ok(())
+    }
+
+    pub fn delete_alarm(&mut self) -> bool {
+        self.inner.alarm.take().is_some()
+    }
+
+    pub fn get_alarm(&self) -> Option<i64> {
+        self.inner.alarm
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.inner.entries.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.inner.total_bytes
+    }
+}
+
+fn validate_key_limits(key: &str, limits: StorageLimits) -> Result<(), StorageError> {
+    if key.is_empty() {
+        return Err(StorageError::EmptyKey);
+    }
+    if key.len() > limits.max_key_bytes {
+        return Err(StorageError::KeyTooLong {
+            len: key.len(),
+            max: limits.max_key_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn put_into(
+    entries: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut usize,
+    key: &str,
+    value: &[u8],
+    limits: StorageLimits,
+) -> Result<(), StorageError> {
+    validate_key_limits(key, limits)?;
+    if value.len() > limits.max_value_bytes {
+        return Err(StorageError::ValueTooLarge {
+            len: value.len(),
+            max: limits.max_value_bytes,
+        });
+    }
+    let old_len = entries.get(key).map_or(0, Vec::len);
+    if !entries.contains_key(key) && entries.len() >= limits.max_entries {
+        return Err(StorageError::EntryLimit { max: limits.max_entries });
+    }
+    let next_total = total_bytes.saturating_sub(old_len).saturating_add(value.len());
+    if next_total > limits.max_total_bytes {
+        return Err(StorageError::MemoryLimit {
+            bytes: next_total,
+            max: limits.max_total_bytes,
+        });
+    }
+    *total_bytes = next_total;
+    entries.insert(key.to_owned(), value.to_vec());
+    Ok(())
+}
+
+fn delete_from(entries: &mut BTreeMap<String, Vec<u8>>, total_bytes: &mut usize, key: &str) -> bool {
+    match entries.remove(key) {
+        Some(old) => {
+            *total_bytes = total_bytes.saturating_sub(old.len());
+            true
+        }
+        None => false,
+    }
+}
+
+fn list_from(
+    entries: &BTreeMap<String, Vec<u8>>,
+    options: &ListOptions,
+    limits: StorageLimits,
+) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+    let limit = options.limit.unwrap_or(DEFAULT_LIST_LIMIT).min(limits.max_list_limit);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let prefix = options.prefix.as_deref().unwrap_or("");
+    let mut items: Vec<(String, Vec<u8>)> = entries
+        .iter()
+        .filter(|(key, _)| key.starts_with(prefix))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if options.reverse {
+        items.reverse();
+    }
+    items.truncate(limit);
+    Ok(items)
+}
+
+/// In-memory Durable Object storage with KV, transactions, one-shot alarms
+/// and optional JSON-file persistence.
+#[derive(Clone)]
+pub struct DurableObjectStorage {
+    inner: Arc<Mutex<StorageInner>>,
+    limits: StorageLimits,
+    persist_path: Option<PathBuf>,
+    alarm_tx: watch::Sender<Option<i64>>,
+}
+
+impl fmt::Debug for DurableObjectStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = lock(&self.inner);
+        f.debug_struct("DurableObjectStorage")
+            .field("entries", &inner.entries.len())
+            .field("total_bytes", &inner.total_bytes)
+            .field("alarm", &inner.alarm)
+            .field("persist_path", &self.persist_path)
+            .finish()
+    }
+}
+
+impl DurableObjectStorage {
+    /// Fresh in-memory storage with default limits.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::with_limits(StorageLimits::default())
+    }
+
+    /// Fresh in-memory storage with explicit limits.
+    #[must_use]
+    pub fn with_limits(limits: StorageLimits) -> Self {
+        let inner = StorageInner::default();
+        let (alarm_tx, _) = watch::channel(inner.alarm);
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+            limits,
+            persist_path: None,
+            alarm_tx,
+        }
+    }
+
+    /// Open storage backed by a JSON snapshot file. A missing file starts
+    /// empty; every successful mutation rewrites the snapshot atomically.
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref().to_path_buf();
+        if path.as_os_str().is_empty() {
+            return Err(StorageError::InvalidPersistPath(String::new()));
+        }
+        let limits = StorageLimits::default();
+        let inner = if path.exists() {
+            let bytes = std::fs::read(&path).map_err(|err| StorageError::Io(err.to_string()))?;
+            let snapshot: PersistedStorage = serde_json::from_slice(&bytes).map_err(|err| StorageError::Codec(err.to_string()))?;
+            if snapshot.version != 1 {
+                return Err(StorageError::Codec(format!("unsupported snapshot version {}", snapshot.version)));
+            }
+            let mut inner = StorageInner {
+                entries: snapshot.entries,
+                total_bytes: 0,
+                alarm: snapshot.alarm,
+            };
+            for (key, value) in &inner.entries {
+                validate_key_limits(key, limits)?;
+                if value.len() > limits.max_value_bytes {
+                    return Err(StorageError::ValueTooLarge {
+                        len: value.len(),
+                        max: limits.max_value_bytes,
+                    });
+                }
+                inner.total_bytes = inner.total_bytes.saturating_add(value.len());
+            }
+            if inner.entries.len() > limits.max_entries {
+                return Err(StorageError::EntryLimit { max: limits.max_entries });
+            }
+            if inner.total_bytes > limits.max_total_bytes {
+                return Err(StorageError::MemoryLimit {
+                    bytes: inner.total_bytes,
+                    max: limits.max_total_bytes,
+                });
+            }
+            inner
+        } else {
+            StorageInner::default()
+        };
+        let (alarm_tx, _) = watch::channel(inner.alarm);
+        Ok(Self {
+            inner: Arc::new(Mutex::new(inner)),
+            limits,
+            persist_path: Some(path),
+            alarm_tx,
+        })
+    }
+
+    #[must_use]
+    pub fn limits(&self) -> StorageLimits {
+        self.limits
+    }
+
+    #[must_use]
+    pub fn persist_path(&self) -> Option<&Path> {
+        self.persist_path.as_deref()
+    }
+
+    fn persist_inner(&self, inner: &StorageInner) -> Result<(), StorageError> {
+        let Some(path) = &self.persist_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|err| StorageError::Io(err.to_string()))?;
+        }
+        let snapshot = PersistedStorage {
+            version: 1,
+            entries: inner.entries.clone(),
+            alarm: inner.alarm,
+        };
+        let bytes = serde_json::to_vec(&snapshot).map_err(|err| StorageError::Codec(err.to_string()))?;
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        std::fs::write(&tmp, bytes).map_err(|err| StorageError::Io(err.to_string()))?;
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(StorageError::Io(err.to_string()));
+        }
+        Ok(())
+    }
+
+    fn publish_alarm(&self, alarm: Option<i64>) {
+        let changed = *self.alarm_tx.borrow() != alarm;
+        if changed {
+            let _ = self.alarm_tx.send(alarm);
+        }
+    }
+
+    /// Subscribe to the current alarm value; wakes when an alarm is scheduled,
+    /// cleared or fired.
+    #[must_use]
+    pub fn alarm_watch(&self) -> watch::Receiver<Option<i64>> {
+        self.alarm_tx.subscribe()
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        validate_key_limits(key, self.limits)?;
+        let guard = lock(&self.inner);
+        Ok(guard.entries.get(key).cloned())
+    }
+
+    pub fn put(&self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        validate_key_limits(key, self.limits)?;
+        if value.len() > self.limits.max_value_bytes {
+            return Err(StorageError::ValueTooLarge {
+                len: value.len(),
+                max: self.limits.max_value_bytes,
+            });
+        }
+        let mut guard = lock(&self.inner);
+        let old_value = guard.entries.get(key).cloned();
+        let old_total = guard.total_bytes;
+        {
+            let StorageInner { entries, total_bytes, .. } = &mut *guard;
+            put_into(entries, total_bytes, key, value, self.limits)?;
+        }
+        if let Err(err) = self.persist_inner(&guard) {
+            match old_value {
+                Some(old) => {
+                    guard.entries.insert(key.to_owned(), old);
+                }
+                None => {
+                    guard.entries.remove(key);
+                }
+            }
+            guard.total_bytes = old_total;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, key: &str) -> Result<bool, StorageError> {
+        validate_key_limits(key, self.limits)?;
+        let mut guard = lock(&self.inner);
+        let old_value = guard.entries.get(key).cloned();
+        if old_value.is_none() {
+            return Ok(false);
+        }
+        let old_total = guard.total_bytes;
+        let removed = {
+            let StorageInner { entries, total_bytes, .. } = &mut *guard;
+            delete_from(entries, total_bytes, key)
+        };
+        if let Err(err) = self.persist_inner(&guard) {
+            if let Some(old) = old_value {
+                guard.total_bytes = old_total;
+                guard.entries.insert(key.to_owned(), old);
+            }
+            return Err(err);
+        }
+        Ok(removed)
+    }
+
+    pub fn list(&self, options: &ListOptions) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+        let guard = lock(&self.inner);
+        list_from(&guard.entries, options, self.limits)
+    }
+
+    /// Run `closure` over an isolated working copy. Changes commit only when
+    /// the closure returns `Ok`; an error (or persistence failure) rolls back.
+    pub fn transaction<T>(&self, closure: impl FnOnce(&mut StorageTxn<'_>) -> Result<T, StorageError>) -> Result<T, StorageError> {
+        let mut guard = lock(&self.inner);
+        let mut working = guard.clone();
+        let result = {
+            let mut txn = StorageTxn {
+                inner: &mut working,
+                limits: self.limits,
+            };
+            closure(&mut txn)?
+        };
+        self.persist_inner(&working)?;
+        let new_alarm = working.alarm;
+        *guard = working;
+        drop(guard);
+        self.publish_alarm(new_alarm);
+        Ok(result)
+    }
+
+    pub fn get_alarm(&self) -> Result<Option<i64>, StorageError> {
+        Ok(lock(&self.inner).alarm)
+    }
+
+    pub fn set_alarm(&self, at_ms: i64) -> Result<(), StorageError> {
+        let mut guard = lock(&self.inner);
+        let old = guard.alarm;
+        guard.alarm = Some(at_ms);
+        if let Err(err) = self.persist_inner(&guard) {
+            guard.alarm = old;
+            return Err(err);
+        }
+        drop(guard);
+        self.publish_alarm(Some(at_ms));
+        Ok(())
+    }
+
+    pub fn delete_alarm(&self) -> Result<bool, StorageError> {
+        let mut guard = lock(&self.inner);
+        let old = guard.alarm;
+        if old.is_none() {
+            return Ok(false);
+        }
+        guard.alarm = None;
+        if let Err(err) = self.persist_inner(&guard) {
+            guard.alarm = old;
+            return Err(err);
+        }
+        drop(guard);
+        self.publish_alarm(None);
+        Ok(true)
+    }
+
+    /// Fire the alarm if it is due at `now_ms`. The alarm is cleared before
+    /// the hook runs (one-shot), matching Durable Object alarm semantics.
+    pub fn fire_due_alarm<F, R>(&self, now_ms: i64, hook: F) -> Result<Option<R>, StorageError>
+    where
+        F: FnOnce(i64) -> R,
+    {
+        let due = {
+            let mut guard = lock(&self.inner);
+            let Some(at_ms) = guard.alarm else {
+                return Ok(None);
+            };
+            if at_ms > now_ms {
+                return Ok(None);
+            }
+            guard.alarm = None;
+            if let Err(err) = self.persist_inner(&guard) {
+                guard.alarm = Some(at_ms);
+                return Err(err);
+            }
+            at_ms
+        };
+        self.publish_alarm(None);
+        Ok(Some(hook(due)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service replacement graph / registry with bindings and ports.
+// ---------------------------------------------------------------------------
+
+/// Behaviour a replacement service exposes in the workerd profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceBehavior {
+    DurableObjectSql,
+    KvIdentity,
+    InlineFlag,
+    ConfiguredWorkspace,
+    WorkspaceConnector,
+    UnavailableEnvironmentHost,
+    UnavailableSpawner,
+    UnsupportedNpm,
+    UnsupportedBlobStore,
+    UnsupportedVideoGeneration,
+    EmptyConfigPluginSource,
+    InjectedImage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceReplacement {
+    pub service: String,
+    pub implementation: String,
+    pub behavior: ServiceBehavior,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceBinding {
+    pub name: String,
+    pub service: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceError {
+    UnknownService(String),
+    BindingExists(String),
+    PortInUse { service: String, port: u16 },
+    EmptyBindingName,
+    InvalidPort(u16),
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownService(service) => write!(f, "unknown service: {service}"),
+            Self::BindingExists(name) => write!(f, "binding already exists: {name}"),
+            Self::PortInUse { service, port } => {
+                write!(f, "port {port} is already bound on service {service}")
+            }
+            Self::EmptyBindingName => write!(f, "binding name must not be empty"),
+            Self::InvalidPort(port) => write!(f, "invalid service port: {port}"),
+        }
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+/// The workerd replacement graph plus named bindings and service ports.
+#[derive(Debug, Clone, Default)]
+pub struct ServiceRegistry {
+    replacements: BTreeMap<String, ServiceReplacement>,
+    bindings: BTreeMap<String, ServiceBinding>,
+}
+
+impl ServiceRegistry {
+    /// Build the upstream `ServerWorkerd.replacements` graph. The base graph
+    /// has 11 replacements; supplying an image resizer adds `Image`.
+    #[must_use]
+    pub fn workerd(image: Option<&str>) -> Self {
+        let mut registry = Self::default();
+        let entries: [(&str, &str, ServiceBehavior); 11] = [
+            ("Database", "sqlite.workerd", ServiceBehavior::DurableObjectSql),
+            ("Identity", "machine.identity.kv", ServiceBehavior::KvIdentity),
+            ("MachinesFlag", "handlers.machine.inline", ServiceBehavior::InlineFlag),
+            (
+                "Workspace",
+                "workspace.configured(keepWarm=0,pollInterval=null)",
+                ServiceBehavior::ConfiguredWorkspace,
+            ),
+            ("WorkspaceConnector", "workspace.connector", ServiceBehavior::WorkspaceConnector),
+            (
+                "EnvironmentHost",
+                "environment.host.unavailable",
+                ServiceBehavior::UnavailableEnvironmentHost,
+            ),
+            (
+                "CrossSpawnSpawner",
+                "environment.host.unavailableSpawner",
+                ServiceBehavior::UnavailableSpawner,
+            ),
+            ("Npm", "npm.unsupported", ServiceBehavior::UnsupportedNpm),
+            ("BlobStore", "blob-store.unsupported", ServiceBehavior::UnsupportedBlobStore),
+            (
+                "VideoGeneration",
+                "video-generation.unsupported",
+                ServiceBehavior::UnsupportedVideoGeneration,
+            ),
+            (
+                "ConfigPluginSource",
+                "config.plugin.source.empty",
+                ServiceBehavior::EmptyConfigPluginSource,
+            ),
+        ];
+        for (service, implementation, behavior) in entries {
+            registry.replace(service, implementation, behavior);
+        }
+        if let Some(image) = image {
+            registry.replace("Image", image, ServiceBehavior::InjectedImage);
+        }
+        registry
+    }
+
+    pub fn replace(&mut self, service: &str, implementation: &str, behavior: ServiceBehavior) -> Option<ServiceReplacement> {
+        self.replacements.insert(
+            service.to_owned(),
+            ServiceReplacement {
+                service: service.to_owned(),
+                implementation: implementation.to_owned(),
+                behavior,
+            },
+        )
+    }
+
+    #[must_use]
+    pub fn get(&self, service: &str) -> Option<&ServiceReplacement> {
+        self.replacements.get(service)
+    }
+
+    #[must_use]
+    pub fn contains(&self, service: &str) -> bool {
+        self.replacements.contains_key(service)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.replacements.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.replacements.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ServiceReplacement)> {
+        self.replacements.iter().map(|(name, replacement)| (name.as_str(), replacement))
+    }
+
+    /// Bind a named port to a replacement service.
+    pub fn bind(&mut self, name: &str, service: &str, port: u16) -> Result<&ServiceBinding, ServiceError> {
+        if name.is_empty() {
+            return Err(ServiceError::EmptyBindingName);
+        }
+        if port == 0 {
+            return Err(ServiceError::InvalidPort(port));
+        }
+        if !self.replacements.contains_key(service) {
+            return Err(ServiceError::UnknownService(service.to_owned()));
+        }
+        if self.bindings.contains_key(name) {
+            return Err(ServiceError::BindingExists(name.to_owned()));
+        }
+        if self
+            .bindings
+            .values()
+            .any(|binding| binding.service == service && binding.port == port)
+        {
+            return Err(ServiceError::PortInUse {
+                service: service.to_owned(),
+                port,
+            });
+        }
+        self.bindings.insert(
+            name.to_owned(),
+            ServiceBinding {
+                name: name.to_owned(),
+                service: service.to_owned(),
+                port,
+            },
+        );
+        Ok(self.bindings.get(name).expect("just inserted binding"))
+    }
+
+    pub fn unbind(&mut self, name: &str) -> Option<ServiceBinding> {
+        self.bindings.remove(name)
+    }
+
+    #[must_use]
+    pub fn binding(&self, name: &str) -> Option<&ServiceBinding> {
+        self.bindings.get(name)
+    }
+
+    #[must_use]
+    pub fn resolve_binding(&self, name: &str) -> Option<(&ServiceBinding, &ServiceReplacement)> {
+        let binding = self.bindings.get(name)?;
+        let replacement = self.replacements.get(&binding.service)?;
+        Some((binding, replacement))
+    }
+
+    pub fn bindings(&self) -> impl Iterator<Item = &ServiceBinding> {
+        self.bindings.values()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocketPair + Durable Object hibernation semantics.
+// ---------------------------------------------------------------------------
+
+pub const WS_CONNECTING: u16 = 0;
+pub const WS_OPEN: u16 = 1;
+pub const WS_CLOSING: u16 = 2;
+pub const WS_CLOSED: u16 = 3;
+
+pub const MAX_FRAME_BYTES: usize = 65_535;
+pub const MIN_FRAME_BYTES: usize = 16;
+pub const MAX_UNREAD_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: usize = 2_048;
+pub const MACHINE_LINK_TAG: &str = "opencode-machine-link";
+pub const LINK_CLOSE_CODE: u16 = 1008;
+pub const LINK_TOO_BIG_CLOSE_CODE: u16 = 1009;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebSocketError {
+    Closed,
+    AttachmentTooLarge { len: usize, max: usize },
+    SerializeAttachment(String),
+}
+
+impl fmt::Display for WebSocketError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => write!(f, "WebSocket endpoint is closed"),
+            Self::AttachmentTooLarge { len, max } => {
+                write!(f, "WebSocket attachment of {len} bytes exceeds {max}-byte maximum")
+            }
+            Self::SerializeAttachment(err) => write!(f, "failed to serialize WebSocket attachment: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for WebSocketError {}
+
+/// Message data as delivered to a pair endpoint. Binary data is shaped by the
+/// receiver's `binaryType` (`arraybuffer` vs the default `blob`), matching
+/// workerd's compatibility behaviour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebSocketData {
+    Text(String),
+    ArrayBuffer(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+impl WebSocketData {
+    #[must_use]
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Text(_) => None,
+            Self::ArrayBuffer(bytes) | Self::Blob(bytes) => Some(bytes),
+        }
+    }
+
+    #[must_use]
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Text(_) => None,
+            Self::ArrayBuffer(bytes) | Self::Blob(bytes) => Some(bytes),
+        }
+    }
+
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::ArrayBuffer(_) | Self::Blob(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairEvent {
+    Message(WebSocketData),
+    Close { code: Option<u16>, abnormal: bool },
+}
+
+enum InboxEvent {
+    Message { data: WebSocketData, len: usize },
+    Close { code: Option<u16>, abnormal: bool },
+}
+
+#[derive(Debug)]
+struct EndpointState {
+    ready_state: u16,
+    binary_type: String,
+    accepted: bool,
+    attachment: Option<Value>,
+    queued_bytes: usize,
+    ended: bool,
+}
+
+struct SharedEndpoint {
+    state: Mutex<EndpointState>,
+    inbox_tx: mpsc::UnboundedSender<InboxEvent>,
+    closed_tx: watch::Sender<Option<u16>>,
+}
+
+#[derive(Clone)]
+pub struct WebSocketEndpoint {
+    me: Arc<SharedEndpoint>,
+    peer: Arc<SharedEndpoint>,
+    inbox: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<InboxEvent>>>,
+    closed_rx: watch::Receiver<Option<u16>>,
+}
+
+impl fmt::Debug for WebSocketEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = lock(&self.me.state);
+        f.debug_struct("WebSocketEndpoint")
+            .field("ready_state", &state.ready_state)
+            .field("binary_type", &state.binary_type)
+            .field("accepted", &state.accepted)
+            .field("queued_bytes", &state.queued_bytes)
+            .field("closed", &*self.closed_rx.borrow())
+            .finish()
+    }
+}
+
+/// In-memory workerd `WebSocketPair`: `client` is the caller's half (the
+/// response `webSocket`), `server` is the Durable Object's half.
+pub struct WebSocketPair {
+    pub client: WebSocketEndpoint,
+    pub server: WebSocketEndpoint,
+}
+
+impl Default for WebSocketPair {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebSocketPair {
+    #[must_use]
+    pub fn new() -> Self {
+        let (client_tx, client_rx) = mpsc::unbounded_channel::<InboxEvent>();
+        let (server_tx, server_rx) = mpsc::unbounded_channel::<InboxEvent>();
+        let (client_closed_tx, client_closed_rx) = watch::channel(None);
+        let (server_closed_tx, server_closed_rx) = watch::channel(None);
+        let new_state = || EndpointState {
+            ready_state: WS_OPEN,
+            binary_type: "blob".to_owned(),
+            accepted: false,
+            attachment: None,
+            queued_bytes: 0,
+            ended: false,
+        };
+        let client_shared = Arc::new(SharedEndpoint {
+            state: Mutex::new(new_state()),
+            inbox_tx: client_tx,
+            closed_tx: client_closed_tx,
+        });
+        let server_shared = Arc::new(SharedEndpoint {
+            state: Mutex::new(new_state()),
+            inbox_tx: server_tx,
+            closed_tx: server_closed_tx,
+        });
+        Self {
+            client: WebSocketEndpoint {
+                me: client_shared.clone(),
+                peer: server_shared.clone(),
+                inbox: Arc::new(tokio::sync::Mutex::new(client_rx)),
+                closed_rx: client_closed_rx,
+            },
+            server: WebSocketEndpoint {
+                me: server_shared,
+                peer: client_shared,
+                inbox: Arc::new(tokio::sync::Mutex::new(server_rx)),
+                closed_rx: server_closed_rx,
+            },
+        }
+    }
+}
+
+fn mark_closed(shared: &SharedEndpoint, code: u16) {
+    {
+        let mut state = lock(&shared.state);
+        if state.ready_state == WS_OPEN || state.ready_state == WS_CLOSING {
+            state.ready_state = WS_CLOSED;
+        }
+    }
+    let changed = shared.closed_tx.borrow().is_none();
+    if changed {
+        let _ = shared.closed_tx.send(Some(code));
+    }
+}
+
+fn push_terminal(shared: &SharedEndpoint, code: Option<u16>, abnormal: bool) -> bool {
+    {
+        let mut state = lock(&shared.state);
+        if state.ended {
+            return false;
+        }
+        state.ended = true;
+    }
+    shared.inbox_tx.send(InboxEvent::Close { code, abnormal }).is_ok()
+}
+
+impl WebSocketEndpoint {
+    #[must_use]
+    pub fn ready_state(&self) -> u16 {
+        lock(&self.me.state).ready_state
+    }
+
+    #[must_use]
+    pub fn binary_type(&self) -> String {
+        lock(&self.me.state).binary_type.clone()
+    }
+
+    pub fn set_binary_type(&self, value: impl Into<String>) {
+        lock(&self.me.state).binary_type = value.into();
+    }
+
+    pub fn accept(&self) {
+        lock(&self.me.state).accepted = true;
+    }
+
+    #[must_use]
+    pub fn is_accepted(&self) -> bool {
+        lock(&self.me.state).accepted
+    }
+
+    /// Simulate the peer's closing handshake having put this endpoint into
+    /// `CLOSING` (workerd may still list such a socket while closing).
+    pub fn mark_closing(&self) {
+        let mut state = lock(&self.me.state);
+        if state.ready_state == WS_OPEN {
+            state.ready_state = WS_CLOSING;
+        }
+    }
+
+    #[must_use]
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.me, &other.me)
+    }
+
+    pub fn send_bytes(&self, bytes: &[u8]) -> Result<(), WebSocketError> {
+        {
+            let state = lock(&self.me.state);
+            if state.ready_state != WS_OPEN || state.ended {
+                return Err(WebSocketError::Closed);
+            }
+        }
+        let len = bytes.len();
+        let data = {
+            let mut peer_state = lock(&self.peer.state);
+            if peer_state.ready_state != WS_OPEN || peer_state.ended {
+                return Err(WebSocketError::Closed);
+            }
+            let data = if peer_state.binary_type == "arraybuffer" {
+                WebSocketData::ArrayBuffer(bytes.to_vec())
+            } else {
+                WebSocketData::Blob(bytes.to_vec())
+            };
+            let next = peer_state.queued_bytes.saturating_add(len);
+            if next > MAX_UNREAD_BYTES {
+                drop(peer_state);
+                // Upstream `createWebSocketInbox`: an over-cap inbox ends the
+                // receiver socket with the policy close code while messages
+                // delivered before the overflow remain readable in order.
+                mark_closed(&self.peer, LINK_CLOSE_CODE);
+                let _ = push_terminal(&self.peer, Some(LINK_CLOSE_CODE), false);
+                mark_closed(&self.me, LINK_CLOSE_CODE);
+                let _ = push_terminal(&self.me, Some(LINK_CLOSE_CODE), false);
+                return Ok(());
+            }
+            peer_state.queued_bytes = next;
+            data
+        };
+        self.peer
+            .inbox_tx
+            .send(InboxEvent::Message { data, len })
+            .map_err(|_| WebSocketError::Closed)
+    }
+
+    pub fn send_text(&self, text: impl Into<String>) -> Result<(), WebSocketError> {
+        {
+            let state = lock(&self.me.state);
+            if state.ready_state != WS_OPEN || state.ended {
+                return Err(WebSocketError::Closed);
+            }
+        }
+        let text = text.into();
+        let len = text.len();
+        let mut peer_state = lock(&self.peer.state);
+        if peer_state.ready_state != WS_OPEN || peer_state.ended {
+            return Err(WebSocketError::Closed);
+        }
+        peer_state.queued_bytes = peer_state.queued_bytes.saturating_add(len);
+        drop(peer_state);
+        self.peer
+            .inbox_tx
+            .send(InboxEvent::Message {
+                data: WebSocketData::Text(text),
+                len,
+            })
+            .map_err(|_| WebSocketError::Closed)
+    }
+
+    pub fn send(&self, data: WebSocketData) -> Result<(), WebSocketError> {
+        match data {
+            WebSocketData::Text(text) => self.send_text(text),
+            WebSocketData::ArrayBuffer(bytes) | WebSocketData::Blob(bytes) => self.send_bytes(&bytes),
+        }
+    }
+
+    pub async fn next_event(&self) -> PairEvent {
+        let mut inbox = self.inbox.lock().await;
+        match inbox.recv().await {
+            Some(InboxEvent::Message { data, len }) => {
+                let mut state = lock(&self.me.state);
+                state.queued_bytes = state.queued_bytes.saturating_sub(len);
+                PairEvent::Message(data)
+            }
+            Some(InboxEvent::Close { code, abnormal }) => PairEvent::Close { code, abnormal },
+            None => {
+                let code = *self.closed_rx.borrow();
+                PairEvent::Close {
+                    code: code.or(Some(1006)),
+                    abnormal: true,
+                }
+            }
+        }
+    }
+
+    /// Close this endpoint and propagate the close to the peer.
+    pub fn close(&self, code: u16) {
+        let should_close = {
+            let mut state = lock(&self.me.state);
+            if state.ready_state == WS_CLOSED {
+                false
+            } else {
+                state.ready_state = WS_CLOSED;
+                true
+            }
+        };
+        if !should_close {
+            return;
+        }
+        mark_closed(&self.me, code);
+        let _ = push_terminal(&self.me, Some(code), false);
+        let peer_open = {
+            let mut state = lock(&self.peer.state);
+            if state.ready_state == WS_OPEN || state.ready_state == WS_CLOSING {
+                state.ready_state = WS_CLOSED;
+                true
+            } else {
+                false
+            }
+        };
+        if peer_open {
+            mark_closed(&self.peer, code);
+            let _ = push_terminal(&self.peer, Some(code), false);
+        }
+    }
+
+    /// Abrupt peer drop (worker closes without answering the handshake).
+    pub fn hang_up(&self) {
+        let should_close = {
+            let mut state = lock(&self.me.state);
+            if state.ready_state == WS_CLOSED {
+                false
+            } else {
+                state.ready_state = WS_CLOSED;
+                true
+            }
+        };
+        if !should_close {
+            return;
+        }
+        mark_closed(&self.me, 1006);
+        let _ = push_terminal(&self.me, Some(1006), true);
+        let peer_open = {
+            let mut state = lock(&self.peer.state);
+            if state.ready_state == WS_OPEN || state.ready_state == WS_CLOSING {
+                state.ready_state = WS_CLOSED;
+                true
+            } else {
+                false
+            }
+        };
+        if peer_open {
+            mark_closed(&self.peer, 1006);
+            let _ = push_terminal(&self.peer, Some(1006), true);
+        }
+    }
+
+    /// Resolves with the close code once either side has closed this endpoint.
+    pub async fn wait_closed(&self) -> u16 {
+        let mut rx = self.closed_rx.clone();
+        loop {
+            if let Some(code) = *rx.borrow() {
+                return code;
+            }
+            if rx.changed().await.is_err() {
+                return 1006;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn closed_code(&self) -> Option<u16> {
+        *self.closed_rx.borrow()
+    }
+
+    pub fn serialize_attachment(&self, value: Value) -> Result<(), WebSocketError> {
+        let encoded = serde_json::to_string(&value).map_err(|err| WebSocketError::SerializeAttachment(err.to_string()))?;
+        if encoded.len() > MAX_ATTACHMENT_BYTES {
+            return Err(WebSocketError::AttachmentTooLarge {
+                len: encoded.len(),
+                max: MAX_ATTACHMENT_BYTES,
+            });
+        }
+        lock(&self.me.state).attachment = Some(value);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn deserialize_attachment(&self) -> Value {
+        lock(&self.me.state).attachment.clone().unwrap_or(Value::Null)
+    }
+
+    pub fn clear_attachment(&self) {
+        lock(&self.me.state).attachment = None;
+    }
+}
+
+/// Durable Object `ctx` socket registry (`acceptWebSocket` / `getWebSockets`).
+#[derive(Debug, Default)]
+pub struct DurableObjectState {
+    accepted: Mutex<Vec<AcceptedSocket>>,
+}
+
+#[derive(Debug)]
+struct AcceptedSocket {
+    socket: WebSocketEndpoint,
+    tags: Vec<String>,
+}
+
+impl DurableObjectState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn accept_websocket(&self, socket: &WebSocketEndpoint, tags: &[&str]) {
+        let tags: Vec<String> = tags.iter().map(|tag| (*tag).to_owned()).collect();
+        let mut accepted = lock(&self.accepted);
+        if let Some(entry) = accepted.iter_mut().find(|entry| entry.socket.same_endpoint(socket)) {
+            entry.tags = tags;
+            return;
+        }
+        accepted.push(AcceptedSocket {
+            socket: socket.clone(),
+            tags,
+        });
+    }
+
+    #[must_use]
+    pub fn get_websockets(&self, tag: Option<&str>) -> Vec<WebSocketEndpoint> {
+        let accepted = lock(&self.accepted);
+        accepted
+            .iter()
+            .filter(|entry| entry.socket.ready_state() < WS_CLOSING)
+            .filter(|entry| tag.is_none_or(|tag| entry.tags.iter().any(|candidate| candidate == tag)))
+            .map(|entry| entry.socket.clone())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn accepted_count(&self) -> usize {
+        lock(&self.accepted).len()
+    }
+
+    fn all_with_tag(&self, tag: &str) -> Vec<WebSocketEndpoint> {
+        let accepted = lock(&self.accepted);
+        accepted
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|candidate| candidate == tag))
+            .map(|entry| entry.socket.clone())
+            .collect()
+    }
+}
+
+/// Whether a close code may be sent on the wire (RFC 6455; mirror of upstream
+/// `WorkerdMachineLink.sendable`).
+#[must_use]
+pub fn sendable_close_code(code: u16) -> Option<u16> {
+    if (1000..=1014).contains(&code) && !matches!(code, 1004 | 1005 | 1006) {
+        return Some(code);
+    }
+    if (3000..=4999).contains(&code) {
+        return Some(code);
+    }
+    None
+}
+
+/// Answer a peer's close with its code when sendable, else 1000.
+pub fn answer_peer_close(socket: &WebSocketEndpoint, code: u16) {
+    socket.close(sendable_close_code(code).unwrap_or(1000));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WakeReport {
+    pub resumed: Vec<String>,
+    pub closed_unresumable: usize,
+    pub closed_disabled: usize,
+    pub cleared_closing: usize,
+}
+
+/// Wake-time socket reconciliation matching upstream `WorkerdMachineLink.make`:
+/// resumable hibernated sockets stay attached (no wire output), while closing,
+/// malformed, removed-machine and machines-off sockets close with 1008.
+pub fn wake_hibernated_sockets(
+    state: &DurableObjectState,
+    tag: &str,
+    machines_enabled: bool,
+    machine_exists: impl Fn(&str) -> bool,
+) -> WakeReport {
+    let mut report = WakeReport::default();
+    for socket in state.all_with_tag(tag) {
+        if socket.ready_state() != WS_OPEN {
+            socket.clear_attachment();
+            report.cleared_closing += 1;
+            continue;
+        }
+        let attachment = socket.deserialize_attachment();
+        let machine = attachment
+            .get("machine")
+            .and_then(Value::as_str)
+            .filter(|machine| !machine.is_empty())
+            .map(str::to_owned);
+        let version_ok = attachment.get("v").and_then(Value::as_u64) == Some(1);
+        let Some(machine) = machine.filter(|_| version_ok) else {
+            socket.clear_attachment();
+            socket.close(LINK_CLOSE_CODE);
+            report.closed_unresumable += 1;
+            continue;
+        };
+        if !machines_enabled {
+            socket.clear_attachment();
+            socket.close(LINK_CLOSE_CODE);
+            report.closed_disabled += 1;
+            continue;
+        }
+        if !machine_exists(&machine) {
+            socket.clear_attachment();
+            socket.close(LINK_CLOSE_CODE);
+            report.closed_unresumable += 1;
+            continue;
+        }
+        report.resumed.push(machine);
+    }
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Machine link over a WebSocketPair.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairServeOutcome {
+    pub machine: Option<String>,
+    pub hello: Option<LinkHello>,
+    pub handshake_released: bool,
+    pub close_code: Option<u16>,
+    pub last_app: Option<Vec<u8>>,
+}
+
+impl Default for PairServeOutcome {
+    fn default() -> Self {
+        Self {
+            machine: None,
+            hello: None,
+            handshake_released: false,
+            close_code: None,
+            last_app: None,
+        }
+    }
+}
+
+/// A link parked across a simulated Durable Object hibernation: the live
+/// Noise transport is kept in-process (snow cannot export live keys), while
+/// the resumable snapshot lives in the socket attachment.
+pub struct MachineLinkParked {
+    endpoint: WebSocketEndpoint,
+    responder: MachineLinkResponder,
+    outcome: PairServeOutcome,
+}
+
+impl MachineLinkParked {
+    #[must_use]
+    pub fn endpoint(&self) -> &WebSocketEndpoint {
+        &self.endpoint
+    }
+
+    #[must_use]
+    pub fn outcome(&self) -> &PairServeOutcome {
+        &self.outcome
+    }
+
+    /// Carry the parked session on across a wake with no handshake and no
+    /// wire output, requiring the saved attachment to match.
+    pub fn resume(self, config: MachineLinkConfig) -> Result<PairMachineLinkServer, MachineLinkRefused> {
+        if self.endpoint.ready_state() != WS_OPEN {
+            return Err(MachineLinkRefused);
+        }
+        let snapshot = self.responder.resume_snapshot().ok_or(MachineLinkRefused)?;
+        let attachment = self.endpoint.deserialize_attachment();
+        if attachment.get("v").and_then(Value::as_u64) != Some(1)
+            || attachment.get("machine").and_then(Value::as_str) != Some(snapshot.machine.as_str())
+        {
+            return Err(MachineLinkRefused);
+        }
+        let transport = self.responder.into_transport().ok_or(MachineLinkRefused)?;
+        let responder = MachineLinkResponder::resume(config, snapshot, transport)?;
+        Ok(PairMachineLinkServer {
+            endpoint: self.endpoint,
+            responder: Some(responder),
+            outcome: self.outcome,
+        })
+    }
+}
+
+pub fn resume_machine_link_pair(parked: MachineLinkParked, config: MachineLinkConfig) -> Result<PairMachineLinkServer, MachineLinkRefused> {
+    parked.resume(config)
+}
+
+pub enum PairRunEnd {
+    Finished(PairServeOutcome),
+    Suspended(MachineLinkParked),
+}
+
+pub struct PairMachineLinkServer {
+    endpoint: WebSocketEndpoint,
+    responder: Option<MachineLinkResponder>,
+    outcome: PairServeOutcome,
+}
+
+impl PairMachineLinkServer {
+    #[must_use]
+    pub fn endpoint(&self) -> &WebSocketEndpoint {
+        &self.endpoint
+    }
+
+    #[must_use]
+    pub fn outcome(&self) -> &PairServeOutcome {
+        &self.outcome
+    }
+
+    async fn run_loop(self, suspend: Option<Pin<Box<dyn Future<Output = ()> + Send>>>) -> PairRunEnd {
+        let PairMachineLinkServer {
+            endpoint,
+            responder,
+            mut outcome,
+        } = self;
+        let Some(mut responder) = responder else {
+            endpoint.close(LINK_CLOSE_CODE);
+            outcome.close_code.get_or_insert(LINK_CLOSE_CODE);
+            return PairRunEnd::Finished(outcome);
+        };
+        let mut suspend = suspend;
+        loop {
+            let event = if let Some(fut) = suspend.as_mut() {
+                tokio::select! {
+                    biased;
+                    () = fut.as_mut() => {
+                        if responder.is_open() {
+                            update_link_attachment(&endpoint, &responder);
+                            return PairRunEnd::Suspended(MachineLinkParked {
+                                endpoint,
+                                responder,
+                                outcome,
+                            });
+                        }
+                        endpoint.clear_attachment();
+                        endpoint.close(LINK_CLOSE_CODE);
+                        outcome.close_code = Some(LINK_CLOSE_CODE);
+                        return PairRunEnd::Finished(outcome);
+                    }
+                    event = endpoint.next_event() => event,
+                }
+            } else {
+                endpoint.next_event().await
+            };
+            match event {
+                PairEvent::Message(WebSocketData::Text(_)) => {
+                    endpoint.clear_attachment();
+                    endpoint.close(LINK_CLOSE_CODE);
+                    outcome.close_code = Some(LINK_CLOSE_CODE);
+                    return PairRunEnd::Finished(outcome);
+                }
+                PairEvent::Message(data) => {
+                    let Some(bytes) = data.into_bytes() else {
+                        endpoint.close(LINK_CLOSE_CODE);
+                        outcome.close_code = Some(LINK_CLOSE_CODE);
+                        return PairRunEnd::Finished(outcome);
+                    };
+                    if bytes.len() > MAX_FRAME_BYTES {
+                        endpoint.clear_attachment();
+                        endpoint.close(LINK_TOO_BIG_CLOSE_CODE);
+                        outcome.close_code = Some(LINK_TOO_BIG_CLOSE_CODE);
+                        return PairRunEnd::Finished(outcome);
+                    }
+                    if bytes.len() < MIN_FRAME_BYTES {
+                        endpoint.clear_attachment();
+                        endpoint.close(LINK_CLOSE_CODE);
+                        outcome.close_code = Some(LINK_CLOSE_CODE);
+                        return PairRunEnd::Finished(outcome);
+                    }
+                    let was_open = responder.is_open();
+                    match responder.handle_carrier_message(&bytes) {
+                        Ok(MachineLinkReply { send, close_after } /* reply */) => {
+                            for out in send {
+                                if endpoint.send_bytes(&out).is_err() {
+                                    endpoint.close(LINK_CLOSE_CODE);
+                                    outcome.close_code = Some(LINK_CLOSE_CODE);
+                                    return PairRunEnd::Finished(outcome);
+                                }
+                            }
+                            if let Some(app) = responder.take_open_app() {
+                                outcome.last_app = Some(app);
+                            }
+                            if responder.is_open() {
+                                outcome.machine = responder.machine().map(str::to_owned);
+                                outcome.hello = responder.hello().cloned();
+                                if !was_open {
+                                    outcome.handshake_released = true;
+                                }
+                            }
+                            if close_after {
+                                endpoint.clear_attachment();
+                                endpoint.close(LINK_CLOSE_CODE);
+                                outcome.close_code = Some(LINK_CLOSE_CODE);
+                                return PairRunEnd::Finished(outcome);
+                            }
+                            if responder.is_open() {
+                                update_link_attachment(&endpoint, &responder);
+                            }
+                        }
+                        Err(_) => {
+                            endpoint.clear_attachment();
+                            endpoint.close(LINK_CLOSE_CODE);
+                            outcome.close_code = Some(LINK_CLOSE_CODE);
+                            return PairRunEnd::Finished(outcome);
+                        }
+                    }
+                }
+                PairEvent::Close { code, .. } => {
+                    outcome.close_code = outcome.close_code.or(code);
+                    return PairRunEnd::Finished(outcome);
+                }
+            }
+        }
+    }
+
+    /// Run the link until the socket closes. Closes with 1008/1009 on bad
+    /// frames and 1008 on handshake refusal, matching
+    /// `WorkerdMachineLink.serve`/`carrier`.
+    pub async fn run(self) -> PairServeOutcome {
+        match self.run_loop(None).await {
+            PairRunEnd::Finished(outcome) => outcome,
+            PairRunEnd::Suspended(parked) => {
+                parked.endpoint.close(LINK_CLOSE_CODE);
+                parked.outcome
+            }
+        }
+    }
+
+    /// Run until either the socket ends or `suspend` resolves; on suspend an
+    /// open link is parked with its attachment saved for [`MachineLinkParked::resume`].
+    pub async fn run_until_suspended(self, suspend: impl Future<Output = ()> + Send + 'static) -> PairRunEnd {
+        self.run_loop(Some(Box::pin(suspend))).await
+    }
+}
+
+/// Prepare a pair server half: sets `binaryType = "arraybuffer"` and accepts
+/// the socket synchronously, like `WorkerdMachineLink.carrier`/`serve`.
+pub fn prepare_machine_link_pair(
+    config: MachineLinkConfig,
+    server: WebSocketEndpoint,
+) -> Result<PairMachineLinkServer, MachineLinkRefused> {
+    server.set_binary_type("arraybuffer");
+    server.accept();
+    let responder = MachineLinkResponder::new(config.clone(), now_ms())?;
+    Ok(PairMachineLinkServer {
+        endpoint: server,
+        responder: Some(responder),
+        outcome: PairServeOutcome::default(),
+    })
+}
+
+/// Serve the home side of a machine link over the server half of a pair.
+pub async fn serve_machine_link_pair(config: MachineLinkConfig, server: WebSocketEndpoint) -> PairServeOutcome {
+    match prepare_machine_link_pair(config, server.clone()) {
+        Ok(server) => server.run().await,
+        Err(_) => {
+            server.close(LINK_CLOSE_CODE);
+            PairServeOutcome {
+                close_code: Some(LINK_CLOSE_CODE),
+                ..PairServeOutcome::default()
+            }
+        }
+    }
+}
+
+/// Build the bounded resumable attachment for `Link.Resumable`: machine,
+/// hello without processes/links, and transport counters (snow live keys are
+/// not exportable; the live transport stays in-process for resume).
+fn update_link_attachment(endpoint: &WebSocketEndpoint, responder: &MachineLinkResponder) {
+    let Some(snapshot) = responder.resume_snapshot() else {
+        endpoint.clear_attachment();
+        return;
+    };
+    let hello = &snapshot.hello;
+    let mut hello_json = json!({
+        "type": "hello",
+        "protocol": hello.protocol,
+        "os": hello.os,
+        "arch": hello.arch,
+        "home": hello.home,
+        "instance": hello.instance,
+        "processes": [],
+    });
+    if let Some(shell) = &hello.shell {
+        hello_json["shell"] = json!(shell);
+    }
+    if let Some(version) = &hello.version {
+        hello_json["version"] = json!(version);
+    }
+    let mut attachment = json!({
+        "v": 1,
+        "machine": snapshot.machine,
+        "hello": hello_json,
+        "send_nonce": snapshot.send_nonce,
+        "receive_nonce": snapshot.receive_nonce,
+        "sent_messages": snapshot.sent_messages,
+        "received_messages": snapshot.received_messages,
+        "rekey_interval": snapshot.rekey_interval,
+    });
+    if let Some(key) = snapshot.worker_key {
+        attachment["worker_key"] = json!(crate::machine_noise::base64url_encode(&key));
+    }
+    if endpoint.serialize_attachment(attachment).is_err() {
+        endpoint.clear_attachment();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workerd profile state: storage injection, identity and alarm loop.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileSelection {
+    Default,
+    Workerd,
+}
+
+/// Decode `OPENCODE_RUST_PROFILE`: absent/empty or `default` selects the
+/// regular server; `workerd` selects the Durable Object profile.
+pub fn profile_from_env() -> Result<ProfileSelection, String> {
+    match std::env::var("OPENCODE_RUST_PROFILE") {
+        Err(_) => Ok(ProfileSelection::Default),
+        Ok(value) => match value.trim() {
+            "" | "default" => Ok(ProfileSelection::Default),
+            "workerd" => Ok(ProfileSelection::Workerd),
+            other => Err(format!(
+                "invalid OPENCODE_RUST_PROFILE {other:?}: expected \"default\" or \"workerd\""
+            )),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkerdBootOptions {
+    /// Optional JSON snapshot file backing Durable Object storage.
+    pub storage_path: Option<PathBuf>,
+    /// Override the replacement service graph (defaults to the workerd graph).
+    pub services: Option<ServiceRegistry>,
+}
+
+#[derive(Debug)]
+pub struct WorkerdProfile {
+    storage: DurableObjectStorage,
+    services: ServiceRegistry,
+    state: DurableObjectState,
+}
+
+impl WorkerdProfile {
+    /// Boot the profile substrate: open or create the injected Durable Object
+    /// storage and build the workerd replacement graph.
+    pub fn boot(options: WorkerdBootOptions) -> Result<Arc<Self>, StorageError> {
+        let storage = match options.storage_path {
+            Some(path) => DurableObjectStorage::open_file(path)?,
+            None => DurableObjectStorage::in_memory(),
+        };
+        Ok(Arc::new(Self {
+            storage,
+            services: options.services.unwrap_or_else(|| ServiceRegistry::workerd(None)),
+            state: DurableObjectState::new(),
+        }))
+    }
+
+    #[must_use]
+    pub fn storage(&self) -> &DurableObjectStorage {
+        &self.storage
+    }
+
+    #[must_use]
+    pub fn services(&self) -> &ServiceRegistry {
+        &self.services
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &DurableObjectState {
+        &self.state
+    }
+
+    /// Load or create the machine home identity seed in Durable Object KV
+    /// (`machine.home-key`, base64url) and return the raw 32 bytes.
+    pub fn ensure_machine_identity(&self) -> Result<[u8; 32], StorageError> {
+        if let Some(stored) = self.storage.get("machine.home-key")? {
+            if let Ok(text) = std::str::from_utf8(&stored)
+                && let Some(seed) = crate::machine::parse_home_seed_value(text)
+            {
+                return Ok(seed);
+            }
+        }
+        let seed = std::env::var(crate::machine::MACHINE_HOME_SEED_ENV)
+            .ok()
+            .and_then(|value| crate::machine::parse_home_seed_value(&value))
+            .unwrap_or_else(random_seed_32);
+        let encoded = crate::machine_noise::base64url_encode(&seed);
+        self.storage.put("machine.home-key", encoded.as_bytes())?;
+        Ok(seed)
+    }
+
+    /// Spawn the alarm-driven wake loop: waits without polling timers while no
+    /// alarm is set, fires each due alarm once, then clears it.
+    pub fn spawn_alarm_loop_with<F>(self: &Arc<Self>, hook: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(i64) + Send + Sync + 'static,
+    {
+        let storage = self.storage.clone();
+        let mut alarm = storage.alarm_watch();
+        tokio::spawn(async move {
+            loop {
+                let at = *alarm.borrow_and_update();
+                match at {
+                    Some(at_ms) => {
+                        let current = now_ms();
+                        if at_ms <= current {
+                            let fired = storage.fire_due_alarm(current, |due| hook(due));
+                            if fired.is_err() {
+                                break;
+                            }
+                        } else {
+                            let wait = Duration::from_millis(u64::try_from(at_ms - current).unwrap_or(0));
+                            tokio::select! {
+                                () = tokio::time::sleep(wait) => {}
+                                changed = alarm.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if alarm.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn random_seed_32() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        if file.read_exact(&mut seed).is_ok() {
+            return seed;
+        }
+    }
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let bytes = nanos.to_be_bytes();
+    for (index, slot) in seed.iter_mut().enumerate() {
+        *slot = bytes[index % bytes.len()] ^ (index as u8).wrapping_mul(31);
+    }
+    seed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine_noise::{Handshake, Identity, generate_key_pair};
+    use crate::tunnel_ws::{LINK_HANDSHAKE_TIMEOUT_SECS, LinkInviteSecret};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        std::env::temp_dir().join(format!("opencode-rust-workerd-{name}-{}-{nanos}.json", std::process::id()))
+    }
+
+    #[test]
+    fn storage_kv_list_prefix_reverse_limit_and_delete() {
+        let storage = DurableObjectStorage::in_memory();
+        storage.put("a/1", b"one").unwrap();
+        storage.put("a/2", b"two").unwrap();
+        storage.put("a/3", b"three").unwrap();
+        storage.put("b/1", b"other").unwrap();
+        assert_eq!(storage.get("a/2").unwrap().as_deref(), Some(b"two".as_slice()));
+        assert_eq!(storage.get("missing").unwrap(), None);
+
+        let options = ListOptions {
+            prefix: Some("a/".to_owned()),
+            reverse: false,
+            limit: Some(2),
+        };
+        let listed = storage.list(&options).unwrap();
+        assert_eq!(
+            listed,
+            vec![("a/1".to_owned(), b"one".to_vec()), ("a/2".to_owned(), b"two".to_vec())]
+        );
+        let reversed = storage
+            .list(&ListOptions {
+                prefix: Some("a/".to_owned()),
+                reverse: true,
+                limit: Some(2),
+            })
+            .unwrap();
+        assert_eq!(
+            reversed,
+            vec![("a/3".to_owned(), b"three".to_vec()), ("a/2".to_owned(), b"two".to_vec())]
+        );
+
+        assert!(storage.delete("a/2").unwrap());
+        assert!(!storage.delete("a/2").unwrap());
+        assert_eq!(storage.get("a/2").unwrap(), None);
+    }
+
+    #[test]
+    fn storage_bounds_return_clear_errors() {
+        let limits = StorageLimits {
+            max_key_bytes: 4,
+            max_value_bytes: 4,
+            max_entries: 2,
+            max_total_bytes: 6,
+            max_list_limit: 1,
+        };
+        let storage = DurableObjectStorage::with_limits(limits);
+        assert_eq!(storage.put("", b"x"), Err(StorageError::EmptyKey));
+        assert_eq!(storage.put("abcde", b"x"), Err(StorageError::KeyTooLong { len: 5, max: 4 }));
+        assert_eq!(storage.put("a", b"12345"), Err(StorageError::ValueTooLarge { len: 5, max: 4 }));
+        storage.put("a", b"1234").unwrap();
+        storage.put("b", b"12").unwrap();
+        assert_eq!(storage.put("c", b"x"), Err(StorageError::EntryLimit { max: 2 }));
+        assert_eq!(storage.put("b", b"123"), Err(StorageError::MemoryLimit { bytes: 7, max: 6 }));
+        storage.put("a", b"12").unwrap();
+        storage.put("b", b"1234").unwrap();
+        assert_eq!(storage.list(&ListOptions::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn storage_transaction_commits_and_rolls_back() {
+        let storage = DurableObjectStorage::in_memory();
+        storage.put("keep", b"old").unwrap();
+        let committed = storage
+            .transaction(|txn| {
+                txn.put("keep", b"new")?;
+                txn.put("added", b"yes")?;
+                txn.set_alarm(1234)?;
+                Ok(42)
+            })
+            .unwrap();
+        assert_eq!(committed, 42);
+        assert_eq!(storage.get("keep").unwrap().as_deref(), Some(b"new".as_slice()));
+        assert_eq!(storage.get("added").unwrap().as_deref(), Some(b"yes".as_slice()));
+        assert_eq!(storage.get_alarm().unwrap(), Some(1234));
+
+        let rolled_back = storage
+            .transaction(|txn| {
+                txn.put("keep", b"broken")?;
+                txn.delete("added")?;
+                txn.delete_alarm();
+                Err::<(), _>(StorageError::Io("boom".to_owned()))
+            })
+            .unwrap_err();
+        assert_eq!(rolled_back, StorageError::Io("boom".to_owned()));
+        assert_eq!(storage.get("keep").unwrap().as_deref(), Some(b"new".as_slice()));
+        assert_eq!(storage.get("added").unwrap().as_deref(), Some(b"yes".as_slice()));
+        assert_eq!(storage.get_alarm().unwrap(), Some(1234));
+    }
+
+    #[test]
+    fn storage_alarm_due_fires_once_and_clears() {
+        let storage = DurableObjectStorage::in_memory();
+        assert_eq!(storage.get_alarm().unwrap(), None);
+        storage.set_alarm(10_000).unwrap();
+        assert_eq!(storage.get_alarm().unwrap(), Some(10_000));
+        let mut fired = Vec::new();
+        assert_eq!(storage.fire_due_alarm(9_999, |at| fired.push(at)).unwrap(), None);
+        assert_eq!(storage.get_alarm().unwrap(), Some(10_000));
+        assert_eq!(storage.fire_due_alarm(10_000, |at| fired.push(at)).unwrap(), Some(()));
+        assert_eq!(fired, vec![10_000]);
+        assert_eq!(storage.get_alarm().unwrap(), None);
+        assert_eq!(storage.fire_due_alarm(20_000, |at| fired.push(at)).unwrap(), None);
+        assert!(storage.delete_alarm().unwrap().eq(&false));
+        storage.set_alarm(5).unwrap();
+        assert!(storage.delete_alarm().unwrap());
+        assert_eq!(storage.get_alarm().unwrap(), None);
+    }
+
+    #[test]
+    fn storage_persists_kv_and_alarm_across_reopen() {
+        let path = temp_path("persist");
+        let storage = DurableObjectStorage::open_file(&path).unwrap();
+        storage.put("k", b"v").unwrap();
+        storage.set_alarm(99).unwrap();
+        drop(storage);
+
+        let reopened = DurableObjectStorage::open_file(&path).unwrap();
+        assert_eq!(reopened.get("k").unwrap().as_deref(), Some(b"v".as_slice()));
+        assert_eq!(reopened.get_alarm().unwrap(), Some(99));
+        assert_eq!(reopened.fire_due_alarm(100, |at| at).unwrap(), Some(99));
+        let path2 = path.clone();
+        let _ = std::fs::remove_file(&path2);
+        let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    }
+
+    #[test]
+    fn service_graph_models_workerd_replacements_and_bindings() {
+        let graph = ServiceRegistry::workerd(None);
+        assert_eq!(graph.len(), 11);
+        assert_eq!(graph.get("Database").map(|r| r.behavior), Some(ServiceBehavior::DurableObjectSql));
+        assert_eq!(graph.get("Identity").map(|r| r.behavior), Some(ServiceBehavior::KvIdentity));
+        assert_eq!(
+            graph.get("EnvironmentHost").map(|r| r.behavior),
+            Some(ServiceBehavior::UnavailableEnvironmentHost)
+        );
+        assert!(!graph.contains("Image"));
+
+        let with_image = ServiceRegistry::workerd(Some("host.image-resizer"));
+        assert_eq!(with_image.len(), 12);
+        assert_eq!(with_image.get("Image").map(|r| r.behavior), Some(ServiceBehavior::InjectedImage));
+
+        let mut bound = graph;
+        bound.bind("storage", "Database", 8787).unwrap();
+        bound.bind("identity", "Identity", 8788).unwrap();
+        let (binding, replacement) = bound.resolve_binding("storage").unwrap();
+        assert_eq!(binding.name, "storage");
+        assert_eq!(binding.port, 8787);
+        assert_eq!(replacement.implementation, "sqlite.workerd");
+        assert_eq!(
+            bound.bind("storage", "Npm", 8789).unwrap_err(),
+            ServiceError::BindingExists("storage".to_owned())
+        );
+        assert_eq!(
+            bound.bind("npm", "Missing", 8790).unwrap_err(),
+            ServiceError::UnknownService("Missing".to_owned())
+        );
+        assert_eq!(
+            bound.bind("other", "Database", 8787).unwrap_err(),
+            ServiceError::PortInUse {
+                service: "Database".to_owned(),
+                port: 8787
+            }
+        );
+        assert_eq!(bound.bind("zero", "Database", 0).unwrap_err(), ServiceError::InvalidPort(0));
+        assert_eq!(bound.bindings().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn pair_binary_type_matches_workerd_blob_vs_arraybuffer() {
+        let pair = WebSocketPair::new();
+        assert_eq!(pair.server.binary_type(), "blob");
+        pair.client.send_bytes(b"blob-bytes").unwrap();
+        let event = pair.server.next_event().await;
+        assert_eq!(event, PairEvent::Message(WebSocketData::Blob(b"blob-bytes".to_vec())));
+
+        pair.server.set_binary_type("arraybuffer");
+        assert_eq!(pair.server.binary_type(), "arraybuffer");
+        pair.client.send_bytes(b"buffer-bytes").unwrap();
+        let event = pair.server.next_event().await;
+        assert_eq!(event, PairEvent::Message(WebSocketData::ArrayBuffer(b"buffer-bytes".to_vec())));
+        pair.server.send_text("hello").unwrap();
+        let event = pair.client.next_event().await;
+        assert_eq!(event, PairEvent::Message(WebSocketData::Text("hello".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn pair_close_hang_up_and_overflow_semantics() {
+        let pair = WebSocketPair::new();
+        pair.client.send_bytes(b"before").unwrap();
+        pair.client.hang_up();
+        assert_eq!(pair.server.ready_state(), WS_CLOSED);
+        assert_eq!(
+            pair.server.next_event().await,
+            PairEvent::Message(WebSocketData::Blob(b"before".to_vec()))
+        );
+        assert_eq!(
+            pair.server.next_event().await,
+            PairEvent::Close {
+                code: Some(1006),
+                abnormal: true
+            }
+        );
+        assert_eq!(pair.server.closed_code(), Some(1006));
+
+        let close_pair = WebSocketPair::new();
+        close_pair.server.close(LINK_CLOSE_CODE);
+        assert_eq!(close_pair.client.wait_closed().await, LINK_CLOSE_CODE);
+        assert_eq!(close_pair.server.ready_state(), WS_CLOSED);
+        assert_eq!(
+            close_pair.client.next_event().await,
+            PairEvent::Close {
+                code: Some(LINK_CLOSE_CODE),
+                abnormal: false
+            }
+        );
+        assert_eq!(close_pair.server.send_bytes(b"late"), Err(WebSocketError::Closed));
+        assert_eq!(sendable_close_code(1004), None);
+        assert_eq!(sendable_close_code(4999), Some(4999));
+        assert_eq!(sendable_close_code(5000), None);
+
+        let overflow = WebSocketPair::new();
+        let frame = vec![7u8; MAX_FRAME_BYTES];
+        for _ in 0..129 {
+            overflow.client.send_bytes(&frame).unwrap();
+        }
+        assert_eq!(overflow.server.closed_code(), Some(LINK_CLOSE_CODE));
+        let mut count = 0;
+        loop {
+            match overflow.server.next_event().await {
+                PairEvent::Message(WebSocketData::Blob(_)) | PairEvent::Message(WebSocketData::ArrayBuffer(_)) => {
+                    count += 1;
+                }
+                PairEvent::Close { code, abnormal } => {
+                    assert_eq!(code, Some(LINK_CLOSE_CODE));
+                    assert!(!abnormal);
+                    break;
+                }
+                PairEvent::Message(WebSocketData::Text(_)) => panic!("unexpected text"),
+            }
+        }
+        assert_eq!(count, 128);
+    }
+
+    #[test]
+    fn pair_attachment_bounds_and_hibernation_state() {
+        let pair = WebSocketPair::new();
+        assert_eq!(pair.server.deserialize_attachment(), Value::Null);
+        pair.server.serialize_attachment(json!({"v": 1, "machine": "gpu"})).unwrap();
+        assert_eq!(pair.server.deserialize_attachment()["machine"], "gpu");
+        let big = "x".repeat(MAX_ATTACHMENT_BYTES + 1);
+        assert!(matches!(
+            pair.server.serialize_attachment(json!({"big": big})),
+            Err(WebSocketError::AttachmentTooLarge { .. })
+        ));
+        pair.server.clear_attachment();
+        assert_eq!(pair.server.deserialize_attachment(), Value::Null);
+
+        let state = DurableObjectState::new();
+        let other = WebSocketPair::new();
+        state.accept_websocket(&pair.server, &[MACHINE_LINK_TAG]);
+        assert_eq!(state.accepted_count(), 1);
+        assert_eq!(state.get_websockets(Some(MACHINE_LINK_TAG)).len(), 1);
+        assert!(state.get_websockets(Some("other")).is_empty());
+        pair.server.mark_closing();
+        assert!(state.get_websockets(Some(MACHINE_LINK_TAG)).is_empty());
+        state.accept_websocket(&other.server, &[MACHINE_LINK_TAG]);
+        assert_eq!(state.get_websockets(Some(MACHINE_LINK_TAG)).len(), 1);
+    }
+
+    #[test]
+    fn wake_closes_unresumable_sockets_and_keeps_resumable_attachment() {
+        let state = DurableObjectState::new();
+        let handshaking = WebSocketPair::new();
+        let foreign = WebSocketPair::new();
+        let removed = WebSocketPair::new();
+        let closing = WebSocketPair::new();
+        let resumable = WebSocketPair::new();
+
+        let attachment = json!({"v": 1, "machine": "gpu", "hello": {"type": "hello"}});
+        handshaking.server.clear_attachment();
+        foreign.server.serialize_attachment(json!({"v": 2})).unwrap();
+        removed.server.serialize_attachment(json!({"v": 1, "machine": "gone"})).unwrap();
+        closing.server.serialize_attachment(attachment.clone()).unwrap();
+        resumable.server.serialize_attachment(attachment).unwrap();
+        closing.server.mark_closing();
+
+        for pair in [&handshaking, &foreign, &removed, &closing, &resumable] {
+            state.accept_websocket(&pair.server, &[MACHINE_LINK_TAG]);
+        }
+        let report = wake_hibernated_sockets(&state, MACHINE_LINK_TAG, true, |machine| machine == "gpu");
+        assert_eq!(report.resumed, vec!["gpu".to_owned()]);
+        assert_eq!(report.closed_unresumable, 3);
+        assert_eq!(report.cleared_closing, 1);
+        assert_eq!(handshaking.server.closed_code(), Some(LINK_CLOSE_CODE));
+        assert_eq!(foreign.server.closed_code(), Some(LINK_CLOSE_CODE));
+        assert_eq!(removed.server.closed_code(), Some(LINK_CLOSE_CODE));
+        assert_eq!(closing.server.closed_code(), None);
+        assert_eq!(closing.server.deserialize_attachment(), Value::Null);
+        assert_eq!(resumable.server.closed_code(), None);
+        assert_eq!(resumable.server.deserialize_attachment()["machine"], "gpu");
+
+        let disabled_state = DurableObjectState::new();
+        let disabled = WebSocketPair::new();
+        disabled.server.serialize_attachment(json!({"v": 1, "machine": "gpu"})).unwrap();
+        disabled_state.accept_websocket(&disabled.server, &[MACHINE_LINK_TAG]);
+        let report = wake_hibernated_sockets(&disabled_state, MACHINE_LINK_TAG, false, |_| true);
+        assert_eq!(report.closed_disabled, 1);
+        assert_eq!(disabled.server.closed_code(), Some(LINK_CLOSE_CODE));
+        assert_eq!(disabled.server.deserialize_attachment(), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn alarm_loop_fires_due_alarm_and_clears_it() {
+        let profile = WorkerdProfile::boot(WorkerdBootOptions::default()).unwrap();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_hook = fired.clone();
+        let handle = profile.spawn_alarm_loop_with(move |_at| {
+            fired_hook.fetch_add(1, Ordering::SeqCst);
+        });
+        profile.storage().set_alarm(now_ms() - 1).unwrap();
+        for _ in 0..100 {
+            if fired.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert_eq!(profile.storage().get_alarm().unwrap(), None);
+        handle.abort();
+    }
+
+    fn link_test_config() -> MachineLinkConfig {
+        MachineLinkConfig {
+            home_seed: [9u8; 32],
+            invites: vec![LinkInviteSecret {
+                machine: "gpu".to_owned(),
+                secret: [42u8; 32],
+                expires_ms: i64::MAX,
+            }],
+            paired: Vec::new(),
+        }
+    }
+
+    async fn recv_bytes(endpoint: &WebSocketEndpoint) -> Vec<u8> {
+        match tokio::time::timeout(Duration::from_secs(2), endpoint.next_event())
+            .await
+            .expect("timed out waiting for pair message")
+        {
+            PairEvent::Message(WebSocketData::ArrayBuffer(bytes)) | PairEvent::Message(WebSocketData::Blob(bytes)) => bytes,
+            other => panic!("expected binary message, got {other:?}"),
+        }
+    }
+
+    fn encrypt_frame(transport: &mut crate::machine_noise::Transport, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0u8];
+        frame.extend_from_slice(payload);
+        transport.encrypt(&frame).unwrap()
+    }
+
+    fn decrypt_frame(transport: &mut crate::machine_noise::Transport, carrier: &[u8]) -> Vec<u8> {
+        let frame = transport.decrypt(carrier).unwrap();
+        assert_eq!(frame[0], 0);
+        frame[1..].to_vec()
+    }
+
+    async fn dial_pair(
+        pair: &WebSocketPair,
+        config: &MachineLinkConfig,
+    ) -> (crate::machine_noise::Transport, crate::machine_noise::X25519KeyPair) {
+        let home_pub = config.home_public_key();
+        let worker_static = generate_key_pair().unwrap();
+        let identity = Identity::from_seed_array([7u8; 32]);
+        let mut initiator = Handshake::new_initiator(&worker_static.private_key).unwrap();
+        let first = initiator.write_message(b"").unwrap();
+        let h1 = initiator.handshake_hash();
+        pair.client.send_bytes(&first).unwrap();
+        let second = recv_bytes(&pair.client).await;
+        let payload = initiator.read_message(&second).unwrap();
+        assert_eq!(payload.len(), 96);
+        assert_eq!(payload[..32], home_pub);
+        let mut signed = Vec::new();
+        signed.extend_from_slice(crate::machine_noise::HOME_PREFIX);
+        signed.extend_from_slice(&initiator.remote_static().unwrap());
+        signed.extend_from_slice(&h1);
+        assert!(Identity::verify(&home_pub, &signed, &payload[32..]));
+
+        signed.clear();
+        signed.extend_from_slice(crate::machine_noise::MACHINE_PREFIX);
+        signed.extend_from_slice(&worker_static.public_key);
+        signed.extend_from_slice(&initiator.handshake_hash());
+        let signature = identity.sign(&signed);
+        let mut third_payload = identity.public_key().to_vec();
+        third_payload.extend_from_slice(&signature);
+        third_payload.push(1);
+        third_payload.extend_from_slice(&[42u8; 32]);
+        let third = initiator.write_message(&third_payload).unwrap();
+        pair.client.send_bytes(&third).unwrap();
+        let welcome = recv_bytes(&pair.client).await;
+        let mut transport = initiator
+            .into_transport_with_rekey_interval(crate::machine_noise::REKEY_INTERVAL)
+            .unwrap();
+        assert_eq!(transport.decrypt(&welcome).unwrap(), b"gpu");
+        (transport, worker_static)
+    }
+
+    const HELLO: &[u8] =
+        br#"{"type":"hello","protocol":3,"os":"linux","arch":"x64","home":"/home/worker","instance":"inst-1","processes":[]}"#;
+
+    #[tokio::test]
+    async fn serve_machine_link_pair_sets_binary_type_and_echoes_frames() {
+        let config = link_test_config();
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair(config.clone(), pair.server.clone()).unwrap();
+        assert_eq!(pair.server.binary_type(), "arraybuffer");
+        assert!(pair.server.is_accepted());
+        let server_task = tokio::spawn(server.run());
+
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        let hello = encrypt_frame(&mut transport, HELLO);
+        pair.client.send_bytes(&hello).unwrap();
+        let ping = encrypt_frame(&mut transport, br#"{"type":"ping"}"#);
+        pair.client.send_bytes(&ping).unwrap();
+        let echo = recv_bytes(&pair.client).await;
+        assert_eq!(decrypt_frame(&mut transport, &echo), br#"{"type":"ping"}"#);
+
+        let saved = pair.server.deserialize_attachment();
+        assert_eq!(saved["v"], 1);
+        assert_eq!(saved["machine"], "gpu");
+        assert_eq!(saved["hello"]["type"], "hello");
+        assert!(saved.to_string().len() < MAX_ATTACHMENT_BYTES);
+
+        pair.client.hang_up();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+        assert_eq!(outcome.machine.as_deref(), Some("gpu"));
+        assert!(outcome.handshake_released);
+        assert_eq!(outcome.hello.as_ref().map(|h| h.protocol), Some(3));
+        assert_eq!(pair.server.ready_state(), WS_CLOSED);
+    }
+
+    #[tokio::test]
+    async fn serve_machine_link_pair_rejects_text_short_and_overlong_frames() {
+        for (message, expected) in [
+            (WebSocketData::Text("hello".to_owned()), LINK_CLOSE_CODE),
+            (WebSocketData::ArrayBuffer(vec![0u8; 15]), LINK_CLOSE_CODE),
+            (WebSocketData::ArrayBuffer(vec![0u8; 65_536]), LINK_TOO_BIG_CLOSE_CODE),
+        ] {
+            let pair = WebSocketPair::new();
+            let server = prepare_machine_link_pair(link_test_config(), pair.server.clone()).unwrap();
+            let task = tokio::spawn(server.run());
+            match message {
+                WebSocketData::Text(text) => pair.client.send_text(text).unwrap(),
+                other => pair.client.send(other).unwrap(),
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("server task timed out")
+                .unwrap();
+            assert_eq!(outcome.close_code, Some(expected));
+            assert_eq!(pair.server.closed_code(), Some(expected));
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), pair.client.wait_closed())
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pair_link_parks_and_resumes_without_handshake_or_wire_output() {
+        let config = link_test_config();
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair(config.clone(), pair.server.clone()).unwrap();
+        let (suspend_tx, suspend_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(server.run_until_suspended(async move {
+            let _ = suspend_rx.await;
+        }));
+
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+        pair.client
+            .send_bytes(&encrypt_frame(&mut transport, br#"{"type":"ping"}"#))
+            .unwrap();
+        let echo = recv_bytes(&pair.client).await;
+        assert_eq!(decrypt_frame(&mut transport, &echo), br#"{"type":"ping"}"#);
+
+        let _ = suspend_tx.send(());
+        let parked = match tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("park timed out")
+            .unwrap()
+        {
+            PairRunEnd::Suspended(parked) => parked,
+            PairRunEnd::Finished(outcome) => panic!("expected suspend, got {outcome:?}"),
+        };
+        assert_eq!(parked.outcome().machine.as_deref(), Some("gpu"));
+        let saved = parked.endpoint().deserialize_attachment();
+        assert_eq!(saved["machine"], "gpu");
+
+        // A second session over the same socket carries on with no reconnect and
+        // no frame on the wire: the next client message is the first server read.
+        let resumed = resume_machine_link_pair(parked, config).unwrap();
+        let resumed_task = tokio::spawn(resumed.run());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), pair.client.next_event())
+                .await
+                .is_err(),
+            "resume must not send any frame on the wire"
+        );
+        pair.client
+            .send_bytes(&encrypt_frame(&mut transport, br#"{"type":"after-resume"}"#))
+            .unwrap();
+        let echo = recv_bytes(&pair.client).await;
+        assert_eq!(decrypt_frame(&mut transport, &echo), br#"{"type":"after-resume"}"#);
+
+        pair.client.hang_up();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), resumed_task)
+            .await
+            .expect("resumed task timed out")
+            .unwrap();
+        assert_eq!(outcome.machine.as_deref(), Some("gpu"));
+    }
+
+    #[test]
+    fn hello_parse_used_by_pair_matches_protocol_three() {
+        assert!(matches!(
+            crate::tunnel_ws::parse_link_hello(HELLO),
+            crate::tunnel_ws::LinkHelloParse::Accepted(_)
+        ));
+        assert_eq!(LINK_HANDSHAKE_TIMEOUT_SECS, 10);
+    }
+}
