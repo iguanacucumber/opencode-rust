@@ -91,20 +91,29 @@ fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
     }))
 }
 
-/// Workerd profile bare-location refusal: replaces the upstream
-/// `EnvironmentHost.unavailableLayer` execution plane for FS/PTY/shell routes.
-pub(crate) fn profile_service_unavailable(s: &AppState, service: &str) -> Option<axum::response::Response> {
+/// Workerd profile service refusal with an explicit message.
+pub(crate) fn profile_service_unavailable_message(s: &AppState, service: &str, message: &str) -> Option<axum::response::Response> {
     s.workerd.as_ref()?;
     Some(
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(crate::types::err_body(
                 "ServiceUnavailableError",
-                "This location has no execution plane: no workspace is attached and the host cannot spawn processes",
+                message,
                 vec![("service", json!(service))],
             )),
         )
             .into_response(),
+    )
+}
+
+/// Workerd profile bare-location refusal: replaces the upstream
+/// `EnvironmentHost.unavailableLayer` execution plane for FS/PTY/shell routes.
+pub(crate) fn profile_service_unavailable(s: &AppState, service: &str) -> Option<axum::response::Response> {
+    profile_service_unavailable_message(
+        s,
+        service,
+        "This location has no execution plane: no workspace is attached and the host cannot spawn processes",
     )
 }
 
@@ -3265,7 +3274,9 @@ async fn main() -> anyhow::Result<()> {
                     std::process::exit(2);
                 }
             }
-            profile.spawn_alarm_loop_with(|at_ms| tracing::debug!(at_ms, "workerd profile alarm fired"));
+            profile.spawn_idle_alarm_loop(|at_ms, workspace_ids| {
+                tracing::debug!(at_ms, workspace_ids = ?workspace_ids, "workerd idle workspace suspension fired");
+            });
             Some(profile)
         }
         Err(err) => {
@@ -3304,7 +3315,13 @@ async fn main() -> anyhow::Result<()> {
         let base = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
         std::path::PathBuf::from(base).join("opencode-rust/opencode-rust.db")
     });
-    let db = Arc::new(storage::Db::open(&db_path)?);
+    let db = if let Some(profile) = &workerd_profile {
+        // Workerd profile: SQLite runs in the Durable Object SQL adapter and
+        // snapshots into DO storage (sessions, credentials, automations, spool).
+        Arc::new(storage::Db::open_workerd(profile.storage().clone())?)
+    } else {
+        Arc::new(storage::Db::open(&db_path)?)
+    };
 
     let mut registry = providers::build_registry();
     {

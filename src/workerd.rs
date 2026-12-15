@@ -12,7 +12,9 @@
 
 #![allow(dead_code)]
 
-use crate::tunnel_ws::{LinkHello, MachineLinkConfig, MachineLinkRefused, MachineLinkReply, MachineLinkResponder};
+use crate::tunnel_ws::{
+    LinkHello, LinkKeepalive, LinkKeepaliveAction, MachineLinkConfig, MachineLinkRefused, MachineLinkReply, MachineLinkResponder,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -20,8 +22,9 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -80,6 +83,7 @@ pub enum StorageError {
     InvalidPersistPath(String),
     Io(String),
     Codec(String),
+    Sql(String),
 }
 
 impl fmt::Display for StorageError {
@@ -99,6 +103,7 @@ impl fmt::Display for StorageError {
             Self::InvalidPersistPath(path) => write!(f, "Durable Object storage path is invalid: {path}"),
             Self::Io(err) => write!(f, "Durable Object storage I/O error: {err}"),
             Self::Codec(err) => write!(f, "Durable Object storage snapshot is invalid: {err}"),
+            Self::Sql(err) => write!(f, "Durable Object SQL failed: {err}"),
         }
     }
 }
@@ -547,6 +552,243 @@ impl DurableObjectStorage {
 }
 
 // ---------------------------------------------------------------------------
+// Durable Object SQL surface: in-memory SQLite serialized into DO storage.
+// ---------------------------------------------------------------------------
+
+/// Maximum serialized database snapshot accepted by [`DurableObjectSql`].
+pub const SQL_MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+/// Chunk size used when storing the SQLite snapshot inside bounded DO KV.
+pub const SQL_SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
+const SQL_META_KEY: &str = "sqlite.main.meta";
+const SQL_CHUNK_PREFIX: &str = "sqlite.main.chunk.";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SqlSnapshotMeta {
+    version: u32,
+    bytes: usize,
+    chunks: usize,
+    sha256: String,
+}
+
+fn sql_error(err: impl fmt::Display) -> StorageError {
+    StorageError::Sql(err.to_string())
+}
+
+/// Bound value for [`DurableObjectSql::exec`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+/// Rows/columns/changes returned by [`DurableObjectSql::exec`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SqlExecResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<SqlValue>>,
+    pub changes: u64,
+}
+
+/// Durable Object SQL surface: a SQLite connection whose serialized snapshot
+/// lives in [`DurableObjectStorage`] under chunked KV keys. Used by the
+/// workerd profile's `storage::Db` so sessions, credentials and space state
+/// survive a restart through Durable Object storage rather than a sidecar DB
+/// file.
+pub struct DurableObjectSql {
+    storage: DurableObjectStorage,
+    conn: Mutex<rusqlite::Connection>,
+}
+
+impl fmt::Debug for DurableObjectSql {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DurableObjectSql")
+            .field("storage", &self.storage)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DurableObjectSql {
+    /// Open a fresh in-memory SQLite connection and load the serialized
+    /// snapshot from `storage` when present.
+    pub fn open(storage: DurableObjectStorage) -> Result<Self, StorageError> {
+        let mut conn = rusqlite::Connection::open_in_memory().map_err(sql_error)?;
+        Self::load_snapshot(&storage, &mut conn)?;
+        Ok(Self {
+            storage,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    #[must_use]
+    pub fn storage(&self) -> &DurableObjectStorage {
+        &self.storage
+    }
+
+    pub(crate) fn lock_connection(&self) -> MutexGuard<'_, rusqlite::Connection> {
+        lock(&self.conn)
+    }
+
+    fn load_snapshot(storage: &DurableObjectStorage, conn: &mut rusqlite::Connection) -> Result<bool, StorageError> {
+        let Some(meta_bytes) = storage.get(SQL_META_KEY)? else {
+            return Ok(false);
+        };
+        let meta: SqlSnapshotMeta = serde_json::from_slice(&meta_bytes).map_err(|err| StorageError::Codec(err.to_string()))?;
+        if meta.version != 1 {
+            return Err(StorageError::Codec(format!("unsupported SQL snapshot version {}", meta.version)));
+        }
+        if meta.bytes > SQL_MAX_SNAPSHOT_BYTES {
+            return Err(StorageError::MemoryLimit {
+                bytes: meta.bytes,
+                max: SQL_MAX_SNAPSHOT_BYTES,
+            });
+        }
+        if meta.chunks == 0 {
+            return Err(StorageError::Codec("SQL snapshot has no chunks".to_owned()));
+        }
+        let listed = storage.list(&ListOptions {
+            prefix: Some(SQL_CHUNK_PREFIX.to_owned()),
+            reverse: false,
+            limit: Some(meta.chunks.saturating_add(1)),
+        })?;
+        if listed.len() != meta.chunks {
+            return Err(StorageError::Codec(format!(
+                "SQL snapshot expected {} chunks, found {}",
+                meta.chunks,
+                listed.len()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(meta.bytes);
+        for (index, (key, value)) in listed.iter().enumerate() {
+            let expected = format!("{SQL_CHUNK_PREFIX}{index:06}");
+            if key != &expected {
+                return Err(StorageError::Codec(format!("SQL snapshot chunk key mismatch: {key}")));
+            }
+            bytes.extend_from_slice(value);
+        }
+        if bytes.len() != meta.bytes {
+            return Err(StorageError::Codec(format!(
+                "SQL snapshot length {} does not match meta {}",
+                bytes.len(),
+                meta.bytes
+            )));
+        }
+        if crate::storage::sha256_hex(&bytes) != meta.sha256 {
+            return Err(StorageError::Codec("SQL snapshot checksum mismatch".to_owned()));
+        }
+        conn.deserialize_read_exact(rusqlite::MAIN_DB, &mut bytes.as_slice(), bytes.len(), false)
+            .map_err(sql_error)?;
+        Ok(true)
+    }
+
+    fn persist(&self, conn: &mut rusqlite::Connection) -> Result<(), StorageError> {
+        let bytes = {
+            let data = conn.serialize(rusqlite::MAIN_DB).map_err(sql_error)?;
+            data.to_vec()
+        };
+        if bytes.len() > SQL_MAX_SNAPSHOT_BYTES {
+            return Err(StorageError::MemoryLimit {
+                bytes: bytes.len(),
+                max: SQL_MAX_SNAPSHOT_BYTES,
+            });
+        }
+        let checksum = crate::storage::sha256_hex(&bytes);
+        let chunks: Vec<Vec<u8>> = bytes.chunks(SQL_SNAPSHOT_CHUNK_BYTES).map(<[u8]>::to_vec).collect();
+        let chunk_count = chunks.len();
+        let meta = serde_json::to_vec(&SqlSnapshotMeta {
+            version: 1,
+            bytes: bytes.len(),
+            chunks: chunk_count,
+            sha256: checksum,
+        })
+        .map_err(sql_error)?;
+        self.storage.transaction(|txn| {
+            let existing = txn.list(&ListOptions {
+                prefix: Some(SQL_CHUNK_PREFIX.to_owned()),
+                reverse: false,
+                limit: Some(DEFAULT_MAX_LIST_LIMIT),
+            })?;
+            for (key, _) in existing {
+                txn.delete(&key)?;
+            }
+            for (index, chunk) in chunks.iter().enumerate() {
+                txn.put(&format!("{SQL_CHUNK_PREFIX}{index:06}"), chunk)?;
+            }
+            txn.put(SQL_META_KEY, &meta)?;
+            Ok(())
+        })
+    }
+
+    /// Persist the current connection state immediately.
+    pub(crate) fn persist_now(&self, conn: &mut rusqlite::Connection) -> Result<(), StorageError> {
+        self.persist(conn)
+    }
+
+    /// Persist if SQLite reported any row changes since `before_changes`.
+    pub(crate) fn persist_if_changed(&self, conn: &mut rusqlite::Connection, before_changes: u64) {
+        if conn.total_changes() != before_changes
+            && let Err(err) = self.persist(conn)
+        {
+            tracing::error!(error = %err, "workerd DO SQL snapshot persistence failed");
+        }
+    }
+
+    /// Execute one statement against the DO-backed SQLite connection, returning
+    /// columns/rows for SELECT-like statements and changed-row count otherwise.
+    /// Snapshots after every call so DDL and DML are durable in DO storage.
+    pub fn exec(&self, query: &str, bindings: &[SqlValue]) -> Result<SqlExecResult, StorageError> {
+        let mut conn = lock(&self.conn);
+        let bound: Vec<rusqlite::types::Value> = bindings
+            .iter()
+            .map(|value| match value {
+                SqlValue::Null => rusqlite::types::Value::Null,
+                SqlValue::Integer(value) => rusqlite::types::Value::Integer(*value),
+                SqlValue::Real(value) => rusqlite::types::Value::Real(*value),
+                SqlValue::Text(value) => rusqlite::types::Value::Text(value.clone()),
+                SqlValue::Blob(value) => rusqlite::types::Value::Blob(value.clone()),
+            })
+            .collect();
+        let mut stmt = conn.prepare(query).map_err(sql_error)?;
+        let columns: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+        let result = if columns.is_empty() {
+            let changes = stmt.execute(rusqlite::params_from_iter(bound.iter().cloned())).map_err(sql_error)?;
+            SqlExecResult {
+                columns,
+                rows: Vec::new(),
+                changes: changes as u64,
+            }
+        } else {
+            let mut rows_out = Vec::new();
+            let mut rows = stmt.query(rusqlite::params_from_iter(bound.iter().cloned())).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                let mut out = Vec::with_capacity(columns.len());
+                for index in 0..columns.len() {
+                    let value = row.get_ref(index).map_err(sql_error)?;
+                    out.push(match value {
+                        rusqlite::types::ValueRef::Null => SqlValue::Null,
+                        rusqlite::types::ValueRef::Integer(value) => SqlValue::Integer(value),
+                        rusqlite::types::ValueRef::Real(value) => SqlValue::Real(value),
+                        rusqlite::types::ValueRef::Text(value) => SqlValue::Text(String::from_utf8_lossy(value).into_owned()),
+                        rusqlite::types::ValueRef::Blob(value) => SqlValue::Blob(value.to_vec()),
+                    });
+                }
+                rows_out.push(out);
+            }
+            SqlExecResult {
+                columns,
+                rows: rows_out,
+                changes: 0,
+            }
+        };
+        drop(stmt);
+        self.persist(&mut conn)?;
+        Ok(result)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Service replacement graph / registry with bindings and ports.
 // ---------------------------------------------------------------------------
 
@@ -768,12 +1010,14 @@ pub const MAX_ATTACHMENT_BYTES: usize = 2_048;
 pub const MACHINE_LINK_TAG: &str = "opencode-machine-link";
 pub const LINK_CLOSE_CODE: u16 = 1008;
 pub const LINK_TOO_BIG_CLOSE_CODE: u16 = 1009;
+pub const MAX_CONTROL_PAYLOAD_BYTES: usize = 125;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebSocketError {
     Closed,
     AttachmentTooLarge { len: usize, max: usize },
     SerializeAttachment(String),
+    ControlPayloadTooLarge { len: usize, max: usize },
 }
 
 impl fmt::Display for WebSocketError {
@@ -784,6 +1028,9 @@ impl fmt::Display for WebSocketError {
                 write!(f, "WebSocket attachment of {len} bytes exceeds {max}-byte maximum")
             }
             Self::SerializeAttachment(err) => write!(f, "failed to serialize WebSocket attachment: {err}"),
+            Self::ControlPayloadTooLarge { len, max } => {
+                write!(f, "WebSocket control payload of {len} bytes exceeds {max}-byte maximum")
+            }
         }
     }
 }
@@ -829,11 +1076,15 @@ impl WebSocketData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairEvent {
     Message(WebSocketData),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
     Close { code: Option<u16>, abnormal: bool },
 }
 
 enum InboxEvent {
     Message { data: WebSocketData, len: usize },
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
     Close { code: Option<u16>, abnormal: bool },
 }
 
@@ -1054,6 +1305,43 @@ impl WebSocketEndpoint {
             .map_err(|_| WebSocketError::Closed)
     }
 
+    fn send_control(&self, payload: &[u8], ping: bool) -> Result<(), WebSocketError> {
+        {
+            let state = lock(&self.me.state);
+            if state.ready_state != WS_OPEN || state.ended {
+                return Err(WebSocketError::Closed);
+            }
+        }
+        if payload.len() > MAX_CONTROL_PAYLOAD_BYTES {
+            return Err(WebSocketError::ControlPayloadTooLarge {
+                len: payload.len(),
+                max: MAX_CONTROL_PAYLOAD_BYTES,
+            });
+        }
+        {
+            let peer_state = lock(&self.peer.state);
+            if peer_state.ready_state != WS_OPEN || peer_state.ended {
+                return Err(WebSocketError::Closed);
+            }
+        }
+        let event = if ping {
+            InboxEvent::Ping(payload.to_vec())
+        } else {
+            InboxEvent::Pong(payload.to_vec())
+        };
+        self.peer.inbox_tx.send(event).map_err(|_| WebSocketError::Closed)
+    }
+
+    /// Send an RFC 6455 ping frame to the peer endpoint.
+    pub fn send_ping(&self, payload: &[u8]) -> Result<(), WebSocketError> {
+        self.send_control(payload, true)
+    }
+
+    /// Send an RFC 6455 pong frame to the peer endpoint.
+    pub fn send_pong(&self, payload: &[u8]) -> Result<(), WebSocketError> {
+        self.send_control(payload, false)
+    }
+
     pub fn send(&self, data: WebSocketData) -> Result<(), WebSocketError> {
         match data {
             WebSocketData::Text(text) => self.send_text(text),
@@ -1069,6 +1357,8 @@ impl WebSocketEndpoint {
                 state.queued_bytes = state.queued_bytes.saturating_sub(len);
                 PairEvent::Message(data)
             }
+            Some(InboxEvent::Ping(payload)) => PairEvent::Ping(payload),
+            Some(InboxEvent::Pong(payload)) => PairEvent::Pong(payload),
             Some(InboxEvent::Close { code, abnormal }) => PairEvent::Close { code, abnormal },
             None => {
                 let code = *self.closed_rx.borrow();
@@ -1336,6 +1626,64 @@ impl Default for PairServeOutcome {
     }
 }
 
+static PAIR_LINK_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1 << 60);
+
+fn next_pair_socket_id() -> u64 {
+    PAIR_LINK_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+struct PairStoreBinding {
+    socket_id: u64,
+    machine: Option<String>,
+}
+
+impl PairStoreBinding {
+    fn drop_link(&mut self) {
+        if let Some(machine) = self.machine.take() {
+            crate::routes_misc::machine_link_dropped(self.socket_id, &machine);
+        }
+    }
+}
+
+fn record_pair_refusal(responder: &MachineLinkResponder, socket_id: u64) {
+    if let (Some(machine), Some(key), Some(refusal)) = (
+        responder.machine().map(str::to_owned),
+        responder.worker_key(),
+        responder.hello_refusal().cloned(),
+    ) {
+        crate::routes_misc::machine_link_refused(socket_id, &machine, key, refusal);
+    }
+}
+
+fn bind_pair_machine(responder: &MachineLinkResponder, outcome: &PairServeOutcome, store: &mut PairStoreBinding) {
+    if store.machine.is_some() {
+        return;
+    }
+    if let (Some(machine), Some(hello), Some(key)) = (outcome.machine.clone(), outcome.hello.clone(), responder.worker_key()) {
+        crate::routes_misc::machine_link_accepted(store.socket_id, &machine, &hello, key, "websocket", None);
+        store.machine = Some(machine);
+    }
+}
+
+fn start_pair_keepalive(
+    endpoint: &WebSocketEndpoint,
+    interval: Option<Duration>,
+    keepalive: &mut Option<LinkKeepalive>,
+    next_ping_at: &mut Option<Instant>,
+) -> Result<(), ()> {
+    if let Some(interval) = interval
+        && keepalive.is_none()
+    {
+        let mut fresh = LinkKeepalive::new();
+        if fresh.tick(false) == LinkKeepaliveAction::Ping && endpoint.send_ping(&[]).is_err() {
+            return Err(());
+        }
+        *keepalive = Some(fresh);
+        *next_ping_at = Some(Instant::now() + interval);
+    }
+    Ok(())
+}
+
 /// A link parked across a simulated Durable Object hibernation: the live
 /// Noise transport is kept in-process (snow cannot export live keys), while
 /// the resumable snapshot lives in the socket attachment.
@@ -1343,6 +1691,8 @@ pub struct MachineLinkParked {
     endpoint: WebSocketEndpoint,
     responder: MachineLinkResponder,
     outcome: PairServeOutcome,
+    store: PairStoreBinding,
+    keepalive_interval: Option<Duration>,
 }
 
 impl MachineLinkParked {
@@ -1356,26 +1706,95 @@ impl MachineLinkParked {
         &self.outcome
     }
 
-    /// Carry the parked session on across a wake with no handshake and no
-    /// wire output, requiring the saved attachment to match.
-    pub fn resume(self, config: MachineLinkConfig) -> Result<PairMachineLinkServer, MachineLinkRefused> {
-        if self.endpoint.ready_state() != WS_OPEN {
-            return Err(MachineLinkRefused);
-        }
-        let snapshot = self.responder.resume_snapshot().ok_or(MachineLinkRefused)?;
+    fn attachment_machine(&self) -> Option<String> {
         let attachment = self.endpoint.deserialize_attachment();
-        if attachment.get("v").and_then(Value::as_u64) != Some(1)
+        if attachment.get("v").and_then(Value::as_u64) != Some(1) {
+            return None;
+        }
+        attachment
+            .get("machine")
+            .and_then(Value::as_str)
+            .filter(|machine| !machine.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Reconcile a parked link at wake time: refusing machines-off, removed
+    /// machines, closed sockets and invalid attachments clears the attachment
+    /// and closes with 1008 without sending any wire frame.
+    pub fn reconcile(&self, machines_enabled: bool, machine_exists: impl Fn(&str) -> bool) -> Result<String, u16> {
+        if self.endpoint.ready_state() != WS_OPEN {
+            self.endpoint.clear_attachment();
+            return Err(LINK_CLOSE_CODE);
+        }
+        let Some(machine) = self.attachment_machine() else {
+            self.endpoint.clear_attachment();
+            self.endpoint.close(LINK_CLOSE_CODE);
+            return Err(LINK_CLOSE_CODE);
+        };
+        if !machines_enabled || !machine_exists(&machine) {
+            self.endpoint.clear_attachment();
+            self.endpoint.close(LINK_CLOSE_CODE);
+            return Err(LINK_CLOSE_CODE);
+        }
+        Ok(machine)
+    }
+
+    /// Carry the parked session on across a wake with no handshake and no
+    /// wire output, requiring the saved attachment to match. Invalid resume
+    /// closes the socket with 1008 and clears the attachment.
+    pub fn resume(self, config: MachineLinkConfig) -> Result<PairMachineLinkServer, MachineLinkRefused> {
+        let snapshot = match self.responder.resume_snapshot() {
+            Some(snapshot) => snapshot,
+            None => {
+                self.endpoint.clear_attachment();
+                self.endpoint.close(LINK_CLOSE_CODE);
+                return Err(MachineLinkRefused);
+            }
+        };
+        let attachment = self.endpoint.deserialize_attachment();
+        if self.endpoint.ready_state() != WS_OPEN
+            || attachment.get("v").and_then(Value::as_u64) != Some(1)
             || attachment.get("machine").and_then(Value::as_str) != Some(snapshot.machine.as_str())
         {
+            self.endpoint.clear_attachment();
+            self.endpoint.close(LINK_CLOSE_CODE);
             return Err(MachineLinkRefused);
         }
-        let transport = self.responder.into_transport().ok_or(MachineLinkRefused)?;
-        let responder = MachineLinkResponder::resume(config, snapshot, transport)?;
+        let Some(transport) = self.responder.into_transport() else {
+            self.endpoint.clear_attachment();
+            self.endpoint.close(LINK_CLOSE_CODE);
+            return Err(MachineLinkRefused);
+        };
+        let responder = match MachineLinkResponder::resume(config, snapshot, transport) {
+            Ok(responder) => responder,
+            Err(err) => {
+                self.endpoint.clear_attachment();
+                self.endpoint.close(LINK_CLOSE_CODE);
+                return Err(err);
+            }
+        };
         Ok(PairMachineLinkServer {
             endpoint: self.endpoint,
             responder: Some(responder),
             outcome: self.outcome,
+            socket_id: self.store.socket_id,
+            bound_machine: self.store.machine,
+            keepalive_interval: self.keepalive_interval,
         })
+    }
+
+    /// Wake reconciliation plus resume: closes with 1008 when machines are off,
+    /// the machine is gone, or the attachment is unusable.
+    pub fn resume_checked(
+        self,
+        config: MachineLinkConfig,
+        machines_enabled: bool,
+        machine_exists: impl Fn(&str) -> bool,
+    ) -> Result<PairMachineLinkServer, MachineLinkRefused> {
+        if self.reconcile(machines_enabled, machine_exists).is_err() {
+            return Err(MachineLinkRefused);
+        }
+        self.resume(config)
     }
 }
 
@@ -1392,6 +1811,9 @@ pub struct PairMachineLinkServer {
     endpoint: WebSocketEndpoint,
     responder: Option<MachineLinkResponder>,
     outcome: PairServeOutcome,
+    socket_id: u64,
+    bound_machine: Option<String>,
+    keepalive_interval: Option<Duration>,
 }
 
 impl PairMachineLinkServer {
@@ -1405,42 +1827,171 @@ impl PairMachineLinkServer {
         &self.outcome
     }
 
+    /// Enable WebSocket ping/pong keepalive with `interval`. The first ping is
+    /// sent when the link opens; silence for a whole interval closes 1008.
+    #[must_use]
+    pub fn with_keepalive(mut self, interval: Duration) -> Self {
+        self.keepalive_interval = (!interval.is_zero()).then_some(interval);
+        self
+    }
+
     async fn run_loop(self, suspend: Option<Pin<Box<dyn Future<Output = ()> + Send>>>) -> PairRunEnd {
         let PairMachineLinkServer {
             endpoint,
             responder,
-            mut outcome,
+            outcome,
+            socket_id,
+            bound_machine,
+            keepalive_interval,
         } = self;
-        let Some(mut responder) = responder else {
-            endpoint.close(LINK_CLOSE_CODE);
-            outcome.close_code.get_or_insert(LINK_CLOSE_CODE);
-            return PairRunEnd::Finished(outcome);
-        };
-        let mut suspend = suspend;
-        loop {
-            let event = if let Some(fut) = suspend.as_mut() {
+        let mut store = Some(PairStoreBinding {
+            socket_id,
+            machine: bound_machine,
+        });
+        let result = run_pair_link_loop(endpoint, responder, outcome, keepalive_interval, suspend, &mut store).await;
+        if matches!(result, PairRunEnd::Finished(_)) {
+            if let Some(mut binding) = store.take() {
+                binding.drop_link();
+            }
+        }
+        result
+    }
+
+    /// Run the link until the socket closes. Closes with 1008/1009 on bad
+    /// frames and 1008 on handshake refusal, matching
+    /// `WorkerdMachineLink.serve`/`carrier`.
+    pub async fn run(self) -> PairServeOutcome {
+        match self.run_loop(None).await {
+            PairRunEnd::Finished(outcome) => outcome,
+            PairRunEnd::Suspended(mut parked) => {
+                parked.endpoint.close(LINK_CLOSE_CODE);
+                parked.store.drop_link();
+                parked.outcome
+            }
+        }
+    }
+
+    /// Run until either the socket ends or `suspend` resolves; on suspend an
+    /// open link is parked with its attachment saved for [`MachineLinkParked::resume`].
+    pub async fn run_until_suspended(self, suspend: impl Future<Output = ()> + Send + 'static) -> PairRunEnd {
+        self.run_loop(Some(Box::pin(suspend))).await
+    }
+}
+
+enum PairWait {
+    Event(PairEvent),
+    Tick,
+    Suspend,
+}
+
+async fn run_pair_link_loop(
+    endpoint: WebSocketEndpoint,
+    responder: Option<MachineLinkResponder>,
+    mut outcome: PairServeOutcome,
+    keepalive_interval: Option<Duration>,
+    mut suspend: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    store: &mut Option<PairStoreBinding>,
+) -> PairRunEnd {
+    let Some(mut responder) = responder else {
+        endpoint.close(LINK_CLOSE_CODE);
+        outcome.close_code.get_or_insert(LINK_CLOSE_CODE);
+        return PairRunEnd::Finished(outcome);
+    };
+    let mut keepalive: Option<LinkKeepalive> = None;
+    let mut next_ping_at: Option<Instant> = None;
+    if responder.is_open() && start_pair_keepalive(&endpoint, keepalive_interval, &mut keepalive, &mut next_ping_at).is_err() {
+        endpoint.clear_attachment();
+        endpoint.close(LINK_CLOSE_CODE);
+        outcome.close_code = Some(LINK_CLOSE_CODE);
+        return PairRunEnd::Finished(outcome);
+    }
+    loop {
+        let wait = {
+            let ping_at = next_ping_at;
+            let tick = async move {
+                match ping_at {
+                    Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            if let Some(fut) = suspend.as_mut() {
                 tokio::select! {
                     biased;
-                    () = fut.as_mut() => {
-                        if responder.is_open() {
-                            update_link_attachment(&endpoint, &responder);
-                            return PairRunEnd::Suspended(MachineLinkParked {
-                                endpoint,
-                                responder,
-                                outcome,
-                            });
+                    () = fut.as_mut() => PairWait::Suspend,
+                    () = tick => PairWait::Tick,
+                    event = endpoint.next_event() => PairWait::Event(event),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = tick => PairWait::Tick,
+                    event = endpoint.next_event() => PairWait::Event(event),
+                }
+            }
+        };
+        match wait {
+            PairWait::Suspend => {
+                if responder.is_open() {
+                    update_link_attachment(&endpoint, &responder);
+                    let Some(binding) = store.take() else {
+                        endpoint.close(LINK_CLOSE_CODE);
+                        outcome.close_code = Some(LINK_CLOSE_CODE);
+                        return PairRunEnd::Finished(outcome);
+                    };
+                    return PairRunEnd::Suspended(MachineLinkParked {
+                        endpoint,
+                        responder,
+                        outcome,
+                        store: binding,
+                        keepalive_interval,
+                    });
+                }
+                endpoint.clear_attachment();
+                endpoint.close(LINK_CLOSE_CODE);
+                outcome.close_code = Some(LINK_CLOSE_CODE);
+                return PairRunEnd::Finished(outcome);
+            }
+            PairWait::Tick => {
+                if let Some(state) = keepalive.as_mut() {
+                    match state.tick(false) {
+                        LinkKeepaliveAction::Ping => {
+                            if endpoint.send_ping(&[]).is_err() {
+                                endpoint.clear_attachment();
+                                endpoint.close(LINK_CLOSE_CODE);
+                                outcome.close_code = Some(LINK_CLOSE_CODE);
+                                return PairRunEnd::Finished(outcome);
+                            }
                         }
+                        LinkKeepaliveAction::Terminate => {
+                            endpoint.clear_attachment();
+                            endpoint.close(LINK_CLOSE_CODE);
+                            outcome.close_code = Some(LINK_CLOSE_CODE);
+                            return PairRunEnd::Finished(outcome);
+                        }
+                    }
+                }
+                next_ping_at = keepalive_interval.map(|interval| Instant::now() + interval);
+                continue;
+            }
+            PairWait::Event(event) => match event {
+                PairEvent::Ping(payload) => {
+                    if let Some(state) = keepalive.as_mut() {
+                        state.hear();
+                    }
+                    if endpoint.send_pong(&payload).is_err() {
                         endpoint.clear_attachment();
                         endpoint.close(LINK_CLOSE_CODE);
                         outcome.close_code = Some(LINK_CLOSE_CODE);
                         return PairRunEnd::Finished(outcome);
                     }
-                    event = endpoint.next_event() => event,
+                    continue;
                 }
-            } else {
-                endpoint.next_event().await
-            };
-            match event {
+                PairEvent::Pong(_) => {
+                    if let Some(state) = keepalive.as_mut() {
+                        state.hear();
+                    }
+                    continue;
+                }
                 PairEvent::Message(WebSocketData::Text(_)) => {
                     endpoint.clear_attachment();
                     endpoint.close(LINK_CLOSE_CODE);
@@ -1448,6 +1999,9 @@ impl PairMachineLinkServer {
                     return PairRunEnd::Finished(outcome);
                 }
                 PairEvent::Message(data) => {
+                    if let Some(state) = keepalive.as_mut() {
+                        state.hear();
+                    }
                     let Some(bytes) = data.into_bytes() else {
                         endpoint.close(LINK_CLOSE_CODE);
                         outcome.close_code = Some(LINK_CLOSE_CODE);
@@ -1467,7 +2021,7 @@ impl PairMachineLinkServer {
                     }
                     let was_open = responder.is_open();
                     match responder.handle_carrier_message(&bytes) {
-                        Ok(MachineLinkReply { send, close_after } /* reply */) => {
+                        Ok(MachineLinkReply { send, close_after }) => {
                             for out in send {
                                 if endpoint.send_bytes(&out).is_err() {
                                     endpoint.close(LINK_CLOSE_CODE);
@@ -1486,16 +2040,33 @@ impl PairMachineLinkServer {
                                 }
                             }
                             if close_after {
+                                if let Some(socket_id) = store.as_ref().map(|binding| binding.socket_id) {
+                                    record_pair_refusal(&responder, socket_id);
+                                }
                                 endpoint.clear_attachment();
                                 endpoint.close(LINK_CLOSE_CODE);
                                 outcome.close_code = Some(LINK_CLOSE_CODE);
                                 return PairRunEnd::Finished(outcome);
                             }
                             if responder.is_open() {
+                                if !was_open {
+                                    if let Some(binding) = store.as_mut() {
+                                        bind_pair_machine(&responder, &outcome, binding);
+                                    }
+                                    if start_pair_keepalive(&endpoint, keepalive_interval, &mut keepalive, &mut next_ping_at).is_err() {
+                                        endpoint.clear_attachment();
+                                        endpoint.close(LINK_CLOSE_CODE);
+                                        outcome.close_code = Some(LINK_CLOSE_CODE);
+                                        return PairRunEnd::Finished(outcome);
+                                    }
+                                }
                                 update_link_attachment(&endpoint, &responder);
                             }
                         }
                         Err(_) => {
+                            if let Some(socket_id) = store.as_ref().map(|binding| binding.socket_id) {
+                                record_pair_refusal(&responder, socket_id);
+                            }
                             endpoint.clear_attachment();
                             endpoint.close(LINK_CLOSE_CODE);
                             outcome.close_code = Some(LINK_CLOSE_CODE);
@@ -1507,27 +2078,8 @@ impl PairMachineLinkServer {
                     outcome.close_code = outcome.close_code.or(code);
                     return PairRunEnd::Finished(outcome);
                 }
-            }
+            },
         }
-    }
-
-    /// Run the link until the socket closes. Closes with 1008/1009 on bad
-    /// frames and 1008 on handshake refusal, matching
-    /// `WorkerdMachineLink.serve`/`carrier`.
-    pub async fn run(self) -> PairServeOutcome {
-        match self.run_loop(None).await {
-            PairRunEnd::Finished(outcome) => outcome,
-            PairRunEnd::Suspended(parked) => {
-                parked.endpoint.close(LINK_CLOSE_CODE);
-                parked.outcome
-            }
-        }
-    }
-
-    /// Run until either the socket ends or `suspend` resolves; on suspend an
-    /// open link is parked with its attachment saved for [`MachineLinkParked::resume`].
-    pub async fn run_until_suspended(self, suspend: impl Future<Output = ()> + Send + 'static) -> PairRunEnd {
-        self.run_loop(Some(Box::pin(suspend))).await
     }
 }
 
@@ -1544,6 +2096,9 @@ pub fn prepare_machine_link_pair(
         endpoint: server,
         responder: Some(responder),
         outcome: PairServeOutcome::default(),
+        socket_id: next_pair_socket_id(),
+        bound_machine: None,
+        keepalive_interval: None,
     })
 }
 
@@ -1606,6 +2161,11 @@ fn update_link_attachment(endpoint: &WebSocketEndpoint, responder: &MachineLinkR
 // ---------------------------------------------------------------------------
 // Workerd profile state: storage injection, identity and alarm loop.
 // ---------------------------------------------------------------------------
+
+/// Default workspace idle-suspension threshold (upstream workerd profile:
+/// 20 minutes, `keepWarm: 0`, alarm-driven).
+pub const WORKSPACE_IDLE_THRESHOLD_MS: i64 = 20 * 60 * 1000;
+const WORKSPACE_IDLE_PREFIX: &str = "workspace.idle.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileSelection {
@@ -1690,6 +2250,108 @@ impl WorkerdProfile {
         let encoded = crate::machine_noise::base64url_encode(&seed);
         self.storage.put("machine.home-key", encoded.as_bytes())?;
         Ok(seed)
+    }
+
+    /// Record workspace activity and schedule its idle deadline in DO KV.
+    pub fn touch_workspace_idle(&self, workspace_id: &str, now_ms: i64) -> Result<i64, StorageError> {
+        self.schedule_workspace_idle(workspace_id, now_ms.saturating_add(WORKSPACE_IDLE_THRESHOLD_MS))
+    }
+
+    /// Schedule one workspace's idle-suspension deadline and arm the DO alarm
+    /// at the earliest remaining deadline.
+    pub fn schedule_workspace_idle(&self, workspace_id: &str, deadline_ms: i64) -> Result<i64, StorageError> {
+        if workspace_id.is_empty() || workspace_id.len() > 256 {
+            return Err(StorageError::Sql("workspace id must be 1..=256 bytes".to_owned()));
+        }
+        self.storage.put(
+            &format!("{WORKSPACE_IDLE_PREFIX}{workspace_id}"),
+            deadline_ms.to_string().as_bytes(),
+        )?;
+        self.rearm_workspace_alarm()?;
+        Ok(deadline_ms)
+    }
+
+    fn workspace_idle_deadlines(&self) -> Result<Vec<(String, i64)>, StorageError> {
+        let rows = self.storage.list(&ListOptions {
+            prefix: Some(WORKSPACE_IDLE_PREFIX.to_owned()),
+            reverse: false,
+            limit: Some(DEFAULT_MAX_LIST_LIMIT),
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (key, value) in rows {
+            let workspace_id = key.strip_prefix(WORKSPACE_IDLE_PREFIX).unwrap_or(key.as_str()).to_owned();
+            let text = std::str::from_utf8(&value)
+                .map_err(|_| StorageError::Codec(format!("workspace idle deadline is not UTF-8: {workspace_id}")))?;
+            let deadline = text
+                .parse::<i64>()
+                .map_err(|_| StorageError::Codec(format!("invalid workspace idle deadline: {text}")))?;
+            out.push((workspace_id, deadline));
+        }
+        Ok(out)
+    }
+
+    fn rearm_workspace_alarm(&self) -> Result<Option<i64>, StorageError> {
+        let deadlines = self.workspace_idle_deadlines()?;
+        let earliest = deadlines.iter().map(|(_, deadline)| *deadline).min();
+        match earliest {
+            Some(at_ms) => self.storage.set_alarm(at_ms)?,
+            None => {
+                self.storage.delete_alarm()?;
+            }
+        }
+        Ok(earliest)
+    }
+
+    /// Remove every workspace whose idle deadline is due at `now_ms`, return
+    /// their ids, and re-arm or clear the DO alarm for the remaining deadlines.
+    pub fn suspend_idle_workspaces(&self, now_ms: i64) -> Result<Vec<String>, StorageError> {
+        let suspended = self.storage.transaction(|txn| {
+            let rows = txn.list(&ListOptions {
+                prefix: Some(WORKSPACE_IDLE_PREFIX.to_owned()),
+                reverse: false,
+                limit: Some(DEFAULT_MAX_LIST_LIMIT),
+            })?;
+            let mut due = Vec::new();
+            let mut next_alarm: Option<i64> = None;
+            for (key, value) in rows {
+                let workspace_id = key.strip_prefix(WORKSPACE_IDLE_PREFIX).unwrap_or(key.as_str()).to_owned();
+                let text = std::str::from_utf8(&value)
+                    .map_err(|_| StorageError::Codec(format!("workspace idle deadline is not UTF-8: {workspace_id}")))?;
+                let deadline = text
+                    .parse::<i64>()
+                    .map_err(|_| StorageError::Codec(format!("invalid workspace idle deadline: {text}")))?;
+                if deadline <= now_ms {
+                    txn.delete(&key)?;
+                    due.push(workspace_id);
+                } else {
+                    next_alarm = Some(next_alarm.map_or(deadline, |current: i64| current.min(deadline)));
+                }
+            }
+            match next_alarm {
+                Some(at_ms) => txn.set_alarm(at_ms)?,
+                None => {
+                    txn.delete_alarm();
+                }
+            }
+            Ok(due)
+        })?;
+        Ok(suspended)
+    }
+
+    /// Spawn the alarm loop with the idle-workspace sweep wired as its hook.
+    pub fn spawn_idle_alarm_loop<F>(self: &Arc<Self>, on_suspend: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(i64, &[String]) + Send + Sync + 'static,
+    {
+        let profile = Arc::clone(self);
+        self.spawn_alarm_loop_with(move |due_ms| {
+            let now = crate::types::now_ms().max(due_ms);
+            match profile.suspend_idle_workspaces(now) {
+                Ok(ids) if !ids.is_empty() => on_suspend(now, &ids),
+                Ok(_) => {}
+                Err(err) => tracing::error!(error = %err, "workerd idle workspace sweep failed"),
+            }
+        })
     }
 
     /// Spawn the alarm-driven wake loop: waits without polling timers while no
@@ -2001,6 +2663,7 @@ mod tests {
                     break;
                 }
                 PairEvent::Message(WebSocketData::Text(_)) => panic!("unexpected text"),
+                PairEvent::Ping(_) | PairEvent::Pong(_) => {}
             }
         }
         assert_eq!(count, 128);

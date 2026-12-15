@@ -2,8 +2,9 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated, parent_id, location_json, metadata_json, permissions_json, time_archived, revert_json";
 
@@ -1356,9 +1357,149 @@ fn write_space_rows(tx: &rusqlite::Transaction<'_>, spaces: &[SpaceStored]) -> r
     Ok(())
 }
 
+/// Connection handle used by [`Db`]: either a plain mutex-guarded SQLite
+/// connection (default standalone profile) or a workerd Durable-Object-backed
+/// SQL connection whose guard persists snapshots to DO storage on drop.
+pub enum DbConn {
+    Plain(Mutex<Connection>),
+    Workerd(Arc<crate::workerd::DurableObjectSql>),
+}
+
+impl DbConn {
+    pub fn lock(&self) -> Result<DbConnGuard<'_>, ()> {
+        match self {
+            Self::Plain(mutex) => {
+                let conn = mutex.lock().map_err(|_| ())?;
+                let before = conn.total_changes();
+                Ok(DbConnGuard {
+                    conn,
+                    durable: None,
+                    before_changes: before,
+                })
+            }
+            Self::Workerd(sql) => {
+                let conn = sql.lock_connection();
+                let before = conn.total_changes();
+                Ok(DbConnGuard {
+                    conn,
+                    durable: Some(sql),
+                    before_changes: before,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn lock_unpoisoned(&self) -> DbConnGuard<'_> {
+        match self {
+            Self::Plain(mutex) => {
+                let conn = mutex.lock().unwrap_or_else(|err| err.into_inner());
+                let before = conn.total_changes();
+                DbConnGuard {
+                    conn,
+                    durable: None,
+                    before_changes: before,
+                }
+            }
+            Self::Workerd(sql) => {
+                let conn = sql.lock_connection();
+                let before = conn.total_changes();
+                DbConnGuard {
+                    conn,
+                    durable: Some(sql),
+                    before_changes: before,
+                }
+            }
+        }
+    }
+}
+
+/// Guard to a [`Db`] connection. For workerd Durable-Object SQL, dropping the
+/// guard flushes the serialized snapshot to DO storage when rows changed.
+pub struct DbConnGuard<'a> {
+    conn: MutexGuard<'a, Connection>,
+    durable: Option<&'a Arc<crate::workerd::DurableObjectSql>>,
+    before_changes: u64,
+}
+
+impl Deref for DbConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl DerefMut for DbConnGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+impl Drop for DbConnGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(sql) = self.durable {
+            sql.persist_if_changed(&mut self.conn, self.before_changes);
+        }
+    }
+}
+
+/// Base schema + additive migrations shared by file, in-memory and workerd
+/// Durable Object SQL opens.
+fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sessions (
+           id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT,
+           model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}',
+           time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT);
+         CREATE TABLE IF NOT EXISTS messages (
+           id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
+         CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, time_created);
+         CREATE TABLE IF NOT EXISTS inbox_items (
+           id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
+         CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_id, time_created);
+         CREATE TABLE IF NOT EXISTS events (
+           seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
+         CREATE TABLE IF NOT EXISTS blobs (
+           hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
+         CREATE TABLE IF NOT EXISTS blob_catalog (
+           id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT, name TEXT, session_id TEXT, type TEXT, updated INTEGER);
+         CREATE TABLE IF NOT EXISTS blob_refs (
+           blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));
+         CREATE TABLE IF NOT EXISTS automations (
+           id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);
+         CREATE TABLE IF NOT EXISTS pty_state (
+           id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
+    )?;
+    // DBs created before `archived` existed: add the column (no-op if present).
+    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
+    for col in [
+        "parent_id TEXT",
+        "location_json TEXT",
+        "metadata_json TEXT",
+        "permissions_json TEXT",
+        "time_archived INTEGER",
+        "revert_json TEXT",
+    ] {
+        let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
+    }
+    // DBs created before the r10 blob wire columns: add them (no-op if
+    // present, incl. fresh DBs whose CREATE above already has them).
+    migrate_blob_catalog(conn);
+    // DBs created before the G4 `seq`/`time_updated` columns: add +
+    // backfill them (must precede `compat_views`, whose view/trigger
+    // reference the new columns).
+    migrate_messages(conn);
+    compat_views(conn);
+    ensure_credential_schema(conn)?;
+    create_indexes(conn)?;
+    ensure_space_schema(conn)?;
+    stamp_schema_version(conn)?;
+    Ok(())
+}
+
 /// Own SQLite DB (not upstream's). Sessions/messages/events persistence.
 pub struct Db {
-    pub conn: Mutex<Connection>,
+    pub conn: DbConn,
     path: Option<PathBuf>,
 }
 
@@ -1369,59 +1510,12 @@ impl Db {
         }
         let conn = Connection::open(path).context("open sqlite")?;
         apply_pragmas(&conn, true)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sessions (
-               id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT,
-               model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}',
-               time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT);
-             CREATE TABLE IF NOT EXISTS messages (
-               id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
-             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, time_created);
-             CREATE TABLE IF NOT EXISTS inbox_items (
-               id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
-             CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_id, time_created);
-             CREATE TABLE IF NOT EXISTS events (
-               seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
-             CREATE TABLE IF NOT EXISTS blobs (
-               hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
-             CREATE TABLE IF NOT EXISTS blob_catalog (
-               id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT, name TEXT, session_id TEXT, type TEXT, updated INTEGER);
-             CREATE TABLE IF NOT EXISTS blob_refs (
-               blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));
-             CREATE TABLE IF NOT EXISTS automations (
-               id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);
-             CREATE TABLE IF NOT EXISTS pty_state (
-               id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
-        )?;
-        // DBs created before `archived` existed: add the column (no-op if present).
-        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
-        for col in [
-            "parent_id TEXT",
-            "location_json TEXT",
-            "metadata_json TEXT",
-            "permissions_json TEXT",
-            "time_archived INTEGER",
-            "revert_json TEXT",
-        ] {
-            let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
-        }
-        // DBs created before the r10 blob wire columns: add them (no-op if
-        // present, incl. fresh DBs whose CREATE above already has them).
-        migrate_blob_catalog(&conn);
-        // DBs created before the G4 `seq`/`time_updated` columns: add +
-        // backfill them (must precede `compat_views`, whose view/trigger
-        // reference the new columns).
-        migrate_messages(&conn);
-        compat_views(&conn);
-        ensure_credential_schema(&conn)?;
-        create_indexes(&conn)?;
-        ensure_space_schema(&conn)?;
-        stamp_schema_version(&conn)?;
+        ensure_schema(&conn)?;
         // Test-support `SQLITE_FULL` seam (see apply_env_max_page_count):
         // last step of file-DB open, after every migration above.
         apply_env_max_page_count(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: DbConn::Plain(Mutex::new(conn)),
             path: Some(path.to_path_buf()),
         })
     }
@@ -1429,32 +1523,37 @@ impl Db {
     pub fn in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
         apply_pragmas(&conn, false)?;
-        conn.execute_batch(
-            "CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT, model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}', time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT);
-             CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
-             CREATE INDEX idx_messages_session ON messages(session_id, time_created);
-             CREATE TABLE inbox_items (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
-             CREATE INDEX idx_inbox_session ON inbox_items(session_id, time_created);
-             CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
-             CREATE TABLE blobs (hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
-             CREATE TABLE blob_catalog (id TEXT PRIMARY KEY, hash TEXT, mime TEXT, size INTEGER, created INTEGER, metadata_json TEXT, name TEXT, session_id TEXT, type TEXT, updated INTEGER);
-             CREATE TABLE blob_refs (blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));
-             CREATE TABLE automations (id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);
-             CREATE TABLE pty_state (id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
-        )?;
-        // Fresh schema above already carries the r10 columns; the guarded
-        // ALTERs are a no-op here but keep one migration path for both.
-        migrate_blob_catalog(&conn);
-        migrate_messages(&conn);
-        compat_views(&conn);
-        ensure_credential_schema(&conn)?;
-        create_indexes(&conn)?;
-        ensure_space_schema(&conn)?;
-        stamp_schema_version(&conn)?;
+        ensure_schema(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: DbConn::Plain(Mutex::new(conn)),
             path: None,
         })
+    }
+
+    /// Open a session/credential/space DB whose SQLite snapshot is stored in
+    /// workerd Durable Object storage instead of a standalone DB file.
+    pub fn open_workerd(storage: crate::workerd::DurableObjectStorage) -> anyhow::Result<Self> {
+        let sql = Arc::new(crate::workerd::DurableObjectSql::open(storage).map_err(anyhow::Error::from)?);
+        {
+            let mut conn = sql.lock_connection();
+            apply_pragmas(&conn, false)?;
+            ensure_schema(&conn)?;
+            sql.persist_now(&mut conn).map_err(anyhow::Error::from)?;
+        }
+        Ok(Self {
+            conn: DbConn::Workerd(sql),
+            path: None,
+        })
+    }
+
+    /// Return the workerd Durable Object SQL handle when this DB is backed by
+    /// DO storage.
+    #[must_use]
+    pub fn workerd_sql(&self) -> Option<Arc<crate::workerd::DurableObjectSql>> {
+        match &self.conn {
+            DbConn::Workerd(sql) => Some(sql.clone()),
+            DbConn::Plain(_) => None,
+        }
     }
 
     pub fn upsert_session(&self, s: &Value) -> anyhow::Result<()> {
