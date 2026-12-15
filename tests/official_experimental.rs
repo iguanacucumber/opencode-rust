@@ -635,16 +635,12 @@ fn push_settings_put_stub_shape() {
 /// only) — verified vs the binary: enabled list 200 `[]`,
 /// providers `[local]`, local create/get/view 200, gate +
 /// providers pure helpers unit-tested in `src/config.rs`.
-/// Kept ignored anyway: the plugin leg remains structural — no JS
-/// plugin runtime (`serveRoutes`/`pluginsLoaded`,
-/// `ctx.experimental.artifact.transform`) exists to register the
-/// custom `s3` provider, so a `provider:"s3"` create answers
-/// 404 `ProviderNotFoundError{providerID:"s3"}` (verified) and the
-/// upstream plugin-provider assertions stay unreachable. Fix: a JS
-/// plugin provider registry feeding `artifact_providers` /
-/// `artifact_create` in `src/routes_misc.rs`. Flipping this test
-/// would pass on the disabled leg alone and falsely claim the
-/// plugin-backed port.
+/// Current status (r48): the Rust plugin host now executes plugin
+/// `ctx.experimental.artifact.transform` providers and the upstream
+/// `artifact.test.ts` plugin-provider + removal/PATCH-404 path is
+/// exercised Rust-served via `scripts/upstream-c.sh artifact`
+/// (`docs/r48-artifact-transform.md`). This black-box helper still
+/// only asserts the disabled gate, matching upstream `:106-108`.
 #[test]
 fn artifact_disabled_list_and_providers_403() {
     let server = start_server();
@@ -764,19 +760,13 @@ fn artifact_local_store_lifecycle() {
 /// active port (`artifact_local_store_lifecycle` above), and the
 /// providers-endpoint 403 leg is in
 /// `artifact_disabled_list_and_providers_403` above.
-/// NOT covered here: the plugin-`s3` leg (`serveRoutes`/
-/// `pluginsLoaded`, `ctx.experimental.artifact.transform`,
-/// `provider:"s3"` create/read/list) remains untested in this Rust
-/// suite — the standalone binary has no JS plugin runtime, so
-/// `artifact_providers` echoes `local` only and a `provider:"s3"`
-/// create answers 404 `ProviderNotFoundError{providerID:"s3"}`
-/// (verified). Upstream `artifact.test.ts` covers that leg via shim
-/// v11, which executes the plugin inside the JS test process and
-/// intercepts the artifact routes — a harness-side capability, not a
-/// Rust route surface. Fix (still pending, tracked in
-/// `docs/r20-pending.md` row #8): a JS plugin provider registry
-/// feeding `artifact_providers` / `artifact_create` in
-/// `src/routes_misc.rs`.
+/// Current status (r48): the plugin-`s3` leg (provider registration,
+/// create/get/list, transform removal, Rust PATCH-404) is Rust-served
+/// and verified end to end by `scripts/upstream-c.sh artifact`; see
+/// `docs/r48-artifact-transform.md` and
+/// `src/plugin_host.rs` host tests. The standalone-binary helper below
+/// still covers only the disabled gate because it does not write a
+/// plugin package into its temp directory.
 #[test]
 fn artifact_plugin_provider_leg_disabled_only() {
     let server = start_server();

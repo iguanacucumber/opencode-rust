@@ -1248,7 +1248,7 @@ mod codemode;
 pub(crate) use codemode::*;
 
 pub fn router() -> Router<crate::AppState> {
-    Router::new()
+    let mut router = Router::new()
         .route("/api/codemode/fetch", post(codemode_fetch))
         .route("/api/plugin", get(list_plugins))
         .route("/api/plugin/gui", get(plugin_gui))
@@ -1478,7 +1478,11 @@ pub fn router() -> Router<crate::AppState> {
         )
         .route("/api/debug/location", get(debug_locations).delete(debug_location_evict))
         .route("/api/debug/location/evict", post(debug_location_evict).delete(debug_location_evict))
-        .route("/api/debug/heap-dump", post(heap_dump))
+        .route("/api/debug/heap-dump", post(heap_dump));
+    if std::env::var("OPENCODE_RUST_TEST_SEAMS").is_ok_and(|v| v == "1") {
+        router = router.merge(artifact::test_seam_router());
+    }
+    router
 }
 
 #[cfg(test)]

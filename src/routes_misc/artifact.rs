@@ -731,6 +731,39 @@ pub(crate) fn artifact_plugin_require_support(
     ))
 }
 
+/// Test-only seam for upstream `Artifact.Service.transform` removal:
+/// applies declarative transform ops to the location's Rust plugin host.
+/// Registered only when `OPENCODE_RUST_TEST_SEAMS=1` (set by the upstream
+/// shim's dedicated spawn), never in normal production routing.
+pub(crate) async fn shim_artifact_transform(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let parsed = body_json(&body);
+    let operations = parsed.get("operations").cloned().unwrap_or_else(|| json!([]));
+    if !operations.is_array() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", "operations must be an array", vec![("field", json!("operations"))]),
+        );
+    }
+    match crate::plugin_host::plugin_artifact_transform_async(&dir, &operations).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("ArtifactTransformError", &error, Vec::new()),
+        ),
+    }
+}
+
+pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
+    axum::Router::new().route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
+}
+
 pub(crate) async fn artifact_list(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,

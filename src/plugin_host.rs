@@ -2084,6 +2084,18 @@ pub(crate) fn plugin_artifact_providers(location: &str) -> (Vec<JsonValue>, Opti
     }
 }
 
+/// Apply a declarative artifact-transform editor operation list to the
+/// location's live plugin host (`remove` / `default`). Used by the
+/// env-gated test seam to mirror upstream `Artifact.Service.transform`
+/// removal semantics without inventing a public production API.
+pub(crate) fn plugin_artifact_transform(location: &str, operations: &JsonValue) -> Result<JsonValue, String> {
+    if location.trim().is_empty() {
+        return Err("plugin artifact transform requires a location".to_string());
+    }
+    let payload = serde_json::json!({"operations": operations});
+    host_request(location, "artifact_transform", payload)
+}
+
 pub(crate) fn plugin_artifact_call(location: &str, provider: &str, op: &str, payload: &JsonValue) -> Result<JsonValue, String> {
     let mut body = payload.clone();
     if let Some(object) = body.as_object_mut() {
@@ -2158,6 +2170,14 @@ pub(crate) async fn plugin_artifact_providers_async(location: &str) -> (Vec<Json
     tokio::task::spawn_blocking(move || plugin_artifact_providers(&location))
         .await
         .unwrap_or_default()
+}
+
+pub(crate) async fn plugin_artifact_transform_async(location: &str, operations: &JsonValue) -> Result<JsonValue, String> {
+    let location = location.to_string();
+    let operations = operations.clone();
+    tokio::task::spawn_blocking(move || plugin_artifact_transform(&location, &operations))
+        .await
+        .map_err(|error| format!("plugin artifact transform task failed: {error}"))?
 }
 
 pub(crate) async fn plugin_artifact_call_async(location: &str, provider: &str, op: &str, payload: &JsonValue) -> Result<JsonValue, String> {
@@ -2524,6 +2544,18 @@ export default Plugin.define({
         )
         .expect("artifact create");
         assert_eq!(created["result"]["url"], json!("https://typed.test/art_1"));
+        let transformed = plugin_artifact_transform(&location, &json!([{"op": "remove", "id": "typed-store"}]))
+            .expect("artifact transform remove");
+        assert_eq!(transformed["providers"], json!([]));
+        let (after, _) = plugin_artifact_providers(&location);
+        assert!(after.is_empty(), "removed provider stays removed across rebuilds: {after:?}");
+        assert_eq!(
+            plugin_artifact_call(&location, "typed-store", "destination", &json!({"id":"art_2","title":"T"})),
+            Ok(json!({"__not_found": true}))
+        );
+        // Removing built-in local is ignored like upstream editor.remove("local").
+        let _ = plugin_artifact_transform(&location, &json!([{"op": "remove", "id": "local"}]))
+            .expect("local remove is a no-op");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -2,7 +2,7 @@
 
 Date: 2026-12-15. Base commit `dd100b8`. Shim-only changes remain under
 `/tmp/opencode/upstream`; updated snapshot: `docs/r48-shim.diff`
-(2976 lines vs pristine v2.5.1).
+(vs pristine v2.5.1; line count advances with later r48 shim edits).
 
 ## Result
 

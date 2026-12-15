@@ -133,9 +133,11 @@ graph (unchanged from the prior baseline).
   live-xAI entitlement), 2 in `tests/official_experimental.rs`
   (Iroh-fixture placeholder, workerd WebSocketPair).
 - **Still shim/intercept-assisted C/B legs:** usage, generate, video,
-  job, voice, artifact, schema-error, session-shell, session-diff, vcs,
+  job, voice, schema-error, session-shell, session-diff, vcs,
   worktree, client-mcp, rpc-handler-errors, session-instances,
   flag-channel, provider pending window, and the third remote-access
   leg. `session-admit-location` routes now reach Rust through the r48
   `createEmbeddedRoutes` forwarder (Session create/inbox remain shim
-  HTTP proxies). Runner green is not Rust-only evidence.
+  HTTP proxies); `artifact` is Rust-served end to end through the r48
+  plugin-host transform seam, including the PATCH-after-removal 404.
+  Runner green is not Rust-only evidence.
