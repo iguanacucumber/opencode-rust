@@ -1870,6 +1870,73 @@ fn usage_override_seams_limits_null_and_unavailable() {
     assert_contains(&unavailable.body, "\"service\":\"opencode\"", "usage unavailable service");
 }
 
+/// Round 48: Rust-owned fake-provider video lifecycle through the env-gated
+/// `video_override` seam (`video-generate.test.ts`): create -> running,
+/// first status read -> completed with blob, Range/ETag/304 content serving,
+/// blob delete -> content + job both 404, unknown job 404. Restart reads are
+/// covered by the upstream run + `video_job_record_roundtrip` storage test.
+#[test]
+fn video_override_seam_fake_provider_lifecycle() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/video_override",
+        r#"{"mode":"fake_provider","bytesBase64":"MDEyMzQ1Njc4OWFiY2RlZmdoaWo=","mime":"video/mp4"}"#,
+    );
+    assert_eq!(seam.status, 204, "video override seam body: {}", seam.body);
+
+    let started = post_json(
+        server.port,
+        "/api/experimental/generate/video",
+        r#"{"model":{"providerID":"test","id":"video"},"prompt":"a cat"}"#,
+    );
+    assert_eq!(started.status, 200, "video start body: {}", started.body);
+    let job_id = field_str(&started.body, "\"id\":\"");
+    assert!(job_id.starts_with("video_"), "job id prefix: {job_id}");
+    assert_contains(&started.body, "\"status\":\"running\"", "job starts running");
+
+    let job_path = format!("/api/experimental/generate/video/{job_id}");
+    let completed = http_request(server.port, "GET", &job_path, None);
+    assert_eq!(completed.status, 200, "video completed body: {}", completed.body);
+    assert_contains(&completed.body, "\"status\":\"completed\"", "job completed on first read");
+    assert_contains(&completed.body, "\"mime\":\"video/mp4\"", "completed blob mime");
+    let blob_id = field_str(&completed.body, "\"id\":\"blob_");
+    let blob_id = format!("blob_{blob_id}");
+
+    let content_path = format!("/api/experimental/blob/{blob_id}/content");
+    let full = http_request(server.port, "GET", &content_path, None);
+    assert_eq!(full.status, 200, "blob content body: {}", full.body);
+    assert_eq!(full.body, "0123456789abcdefghij", "generated blob bytes round-trip");
+    assert_eq!(full.header("etag").unwrap_or(""), format!("\"{blob_id}\""), "blob etag");
+
+    let slice = http_request_with_headers(server.port, "GET", &content_path, None, &[("Range", "bytes=2-5")]);
+    assert_eq!(slice.status, 206, "range slice status");
+    assert_contains(slice.header("content-range").unwrap_or(""), "bytes 2-5/20", "range content-range");
+    assert_eq!(slice.body, "2345", "range slice bytes");
+
+    let cached = http_request_with_headers(
+        server.port,
+        "GET",
+        &content_path,
+        None,
+        &[("If-None-Match", &format!("\"{blob_id}\""))],
+    );
+    assert_eq!(cached.status, 304, "if-none-match status");
+    assert_eq!(cached.body, "", "if-none-match empty body");
+
+    let deleted = http_request(server.port, "DELETE", &format!("/api/experimental/blob/{blob_id}"), None);
+    assert_eq!(deleted.status, 204, "blob delete body: {}", deleted.body);
+
+    let gone_content = http_request(server.port, "GET", &content_path, None);
+    assert_eq!(gone_content.status, 404, "deleted blob content body: {}", gone_content.body);
+    let gone_job = http_request(server.port, "GET", &job_path, None);
+    assert_eq!(gone_job.status, 404, "deleted blob job body: {}", gone_job.body);
+
+    let unknown = format!("video_{}{}", "0".repeat(12), "A".repeat(14));
+    let missing = http_request(server.port, "GET", &format!("/api/experimental/generate/video/{unknown}"), None);
+    assert_eq!(missing.status, 404, "unknown video job body: {}", missing.body);
+}
+
 /// ACTIVE Round 13. Real-server `session.log` wire slice (upstream
 /// `handlers/session.ts:671-678`): unknown session -> 404
 /// `SessionNotFoundError` JSON pre-stream; created session -> 200

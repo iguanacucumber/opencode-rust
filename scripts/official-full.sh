@@ -15,6 +15,7 @@
 # r48 moved the pending-window provider filtering/404 into Rust via seam;
 # r48 moved the worktree plugin engine from the Bun shim into Rust plugin_host;
 # r48 moved generate/usage/schema-error service outcomes behind Rust env-gated seams;
+# r48 moved the video fake-provider leg behind a Rust video_override seam (probe bytes at boot);
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -135,7 +136,7 @@ ROWS=(
 	"sse-failure.test.ts|C|NOT-RUN|Own HttpApi app + mock HttpClient + schemaErrorLayer; not real server routes (r10 No)"
 	"usage.test.ts|C|upstream-b|r48 Rust UsageLimits seam: injected get() outcome reported to Rust; Rust envelope/null/503 mapping (3/3)"
 	"vcs.test.ts|C|upstream-c|HTTP-shaped git/hg tests via serveRoutes/startServer/ServerFetch; fake VCS provider registration leg remains (r10 Partial)"
-	"video-generate.test.ts|C|upstream-c|Blob CRUD test pure HTTP; fake Generate.video node.replace leg voided (r10 Partial)"
+	"video-generate.test.ts|C|upstream-c|r48 Rust video_override seam: shim probes fake provider bytes once; Rust job/blob lifecycle, restart reads, Range/ETag (2/2)"
 	"voice.test.ts|C|upstream-c|C-partial: fake Voice catalog + SDP/WS token intercept; upstream-c 1/1 verified r16/r17 (was r10 No)"
 	"workerd-machine-link.test.ts|C|NOT-RUN|ServerWorkerd + WorkerdMachineLink over WebSocketPair; makeWorker Link.connect (r10 No)"
 	"workerd.test.ts|C|NOT-RUN|ServerWorkerd DurableObject storage; ~24-service replacement graph; TestClock alarms (r10 No)"

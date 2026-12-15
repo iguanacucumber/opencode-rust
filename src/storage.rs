@@ -1470,7 +1470,9 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
          CREATE TABLE IF NOT EXISTS automation_leader (
            name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS pty_state (
-           id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
+           id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);
+         CREATE TABLE IF NOT EXISTS video_jobs (
+           id TEXT PRIMARY KEY, data_json TEXT NOT NULL, time_created INTEGER, time_updated INTEGER);",
     )?;
     // DBs created before `archived` existed: add the column (no-op if present).
     let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
@@ -2867,6 +2869,42 @@ impl Db {
     /// keeps the row's `rowid`, so `list_automations` insertion order is
     /// stable across updates, matching the in-memory Vec (`AUTOMATIONS`)
     /// this table backs durably.
+    /// Persist one video-generation job record (test-seam fake-provider jobs
+    /// only; production OpenRouter jobs remain in-memory as before). Keyed by
+    /// job id so a server restart over the same DB file can read a finished
+    /// job back (upstream `video:<id>` KV record parity).
+    pub fn put_video_job(&self, job: &Value) -> anyhow::Result<()> {
+        let id = job
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("video job requires id"))?;
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO video_jobs(id, data_json, time_created, time_updated) VALUES(?1, ?2, ?3, ?4)              ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, time_updated = excluded.time_updated",
+            rusqlite::params![id, serde_json::to_string(job)?, now, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_video_job(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let text: Option<String> = conn
+            .query_row("SELECT data_json FROM video_jobs WHERE id = ?1", [id], |row| row.get(0))
+            .optional()?;
+        match text {
+            Some(text) => Ok(serde_json::from_str::<Value>(&text).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_video_job(&self, id: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM video_jobs WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     pub fn put_automation(&self, automation: &Value) -> anyhow::Result<()> {
         let id = automation
             .get("id")
@@ -4986,6 +5024,20 @@ mod tests {
         assert!(!db.delete_blob(&hash_a).unwrap());
         assert!(db.get_blob(&hash_a).unwrap().is_none());
         assert_eq!(db.list_blob_hashes().unwrap(), vec![hash_b]);
+    }
+
+    #[test]
+    fn video_job_record_roundtrip() {
+        let db = Db::in_memory().unwrap();
+        assert!(db.get_video_job("video_missing").unwrap().is_none());
+        let running = serde_json::json!({"id": "video_1", "status": "running", "fakeProvider": true});
+        db.put_video_job(&running).unwrap();
+        assert_eq!(db.get_video_job("video_1").unwrap(), Some(running));
+        let completed = serde_json::json!({"id": "video_1", "status": "completed", "fakeProvider": true, "blobs": [{"id": "blob_x"}]});
+        db.put_video_job(&completed).unwrap();
+        assert_eq!(db.get_video_job("video_1").unwrap(), Some(completed));
+        db.delete_video_job("video_1").unwrap();
+        assert!(db.get_video_job("video_1").unwrap().is_none());
     }
 
     #[test]

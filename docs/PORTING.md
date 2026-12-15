@@ -382,8 +382,8 @@ What these numbers do **not** mean:
   `docs/r48-artifact-transform.md`); r48 also moves the worktree plugin
   engine into the Rust plugin host (`docs/r48-worktree-plugin-engine.md`)
   and generate/usage/schema-error service outcomes behind Rust env-gated
-  seams (`docs/r48-generate-usage-seam.md`; video fake-provider leg still
-  Bun-side).
+  seams (`docs/r48-generate-usage-seam.md`), and the video fake-provider
+  leg behind a Rust `video_override` seam (`docs/r48-video-seam.md`).
   `client-mcp` is forced onto the
   upstream TS graph because its fake Mcp/Tool/LocationLifecycle services live
   there. The strict C classification remains 4 Yes / 8 Partial / 37 No of 49
@@ -568,7 +568,7 @@ What these numbers do **not** mean:
   366 active / 0 fail — bot-confirmed block: 366/366 at `cb49fc9`.
 - A/B/C sums re-verified 2026-12-15 against the rebuilt binary (base
   `6d8c057` + r46/r48 changes): A 64/64 across 23 files, B 42/42, C 36/36, all
-  runners exit 0; Rust test suites 1788 passed, 0 failed. See
+  runners exit 0; Rust test suites 1790 passed, 0 failed. See
   `docs/r46-strict-parity-slice.md` for the machine-routes enablement,
   machine file range/symlink/auth Rust fixes, createRoutes Rust forwarder
   (integration-policy/codemode-api/remote-access/provider), plus r48's

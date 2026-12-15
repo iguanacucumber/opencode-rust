@@ -671,6 +671,81 @@ pub(crate) fn video_job_wire(s: &crate::AppState, job: &Value) -> Value {
     }
 }
 
+/// Fake-provider seam job creation (see `shim_video_override`): Rust owns
+/// the running record; completion happens on first status read, mirroring
+/// the upstream fake provider whose first status is already completed.
+pub(crate) fn start_fake_video_job(s: &crate::AppState, bytes_base64: &str, mime: &str) -> Value {
+    let id = make_video_id();
+    let job = json!({
+        "id": id,
+        "status": "running",
+        "fakeProvider": true,
+        "bytesBase64": bytes_base64,
+        "mime": mime,
+    });
+    lock_video_jobs().push(job.clone());
+    let _ = s.engine.db.put_video_job(&job);
+    json!({"id": id, "status": "running"})
+}
+
+/// Transition a running fake-provider job to completed: store the reported
+/// bytes as a blob catalog row (durable across restarts) and persist the
+/// completed job record. Returns the updated job, or the running job when
+/// the seam bytes cannot be decoded/stored.
+pub(crate) fn complete_fake_video_job(s: &crate::AppState, job: &Value) -> Value {
+    let id = job.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let Some(bytes_b64) = job.get("bytesBase64").and_then(Value::as_str) else {
+        return job.clone();
+    };
+    let Some(bytes) = env_heap::base64_decode(bytes_b64) else {
+        return job.clone();
+    };
+    if bytes.is_empty() || bytes.len() > VIDEO_MAX_BYTES {
+        return job.clone();
+    }
+    let mime = job.get("mime").and_then(Value::as_str).unwrap_or("video/mp4");
+    let hash = crate::storage::sha256_hex(&bytes);
+    let blob_id = make_blob_id();
+    if s.engine
+        .db
+        .put_catalog2_with_blob(&blob_id, &hash, &bytes, mime, None, None, Some("video"), None)
+        .is_err()
+    {
+        return job.clone();
+    }
+    let completed = json!({
+        "id": id,
+        "status": "completed",
+        "fakeProvider": true,
+        "blobs": [{"id": blob_id, "mime": mime, "bytes": bytes.len()}],
+    });
+    {
+        let mut jobs = lock_video_jobs();
+        if let Some(entry) = jobs.iter_mut().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+            *entry = completed.clone();
+        } else {
+            jobs.push(completed.clone());
+        }
+    }
+    let _ = s.engine.db.put_video_job(&completed);
+    completed
+}
+
+/// Load a persisted fake-provider job (restart leg), if any.
+pub(crate) fn load_persisted_video_job(s: &crate::AppState, id: &str) -> Option<Value> {
+    let job = s.engine.db.get_video_job(id).ok().flatten()?;
+    if job.get("fakeProvider").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let mut jobs = lock_video_jobs();
+    if let Some(entry) = jobs.iter_mut().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id)) {
+        *entry = job.clone();
+    } else {
+        jobs.push(job.clone());
+    }
+    Some(job)
+}
+
 pub(crate) async fn generate_video_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     if let Some(resp) =
         crate::profile_service_unavailable_message(&s, "video-generation", "Video generation is not available in this runtime")
@@ -690,6 +765,16 @@ pub(crate) async fn generate_video_create(State(s): State<crate::AppState>, body
         Ok(v) => v,
         Err(resp) => return resp.into_response(),
     };
+    // Fake-provider seam (video-generate.test.ts): the injected provider
+    // already accepted the job shape; Rust owns lifecycle + blob storage.
+    if let Some(over) = super::video_override() {
+        if over.get("mode").and_then(Value::as_str) == Some("fake_provider") {
+            let bytes_b64 = over.get("bytesBase64").and_then(Value::as_str).unwrap_or("");
+            let mime = over.get("mime").and_then(Value::as_str).unwrap_or("video/mp4");
+            let data = start_fake_video_job(&s, bytes_b64, mime);
+            return Json(json!({"data": data})).into_response();
+        }
+    }
     let model = match resolve_video_model(&s, &p, &mid) {
         Ok(m) => m,
         Err(resp) => return resp.into_response(),
@@ -723,8 +808,39 @@ pub(crate) async fn generate_video_get(State(s): State<crate::AppState>, Path(id
     if !valid_video_id(&id) {
         return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid video id")).into_response();
     }
-    match video_job(&id) {
-        Some(job) => Json(json!({"data": video_job_wire(&s, &job)})).into_response(),
+    let job = video_job(&id).or_else(|| load_persisted_video_job(&s, &id));
+    match job {
+        Some(job) => {
+            let job = if job.get("fakeProvider").and_then(Value::as_bool) == Some(true)
+                && job.get("status").and_then(Value::as_str) == Some("running")
+            {
+                complete_fake_video_job(&s, &job)
+            } else {
+                job
+            };
+            // Upstream: deleting the blob deletes the job record too. A
+            // completed fake job whose blob catalog row is gone reads 404.
+            if job.get("fakeProvider").and_then(Value::as_bool) == Some(true)
+                && job.get("status").and_then(Value::as_str) == Some("completed")
+            {
+                let blob_gone = job
+                    .get("blobs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blobs| {
+                        blobs.iter().any(|blob| {
+                            blob.get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|blob_id| {
+                                    s.engine.db.get_catalog_wire(blob_id).ok().flatten().is_none()
+                                })
+                        })
+                    });
+                if blob_gone {
+                    return video_not_found(&id);
+                }
+            }
+            Json(json!({"data": video_job_wire(&s, &job)})).into_response()
+        }
         None => video_not_found(&id),
     }
 }

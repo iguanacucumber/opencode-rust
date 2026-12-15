@@ -600,6 +600,16 @@ pub(crate) fn generate_override() -> Option<Value> {
     GENERATE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+static VIDEO_OVERRIDE: Mutex<Option<Value>> = Mutex::new(None);
+
+pub(crate) fn set_video_override(value: Option<Value>) {
+    *VIDEO_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+pub(crate) fn video_override() -> Option<Value> {
+    VIDEO_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub(crate) fn set_usage_override(value: Option<Value>) {
     *USAGE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }
