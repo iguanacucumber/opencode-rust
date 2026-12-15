@@ -234,8 +234,11 @@ fn percent_decode_or_raw(s: &str) -> String {
 
 /// Location resolution precedence (upstream location.ts): non-empty
 /// `location[directory]` query > `x-opencode-directory` header > server dir.
-fn request_dir(s: &AppState, pairs: &[(String, String)], headers: &axum::http::HeaderMap) -> String {
-    let dir = if query_one(pairs, "location[directory]").is_some_and(|v| !v.is_empty()) {
+/// Resolves without recording the location as loaded; callers register only
+/// once the request has passed auth/ticket/existence gates (upstream does not
+/// load a location for a rejected request).
+pub(crate) fn request_dir_untracked(s: &AppState, pairs: &[(String, String)], headers: &axum::http::HeaderMap) -> String {
+    if query_one(pairs, "location[directory]").is_some_and(|v| !v.is_empty()) {
         config::resolve_location_dir(&s.directory, pairs)
     } else if let Some(h) = headers
         .get("x-opencode-directory")
@@ -246,7 +249,11 @@ fn request_dir(s: &AppState, pairs: &[(String, String)], headers: &axum::http::H
         config::resolve_location_dir(&s.directory, &[("location[directory]".to_string(), decoded)])
     } else {
         s.directory.clone()
-    };
+    }
+}
+
+fn request_dir(s: &AppState, pairs: &[(String, String)], headers: &axum::http::HeaderMap) -> String {
+    let dir = request_dir_untracked(s, pairs, headers);
     location_tracker::register(&dir);
     dir
 }

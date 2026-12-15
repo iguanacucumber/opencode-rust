@@ -311,11 +311,13 @@ pub(crate) async fn pty_connect_token(
             crate::types::err_body("ForbiddenError", "Invalid PTY connect token request", Vec::new()),
         );
     }
-    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    let dir = crate::request_dir(&s, &pairs, &headers);
+    // Resolve/register only for an existing terminal: a missing-id token
+    // request must not load a location (upstream fetch.test location list).
     if s.pty_hub.get(&id).is_none() {
         return pty_not_found(&id);
     }
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
     let ticket = s.pty_tickets.mint_scoped(&id, &dir);
     Json(located(
         &dir,
@@ -332,7 +334,7 @@ pub(crate) async fn pty_connect(
 ) -> impl IntoResponse {
     use axum::extract::FromRequestParts;
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    let dir = crate::request_dir(&s, &pairs, req.headers());
+    let dir = crate::request_dir_untracked(&s, &pairs, req.headers());
     let origin_header = header_str(req.headers(), "origin");
     let host_header = header_str(req.headers(), "host");
     let origin_allowed = match origin_header.as_deref() {
@@ -365,6 +367,7 @@ pub(crate) async fn pty_connect(
     let Some(handle) = s.pty_hub.get(&id) else {
         return pty_not_found(&id);
     };
+    crate::location_tracker::register(&dir);
     let (mut parts, _body) = req.into_parts();
     match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(ws) => ws
