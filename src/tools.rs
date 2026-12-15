@@ -1524,7 +1524,7 @@ fn run_webfetch(url: &str, format: &str, timeout_secs: u64) -> String {
 
 /// Percent-encode a query component (`application/x-www-form-urlencoded`
 /// style: space becomes `+`, unreserved bytes pass through).
-fn percent_encode_query_component(input: &str) -> String {
+pub(crate) fn percent_encode_query_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
         match b {

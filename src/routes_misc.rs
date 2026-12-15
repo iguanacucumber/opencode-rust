@@ -365,7 +365,111 @@ async fn voice_models(State(s): State<crate::AppState>) -> Json<Value> {
         }),
     ))
 }
-stub_get!(search_providers, json!([]));
+/// Active stored credential entry for an integration (used by websearch
+/// providers to resolve keys and account-scoped `integration.use` policy).
+/// Active credentials win; if no entry carries an `active` flag (older
+/// in-memory fixtures), fall back to the newest matching entry.
+pub(crate) fn active_credential_entry(integration_id: &str) -> Option<Value> {
+    crate::providers::active_credential_entry(integration_id)
+}
+
+async fn websearch_providers(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    let data: Vec<Value> = crate::websearch::providers(&dir)
+        .into_iter()
+        .map(|provider| json!({"id": provider.id, "name": provider.name}))
+        .collect();
+    Json(located(&dir, Value::Array(data))).into_response()
+}
+
+fn websearch_payload_error(message: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::BAD_REQUEST,
+        crate::types::err_body("InvalidRequestError", message, vec![("kind", json!("Payload"))]),
+    )
+}
+
+fn parse_websearch_payload(body: &[u8]) -> Result<(String, Option<String>), String> {
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| "request body must be valid JSON".to_string())?;
+    let Some(object) = parsed.as_object() else {
+        return Err("request body must be a JSON object".to_string());
+    };
+    for key in object.keys() {
+        if key != "query" && key != "providerID" {
+            return Err(format!("unknown field: {key}"));
+        }
+    }
+    let query = match object.get("query") {
+        Some(Value::String(query)) => query.clone(),
+        _ => return Err("query is required and must be a string".to_string()),
+    };
+    let provider_id = match object.get("providerID") {
+        None => None,
+        Some(Value::String(provider_id)) => Some(provider_id.clone()),
+        Some(_) => return Err("providerID must be a string".to_string()),
+    };
+    Ok((query, provider_id))
+}
+
+async fn websearch_query(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    let (query, provider_id) = match parse_websearch_payload(&body) {
+        Ok(payload) => payload,
+        Err(message) => return websearch_payload_error(&message),
+    };
+    match crate::websearch::query(&dir, &query, provider_id.as_deref()).await {
+        Ok(data) => Json(located(&dir, data)).into_response(),
+        Err(crate::websearch::QueryError::ProviderRequired) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                "Web search provider is required",
+                vec![("kind", json!("websearch_provider_required")), ("field", json!("providerID"))],
+            ),
+        ),
+        Err(crate::websearch::QueryError::ProviderNotFound(provider_id)) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!("Web search provider not found: {provider_id}"),
+                vec![("kind", json!("websearch_provider_not_found")), ("field", json!("providerID"))],
+            ),
+        ),
+        Err(crate::websearch::QueryError::Disabled) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                "Web search is disabled",
+                vec![("kind", json!("websearch_disabled"))],
+            ),
+        ),
+        Err(crate::websearch::QueryError::RequestFailed { provider_id }) => err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                &format!("Web search request failed: {provider_id}"),
+                vec![("service", json!(provider_id))],
+            ),
+        ),
+    }
+}
 async fn usage_limits(State(s): State<crate::AppState>) -> impl IntoResponse {
     // Wiring per docs/r3-usage-notes.md: no Go key = not signed in -> data:null;
     // key present -> fetch with 10s cap, map via providers helpers; failure -> empty Info.
@@ -8676,6 +8780,14 @@ fn known_integration(id: &str) -> Option<(&'static str, Value)> {
             "OpenAI",
             json!([{"id": "chatgpt-browser", "type": "oauth", "label": "Sign in with ChatGPT"}, {"type": "key"}]),
         )),
+        "exa" => Some(("Exa", json!([{"type": "key"}, {"type": "env", "names": ["EXA_API_KEY"]}]))),
+        "firecrawl" => Some((
+            "Firecrawl",
+            json!([{"type": "key"}, {"type": "env", "names": ["FIRECRAWL_API_KEY"]}]),
+        )),
+        "parallel" => Some(("Parallel", json!([{"type": "key"}, {"type": "env", "names": ["PARALLEL_API_KEY"]}]))),
+        "tavily" => Some(("Tavily", json!([{"type": "key"}, {"type": "env", "names": ["TAVILY_API_KEY"]}]))),
+        "tinyfish" => Some(("TinyFish", json!([{"type": "key"}, {"type": "env", "names": ["TINYFISH_API_KEY"]}]))),
         _ => None,
     }
 }
@@ -8835,11 +8947,20 @@ async fn integration_list(
     // `integration.connect` decides listing (last matching rule); MCP
     // integrations are listed outside that policy (upstream handlers/
     // integration.ts `integration.list` filter).
-    let mut data: Vec<Value> = ["openrouter", "opencode", "openai"]
-        .iter()
-        .filter(|id| policy_match_effect(&dir, "integration.connect", id).as_deref() != Some("deny"))
-        .filter_map(|id| integration_info(&s.engine.db, &dir, id))
-        .collect();
+    let mut data: Vec<Value> = [
+        "openrouter",
+        "opencode",
+        "openai",
+        "exa",
+        "firecrawl",
+        "parallel",
+        "tavily",
+        "tinyfish",
+    ]
+    .iter()
+    .filter(|id| policy_match_effect(&dir, "integration.connect", id).as_deref() != Some("deny"))
+    .filter_map(|id| integration_info(&s.engine.db, &dir, id))
+    .collect();
     for (mid, _) in mcp_integrations_for(&dir) {
         if let Some(info) = integration_info(&s.engine.db, &dir, &mid) {
             data.push(info);
@@ -18703,8 +18824,8 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/vcs/base", get(vcs_base))
         .route("/api/vcs/init", post(vcs_init))
         .route("/api/config/shell", get(config_shell))
-        .route("/api/websearch/provider", get(search_providers))
-        .route("/api/websearch", post(accept_list))
+        .route("/api/websearch/provider", get(websearch_providers))
+        .route("/api/websearch", post(websearch_query))
         .route("/api/experimental/usage/limits", get(usage_limits))
         .route("/api/experimental/flag", get(list_flags_out))
         .route("/api/experimental/migration/v1", get(migration_status))

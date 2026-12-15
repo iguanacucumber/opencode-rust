@@ -28,6 +28,7 @@ mod tools;
 mod tunnel_mux;
 mod tunnel_ws;
 mod types;
+mod websearch;
 
 use axum::{
     Json, Router,
