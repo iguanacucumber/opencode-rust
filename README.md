@@ -74,6 +74,12 @@ Honest reading: the rewrite is ~5–7× faster to first response and ~5× lighte
 
 Caveats: sequential loopback `curl` includes per-request process spawn and a new connection; the TypeScript `/api/model` payload is not comparable on a fresh `HOME`; RSS is instantaneous `ps` resident set, not peak or leak-tested. Reproduce Rust with `scripts/bench-release.sh [--skip-build]`; full methodology and history in [docs/PERF.md](docs/PERF.md).
 
+<!-- BENCH:START -->
+### CI release benchmark (auto-updated)
+
+_Awaiting first CI run — the `bench` job in `.github/workflows/official-tests.yml` re-runs `scripts/bench-release.sh` on every push to `main` and commits the fresh numbers here. Runner hardware varies; treat as a trend signal, not comparable to the local measurements above._
+<!-- BENCH:END -->
+
 ## Official test suite pass rate
 
 The ported official suites (`tests/official_*.rs`) re-implement upstream `packages/server/test` (v2.5.1) as black-box HTTP tests against this binary, re-run by CI on every push:

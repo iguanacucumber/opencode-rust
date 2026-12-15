@@ -17,6 +17,7 @@
 # r48 moved generate/usage/schema-error service outcomes behind Rust env-gated seams;
 # r48 moved the video fake-provider leg behind a Rust video_override seam (probe bytes at boot);
 # r48 moved voice (boot probe) and job (per-request snapshot) behind Rust seams;
+# r48 moved session-diff fake-execution turns behind a Rust per-prompt seam; session-shell reclassified (env translation only);
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -122,12 +123,12 @@ ROWS=(
 	"session-admit-location.test.ts|C|upstream-c|r48 createEmbeddedRoutes Rust forwarder: Rust synthetic/compact/inbox routes + Session create/inbox HTTP proxies; Location keys read Rust /api/debug/location (1/1)"
 	"session-create.test.ts|A|upstream-a|HTTP create/read via ServerFetch handler; schema decode assertion-side"
 	"session-delete-interactions.test.ts|A|upstream-a|HTTP via fixture/interactions polling helper; no service injection"
-	"session-diff.test.ts|C|upstream-b|All asserts HTTP via ServerFetch.make but fake SessionExecution wake setup voided (r10 Partial)"
+	"session-diff.test.ts|C|upstream-b|r48 Rust session_diff_execution seam: shim wake+capture reported per prompt; Rust canonical turn rows + diff validation (1/1)"
 	"session-form.test.ts|A|upstream-a|HTTP form lifecycle via ServerFetch handler"
 	"session-import.test.ts|A|upstream-a|Raw handler POST/GET import; Session.Info decode assertion-side"
 	"session-instances.test.ts|C|NOT-RUN|createEmbeddedRoutes + 13 core imports; TestAI and aiClient.replace substitution (r10 No)"
 	"session-move-interactions.test.ts|A|upstream-a|HTTP via fixture/interactions polling helper"
-	"session-shell.test.ts|C|upstream-c|C-partial: NO_EXECUTION_PLANE shim manufactures the asserted 503s; upstream-c 2/2 verified r16/r17 (was r10 No)"
+	"session-shell.test.ts|C|upstream-c|Rust-served 503s behind shim spawn-env translation (OPENCODE_RUST_NO_EXECUTION_PLANE=1); no shim intercept (2/2)"
 	"session-unarchive.test.ts|A|upstream-a|HTTP via ServerFetch handler/client"
 	"session-update.test.ts|A|upstream-a|HTTP via ServerFetch handler/client"
 	"shell-machine-cwd.test.ts|A|upstream-a|serveRoutes with no overrides; polls shell HTTP endpoints"

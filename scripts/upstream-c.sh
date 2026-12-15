@@ -48,12 +48,13 @@
 # client-mcp is forced to RUST_SHIM_ROUTES=0 here because its fake Mcp/Tool/
 # LocationLifecycle services are built in the upstream TS route graph (unchanged).
 #
-# session-shell and voice rely on shim intercepts landing in parallel:
-# session-shell via NO_EXECUTION_PLANE env detection
-# (OPENCODE_RUST_NO_EXECUTION_PLANE, manufacturing the asserted 503s) and
-# voice via a catalog intercept (fake Voice catalog + SDP/WS token). If
-# shim detection/intercept misses, those files may still fail; that is a
-# shim gap, not a script/baseline change.
+# session-shell: Rust owns the 503s; the shim only translates the
+# unavailable-plane replacement into OPENCODE_RUST_NO_EXECUTION_PLANE=1
+# on the dedicated spawn (no intercept). voice/job/generate/usage/video/
+# session-diff outcomes are Rust-owned via env-gated seams (r48 docs);
+# the shim only reports injected-service outcomes. If shim
+# detection/reporting misses, those files may fail; that is a shim gap,
+# not a script/baseline change.
 #
 # Prints a Markdown results table on stdout, followed by one JSON object
 # per file plus a summary object; the same JSON lines are appended as

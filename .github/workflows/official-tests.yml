@@ -1,8 +1,9 @@
 name: Official test suite
 
-# Runs the upstream-derived official suites (tests/official_*.rs) and keeps
-# the pass-rate section of README.md up to date. That section is the only
-# status surface this workflow maintains.
+# Runs the upstream-derived official suites (tests/official_*.rs), keeps
+# the pass-rate section of README.md up to date, and runs the release
+# benchmark (bench job), committing fresh numbers to the CI-benchmark
+# section of README.md on pushes to main.
 
 on:
   push:
@@ -86,3 +87,55 @@ jobs:
           # the 2-core GitHub runner.
           RUST_TEST_THREADS: "2"
         run: cargo test --locked
+
+  # Release benchmark: builds the release binary (6 jobs), runs
+  # scripts/bench-release.sh via scripts/bench-readme.sh, and commits the
+  # updated CI-benchmark section of README.md on pushes to main. Runs after
+  # the official-suites job and checks out fresh `main` on push events so
+  # its README commit stacks on the pass-rate commit without racing it.
+  bench:
+    needs: official
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && 'main' || github.sha }}
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo (release)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-release
+
+      - name: Run release benchmark and update README
+        id: bench
+        continue-on-error: true
+        env:
+          CARGO_BUILD_JOBS: "6"
+        run: |
+          set +e
+          chmod +x scripts/bench-readme.sh scripts/bench-release.sh
+          ./scripts/bench-readme.sh
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Commit updated benchmark to README
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bench.outputs.exit_code == '0'
+        run: |
+          if git diff --quiet -- README.md; then
+            echo "README benchmark unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "docs: update CI release benchmark [skip ci]"
+          git push
+
+      - name: Fail if the benchmark failed
+        if: steps.bench.outputs.exit_code != '0'
+        run: |
+          echo "Release benchmark failed (see log above)."
+          exit 1

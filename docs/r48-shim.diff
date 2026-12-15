@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1243 @@
+@@ -18,14 +31,1206 @@
    readonly overrides?: LayerNode.Replacements
  }
  
@@ -470,53 +470,6 @@
 +    }
 +  }
 +  return assistant
-+}
-+
-+const insertMessageRow = async (dbPath: string, sessionID: string, row: Record<string, any>) => {
-+  try {
-+    const { Database: Sqlite } = await import("bun:sqlite")
-+    const db = new Sqlite(dbPath)
-+    try {
-+      db.exec("PRAGMA busy_timeout = 5000")
-+      const now = Date.now()
-+      db.prepare(
-+        "INSERT OR REPLACE INTO messages(id,session_id,data_json,time_created) VALUES(?1,?2,?3,?4)",
-+      ).run(row.id, sessionID, JSON.stringify(row), now)
-+    } finally {
-+      db.close()
-+    }
-+  } catch (error) {
-+    debug(`could not insert message into ${dbPath}: ${String(error)}`)
-+  }
-+}
-+
-+const insertUserMessage = async (dbPath: string, sessionID: string, id: string, text: string) => {
-+  const now = Date.now()
-+  await insertMessageRow(dbPath, sessionID, {
-+    id,
-+    sessionID,
-+    type: "user",
-+    text,
-+    time: { created: now },
-+  })
-+}
-+
-+const insertAssistantMessage = async (
-+  dbPath: string,
-+  sessionID: string,
-+  assistant: AssistantCapture,
-+) => {
-+  const now = Date.now()
-+  const event = assistant.event ?? {}
-+  await insertMessageRow(dbPath, sessionID, {
-+    id: assistant.id,
-+    sessionID,
-+    type: "assistant",
-+    agent: event.agent ?? "build",
-+    model: event.model ?? { providerID: "provider", id: "model" },
-+    time: { created: now },
-+    finish: "stop",
-+  })
 +}
 +
 +// ---- v10: SdkPlugins VCS provider capture ----
@@ -1061,7 +1014,7 @@
 +          noExecutionPlane,
 +          appChannel: options.app?.channel,
 +          flagsProvided,
-+          testSeams: Boolean(usageReplacement || generateReplacement || voiceReplacement || jobReplacement),
++          testSeams: Boolean(usageReplacement || generateReplacement || voiceReplacement || jobReplacement || executionReplacement),
 +        },
 +      ),
 +    )
@@ -1238,13 +1191,23 @@
 +          body = undefined
 +        }
 +        const response = await rustForwardTo(base, request)
-+        if (response.status >= 200 && response.status < 300 && acquired.dbPath) {
++        if (response.status >= 200 && response.status < 300) {
 +          const sessionID = decodeURIComponent(match[1])
 +          const userID = typeof body?.id === "string" && body.id.length > 0 ? body.id : undefined
 +          const userText = typeof body?.text === "string" ? body.text : typeof body?.prompt === "string" ? body.prompt : ""
-+          if (userID) await insertUserMessage(acquired.dbPath, sessionID, userID, userText)
 +          const assistant = await wakeAndCapture(execution.service, execution.waiters, sessionID)
-+          if (assistant) await insertAssistantMessage(acquired.dbPath, sessionID, assistant)
++          if (userID) {
++            await postRustSeam(
++              base,
++              "/__rust_shim/session_diff_execution",
++              {
++                sessionID,
++                user: { id: userID, text: userText },
++                step: assistant?.event ?? null,
++              },
++              seamAuthorization,
++            )
++          }
 +        }
 +        return response
 +      }
