@@ -291,7 +291,6 @@ async fn plugin_update(
         ),
     )
 }
-stub_get!(list_pty, json!([]));
 stub_get!(list_references, json!([]));
 async fn list_flags_out(
     State(s): State<crate::AppState>,
@@ -6405,21 +6404,132 @@ async fn media_get(State(s): State<crate::AppState>, headers: HeaderMap, Path(ha
     bytes_response(StatusCode::OK, hs, bytes)
 }
 
-// --- pty / shell shape stubs ---
+// --- ordinary /api/pty control plane (hub-backed) ---
+//
+// Upstream handlers/pty.ts + core/src/pty/pty.ts: create spawns a real
+// PTY child and keeps its Info (title/command/args/cwd/status/pid,
+// optional exitCode) until explicit removal; list/get/update/delete
+// operate on the live hub entries; connect mints a short-lived
+// single-use ticket (bound to ptyID+directory) and attaches a
+// WebSocket to the existing process through the replay ring.
 
-fn pty_shape(id: &str, dir: &str, title: &str, command: &str, args: Value, status: &str) -> Value {
-    json!({
-        "id": id,
-        "title": title,
-        "command": command,
-        "args": args,
-        "cwd": dir,
-        "status": status,
-        "pid": 0,
-    })
+#[derive(Clone)]
+struct OrdinaryPtyMeta {
+    title: String,
+    command: String,
+    args: Vec<String>,
 }
 
-async fn pty_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+static ORDINARY_PTYS: std::sync::LazyLock<Mutex<HashMap<String, OrdinaryPtyMeta>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_ordinary_ptys() -> MutexGuard<'static, HashMap<String, OrdinaryPtyMeta>> {
+    ORDINARY_PTYS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn id_last4(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    chars[chars.len().saturating_sub(4)..].iter().collect()
+}
+
+/// Upstream `ShellSelect.resolve({priority:"config"})` default: `$SHELL`
+/// when executable, else `bash` from PATH, else `/bin/sh`.
+fn default_ordinary_shell() -> String {
+    if let Some(shell) = std::env::var("SHELL").ok().filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(&shell);
+        if path.is_absolute() && path.is_file() {
+            return shell;
+        }
+        if !shell.contains('/') && crate::pty_ws::find_on_path(&shell).is_some() {
+            return shell;
+        }
+    }
+    if let Some(bash) = crate::pty_ws::find_on_path("bash") {
+        return bash.display().to_string();
+    }
+    "/bin/sh".to_owned()
+}
+
+fn parse_ordinary_body(body: &[u8]) -> Result<Value, axum::response::Response> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(json!({}));
+    }
+    match serde_json::from_slice(body) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        _ => Err(payload_error("request body must be a JSON object").into_response()),
+    }
+}
+
+fn ordinary_parse_size(parsed: &Value) -> Result<Option<crate::pty_ws::TerminalSize>, axum::response::Response> {
+    let Some(size) = parsed.get("size") else {
+        return Ok(None);
+    };
+    let Some(obj) = size.as_object() else {
+        return Err(payload_error("size requires positive integer cols and rows").into_response());
+    };
+    let dim = |key: &str| -> Option<u16> {
+        obj.get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    match (dim("cols"), dim("rows")) {
+        (Some(cols), Some(rows)) => Ok(Some(crate::pty_ws::TerminalSize::new(cols, rows))),
+        _ => Err(payload_error("size requires positive integer cols and rows").into_response()),
+    }
+}
+
+fn ordinary_fallback_meta(handle: &crate::pty_ws::PtyHandle) -> OrdinaryPtyMeta {
+    let (command, args) = match handle.cmd.split_first() {
+        Some((command, rest)) => (command.clone(), rest.to_vec()),
+        None => (crate::pty_ws::DEFAULT_SHELL.to_owned(), Vec::new()),
+    };
+    let title = handle.shell_title().unwrap_or_else(|| format!("Terminal {}", id_last4(&handle.id)));
+    OrdinaryPtyMeta { title, command, args }
+}
+
+/// Upstream `Pty.Info` shape: `{id,title,command,args,cwd,status,pid}`
+/// plus optional non-negative `exitCode` once exited.
+fn ordinary_info(handle: &crate::pty_ws::PtyHandle) -> Value {
+    let meta = lock_ordinary_ptys()
+        .get(&handle.id)
+        .cloned()
+        .unwrap_or_else(|| ordinary_fallback_meta(handle));
+    let status = handle.status();
+    let mut info = json!({
+        "id": handle.id,
+        "title": meta.title,
+        "command": meta.command,
+        "args": meta.args,
+        "cwd": handle.cwd.display().to_string(),
+        "status": status,
+        "pid": handle.pid,
+    });
+    if status == "exited" {
+        if let Some(code) = handle.exit_code().filter(|code| *code >= 0) {
+            info["exitCode"] = json!(code);
+        }
+    }
+    info
+}
+
+async fn list_pty(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let data: Vec<Value> = s.pty_hub.list().iter().map(ordinary_info).collect();
+    Json(located(&dir, Value::Array(data)))
+}
+
+async fn pty_create(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
     // No-execution-plane gate (see session_shell in main.rs): upstream this
     // is the composition-root `EnvironmentHost.unavailableLayer` swap, with
     // the spawner failure mapped to 503 service="pty" before any spawn.
@@ -6431,55 +6541,188 @@ async fn pty_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -
                 "This location has no execution plane: no workspace is attached and the host cannot spawn processes",
                 vec![("service", json!("pty"))],
             ),
-        )
-        .into_response();
+        );
     }
-    let parsed = body_json(&body);
-    let id = crate::types::gen_id("pty");
-    let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("pty");
-    let command = parsed.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    let cwd = parsed.get("cwd").and_then(|v| v.as_str()).unwrap_or(&s.directory);
-    let args = parsed.get("args").cloned().unwrap_or_else(|| json!([]));
-    // Register in the hub so `.../connect` can find cmd/cwd (spawn failure
-    // keeps the stub shape below, which pinned tests assert with pid: 0).
-    let mut cmd: Vec<String> = Vec::new();
-    if !command.is_empty() {
-        cmd.push(command.to_owned());
+    let parsed = match parse_ordinary_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let command_input = match parsed.get("command") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v)) => Some(v.clone()),
+        Some(_) => return payload_error("command must be a string").into_response(),
+    };
+    let args: Vec<String> = match parsed.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let Some(collected) = items.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
+                return payload_error("args must be an array of strings").into_response();
+            };
+            collected
+        }
+        Some(_) => return payload_error("args must be an array of strings").into_response(),
+    };
+    let cwd_input = match parsed.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v)) => Some(v.clone()),
+        Some(_) => return payload_error("cwd must be a string").into_response(),
+    };
+    let title_input = match parsed.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v)) => Some(v.clone()),
+        Some(_) => return payload_error("title must be a string").into_response(),
+    };
+    let env_input: Vec<(String, String)> = match parsed.get("env") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(map)) => {
+            let mut env = Vec::with_capacity(map.len());
+            for (key, value) in map {
+                let Some(value) = value.as_str() else {
+                    return payload_error("env must be an object of strings").into_response();
+                };
+                env.push((key.clone(), value.to_owned()));
+            }
+            env
+        }
+        Some(_) => return payload_error("env must be an object of strings").into_response(),
+    };
+    let size = match ordinary_parse_size(&parsed) {
+        Ok(Some(size)) => size,
+        Ok(None) => crate::pty_ws::TerminalSize::default(),
+        Err(resp) => return resp,
+    };
+
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let cwd_string = cwd_input.filter(|v| !v.is_empty()).unwrap_or_else(|| dir.clone());
+    let command = command_input.filter(|v| !v.is_empty()).unwrap_or_else(default_ordinary_shell);
+    let id = loop {
+        let candidate = crate::types::gen_id("pty");
+        if s.pty_hub.get(&candidate).is_none() {
+            break candidate;
+        }
+    };
+    let title = title_input
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("Terminal {}", id_last4(&id)));
+    let mut cmd = Vec::with_capacity(args.len() + 1);
+    cmd.push(command.clone());
+    cmd.extend(args.iter().cloned());
+    let mut env = env_input;
+    env.retain(|(key, _)| key != "TERM" && key != "OPENCODE_TERMINAL");
+    env.push(("TERM".to_owned(), "xterm-256color".to_owned()));
+    env.push(("OPENCODE_TERMINAL".to_owned(), "1".to_owned()));
+    if let Err(err) = s
+        .pty_hub
+        .create_with_id_env_size(id.clone(), cmd, PathBuf::from(&cwd_string), &env, size)
+    {
+        return err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body("ServiceUnavailableError", &err.to_string(), vec![("service", json!("pty"))]),
+        );
     }
-    if let Some(items) = args.as_array() {
-        cmd.extend(items.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+    lock_ordinary_ptys().insert(id.clone(), OrdinaryPtyMeta { title, command, args });
+    let data = s.pty_hub.get(&id).map_or(Value::Null, |handle| ordinary_info(&handle));
+    Json(located(&dir, data)).into_response()
+}
+
+async fn pty_get(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let Some(handle) = s.pty_hub.get(&id) else {
+        return pty_not_found(&id);
+    };
+    Json(located(&dir, ordinary_info(&handle))).into_response()
+}
+
+async fn pty_update(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let parsed = match parse_ordinary_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let title_patch = match parsed.get("title") {
+        None => None,
+        Some(Value::String(title)) => Some(title.clone()),
+        Some(_) => return payload_error("title must be a string").into_response(),
+    };
+    let size = match ordinary_parse_size(&parsed) {
+        Ok(size) => size,
+        Err(resp) => return resp,
+    };
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let Some(handle) = s.pty_hub.get(&id) else {
+        return pty_not_found(&id);
+    };
+    if let Some(title) = title_patch.filter(|title| !title.is_empty()) {
+        let mut metas = lock_ordinary_ptys();
+        let meta = metas.entry(id.clone()).or_insert_with(|| ordinary_fallback_meta(&handle));
+        meta.title = title;
     }
-    // Deliberately unsized (stdio, recorded 80x24): this registration
-    // child has no size field in the ordinary create shape and no
-    // output consumer (`pty_connect` spawns its own script-backed
-    // child). Sized persistent/daemon creates thread create size
-    // through `create_with_id_size`/`create_with_id_env_size` instead
-    // (docs/r29-winsize.md §10 step 2).
-    let _ = s.pty_hub.create_with_id(id.clone(), cmd, PathBuf::from(cwd));
-    Json(located(&s.directory, pty_shape(&id, cwd, title, command, args, "running"))).into_response()
+    if let Some(size) = size {
+        handle.set_size(size);
+    }
+    Json(located(&dir, ordinary_info(&handle))).into_response()
 }
 
-async fn pty_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> Json<Value> {
-    Json(located(&s.directory, pty_shape(&id, &s.directory, "", "", json!([]), "exited")))
+async fn pty_delete(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let _dir = crate::request_dir(&s, &pairs, &headers);
+    if !s.pty_hub.kill(&id) {
+        return pty_not_found(&id);
+    }
+    lock_ordinary_ptys().remove(&id);
+    StatusCode::NO_CONTENT.into_response()
 }
 
-async fn pty_update(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> Json<Value> {
-    let parsed = body_json(&body);
-    let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("");
-    Json(located(&s.directory, pty_shape(&id, &s.directory, title, "", json!([]), "exited")))
-}
-
-async fn pty_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> StatusCode {
-    s.pty_hub.kill(&id);
-    StatusCode::NO_CONTENT
-}
-
-async fn pty_connect_token(State(s): State<crate::AppState>, Path(id): Path<String>) -> Json<Value> {
-    let ticket = s.pty_tickets.mint(&id);
+async fn pty_connect_token(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
+    let origin_ok = match header_str(&headers, "origin") {
+        None => true,
+        Some(origin) => crate::is_allowed_request_origin(
+            &origin,
+            header_str(&headers, "host").as_deref(),
+            &crate::config::cors_origins(&s.directory),
+        ),
+    };
+    if !header_ok || !origin_ok {
+        return err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "Invalid PTY connect token request", Vec::new()),
+        );
+    }
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if s.pty_hub.get(&id).is_none() {
+        return pty_not_found(&id);
+    }
+    let ticket = s.pty_tickets.mint_scoped(&id, &dir);
     Json(located(
-        &s.directory,
+        &dir,
         json!({"ticket": ticket, "expires_in": crate::pty_ws::TICKET_TTL_SECS}),
     ))
+    .into_response()
 }
 
 async fn pty_connect(
@@ -6490,42 +6733,43 @@ async fn pty_connect(
 ) -> impl IntoResponse {
     use axum::extract::FromRequestParts;
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    // Ticket required + consumed BEFORE upgrade/existence: bad/absent -> 403,
-    // unless the caller is a CORS-allowed (or same-host) Origin, which
-    // passes the ticket guard and reaches the missing-terminal lookup.
-    let origin_ok = {
-        let origin = header_str(req.headers(), "origin");
-        let host = header_str(req.headers(), "host");
-        match (origin, host) {
-            (Some(o), Some(h)) => o.contains(&h) || crate::is_allowed_cors_origin(&o, &crate::config::cors_origins(&s.directory)),
-            _ => false,
-        }
+    let dir = crate::request_dir(&s, &pairs, req.headers());
+    let origin_header = header_str(req.headers(), "origin");
+    let host_header = header_str(req.headers(), "host");
+    let origin_allowed = match origin_header.as_deref() {
+        None => true,
+        Some(origin) => crate::is_allowed_request_origin(origin, host_header.as_deref(), &crate::config::cors_origins(&s.directory)),
     };
+    if !origin_allowed {
+        return err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "Invalid PTY connect ticket", Vec::new()),
+        );
+    }
+    // Ticket consumed atomically BEFORE existence/upgrade: bad/replayed/
+    // wrong-directory -> 403. No ticket is accepted only for an allowed
+    // (same-host or CORS-allowed) browser Origin.
     let ticket_ok = match crate::query_one(&pairs, "ticket") {
-        Some(t) => s.pty_tickets.consume(&t, &id),
-        None => origin_ok,
+        Some(ticket) => s.pty_tickets.consume_scoped(&ticket, &id, &dir),
+        None => origin_header.is_some(),
     };
     if !ticket_ok {
         return err_status(
             StatusCode::FORBIDDEN,
             crate::types::err_body("ForbiddenError", "Invalid PTY connect ticket", Vec::new()),
-        )
-        .into_response();
+        );
     }
-    if let Some(raw_cursor) = crate::query_one(&pairs, "cursor") {
-        if raw_cursor.parse::<i64>().is_err() {
-            return payload_error("cursor must be an integer").into_response();
-        }
-    }
+    let cursor = crate::query_one(&pairs, "cursor").and_then(|raw| {
+        let cursor = raw.trim().parse::<i64>().ok()?;
+        (cursor >= -1 && cursor <= 9_007_199_254_740_991).then_some(cursor)
+    });
     let Some(handle) = s.pty_hub.get(&id) else {
         return pty_not_found(&id);
     };
-    let cmd = handle.cmd.clone();
-    let cwd = handle.cwd.clone();
     let (mut parts, _body) = req.into_parts();
     match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(ws) => ws
-            .on_upgrade(move |socket| crate::pty_ws::ws_handler(socket, cmd, cwd))
+            .on_upgrade(move |socket| crate::pty_ws::ws_handler_ordinary(socket, handle, cursor))
             .into_response(),
         Err(e) => e.into_response(),
     }
@@ -6533,8 +6777,7 @@ async fn pty_connect(
 
 // --- persistent PTY control plane (docs/r5-persistent-pty-notes.md) ---
 // Hub-backed via state.pty_hub (create_with_id `pty_persistent_<n>`); the
-// ordinary /api/pty stubs above stay untouched (pid:0 shapes pinned by
-// official_pty). Hub children capture output into their replay ring from
+// ordinary /api/pty routes above are hub-backed too. Hub children capture output into their replay ring from
 // spawn, so Info output offsets, snapshot/screen text and connect replay
 // all read the live handle directly (R23-17); env replacement is not
 // supported by PtyHub::spawn (process env inherited) — documented divergence.
@@ -6572,7 +6815,11 @@ fn lock_persistent() -> MutexGuard<'static, Vec<PersistentMeta>> {
 fn pty_not_found(id: &str) -> axum::response::Response {
     err_status(
         StatusCode::NOT_FOUND,
-        crate::types::err_body("PtyNotFoundError", &format!("Pty not found: {id}"), vec![("ptyID", json!(id))]),
+        crate::types::err_body(
+            "PtyNotFoundError",
+            &format!("PTY session not found: {id}"),
+            vec![("ptyID", json!(id))],
+        ),
     )
 }
 
