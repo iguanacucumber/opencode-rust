@@ -1,5 +1,5 @@
 use anyhow::Context;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
@@ -1467,6 +1467,8 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
            blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));
          CREATE TABLE IF NOT EXISTS automations (
            id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);
+         CREATE TABLE IF NOT EXISTS automation_leader (
+           name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS pty_state (
            id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);",
     )?;
@@ -2914,6 +2916,47 @@ impl Db {
         let c = self.conn.lock().unwrap();
         let n = c.execute("DELETE FROM automations WHERE id = ?1", [id])?;
         Ok(n > 0)
+    }
+
+    /// Acquire or renew the cross-process automation scheduler lease under
+    /// `name`. One process owns timer execution and event watches at a time
+    /// when several servers share a database; the lease expires after
+    /// `ttl_ms` so a dead leader can be replaced.
+    pub fn claim_automation_leader(&self, name: &str, owner: &str, ttl_ms: i64, now: i64) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT owner, expires FROM automation_leader WHERE name = ?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let can_claim = match &existing {
+            None => true,
+            Some((current, expires)) => current == owner || *expires <= now,
+        };
+        if !can_claim {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO automation_leader(name, owner, expires) VALUES(?1, ?2, ?3) \
+             ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, expires = excluded.expires",
+            rusqlite::params![name, owner, now + ttl_ms],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Release a held scheduler lease when still owned by `owner`.
+    pub fn release_automation_leader(&self, name: &str, owner: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "DELETE FROM automation_leader WHERE name = ?1 AND owner = ?2",
+            rusqlite::params![name, owner],
+        )?;
+        Ok(())
     }
 
     /// Insert (or update) the durable state of one persistent PTY under
