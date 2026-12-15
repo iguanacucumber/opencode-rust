@@ -55,7 +55,16 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-15. Suites port upstr
 
 ## Performance
 
-Local (2026-12-13, Linux x86_64, release): 23 ms cold startup to first `/api/info`, 26.4 MiB steady idle RSS, 0.147 ms avg `/api/info` (n=100 sequential curl). Methodology/caveats: [docs/PERF.md](docs/PERF.md); reproduce with `scripts/bench-release.sh`.
+Local measurements, 2026-12-13, one Linux x86_64 machine (release build) vs TypeScript server v2.5.1:
+
+| Metric | opencode-rust | TypeScript server |
+|---|---|---|
+| Cold startup → first `/api/info` | **23 ms** tight-poll (61 ms at 50 ms poll) | 118–172 ms |
+| Steady idle RSS | **26.4 MiB** (15.6 MiB pre-refresh) | ~136 MiB cold; ~314 MiB after first authenticated `/api/model` |
+| `/api/info` latency (n=100 sequential curl) | **0.147 ms avg** | 0.62 ms authenticated |
+| Binary size | ~24–27 MiB single file | 262 MiB |
+
+CI numbers (auto-updated, runner hardware varies) are in the benchmark block above. Methodology/caveats: [docs/PERF.md](docs/PERF.md); reproduce with `scripts/bench-release.sh`.
 
 ## Features
 
