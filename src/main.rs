@@ -3074,6 +3074,7 @@ async fn main() -> anyhow::Result<()> {
     let bus = EventBus::new();
     let engine = Arc::new(session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
     routes_misc::load_automations(&engine.db);
+    routes_misc::shell_cleanup_expired();
     let models_json = Arc::new(std::sync::RwLock::new(
         serde_json::to_string(&json!({"location": {"directory": directory}, "data": registry.models_snapshot()})).unwrap_or_default(),
     ));

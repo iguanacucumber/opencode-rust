@@ -11,7 +11,10 @@ use sha2::Sha256;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Component, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 fn located(dir: &str, data: Value) -> Value {
@@ -432,6 +435,11 @@ static ENV_SECRETS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 /// global config file on each call (see `env_secrets_enabled`).
 static ENV_SECRETS_ENABLED: Mutex<Option<bool>> = Mutex::new(None);
 static MCP_SERVERS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+/// In-memory shell records (local and machine). Terminal entries are bounded
+/// at 25 (oldest exit evicted, capture file removed); running entries are
+/// never evicted. Limitation vs upstream: Rust has no shell process daemon, so
+/// running/retained exited shells do not survive a server restart; expired
+/// capture files (7 days) are swept at startup.
 static SHELL_RUNS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static HEAP_LOCK: Mutex<()> = Mutex::new(());
 
@@ -8917,12 +8925,432 @@ fn shell_publish(bus: &crate::events::EventBus, ty: &str, data: Value) {
     bus.publish(bus.envelope(ty, None, data));
 }
 
+/// `metadata.sessionID` is the only session association upstream's Shell service understands.
+fn shell_metadata_session_id(metadata: &Value) -> Option<String> {
+    metadata
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Publish a shell event on the live bus and, when the shell belongs to a known
+/// session, record the same event in that session's durable event log (the
+/// session capability). Shell events themselves stay ephemeral on the wire,
+/// matching upstream's `Shell.Event` definitions.
+fn shell_emit(s: &crate::AppState, ty: &str, data: Value, session_id: Option<&str>) {
+    shell_publish(&s.bus, ty, data.clone());
+    let Some(session_id) = session_id.filter(|id| !id.is_empty() && s.engine.exists(id)) else {
+        return;
+    };
+    if let Err(e) = s.engine.db.insert_event(Some(session_id), ty, &data) {
+        tracing::error!(
+            "failed to record shell event {ty} for session {session_id} storage_code={:?}",
+            crate::storage::primary_storage_code(&e)
+        );
+    }
+}
+
+const SHELL_EXITED_LIMIT: usize = 25;
+const SHELL_CAPTURE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const SHELL_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+static SHELL_EXIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn shell_next_exit_order() -> u64 {
+    SHELL_EXIT_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Upstream `Global.data` layout: `$XDG_DATA_HOME/opencode/shell/<project>/<id>.out`
+/// (or `~/.local/share/opencode/shell/...`). Overridable for tests/deployments.
+fn shell_data_root() -> PathBuf {
+    let root = std::env::var_os("OPENCODE_RUST_SHELL_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).join("opencode").join("shell"))
+        })
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()))
+                .join(".local")
+                .join("share")
+                .join("opencode")
+                .join("shell")
+        });
+    if root.is_absolute() {
+        root
+    } else {
+        std::env::current_dir().unwrap_or_default().join(root)
+    }
+}
+
+fn shell_project_key(directory: &str) -> String {
+    let canonical = std::fs::canonicalize(directory)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| {
+            let p = std::path::Path::new(directory);
+            if p.is_absolute() {
+                directory.to_string()
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p).display().to_string()
+            }
+        });
+    format!("proj_{}", &crate::storage::sha256_hex(canonical.as_bytes())[..16])
+}
+
+fn shell_output_dir(directory: &str) -> PathBuf {
+    shell_data_root().join(shell_project_key(directory))
+}
+
+fn shell_ensure_output_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn shell_capture_file(directory: &str, id: &str) -> Result<(String, std::fs::File), String> {
+    let mut dir = shell_output_dir(directory);
+    if shell_ensure_output_dir(&dir).is_err() {
+        let key = shell_project_key(directory);
+        dir = std::env::temp_dir().join(format!("opencode-shell-{key}"));
+        shell_ensure_output_dir(&dir).map_err(|e| format!("failed to create shell output directory: {e}"))?;
+    }
+    let path = dir.join(format!("{id}.out"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|e| format!("failed to create shell output file: {e}"))?;
+    Ok((path.display().to_string(), file))
+}
+
+fn shell_is_capture_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("sh_") else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".out") else {
+        return false;
+    };
+    !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Startup sweep of expired local shell capture files (upstream `Shell.cleanup`,
+/// 7-day retention). Only our own `<id>.out` names are touched.
+pub fn shell_cleanup_expired() {
+    shell_cleanup_expired_in(&shell_data_root());
+}
+
+fn shell_cleanup_expired_in(root: &std::path::Path) {
+    let Ok(projects) = std::fs::read_dir(root) else {
+        return;
+    };
+    for project in projects.flatten() {
+        let Ok(file_type) = project.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(project.path()) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !shell_is_capture_name(name) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let expired = modified
+                .elapsed()
+                .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX) > SHELL_RETENTION_MS)
+                .unwrap_or(false);
+            if expired {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(project.path());
+    }
+}
+
+fn shell_remove_capture_file(file: &str) {
+    if file.is_empty() {
+        return;
+    }
+    let path = std::path::Path::new(file);
+    let _ = std::fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+struct ShellEviction {
+    id: String,
+    file: Option<String>,
+    session_id: Option<String>,
+}
+
+/// Evict terminal shells past the 25-entry retention cap, oldest exit first.
+/// Running shells are never considered. The caller drops the store lock before
+/// deleting files and publishing `shell.deleted`.
+fn shell_enforce_retention_locked(guard: &mut Vec<Value>) -> Vec<ShellEviction> {
+    let mut evictable: Vec<(u64, usize, String)> = guard
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let status = entry.get("status").and_then(Value::as_str)?;
+            if status == "running" || entry.get("retain").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let id = entry.get("id").and_then(Value::as_str)?;
+            let order = entry.get("_exited_order").and_then(Value::as_u64).unwrap_or(0);
+            Some((order, index, id.to_owned()))
+        })
+        .collect();
+    if evictable.len() <= SHELL_EXITED_LIMIT {
+        return Vec::new();
+    }
+    evictable.sort_by_key(|(order, index, _)| (*order, *index));
+    let drop_count = evictable.len() - SHELL_EXITED_LIMIT;
+    let drop_ids: std::collections::HashSet<String> = evictable[..drop_count].iter().map(|(_, _, id)| id.clone()).collect();
+    let mut removed: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    guard.retain(|entry| {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            return true;
+        };
+        if !drop_ids.contains(id) {
+            return true;
+        }
+        let file = entry
+            .get("file")
+            .and_then(Value::as_str)
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned);
+        let session_id = entry.get("metadata").and_then(shell_metadata_session_id);
+        removed.insert(id.to_owned(), (file, session_id));
+        false
+    });
+    evictable
+        .into_iter()
+        .take(drop_count)
+        .filter_map(|(_, _, id)| {
+            let (file, session_id) = removed.remove(&id)?;
+            Some(ShellEviction { id, file, session_id })
+        })
+        .collect()
+}
+
 fn shell_info(entry: &Value) -> Value {
     let mut out = entry.clone();
     if let Some(obj) = out.as_object_mut() {
         obj.retain(|k, _| !k.starts_with('_'));
     }
     out
+}
+
+struct ShellCaptureOutcome {
+    status: &'static str,
+    exit: Option<i32>,
+    spawn_error: Option<String>,
+}
+
+/// Bounded, file-backed, merged stdout+stderr capture for a local shell run.
+/// The caller creates/open the capture file synchronously so `Info.file` is
+/// valid before the response returns; output arrives in the file as the
+/// process runs (bounded at `SHELL_CAPTURE_MAX_BYTES`), preserving the OS
+/// write interleaving of stdout and stderr.
+fn run_shell_capture_to_file(
+    program: &str,
+    args: &[String],
+    cwd: &std::path::Path,
+    timeout_ms: u64,
+    mut file: std::fs::File,
+    on_pid: impl FnOnce(u32),
+) -> ShellCaptureOutcome {
+    use std::io::{Read as _, Write as _};
+
+    let mut child = match std::process::Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let message = format!("failed to spawn shell: {e}");
+            let _ = file.write_all(message.as_bytes());
+            let _ = file.flush();
+            return ShellCaptureOutcome {
+                status: "exited",
+                exit: None,
+                spawn_error: Some(e.to_string()),
+            };
+        }
+    };
+    on_pid(child.id());
+    let stdout = child.stdout.take();
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop_reader);
+    let reader = std::thread::spawn(move || -> std::io::Result<()> {
+        let Some(mut pipe) = stdout else {
+            return Ok(());
+        };
+        let mut buf = [0u8; 8192];
+        let mut written = 0usize;
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if reader_stop.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let room = SHELL_CAPTURE_MAX_BYTES.saturating_sub(written);
+                    if room == 0 {
+                        continue;
+                    }
+                    let take = room.min(n);
+                    file.write_all(&buf[..take])?;
+                    written += take;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        file.flush()
+    });
+    let child = Arc::new(Mutex::new(child));
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Option<i32>, std::io::Error>>();
+    let waiter_child = Arc::clone(&child);
+    std::thread::spawn(move || {
+        let result = loop {
+            let status = match waiter_child.lock() {
+                Ok(mut guard) => guard.try_wait(),
+                Err(_) => Err(std::io::Error::other("child lock poisoned")),
+            };
+            match status {
+                Ok(Some(status)) => break Ok(status.code()),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tx.send(result);
+    });
+    let outcome = if timeout_ms == 0 {
+        rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+    } else {
+        rx.recv_timeout(std::time::Duration::from_millis(timeout_ms))
+    };
+    match outcome {
+        Ok(Ok(code)) => {
+            let _ = reader.join();
+            ShellCaptureOutcome {
+                status: "exited",
+                exit: code,
+                spawn_error: None,
+            }
+        }
+        Ok(Err(e)) => {
+            let _ = reader.join();
+            ShellCaptureOutcome {
+                status: "exited",
+                exit: None,
+                spawn_error: Some(e.to_string()),
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if let Ok(mut guard) = child.lock() {
+                let _ = guard.kill();
+                let _ = guard.wait();
+            }
+            // Grandchildren may keep the pipe open; leave the reader detached
+            // and stop it from appending after the timeout.
+            stop_reader.store(true, Ordering::Relaxed);
+            ShellCaptureOutcome {
+                status: "timeout",
+                exit: None,
+                spawn_error: None,
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = reader.join();
+            ShellCaptureOutcome {
+                status: "exited",
+                exit: None,
+                spawn_error: Some("command waiter disconnected".to_string()),
+            }
+        }
+    }
+}
+
+/// Settle a local shell run: update its Info, publish `shell.exited`, then
+/// apply the exited-shell retention cap (publishing `shell.deleted` and
+/// removing capture files for evictions).
+fn shell_finish_local(s: &crate::AppState, id: &str, outcome: ShellCaptureOutcome) {
+    let (session_id, exit_event, evicted) = {
+        let mut guard = lock_shell_runs();
+        let Some(pos) = guard.iter().position(|e| e.get("id").and_then(Value::as_str) == Some(id)) else {
+            return;
+        };
+        let session_id = guard[pos].get("metadata").and_then(shell_metadata_session_id);
+        let started = guard[pos]
+            .pointer("/time/started")
+            .cloned()
+            .unwrap_or_else(|| json!(crate::types::now_ms()));
+        if let Some(obj) = guard[pos].as_object_mut() {
+            obj.insert("status".to_string(), json!(outcome.status));
+            if let Some(code) = outcome.exit {
+                obj.insert("exit".to_string(), json!(code));
+            }
+            if let Some(err) = &outcome.spawn_error {
+                obj.insert("_spawn_error".to_string(), json!(err));
+            }
+            obj.insert(
+                "time".to_string(),
+                json!({
+                    "started": started,
+                    "completed": crate::types::now_ms(),
+                }),
+            );
+            obj.insert("_exited_order".to_string(), json!(shell_next_exit_order()));
+        }
+        let mut data = json!({"id": id, "status": outcome.status});
+        if let Some(code) = outcome.exit {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("exit".to_string(), json!(code));
+            }
+        }
+        let evicted = shell_enforce_retention_locked(&mut guard);
+        (session_id, data, evicted)
+    };
+    shell_emit(s, "shell.exited", exit_event, session_id.as_deref());
+    for item in evicted {
+        if let Some(file) = &item.file {
+            shell_remove_capture_file(file);
+        }
+        shell_emit(s, "shell.deleted", json!({"id": item.id}), item.session_id.as_deref());
+    }
 }
 
 fn shell_not_found(id: &str) -> axum::response::Response {
@@ -9047,33 +9475,37 @@ async fn shell_machine_watcher(handle: crate::machine_driver::ProcessHandle, id:
             }
         }
     };
-    let settled = {
+    let (settled, evicted) = {
         let mut guard = lock_shell_runs();
-        let found = guard.iter_mut().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
-        match found {
-            Some(e) => {
-                let started = e.pointer("/time/started").cloned().unwrap_or_else(|| json!(crate::types::now_ms()));
-                if let Some(obj) = e.as_object_mut() {
-                    obj.insert("_output".to_string(), Value::String(text));
-                    obj.insert("status".to_string(), json!(status));
-                    if let Some(code) = exit_code {
-                        obj.insert("exit".to_string(), json!(code));
-                    }
-                    if let Some(sig) = &signal {
-                        obj.insert("signal".to_string(), json!(sig));
-                    }
-                    obj.insert(
-                        "time".to_string(),
-                        json!({
-                            "started": started,
-                            "completed": crate::types::now_ms(),
-                        }),
-                    );
-                }
-                true
+        let Some(pos) = guard.iter().position(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) else {
+            drop(guard);
+            shell_machine_handle_remove(&id);
+            return;
+        };
+        let started = guard[pos]
+            .pointer("/time/started")
+            .cloned()
+            .unwrap_or_else(|| json!(crate::types::now_ms()));
+        if let Some(obj) = guard[pos].as_object_mut() {
+            obj.insert("_output".to_string(), Value::String(text));
+            obj.insert("status".to_string(), json!(status));
+            if let Some(code) = exit_code {
+                obj.insert("exit".to_string(), json!(code));
             }
-            None => false,
+            if let Some(sig) = &signal {
+                obj.insert("signal".to_string(), json!(sig));
+            }
+            obj.insert(
+                "time".to_string(),
+                json!({
+                    "started": started,
+                    "completed": crate::types::now_ms(),
+                }),
+            );
+            obj.insert("_exited_order".to_string(), json!(shell_next_exit_order()));
         }
+        let evicted = shell_enforce_retention_locked(&mut guard);
+        (true, evicted)
     };
     shell_machine_handle_remove(&id);
     if settled {
@@ -9084,6 +9516,12 @@ async fn shell_machine_watcher(handle: crate::machine_driver::ProcessHandle, id:
             }
         }
         shell_publish(&bus, "shell.exited", data);
+        for item in evicted {
+            if let Some(file) = &item.file {
+                shell_remove_capture_file(file);
+            }
+            shell_publish(&bus, "shell.deleted", json!({"id": item.id}));
+        }
     }
 }
 
@@ -9167,9 +9605,10 @@ async fn shell_create_on_machine(
         }
     }
     let response_info = shell_info(&entry);
+    let session_id = entry.get("metadata").and_then(shell_metadata_session_id);
     lock_shell_runs().push(entry);
     shell_machine_handle_insert(&id, handle.clone());
-    shell_publish(&s.bus, "shell.created", json!({"info": response_info.clone()}));
+    shell_emit(&s, "shell.created", json!({"info": response_info.clone()}), session_id.as_deref());
     let bus = s.bus.clone();
     let watch_id = id.clone();
     tokio::spawn(async move {
@@ -9217,28 +9656,36 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
             .into_response();
     }
     let id = crate::types::gen_id("sh");
+    let (file_path, capture_file) = match shell_capture_file(&s.directory, &id) {
+        Ok(pair) => pair,
+        Err(e) => return shell_unavailable(&e).into_response(),
+    };
+    let session_id = shell_metadata_session_id(&metadata);
     let entry = json!({
         "id": id.clone(),
         "status": "running",
         "command": command.clone(),
         "cwd": cwd.display().to_string(),
         "shell": "/bin/bash",
-        "file": "",
+        "file": file_path,
         "metadata": metadata,
         "time": {"started": crate::types::now_ms()},
         "_output": "",
     });
     let response_info = shell_info(&entry);
     lock_shell_runs().push(entry);
-    // Spawn for real off the async worker (`spawn_blocking`, timed) and
-    // capture combined output (capped 100KB) into the store. The child pid
-    // is stored as soon as it spawns so `shell_delete` can kill it.
+    shell_emit(&s, "shell.created", json!({"info": response_info.clone()}), session_id.as_deref());
+    // Spawn off the async worker (`spawn_blocking`, timed); stdout+stderr are
+    // merged (`exec 2>&1` in the shell) and streamed straight into the capture
+    // file. The child pid is stored as soon as it spawns so `shell_delete` can
+    // kill it.
+    let state = s.clone();
     let thread_id = id.clone();
     let pid_id = id.clone();
-    let shell_args = vec!["-c".to_string(), command];
+    let shell_args = vec!["-c".to_string(), format!("exec 2>&1\n{command}")];
     tokio::spawn(async move {
         let joined = tokio::task::spawn_blocking(move || {
-            run_command_capped_blocking("/bin/bash", &shell_args, &cwd, timeout_ms, move |pid| {
+            run_shell_capture_to_file("/bin/bash", &shell_args, &cwd, timeout_ms, capture_file, move |pid| {
                 let mut guard = lock_shell_runs();
                 if let Some(e) = guard
                     .iter_mut()
@@ -9252,45 +9699,15 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
             })
         })
         .await;
-        let (text, code, timed_out) = match joined {
-            Ok(cap) => {
-                if let Some(e) = &cap.spawn_error {
-                    (format!("failed to spawn shell: {e}"), None, false)
-                } else if cap.timed_out {
-                    let t = captured_combined_text(&cap);
-                    let t = if t.is_empty() {
-                        format!("(timeout after {timeout_ms}ms, killed)")
-                    } else {
-                        format!("{t}\n(timeout after {timeout_ms}ms, killed)")
-                    };
-                    (t, None, true)
-                } else {
-                    (captured_combined_text(&cap), cap.code, false)
-                }
-            }
-            Err(e) => (format!("failed to spawn shell: {e}"), None, false),
+        let outcome = match joined {
+            Ok(outcome) => outcome,
+            Err(e) => ShellCaptureOutcome {
+                status: "exited",
+                exit: None,
+                spawn_error: Some(e.to_string()),
+            },
         };
-        let mut guard = lock_shell_runs();
-        if let Some(e) = guard
-            .iter_mut()
-            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(thread_id.as_str()))
-        {
-            let started = e.pointer("/time/started").cloned().unwrap_or_else(|| json!(crate::types::now_ms()));
-            if let Some(obj) = e.as_object_mut() {
-                obj.insert("_output".to_string(), Value::String(text));
-                obj.insert("status".to_string(), json!(if timed_out { "timeout" } else { "exited" }));
-                if let Some(code) = code {
-                    obj.insert("exit".to_string(), json!(code));
-                }
-                obj.insert(
-                    "time".to_string(),
-                    json!({
-                        "started": started,
-                        "completed": crate::types::now_ms(),
-                    }),
-                );
-            }
-        }
+        shell_finish_local(&state, &thread_id, outcome);
     });
     Json(located(&s.directory, response_info)).into_response()
 }
@@ -9310,11 +9727,21 @@ async fn shell_delete(State(s): State<crate::AppState>, Path(id): Path<String>) 
     // Machine records (round43 §3): kill through the driver handle —
     // the stored pid is the WORKER's and must never be signalled
     // locally. Detection is by the `_machine*` keys, checked first.
-    let (machine_running, existed_machine, local_pid) = {
+    let (machine_running, existed_machine, local_pid, existed_local, local_running, local_file, session_id) = {
         let mut guard = lock_shell_runs();
         let found = guard.iter().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
         let is_machine = found.is_some_and(|e| e.get("_machine_proc").is_some() || e.get("_machine").is_some());
         let running = found.is_some_and(|e| e.get("status").and_then(|v| v.as_str()) == Some("running"));
+        let existed_local = found.is_some() && !is_machine;
+        let session_id = found.and_then(|e| e.get("metadata")).and_then(shell_metadata_session_id);
+        let local_file = if existed_local {
+            found
+                .and_then(|e| e.get("file").and_then(|v| v.as_str()))
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         let local_pid = if is_machine || !running {
             None
         } else {
@@ -9328,7 +9755,15 @@ async fn shell_delete(State(s): State<crate::AppState>, Path(id): Path<String>) 
                 .filter(|p| *p > 0)
         };
         guard.retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
-        (is_machine && running, is_machine, local_pid)
+        (
+            is_machine && running,
+            is_machine,
+            local_pid,
+            existed_local,
+            running,
+            local_file,
+            session_id,
+        )
     };
     if existed_machine {
         if machine_running {
@@ -9347,7 +9782,7 @@ async fn shell_delete(State(s): State<crate::AppState>, Path(id): Path<String>) 
         } else {
             shell_machine_handle_remove(&id);
         }
-        shell_publish(&s.bus, "shell.deleted", json!({"id": id.clone()}));
+        shell_emit(&s, "shell.deleted", json!({"id": id.clone()}), session_id.as_deref());
         return StatusCode::NO_CONTENT.into_response();
     }
     // Local records: kill a still-running child by pid (stored by
@@ -9356,7 +9791,87 @@ async fn shell_delete(State(s): State<crate::AppState>, Path(id): Path<String>) 
     if let Some(pid) = local_pid {
         let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
     }
+    if existed_local {
+        if local_running {
+            shell_emit(&s, "shell.exited", json!({"id": id, "status": "killed"}), session_id.as_deref());
+        }
+        if let Some(file) = &local_file {
+            shell_remove_capture_file(file);
+        }
+        shell_emit(&s, "shell.deleted", json!({"id": id}), session_id.as_deref());
+    }
     StatusCode::NO_CONTENT.into_response()
+}
+
+fn shell_read_file_range(path: &str, start: usize, len: usize) -> Vec<u8> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if len == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if file.seek(SeekFrom::Start(start as u64)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len];
+    let mut filled = 0;
+    while filled < len {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(filled);
+    buf
+}
+
+/// Mirror upstream `splitCharacter` (`core/src/shell.ts`): locate a UTF-8
+/// character crossing `cut`. A valid prefix at a live EOF has no end yet.
+fn shell_split_character(bytes: &[u8], cut: usize, running: bool) -> Option<(usize, Option<usize>)> {
+    if cut == 0 || bytes.is_empty() {
+        return None;
+    }
+    let low = cut.saturating_sub(3);
+    for start in (low..cut).rev() {
+        let Some(&lead) = bytes.get(start) else {
+            continue;
+        };
+        if (lead & 0xc0) == 0x80 {
+            continue;
+        }
+        if !(0xc2..=0xf4).contains(&lead) {
+            return None;
+        }
+        let width = if lead < 0xe0 {
+            2
+        } else if lead < 0xf0 {
+            3
+        } else {
+            4
+        };
+        let end = start + width;
+        if end <= cut {
+            return None;
+        }
+        if end <= bytes.len() {
+            if std::str::from_utf8(&bytes[start..end]).is_ok() {
+                return Some((start, Some(end)));
+            }
+            return None;
+        }
+        if running {
+            match std::str::from_utf8(&bytes[start..]) {
+                Ok(_) => return Some((start, Some(end))),
+                Err(e) if e.error_len().is_none() => return Some((start, None)),
+                Err(_) => return None,
+            }
+        }
+        return None;
+    }
+    None
 }
 
 async fn shell_output(
@@ -9371,26 +9886,63 @@ async fn shell_output(
     let Some(entry) = entry else {
         return shell_not_found(&id).into_response();
     };
-    let full = entry.get("_output").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let file_path = entry
+        .get("file")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    let memory = entry.get("_output").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec();
+    let running = entry.get("status").and_then(|v| v.as_str()) == Some("running");
+    let size = match &file_path {
+        Some(path) => std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0),
+        None => memory.len(),
+    };
     let cursor: usize = q.get("cursor").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(65536).max(1);
-    let mut start = cursor.min(full.len());
-    while start < full.len() && !full.is_char_boundary(start) {
-        start += 1;
-    }
-    let end = (start + limit).min(full.len());
-    // Keep page boundaries on char boundaries.
-    let mut end = end;
-    while end > start && !full.is_char_boundary(end) {
-        end -= 1;
-    }
-    let page = full[start..end].to_owned();
-    let size = full.len();
-    Json(located(
-        &s.directory,
-        json!({"output": page, "cursor": end, "size": size, "truncated": end < size}),
-    ))
-    .into_response()
+    let limit: usize = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(65536)
+        .min(SHELL_CAPTURE_MAX_BYTES);
+    let page = if cursor >= size {
+        json!({"output": "", "cursor": size, "size": size, "truncated": false})
+    } else if limit == 0 {
+        json!({"output": "", "cursor": cursor, "size": size, "truncated": false})
+    } else {
+        let start = cursor;
+        let offset = start.saturating_sub(3);
+        let want = (start - offset).saturating_add(limit).saturating_add(3);
+        let read_len = want.min(size - offset);
+        let bytes = match &file_path {
+            Some(path) => shell_read_file_range(path, offset, read_len),
+            None => {
+                let end = (offset + read_len).min(memory.len());
+                memory[offset.min(end)..end].to_vec()
+            }
+        };
+        let from = start - offset;
+        if from >= bytes.len() {
+            json!({"output": "", "cursor": size, "size": size, "truncated": false})
+        } else {
+            let to = from.saturating_add(limit).min(bytes.len());
+            let first = shell_split_character(&bytes, from, running)
+                .and_then(|(_, end)| end)
+                .unwrap_or(from);
+            let end = match shell_split_character(&bytes, to, running) {
+                Some((last_start, Some(last_end))) if last_start == first => last_end,
+                Some((last_start, _)) => last_start,
+                None => to,
+            };
+            let end = end.clamp(first, bytes.len());
+            let output = String::from_utf8_lossy(&bytes[first..end]).into_owned();
+            json!({
+                "output": output,
+                "cursor": offset + first.max(end),
+                "size": size,
+                "truncated": false,
+            })
+        }
+    };
+    Json(located(&s.directory, page)).into_response()
 }
 
 static WORKTREE_INVENTORY: std::sync::LazyLock<Mutex<HashMap<String, Vec<Value>>>> =
@@ -18684,5 +19236,430 @@ mod media_blob_tests {
         assert!(matches!(db.get_blob(&hash), Ok(None)), "bytes released with last ref");
         assert!(!db.blob_referenced(&hash));
         assert_eq!(media_status(&state, &hash).await, StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod shell_lifecycle_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    static SHELL_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static SHELL_TEST_CTR: AtomicU64 = AtomicU64::new(0);
+
+    fn reset_shell_store() {
+        let mut guard = lock_shell_runs();
+        let files: Vec<String> = guard
+            .iter()
+            .filter_map(|e| e.get("file").and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_owned))
+            .collect();
+        guard.clear();
+        drop(guard);
+        for file in files {
+            shell_remove_capture_file(&file);
+        }
+        lock_shell_machine_handles().clear();
+    }
+
+    struct ShellTestEnv {
+        state: crate::AppState,
+        dir: PathBuf,
+        capture_dir: PathBuf,
+    }
+
+    impl Drop for ShellTestEnv {
+        fn drop(&mut self) {
+            let mut guard = lock_shell_runs();
+            let files: Vec<String> = guard
+                .iter()
+                .filter_map(|e| e.get("file").and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_owned))
+                .collect();
+            guard.clear();
+            drop(guard);
+            for file in files {
+                shell_remove_capture_file(&file);
+            }
+            let _ = std::fs::remove_dir_all(&self.capture_dir);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn shell_test_env() -> ShellTestEnv {
+        let seq = SHELL_TEST_CTR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-shell-lifecycle-{}-{}-{seq}",
+            std::process::id(),
+            crate::types::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create shell test directory");
+        let directory = dir.display().to_string();
+        let registry = Arc::new(crate::providers::build_registry());
+        let bus = crate::events::EventBus::new();
+        let db = Arc::new(crate::storage::Db::in_memory().expect("open in-memory db"));
+        let engine = Arc::new(crate::session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
+        let state = crate::AppState {
+            registry,
+            engine,
+            bus,
+            directory: directory.clone(),
+            models_json: Arc::new(std::sync::RwLock::new(String::new())),
+            pty_hub: Arc::new(crate::pty_ws::PtyHub::default()),
+            pty_tickets: Arc::new(crate::pty_ws::TicketStore::default()),
+            pty_persistent: Arc::new(crate::pty_ws::PersistentPtyHub::default()),
+            space_store: Arc::new(crate::space::SpaceStore::new()),
+            password: None,
+            pairing: Arc::new(crate::pairing::PairingStore::default()),
+            service_status: crate::service_status::SharedServiceStatus::new(),
+        };
+        let capture_dir = shell_output_dir(&directory);
+        ShellTestEnv { state, dir, capture_dir }
+    }
+
+    async fn read_shell_response(resp: axum::response::Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024).await.unwrap_or_default();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    async fn create_shell(state: &crate::AppState, command: &str, metadata: Option<Value>) -> (StatusCode, Value) {
+        let mut body = json!({"command": command});
+        if let Some(metadata) = metadata {
+            body["metadata"] = metadata;
+        }
+        read_shell_response(
+            shell_create(State(state.clone()), axum::body::Bytes::from(body.to_string()))
+                .await
+                .into_response(),
+        )
+        .await
+    }
+
+    async fn get_shell(state: &crate::AppState, id: &str) -> (StatusCode, Value) {
+        read_shell_response(shell_get(State(state.clone()), Path(id.to_owned())).await.into_response()).await
+    }
+
+    async fn delete_shell(state: &crate::AppState, id: &str) -> (StatusCode, Value) {
+        read_shell_response(shell_delete(State(state.clone()), Path(id.to_owned())).await.into_response()).await
+    }
+
+    async fn output_shell(state: &crate::AppState, id: &str, pairs: &[(&str, &str)]) -> (StatusCode, Value) {
+        let query: HashMap<String, String> = pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        read_shell_response(
+            shell_output(State(state.clone()), Path(id.to_owned()), Query(query))
+                .await
+                .into_response(),
+        )
+        .await
+    }
+
+    async fn wait_shell_terminal(state: &crate::AppState, id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (status, body) = get_shell(state, id).await;
+            assert_eq!(status, StatusCode::OK, "shell get {id}: {body}");
+            let data = body["data"].clone();
+            if data.get("status").and_then(Value::as_str) != Some("running") {
+                return data;
+            }
+            assert!(Instant::now() < deadline, "shell {id} stayed running: {data}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn next_shell_event(rx: &mut tokio::sync::broadcast::Receiver<Value>, ty: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(event)) if event.get("type").and_then(Value::as_str) == Some(ty) => return event,
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => panic!("shell event bus failed while waiting for {ty}: {e}"),
+                Err(_) => panic!("timed out waiting for shell event {ty}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_local_lifecycle_events_output_pagination_and_recording() {
+        let _lock = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_shell_store();
+        let env = shell_test_env();
+        let session = env.state.engine.create_session_with(Default::default()).expect("create session");
+        let session_id = session["id"].as_str().expect("session id").to_owned();
+        let mut rx = env.state.bus.subscribe();
+
+        let (status, created) = create_shell(&env.state, "printf 'aé€😀z'", Some(json!({"sessionID": session_id}))).await;
+        assert_eq!(status, StatusCode::OK, "shell create: {created}");
+        let info = &created["data"];
+        let id = info["id"].as_str().expect("created shell id").to_owned();
+        assert!(id.starts_with("sh_"), "shell id: {id}");
+        assert_eq!(info["status"], json!("running"));
+        assert_eq!(info["command"], json!("printf 'aé€😀z'"));
+        assert_eq!(info["shell"], json!("/bin/bash"));
+        assert_eq!(info["metadata"]["sessionID"], json!(session_id));
+        assert!(info["time"]["started"].is_number());
+        let file = info["file"].as_str().expect("capture file").to_owned();
+        assert!(std::path::Path::new(&file).is_absolute(), "capture path absolute: {file}");
+        assert!(std::path::Path::new(&file).exists(), "capture file created synchronously: {file}");
+
+        let created_event = next_shell_event(&mut rx, "shell.created").await;
+        assert!(created_event["id"].as_str().is_some_and(|v| v.starts_with("evt_")));
+        assert!(created_event["created"].is_number());
+        assert_eq!(created_event["data"]["info"]["id"], json!(id));
+        assert_eq!(created_event["data"]["info"]["file"], json!(file));
+
+        let exited_event = next_shell_event(&mut rx, "shell.exited").await;
+        assert_eq!(exited_event["data"]["id"], json!(id));
+        assert_eq!(exited_event["data"]["status"], json!("exited"));
+        assert_eq!(exited_event["data"]["exit"], json!(0));
+        assert!(
+            exited_event["data"].get("signal").is_none(),
+            "exited event stays schema-shaped: {exited_event}"
+        );
+
+        let terminal = wait_shell_terminal(&env.state, &id).await;
+        assert_eq!(terminal["status"], json!("exited"));
+        assert_eq!(terminal["exit"], json!(0));
+        assert!(terminal["time"]["completed"].is_number());
+        assert_eq!(std::fs::read(&file).expect("read capture file"), "aé€😀z".as_bytes());
+
+        let (status, body) = output_shell(&env.state, &id, &[]).await;
+        assert_eq!(status, StatusCode::OK, "default output: {body}");
+        assert_eq!(
+            body["data"],
+            json!({"output": "aé€😀z", "cursor": 11, "size": 11, "truncated": false})
+        );
+
+        let (_, body) = output_shell(&env.state, &id, &[("cursor", "1"), ("limit", "1")]).await;
+        assert_eq!(body["data"], json!({"output": "é", "cursor": 3, "size": 11, "truncated": false}));
+        let (_, body) = output_shell(&env.state, &id, &[("cursor", "6"), ("limit", "1")]).await;
+        assert_eq!(body["data"], json!({"output": "😀", "cursor": 10, "size": 11, "truncated": false}));
+        let (_, body) = output_shell(&env.state, &id, &[("cursor", "4"), ("limit", "0")]).await;
+        assert_eq!(body["data"], json!({"output": "", "cursor": 4, "size": 11, "truncated": false}));
+        let (_, body) = output_shell(&env.state, &id, &[("cursor", "999")]).await;
+        assert_eq!(body["data"], json!({"output": "", "cursor": 11, "size": 11, "truncated": false}));
+        let (_, body) = output_shell(&env.state, &id, &[("cursor", "999"), ("limit", "0")]).await;
+        assert_eq!(body["data"], json!({"output": "", "cursor": 11, "size": 11, "truncated": false}));
+
+        let (status, _) = delete_shell(&env.state, &id).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let deleted_event = next_shell_event(&mut rx, "shell.deleted").await;
+        assert_eq!(deleted_event["data"]["id"], json!(id));
+        assert!(!std::path::Path::new(&file).exists(), "delete removes capture file");
+
+        let (status, missing) = get_shell(&env.state, &id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["_tag"], json!("ShellNotFoundError"));
+        assert_eq!(missing["id"], json!(id));
+        assert_eq!(missing["message"], json!(format!("Shell command not found: {id}")));
+        let (status, missing_output) = output_shell(&env.state, &id, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing_output["_tag"], json!("ShellNotFoundError"));
+
+        let log = env.state.engine.session_log(&session_id, 100);
+        let recorded: Vec<(&str, &Value)> = log
+            .iter()
+            .filter_map(|event| {
+                let ty = event["type"].as_str()?;
+                ty.starts_with("shell.").then_some((ty, &event["data"]))
+            })
+            .collect();
+        assert_eq!(
+            recorded.iter().map(|(ty, _)| *ty).collect::<Vec<_>>(),
+            vec!["shell.created", "shell.exited", "shell.deleted"]
+        );
+        assert_eq!(recorded[0].1["info"]["id"], json!(id));
+        assert_eq!(recorded[1].1["id"], json!(id));
+        assert_eq!(recorded[2].1["id"], json!(id));
+    }
+
+    #[tokio::test]
+    async fn shell_local_capture_preserves_interleaving_and_large_output() {
+        let _lock = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_shell_store();
+        let env = shell_test_env();
+        let command = "printf 'first-out\\n'; printf 'first-err\\n' >&2; \
+                       printf '%*s' 120000 '' | tr ' ' x; printf '\\nsecond-out\\n'";
+        let (status, created) = create_shell(&env.state, command, None).await;
+        assert_eq!(status, StatusCode::OK, "shell create: {created}");
+        let id = created["data"]["id"].as_str().expect("shell id").to_owned();
+        let terminal = wait_shell_terminal(&env.state, &id).await;
+        assert_eq!(terminal["status"], json!("exited"));
+        assert_eq!(terminal["exit"], json!(0));
+        let file = terminal["file"].as_str().expect("capture file").to_owned();
+        let bytes = std::fs::read(&file).expect("read capture file");
+        let text = String::from_utf8(bytes.clone()).expect("utf-8 capture");
+        assert!(
+            text.starts_with("first-out\nfirst-err\n"),
+            "stdout/stderr interleaving preserved: {:?}",
+            &text[..text.len().min(40)]
+        );
+        assert!(text.ends_with("\nsecond-out\n"));
+        assert_eq!(text.matches('x').count(), 120000);
+        assert!(
+            bytes.len() > 100 * 1024,
+            "capture exceeds old 100 KiB per-stream cap: {}",
+            bytes.len()
+        );
+
+        let (status, body) = output_shell(&env.state, &id, &[("limit", "200000")]).await;
+        assert_eq!(status, StatusCode::OK, "large output: {body}");
+        assert_eq!(body["data"]["output"].as_str(), Some(text.as_str()));
+        assert_eq!(body["data"]["cursor"].as_u64(), Some(bytes.len() as u64));
+        assert_eq!(body["data"]["size"].as_u64(), Some(bytes.len() as u64));
+        assert_eq!(body["data"]["truncated"], json!(false));
+
+        let (status, _) = delete_shell(&env.state, &id).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!std::path::Path::new(&file).exists(), "delete removes capture file");
+    }
+
+    #[tokio::test]
+    async fn shell_retention_evicts_oldest_exited_and_cleans_files() {
+        let _lock = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_shell_store();
+        let env = shell_test_env();
+        let (status, running) = create_shell(&env.state, "sleep 30", None).await;
+        assert_eq!(status, StatusCode::OK, "running shell: {running}");
+        let running_id = running["data"]["id"].as_str().expect("running id").to_owned();
+        let running_file = running["data"]["file"].as_str().expect("running file").to_owned();
+
+        let mut completed = Vec::new();
+        for index in 0..26 {
+            let command = format!("printf q{index}");
+            let (status, created) = create_shell(&env.state, &command, None).await;
+            assert_eq!(status, StatusCode::OK, "quick shell {index}: {created}");
+            let id = created["data"]["id"].as_str().expect("quick id").to_owned();
+            let file = created["data"]["file"].as_str().expect("quick file").to_owned();
+            let terminal = wait_shell_terminal(&env.state, &id).await;
+            assert_eq!(terminal["status"], json!("exited"), "quick shell {index}: {terminal}");
+            completed.push((id, file));
+        }
+
+        let (oldest_id, oldest_file) = &completed[0];
+        let (status, evicted) = get_shell(&env.state, oldest_id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "oldest exited evicted: {evicted}");
+        assert_eq!(evicted["_tag"], json!("ShellNotFoundError"));
+        assert!(
+            !std::path::Path::new(oldest_file).exists(),
+            "evicted capture file cleaned up: {oldest_file}"
+        );
+
+        for (id, file) in &completed[1..] {
+            let (status, body) = get_shell(&env.state, id).await;
+            assert_eq!(status, StatusCode::OK, "retained shell {id}: {body}");
+            assert_eq!(body["data"]["status"], json!("exited"));
+            assert!(std::path::Path::new(file).exists(), "retained capture file remains: {file}");
+        }
+        let (status, body) = get_shell(&env.state, &running_id).await;
+        assert_eq!(status, StatusCode::OK, "running shell not evicted: {body}");
+        assert_eq!(body["data"]["status"], json!("running"));
+        assert!(
+            std::path::Path::new(&running_file).exists(),
+            "running capture file remains: {running_file}"
+        );
+        assert_eq!(
+            lock_shell_runs()
+                .iter()
+                .filter(|entry| entry.get("status").and_then(Value::as_str) == Some("exited"))
+                .count(),
+            25,
+            "exited retention cap holds at 25"
+        );
+        let (_, list) = read_shell_response(shell_list(State(env.state.clone())).await.into_response()).await;
+        let running_ids: Vec<&str> = list["data"]
+            .as_array()
+            .expect("shell list array")
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        assert_eq!(running_ids, vec![running_id.as_str()], "list shows only active shell");
+
+        let (status, _) = delete_shell(&env.state, &running_id).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!std::path::Path::new(&running_file).exists(), "running delete removes capture file");
+    }
+
+    #[tokio::test]
+    async fn shell_output_running_utf8_partial_and_malformed_matches_upstream() {
+        let _lock = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_shell_store();
+        let env = shell_test_env();
+        std::fs::create_dir_all(&env.capture_dir).expect("create capture dir");
+        let file = env.capture_dir.join("sh_utf8partial.out");
+        std::fs::write(&file, [0xff, 0xf0, 0x9f]).expect("write partial utf-8");
+        let id = "sh_utf8partial";
+        lock_shell_runs().push(json!({
+            "id": id,
+            "status": "running",
+            "command": "partial",
+            "cwd": env.dir.display().to_string(),
+            "shell": "/bin/bash",
+            "file": file.display().to_string(),
+            "metadata": {},
+            "time": {"started": crate::types::now_ms()},
+            "_output": "",
+        }));
+
+        let (status, body) = output_shell(&env.state, id, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"], json!({"output": "�", "cursor": 1, "size": 3, "truncated": false}));
+        let (_, body) = output_shell(&env.state, id, &[("cursor", "1"), ("limit", "1")]).await;
+        assert_eq!(body["data"], json!({"output": "", "cursor": 1, "size": 3, "truncated": false}));
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .and_then(|mut f| {
+                use std::io::Write as _;
+                f.write_all(&[0x98, 0x80, 0xe0, 0x80, 0xe2])
+            })
+            .expect("append partial utf-8");
+        let (_, body) = output_shell(&env.state, id, &[("cursor", "1")]).await;
+        assert_eq!(body["data"], json!({"output": "😀��", "cursor": 7, "size": 8, "truncated": false}));
+
+        if let Some(entry) = lock_shell_runs().iter_mut().find(|entry| entry["id"].as_str() == Some(id)) {
+            entry["status"] = json!("exited");
+        }
+        let (_, body) = output_shell(&env.state, id, &[("cursor", "7")]).await;
+        assert_eq!(body["data"], json!({"output": "�", "cursor": 8, "size": 8, "truncated": false}));
+    }
+
+    #[test]
+    fn shell_startup_cleanup_removes_expired_capture_files() {
+        let _lock = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("opencode-shell-cleanup-{}-{}", std::process::id(), crate::types::now_ms()));
+        let first = root.join("proj_first");
+        let second = root.join("proj_second");
+        std::fs::create_dir_all(&first).expect("create first project dir");
+        std::fs::create_dir_all(&second).expect("create second project dir");
+        let old = first.join("sh_old0000000000000000000.out");
+        let recent = second.join("sh_recent0000000000000000.out");
+        let unrelated = first.join("notes.out");
+        std::fs::write(&old, b"old").expect("write old capture");
+        std::fs::write(&recent, b"recent").expect("write recent capture");
+        std::fs::write(&unrelated, b"unrelated").expect("write unrelated file");
+        let expired = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(8 * 24 * 60 * 60))
+            .expect("expired timestamp");
+        let times = std::fs::FileTimes::new().set_modified(expired);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .and_then(|f| f.set_times(times))
+            .expect("age old capture");
+        let times = std::fs::FileTimes::new().set_modified(expired);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&unrelated)
+            .and_then(|f| f.set_times(times))
+            .expect("age unrelated file");
+
+        shell_cleanup_expired_in(&root);
+        assert!(!old.exists(), "expired capture removed");
+        assert!(recent.exists(), "recent capture kept");
+        assert!(unrelated.exists(), "non-capture file kept");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
