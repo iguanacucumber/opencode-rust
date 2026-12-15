@@ -821,6 +821,20 @@ pub fn feature_flags(directory: &str) -> Value {
     feature_flags_in(directory, &resolved_global_config_dir(), &flag_channel(), overrides.as_deref())
 }
 
+/// Resolve one internal registry flag for `directory` using the same
+/// precedence as [`feature_flags`] (`OPENCODE_FLAGS`, config documents,
+/// build-channel default). Used by non-UI consumers such as `mcp_skills`
+/// and `mcp_apps`.
+pub fn feature_flag_enabled(directory: &str, key: &str) -> bool {
+    if !FLAG_REGISTRY_KEYS.contains(&key) {
+        return false;
+    }
+    let entries = config_documents_in(directory, &resolved_global_config_dir());
+    let overrides = std::env::var("OPENCODE_FLAGS").ok();
+    let resolved = resolve_feature_flags(&entries, &flag_channel(), overrides.as_deref());
+    resolved.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
 /// Resolved flags for `directory` as the ordered [`FeatureFlagData`] wire
 /// form (same resolution as [`feature_flags`]).
 pub fn feature_flag_data(directory: &str) -> FeatureFlagData {

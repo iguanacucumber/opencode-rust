@@ -52,9 +52,24 @@ use std::{
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Bounded stderr tail retained for exit diagnostics.
 const STDERR_TAIL_BYTES: usize = 1000;
-/// Pagination caps for `tools/list`.
+/// Pagination caps for catalog list methods.
 const MAX_TOOL_PAGES: usize = 100;
 const MAX_TOOLS: usize = 4096;
+const MAX_RESOURCE_PAGES: usize = 100;
+const MAX_RESOURCE_TEMPLATE_PAGES: usize = 100;
+const MAX_PROMPT_PAGES: usize = 100;
+const MAX_RESOURCES: usize = 4096;
+const MAX_RESOURCE_TEMPLATES: usize = 2048;
+const MAX_PROMPTS: usize = 2048;
+/// Bounded content limits for `resources/read` and `prompts/get`.
+pub const MAX_RESOURCE_URI_BYTES: usize = 8192;
+pub const MAX_RESOURCE_CONTENT_BYTES: usize = 1024 * 1024;
+const MAX_RESOURCE_CONTENT_PARTS: usize = 64;
+const MAX_PROMPT_MESSAGES: usize = 256;
+pub const MAX_PROMPT_CONTENT_BYTES: usize = 1024 * 1024;
+const MAX_PROMPT_ARGUMENTS: usize = 64;
+const MAX_PROMPT_ARGUMENT_BYTES: usize = 16 * 1024;
+const MAX_RESOURCE_UPDATES: usize = 64;
 /// Default phase timeouts (milliseconds), mirroring upstream defaults
 /// (execution default kept to the documented 60 s sane default here).
 const DEFAULT_STARTUP_MS: u64 = 30_000;
@@ -149,10 +164,102 @@ impl Phase {
     }
 }
 
+/// Negotiated server capabilities from the MCP `initialize` result.
+/// Feature groups are enabled strictly from what the server advertised;
+/// legacy initialize results without a `capabilities` object keep tools
+/// enabled for backwards compatibility.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerCapabilities {
+    pub tools: bool,
+    pub tools_list_changed: bool,
+    pub resources: bool,
+    pub resources_subscribe: bool,
+    pub resources_list_changed: bool,
+    pub prompts: bool,
+    pub prompts_list_changed: bool,
+    pub logging: bool,
+    pub completions: bool,
+    pub apps: bool,
+}
+
+impl ServerCapabilities {
+    /// Stable diagnostic projection for status/capability surfaces.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "tools": self.tools,
+            "toolsListChanged": self.tools_list_changed,
+            "resources": self.resources,
+            "resourcesSubscribe": self.resources_subscribe,
+            "resourcesListChanged": self.resources_list_changed,
+            "prompts": self.prompts,
+            "promptsListChanged": self.prompts_list_changed,
+            "logging": self.logging,
+            "completions": self.completions,
+            "apps": self.apps,
+        })
+    }
+}
+
+fn capability_present(value: Option<&Value>) -> bool {
+    value.is_some_and(|value| !value.is_null() && value.as_bool() != Some(false))
+}
+
+fn capability_flag(caps: &serde_json::Map<String, Value>, group: &str, flag: &str) -> bool {
+    caps.get(group)
+        .and_then(Value::as_object)
+        .and_then(|object| object.get(flag))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn parse_server_capabilities(init: &Value) -> Result<ServerCapabilities, String> {
+    let Some(caps_value) = init.get("capabilities") else {
+        // Older servers sometimes omit capabilities; keep tools enabled as
+        // the pre-capability runtime did, but do not assume resources/prompts.
+        return Ok(ServerCapabilities {
+            tools: true,
+            ..ServerCapabilities::default()
+        });
+    };
+    let Some(caps) = caps_value.as_object() else {
+        return Err("capabilities was not an object".to_string());
+    };
+    let apps = caps.get("experimental").and_then(Value::as_object).is_some_and(|object| {
+        object.keys().any(|key| {
+            let lower = key.to_ascii_lowercase();
+            lower.contains("ui") || lower.contains("app")
+        })
+    }) || caps
+        .get("extensions")
+        .and_then(Value::as_object)
+        .is_some_and(|object| object.keys().any(|key| key.to_ascii_lowercase().contains("ui")))
+        || capability_present(caps.get("apps"));
+    Ok(ServerCapabilities {
+        tools: capability_present(caps.get("tools")),
+        tools_list_changed: capability_flag(caps, "tools", "listChanged"),
+        resources: capability_present(caps.get("resources")),
+        resources_subscribe: capability_flag(caps, "resources", "subscribe"),
+        resources_list_changed: capability_flag(caps, "resources", "listChanged"),
+        prompts: capability_present(caps.get("prompts")),
+        prompts_list_changed: capability_flag(caps, "prompts", "listChanged"),
+        logging: capability_present(caps.get("logging")),
+        completions: capability_present(caps.get("completions")),
+        apps,
+    })
+}
+
 struct Inner {
     phase: Phase,
+    capabilities: ServerCapabilities,
     tools: Vec<Value>,
     tools_dirty: bool,
+    resources: Vec<Value>,
+    resource_templates: Vec<Value>,
+    resources_dirty: bool,
+    prompts: Vec<Value>,
+    prompts_dirty: bool,
+    resource_updates: Vec<Value>,
     pending: HashMap<u64, mpsc::SyncSender<Result<Value, String>>>,
 }
 
@@ -550,6 +657,10 @@ fn file_uri(directory: &str) -> String {
     uri
 }
 
+fn is_method_not_found_error(error: &str) -> bool {
+    error.contains("-32601") || error.to_ascii_lowercase().contains("method not found")
+}
+
 fn format_rpc_error(error: &Value) -> String {
     let code = error.get("code").and_then(Value::as_i64);
     let message = error.get("message").and_then(Value::as_str);
@@ -639,8 +750,15 @@ impl ServerHandle {
             config,
             inner: Mutex::new(Inner {
                 phase: Phase::Starting,
+                capabilities: ServerCapabilities::default(),
                 tools: Vec::new(),
                 tools_dirty: false,
+                resources: Vec::new(),
+                resource_templates: Vec::new(),
+                resources_dirty: false,
+                prompts: Vec::new(),
+                prompts_dirty: false,
+                resource_updates: Vec::new(),
                 pending: HashMap::new(),
             }),
             cv: Condvar::new(),
@@ -856,6 +974,9 @@ impl ServerHandle {
                                 session_id: None,
                                 clear_session: false,
                                 tools_changed: false,
+                                resources_changed: false,
+                                prompts_changed: false,
+                                resource_updates: Vec::new(),
                             };
                         }
                     };
@@ -887,6 +1008,9 @@ impl ServerHandle {
                             session_id: None,
                             clear_session: false,
                             tools_changed: false,
+                            resources_changed: false,
+                            prompts_changed: false,
+                            resource_updates: Vec::new(),
                         },
                     }
                 }),
@@ -901,6 +1025,9 @@ impl ServerHandle {
                     session_id: None,
                     clear_session: false,
                     tools_changed: false,
+                    resources_changed: false,
+                    prompts_changed: false,
+                    resource_updates: Vec::new(),
                 },
             };
             let _ = tx.send(outcome);
@@ -957,6 +1084,15 @@ impl ServerHandle {
         if outcome.tools_changed {
             self.mark_tools_dirty();
         }
+        if outcome.resources_changed {
+            self.mark_resources_dirty();
+        }
+        if outcome.prompts_changed {
+            self.mark_prompts_dirty();
+        }
+        for update in &outcome.resource_updates {
+            self.record_resource_update(update.clone());
+        }
         match outcome.result {
             Ok(value) => {
                 let phase = self.phase();
@@ -1009,6 +1145,11 @@ impl ServerHandle {
             };
             inner.tools.clear();
             inner.tools_dirty = false;
+            inner.resources.clear();
+            inner.resource_templates.clear();
+            inner.resources_dirty = false;
+            inner.prompts.clear();
+            inner.prompts_dirty = false;
         }
         let pending = std::mem::take(&mut inner.pending);
         drop(inner);
@@ -1085,6 +1226,35 @@ impl ServerHandle {
         }
     }
 
+    fn mark_resources_dirty(&self) {
+        let mut inner = lock(&self.inner);
+        if inner.phase.is_active() {
+            inner.resources_dirty = true;
+        }
+    }
+
+    fn mark_prompts_dirty(&self) {
+        let mut inner = lock(&self.inner);
+        if inner.phase.is_active() {
+            inner.prompts_dirty = true;
+        }
+    }
+
+    fn record_resource_update(&self, params: Value) {
+        let mut inner = lock(&self.inner);
+        if !inner.phase.is_active() {
+            return;
+        }
+        if inner.resource_updates.len() >= MAX_RESOURCE_UPDATES {
+            inner.resource_updates.remove(0);
+        }
+        inner.resource_updates.push(params);
+    }
+
+    fn capabilities_snapshot(&self) -> ServerCapabilities {
+        lock(&self.inner).capabilities.clone()
+    }
+
     fn fail_startup(&self, error: String) {
         if self.is_remote() {
             let active = self.fail_common(error.clone(), true);
@@ -1110,6 +1280,10 @@ impl ServerHandle {
                 return;
             }
         };
+        if !init.is_object() {
+            self.fail_startup("initialize failed: result was not an object".to_string());
+            return;
+        }
         if let Some(remote) = &self.remote {
             if let Err(error) = validate_remote_initialize_result(&init) {
                 self.fail_startup(format!("initialize failed: {error}"));
@@ -1118,30 +1292,76 @@ impl ServerHandle {
             if let Some(version) = init.get("protocolVersion").and_then(Value::as_str) {
                 *lock(&remote.protocol_version) = Some(version.to_string());
             }
+        }
+        let capabilities = match parse_server_capabilities(&init) {
+            Ok(capabilities) => capabilities,
+            Err(error) => {
+                self.fail_startup(format!("initialize failed: {error}"));
+                return;
+            }
+        };
+        lock(&self.inner).capabilities = capabilities.clone();
+        if self.is_remote() {
             if let Err(error) = self.send_remote_rpc("notifications/initialized", None, None, self.timeouts().startup, None) {
                 self.fail_startup(format!("notifications/initialized failed: {error}"));
                 return;
             }
         } else {
-            if !init.is_object() {
-                self.fail_attempt("initialize failed: result was not an object".to_string());
-                return;
-            }
             self.notify("notifications/initialized", None);
         }
-        let tools = match self.list_all_tools() {
-            Ok(tools) => tools,
-            Err(error) => {
-                self.fail_startup(format!("tools/list failed: {error}"));
-                return;
+        let tools = if capabilities.tools {
+            match self.list_all_tools() {
+                Ok(tools) => tools,
+                Err(error) => {
+                    self.fail_startup(format!("tools/list failed: {error}"));
+                    return;
+                }
             }
+        } else {
+            Vec::new()
+        };
+        let (resources, resource_templates) = if capabilities.resources {
+            let resources = match self.list_all_resources() {
+                Ok(resources) => resources,
+                Err(error) => {
+                    self.fail_startup(format!("resources/list failed: {error}"));
+                    return;
+                }
+            };
+            let templates = match self.list_all_resource_templates() {
+                Ok(templates) => templates,
+                Err(error) if is_method_not_found_error(&error) => Vec::new(),
+                Err(error) => {
+                    self.fail_startup(format!("resources/templates/list failed: {error}"));
+                    return;
+                }
+            };
+            (resources, templates)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let prompts = if capabilities.prompts {
+            match self.list_all_prompts() {
+                Ok(prompts) => prompts,
+                Err(error) => {
+                    self.fail_startup(format!("prompts/list failed: {error}"));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
         };
         let mut inner = lock(&self.inner);
         if matches!(inner.phase, Phase::Starting) {
-            let dirty = inner.tools_dirty;
+            let (tools_dirty, resources_dirty, prompts_dirty) = (inner.tools_dirty, inner.resources_dirty, inner.prompts_dirty);
             inner.phase = Phase::Connected;
             inner.tools = tools;
-            inner.tools_dirty = dirty;
+            inner.tools_dirty = tools_dirty;
+            inner.resources = resources;
+            inner.resource_templates = resource_templates;
+            inner.resources_dirty = resources_dirty;
+            inner.prompts = prompts;
+            inner.prompts_dirty = prompts_dirty;
             drop(inner);
             self.cv.notify_all();
             tracing::debug!("{} connected", self.log_prefix());
@@ -1150,27 +1370,32 @@ impl ServerHandle {
         }
     }
 
-    fn list_all_tools(&self) -> Result<Vec<Value>, String> {
-        let mut tools = Vec::new();
+    fn list_paginated(
+        &self,
+        method: &str,
+        field: &str,
+        max_pages: usize,
+        max_items: usize,
+        item_label: &str,
+        validate: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();
-        for page_index in 0..MAX_TOOL_PAGES {
+        for page_index in 0..max_pages {
             let params = match &cursor {
                 Some(cursor) => json!({"cursor": cursor}),
                 None => json!({}),
             };
-            let result = self.request("tools/list", &params, self.timeouts().catalog)?;
-            let Some(page) = result.get("tools").and_then(Value::as_array) else {
-                return Err("tools/list result missing tools array".to_string());
+            let result = self.request(method, &params, self.timeouts().catalog)?;
+            let Some(page) = result.get(field).and_then(Value::as_array) else {
+                return Err(format!("{method} result missing {field} array"));
             };
-            for tool in page {
-                let valid = tool.is_object()
-                    && tool.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty())
-                    && tool.get("inputSchema").is_some_and(Value::is_object);
-                if valid {
-                    tools.push(tool.clone());
-                    if tools.len() > MAX_TOOLS {
-                        return Err(format!("tools/list exceeded {MAX_TOOLS} tools"));
+            for item in page {
+                if validate(item) {
+                    out.push(item.clone());
+                    if out.len() > max_items {
+                        return Err(format!("{method} exceeded {max_items} {item_label}"));
                     }
                 }
             }
@@ -1180,44 +1405,150 @@ impl ServerHandle {
                 .filter(|cursor| !cursor.is_empty())
                 .map(str::to_string);
             match next {
-                None => return Ok(tools),
+                None => return Ok(out),
                 Some(next) => {
                     if !seen_cursors.insert(next.clone()) {
-                        return Err(format!("tools/list repeated cursor on page {}", page_index + 2));
+                        return Err(format!("{method} repeated cursor on page {}", page_index + 2));
                     }
                     cursor = Some(next);
                 }
             }
         }
-        Err(format!("tools/list pagination exceeded {MAX_TOOL_PAGES} pages"))
+        Err(format!("{method} pagination exceeded {max_pages} pages"))
     }
 
-    fn refresh_dirty_tools(&self) {
-        let should_refresh = {
+    fn list_all_tools(&self) -> Result<Vec<Value>, String> {
+        self.list_paginated("tools/list", "tools", MAX_TOOL_PAGES, MAX_TOOLS, "tools", |tool| {
+            tool.is_object()
+                && tool.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty())
+                && tool.get("inputSchema").is_some_and(Value::is_object)
+        })
+    }
+
+    fn list_all_resources(&self) -> Result<Vec<Value>, String> {
+        self.list_paginated(
+            "resources/list",
+            "resources",
+            MAX_RESOURCE_PAGES,
+            MAX_RESOURCES,
+            "resources",
+            |resource| {
+                resource.is_object()
+                    && resource
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .is_some_and(|uri| !uri.is_empty() && uri.len() <= MAX_RESOURCE_URI_BYTES)
+            },
+        )
+    }
+
+    fn list_all_resource_templates(&self) -> Result<Vec<Value>, String> {
+        self.list_paginated(
+            "resources/templates/list",
+            "resourceTemplates",
+            MAX_RESOURCE_TEMPLATE_PAGES,
+            MAX_RESOURCE_TEMPLATES,
+            "resource templates",
+            |template| {
+                template.is_object()
+                    && template
+                        .get("uriTemplate")
+                        .and_then(Value::as_str)
+                        .is_some_and(|template| !template.is_empty() && template.len() <= MAX_RESOURCE_URI_BYTES)
+            },
+        )
+    }
+
+    fn list_all_prompts(&self) -> Result<Vec<Value>, String> {
+        self.list_paginated("prompts/list", "prompts", MAX_PROMPT_PAGES, MAX_PROMPTS, "prompts", |prompt| {
+            prompt.is_object() && prompt.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty())
+        })
+    }
+
+    fn refresh_dirty_catalogs(&self) {
+        let (refresh_tools, refresh_resources, refresh_prompts, capabilities) = {
             let mut inner = lock(&self.inner);
-            if !matches!(inner.phase, Phase::Connected) || !inner.tools_dirty {
-                false
-            } else {
+            if !matches!(inner.phase, Phase::Connected) {
+                return;
+            }
+            let refresh_tools = inner.tools_dirty;
+            let refresh_resources = inner.resources_dirty && inner.capabilities.resources;
+            let refresh_prompts = inner.prompts_dirty && inner.capabilities.prompts;
+            if refresh_tools {
                 inner.tools_dirty = false;
-                true
             }
+            if inner.resources_dirty {
+                inner.resources_dirty = false;
+            }
+            if inner.prompts_dirty {
+                inner.prompts_dirty = false;
+            }
+            (refresh_tools, refresh_resources, refresh_prompts, inner.capabilities.clone())
         };
-        if !should_refresh {
-            return;
-        }
-        match self.list_all_tools() {
-            Ok(tools) => {
-                let mut inner = lock(&self.inner);
-                if matches!(inner.phase, Phase::Connected) {
-                    inner.tools = tools;
+        if refresh_tools {
+            match self.list_all_tools() {
+                Ok(tools) => {
+                    let mut inner = lock(&self.inner);
+                    if matches!(inner.phase, Phase::Connected) {
+                        inner.tools = tools;
+                    }
+                    drop(inner);
+                    self.cv.notify_all();
                 }
-                drop(inner);
-                self.cv.notify_all();
+                Err(error) => {
+                    let active = self.fail_common(format!("tools/list refresh failed: {error}"), self.is_remote());
+                    if active {
+                        tracing::warn!("{} tools/list refresh failed: {error}", self.log_prefix());
+                    }
+                    return;
+                }
             }
-            Err(error) => {
-                let active = self.fail_common(format!("tools/list refresh failed: {error}"), self.is_remote());
-                if active {
-                    tracing::warn!("{} tools/list refresh failed: {error}", self.log_prefix());
+        }
+        if refresh_resources && capabilities.resources {
+            let resources = match self.list_all_resources() {
+                Ok(resources) => resources,
+                Err(error) => {
+                    let active = self.fail_common(format!("resources/list refresh failed: {error}"), self.is_remote());
+                    if active {
+                        tracing::warn!("{} resources/list refresh failed: {error}", self.log_prefix());
+                    }
+                    return;
+                }
+            };
+            let templates = match self.list_all_resource_templates() {
+                Ok(templates) => templates,
+                Err(error) if is_method_not_found_error(&error) => Vec::new(),
+                Err(error) => {
+                    let active = self.fail_common(format!("resources/templates/list refresh failed: {error}"), self.is_remote());
+                    if active {
+                        tracing::warn!("{} resources/templates/list refresh failed: {error}", self.log_prefix());
+                    }
+                    return;
+                }
+            };
+            let mut inner = lock(&self.inner);
+            if matches!(inner.phase, Phase::Connected) {
+                inner.resources = resources;
+                inner.resource_templates = templates;
+            }
+            drop(inner);
+            self.cv.notify_all();
+        }
+        if refresh_prompts && capabilities.prompts {
+            match self.list_all_prompts() {
+                Ok(prompts) => {
+                    let mut inner = lock(&self.inner);
+                    if matches!(inner.phase, Phase::Connected) {
+                        inner.prompts = prompts;
+                    }
+                    drop(inner);
+                    self.cv.notify_all();
+                }
+                Err(error) => {
+                    let active = self.fail_common(format!("prompts/list refresh failed: {error}"), self.is_remote());
+                    if active {
+                        tracing::warn!("{} prompts/list refresh failed: {error}", self.log_prefix());
+                    }
                 }
             }
         }
@@ -1286,8 +1617,16 @@ impl ServerHandle {
                     }),
                 };
                 let _ = self.send_frame(&response);
-            } else if method == "notifications/tools/list_changed" {
-                self.mark_tools_dirty();
+            } else {
+                match method {
+                    "notifications/tools/list_changed" => self.mark_tools_dirty(),
+                    "notifications/resources/list_changed" => self.mark_resources_dirty(),
+                    "notifications/resources/updated" => {
+                        self.record_resource_update(object.get("params").cloned().unwrap_or_else(|| json!({})));
+                    }
+                    "notifications/prompts/list_changed" => self.mark_prompts_dirty(),
+                    _ => {}
+                }
             }
             return;
         }
@@ -1318,11 +1657,36 @@ struct RemoteFailure {
     dead: bool,
 }
 
+#[derive(Default, Debug, Clone)]
+struct RemoteNotifications {
+    tools_changed: bool,
+    resources_changed: bool,
+    prompts_changed: bool,
+    resource_updates: Vec<Value>,
+}
+
+impl RemoteNotifications {
+    fn absorb(&mut self, other: RemoteNotifications) {
+        self.tools_changed |= other.tools_changed;
+        self.resources_changed |= other.resources_changed;
+        self.prompts_changed |= other.prompts_changed;
+        for update in other.resource_updates {
+            if self.resource_updates.len() >= MAX_RESOURCE_UPDATES {
+                self.resource_updates.remove(0);
+            }
+            self.resource_updates.push(update);
+        }
+    }
+}
+
 struct RemoteExchange {
     result: Result<Value, RemoteFailure>,
     session_id: Option<String>,
     clear_session: bool,
     tools_changed: bool,
+    resources_changed: bool,
+    prompts_changed: bool,
+    resource_updates: Vec<Value>,
 }
 
 fn sanitize_error_text(text: &str) -> String {
@@ -1374,12 +1738,31 @@ fn parse_rpc_error_from_body(body: &[u8]) -> Option<Value> {
     }
 }
 
-fn inspect_rpc_message(value: &Value, expected_id: Option<u64>, tools_changed: &mut bool) -> Option<Result<Value, RemoteFailure>> {
+fn record_rpc_notification(method: &str, params: Option<&Value>, notifications: &mut RemoteNotifications) {
+    match method {
+        "notifications/tools/list_changed" => notifications.tools_changed = true,
+        "notifications/resources/list_changed" => notifications.resources_changed = true,
+        "notifications/prompts/list_changed" => notifications.prompts_changed = true,
+        "notifications/resources/updated" => {
+            if notifications.resource_updates.len() >= MAX_RESOURCE_UPDATES {
+                notifications.resource_updates.remove(0);
+            }
+            notifications.resource_updates.push(params.cloned().unwrap_or_else(|| json!({})));
+        }
+        _ => {}
+    }
+}
+
+fn inspect_rpc_message(
+    value: &Value,
+    expected_id: Option<u64>,
+    notifications: &mut RemoteNotifications,
+) -> Option<Result<Value, RemoteFailure>> {
     match value {
         Value::Array(items) => {
             let mut found = None;
             for item in items {
-                if let Some(result) = inspect_rpc_message(item, expected_id, tools_changed)
+                if let Some(result) = inspect_rpc_message(item, expected_id, notifications)
                     && found.is_none()
                 {
                     found = Some(result);
@@ -1389,8 +1772,8 @@ fn inspect_rpc_message(value: &Value, expected_id: Option<u64>, tools_changed: &
         }
         Value::Object(object) => {
             if let Some(method) = object.get("method").and_then(Value::as_str) {
-                if object.get("id").is_none_or(Value::is_null) && method == "notifications/tools/list_changed" {
-                    *tools_changed = true;
+                if object.get("id").is_none_or(Value::is_null) {
+                    record_rpc_notification(method, object.get("params"), notifications);
                 }
                 return None;
             }
@@ -1426,6 +1809,9 @@ struct SseAccumulator {
     data_lines: Vec<String>,
     data_bytes: usize,
     tools_changed: bool,
+    resources_changed: bool,
+    prompts_changed: bool,
+    resource_updates: Vec<Value>,
     response: Option<Result<Value, RemoteFailure>>,
     failure: Option<RemoteFailure>,
 }
@@ -1447,8 +1833,18 @@ impl SseAccumulator {
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             return;
         };
-        if let Some(result) = inspect_rpc_message(&value, Some(expected_id), &mut self.tools_changed) {
+        let mut notifications = RemoteNotifications::default();
+        if let Some(result) = inspect_rpc_message(&value, Some(expected_id), &mut notifications) {
             self.response = Some(result);
+        }
+        self.tools_changed |= notifications.tools_changed;
+        self.resources_changed |= notifications.resources_changed;
+        self.prompts_changed |= notifications.prompts_changed;
+        for update in notifications.resource_updates {
+            if self.resource_updates.len() >= MAX_RESOURCE_UPDATES {
+                self.resource_updates.remove(0);
+            }
+            self.resource_updates.push(update);
         }
     }
 
@@ -1643,6 +2039,9 @@ async fn remote_http_exchange(
         session_id: None,
         clear_session,
         tools_changed: false,
+        resources_changed: false,
+        prompts_changed: false,
+        resource_updates: Vec::new(),
     };
     let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in &config.headers {
@@ -1723,6 +2122,9 @@ async fn remote_http_exchange(
         session_id: session_header,
         clear_session: false,
         tools_changed: false,
+        resources_changed: false,
+        prompts_changed: false,
+        resource_updates: Vec::new(),
     };
     let status = response.status();
     if !status.is_success() {
@@ -1821,7 +2223,8 @@ async fn remote_http_exchange(
                 return outcome;
             }
         };
-        if let Some(result) = inspect_rpc_message(&value, Some(expected_id), &mut outcome.tools_changed) {
+        let mut notifications = RemoteNotifications::default();
+        if let Some(result) = inspect_rpc_message(&value, Some(expected_id), &mut notifications) {
             outcome.result = result;
         } else {
             outcome.result = Err(RemoteFailure {
@@ -1829,11 +2232,18 @@ async fn remote_http_exchange(
                 dead: true,
             });
         }
+        outcome.tools_changed = notifications.tools_changed;
+        outcome.resources_changed = notifications.resources_changed;
+        outcome.prompts_changed = notifications.prompts_changed;
+        outcome.resource_updates = notifications.resource_updates;
         return outcome;
     }
     if content_type == "text/event-stream" {
         let parsed = parse_sse_response_async(&mut response, expected_id, method).await;
         outcome.tools_changed = parsed.tools_changed;
+        outcome.resources_changed = parsed.resources_changed;
+        outcome.prompts_changed = parsed.prompts_changed;
+        outcome.resource_updates = parsed.resource_updates;
         if let Some(failure) = parsed.failure {
             outcome.result = Err(failure);
         } else if let Some(result) = parsed.response {
@@ -2093,6 +2503,11 @@ fn stop_handle(handle: Arc<ServerHandle>) {
         inner.phase = Phase::Disconnected;
         inner.tools.clear();
         inner.tools_dirty = false;
+        inner.resources.clear();
+        inner.resource_templates.clear();
+        inner.resources_dirty = false;
+        inner.prompts.clear();
+        inner.prompts_dirty = false;
         drop(inner);
         for (_, tx) in pending {
             let _ = tx.send(Err(format!("MCP server '{}' stopped", handle.name)));
@@ -2228,10 +2643,10 @@ pub fn local_mcp_tools(dir: &str) -> Vec<(String, Vec<Value>)> {
     handles.sort_by(|a, b| a.name.cmp(&b.name));
     let mut out = Vec::new();
     for handle in handles {
-        handle.refresh_dirty_tools();
+        handle.refresh_dirty_catalogs();
         let tools = {
             let inner = lock(&handle.inner);
-            if matches!(inner.phase, Phase::Connected) {
+            if matches!(inner.phase, Phase::Connected) && inner.capabilities.tools {
                 inner.tools.clone()
             } else {
                 Vec::new()
@@ -2242,6 +2657,684 @@ pub fn local_mcp_tools(dir: &str) -> Vec<(String, Vec<Value>)> {
         }
     }
     out
+}
+
+fn sorted_handles_for_dir(dir: &str) -> Vec<Arc<ServerHandle>> {
+    let mut handles: Vec<Arc<ServerHandle>> = {
+        let registry = lock(&*REGISTRY);
+        registry
+            .iter()
+            .filter(|((d, _), _)| d == dir)
+            .map(|(_, handle)| Arc::clone(handle))
+            .collect()
+    };
+    handles.sort_by(|a, b| a.name.cmp(&b.name));
+    handles
+}
+
+fn resource_catalog_entry(server: &str, resource: &Value) -> Option<Value> {
+    let uri = resource.get("uri").and_then(Value::as_str).filter(|uri| !uri.is_empty())?;
+    let name = resource
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(uri);
+    let mut out = serde_json::Map::new();
+    out.insert("server".to_string(), json!(server));
+    out.insert("name".to_string(), json!(name));
+    out.insert("uri".to_string(), json!(uri));
+    if let Some(description) = resource.get("description").and_then(Value::as_str) {
+        out.insert("description".to_string(), json!(description));
+    }
+    if let Some(mime_type) = resource.get("mimeType").and_then(Value::as_str) {
+        out.insert("mimeType".to_string(), json!(mime_type));
+    }
+    Some(Value::Object(out))
+}
+
+fn resource_template_catalog_entry(server: &str, template: &Value) -> Option<Value> {
+    let uri_template = template
+        .get("uriTemplate")
+        .and_then(Value::as_str)
+        .filter(|template| !template.is_empty())?;
+    let name = template
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(uri_template);
+    let mut out = serde_json::Map::new();
+    out.insert("server".to_string(), json!(server));
+    out.insert("name".to_string(), json!(name));
+    out.insert("uriTemplate".to_string(), json!(uri_template));
+    if let Some(description) = template.get("description").and_then(Value::as_str) {
+        out.insert("description".to_string(), json!(description));
+    }
+    if let Some(mime_type) = template.get("mimeType").and_then(Value::as_str) {
+        out.insert("mimeType".to_string(), json!(mime_type));
+    }
+    Some(Value::Object(out))
+}
+
+fn resource_catalog_for_filter(dir: &str, server_filter: Option<&str>) -> Value {
+    let mut resources = Vec::new();
+    let mut templates = Vec::new();
+    for handle in sorted_handles_for_dir(dir) {
+        if server_filter.is_some_and(|server| server != handle.name) {
+            continue;
+        }
+        handle.refresh_dirty_catalogs();
+        let inner = lock(&handle.inner);
+        if !matches!(inner.phase, Phase::Connected) || !inner.capabilities.resources {
+            continue;
+        }
+        for resource in &inner.resources {
+            if let Some(entry) = resource_catalog_entry(&handle.name, resource) {
+                resources.push(entry);
+            }
+        }
+        for template in &inner.resource_templates {
+            if let Some(entry) = resource_template_catalog_entry(&handle.name, template) {
+                templates.push(entry);
+            }
+        }
+    }
+    json!({"resources": resources, "templates": templates})
+}
+
+/// Spec-shaped `Mcp.ResourceCatalog` (`{resources, templates}`) across all
+/// connected local/remote servers for `dir`; lazy-refreshes dirty catalogs.
+pub fn local_mcp_resource_catalog(dir: &str) -> Value {
+    resource_catalog_for_filter(dir, None)
+}
+
+/// Filtered resource catalog for one server (or all when `server` is None).
+pub fn local_mcp_resource_catalog_for(dir: &str, server: Option<&str>) -> Value {
+    resource_catalog_for_filter(dir, server)
+}
+
+fn prompt_catalog_for_filter(dir: &str, server_filter: Option<&str>) -> Value {
+    let mut prompts = Vec::new();
+    for handle in sorted_handles_for_dir(dir) {
+        if server_filter.is_some_and(|server| server != handle.name) {
+            continue;
+        }
+        handle.refresh_dirty_catalogs();
+        let inner = lock(&handle.inner);
+        if !matches!(inner.phase, Phase::Connected) || !inner.capabilities.prompts {
+            continue;
+        }
+        for prompt in &inner.prompts {
+            let Some(name) = prompt.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let mut entry = serde_json::Map::new();
+            entry.insert("server".to_string(), json!(handle.name));
+            entry.insert("name".to_string(), json!(name));
+            if let Some(title) = prompt.get("title").and_then(Value::as_str) {
+                entry.insert("title".to_string(), json!(title));
+            }
+            if let Some(description) = prompt.get("description").and_then(Value::as_str) {
+                entry.insert("description".to_string(), json!(description));
+            }
+            if let Some(arguments) = prompt.get("arguments").filter(|arguments| arguments.is_array()) {
+                entry.insert("arguments".to_string(), arguments.clone());
+            }
+            prompts.push(Value::Object(entry));
+        }
+    }
+    json!({"prompts": prompts})
+}
+
+/// Diagnostic prompt catalog across connected servers (`{prompts:[...]}`).
+pub fn local_mcp_prompt_catalog(dir: &str) -> Value {
+    prompt_catalog_for_filter(dir, None)
+}
+
+/// Prompt catalog filtered to one server when supplied.
+pub fn local_mcp_prompt_catalog_for(dir: &str, server: Option<&str>) -> Value {
+    prompt_catalog_for_filter(dir, server)
+}
+
+/// Cached tools for one connected server; `None` when not connected.
+pub fn local_mcp_server_tools(dir: &str, server: &str) -> Option<Vec<Value>> {
+    let handle = {
+        let registry = lock(&*REGISTRY);
+        registry.get(&(dir.to_string(), server.to_string())).cloned()?
+    };
+    handle.detect_exit();
+    handle.refresh_dirty_catalogs();
+    let inner = lock(&handle.inner);
+    if matches!(inner.phase, Phase::Connected) && inner.capabilities.tools {
+        Some(inner.tools.clone())
+    } else if matches!(inner.phase, Phase::Connected) {
+        Some(Vec::new())
+    } else {
+        None
+    }
+}
+
+/// Server capabilities for all connected servers of `dir`, sorted by name.
+pub fn local_mcp_capabilities(dir: &str) -> Vec<(String, ServerCapabilities)> {
+    let mut out = Vec::new();
+    for handle in sorted_handles_for_dir(dir) {
+        handle.refresh_dirty_catalogs();
+        let inner = lock(&handle.inner);
+        if matches!(inner.phase, Phase::Connected) {
+            out.push((handle.name.clone(), inner.capabilities.clone()));
+        }
+    }
+    out
+}
+
+/// Recorded capabilities for one server (starts/waits for configured servers).
+pub fn server_capabilities_blocking(dir: &str, server: &str) -> Result<ServerCapabilities, String> {
+    let handle = handle_for_call(dir, server)?;
+    let deadline = Instant::now() + handle.timeouts().startup + handle.timeouts().catalog + Duration::from_millis(100);
+    handle.wait_until_ready(deadline)?;
+    Ok(handle.capabilities_snapshot())
+}
+
+/// Recent `notifications/resources/updated` params for one server.
+pub fn mcp_resource_updates(dir: &str, server: &str) -> Vec<Value> {
+    let handle = {
+        let registry = lock(&*REGISTRY);
+        registry.get(&(dir.to_string(), server.to_string())).cloned()
+    };
+    handle
+        .map(|handle| lock(&handle.inner).resource_updates.clone())
+        .unwrap_or_default()
+}
+
+fn validate_base64_payload(blob: &str, label: &str, max_bytes: usize) -> Result<(), String> {
+    // Compact base64 check: only standard base64url/base64 alphabet plus
+    // optional padding whitespace; reject oversized payloads before decode.
+    let trimmed = blob.trim();
+    if trimmed.len() > max_bytes.saturating_mul(4).div_ceil(3).saturating_add(4) {
+        return Err(format!("{label} exceeds {max_bytes} bytes"));
+    }
+    if trimmed.len() % 4 == 1 {
+        return Err(format!("{label} is not valid base64"));
+    }
+    let mut seen_pad = false;
+    for ch in trimmed.chars() {
+        match ch {
+            '=' => seen_pad = true,
+            c if c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_') => {
+                if seen_pad {
+                    return Err(format!("{label} is not valid base64"));
+                }
+            }
+            c if c.is_ascii_whitespace() => {}
+            _ => return Err(format!("{label} is not valid base64")),
+        }
+    }
+    Ok(())
+}
+
+fn normalize_resource_content(server: &str, requested_uri: &str, result: &Value) -> Result<Value, String> {
+    let Some(raw_contents) = result.get("contents").and_then(Value::as_array) else {
+        return Err("resources/read result missing contents array".to_string());
+    };
+    if raw_contents.len() > MAX_RESOURCE_CONTENT_PARTS {
+        return Err(format!(
+            "resources/read returned more than {MAX_RESOURCE_CONTENT_PARTS} content parts"
+        ));
+    }
+    let mut contents = Vec::with_capacity(raw_contents.len());
+    let mut total_bytes = 0usize;
+    for raw in raw_contents {
+        let Some(object) = raw.as_object() else {
+            return Err("resources/read content part was not an object".to_string());
+        };
+        let uri = object
+            .get("uri")
+            .and_then(Value::as_str)
+            .filter(|uri| !uri.is_empty())
+            .unwrap_or(requested_uri);
+        if uri.len() > MAX_RESOURCE_URI_BYTES {
+            return Err(format!("resource content URI exceeds {MAX_RESOURCE_URI_BYTES} bytes"));
+        }
+        let mut part = serde_json::Map::new();
+        part.insert("uri".to_string(), json!(uri));
+        if let Some(mime_type) = object.get("mimeType").and_then(Value::as_str) {
+            part.insert("mimeType".to_string(), json!(mime_type));
+        }
+        if let Some(meta) = object.get("_meta").filter(|meta| meta.is_object()) {
+            part.insert("_meta".to_string(), meta.clone());
+        }
+        if let Some(text) = object.get("text").and_then(Value::as_str) {
+            let size = text.len();
+            total_bytes = total_bytes.saturating_add(size);
+            if size > MAX_RESOURCE_CONTENT_BYTES || total_bytes > MAX_RESOURCE_CONTENT_BYTES {
+                return Err(format!("resource content exceeds {MAX_RESOURCE_CONTENT_BYTES} bytes"));
+            }
+            part.insert("type".to_string(), json!("text"));
+            part.insert("text".to_string(), json!(text));
+        } else if let Some(blob) = object.get("blob").and_then(Value::as_str) {
+            validate_base64_payload(blob, "resource blob content", MAX_RESOURCE_CONTENT_BYTES)?;
+            let size = blob.trim().len();
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > MAX_RESOURCE_CONTENT_BYTES.saturating_mul(2) {
+                return Err(format!("resource content exceeds {MAX_RESOURCE_CONTENT_BYTES} bytes"));
+            }
+            part.insert("type".to_string(), json!("blob"));
+            part.insert("blob".to_string(), json!(blob));
+        } else {
+            return Err("resources/read content part missing text or blob".to_string());
+        }
+        contents.push(Value::Object(part));
+    }
+    Ok(json!({"server": server, "uri": requested_uri, "contents": contents}))
+}
+
+/// Flatten normalized `Mcp.ResourceContent` into model-readable text.
+pub fn resource_content_text(content: &Value) -> String {
+    let mut texts = Vec::new();
+    if let Some(parts) = content.get("contents").and_then(Value::as_array) {
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        texts.push(text.to_string());
+                    }
+                }
+                Some("blob") => {
+                    if let Some(blob) = part.get("blob").and_then(Value::as_str) {
+                        let mime = part.get("mimeType").and_then(Value::as_str).unwrap_or("application/octet-stream");
+                        texts.push(format!("data:{mime};base64,{blob}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    texts.join("\n")
+}
+
+/// Blocking `resources/read` for one server. Bounded by URI/text/blob limits
+/// and the configured execution timeout.
+pub fn read_resource_blocking(directory: &str, server: &str, uri: &str) -> Result<Value, String> {
+    if directory.is_empty() || server.is_empty() {
+        return Err("MCP resource read requires a directory and server".to_string());
+    }
+    if uri.trim().is_empty() {
+        return Err("MCP resource URI must not be empty".to_string());
+    }
+    if uri.len() > MAX_RESOURCE_URI_BYTES {
+        return Err(format!("MCP resource URI exceeds {MAX_RESOURCE_URI_BYTES} bytes"));
+    }
+    let handle = handle_for_call(directory, server)?;
+    let wait_deadline = Instant::now() + handle.timeouts().startup + handle.timeouts().catalog + Duration::from_millis(100);
+    handle.wait_until_ready(wait_deadline)?;
+    if !handle.capabilities_snapshot().resources {
+        return Err(format!("MCP server '{server}' does not support resources"));
+    }
+    let result = handle.request("resources/read", &json!({"uri": uri}), handle.timeouts().execution)?;
+    normalize_resource_content(server, uri, &result)
+}
+
+/// Async-friendly `resources/read` wrapper offloading to `spawn_blocking`.
+pub async fn read_resource(directory: &str, server: &str, uri: &str) -> Result<Value, String> {
+    let directory = directory.to_string();
+    let server = server.to_string();
+    let uri = uri.to_string();
+    tokio::task::spawn_blocking(move || read_resource_blocking(&directory, &server, &uri))
+        .await
+        .map_err(|error| format!("MCP resource read task failed: {error}"))?
+}
+
+fn normalize_prompt_result(result: &Value) -> Result<Value, String> {
+    let Some(object) = result.as_object() else {
+        return Err("prompts/get result was not an object".to_string());
+    };
+    let Some(raw_messages) = object.get("messages").and_then(Value::as_array) else {
+        return Err("prompts/get result missing messages array".to_string());
+    };
+    if raw_messages.len() > MAX_PROMPT_MESSAGES {
+        return Err(format!("prompts/get returned more than {MAX_PROMPT_MESSAGES} messages"));
+    }
+    let mut messages = Vec::with_capacity(raw_messages.len());
+    let mut total_bytes = 0usize;
+    for raw in raw_messages {
+        let Some(message) = raw.as_object() else {
+            return Err("prompts/get message was not an object".to_string());
+        };
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .filter(|role| matches!(*role, "user" | "assistant"))
+            .ok_or_else(|| "prompts/get message role must be user or assistant".to_string())?;
+        let Some(content) = message.get("content").and_then(Value::as_object) else {
+            return Err("prompts/get message content was not an object".to_string());
+        };
+        let content_type = content.get("type").and_then(Value::as_str).unwrap_or("");
+        let mut normalized_content = serde_json::Map::new();
+        normalized_content.insert("type".to_string(), json!(content_type));
+        match content_type {
+            "text" => {
+                let text = content
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "prompt text content missing text".to_string())?;
+                if text.len() > MAX_PROMPT_CONTENT_BYTES {
+                    return Err(format!("prompt content exceeds {MAX_PROMPT_CONTENT_BYTES} bytes"));
+                }
+                total_bytes = total_bytes.saturating_add(text.len());
+                if total_bytes > MAX_PROMPT_CONTENT_BYTES.saturating_mul(2) {
+                    return Err(format!("prompt content exceeds {MAX_PROMPT_CONTENT_BYTES} bytes"));
+                }
+                normalized_content.insert("text".to_string(), json!(text));
+            }
+            "image" | "audio" => {
+                let data = content
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "prompt media content missing data".to_string())?;
+                validate_base64_payload(data, "prompt media content", MAX_PROMPT_CONTENT_BYTES)?;
+                let mime = content
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .filter(|mime| !mime.is_empty())
+                    .ok_or_else(|| "prompt media content missing mimeType".to_string())?;
+                total_bytes = total_bytes.saturating_add(data.len());
+                if total_bytes > MAX_PROMPT_CONTENT_BYTES.saturating_mul(2) {
+                    return Err(format!("prompt content exceeds {MAX_PROMPT_CONTENT_BYTES} bytes"));
+                }
+                normalized_content.insert("data".to_string(), json!(data));
+                normalized_content.insert("mimeType".to_string(), json!(mime));
+            }
+            "resource" => {
+                let Some(resource) = content.get("resource").and_then(Value::as_object) else {
+                    return Err("prompt resource content missing resource object".to_string());
+                };
+                let uri = resource
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .filter(|uri| !uri.is_empty())
+                    .ok_or_else(|| "prompt resource content missing uri".to_string())?;
+                if uri.len() > MAX_RESOURCE_URI_BYTES {
+                    return Err(format!("prompt resource URI exceeds {MAX_RESOURCE_URI_BYTES} bytes"));
+                }
+                let mut normalized_resource = serde_json::Map::new();
+                normalized_resource.insert("uri".to_string(), json!(uri));
+                if let Some(mime) = resource.get("mimeType").and_then(Value::as_str) {
+                    normalized_resource.insert("mimeType".to_string(), json!(mime));
+                }
+                if let Some(text) = resource.get("text").and_then(Value::as_str) {
+                    if text.len() > MAX_PROMPT_CONTENT_BYTES {
+                        return Err(format!("prompt content exceeds {MAX_PROMPT_CONTENT_BYTES} bytes"));
+                    }
+                    total_bytes = total_bytes.saturating_add(text.len());
+                    if total_bytes > MAX_PROMPT_CONTENT_BYTES.saturating_mul(2) {
+                        return Err(format!("prompt content exceeds {MAX_PROMPT_CONTENT_BYTES} bytes"));
+                    }
+                    normalized_resource.insert("text".to_string(), json!(text));
+                } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
+                    validate_base64_payload(blob, "prompt resource blob", MAX_PROMPT_CONTENT_BYTES)?;
+                    normalized_resource.insert("blob".to_string(), json!(blob));
+                } else {
+                    return Err("prompt resource content missing text or blob".to_string());
+                }
+                normalized_content.insert("resource".to_string(), Value::Object(normalized_resource));
+            }
+            "resource_link" => {
+                let uri = content
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .filter(|uri| !uri.is_empty())
+                    .ok_or_else(|| "prompt resource_link missing uri".to_string())?;
+                if uri.len() > MAX_RESOURCE_URI_BYTES {
+                    return Err(format!("prompt resource_link URI exceeds {MAX_RESOURCE_URI_BYTES} bytes"));
+                }
+                normalized_content.insert("uri".to_string(), json!(uri));
+                for key in ["name", "description", "mimeType"] {
+                    if let Some(value) = content.get(key).and_then(Value::as_str) {
+                        normalized_content.insert(key.to_string(), json!(value));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!("unsupported prompt content type '{content_type}'"));
+            }
+        }
+        messages.push(json!({"role": role, "content": Value::Object(normalized_content)}));
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("messages".to_string(), Value::Array(messages));
+    if let Some(description) = object.get("description").and_then(Value::as_str) {
+        out.insert("description".to_string(), json!(description));
+    }
+    if let Some(meta) = object.get("_meta").filter(|meta| meta.is_object()) {
+        out.insert("_meta".to_string(), meta.clone());
+    }
+    Ok(Value::Object(out))
+}
+
+/// Flatten a normalized `prompts/get` result into model-readable text.
+pub fn prompt_result_text(result: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(messages) = result.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            let Some(content) = message.get("content") else {
+                continue;
+            };
+            let text = match content.get("type").and_then(Value::as_str) {
+                Some("text") => content.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+                Some("image") | Some("audio") => {
+                    let ty = content.get("type").and_then(Value::as_str).unwrap_or("media");
+                    let mime = content
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/octet-stream");
+                    format!("[{ty}: {mime}]")
+                }
+                Some("resource") => content
+                    .pointer("/resource/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| content.pointer("/resource/uri").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default(),
+                Some("resource_link") => content.get("uri").and_then(Value::as_str).unwrap_or("").to_string(),
+                _ => String::new(),
+            };
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+    }
+    parts.join("\n\n")
+}
+
+/// Blocking `prompts/get` for one server. Arguments must be strings; result
+/// messages/content are bounded and normalized.
+pub fn get_prompt_blocking(directory: &str, server: &str, name: &str, arguments: &Value) -> Result<Value, String> {
+    if directory.is_empty() || server.is_empty() {
+        return Err("MCP prompt get requires a directory and server".to_string());
+    }
+    if name.trim().is_empty() {
+        return Err("MCP prompt name must not be empty".to_string());
+    }
+    let mut params = json!({"name": name});
+    match arguments {
+        Value::Null => {}
+        Value::Object(arguments) => {
+            if arguments.len() > MAX_PROMPT_ARGUMENTS {
+                return Err(format!("prompt arguments exceed {MAX_PROMPT_ARGUMENTS} entries"));
+            }
+            let mut clean = serde_json::Map::new();
+            for (key, value) in arguments {
+                if key.is_empty() {
+                    return Err("prompt argument name must not be empty".to_string());
+                }
+                let Some(value) = value.as_str() else {
+                    return Err(format!("prompt argument '{key}' must be a string"));
+                };
+                if key.len() > 256 || value.len() > MAX_PROMPT_ARGUMENT_BYTES {
+                    return Err(format!("prompt argument '{key}' is too large"));
+                }
+                clean.insert(key.clone(), json!(value));
+            }
+            params["arguments"] = Value::Object(clean);
+        }
+        _ => return Err("prompt arguments must be an object of strings".to_string()),
+    }
+    let handle = handle_for_call(directory, server)?;
+    let wait_deadline = Instant::now() + handle.timeouts().startup + handle.timeouts().catalog + Duration::from_millis(100);
+    handle.wait_until_ready(wait_deadline)?;
+    if !handle.capabilities_snapshot().prompts {
+        return Err(format!("MCP server '{server}' does not support prompts"));
+    }
+    let result = handle.request("prompts/get", &params, handle.timeouts().execution)?;
+    normalize_prompt_result(&result)
+}
+
+/// Async-friendly `prompts/get` wrapper offloading to `spawn_blocking`.
+pub async fn get_prompt(directory: &str, server: &str, name: &str, arguments: Value) -> Result<Value, String> {
+    let directory = directory.to_string();
+    let server = server.to_string();
+    let name = name.to_string();
+    tokio::task::spawn_blocking(move || get_prompt_blocking(&directory, &server, &name, &arguments))
+        .await
+        .map_err(|error| format!("MCP prompt get task failed: {error}"))?
+}
+
+fn resource_subscription_request(directory: &str, server: &str, uri: &str, method: &str) -> Result<Value, String> {
+    if directory.is_empty() || server.is_empty() || uri.trim().is_empty() {
+        return Err("MCP resource subscription requires a directory, server, and URI".to_string());
+    }
+    if uri.len() > MAX_RESOURCE_URI_BYTES {
+        return Err(format!("MCP resource URI exceeds {MAX_RESOURCE_URI_BYTES} bytes"));
+    }
+    let handle = handle_for_call(directory, server)?;
+    let wait_deadline = Instant::now() + handle.timeouts().startup + handle.timeouts().catalog + Duration::from_millis(100);
+    handle.wait_until_ready(wait_deadline)?;
+    let capabilities = handle.capabilities_snapshot();
+    if !capabilities.resources {
+        return Err(format!("MCP server '{server}' does not support resources"));
+    }
+    if !capabilities.resources_subscribe {
+        return Err(format!("MCP server '{server}' does not support resource subscriptions"));
+    }
+    handle.request(method, &json!({"uri": uri}), handle.timeouts().catalog)
+}
+
+/// Subscribe to updates for `uri` when the server advertises
+/// `resources.subscribe`.
+pub fn subscribe_resource_blocking(directory: &str, server: &str, uri: &str) -> Result<Value, String> {
+    resource_subscription_request(directory, server, uri, "resources/subscribe")
+}
+
+/// Unsubscribe from updates for `uri` when the server advertises
+/// `resources.subscribe`.
+pub fn unsubscribe_resource_blocking(directory: &str, server: &str, uri: &str) -> Result<Value, String> {
+    resource_subscription_request(directory, server, uri, "resources/unsubscribe")
+}
+
+fn prompt_skill_entry(server: &str, prompt: &Value) -> Option<Value> {
+    let name = prompt.get("name").and_then(Value::as_str).filter(|name| !name.is_empty())?;
+    let display_name = prompt
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(name);
+    let description = prompt.get("description").and_then(Value::as_str).unwrap_or("");
+    Some(json!({
+        "id": format!("mcp:{server}:{name}"),
+        "name": display_name,
+        "description": description,
+        "path": format!("mcp://{server}/prompts/{name}"),
+        "content": "",
+    }))
+}
+
+/// MCP prompt-backed skills for `dir` (gated by the `mcp_skills` flag).
+/// Skills carry empty `content`; their body is fetched on demand from
+/// `prompts/get`.
+pub fn local_mcp_skills(dir: &str) -> Vec<Value> {
+    if !crate::config::feature_flag_enabled(dir, "mcp_skills") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for handle in sorted_handles_for_dir(dir) {
+        handle.refresh_dirty_catalogs();
+        let inner = lock(&handle.inner);
+        if !matches!(inner.phase, Phase::Connected) || !inner.capabilities.prompts {
+            continue;
+        }
+        for prompt in &inner.prompts {
+            if let Some(skill) = prompt_skill_entry(&handle.name, prompt) {
+                out.push(skill);
+            }
+        }
+    }
+    out
+}
+
+/// Filesystem skills plus MCP prompt-backed skills (deduped by id).
+pub fn all_skills(dir: &str) -> Vec<Value> {
+    let mut skills = crate::config::discover_skills(dir);
+    for skill in local_mcp_skills(dir) {
+        let id = skill.get("id").and_then(Value::as_str);
+        if !skills.iter().any(|existing| existing.get("id").and_then(Value::as_str) == id) {
+            skills.push(skill);
+        }
+    }
+    skills
+}
+
+/// Resolved skill body ready for prompt/session attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSkill {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+    pub path: String,
+    pub server: Option<String>,
+    pub prompt: Option<String>,
+}
+
+/// Resolve a local filesystem skill or an MCP prompt skill (`mcp:<server>:<name>`)
+/// and fetch its body. Must be called from a blocking context.
+pub fn resolve_skill_blocking(directory: &str, id: &str, arguments: Option<&Value>) -> Result<Option<ResolvedSkill>, String> {
+    if let Some(skill) = crate::config::discover_skills(directory)
+        .into_iter()
+        .find(|skill| skill.get("id").and_then(Value::as_str) == Some(id) || skill.get("name").and_then(Value::as_str) == Some(id))
+    {
+        let skill_id = skill.get("id").and_then(Value::as_str).unwrap_or(id).to_string();
+        return Ok(Some(ResolvedSkill {
+            id: skill_id,
+            name: skill.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
+            text: skill.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+            path: skill.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+            server: None,
+            prompt: None,
+        }));
+    }
+    let (server, prompt) = match id.strip_prefix("mcp:").and_then(|rest| rest.split_once(':')) {
+        Some((server, prompt)) => (server.to_string(), prompt.to_string()),
+        None => return Ok(None),
+    };
+    ensure_mcp_for_location(directory);
+    await_local_mcp_startup(directory, DEFAULT_STARTUP_GRACE);
+    let skill_entry = local_mcp_skills(directory)
+        .into_iter()
+        .find(|skill| skill.get("id").and_then(Value::as_str) == Some(id));
+    let display_name = skill_entry
+        .as_ref()
+        .and_then(|skill| skill.get("name").and_then(Value::as_str))
+        .unwrap_or(&prompt)
+        .to_string();
+    let args = arguments.cloned().unwrap_or_else(|| json!({}));
+    let result = get_prompt_blocking(directory, &server, &prompt, &args)?;
+    let text = prompt_result_text(&result);
+    Ok(Some(ResolvedSkill {
+        id: format!("mcp:{server}:{prompt}"),
+        name: display_name,
+        text,
+        path: format!("mcp://{server}/prompts/{prompt}"),
+        server: Some(server),
+        prompt: Some(prompt),
+    }))
 }
 
 fn handle_for_call(dir: &str, name: &str) -> Result<Arc<ServerHandle>, String> {

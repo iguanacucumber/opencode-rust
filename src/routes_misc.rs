@@ -4927,10 +4927,67 @@ fn mcp_configured(state_dir: &str, server: &str) -> bool {
 }
 
 fn mcp_apps_enabled(state_dir: &str) -> bool {
-    dir_config_raw(state_dir)
+    if let Some(value) = dir_config_raw(state_dir)
         .pointer("/experimental/mcp_apps")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    {
+        return value;
+    }
+    crate::config::feature_flag_enabled(state_dir, "mcp_apps")
+}
+
+fn mcp_mapped_tool_name(server: &str, tool: &str) -> String {
+    let normalize = |value: &str| -> String {
+        value
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    format!("{}_{}", normalize(server).replace('.', "_"), normalize(tool))
+}
+
+fn mcp_tool_offered_to_app(tool: &Value) -> bool {
+    if let Some(visibility) = tool
+        .pointer("/_meta/ui/visibility")
+        .or_else(|| tool.pointer("/_meta/ui~1visibility"))
+        .and_then(Value::as_array)
+    {
+        if !visibility.is_empty() {
+            return visibility.iter().any(|entry| entry.as_str() == Some("app"));
+        }
+    }
+    let ui = tool.get("_meta").and_then(|meta| meta.get("ui"));
+    let legacy_uri = tool.get("_meta").and_then(|meta| meta.get("ui/resourceUri"));
+    if legacy_uri.is_some_and(|uri| uri.as_str().is_some_and(|uri| !uri.is_empty())) {
+        return true;
+    }
+    if let Some(ui) = ui {
+        if ui
+            .get("resourceUri")
+            .is_some_and(|uri| uri.as_str().is_some_and(|uri| !uri.is_empty()))
+        {
+            return true;
+        }
+        if ui.is_object() && ui.get("visibility").is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+fn mcp_tool_offered_for_legacy_entry(entry: &Value, tool_name: &str) -> bool {
+    let connected = entry.get("_connected").and_then(Value::as_bool).unwrap_or(false);
+    let offered = entry
+        .pointer("/config/tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| tools.iter().any(|tool| tool.as_str() == Some(tool_name)));
+    connected && offered
 }
 
 async fn mcp_list(State(s): State<crate::AppState>) -> Json<Value> {
@@ -5099,43 +5156,167 @@ fn mcp_app_forbidden(message: &str) -> axum::response::Response {
 
 async fn mcp_app_call(State(s): State<crate::AppState>, Path(server): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
+    let session_id = parsed
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("")
+        .to_owned();
     let tool_name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     if !mcp_apps_enabled(&s.directory) {
         return mcp_app_forbidden("MCP Apps are not enabled").into_response();
     }
-    let guard = lock_mcp_servers();
-    let Some(entry) = guard
+    if session_id.is_empty() {
+        return bad_request("sessionID is required").into_response();
+    }
+    if tool_name.is_empty() {
+        return bad_request("name is required").into_response();
+    }
+    let legacy_entry = lock_mcp_servers()
         .iter()
         .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(server.as_str()))
-    else {
-        return mcp_app_forbidden(&format!("MCP server {server} does not offer tool {tool_name} to its app")).into_response();
+        .cloned();
+    let has_legacy_tools = legacy_entry
+        .as_ref()
+        .and_then(|entry| entry.pointer("/config/tools"))
+        .is_some_and(Value::is_array);
+    let offered = if has_legacy_tools {
+        legacy_entry
+            .as_ref()
+            .is_some_and(|entry| mcp_tool_offered_for_legacy_entry(entry, &tool_name))
+    } else {
+        let configured = mcp_configured(&s.directory, &server);
+        let runtime_tool = if configured {
+            let dir = s.directory.clone();
+            let name = server.clone();
+            let tool_name = tool_name.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::mcp_runtime::ensure_mcp_for_location(&dir);
+                crate::mcp_runtime::await_local_mcp_startup(&dir, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+                crate::mcp_runtime::local_mcp_server_tools(&dir, &name)
+                    .and_then(|tools| {
+                        tools
+                            .into_iter()
+                            .find(|tool| tool.get("name").and_then(Value::as_str) == Some(tool_name.as_str()))
+                    })
+                    .is_some_and(|tool| mcp_tool_offered_to_app(&tool))
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        runtime_tool
     };
-    let connected = entry.get("_connected").and_then(|v| v.as_bool()).unwrap_or(false);
-    let offered = entry
-        .pointer("/config/tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|tools| tools.iter().any(|t| t.as_str() == Some(tool_name.as_str())));
-    if !connected || !offered {
+    if !offered {
         return mcp_app_forbidden(&format!("MCP server {server} does not offer tool {tool_name} to its app")).into_response();
     }
-    Json(located(&s.directory, json!({"isError": true, "content": []}))).into_response()
+    if !session_exists(&s, &session_id) {
+        return session_not_found_resp(&session_id).into_response();
+    }
+    let mapped = mcp_mapped_tool_name(&server, &tool_name);
+    let policy = crate::tools::decide_tool_policy(
+        &s.directory,
+        &crate::tools::ToolPermissionRequest {
+            action: mapped,
+            resources: vec!["*".to_string()],
+            save: Vec::new(),
+        },
+    );
+    if let crate::tools::ToolPolicyDecision::Deny { message, .. } = policy {
+        return mcp_app_forbidden(&message).into_response();
+    }
+    let arguments = parsed
+        .get("arguments")
+        .filter(|arguments| arguments.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let data = match crate::mcp_runtime::call_tool(&s.directory, &server, &tool_name, arguments, Some(session_id.clone())).await {
+        Ok(raw) => {
+            let mut out = serde_json::Map::new();
+            out.insert(
+                "isError".to_string(),
+                json!(raw.get("isError").and_then(Value::as_bool).unwrap_or(false)),
+            );
+            out.insert(
+                "content".to_string(),
+                raw.get("content")
+                    .filter(|content| content.is_array())
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            );
+            if let Some(structured) = raw.get("structuredContent").filter(|value| !value.is_null()) {
+                out.insert("structuredContent".to_string(), structured.clone());
+            }
+            if let Some(meta) = raw.get("_meta").filter(|value| value.is_object()) {
+                out.insert("_meta".to_string(), meta.clone());
+            }
+            Value::Object(out)
+        }
+        Err(error) => json!({
+            "isError": true,
+            "content": [{"type": "text", "text": error}],
+        }),
+    };
+    Json(located(&s.directory, data)).into_response()
 }
 
 async fn mcp_app_resource(State(s): State<crate::AppState>, Path(server): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
-    let _parsed = body_json(&body);
+    let parsed = body_json(&body);
+    let session_id = parsed
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("");
+    let uri = parsed.get("uri").and_then(Value::as_str).unwrap_or("");
     if !mcp_apps_enabled(&s.directory) {
         return mcp_app_forbidden("MCP Apps are not enabled").into_response();
     }
-    let guard = lock_mcp_servers();
-    if guard
-        .iter()
-        .all(|e| e.get("name").and_then(|v| v.as_str()) != Some(server.as_str()))
-    {
-        if !mcp_configured(&s.directory, &server) {
-            return mcp_not_found(&server).into_response();
-        }
+    if session_id.is_empty() {
+        return bad_request("sessionID is required").into_response();
     }
-    mcp_app_forbidden("MCP App resources are not available").into_response()
+    if uri.trim().is_empty() {
+        return bad_request("uri is required").into_response();
+    }
+    let in_store = lock_mcp_servers()
+        .iter()
+        .any(|e| e.get("name").and_then(|v| v.as_str()) == Some(server.as_str()));
+    if !in_store && !mcp_configured(&s.directory, &server) {
+        return mcp_not_found(&server).into_response();
+    }
+    if !session_exists(&s, session_id) {
+        return session_not_found_resp(session_id).into_response();
+    }
+    match crate::mcp_runtime::read_resource(&s.directory, &server, uri).await {
+        Ok(content) => Json(located(&s.directory, content)).into_response(),
+        Err(error) if error.contains("does not support") || error.contains("is disabled") => mcp_app_forbidden(&error).into_response(),
+        Err(error) => err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&error)),
+    }
+}
+
+async fn mcp_server_capabilities_route(State(s): State<crate::AppState>, Path(server): Path<String>) -> impl IntoResponse {
+    let in_store = lock_mcp_servers()
+        .iter()
+        .any(|e| e.get("name").and_then(|v| v.as_str()) == Some(server.as_str()));
+    if !in_store && !mcp_configured(&s.directory, &server) {
+        return mcp_not_found(&server).into_response();
+    }
+    let dir = s.directory.clone();
+    let name = server.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::mcp_runtime::ensure_mcp_for_location(&dir);
+        crate::mcp_runtime::await_local_mcp_startup(&dir, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+        crate::mcp_runtime::server_capabilities_blocking(&dir, &name)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("MCP capability task failed: {error}")));
+    match result {
+        Ok(capabilities) => Json(located(&s.directory, capabilities.to_json())).into_response(),
+        Err(error) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("Unable to read MCP capabilities for {server}: {error}")),
+        ),
+    }
 }
 
 // --- generate / video / blob / media (error slices per docs/r3-generate-notes.md) ---
@@ -12879,8 +13060,28 @@ async fn config_shell(_s: State<crate::AppState>) -> Json<Value> {
 async fn accept_list(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!([])))
 }
-async fn mcp_resource_catalog(State(s): State<crate::AppState>) -> Json<Value> {
-    Json(located(&s.directory, json!({"resources": [], "templates": []})))
+async fn mcp_resource_catalog(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    let dir_for_catalog = dir.clone();
+    let catalog = tokio::task::spawn_blocking(move || {
+        crate::mcp_runtime::ensure_mcp_for_location(&dir_for_catalog);
+        crate::mcp_runtime::await_local_mcp_startup(&dir_for_catalog, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+        crate::mcp_runtime::local_mcp_resource_catalog(&dir_for_catalog)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!("MCP resource catalog task failed: {error}");
+        json!({"resources": [], "templates": []})
+    });
+    Json(located(&dir, catalog)).into_response()
 }
 
 /// Built-in Rust-alone browser RPC id (upstream
@@ -19282,22 +19483,40 @@ async fn session_skill_activate(State(s): State<crate::AppState>, Path(id): Path
     };
     let skill_id = skill_id.to_owned();
     let dir = session_directory(&info).unwrap_or_else(|| s.directory.clone());
-    let skill = crate::config::discover_skills(&dir).into_iter().find(|sk| {
-        sk.get("id").and_then(Value::as_str) == Some(skill_id.as_str()) || sk.get("name").and_then(Value::as_str) == Some(skill_id.as_str())
-    });
-    let Some(skill) = skill else {
-        return err_status(
-            StatusCode::NOT_FOUND,
-            crate::types::err_body(
-                "SkillNotFoundError",
-                &format!("Skill not found: {skill_id}"),
-                vec![("skill", json!(skill_id))],
-            ),
-        )
-        .into_response();
+    let arguments = parsed.get("arguments").cloned();
+    let dir_for_skill = dir.clone();
+    let id_for_skill = skill_id.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        crate::mcp_runtime::ensure_mcp_for_location(&dir_for_skill);
+        crate::mcp_runtime::await_local_mcp_startup(&dir_for_skill, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+        crate::mcp_runtime::resolve_skill_blocking(&dir_for_skill, &id_for_skill, arguments.as_ref())
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("Skill load task failed: {error}")));
+    let skill = match resolved {
+        Ok(Some(skill)) => skill,
+        Ok(None) => {
+            return err_status(
+                StatusCode::NOT_FOUND,
+                crate::types::err_body(
+                    "SkillNotFoundError",
+                    &format!("Skill not found: {skill_id}"),
+                    vec![("skill", json!(skill_id))],
+                ),
+            )
+            .into_response();
+        }
+        Err(error) => {
+            return err_status(
+                StatusCode::BAD_GATEWAY,
+                crate::types::err_body("SkillLoadError", &error, vec![("skill", json!(skill_id))]),
+            )
+            .into_response();
+        }
     };
-    let skill_name = skill.get("name").and_then(Value::as_str).unwrap_or(&skill_id).to_string();
-    let text = skill.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+    let skill_id = skill.id.clone();
+    let skill_name = skill.name.clone();
+    let text = skill.text.clone();
     let msg = json!({
         "id": crate::types::gen_id("msg"),
         "sessionID": id,
@@ -19634,6 +19853,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/mcp/{server}/disconnect", post(mcp_disconnect))
         .route("/api/experimental/mcp/{server}/app/call", post(mcp_app_call))
         .route("/api/experimental/mcp/{server}/app/resource", post(mcp_app_resource))
+        .route("/api/experimental/mcp/{server}/capabilities", get(mcp_server_capabilities_route))
         .route("/api/rpc/{rpcID}/{method}", post(rpc_call))
         .route("/api/experimental/client-mcp/token", post(client_mcp_token))
         .route("/api/experimental/client-mcp", get(client_mcp_attach))
