@@ -79,8 +79,15 @@ const DEFAULT_EXECUTION_MS: u64 = 60_000;
 pub const DEFAULT_STARTUP_GRACE: Duration = Duration::from_millis(2_000);
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
+const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+const EVENTS_EXTENSION: &str = "io.modelcontextprotocol/events";
 const CLIENT_NAME: &str = "opencode-rust";
 const CLIENT_VERSION: &str = "0.1.0";
+const MAX_EVENT_PAGES: usize = 100;
+const MAX_EVENTS: usize = 2048;
+const MAX_EVENT_CURSOR_BYTES: usize = 4096;
+const EVENT_REPLAY_DEFAULT_MS: u64 = 60 * 60 * 1000;
+const EVENT_HEARTBEAT_DEFAULT: Duration = Duration::from_secs(90);
 
 type Key = (String, String);
 
@@ -180,6 +187,7 @@ pub struct ServerCapabilities {
     pub logging: bool,
     pub completions: bool,
     pub apps: bool,
+    pub events: bool,
 }
 
 impl ServerCapabilities {
@@ -197,6 +205,7 @@ impl ServerCapabilities {
             "logging": self.logging,
             "completions": self.completions,
             "apps": self.apps,
+            "events": self.events,
         })
     }
 }
@@ -235,6 +244,10 @@ fn parse_server_capabilities(init: &Value) -> Result<ServerCapabilities, String>
         .and_then(Value::as_object)
         .is_some_and(|object| object.keys().any(|key| key.to_ascii_lowercase().contains("ui")))
         || capability_present(caps.get("apps"));
+    let events = caps
+        .get("extensions")
+        .and_then(Value::as_object)
+        .is_some_and(|object| object.keys().any(|key| key == "io.modelcontextprotocol/events"));
     Ok(ServerCapabilities {
         tools: capability_present(caps.get("tools")),
         tools_list_changed: capability_flag(caps, "tools", "listChanged"),
@@ -246,11 +259,655 @@ fn parse_server_capabilities(init: &Value) -> Result<ServerCapabilities, String>
         logging: capability_present(caps.get("logging")),
         completions: capability_present(caps.get("completions")),
         apps,
+        events,
     })
+}
+
+fn valid_event_type(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let Some(name) = object.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    if name.is_empty() || name.len() > 256 {
+        return false;
+    }
+    let Some(delivery) = object.get("delivery").and_then(Value::as_array) else {
+        return false;
+    };
+    if delivery.is_empty() || !delivery.iter().all(|item| item.as_str().is_some_and(|mode| !mode.is_empty())) {
+        return false;
+    }
+    if object.get("description").is_some_and(|value| !value.is_string()) {
+        return false;
+    }
+    matches!(object.get("inputSchema"), Some(Value::Object(_))) && matches!(object.get("payloadSchema"), Some(Value::Object(_)))
+}
+
+fn schema_type_matches(type_name: &str, value: &Value) -> bool {
+    match type_name {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn schema_matches(schema: &Value, value: &Value) -> bool {
+    let Some(schema_obj) = schema.as_object() else {
+        return true;
+    };
+    if let Some(type_value) = schema_obj.get("type") {
+        let type_ok = match type_value {
+            Value::String(type_name) => schema_type_matches(type_name, value),
+            Value::Array(types) => types
+                .iter()
+                .any(|item| item.as_str().is_some_and(|type_name| schema_type_matches(type_name, value))),
+            _ => true,
+        };
+        if !type_ok {
+            return false;
+        }
+    }
+    if let Some(enum_values) = schema_obj.get("enum").and_then(Value::as_array)
+        && !enum_values.iter().any(|candidate| candidate == value)
+    {
+        return false;
+    }
+    if let Some(const_value) = schema_obj.get("const")
+        && const_value != value
+    {
+        return false;
+    }
+    if let Some(any_of) = schema_obj.get("anyOf").and_then(Value::as_array)
+        && !any_of.iter().any(|branch| schema_matches(branch, value))
+    {
+        return false;
+    }
+    if let Some(one_of) = schema_obj.get("oneOf").and_then(Value::as_array) {
+        let count = one_of.iter().filter(|branch| schema_matches(branch, value)).count();
+        if count != 1 {
+            return false;
+        }
+    }
+    if let Some(not_schema) = schema_obj.get("not")
+        && schema_matches(not_schema, value)
+    {
+        return false;
+    }
+    let has_object_constraints = schema_obj.contains_key("properties")
+        || schema_obj.contains_key("required")
+        || schema_obj.contains_key("additionalProperties");
+    if let Some(object) = value.as_object() {
+        if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(key) {
+                    return false;
+                }
+            }
+        }
+        let properties = schema_obj.get("properties").and_then(Value::as_object);
+        if let Some(properties) = properties {
+            for (key, property_schema) in properties {
+                if let Some(property_value) = object.get(key)
+                    && !schema_matches(property_schema, property_value)
+                {
+                    return false;
+                }
+            }
+        }
+        if schema_obj.get("additionalProperties") == Some(&Value::Bool(false)) {
+            let allowed = properties;
+            if object
+                .keys()
+                .any(|key| allowed.is_none_or(|allowed| !allowed.contains_key(key)))
+            {
+                return false;
+            }
+        }
+    } else if has_object_constraints {
+        return false;
+    }
+    if let Some(items) = schema_obj.get("items") {
+        match value.as_array() {
+            Some(array) => {
+                if !array.iter().all(|item| schema_matches(items, item)) {
+                    return false;
+                }
+            }
+            None if schema_obj.get("type").is_none() => return false,
+            None => {}
+        }
+    }
+    true
+}
+
+fn valid_event_timestamp(value: &str) -> bool {
+    // Upstream ISO_8601:
+    // ^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-](0\d|1[0-4]):[0-5]\d)$
+    let bytes = value.as_bytes();
+    if bytes.len() < 16 {
+        return false;
+    }
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let slice = value.get(range)?;
+        if slice.bytes().all(|byte| byte.is_ascii_digit()) {
+            slice.parse().ok()
+        } else {
+            None
+        }
+    };
+    let Some(year) = digits(0..4) else { return false };
+    let _ = year;
+    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' || bytes[13] != b':' {
+        return false;
+    }
+    let Some(month) = digits(5..7) else { return false };
+    let Some(day) = digits(8..10) else { return false };
+    let Some(hour) = digits(11..13) else { return false };
+    let Some(minute) = digits(14..16) else { return false };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return false;
+    }
+    let mut index = 16;
+    if bytes.get(index) == Some(&b':') {
+        let Some(second) = digits(index + 1..index + 3) else { return false };
+        if second > 59 {
+            return false;
+        }
+        index += 3;
+        if bytes.get(index) == Some(&b'.') {
+            index += 1;
+            let start = index;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+            if index == start {
+                return false;
+            }
+        }
+    }
+    match bytes.get(index) {
+        Some(b'Z') => index + 1 == bytes.len(),
+        Some(b'+') | Some(b'-') => {
+            if bytes.len() != index + 6 || bytes.get(index + 3) != Some(&b':') {
+                return false;
+            }
+            let Some(hours) = digits(index + 1..index + 3) else { return false };
+            let Some(mins) = digits(index + 4..index + 6) else { return false };
+            hours <= 14 && mins <= 59
+        }
+        _ => false,
+    }
+}
+
+fn optional_cursor(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(cursor)) if cursor.len() <= MAX_EVENT_CURSOR_BYTES => Some(cursor.clone()),
+        _ => None,
+    }
+}
+
+fn event_subscription_id(params: &Value) -> Option<u64> {
+    let id = params
+        .get("_meta")
+        .and_then(Value::as_object)?
+        .get("io.modelcontextprotocol/subscriptionId")?;
+    match id {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_event_error(error: &Value) -> (Option<i64>, String, Option<Value>) {
+    let code = error.get("code").and_then(Value::as_i64);
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .unwrap_or("MCP event stream error")
+        .to_owned();
+    let data = error.get("data").filter(|data| !data.is_null()).cloned();
+    (code, message, data)
+}
+
+fn parse_event_update(
+    method: &str,
+    params: &Value,
+    expected_name: &str,
+    payload_schema: &Value,
+) -> Option<(McpEventStreamUpdate, bool)> {
+    let kind = method.strip_prefix("notifications/events/")?;
+    match kind {
+        "active" => {
+            let heartbeat_ok = params
+                .get("heartbeatMs")
+                .and_then(Value::as_u64)
+                .is_some_and(|ms| ms > 0);
+            if !heartbeat_ok {
+                return None;
+            }
+            Some((
+                McpEventStreamUpdate::Active {
+                    cursor: optional_cursor(params.get("cursor")),
+                    truncated: params.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+                },
+                false,
+            ))
+        }
+        "event" => {
+            let id = params.get("eventId").and_then(Value::as_str)?.to_owned();
+            let name = params.get("name").and_then(Value::as_str)?.to_owned();
+            let timestamp = params.get("timestamp").and_then(Value::as_str)?.to_owned();
+            let data = params.get("data")?.clone();
+            if !data.is_object()
+                || name != expected_name
+                || !valid_event_timestamp(&timestamp)
+                || !schema_matches(payload_schema, &data)
+            {
+                return None;
+            }
+            Some((
+                McpEventStreamUpdate::Event {
+                    id,
+                    name,
+                    timestamp,
+                    data,
+                    cursor: optional_cursor(params.get("cursor")),
+                },
+                false,
+            ))
+        }
+        "heartbeat" => Some((
+            McpEventStreamUpdate::Heartbeat {
+                cursor: optional_cursor(params.get("cursor")),
+            },
+            false,
+        )),
+        "error" => {
+            let error = params.get("error")?;
+            let (code, message, data) = parse_event_error(error);
+            Some((McpEventStreamUpdate::Error { code, message, data }, false))
+        }
+        "terminated" => {
+            let error = params.get("error")?;
+            let (code, message, data) = parse_event_error(error);
+            Some((McpEventStreamUpdate::Terminated { code, message, data }, true))
+        }
+        _ => None,
+    }
+}
+
+fn event_stream_process_json(
+    value: &Value,
+    expected_id: u64,
+    expected_name: &str,
+    payload_schema: &Value,
+    tx: &tokio::sync::mpsc::UnboundedSender<McpEventStreamUpdate>,
+) -> bool {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| event_stream_process_json(item, expected_id, expected_name, payload_schema, tx)),
+        Value::Object(object) => {
+            if let Some(method) = object.get("method").and_then(Value::as_str) {
+                if !method.starts_with("notifications/events/") {
+                    return false;
+                }
+                let params = object.get("params").cloned().unwrap_or(Value::Null);
+                if event_subscription_id(&params) != Some(expected_id) {
+                    return false;
+                }
+                if params
+                    .get("cursor")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cursor| cursor.len() > MAX_EVENT_CURSOR_BYTES)
+                {
+                    let _ = tx.send(McpEventStreamUpdate::StreamError(
+                        "The MCP server sent an oversized event cursor.".to_string(),
+                    ));
+                    return true;
+                }
+                if let Some((update, terminal)) = parse_event_update(method, &params, expected_name, payload_schema) {
+                    let _ = tx.send(update);
+                    return terminal;
+                }
+                return false;
+            }
+            let id_matches = match object.get("id") {
+                Some(Value::Number(number)) => number.as_u64() == Some(expected_id),
+                Some(Value::String(text)) => text == &expected_id.to_string(),
+                _ => false,
+            };
+            if !id_matches {
+                return false;
+            }
+            if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+                let (code, message, _) = parse_event_error(error);
+                let _ = tx.send(McpEventStreamUpdate::Rejected { code, message });
+                return true;
+            }
+            if object.get("result").is_some() {
+                let _ = tx.send(McpEventStreamUpdate::End);
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn event_active_heartbeat_ms(value: &Value) -> Option<u64> {
+    if value.get("method").and_then(Value::as_str) != Some("notifications/events/active") {
+        return None;
+    }
+    value
+        .get("params")?
+        .get("heartbeatMs")?
+        .as_u64()
+        .filter(|ms| *ms > 0)
+}
+
+struct LiveSseParser {
+    line: Vec<u8>,
+    data_lines: Vec<String>,
+    data_bytes: usize,
+}
+
+impl LiveSseParser {
+    fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            data_lines: Vec::new(),
+            data_bytes: 0,
+        }
+    }
+
+    fn on_line(&mut self, line: &str, out: &mut Vec<String>) -> Result<(), String> {
+        if line.is_empty() {
+            if !self.data_lines.is_empty() {
+                let data = self.data_lines.join("\n");
+                self.data_lines.clear();
+                self.data_bytes = 0;
+                if !data.trim().is_empty() && data.trim() != "[DONE]" {
+                    out.push(data);
+                }
+            }
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        if field == "data" {
+            self.data_bytes = self.data_bytes.saturating_add(value.len() + 1);
+            if self.data_bytes > MAX_FRAME_BYTES {
+                return Err(format!("MCP SSE event exceeded {MAX_FRAME_BYTES} bytes"));
+            }
+            self.data_lines.push(value.to_string());
+        }
+        Ok(())
+    }
+
+    fn feed(&mut self, bytes: &[u8], out: &mut Vec<String>) -> Result<(), String> {
+        for &byte in bytes {
+            if byte == b'\n' {
+                if self.line.last() == Some(&b'\r') {
+                    self.line.pop();
+                }
+                let text = String::from_utf8_lossy(&self.line).into_owned();
+                self.line.clear();
+                self.on_line(&text, out)?;
+            } else {
+                self.line.push(byte);
+                if self.line.len() > MAX_FRAME_BYTES {
+                    return Err(format!("MCP SSE line exceeded {MAX_FRAME_BYTES} bytes"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut Vec<String>) -> Result<(), String> {
+        if !self.line.is_empty() {
+            if self.line.last() == Some(&b'\r') {
+                self.line.pop();
+            }
+            let text = String::from_utf8_lossy(&self.line).into_owned();
+            self.line.clear();
+            self.on_line(&text, out)?;
+        }
+        self.on_line("", out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remote_event_stream_loop(
+    config: RemoteServerConfig,
+    server_name: String,
+    server_label: String,
+    protocol_version: Option<String>,
+    body: Value,
+    expected_id: u64,
+    open_timeout: Duration,
+    expected_name: String,
+    payload_schema: Value,
+    tx: tokio::sync::mpsc::UnboundedSender<McpEventStreamUpdate>,
+    cancel: Arc<AtomicBool>,
+) {
+    let fail = |message: String| {
+        let _ = tx.send(McpEventStreamUpdate::StreamError(message));
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in &config.headers {
+        let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+            fail(format!("MCP server '{server_name}' has an invalid configured header name"));
+            return;
+        };
+        let Ok(value) = reqwest::header::HeaderValue::from_str(value) else {
+            fail(format!("MCP server '{server_name}' has an invalid configured header value"));
+            return;
+        };
+        headers.insert(name, value);
+    }
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("text/event-stream"),
+    );
+    if let Some(version) = protocol_version.as_deref().filter(|version| !version.is_empty()) {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(version) {
+            headers.insert(reqwest::header::HeaderName::from_static("mcp-protocol-version"), value);
+        }
+    }
+    let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
+        Ok(client) => client,
+        Err(error) => {
+            fail(format!(
+                "failed to initialize HTTP client for MCP server '{server_name}': {}",
+                sanitize_error_text(&error.to_string())
+            ));
+            return;
+        }
+    };
+    let request = client.post(&config.url).headers(headers).json(&body).send();
+    tokio::pin!(request);
+    let started = Instant::now();
+    let response = loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let remaining = open_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let _ = tx.send(McpEventStreamUpdate::Rejected {
+                code: None,
+                message: format!(
+                    "MCP request events/stream to '{server_name}' timed out after {} ms",
+                    open_timeout.as_millis()
+                ),
+            });
+            return;
+        }
+        tokio::select! {
+            result = &mut request => break result,
+            () = tokio::time::sleep(remaining.min(Duration::from_millis(100))) => {}
+        }
+    };
+    let mut response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            let message = if error.is_connect() {
+                format!("MCP server '{server_name}' connection failed while opening events/stream")
+            } else {
+                format!(
+                    "MCP request events/stream to '{server_name}' failed: {}",
+                    sanitize_error_text(&error.without_url().to_string())
+                )
+            };
+            let _ = tx.send(McpEventStreamUpdate::StreamError(message));
+            return;
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let bytes = read_bounded_body_async(&mut response, MAX_FRAME_BYTES).await.unwrap_or_default();
+        if let Some(error) = parse_rpc_error_from_body(&bytes) {
+            let (code, message, _) = parse_event_error(&error);
+            let _ = tx.send(McpEventStreamUpdate::Rejected { code, message });
+        } else {
+            let _ = tx.send(McpEventStreamUpdate::Rejected {
+                code: None,
+                message: format!(
+                    "MCP server '{server_name}' returned HTTP {} for events/stream",
+                    status.as_u16()
+                ),
+            });
+        }
+        return;
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if content_type == "application/json" || content_type.ends_with("+json") {
+        let bytes = match read_bounded_body_async(&mut response, MAX_FRAME_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                fail(format!("MCP events/stream response read failed: {error}"));
+                return;
+            }
+        };
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => {
+                if !event_stream_process_json(&value, expected_id, &expected_name, &payload_schema, &tx) {
+                    let _ = tx.send(McpEventStreamUpdate::End);
+                }
+            }
+            Err(_) => fail(format!(
+                "MCP server '{server_name}' returned invalid JSON for events/stream"
+            )),
+        }
+        return;
+    }
+    if content_type != "text/event-stream" {
+        fail(format!(
+            "MCP server '{server_name}' returned unsupported content-type '{}' for events/stream",
+            sanitize_error_text(&content_type)
+        ));
+        return;
+    }
+    let mut parser = LiveSseParser::new();
+    let mut silence = EVENT_HEARTBEAT_DEFAULT;
+    let mut deadline = Instant::now() + silence;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = tx.send(McpEventStreamUpdate::StreamError(format!(
+                "MCP server {server_name} stopped sending event stream heartbeats"
+            )));
+            return;
+        }
+        let wait = (deadline - now).min(Duration::from_millis(100));
+        let chunk_result = tokio::time::timeout(wait, response.chunk()).await;
+        match chunk_result {
+            Err(_) => continue,
+            Ok(Err(error)) => {
+                let _ = tx.send(McpEventStreamUpdate::StreamError(format!(
+                    "MCP event stream read for {server_label} failed: {}",
+                    sanitize_error_text(&error.without_url().to_string())
+                )));
+                return;
+            }
+            Ok(Ok(None)) => {
+                let mut data_frames = Vec::new();
+                if let Err(error) = parser.finish(&mut data_frames) {
+                    let _ = tx.send(McpEventStreamUpdate::StreamError(error));
+                    return;
+                }
+                let mut terminal = false;
+                for data in data_frames {
+                    if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                        if event_stream_process_json(&value, expected_id, &expected_name, &payload_schema, &tx) {
+                            terminal = true;
+                        }
+                    }
+                }
+                if !terminal {
+                    let _ = tx.send(McpEventStreamUpdate::End);
+                }
+                return;
+            }
+            Ok(Ok(Some(chunk))) => {
+                let mut data_frames = Vec::new();
+                if let Err(error) = parser.feed(&chunk, &mut data_frames) {
+                    let _ = tx.send(McpEventStreamUpdate::StreamError(error));
+                    return;
+                }
+                deadline = Instant::now() + silence;
+                let mut terminal = false;
+                for data in data_frames {
+                    if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                        if let Some(ms) = event_active_heartbeat_ms(&value) {
+                            silence = Duration::from_millis(ms.saturating_mul(3));
+                            deadline = Instant::now() + silence;
+                        }
+                        if event_stream_process_json(&value, expected_id, &expected_name, &payload_schema, &tx) {
+                            terminal = true;
+                        }
+                    }
+                }
+                if terminal {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 struct Inner {
     phase: Phase,
+    modern: bool,
     capabilities: ServerCapabilities,
     tools: Vec<Value>,
     tools_dirty: bool,
@@ -268,6 +925,19 @@ struct RemoteRuntime {
     protocol_version: Mutex<Option<String>>,
 }
 
+struct LocalEventSub {
+    tx: tokio::sync::mpsc::UnboundedSender<McpEventStreamUpdate>,
+    expected_name: String,
+    payload_schema: Value,
+    activity: Arc<Mutex<Instant>>,
+    silence: Arc<Mutex<Duration>>,
+}
+
+enum EventCancel {
+    Local,
+    Remote(Arc<AtomicBool>),
+}
+
 struct ServerHandle {
     dir: String,
     name: String,
@@ -279,11 +949,77 @@ struct ServerHandle {
     writer_tx: Mutex<Option<mpsc::SyncSender<String>>>,
     stderr_tail: Arc<Mutex<String>>,
     remote: Option<RemoteRuntime>,
+    event_subs: Mutex<HashMap<u64, LocalEventSub>>,
+    event_cancels: Mutex<HashMap<u64, EventCancel>>,
 }
 
 /// Upstream stdio transport capacity: a child that stops reading stdin must
 /// not make the host queue unbounded frames.
 const WRITER_QUEUE_CAPACITY: usize = 64;
+
+/// One update delivered by an MCP `events/stream` connection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpEventStreamUpdate {
+    Active {
+        cursor: Option<String>,
+        truncated: bool,
+    },
+    Event {
+        id: String,
+        name: String,
+        timestamp: String,
+        data: Value,
+        cursor: Option<String>,
+    },
+    Heartbeat {
+        cursor: Option<String>,
+    },
+    Error {
+        code: Option<i64>,
+        message: String,
+        data: Option<Value>,
+    },
+    Terminated {
+        code: Option<i64>,
+        message: String,
+        data: Option<Value>,
+    },
+    Rejected {
+        code: Option<i64>,
+        message: String,
+    },
+    End,
+    StreamError(String),
+}
+
+/// Live MCP event stream handle. Dropping it cancels the underlying
+/// `events/stream` request (stdio cancellation notification or closing the
+/// HTTP response stream).
+pub struct McpEventStream {
+    handle: Arc<ServerHandle>,
+    request_id: u64,
+    rx: tokio::sync::mpsc::UnboundedReceiver<McpEventStreamUpdate>,
+    closed: bool,
+}
+
+impl McpEventStream {
+    pub async fn recv(&mut self) -> Option<McpEventStreamUpdate> {
+        self.rx.recv().await
+    }
+
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            self.handle.cancel_event_stream(self.request_id);
+        }
+    }
+}
+
+impl Drop for McpEventStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 
 static REGISTRY: LazyLock<Mutex<HashMap<Key, Arc<ServerHandle>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Runtime-added server configs (`add_server`), overriding merged config.
@@ -744,6 +1480,22 @@ fn handshake_lines() -> [String; 2] {
     [format!("{initialize}\n"), format!("{initialized}\n")]
 }
 
+fn with_modern_meta(params: &Value) -> Value {
+    let mut out = if params.is_object() { params.clone() } else { json!({}) };
+    if let Some(object) = out.as_object_mut() {
+        let meta = object.entry("_meta".to_string()).or_insert_with(|| json!({}));
+        if !meta.is_object() {
+            *meta = json!({});
+        }
+        if let Some(meta_obj) = meta.as_object_mut() {
+            meta_obj
+                .entry("io.modelcontextprotocol/protocolVersion".to_string())
+                .or_insert_with(|| json!(MODERN_PROTOCOL_VERSION));
+        }
+    }
+    out
+}
+
 impl ServerHandle {
     fn new(dir: &str, name: &str, config: ServerConfig) -> Arc<Self> {
         let remote = match &config {
@@ -759,6 +1511,7 @@ impl ServerHandle {
             config,
             inner: Mutex::new(Inner {
                 phase: Phase::Starting,
+                modern: false,
                 capabilities: ServerCapabilities::default(),
                 tools: Vec::new(),
                 tools_dirty: false,
@@ -776,6 +1529,8 @@ impl ServerHandle {
             writer_tx: Mutex::new(None),
             stderr_tail: Arc::new(Mutex::new(String::new())),
             remote,
+            event_subs: Mutex::new(HashMap::new()),
+            event_cancels: Mutex::new(HashMap::new()),
         })
     }
 
@@ -798,6 +1553,10 @@ impl ServerHandle {
 
     fn is_remote(&self) -> bool {
         self.remote.is_some()
+    }
+
+    fn is_modern(&self) -> bool {
+        lock(&self.inner).modern
     }
 
     fn phase_error(&self, phase: &Phase) -> String {
@@ -853,6 +1612,8 @@ impl ServerHandle {
     }
 
     fn request_with_cancel(&self, method: &str, params: &Value, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<Value, String> {
+        let modern_params = self.is_modern().then(|| with_modern_meta(params));
+        let params = modern_params.as_ref().unwrap_or(params);
         if self.is_remote() {
             {
                 let inner = lock(&self.inner);
@@ -1162,6 +1923,7 @@ impl ServerHandle {
         }
         let pending = std::mem::take(&mut inner.pending);
         drop(inner);
+        self.clear_event_streams(&error);
         for (_, tx) in pending {
             let _ = tx.send(Err(error.clone()));
         }
@@ -1282,26 +2044,70 @@ impl ServerHandle {
             "capabilities": capabilities,
             "clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
         });
-        let init = match self.request("initialize", &init_params, self.timeouts().startup) {
-            Ok(result) => result,
+        let (init, modern, discovered) = match self.request("initialize", &init_params, self.timeouts().startup) {
+            Ok(result) => {
+                if !result.is_object() {
+                    self.fail_startup("initialize failed: result was not an object".to_string());
+                    return;
+                }
+                if let Some(remote) = &self.remote {
+                    if let Err(error) = validate_remote_initialize_result(&result) {
+                        self.fail_startup(format!("initialize failed: {error}"));
+                        return;
+                    }
+                    if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
+                        *lock(&remote.protocol_version) = Some(version.to_string());
+                    }
+                }
+                let modern = result.get("protocolVersion").and_then(Value::as_str) == Some(MODERN_PROTOCOL_VERSION);
+                (result, modern, false)
+            }
             Err(error) => {
-                self.fail_startup(format!("initialize failed: {error}"));
-                return;
+                if !initialize_supports_modern_fallback(&error) {
+                    self.fail_startup(format!("initialize failed: {error}"));
+                    return;
+                }
+                let discover_params = json!({
+                    "_meta": {
+                        "io.modelcontextprotocol/clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
+                        "io.modelcontextprotocol/clientCapabilities": {"extensions": {EVENTS_EXTENSION: {}}},
+                    }
+                });
+                let discovered = match self.request("server/discover", &discover_params, self.timeouts().startup) {
+                    Ok(result) => result,
+                    Err(discover_error) => {
+                        self.fail_startup(format!("initialize failed: {error}; server/discover failed: {discover_error}"));
+                        return;
+                    }
+                };
+                if !discovered.is_object() {
+                    self.fail_startup("server/discover failed: result was not an object".to_string());
+                    return;
+                }
+                let supports_modern = discovered
+                    .get("supportedVersions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|versions| versions.iter().any(|version| version.as_str() == Some(MODERN_PROTOCOL_VERSION)));
+                if !supports_modern {
+                    self.fail_startup(format!(
+                        "server/discover failed: server does not support protocol {MODERN_PROTOCOL_VERSION}"
+                    ));
+                    return;
+                }
+                if let Some(remote) = &self.remote {
+                    *lock(&remote.protocol_version) = Some(MODERN_PROTOCOL_VERSION.to_string());
+                }
+                let mut normalized = json!({
+                    "protocolVersion": MODERN_PROTOCOL_VERSION,
+                    "capabilities": discovered.get("capabilities").cloned().unwrap_or_else(|| json!({})),
+                });
+                if let Some(meta) = discovered.get("_meta") {
+                    normalized["_meta"] = meta.clone();
+                }
+                (normalized, true, true)
             }
         };
-        if !init.is_object() {
-            self.fail_startup("initialize failed: result was not an object".to_string());
-            return;
-        }
-        if let Some(remote) = &self.remote {
-            if let Err(error) = validate_remote_initialize_result(&init) {
-                self.fail_startup(format!("initialize failed: {error}"));
-                return;
-            }
-            if let Some(version) = init.get("protocolVersion").and_then(Value::as_str) {
-                *lock(&remote.protocol_version) = Some(version.to_string());
-            }
-        }
+        let _ = discovered;
         let capabilities = match parse_server_capabilities(&init) {
             Ok(capabilities) => capabilities,
             Err(error) => {
@@ -1309,14 +2115,22 @@ impl ServerHandle {
                 return;
             }
         };
-        lock(&self.inner).capabilities = capabilities.clone();
-        if self.is_remote() {
-            if let Err(error) = self.send_remote_rpc("notifications/initialized", None, None, self.timeouts().startup, None) {
-                self.fail_startup(format!("notifications/initialized failed: {error}"));
-                return;
+        {
+            let mut inner = lock(&self.inner);
+            inner.modern = modern;
+            inner.capabilities = capabilities.clone();
+        }
+        if !modern {
+            if self.is_remote() {
+                if let Err(error) =
+                    self.send_remote_rpc("notifications/initialized", None, None, self.timeouts().startup, None)
+                {
+                    self.fail_startup(format!("notifications/initialized failed: {error}"));
+                    return;
+                }
+            } else {
+                self.notify("notifications/initialized", None);
             }
-        } else {
-            self.notify("notifications/initialized", None);
         }
         let tools = if capabilities.tools {
             match self.list_all_tools() {
@@ -1474,6 +2288,257 @@ impl ServerHandle {
         })
     }
 
+    fn has_events(&self) -> bool {
+        let inner = lock(&self.inner);
+        matches!(inner.phase, Phase::Connected) && inner.modern && inner.capabilities.events
+    }
+
+    fn list_all_event_types(&self) -> Result<Vec<Value>, String> {
+        self.list_paginated(
+            "events/list",
+            "events",
+            MAX_EVENT_PAGES,
+            MAX_EVENTS,
+            "event types",
+            valid_event_type,
+        )
+    }
+
+    fn resolve_push_event(&self, server_label: &str, event_name: &str, arguments: &Value) -> Result<Value, String> {
+        if !self.has_events() {
+            return Err(format!("MCP server {server_label} is not connected or offers no events"));
+        }
+        let types = self.list_all_event_types()?;
+        let Some(event) = types
+            .iter()
+            .find(|event| event.get("name").and_then(Value::as_str) == Some(event_name))
+        else {
+            return Err(format!("No push event type {event_name} on MCP server {server_label}"));
+        };
+        let supports_push = event
+            .get("delivery")
+            .and_then(Value::as_array)
+            .is_some_and(|delivery| delivery.iter().any(|item| item.as_str() == Some("push")));
+        if !supports_push {
+            return Err(format!("No push event type {event_name} on MCP server {server_label}"));
+        }
+        let schema = event.get("inputSchema").unwrap_or(&Value::Null);
+        if !schema_matches(schema, arguments) {
+            return Err(format!("Arguments for {event_name} do not match its inputSchema"));
+        }
+        Ok(event.clone())
+    }
+
+    fn clear_event_streams(&self, reason: &str) {
+        let subs = std::mem::take(&mut *lock(&self.event_subs));
+        let cancels = std::mem::take(&mut *lock(&self.event_cancels));
+        for (_, sub) in subs {
+            let _ = sub.tx.send(McpEventStreamUpdate::StreamError(reason.to_string()));
+        }
+        for (_, cancel) in cancels {
+            if let EventCancel::Remote(flag) = cancel {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn cancel_event_stream(&self, id: u64) {
+        let local = lock(&self.event_subs).remove(&id).is_some();
+        let cancel = lock(&self.event_cancels).remove(&id);
+        if local {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": id},
+            });
+            let _ = self.send_frame(&frame);
+        } else if let Some(EventCancel::Remote(flag)) = cancel {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn handle_event_notification(&self, method: &str, params: Option<&Value>) {
+        let Some(params) = params else {
+            return;
+        };
+        let Some(id) = event_subscription_id(params) else {
+            return;
+        };
+        let Some((tx, expected_name, payload_schema, activity, silence)) = lock(&self.event_subs).get(&id).map(|sub| {
+            (
+                sub.tx.clone(),
+                sub.expected_name.clone(),
+                sub.payload_schema.clone(),
+                Arc::clone(&sub.activity),
+                Arc::clone(&sub.silence),
+            )
+        }) else {
+            return;
+        };
+        if params
+            .get("cursor")
+            .and_then(Value::as_str)
+            .is_some_and(|cursor| cursor.len() > MAX_EVENT_CURSOR_BYTES)
+        {
+            let _ = tx.send(McpEventStreamUpdate::StreamError(
+                "The MCP server sent an oversized event cursor.".to_string(),
+            ));
+            return;
+        }
+        let parsed = parse_event_update(method, params, &expected_name, &payload_schema);
+        if let Some((update, _terminal)) = parsed {
+            if method == "notifications/events/active" {
+                if let Some(ms) = params.get("heartbeatMs").and_then(Value::as_u64).filter(|ms| *ms > 0) {
+                    *lock(&silence) = Duration::from_millis(ms.saturating_mul(3));
+                }
+            }
+            *lock(&activity) = Instant::now();
+            let _ = tx.send(update);
+            // Keep the subscription record until the consumer drops the
+            // stream handle, so cancellation still notifies the server
+            // after a server-sent `terminated` notification.
+        }
+    }
+
+    fn start_event_stream(
+        self: &Arc<Self>,
+        server_label: &str,
+        event_name: &str,
+        arguments: Option<Value>,
+        cursor: Option<String>,
+    ) -> Result<McpEventStream, String> {
+        let check_arguments = arguments.clone().unwrap_or_else(|| json!({}));
+        if !check_arguments.is_object() {
+            return Err(format!("Arguments for {event_name} do not match its inputSchema"));
+        }
+        let event_type = self.resolve_push_event(server_label, event_name, &check_arguments)?;
+        let payload_schema = event_type.get("payloadSchema").cloned().unwrap_or_else(|| json!({}));
+        let mut params = json!({"name": event_name});
+        if let Some(arguments) = &arguments {
+            params["arguments"] = arguments.clone();
+        }
+        if let Some(cursor) = &cursor {
+            if cursor.len() > MAX_EVENT_CURSOR_BYTES {
+                return Err(format!("MCP event cursor for '{server_label}' exceeds {MAX_EVENT_CURSOR_BYTES} bytes"));
+            }
+            params["cursor"] = json!(cursor);
+            params["maxAgeMs"] = json!(EVENT_REPLAY_DEFAULT_MS);
+        }
+        if self.is_modern() {
+            params = with_modern_meta(&params);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        if self.is_remote() {
+            let remote = self.remote.as_ref().expect("remote runtime");
+            let protocol_version = lock(&remote.protocol_version).clone();
+            let config = match &self.config {
+                ServerConfig::Remote(config) => config.clone(),
+                ServerConfig::Local(_) => return Err("MCP server is not remote".to_string()),
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            lock(&self.event_cancels).insert(id, EventCancel::Remote(Arc::clone(&cancel)));
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "events/stream",
+                "params": params,
+            });
+            let server_name = self.name.clone();
+            let server_label = server_label.to_owned();
+            let expected_name = event_name.to_owned();
+            let weak = Arc::downgrade(self);
+            let open_timeout = self.timeouts().catalog;
+            let spawned = thread::Builder::new()
+                .name(format!("mcp-events-{server_name}"))
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                    if let Ok(runtime) = runtime {
+                        runtime.block_on(remote_event_stream_loop(
+                            config,
+                            server_name,
+                            server_label,
+                            protocol_version,
+                            body,
+                            id,
+                            open_timeout,
+                            expected_name,
+                            payload_schema,
+                            tx,
+                            cancel,
+                        ));
+                    }
+                    if let Some(handle) = weak.upgrade() {
+                        lock(&handle.event_cancels).remove(&id);
+                    }
+                });
+            if let Err(error) = spawned {
+                lock(&self.event_cancels).remove(&id);
+                return Err(format!("failed to start MCP event stream thread: {error}"));
+            }
+        } else {
+            let activity = Arc::new(Mutex::new(Instant::now()));
+            let silence = Arc::new(Mutex::new(EVENT_HEARTBEAT_DEFAULT));
+            lock(&self.event_subs).insert(
+                id,
+                LocalEventSub {
+                    tx: tx.clone(),
+                    expected_name: event_name.to_owned(),
+                    payload_schema,
+                    activity: Arc::clone(&activity),
+                    silence: Arc::clone(&silence),
+                },
+            );
+            lock(&self.event_cancels).insert(id, EventCancel::Local);
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "events/stream",
+                "params": params,
+            });
+            if let Err(error) = self.send_frame(&frame) {
+                lock(&self.event_subs).remove(&id);
+                lock(&self.event_cancels).remove(&id);
+                return Err(error);
+            }
+            let weak = Arc::downgrade(self);
+            let server_name = self.name.clone();
+            let watch_tx = tx.clone();
+            let watchdog = thread::Builder::new()
+                .name(format!("mcp-events-wd-{server_name}"))
+                .spawn(move || {
+                    loop {
+                        thread::sleep(Duration::from_millis(25));
+                        let Some(handle) = weak.upgrade() else {
+                            return;
+                        };
+                        if !lock(&handle.event_subs).contains_key(&id) {
+                            return;
+                        }
+                        let last = *lock(&activity);
+                        let allowed = *lock(&silence);
+                        if Instant::now().duration_since(last) >= allowed {
+                            let _ = watch_tx.send(McpEventStreamUpdate::StreamError(format!(
+                                "MCP server {server_name} stopped sending event stream heartbeats"
+                            )));
+                            return;
+                        }
+                    }
+                });
+            if let Err(error) = watchdog {
+                lock(&self.event_subs).remove(&id);
+                lock(&self.event_cancels).remove(&id);
+                return Err(format!("failed to start MCP event stream watchdog: {error}"));
+            }
+        }
+        Ok(McpEventStream {
+            handle: Arc::clone(self),
+            request_id: id,
+            rx,
+            closed: false,
+        })
+    }
+
     fn refresh_dirty_catalogs(&self) {
         let (refresh_tools, refresh_resources, refresh_prompts, capabilities) = {
             let mut inner = lock(&self.inner);
@@ -1627,6 +2692,10 @@ impl ServerHandle {
                 };
                 let _ = self.send_frame(&response);
             } else {
+                if method.starts_with("notifications/events/") {
+                    self.handle_event_notification(method, object.get("params"));
+                    return;
+                }
                 match method {
                     "notifications/tools/list_changed" => self.mark_tools_dirty(),
                     "notifications/resources/list_changed" => self.mark_resources_dirty(),
@@ -1642,6 +2711,15 @@ impl ServerHandle {
         let Some(id) = object.get("id").and_then(Value::as_u64) else {
             return;
         };
+        if let Some(tx) = lock(&self.event_subs).get(&id).map(|sub| sub.tx.clone()) {
+            if let Some(error) = object.get("error").filter(|value| !value.is_null()) {
+                let (code, message, _) = parse_event_error(error);
+                let _ = tx.send(McpEventStreamUpdate::Rejected { code, message });
+            } else {
+                let _ = tx.send(McpEventStreamUpdate::End);
+            }
+            return;
+        }
         let Some(sender) = lock(&self.inner).pending.remove(&id) else {
             return;
         };
@@ -1711,6 +2789,17 @@ fn sanitize_error_text(text: &str) -> String {
     format!("{}...", &trimmed[..end])
 }
 
+fn initialize_supports_modern_fallback(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("-32601")
+        || lower.contains("method not found")
+        || lower.contains("unknown method")
+        || lower.contains("unsupported")
+        || lower.contains("http 400")
+        || lower.contains("http 404")
+        || lower.contains("not initialized")
+}
+
 fn validate_remote_initialize_result(result: &Value) -> Result<(), String> {
     let Some(object) = result.as_object() else {
         return Err("result was not an object".to_string());
@@ -1722,7 +2811,7 @@ fn validate_remote_initialize_result(result: &Value) -> Result<(), String> {
     else {
         return Err("result missing protocolVersion".to_string());
     };
-    if !matches!(version, "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25") {
+    if !matches!(version, "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" | "2026-07-28") {
         return Err(format!("unsupported protocol version '{version}'"));
     }
     if let Some(capabilities) = object.get("capabilities")
@@ -2518,8 +3607,10 @@ fn stop_handle(handle: Arc<ServerHandle>) {
         inner.prompts.clear();
         inner.prompts_dirty = false;
         drop(inner);
+        let stopped = format!("MCP server '{}' stopped", handle.name);
+        handle.clear_event_streams(&stopped);
         for (_, tx) in pending {
-            let _ = tx.send(Err(format!("MCP server '{}' stopped", handle.name)));
+            let _ = tx.send(Err(stopped.clone()));
         }
         handle.cv.notify_all();
     }
@@ -3465,6 +4556,72 @@ pub async fn call_tool(directory: &str, server: &str, tool: &str, arguments: Val
     tokio::task::spawn_blocking(move || call_tool_blocking(&directory, &server, &tool, &arguments, session_id.as_deref()))
         .await
         .map_err(|error| format!("MCP tool call task failed: {error}"))?
+}
+
+fn wait_handle_ready_for_call(handle: &Arc<ServerHandle>) -> Result<(), String> {
+    let deadline = Instant::now() + handle.timeouts().startup + handle.timeouts().catalog + Duration::from_millis(100);
+    handle.wait_until_ready(deadline)
+}
+
+/// List every valid event type advertised by a connected MCP server
+/// (`events/list`, all delivery modes).
+pub fn list_mcp_events_blocking(directory: &str, server: &str) -> Result<Vec<Value>, String> {
+    if directory.is_empty() || server.is_empty() {
+        return Err("MCP event list requires a directory and server".to_string());
+    }
+    let handle = handle_for_call(directory, server)?;
+    wait_handle_ready_for_call(&handle)?;
+    if !handle.has_events() {
+        return Err(format!("MCP server {server} is not connected or offers no events"));
+    }
+    handle.list_all_event_types()
+}
+
+/// Validate an MCP event type offers push delivery and that the arguments
+/// match its input schema (`AutomationEvent.check`).
+pub fn check_mcp_event_blocking(directory: &str, server: &str, event_name: &str, arguments: &Value) -> Result<Value, String> {
+    if directory.is_empty() || server.is_empty() {
+        return Err("MCP event check requires a directory and server".to_string());
+    }
+    if event_name.is_empty() {
+        return Err(format!("No push event type {event_name} on MCP server {server}"));
+    }
+    let normalized = if arguments.is_null() {
+        json!({})
+    } else if arguments.is_object() {
+        arguments.clone()
+    } else {
+        return Err(format!("Arguments for {event_name} do not match its inputSchema"));
+    };
+    let handle = handle_for_call(directory, server)?;
+    wait_handle_ready_for_call(&handle)?;
+    handle.resolve_push_event(server, event_name, &normalized)
+}
+
+/// Open a live `events/stream` subscription for one push event type.
+/// Arguments are optional in the stream params; validation treats absent
+/// arguments as `{}`. The stream starts from `cursor` when present (with
+/// the default one-hour replay window) or from now otherwise.
+pub async fn open_mcp_event_stream(
+    directory: &str,
+    server: &str,
+    event_name: &str,
+    arguments: Option<Value>,
+    cursor: Option<String>,
+) -> Result<McpEventStream, String> {
+    let directory = directory.to_string();
+    let server = server.to_string();
+    let event_name = event_name.to_string();
+    tokio::task::spawn_blocking(move || -> Result<McpEventStream, String> {
+        if directory.is_empty() || server.is_empty() || event_name.is_empty() {
+            return Err("MCP event stream requires a directory, server, and event name".to_string());
+        }
+        let handle = handle_for_call(&directory, &server)?;
+        wait_handle_ready_for_call(&handle)?;
+        handle.start_event_stream(&server, &event_name, arguments, cursor)
+    })
+    .await
+    .map_err(|error| format!("MCP event stream task failed: {error}"))?
 }
 
 /// Upstream-shaped status rows for every configured server of `dir`,
@@ -4768,5 +5925,187 @@ for line in sys.stdin:
             assert!(!alive, "killed MCP child {pid} should be gone");
         }
         cleanup(&dir_str, "shut", &root);
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[test]
+    fn schema_matches_required_types_and_additional_properties() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"build": {"type": "integer"}, "status": {"enum": ["ok", "fail"]}},
+            "required": ["build"],
+            "additionalProperties": false
+        });
+        assert!(schema_matches(&schema, &json!({"build": 7})));
+        assert!(schema_matches(&schema, &json!({"build": 7, "status": "ok"})));
+        assert!(!schema_matches(&schema, &json!({"build": "wrong"})));
+        assert!(!schema_matches(&schema, &json!({"build": 7, "unexpected": true})));
+        assert!(!schema_matches(&schema, &json!({})));
+        assert!(!schema_matches(&schema, &json!({"build": 7, "status": "other"})));
+        assert!(!schema_matches(&schema, &json!([])));
+        let any = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
+        assert!(schema_matches(&any, &json!("x")));
+        assert!(schema_matches(&any, &Value::Null));
+        assert!(!schema_matches(&any, &json!(1)));
+        let array = json!({"type": "array", "items": {"type": "integer"}});
+        assert!(schema_matches(&array, &json!([1, 2, 3])));
+        assert!(!schema_matches(&array, &json!([1, "two"])));
+    }
+
+    #[test]
+    fn parse_event_updates_enforces_subscription_schema_and_names() {
+        let meta = json!({"_meta": {"io.modelcontextprotocol/subscriptionId": 7}});
+        let mut active_params = json!({"cursor": "c0", "truncated": true, "heartbeatMs": 30_000});
+        active_params["_meta"] = meta["_meta"].clone();
+        let (active, terminal) = parse_event_update("notifications/events/active", &active_params, "job.finished", &json!({}))
+            .expect("active update");
+        assert!(!terminal);
+        assert_eq!(
+            active,
+            McpEventStreamUpdate::Active { cursor: Some("c0".to_string()), truncated: true }
+        );
+
+        let payload_schema = json!({
+            "type": "object",
+            "properties": {"status": {"type": "string"}},
+            "required": ["status"]
+        });
+        let mut event_params = json!({
+            "eventId": "e1",
+            "name": "job.finished",
+            "timestamp": "2026-11-10T00:00:00Z",
+            "data": {"status": "ok"},
+            "cursor": "c1"
+        });
+        event_params["_meta"] = meta["_meta"].clone();
+        let (update, terminal) =
+            parse_event_update("notifications/events/event", &event_params, "job.finished", &payload_schema)
+                .expect("event update");
+        assert!(!terminal);
+        assert_eq!(
+            update,
+            McpEventStreamUpdate::Event {
+                id: "e1".to_string(),
+                name: "job.finished".to_string(),
+                timestamp: "2026-11-10T00:00:00Z".to_string(),
+                data: json!({"status": "ok"}),
+                cursor: Some("c1".to_string()),
+            }
+        );
+        // Wrong event name/data schema are dropped.
+        let wrong_name = parse_event_update("notifications/events/event", &event_params, "other", &payload_schema);
+        assert!(wrong_name.is_none());
+        let mut wrong_data = event_params.clone();
+        wrong_data["data"] = json!({"status": 1});
+        assert!(parse_event_update("notifications/events/event", &wrong_data, "job.finished", &payload_schema).is_none());
+        let mut invalid_name = event_params.clone();
+        invalid_name["name"] = json!("");
+        // Name must equal expected_name, so unknown/malformed names already drop.
+        assert!(parse_event_update("notifications/events/event", &invalid_name, "job.finished", &payload_schema).is_none());
+
+        // Active grants require a positive heartbeatMs; event timestamps must be ISO-8601.
+        assert!(
+            parse_event_update("notifications/events/active", &json!({"cursor": "c0"}), "job.finished", &json!({}))
+                .is_none()
+        );
+        let mut bad_timestamp = event_params.clone();
+        bad_timestamp["timestamp"] = json!("not-a-time");
+        assert!(parse_event_update("notifications/events/event", &bad_timestamp, "job.finished", &payload_schema).is_none());
+
+        let heartbeat = parse_event_update(
+            "notifications/events/heartbeat",
+            &json!({"cursor": null, "_meta": {"io.modelcontextprotocol/subscriptionId": 7}}),
+            "job.finished",
+            &payload_schema,
+        );
+        assert_eq!(
+            heartbeat,
+            Some((McpEventStreamUpdate::Heartbeat { cursor: None }, false))
+        );
+        let terminated = parse_event_update(
+            "notifications/events/terminated",
+            &json!({"error": {"code": -32024, "message": "revoked", "data": {"why": "policy"}}}),
+            "job.finished",
+            &payload_schema,
+        );
+        assert_eq!(
+            terminated,
+            Some((
+                McpEventStreamUpdate::Terminated {
+                    code: Some(-32024),
+                    message: "revoked".to_string(),
+                    data: Some(json!({"why": "policy"})),
+                },
+                true
+            ))
+        );
+    }
+
+    #[test]
+    fn live_sse_parser_handles_chunk_boundaries_crlf_and_multiline_data() {
+        let mut parser = LiveSseParser::new();
+        let mut out = Vec::new();
+        parser
+            .feed(b": keepalive\r\ndata: {\"a\":\r\n", &mut out)
+            .expect("feed partial");
+        assert!(out.is_empty());
+        parser.feed(b"data: 1}\r\n\r\ndata: second\n\n", &mut out).expect("feed complete");
+        assert_eq!(out, vec!["{\"a\":\n1}".to_string(), "second".to_string()]);
+        out.clear();
+        parser.feed(b"data: tail", &mut out).expect("feed tail");
+        parser.finish(&mut out).expect("finish");
+        assert_eq!(out, vec!["tail".to_string()]);
+        let mut oversized = LiveSseParser::new();
+        let big = format!("data: {}\n", "x".repeat(MAX_FRAME_BYTES + 1));
+        assert!(oversized.feed(big.as_bytes(), &mut out).is_err());
+    }
+
+    #[test]
+    fn event_stream_process_json_routes_updates_and_terminals() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let schema = json!({"type": "object"});
+        let event = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/events/event",
+            "params": {
+                "eventId": "e1",
+                "name": "job.finished",
+                "timestamp": "2026-11-10T00:00:00Z",
+                "data": {},
+                "cursor": "c1",
+                "_meta": {"io.modelcontextprotocol/subscriptionId": 3}
+            }
+        });
+        assert!(!event_stream_process_json(&event, 3, "job.finished", &schema, &tx));
+        assert!(matches!(rx.try_recv(), Ok(McpEventStreamUpdate::Event { id, .. }) if id == "e1"));
+        // Another stream id is ignored.
+        assert!(!event_stream_process_json(&event, 4, "job.finished", &schema, &tx));
+        assert!(rx.try_recv().is_err());
+        // Close response ends the stream.
+        let close = json!({"jsonrpc": "2.0", "id": 3, "result": {"resultType": "complete"}});
+        assert!(event_stream_process_json(&close, 3, "job.finished", &schema, &tx));
+        assert!(matches!(rx.try_recv(), Ok(McpEventStreamUpdate::End)));
+        // Error response rejects it.
+        let error = json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32024, "message": "Forbidden"}});
+        assert!(event_stream_process_json(&error, 5, "job.finished", &schema, &tx));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(McpEventStreamUpdate::Rejected { code: Some(-32024), message }) if message == "Forbidden"
+        ));
+        // Termination notification is terminal.
+        let term = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/events/terminated",
+            "params": {
+                "error": {"code": -32024, "message": "gone"},
+                "_meta": {"io.modelcontextprotocol/subscriptionId": 9}
+            }
+        });
+        assert!(event_stream_process_json(&term, 9, "job.finished", &schema, &tx));
+        assert!(matches!(rx.try_recv(), Ok(McpEventStreamUpdate::Terminated { .. })));
     }
 }

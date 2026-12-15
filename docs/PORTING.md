@@ -31,7 +31,7 @@ This section supersedes earlier-round statements below where they conflict.
 | Persistent PTY + connect tickets | src/pty_ws.rs `PersistentPtyHub` + `TicketStore` (both held in AppState as `pty_persistent`/`pty_tickets` in src/main.rs; `TicketStore::mint`/`consume` wired in the persistent-pty handlers in src/routes_misc.rs) — caveat: those handlers are backed by `PtyHub` live children + static `PERSISTENT_PTYS` metadata (round 23: hub children drain stdout/stderr into a bounded 2 MiB replay ring from spawn, and Info `output` offsets, snapshot/read text and connect replay read the live handle directly — `PERSISTENT_REPLAY_CAPACITY_BYTES` in src/pty_ws.rs, persistent handlers in src/routes_misc.rs); `PersistentPtyHub` is bookkeeping only (spawns nothing, no process-global bridge in its `snapshot`) and is not the route backing store |
 | Experimental space sync | src/space.rs `SpaceStore` (MVS; `space_store` in AppState, handlers in src/routes_misc/pty_routes.rs) — transactional SQLite persistence in shared `Db` (`space`/`space_state`/`space_order` tables), one-time legacy `.space.json` import, writes fail without mutating memory |
 | Experimental blob/media | `blobs`/`blob_catalog`/`blob_refs` tables + DB-first catalog API (`put_catalog2_with_blob`, `put_catalog2_with_blob_file`, `get_catalog_wire`, `list_catalog_wire_page`, `patch_catalog_full`, `delete_catalog`) in src/storage.rs; handlers (`blob_*`/`media_get`) in src/routes_misc.rs, prompt-path externalize in src/session.rs `Engine::externalize_attachments` — DB-first (no full-byte in-memory static): bytes+catalog written atomically in one transaction, newest-first cursor pagination whose cursor carries its session/mime filter, patch/delete persisted in the DB, restart-durable; streaming upload helpers in src/upload.rs: `POST /api/experimental/blob` streams to a bounded temp file (512 MiB cap `BLOB_MAX_UPLOAD_BYTES`) with incremental SHA-256, then inserts bytes into SQLite via incremental blob I/O without a full-body RAM buffer; fs write streams to a same-directory temp and atomically renames (explicit 2 MiB cap, JSON/raw forms preserved); session import uses an explicit bounded 2 MiB body reader with clear 413 and existing rollback cleanup (`tests/upload_streaming.rs`, `tests/blob_store.rs`, `tests/session_import_cleanup.rs`) |
-| MCP runtime | `src/mcp_runtime.rs` supports configured local stdio and remote Streamable HTTP servers (spawn per `(directory, name)`, `initialize`/`notifications/initialized`, paginated `tools/list`/`resources/list`/`resources/templates/list`/`prompts/list`, capability-gated bounded `resources/read`/`prompts/get`, `tools/call`, lazy list-change refresh, reconnect/respawn); session prompt-loop exposure in src/session.rs adds configured MCP tools, resources/prompts/skills and attached client-MCP precedence; handlers in src/routes_misc/mcp_routes.rs wire `/api/mcp`, `/api/mcp/resource`, `/api/skill`, connect/disconnect/add/remove and MCP Apps routes; `/api/location/reload` and shutdown reap servers |
+| MCP runtime | `src/mcp_runtime.rs` supports configured local stdio and remote Streamable HTTP servers (spawn per `(directory, name)`, legacy `initialize`/`notifications/initialized` with modern `2026-07-28` `server/discover` fallback, paginated `tools/list`/`resources/list`/`resources/templates/list`/`prompts/list`, capability-gated bounded `resources/read`/`prompts/get`, `tools/call`, lazy list-change refresh, reconnect/respawn, MCP Events `events/list`/local push-schema `check`/live `events/stream` over stdio and HTTP SSE); session prompt-loop exposure in src/session.rs adds configured MCP tools, resources/prompts/skills, `opencode_list_mcp_events`, and attached client-MCP precedence; handlers in src/routes_misc/mcp_routes.rs wire `/api/mcp`, `/api/mcp/resource`, `/api/skill`, connect/disconnect/add/remove and MCP Apps routes; `/api/location/reload` and shutdown reap servers |
 | Server pairing | src/pairing.rs `PairingStore` (in-memory codes/tokens) + `pair_create`/`pair_connect` handlers in src/main.rs (`POST /api/pair`, `GET /auth/connect/{code}`) — registered as part of the round-8 212/212 route set |
 | One-shot text generation | `generate_text` in src/providers/mod.rs + `generate_text_handler` in src/routes_misc.rs |
 | Decisions generator | `parse_decisions_request`/`generate_decisions` in src/providers/mod.rs + `generate_decisions_handler` in src/routes_misc.rs (`POST /api/experimental/generate/decisions`) |
@@ -137,8 +137,8 @@ is no full plugin host).
 | Space | `src/space.rs` `SpaceStore` | Spec `Space.*` sync/store, bus-backed subscribe, `<db>.space.json` sidecar persistence by default (`with_db_path`), failures logged |
 | Machine | `src/machine.rs` `MachineStore`, `src/machine_workspace.rs`, `src/tunnel_ws.rs`, `src/machine_iroh.rs` | Invite/ticket store, local machine routes, workspace registry, Noise XX Link over WS (Frames echo, r32) and over Iroh QUIC (endpoint/dial/relays/serve, r42–r44); home-side peer dispatch (`src/machine_driver.rs`) landed r42–r46; in-repo `opencode-rust worker stdio` now implements process lifecycle (start/stdin/attach/kill/release/outputFile) and the worker↔worker peer data plane; cross-run against external `opencode-worker` binary remains unverified |
 | Artifact | Artifact routes + local store in `src/routes_misc.rs` | `experimental.artifacts` gate, local on-disk provider under `<directory>/.opencode/artifacts/<id>/` |
-| Automation | Automation routes in `src/routes_misc.rs` | Experimental CRUD/pause/resume/runNow; persisted in SQLite; background scheduler (`spawn_automation_scheduler`, 150 ms) fires due `at`/`every`/`cron` runs with per-id claims (`automation_claim`), serialized runs, and disabled-directory skip, with lazy ticks on list/get/resume; event triggers are still rejected over stateless HTTP |
-| MCP runtime | `src/mcp_runtime.rs`; handlers in `src/routes_misc.rs`; prompt-loop exposure in `src/session.rs` | Configured local stdio servers: spawn per `(directory, name)`, `initialize`/`notifications/initialized` handshake, paginated `tools/list` cache, bounded framing/stderr/timeouts, `tools/call` routing, lazy `list_changed` refresh, reconnect/respawn; `/api/mcp` + PUT/DELETE/connect/disconnect wired to the runtime; attached client-MCP tools take precedence over configured local tools; `/api/location/reload` shuts down directory servers and main shutdown calls `shutdown_all`; no remote runtime, resources/prompts/skills, or real MCP Apps calls (see Limitations) |
+| Automation | `src/routes_misc/automation.rs`; scheduler in `src/main.rs` | Experimental CRUD/pause/resume/runNow; persisted in SQLite; background scheduler (`spawn_automation_scheduler`, 150 ms) fires due `at`/`every`/`cron` runs with per-id claims (`automation_claim`), serialized runs, and disabled-directory skip, with lazy ticks on list/get/resume. Session tools expose `automation_create/list/pause/resume/delete` and `opencode_list_mcp_events`; event watches validate trigger args, require `opencode_watch_mcp_event`, follow push streams with cursor/seen checkpoints, run prompt/code actions with untrusted event formatting and 32 KiB skip, admit code `send` handoffs before state/done/cursor commit, replay from saved cursor on resume, and pause/expire/disable on revocation/terminal/expiry/config; stateless HTTP event-trigger create still returns the local-session tool-call error |
+| MCP runtime | `src/mcp_runtime.rs`; handlers in `src/routes_misc/mcp_routes.rs`; prompt-loop exposure in `src/session.rs` | Configured local stdio and remote Streamable HTTP servers: spawn/handshake (`initialize` with `2026-07-28` `server/discover` fallback), paginated tools/resources/templates/prompts caches with bounded framing/stderr/timeouts, `tools/call` routing, lazy `list_changed` refresh, reconnect/respawn, capability-gated resources/prompts/skills/Apps, MCP Events (`events/list`, local push-schema `check`, `events/stream` over stdio and HTTP SSE with cursor/replay/heartbeat/termination and cancellation); `/api/mcp` lifecycle routes wired; attached client-MCP tools take precedence; `/api/location/reload` and main shutdown reap servers; residual limit: no `subscriptions/listen` auto-relist |
 
 Registration is not behavioral completeness: 212/212 means every spec
 operation resolves to a handler, not that every response branch matches
@@ -285,8 +285,16 @@ stores (see Limitations).
   (`automation_claim`) before execution, runs sharing a global tick lock are
   serialized, and automations in directories where automations are disabled
   are skipped. List/get/resume also tick synchronously so API reads are
-  never stale; event-trigger automations are still rejected over stateless
-  HTTP (`"Create an event automation from a tool call in a local session"`).
+  never stale. Event-trigger watches are created from local session tools
+  (`automation_create` with invocation identity) after permission, push
+  capability, and input-schema checks, then followed by per-automation
+  background tasks (`events/stream`) with `_eventPosition` cursor/seen
+  checkpoints hidden from `automation_info`; prompt/code actions receive the
+  untrusted event input, oversized prompts skip with cursor advance, code
+  `send` handoffs admit before state/done/cursor commit, and pause/resume/
+  delete/terminal/expiry/config-disable stop or restart watches as upstream.
+  Stateless HTTP event-trigger creation still rejects with
+  `"Create an event automation from a tool call in a local session"`.
 - **MCP.** Configured `type: "local"` stdio servers run through
   `src/mcp_runtime.rs`: one process per `(directory, name)`, line-delimited
   JSON-RPC `initialize` handshake/response, `notifications/initialized`,
@@ -308,12 +316,14 @@ stores (see Limitations).
   and `combine_mcp_tool_routes` gives attached client-MCP tools precedence
   over configured local tools of the same mapped name; calls route to
   `client_mcp_call_tool` for attached servers and to the runtime's blocking
-  call (offloaded, cancellable) for local ones. Still absent: remote MCP
-  servers (parsed as `Remote`, never spawned by this runtime), MCP
-  resources/prompts/skills (`/api/mcp/resource` returns an empty catalog;
-  no `resources/list`/`prompts/list` calls), and real MCP Apps calls
-  (`mcp_app_call` returns a stub `{"isError":true,"content":[]}` when the
-  app gate passes, `mcp_app_resource` is forbidden).
+  call (offloaded, cancellable) for local ones. Remote Streamable HTTP
+  servers share the same runtime with session ids, protocol headers,
+  JSON/SSE replies, reconnect handling, and capability-gated
+  resources/prompts/skills/Apps. Modern `2026-07-28` servers fall back from
+  `initialize` to `server/discover`; MCP Events add paginated `events/list`,
+  local push-schema validation, and live `events/stream` over stdio and HTTP
+  SSE with cancellation, replay cursor, and heartbeat timeout (all streams).
+  Residual MCP event limit: no `subscriptions/listen` auto-relist.
 - **Blob/media.** See Storage above: DB-first catalog/bytes, atomic
   `put_catalog2_with_blob`/`put_catalog2_with_blob_file`, newest-first
   filter-carrying cursor pagination (`list_catalog_wire_page`), DB-persisted
@@ -330,7 +340,7 @@ stores (see Limitations).
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **366 active pass, 0 fail, 7 pending** | `tests/official_*.rs`; **366 active** (incl. 3 auth regressions, 5 session-stream tests, machine-routes pins, shell/spawn legs r42–r45, RPC trio flipped r47, phase-0 known-method leg, windows-share leg); pending = 7 `#[ignore]` anchors (5 events + 2 experimental + 0 mcp); recomputed by anchored grep (373 `official_*` `#[test]`/`#[tokio::test]` attrs − 7 ignores = 366); bot block confirms 366/366, 7 pending (HEAD `cb49fc9`); newer suites in separate non-`official_*` files (`tests/automation_scheduler.rs`, `tests/blob_store.rs`, `tests/local_mcp_runtime.rs`) do not change the official count |
+| Rust ported official suites | **366 active pass, 0 fail, 7 pending** | `tests/official_*.rs`; **366 active** (incl. 3 auth regressions, 5 session-stream tests, machine-routes pins, shell/spawn legs r42–r45, RPC trio flipped r47, phase-0 known-method leg, windows-share leg); pending = 7 `#[ignore]` anchors (5 events + 2 experimental + 0 mcp); recomputed by anchored grep (373 `official_*` `#[test]`/`#[tokio::test]` attrs − 7 ignores = 366); bot block confirms 366/366, 7 pending (HEAD `cb49fc9`); newer suites in separate non-`official_*` files (`tests/automation_events.rs`, `tests/automation_scheduler.rs`, `tests/blob_store.rs`, `tests/local_mcp_runtime.rs`, `tests/remote_mcp_runtime.rs`) do not change the official count |
 | Upstream A | **57/57 pass, 0 fail** | 22 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot) and `browser-tunnel` 2 gated (r42); arithmetic vs the r36 ledger: 51/51 (20 files) + `process` 4 + `browser-tunnel` 2 = 57/57 (22 files) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
 | Upstream C-partial | **36/36 pass, 0 fail** | 15 files (upstream-c `FILES=` list, grep-counted): `artifact` 1, `client-mcp` 6, `codemode-api` 1, `job` 1, `machine-workspace-routes` 2, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 = 36 (per-file passes sum to 36 in the cached `upstream-c.json`, verified this round) |
@@ -481,11 +491,13 @@ What these numbers do **not** mean:
    package to OpenAI-compatible chat, Anthropic Messages, Google
    GenerateContent, Azure chat completions, or AWS Bedrock Converse
    streaming (`google-vertex`/Bedrock Mantle unclaimed; see Provider stack).
-   Local stdio MCP tools run end-to-end (handshake, paginated `tools/list`,
-   `tools/call`, lazy `list_changed` refresh, respawn), but there is still
-   no remote MCP runtime, no MCP resources/prompts/skills surface beyond an
-   empty `/api/mcp/resource` catalog, and no real MCP Apps calls (the app
-   call route returns a stub `isError` body). Blob storage is DB-first with
+   Local stdio and remote Streamable HTTP MCP tools run end-to-end
+   (handshake with modern `server/discover` fallback, paginated `tools/list`,
+   `tools/call`, lazy `list_changed` refresh, respawn), with
+   resources/prompts/skills/Apps and MCP Events (`events/list`,
+   `events/stream` with local schema checks; residual limit: no
+   `subscriptions/listen` auto-relist).
+   Blob storage is DB-first with
    a bounded 512 MiB streamed upload on `POST /api/experimental/blob`
    (guarded temp file + incremental SHA-256 + incremental SQLite blob I/O),
    session import uses an explicit bounded 2 MiB streaming body reader with
@@ -493,7 +505,9 @@ What these numbers do **not** mean:
    rename under the same explicit 2 MiB cap. Automation's background scheduler
    (`spawn_automation_scheduler`) covers `at`/`every`/`cron` with per-id
    claims and disabled-directory skip (plus lazy ticks on list/get/resume);
-   event triggers remain rejected over stateless HTTP.
+   event watches run via local session tools with MCP event follow,
+   checkpointing and pause/resume authorization, while stateless HTTP event
+   creation remains rejected.
    Sync tools/DB still block the async prompt loop.
 7. **Key-gated provider paths.** Go/OpenRouter live smokes and live
    `generate_text` are manual and never CI. Voice is workspace-entitlement
@@ -501,8 +515,9 @@ What these numbers do **not** mean:
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
    `docs/r17-video.md`). The 366-test figure (373 `official_*` attrs − 7 anchored
    ignores; bot block 366/366 at `cb49fc9`) is hermetic and excludes
-   these; `tests/automation_scheduler.rs`, `tests/blob_store.rs`, and
-   `tests/local_mcp_runtime.rs` are separate suites outside `official_*`
+   these; `tests/automation_events.rs`, `tests/automation_scheduler.rs`,
+   `tests/blob_store.rs`, `tests/local_mcp_runtime.rs`, and
+   `tests/remote_mcp_runtime.rs` are separate suites outside `official_*`
    and do not change the 366/7 count.
    Live Go smoke re-verified r45 (`docs/r45-live-smoke.md`): exit 0,
    `deepseek-v4.1-flash` persisted (glm-5.2 leg provider-entitlement).

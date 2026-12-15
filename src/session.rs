@@ -747,6 +747,12 @@ impl Engine {
     /// `"global"` for the server directory, else `proj_…` derived from
     /// the directory's project key (see `project_id_for_directory`).
     pub fn create_session_with(&self, input: CreateSessionInput) -> Result<Value, SessionError> {
+        self.create_session_with_id(None, input)
+    }
+
+    /// [`Engine::create_session_with`] with an explicit session id for
+    /// deterministic automation child sessions (`ses_<automation>_<run>`).
+    pub fn create_session_with_id(&self, explicit_id: Option<String>, input: CreateSessionInput) -> Result<Value, SessionError> {
         let parent = match input.parent_id.as_deref() {
             Some(parent_id) => Some(
                 self.find_info(parent_id)
@@ -790,7 +796,7 @@ impl Engine {
             .as_ref()
             .and_then(|p| p.get("projectID").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .unwrap_or_else(|| project_id_for_directory(&directory, &self.directory));
-        let id = gen_id("ses");
+        let id = explicit_id.unwrap_or_else(|| gen_id("ses"));
         let (pid, mid) = model
             .as_ref()
             .and_then(|m| Some((m.get("providerID")?.as_str()?.to_string(), m.get("id")?.as_str()?.to_string())))
@@ -3776,6 +3782,58 @@ impl Engine {
                             )
                         }
                     }
+                } else if (tools::is_automation_tool(&call.name) && crate::routes_misc::automations_enabled(&self.directory))
+                    || tools::is_mcp_events_tool(&call.name)
+                {
+                    let invocation = crate::routes_misc::AutomationInvocation {
+                        session_id: session_id.to_string(),
+                        agent: agent.clone(),
+                        message_id: assistant_id.clone(),
+                        tool_call_id: call.id.clone(),
+                    };
+                    let outcome = execute_automation_or_events_tool(
+                        self,
+                        &self.directory,
+                        &call.name,
+                        &call.input,
+                        invocation,
+                    )
+                    .await;
+                    match outcome {
+                        Ok(text) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
+                            successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
+                            completed_tool_part(&call.id, &call.name, input, &text, started, now_ms())
+                        }
+                        Ok(_) => {
+                            cancelled_during_tools = true;
+                            tool_error_part(
+                                &call.id,
+                                &call.name,
+                                input,
+                                "aborted",
+                                "Tool execution interrupted",
+                                started,
+                                now_ms(),
+                                false,
+                            )
+                        }
+                        Err(message) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
+                            tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true)
+                        }
+                        Err(_) => {
+                            cancelled_during_tools = true;
+                            tool_error_part(
+                                &call.id,
+                                &call.name,
+                                input,
+                                "aborted",
+                                "Tool execution interrupted",
+                                started,
+                                now_ms(),
+                                false,
+                            )
+                        }
+                    }
                 } else if let Some(plugin_tool) = plugin_tool_infos.iter().find(|tool| tool.id == call.name) {
                     let plugin_ctx = serde_json::json!({
                         "sessionID": session_id,
@@ -4372,6 +4430,123 @@ async fn execute_mcp_content_tool(directory: &str, name: &str, args: &Value) -> 
     tokio::task::spawn_blocking(move || mcp_content_tool_blocking(&directory, &name, &args))
         .await
         .map_err(|error| format!("MCP content tool task failed: {error}"))?
+}
+
+/// Execute one automation CRUD tool or the MCP events listing tool from
+/// inside the local session prompt loop. Event watch creation receives the
+/// invoking tool call identity (upstream `Permission.invocation(context)`).
+async fn execute_automation_or_events_tool(
+    engine: &Engine,
+    default_directory: &str,
+    name: &str,
+    args: &Value,
+    invocation: crate::routes_misc::AutomationInvocation,
+) -> Result<String, String> {
+    match name {
+        "opencode_list_mcp_events" => {
+            let Some(server) = args
+                .get("server")
+                .and_then(Value::as_str)
+                .filter(|server| !server.is_empty())
+                .map(str::to_owned)
+            else {
+                return Err("server is required".to_string());
+            };
+            let directory = default_directory.to_string();
+            let server_for_call = server.clone();
+            let types = tokio::task::spawn_blocking(move || {
+                crate::mcp_runtime::list_mcp_events_blocking(&directory, &server_for_call)
+            })
+            .await
+            .map_err(|error| format!("MCP events list task failed: {error}"))?
+            .map_err(|error| {
+                if error.ends_with("not connected or offers no events") {
+                    format!("MCP server \"{server}\" is not connected or sends no events")
+                } else {
+                    error
+                }
+            })?;
+            let events: Vec<Value> = types
+                .into_iter()
+                .filter(|event| {
+                    event
+                        .get("delivery")
+                        .and_then(Value::as_array)
+                        .is_some_and(|delivery| delivery.iter().any(|mode| mode.as_str() == Some("push")))
+                })
+                .map(|event| {
+                    let mut out = serde_json::Map::new();
+                    out.insert("server".to_string(), serde_json::json!(server));
+                    if let Some(event_name) = event.get("name") {
+                        out.insert("event".to_string(), event_name.clone());
+                    }
+                    if let Some(description) = event.get("description").filter(|value| !value.is_null()) {
+                        out.insert("description".to_string(), description.clone());
+                    }
+                    if let Some(args) = event.get("inputSchema") {
+                        out.insert("args".to_string(), args.clone());
+                    }
+                    if let Some(data) = event.get("payloadSchema") {
+                        out.insert("data".to_string(), data.clone());
+                    }
+                    Value::Object(out)
+                })
+                .collect();
+            Ok(serde_json::json!({"events": events}).to_string())
+        }
+        "automation_create" => {
+            let directory = session_lookup_directory(engine, &invocation.session_id)
+                .unwrap_or_else(|| default_directory.to_string());
+            let mut parsed = if args.is_object() { args.clone() } else { serde_json::json!({}) };
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.insert("sessionID".to_string(), serde_json::json!(invocation.session_id));
+            }
+            let entry = crate::routes_misc::create_automation_internal(
+                engine,
+                &directory,
+                parsed,
+                Some(invocation),
+            )
+            .await
+            .map_err(|error| error.message())?;
+            Ok(crate::routes_misc::automation_info(&entry).to_string())
+        }
+        "automation_list" => {
+            let value = crate::routes_misc::automation_tool_list(engine, &invocation.session_id)?;
+            Ok(value.to_string())
+        }
+        "automation_pause" => {
+            let id = required_automation_id(args)?;
+            let value = crate::routes_misc::automation_tool_set_paused(engine, &invocation.session_id, &id, true)?;
+            Ok(value.to_string())
+        }
+        "automation_resume" => {
+            let id = required_automation_id(args)?;
+            let value = crate::routes_misc::automation_tool_set_paused(engine, &invocation.session_id, &id, false)?;
+            Ok(value.to_string())
+        }
+        "automation_delete" => {
+            let id = required_automation_id(args)?;
+            let value = crate::routes_misc::automation_tool_delete(engine, &invocation.session_id, &id)?;
+            Ok(value.to_string())
+        }
+        _ => Err(format!("unknown automation tool {name}")),
+    }
+}
+
+fn required_automation_id(args: &Value) -> Result<String, String> {
+    args.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Expected a string starting with \"aut_\"".to_string())
+}
+
+fn session_lookup_directory(engine: &Engine, session_id: &str) -> Option<String> {
+    let info = engine
+        .get(session_id)
+        .or_else(|| engine.db.get_session(session_id).ok().flatten())?;
+    session_location_directory(&info)
 }
 
 /// Merge MCP defs (local + attached) over the base catalog: any base def
