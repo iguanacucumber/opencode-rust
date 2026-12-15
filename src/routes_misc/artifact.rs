@@ -878,6 +878,90 @@ pub(crate) async fn shim_video_override(body: axum::body::Bytes) -> impl IntoRes
     }
 }
 
+/// Test-only seam for an injected fake `Voice` service: the shim probes
+/// `models()` plus one `session()` per catalogued model/transport at boot
+/// and reports the outcomes; Rust owns the wire shapes (bare `{data}`,
+/// 400/503 error mapping). See `shim_video_override` for the pattern.
+pub(crate) async fn shim_voice_override(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    match parsed.get("mode").and_then(Value::as_str) {
+        Some("fake_service") => {
+            let has_models = parsed.get("models").is_some_and(Value::is_object);
+            let has_error = parsed.get("modelsError").is_some_and(Value::is_object);
+            let sessions_ok = parsed
+                .get("sessions")
+                .map(|v| v.is_array())
+                .unwrap_or(true);
+            if (!has_models && !has_error) || !sessions_ok {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::invalid_request("fake_service override requires models object or modelsError object and optional sessions array"),
+                )
+                .into_response();
+            }
+            crate::routes_misc::set_voice_override(Some(parsed));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("none") | None => {
+            crate::routes_misc::set_voice_override(None);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown voice override mode: {other}")),
+        )
+        .into_response(),
+    }
+}
+
+/// Test-only seam for injected TS `Job.Service` jobs: on each
+/// `GET /api/experimental/job` the shim queries `backgroundJobs` and POSTs
+/// the verbatim outcome here before forwarding; Rust validates, checks the
+/// session, filters (kind/status/session/descendants), and responds.
+/// Consumed once per request (`take_job_override`).
+pub(crate) async fn shim_job_override(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    match parsed.get("mode").and_then(Value::as_str) {
+        Some("snapshot") => {
+            let Some(rows) = parsed.get("jobs").and_then(Value::as_array) else {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::invalid_request("snapshot override requires jobs array"),
+                )
+                .into_response();
+            };
+            let mut items = Vec::with_capacity(rows.len());
+            for row in rows {
+                match crate::job::JobInfo::from_json(row) {
+                    Some(info) => items.push(info),
+                    None => {
+                        return err_status(
+                            StatusCode::BAD_REQUEST,
+                            crate::types::invalid_request("snapshot override job entry is invalid"),
+                        )
+                        .into_response();
+                    }
+                }
+            }
+            crate::routes_misc::set_job_override(Some(crate::routes_misc::JobOverride::Snapshot(items)));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("failure") => {
+            crate::routes_misc::set_job_override(Some(crate::routes_misc::JobOverride::Failure));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("none") | None => {
+            crate::routes_misc::set_job_override(None);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown job override mode: {other}")),
+        )
+        .into_response(),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -885,6 +969,8 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/generate_override", post(shim_generate_override))
         .route("/__rust_shim/usage_override", post(shim_usage_override))
         .route("/__rust_shim/video_override", post(shim_video_override))
+        .route("/__rust_shim/voice_override", post(shim_voice_override))
+        .route("/__rust_shim/job_override", post(shim_job_override))
 }
 
 pub(crate) async fn artifact_list(
@@ -1636,6 +1722,36 @@ pub(crate) async fn voice_session_handler(State(s): State<crate::AppState>, body
     if ttype != "webrtc" && ttype != "websocket" {
         return invalid("transport", "transport type must be webrtc or websocket").into_response();
     }
+    // Fake-service seam (`voice.test.ts`): shim probes each catalogued
+    // model/transport once at boot; a table hit returns bare `{data}`
+    // (protocol shape, no location sibling). Misses fall through to the
+    // native legs below (invalid/unavailable models keep native shapes).
+    if let Some(over) = crate::routes_misc::voice_override() {
+        let sdp = transport.and_then(|t| t.get("sdp")).and_then(Value::as_str).unwrap_or("");
+        let hit = over
+            .get("sessions")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter().find(|row| {
+                    row.get("model").and_then(Value::as_str) == Some(model)
+                        && row.pointer("/transport/type").and_then(Value::as_str) == Some(ttype)
+                        && (ttype != "webrtc"
+                            || row.pointer("/transport/sdp").and_then(Value::as_str) == Some(sdp))
+                })
+            })
+            .cloned();
+        if let Some(row) = hit {
+            let outcome = row.get("outcome").cloned().unwrap_or(Value::Null);
+            if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
+                let transport_out = outcome.get("transport").cloned().unwrap_or(Value::Null);
+                return Json(json!({"data": {"transport": transport_out}})).into_response();
+            }
+            let tag = outcome.get("tag").and_then(Value::as_str).unwrap_or("");
+            let message = outcome.get("message").and_then(Value::as_str).unwrap_or("voice request failed");
+            let service = outcome.get("service").and_then(Value::as_str);
+            return crate::routes_misc::voice_failure_response(tag, message, service);
+        }
+    }
     // Upstream fake-service stub input (`packages/server/test/voice.test.ts:57-58`):
     // the literal `unavailable` model is the fake Voice service's
     // catalogued-but-unavailable entry, mapped by the handler
@@ -2010,15 +2126,29 @@ pub(crate) async fn job_list(
     }
     let parent_of =
         |session_id: &str| session_info(&s, session_id).and_then(|info| info.get("parentID").and_then(Value::as_str).map(str::to_owned));
-    let items = s.jobs.list(
-        &crate::job::JobFilter {
-            session_id,
-            kind,
-            status,
-            descendants,
-        },
-        &parent_of,
-    );
+    let filter = crate::job::JobFilter {
+        session_id,
+        kind,
+        status,
+        descendants,
+    };
+    // Injected TS Job.Service snapshot (per-request seam): Rust filtering
+    // and error shapes own the response; failure maps to the 500 below.
+    if let Some(over) = crate::routes_misc::take_job_override() {
+        return match over {
+            crate::routes_misc::JobOverride::Failure => err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("UnknownError", "Failed to list jobs", Vec::new()),
+            )
+            .into_response(),
+            crate::routes_misc::JobOverride::Snapshot(snapshot) => {
+                let items = crate::job::filter_jobs(snapshot, &filter, &parent_of);
+                let data: Vec<Value> = items.iter().map(crate::job::JobInfo::to_json).collect();
+                Json(json!({"data": data})).into_response()
+            }
+        };
+    }
+    let items = s.jobs.list(&filter, &parent_of);
     let data: Vec<Value> = items.iter().map(crate::job::JobInfo::to_json).collect();
     Json(json!({"data": data})).into_response()
 }

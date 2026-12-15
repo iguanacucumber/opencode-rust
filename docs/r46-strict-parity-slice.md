@@ -131,7 +131,7 @@ graph (unchanged from the prior baseline).
   `tests/official_events.rs` (4 TS-internal EventFeed/SSE injection forms +
   live-xAI entitlement), 2 in `tests/official_experimental.rs`
   (Iroh-fixture placeholder, workerd WebSocketPair).
-- **Still shim/intercept-assisted C/B legs:** job, voice,
+- **Still shim/intercept-assisted C/B legs:**
   session-shell, session-diff, vcs,
   client-mcp, rpc-handler-errors, session-instances,
   flag-channel, and the third remote-access leg.
@@ -143,7 +143,9 @@ graph (unchanged from the prior baseline).
   seam; `generate`/`usage`/`schema-error` outcomes are Rust-owned through
   r48 env-gated seams (`docs/r48-generate-usage-seam.md`), and the
   video fake-provider leg is Rust-owned via the `video_override` seam
-  (`docs/r48-video-seam.md`);
+  (`docs/r48-video-seam.md`); voice (boot-probe) and job (per-request
+  snapshot) outcomes are Rust-owned via env-gated seams
+  (`docs/r48-voice-job-seam.md`);
   `worktree` is Rust-served through the r48 plugin-host worktree
   engine (`ctx.worktree`/`ctx.storage`, delegate setup create, strategy
   list/remove, Rust inventory merge) with the Bun-side shim engine
