@@ -16,21 +16,23 @@
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
 # process joined upstream-a in r41 (r33 4/4 gated; T2 pairing + T4 raw
-# Rust-served, T1 transform + T3 remoteURLs vacuous TS-boot).
+# Rust-served, T1 transform + T3 remoteURLs vacuous TS-boot);
+# machine-routes joined upstream-a in r46 via the process-shim dedicated
+# spawn + real WS link (7/7 Rust-served; Rust file read range/symlink fixes).
 #
 # Runner assignment (actual delegate FILES lists, not class alone):
-#   A files -> upstream-a        (18 A + persistent-pty/process (C files, r26/r41); upstream-a.sh also runs `model`)
+#   A files -> upstream-a        (18 A + persistent-pty/process/machine-routes (C files, r26/r41/r46); upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
 #   C-runner fifteen -> upstream-c (artifact, client-mcp, codemode-api, job, machine-workspace-routes, provider,
 #                                 remote-access, rpc-handler-errors, schema-error, session-admit-location, session-shell, vcs,
 #                                 video-generate, voice, worktree)
 #   other runnable C in upstream-b.sh FILES -> upstream-b
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
-#      session-diff, usage = r10 Partial; cors, integration-policy =
-#      r10 No but listed in upstream-b.sh, i.e. vacuous runs)
-#   remaining C -> NOT-RUN       (20 files, structural reason per row)
+#      session-diff, usage = r10 Partial; integration-policy now forwards
+#      to Rust via createRoutes r46; cors remains vacuous TS evidence)
+#   remaining C -> NOT-RUN       (19 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 70 for 69 files (49 unique runnable + 20 NOT-RUN; 22+13+15+20).
+# runner mentions total 70 for 69 files (50 unique runnable + 19 NOT-RUN; 23+13+15+19).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -70,8 +72,8 @@ ROWS=(
 	"auth.test.ts|C|NOT-RUN|Direct ServerAuth unit import; no HTTP surface mints or forges tokens (r10 No)"
 	"automation.test.ts|A|upstream-a|Black-box HTTP via ServerFetch/startServer/ServerProcess; no injection (official A)"
 	"browser-tunnel.test.ts|C|upstream-a|ServerProcess shim + Rust plugin list/attach RPC/gateway/egress; process-shim config materialization (r42 gated 2/2)"
-	"client-mcp.test.ts|C|upstream-c|Shim WS frame bridge + fake Mcp/Tool/LocationLifecycle services; Rust client-direction handshake/tools (r26 6/6, 1 leg TS-boot without process gate)"
-	"codemode-api.test.ts|C|upstream-c|Shim createRoutes HttpRouter forwards to dedicated Rust (codemode-api 1/1); Rust /api/codemode/fetch transport parity"
+	"client-mcp.test.ts|C|upstream-c|Forced to upstream TS route graph via RUST_SHIM_ROUTES=0; fake Mcp/Tool/LocationLifecycle services live there (r46 6/6)"
+	"codemode-api.test.ts|C|upstream-c|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); CodeModeApi.fetch reaches Rust main routes directly; /api/codemode/fetch transport parity also tested"
 	"config.test.ts|A|upstream-a|Real HTTP via startServer; opencode.json on disk; schema decode assertion-side only"
 	"cors.test.ts|C|upstream-b|Direct isAllowedCorsOrigin unit (r10 No); in upstream-b.sh FILES but vacuous TS evidence, Rust not under test"
 	"defect-response.test.ts|C|NOT-RUN|serveRoutes context Database access + PRAGMA sqlite seeding to force SQLITE_FULL (r10 No)"
@@ -85,11 +87,11 @@ ROWS=(
 	"generate.test.ts|C|upstream-b|ServerFetch.make; test 2 injection-free HTTP; test 1 fake Generate.node.replace voided (r10 Partial)"
 	"handler-policy.test.ts|C|NOT-RUN|Direct failedMessageDecode/missingSession unit from handlers/session-error (r10 No)"
 	"heap-dump.test.ts|A|upstream-a|POST /api/debug/heap-dump via ServerFetch.make; Global replace is tmp-root plumbing only"
-	"integration-policy.test.ts|C|upstream-b|Layer.build createRoutes (r10 No); in upstream-b.sh FILES but TS server is SUT, vacuous for Rust"
+	"integration-policy.test.ts|C|upstream-b|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); Rust filters integrations/providers under policies"
 	"job.test.ts|C|upstream-c|Shim v12 Job-service intercept (job.test.ts 1/1, deps [Database.node] built from closed layer)"
 	"machine-iroh.test.ts|C|NOT-RUN|Native Iroh binding; core Machines/Link services; makeWorker fixture (r10 No)"
 	"machine-link.test.ts|C|NOT-RUN|Direct handlers/machine imports; TestClock; makeWorker dials Link over WS (r10 No)"
-	"machine-routes.test.ts|C|NOT-RUN|ServerProcess.start unshimmed; Iroh.Testing provideService offline binding (r10 No)"
+	"machine-routes.test.ts|C|upstream-a|ServerProcess process-shim dedicated spawn + real WS machine link; Rust machine file read range/symlink + ticket/smuggling auth (r46 7/7)"
 	"machine-workspace-routes.test.ts|C|upstream-c|Shim fake Workspace.Service.create materializes drivers into Rust workspace registry; tilde/list/broken intercepts (r24 2/2)"
 	"mcp-route.test.ts|A|upstream-a|Plain fetch DELETE/POST routing assertions; no MCP server spawned"
 	"media.test.ts|C|upstream-b|ServerFetch.make with database.path forwarded; sqlite seeding lands via Rust compat views (r10 Partial, r11 Yes-star)"
@@ -101,12 +103,12 @@ ROWS=(
 	"persistent-pty-handoff.test.ts|C|NOT-RUN|Direct makePersistentPtyHandoff + core PersistentPty + TestClock; no HTTP (r10 No)"
 	"persistent-pty.test.ts|C|upstream-a|ServerProcess shim forwards pty root/handoff to Rust daemon; attach framing/selection/title parity (r26 7/7 gated)"
 	"process.test.ts|C|upstream-a|ServerProcess shim dedicated spawn; T2 pairing + T4 raw ticket smuggling Rust-served, T1 transform + T3 remoteURLs vacuous TS-boot by eligibility design (r33 4/4 gated)"
-	"provider.test.ts|C|upstream-c|Shim createRoutes fake SdkPlugins pending registry + provider pending filter; Rust config provider served (r21 1/1)"
+	"provider.test.ts|C|upstream-c|Shim createRoutes fake SdkPlugins pending registry + provider pending filter; Rust config provider served (r46 1/1)"
 	"pty-socket.property.test.ts|C|NOT-RUN|Direct runPtySocket with fake Effect Socket; fast-check property test (r10 No)"
 	"pty-socket.test.ts|C|NOT-RUN|Direct runPtySocket handler with in-memory fake Socket + Queue (r10 No)"
 	"pty-transport.test.ts|B|upstream-b|Black-box PTY create/token HTTP + real WebSocket connect replay/resize (official B; r10 notes ServerProcess.start path vacuous)"
 	"push-routes.test.ts|A|upstream-a|Real HTTP fetch to ServerProcess.start; ECDH client-side key minting only"
-	"remote-access.test.ts|C|upstream-c|Shim createRoutes forwards remoteAddress/host via test-only headers; native HMAC session cookies + remote-access policy (r19 3/3)"
+	"remote-access.test.ts|C|upstream-c|Shim createRoutes forwards remoteAddress/host via test-only headers; native HMAC session cookies + remote-access policy (r46 3/3)"
 	"request-site.test.ts|C|upstream-b|Test 1 black-box via startServer; test 2 direct RequestSite.rejected unit vacuous (r10 Partial)"
 	"request-tracing.test.ts|C|NOT-RUN|Custom Tracer.make span parentage assertions; direct withoutParentSpan (r10 No)"
 	"rpc-handler-errors.test.ts|C|upstream-c|Shim fake SdkPlugins rpc.register capture + executor defect mapping; unregistered forwards to Rust (r23 2/2)"
@@ -229,7 +231,9 @@ print_table() {
 	printf '         remote-access added by r19 v15 trust-peer + native session parity;\n'
 	printf '         provider added r21 shim pending-plugin registry, upstream-c 1/1;\n'
 	printf '         rpc r23, workspace r24, client-mcp r26, schema-error r27, admit r30 upstream-c;\n'
-	printf '         persistent-pty r26 upstream-a; process r41 upstream-a gated 4/4, 2 legs vacuous TS-boot)\n'
+	printf '         persistent-pty r26 upstream-a; process r41 upstream-a gated 4/4, 2 legs vacuous TS-boot;\n'
+	printf '         machine-routes r46 upstream-a 7/7 Rust-served; createRoutes forwarder r46 Rust-serves\n'
+	printf '         integration-policy/codemode-api/remote-access/provider)\n'
 	printf 'list: derived from /tmp/opencode/upstream/packages/server/test/*.test.ts at script-author time (%s embedded)\n' "$total"
 	printf '\n'
 	printf '## Counts\n'

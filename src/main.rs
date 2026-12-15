@@ -358,6 +358,18 @@ fn query_one(pairs: &[(String, String)], key: &str) -> Option<String> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
+/// Upstream `singleSearchParam`: Effect's parsed query holds an array for a
+/// repeated key, so a duplicated key is not a single usable string; an empty
+/// value is likewise absent.
+fn query_single_nonempty(pairs: &[(String, String)], key: &str) -> Option<String> {
+    let mut values = pairs.iter().filter(|(k, _)| k == key);
+    let (_, value) = values.next()?;
+    if values.next().is_some() || value.is_empty() {
+        return None;
+    }
+    Some(value.clone())
+}
+
 async fn list_models(
     State(s): State<AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
@@ -2611,16 +2623,27 @@ async fn cors_and_site_middleware(
         // own single-use ticket instead of Basic. Keep this an EXACT route
         // list: substring matching previously exempted the ticket-MINT
         // endpoints too, allowing unauthenticated minting (r19 auth audit G1).
+        let query_pairs_now = req.uri().query().map(parse_raw_query).unwrap_or_default();
         let ticket_exempt_route = is_pty_ws_connect(path_now)
             || path_now == "/api/experimental/client-mcp"
-            || path_now == "/api/experimental/machine/file/read"
             || path_now == "/api/experimental/machine/file/write"
             || path_now == "/api/experimental/machine/file/list";
         let ticket_exempt = (ticket_exempt_route
-            && req
-                .uri()
-                .query()
-                .is_some_and(|q| parse_raw_query(q).iter().any(|(k, v)| k == "ticket" && !v.is_empty())))
+            && query_single_nonempty(&query_pairs_now, "ticket").is_some())
+            // A machine file read may carry a signed ticket for the exact single
+            // path query on GET/HEAD; duplicate or missing path/ticket params
+            // authenticate nothing (upstream singleSearchParam + verifyFileTicket).
+            || (path_now == "/api/experimental/machine/file/read"
+                && matches!(req.method(), &axum::http::Method::GET | &axum::http::Method::HEAD)
+                && match (
+                    query_single_nonempty(&query_pairs_now, "ticket"),
+                    query_single_nonempty(&query_pairs_now, "path"),
+                ) {
+                    (Some(ticket), Some(path)) => {
+                        crate::routes_misc::machine_ticket_valid(&ticket, &path, pw, crate::types::now_ms())
+                    }
+                    _ => false,
+                })
             // Browser stream tunnel upgrades carry a short-lived attachment
             // ticket instead of credentials.
             || (path_now == "/api/experimental/browser/tunnel"
@@ -3524,6 +3547,19 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_search_param_matches_effect_semantics() {
+        let pairs = parse_raw_query("path=gpu%3A~%2Fa.png&ticket=abc");
+        assert_eq!(query_single_nonempty(&pairs, "path").as_deref(), Some("gpu:~/a.png"));
+        assert_eq!(query_single_nonempty(&pairs, "ticket").as_deref(), Some("abc"));
+        let duplicated = parse_raw_query("path=a&path=b&ticket=abc&ticket=def");
+        assert!(query_single_nonempty(&duplicated, "path").is_none());
+        assert!(query_single_nonempty(&duplicated, "ticket").is_none());
+        let empty = parse_raw_query("ticket=&path=");
+        assert!(query_single_nonempty(&empty, "ticket").is_none());
+        assert!(query_single_nonempty(&empty, "path").is_none());
+    }
+
     #[test]
     fn peer_remote_loopback_matrix() {
         assert!(!peer_is_remote("127.0.0.1"));

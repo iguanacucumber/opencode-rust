@@ -5532,10 +5532,24 @@ fn machine_routes_file_via_worker_leg() {
     machine_routes_send_frames(&mut ws, &mut transport, started);
     machine_routes_no_frame(&mut ws, "file-via-worker: started consumed, not echoed");
 
-    // --- read: worker bytes served over HTTP ---
+    // --- read: one-byte probe then the worker bytes served over HTTP ---
     let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/read?path=gpu:/note");
+    let probe = machine_routes_recv_fs_req(&mut ws, &mut transport, "file read probe request", "read");
+    assert_contains(&probe, "\"path\":\"/note\"", "machine_routes file read probe path");
+    assert_contains(&probe, "\"range\":{", "machine_routes file read probe range");
+    assert_contains(&probe, "\"length\":1", "machine_routes file read probe range length");
+    assert_contains(&probe, "\"offset\":0", "machine_routes file read probe range offset");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &probe,
+        ",\"ok\":true,\"result\":{\"info\":{\"type\":\"file\",\"size\":5,\"mtimeMs\":1700000000000},\"bytes\":\"aA==\"}",
+    );
     let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file read request", "read");
     assert_contains(&request, "\"path\":\"/note\"", "machine_routes file read path");
+    assert_contains(&request, "\"range\":{", "machine_routes file read range");
+    assert_contains(&request, "\"length\":5", "machine_routes file read range length");
+    assert_contains(&request, "\"offset\":0", "machine_routes file read range offset");
     machine_routes_answer_fs(
         &mut ws,
         &mut transport,
@@ -5548,7 +5562,7 @@ fn machine_routes_file_via_worker_leg() {
     // The fs reply itself is consumed by the driver, never echoed.
     machine_routes_no_frame(&mut ws, "file read: fs reply not echoed");
 
-    // --- list: worker entries, dirs first, symlinks dropped ---
+    // --- list: worker entries, dirs first, symlink probed to its target type ---
     let pending = machine_routes_file_async(server.port, "/api/experimental/machine/file/list?path=gpu:/dir");
     let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file list request", "list");
     assert_contains(&request, "\"path\":\"/dir\"", "machine_routes file list path");
@@ -5558,13 +5572,25 @@ fn machine_routes_file_via_worker_leg() {
         &request,
         ",\"ok\":true,\"result\":[{\"name\":\"b.txt\",\"type\":\"file\"},{\"name\":\"sub\",\"type\":\"directory\"},{\"name\":\"link\",\"type\":\"symlink\"}]",
     );
+    let probe = machine_routes_recv_fs_req(&mut ws, &mut transport, "file list symlink probe", "read");
+    assert_contains(&probe, "\"path\":\"/dir/link\"", "machine_routes file list symlink probe path");
+    assert_contains(&probe, "\"range\":{", "machine_routes file list symlink probe range");
+    assert_contains(&probe, "\"length\":0", "machine_routes file list symlink probe range length");
+    assert_contains(&probe, "\"offset\":0", "machine_routes file list symlink probe range offset");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &probe,
+        ",\"ok\":true,\"result\":{\"info\":{\"type\":\"file\",\"size\":3,\"mtimeMs\":1700000000000},\"bytes\":\"\"}",
+    );
     let (status, body) = pending.join().expect("machine_routes file list thread");
     assert_eq!(status, 200, "machine_routes file list via worker body: {body}");
     assert_contains(&body, "\"path\":\"gpu:/dir/sub\"", "machine_routes file list dir path");
     assert_contains(&body, "\"path\":\"gpu:/dir/b.txt\"", "machine_routes file list file path");
-    assert!(
-        !body.contains("gpu:/dir/link"),
-        "machine_routes file list drops symlink entries: {body}"
+    assert_contains(
+        &body,
+        "{\"path\":\"gpu:/dir/link\",\"type\":\"file\"}",
+        "machine_routes file list resolves a symlink to its target type",
     );
     let dir_at = body.find("gpu:/dir/sub").expect("dir entry present");
     let file_at = body.find("gpu:/dir/b.txt").expect("file entry present");
@@ -5763,13 +5789,25 @@ fn machine_routes_windows_share_refused_before_asking() {
     machine_routes_no_frame(&mut ws, "file-winshare: share paths never asked");
 
     // Positive control: a drive-absolute rest reaches the same
-    // worker verbatim and its reply serves the HTTP read.
+    // worker verbatim (probe then full read) and its reply serves the HTTP read.
     let pending = machine_routes_file_async(
         server.port,
         &format!("/api/experimental/machine/file/read?path={}", enc(r"win:C:\a.png")),
     );
+    let probe = machine_routes_recv_fs_req(&mut ws, &mut transport, "file winshare drive probe", "read");
+    assert_contains(&probe, r#""path":"C:\\a.png""#, "machine_routes winshare drive probe path verbatim");
+    assert_contains(&probe, "\"range\":{", "machine_routes winshare probe range");
+    assert_contains(&probe, "\"length\":1", "machine_routes winshare probe range length");
+    machine_routes_answer_fs(
+        &mut ws,
+        &mut transport,
+        &probe,
+        ",\"ok\":true,\"result\":{\"info\":{\"type\":\"file\",\"size\":2,\"mtimeMs\":1700000000000},\"bytes\":\"aGk=\"}",
+    );
     let request = machine_routes_recv_fs_req(&mut ws, &mut transport, "file winshare drive request", "read");
     assert_contains(&request, r#""path":"C:\\a.png""#, "machine_routes winshare drive path verbatim");
+    assert_contains(&request, "\"range\":{", "machine_routes winshare drive range");
+    assert_contains(&request, "\"length\":2", "machine_routes winshare drive range length");
     machine_routes_answer_fs(
         &mut ws,
         &mut transport,

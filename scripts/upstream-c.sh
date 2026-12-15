@@ -43,6 +43,11 @@
 # it only with OPENCODE_RUST_TRUST_PEER_HEADER=1). Cookie/session signing is
 # native Rust parity (ServerAuth.issueSession/verifySession).
 #
+# createRoutes forwarder (RUST_SHIM_ROUTES, default on under bun test): Rust-serves
+# integration-policy/codemode-api/remote-access/provider in upstream-b/c.
+# client-mcp is forced to RUST_SHIM_ROUTES=0 here because its fake Mcp/Tool/
+# LocationLifecycle services are built in the upstream TS route graph (unchanged).
+#
 # session-shell and voice rely on shim intercepts landing in parallel:
 # session-shell via NO_EXECUTION_PLANE env detection
 # (OPENCODE_RUST_NO_EXECUTION_PLANE, manufacturing the asserted 503s) and
@@ -552,11 +557,17 @@ for f in "${FILES[@]}"; do
 
 	log="$LOGDIR/$f.log"
 	printf '==> %s ... ' "$f"
-	if nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1; then
-		rc=0
+	# client-mcp's fake Mcp/Tool/LocationLifecycle services live in the upstream
+	# TS route graph; the createRoutes Rust forwarder would drop them. Keep that
+	# file on the real TS graph unless the caller explicitly forces the shim.
+	if [ "$f" = "client-mcp" ] && [ "${RUST_SHIM_ROUTES:-}" != "1" ]; then
+		run_rc=0
+		nice -n 10 env RUST_SHIM_ROUTES=0 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
 	else
-		rc=$?
+		run_rc=0
+		nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
 	fi
+	rc=$run_rc
 	printf 'rc=%s log=%s\n' "$rc" "$log"
 	cat "$log"
 
