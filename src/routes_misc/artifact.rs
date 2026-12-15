@@ -962,6 +962,62 @@ pub(crate) async fn shim_job_override(body: axum::body::Bytes) -> impl IntoRespo
     }
 }
 
+/// Test-only seam for an injected fake `SessionExecution` turn
+/// (`session-diff.test.ts`): the shim wakes the fake, captures its
+/// `session.step.started` event, and reports user + step here; Rust
+/// inserts canonical user/assistant rows synchronously before responding,
+/// so the test's next `/diff` read sees the turn. Replaces the shim's
+/// direct `bun:sqlite` writes into the Rust DB file.
+pub(crate) async fn shim_session_diff_execution(
+    State(s): State<crate::AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |field: &str| {
+        err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", &format!("{field} is required"), vec![("field", json!(field))]),
+        )
+        .into_response()
+    };
+    let Some(session_id) = parsed.get("sessionID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return invalid("sessionID");
+    };
+    let Some(user_id) = parsed.pointer("/user/id").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return invalid("user.id");
+    };
+    let user_text = parsed.pointer("/user/text").and_then(Value::as_str).unwrap_or("");
+    let step = parsed.get("step").cloned().unwrap_or(Value::Null);
+    let agent = step.get("agent").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or("build");
+    let provider_id = step
+        .pointer("/model/providerID")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("provider");
+    let model_id = step
+        .pointer("/model/id")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("model");
+    let assistant_id = step
+        .get("assistantMessageID")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    match s.engine.record_fake_execution_turn(session_id, user_id, user_text, assistant_id.as_deref().unwrap_or(""), agent, provider_id, model_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(crate::session::SessionError::NotFound(id)) => err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body("SessionNotFoundError", &format!("Session not found: {id}"), vec![("sessionID", json!(id))]),
+        )
+        .into_response(),
+        Err(crate::session::SessionError::Storage(message)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&message))).into_response()
+        }
+        Err(error) => err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&error.to_string())).into_response(),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -971,6 +1027,7 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/video_override", post(shim_video_override))
         .route("/__rust_shim/voice_override", post(shim_voice_override))
         .route("/__rust_shim/job_override", post(shim_job_override))
+        .route("/__rust_shim/session_diff_execution", post(shim_session_diff_execution))
 }
 
 pub(crate) async fn artifact_list(

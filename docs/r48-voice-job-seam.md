@@ -1,7 +1,6 @@
 # R48 — Voice + job service seams in Rust
 
-Date: 2026-12-15. Base commit `b3237b2`. Full-suite totals pending
-(background cargo run); targeted evidence below.
+Date: 2026-12-15. Base commit `b3237b2`.
 
 ## Voice
 
@@ -69,5 +68,8 @@ TS-injected job is a Rust no-op 204 (test does not exercise it).
 - `scripts/upstream-c.sh job`: **1 pass / 0 fail** (10 expect calls).
 - `cargo test --test official_events voice_`: **8 passed / 1 ignored**.
 - `cargo test --test job_api job_override_seam`: **1 passed**.
-- Full cargo + A/B/C runs pending at commit time; totals updated in a
-  follow-up docs commit.
+- `cargo test --locked --tests`: **1793 passed / 0 failed / 9 ignored**
+  (`/tmp/opencode/r48g-cargo-tests.log`, includes the session-diff seam
+  test that landed in the same verification cycle).
+- Full runners, exit 0 each: A **64/64**, B **42/42**, C **36/36**
+  (`/tmp/opencode/r48g-a.log`, `r48g-b.log`, `r48g-c.log`).

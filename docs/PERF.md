@@ -510,6 +510,16 @@ during measurement** (parallel round-20 agents), versus
 round carry heavy load noise (see Caveats). See `docs/r20-perf.md`
 for the summary.
 
+CI benchmark: the `bench` job in `.github/workflows/official-tests.yml`
+runs `scripts/bench-release.sh` (release build, 6 jobs) on every push to
+`main` via `scripts/bench-readme.sh` and bot-commits the fresh numbers
+into the README "CI release benchmark" section. Runner hardware varies
+per run — trend signal only, never comparable to the local tables here.
+Local validation of the script (2026-12-15, this host, release binary
+from current HEAD): startup 57.5 ms (50 ms poll), idle RSS 29.7 MiB,
+`/api/model` 0.357 ms avg, `/api/info` 0.237 ms avg (n=100 sequential
+curl each), binary 27.4 MiB.
+
 Canonical bench (`scripts/bench-release.sh --skip-build` under the
 same flock, own port `15421`, warm real user cache), two runs:
 

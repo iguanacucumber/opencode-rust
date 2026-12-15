@@ -143,7 +143,7 @@ Harness abbreviations: `ServerFetch` = `ServerFetch.make` from
 | `session-import.test.ts` | A | ServerFetch | Raw `handler(new Request(...))` POST/GET; `Session.Info` schema decode assertion-side. |
 | `session-instances.test.ts` | C | createEmbeddedRoutes | 13 core imports (`App/Bus/Database/Instance/LocationServiceMap/ModelsDev/Form/Permission/…`), `TestAI`, `aiClient.replace(...)` layer substitution. |
 | `session-move-interactions.test.ts` | A | ServerFetch | HTTP via `fixture/interactions` polling helper. |
-| `session-shell.test.ts` | C | ServerFetch | `ServerFetch.makeWithContext(..., {overrides:[CrossSpawnSpawner.node.replace(unavailableSpawnerLayer), EnvironmentHost.node.replace(unavailableLayer)]})` — the 503s only happen because the execution plane is replaced. |
+| `session-shell.test.ts` | C | ServerFetch | `ServerFetch.makeWithContext(..., {overrides:[CrossSpawnSpawner.node.replace(unavailableSpawnerLayer), EnvironmentHost.node.replace(unavailableLayer)]})` — shim translates the replacement to `OPENCODE_RUST_NO_EXECUTION_PLANE=1` on the dedicated spawn; Rust owns the 503s (r48 reclassification, `docs/r48-session-diff-seam.md`). |
 | `session-unarchive.test.ts` | A | ServerFetch | HTTP via handler/client. |
 | `session-update.test.ts` | A | ServerFetch | HTTP via handler/client. |
 | `shell-machine-cwd.test.ts` | A | serveRoutes | `serveRoutes(opts, [])` — explicitly no overrides; polls `POST/GET /api/shell` + `/output` over HTTP. `experimental.machines` is config-only here (unknown-machine cwd → 503, no link dialled). |

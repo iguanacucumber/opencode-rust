@@ -58,7 +58,7 @@ transform seam for provider removal, Rust PATCH 404), and moves the
 worktree plugin engine into the Rust plugin host (`ctx.worktree`,
 `ctx.storage`, plugin strategy create/remove/list, delegate setup creates)
 with the Bun-side shim worktree proxy removed; Rust test suites
-**1790 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
+**1793 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
 NOT-RUN / 7 pending entries are unchanged; see
 `docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
 `docs/r48-artifact-transform.md`, `docs/r48-provider-pending.md`,
@@ -159,12 +159,12 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `session-admit-location.test.ts` | C | Not run | `official_session2.rs` (ignored-only) | Not run · ignored-only port |
 | `session-create.test.ts` | A | 2 pass / 0 fail — PASS (r3, confirmed r4) | `official_session.rs` (active) | PASS |
 | `session-delete-interactions.test.ts` | A | 0 pass / 1 fail — FAIL (r3, unchanged r4) | `official_session.rs` (active; also `official_session2.rs` purge test) | FAIL |
-| `session-diff.test.ts` | C | 0 pass / 1 fail — FAIL (B-run r7-end) | `official_session2.rs` (ignored-only) | FAIL · ignored-only port |
+| `session-diff.test.ts` | C | 1 pass / 0 fail — PASS (B-run r48 Rust seam) | `official_events.rs` (`session_diff_execution_seam_records_turn`) | PASS |
 | `session-form.test.ts` | A | 0 pass / 1 fail — FAIL (r3) | `official_session2.rs` (active) | FAIL |
 | `session-import.test.ts` | A | 0 pass / 7 fail — FAIL (r3) | `official_session2.rs` (ignored-only, pending) | FAIL · ignored-only port |
 | `session-instances.test.ts` | C | Not run | `official_session2.rs` (ignored-only skeleton) | Not run · ignored-only port |
 | `session-move-interactions.test.ts` | A | 0 pass / 1 fail — FAIL (r3, unchanged r4) | `official_session2.rs` (active + ignored) | FAIL |
-| `session-shell.test.ts` | C | 2 pass / 0 fail — PASS (C-run r19) | `official_session2.rs` (ignored-only) | PASS · ignored-only port |
+| `session-shell.test.ts` | C | 2 pass / 0 fail — PASS (C-run, Rust 503s behind shim spawn-env translation) | `official_session2.rs` (active `*_unavailable_host_503_active`) | PASS |
 | `session-unarchive.test.ts` | A | 3 pass / 0 fail — PASS (r3) | `official_session.rs` (active) | PASS |
 | `session-update.test.ts` | A | 2 pass / 0 fail — PASS (r3) | `official_session.rs` (active) | PASS |
 | `shell-machine-cwd.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_pty.rs` (active) | FAIL |

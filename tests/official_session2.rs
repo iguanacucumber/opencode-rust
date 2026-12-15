@@ -17,7 +17,8 @@
 //! group active (verified `--ignored` vs the existing binary; instances
 //! keeps only its HTTP-observable half active — the upstream file's Effect
 //! `LayerMap`/plugin/`TestLLM` internals have no black-box equivalent).
-//! The two session-shell 503 tests remain ignored (see their note).
+//! The two session-shell 503 tests are active (env-gated Rust 503s; see
+//! their section note, r48 reclassification in docs/r48-session-diff-seam.md).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -1356,7 +1357,10 @@ fn session_delete_purges_pending_interactions_active() {
 }
 
 // ---------------------------------------------------------------------------
-// Ignored-pending (round 11 verified FAIL): session-shell.test.ts (2 tests).
+// Active (r48 reclassification): session-shell.test.ts (2 tests) — Rust
+// answers the declared 503s under OPENCODE_RUST_NO_EXECUTION_PLANE=1.
+// Historical round-11 note (verified FAIL then; both handlers executed
+// locally) preserved below for context:
 // Both handlers execute locally instead of answering the declared 503 when
 // the host has no execution plane: there is no execution-plane gate before
 // spawn, so on a host with /bin/bash the commands simply run.

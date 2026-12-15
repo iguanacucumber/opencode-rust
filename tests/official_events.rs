@@ -1980,6 +1980,56 @@ fn voice_override_seam_fake_service_bare_data() {
     assert_contains(&native.body, "\"location\":{", "native located envelope restored");
 }
 
+/// Round 48: Rust-owned fake-execution turn recording through the
+/// env-gated `session_diff_execution` seam (`session-diff.test.ts`):
+/// canonical user+assistant rows inserted by Rust, turn-diff range
+/// validation (`from` user -> 200 [], assistant -> 400 field:"from",
+/// unknown -> 404), seam unknown-session 404 / malformed 400.
+#[test]
+fn session_diff_execution_seam_records_turn() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let session_id = create_session(server.port);
+    let user_id = "msg_user_seam_1";
+    let assistant_id = "msg_assistant_seam_1";
+
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/session_diff_execution",
+        &format!(
+            r#"{{"sessionID":"{session_id}","user":{{"id":"{user_id}","text":"prompt"}},"step":{{"assistantMessageID":"{assistant_id}","agent":"build","model":{{"id":"model","providerID":"provider"}},"started":0}}}}"#
+        ),
+    );
+    assert_eq!(seam.status, 204, "session-diff seam body: {}", seam.body);
+
+    let diff = http_request(server.port, "GET", &format!("/api/session/{session_id}/diff?from={user_id}&context=3"), None);
+    assert_eq!(diff.status, 200, "diff from user body: {}", diff.body);
+    assert_contains(&diff.body, "\"data\":[]", "diff from user empty");
+
+    let bad_from = http_request(server.port, "GET", &format!("/api/session/{session_id}/diff?from={assistant_id}"), None);
+    assert_eq!(bad_from.status, 400, "diff from assistant body: {}", bad_from.body);
+    assert_contains(&bad_from.body, "\"_tag\":\"InvalidRequestError\"", "diff assistant tag");
+    assert_contains(&bad_from.body, "\"field\":\"from\"", "diff assistant field");
+
+    let missing_from = http_request(server.port, "GET", &format!("/api/session/{session_id}/diff?from=msg_missing_1"), None);
+    assert_eq!(missing_from.status, 404, "diff missing from body: {}", missing_from.body);
+    assert_contains(&missing_from.body, "MessageNotFoundError", "diff missing tag");
+
+    let missing_session = http_request(server.port, "GET", "/api/session/ses_missing_1/diff", None);
+    assert_eq!(missing_session.status, 404, "diff missing session body: {}", missing_session.body);
+
+    let unknown_seam = post_json(
+        server.port,
+        "/__rust_shim/session_diff_execution",
+        &format!(r#"{{"sessionID":"ses_missing_1","user":{{"id":"{user_id}","text":"x"}},"step":null}}"#),
+    );
+    assert_eq!(unknown_seam.status, 404, "seam unknown session body: {}", unknown_seam.body);
+    assert_contains(&unknown_seam.body, "SessionNotFoundError", "seam unknown session tag");
+
+    let malformed = post_json(server.port, "/__rust_shim/session_diff_execution", r#"{"sessionID":"","user":{"id":""}}"#);
+    assert_eq!(malformed.status, 400, "seam malformed body: {}", malformed.body);
+    assert_contains(&malformed.body, "InvalidRequestError", "seam malformed tag");
+}
+
 /// ACTIVE Round 13. Real-server `session.log` wire slice (upstream
 /// `handlers/session.ts:671-678`): unknown session -> 404
 /// `SessionNotFoundError` JSON pre-stream; created session -> 200
