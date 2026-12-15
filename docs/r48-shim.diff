@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1857 @@
+@@ -18,14 +31,1411 @@
    readonly overrides?: LayerNode.Replacements
  }
  
@@ -1115,452 +1115,6 @@
 +  }
 +}
 +
-+// ---- worktree plugin engine: project plugin strategy execution for startServer tests ----
-+type WorktreeStrategy = {
-+  id: string
-+  create: (input: any, opts: any) => Promise<any>
-+  remove: (input: any, opts: any) => Promise<any>
-+  list: (sourceDirectory: any, opts: any) => Promise<any>
-+}
-+
-+type WorktreeProjectState = {
-+  projectID: string
-+  configDirectory: string
-+  roots: string[]
-+  strategies: Map<string, WorktreeStrategy>
-+  selected: string | undefined
-+  storage: Map<string, any>
-+  rows: Map<string, { directory: string; strategy?: string }>
-+  pluginsLoaded: boolean
-+  loading: boolean
-+  destination: string | undefined
-+}
-+
-+type WorktreeServerState = {
-+  configDirectory: string
-+  projects: Map<string, WorktreeProjectState>
-+}
-+
-+const worktreeServers = new Map<string, WorktreeServerState>()
-+
-+const worktreeServerState = (configDirectory: string) => {
-+  let state = worktreeServers.get(configDirectory)
-+  if (!state) worktreeServers.set(configDirectory, (state = { configDirectory, projects: new Map() }))
-+  return state
-+}
-+
-+const findRepoRootDir = async (directory: string) => {
-+  const fs = await import("node:fs/promises")
-+  const path = await import("node:path")
-+  let current = path.resolve(directory)
-+  while (true) {
-+    try {
-+      await fs.stat(path.join(current, ".git"))
-+      return current
-+    } catch {}
-+    const parent = path.dirname(current)
-+    if (parent === current) return path.resolve(directory)
-+    current = parent
-+  }
-+}
-+
-+const readJsonFile = async (file: string) => {
-+  const fs = await import("node:fs/promises")
-+  try {
-+    const parsed = JSON.parse(await fs.readFile(file, "utf8"))
-+    return isPlainObject(parsed) ? parsed : undefined
-+  } catch {
-+    return undefined
-+  }
-+}
-+
-+const projectStateFor = (
-+  server: WorktreeServerState,
-+  projectID: string,
-+): WorktreeProjectState => {
-+  let state = server.projects.get(projectID)
-+  if (!state) {
-+    state = {
-+      projectID,
-+      configDirectory: server.configDirectory,
-+      roots: [],
-+      strategies: new Map(),
-+      selected: undefined,
-+      storage: new Map(),
-+      rows: new Map(),
-+      pluginsLoaded: false,
-+      loading: false,
-+      destination: undefined,
-+    }
-+    server.projects.set(projectID, state)
-+  }
-+  return state
-+}
-+
-+const worktreeErrorResponse = (error: any) => {
-+  const message = typeof error?.message === "string" ? error.message : String(error)
-+  const forceRequired = error?.forceRequired === true || error?.data?.forceRequired === true
-+  return jsonResponse(
-+    {
-+      _tag: "WorktreeError",
-+      name: "WorktreeError",
-+      data: {
-+        message,
-+        ...(forceRequired ? { forceRequired: true } : {}),
-+      },
-+    },
-+    400,
-+  )
-+}
-+
-+const loadPluginModuleTS = async (packagePath: string) => {
-+  const fs = await import("node:fs/promises")
-+  const path = await import("node:path")
-+  const url = await import("node:url")
-+  for (const candidate of ["index.ts", "index.js", "index.mjs"]) {
-+    const file = path.join(packagePath, candidate)
-+    try {
-+      await fs.access(file)
-+      const module = await import(url.pathToFileURL(file).href)
-+      return module.default ?? module
-+    } catch {}
-+  }
-+  return undefined
-+}
-+
-+const worktreeDestination = async (state: WorktreeProjectState) => {
-+  if (state.destination) return state.destination
-+  const path = await import("node:path")
-+  for (const root of state.roots) {
-+    const config = await readJsonFile(path.join(root, "opencode.json"))
-+    const dir = config?.worktree?.directory
-+    if (typeof dir === "string" && dir.length > 0) {
-+      state.destination = path.isAbsolute(dir) ? dir : path.resolve(root, dir)
-+      return state.destination
-+    }
-+  }
-+  const globalConfig = await readJsonFile(path.join(state.configDirectory, "opencode.json"))
-+  const dir = globalConfig?.worktree?.directory
-+  if (typeof dir === "string" && dir.length > 0) {
-+    state.destination = path.isAbsolute(dir) ? dir : path.resolve(state.configDirectory, dir)
-+    return state.destination
-+  }
-+  return undefined
-+}
-+
-+const ensureWorktreePlugins = async (state: WorktreeProjectState) => {
-+  if (state.pluginsLoaded || state.loading) return
-+  state.loading = true
-+  try {
-+    const fs = await import("node:fs/promises")
-+    const path = await import("node:path")
-+    let entries: any[] = []
-+    let configRoot: string | undefined
-+    for (const root of state.roots) {
-+      const config = await readJsonFile(path.join(root, "opencode.json"))
-+      if (Array.isArray(config?.plugins) && config.plugins.length > 0) {
-+        entries = config.plugins
-+        configRoot = root
-+        break
-+      }
-+    }
-+    if (!configRoot) {
-+      state.pluginsLoaded = true
-+      return
-+    }
-+    await worktreeDestination(state)
-+
-+    const ctxFor = (entry: any) => {
-+      const options = isPlainObject(entry) && isPlainObject(entry.options) ? entry.options : {}
-+      const storage = {
-+        async get(key: string) {
-+          return state.storage.get(key)
-+        },
-+        async set(key: string, value: any) {
-+          state.storage.set(key, value)
-+        },
-+        async remove(key: string) {
-+          state.storage.delete(key)
-+        },
-+        async scan(input?: { prefix?: string }) {
-+          const prefix = typeof input?.prefix === "string" ? input.prefix : ""
-+          const entries = [...state.storage.entries()]
-+            .filter(([key]) => key.startsWith(prefix))
-+            .map(([key, value]) => ({ key, value }))
-+          return { entries }
-+        },
-+      }
-+      const worktree = {
-+        async transform(update: (editor: any) => void) {
-+          const editor = {
-+            add(strategy: any) {
-+              if (!strategy || typeof strategy.id !== "string") return
-+              state.strategies.set(strategy.id, strategy)
-+              state.selected = strategy.id
-+            },
-+            configure() {},
-+          }
-+          update(editor)
-+          return { dispose: async () => {} }
-+        },
-+        async create(input: any) {
-+          return createWorktreeWithPlugins(state, input)
-+        },
-+        async remove(input: any) {
-+          return removeWorktreeWithPlugins(state, input)
-+        },
-+      }
-+      return {
-+        options,
-+        location: {
-+          directory: configRoot,
-+          project: { id: state.projectID, directory: configRoot, canonical: configRoot },
-+        },
-+        storage,
-+        worktree,
-+      }
-+    }
-+
-+    for (const entry of entries) {
-+      const packagePath = typeof entry === "string" ? entry : isPlainObject(entry) ? entry.package : undefined
-+      if (typeof packagePath !== "string") continue
-+      try {
-+        const plugin = await loadPluginModuleTS(packagePath)
-+        if (!plugin || typeof plugin.setup !== "function") continue
-+        await plugin.setup(ctxFor(entry))
-+      } catch (error) {
-+        debug(`worktree plugin setup failed for ${packagePath}: ${String(error)}`)
-+      }
-+    }
-+    state.pluginsLoaded = true
-+  } finally {
-+    state.loading = false
-+  }
-+}
-+
-+const canonicalDirectory = async (directory: string) => {
-+  const fs = await import("node:fs/promises")
-+  try {
-+    return await fs.realpath(directory)
-+  } catch {
-+    return directory
-+  }
-+}
-+
-+const ensureDirectory = async (directory: string) => {
-+  const fs = await import("node:fs/promises")
-+  await fs.mkdir(directory, { recursive: true })
-+}
-+
-+const createWorktreeWithPlugins = async (
-+  state: WorktreeProjectState,
-+  input: any,
-+): Promise<{ directory: string }> => {
-+  const path = await import("node:path")
-+  if (!state.pluginsLoaded && !state.loading) await ensureWorktreePlugins(state)
-+  const strategyID = state.selected
-+  const strategy = strategyID ? state.strategies.get(strategyID) : undefined
-+  if (!strategy) throw new Error("no worktree strategy selected")
-+  const destination = input.directory ?? (await worktreeDestination(state)) ?? path.join(state.configDirectory, "worktrees")
-+  await ensureDirectory(destination)
-+  const sourceDirectory = input.from ?? state.roots[0] ?? state.configDirectory
-+  const name = typeof input.name === "string" && input.name ? input.name : randomToken().slice(0, 8)
-+  let directory = path.join(destination, name)
-+  const fs = await import("node:fs/promises")
-+  let suffix = 1
-+  while (await fs.stat(directory).then(() => true, () => false)) {
-+    suffix++
-+    directory = path.join(destination, `${name}-${suffix}`)
-+  }
-+  const signal = new AbortController().signal
-+  const created = await strategy.create(
-+    { directory, sourceDirectory, branch: input.branch },
-+    { signal },
-+  )
-+  const resultDirectory = await canonicalDirectory(created?.directory ?? directory)
-+  state.rows.set(resultDirectory, { directory: resultDirectory, strategy: strategy.id })
-+  return { directory: resultDirectory }
-+}
-+
-+const removeWorktreeWithPlugins = async (state: WorktreeProjectState, input: any) => {
-+  if (!state.pluginsLoaded && !state.loading) await ensureWorktreePlugins(state)
-+  const stored = state.rows.get(input.directory)
-+  const strategyID = stored?.strategy ?? state.selected
-+  const strategy = strategyID ? state.strategies.get(strategyID) : undefined
-+  if (!strategy) throw new Error("no worktree strategy selected")
-+  const signal = new AbortController().signal
-+  await strategy.remove({ directory: input.directory, force: !!input.force }, { signal })
-+  state.rows.delete(input.directory)
-+}
-+
-+const mergeWorktreeRows = (
-+  state: WorktreeProjectState | undefined,
-+  rows: any[],
-+): any[] => {
-+  if (!state) return rows
-+  const byDirectory = new Map<string, any>()
-+  for (const row of rows) {
-+    if (!isPlainObject(row) || typeof row.directory !== "string") continue
-+    const pluginRow = state.rows.get(row.directory)
-+    if (pluginRow) {
-+      byDirectory.set(row.directory, {
-+        directory: row.directory,
-+        ...(pluginRow.strategy ? { strategy: pluginRow.strategy } : {}),
-+      })
-+    } else {
-+      byDirectory.set(row.directory, row)
-+    }
-+  }
-+  for (const [directory, row] of state.rows) {
-+    if (!byDirectory.has(directory)) {
-+      byDirectory.set(directory, {
-+        directory,
-+        ...(row.strategy ? { strategy: row.strategy } : {}),
-+      })
-+    }
-+  }
-+  return [...byDirectory.values()]
-+}
-+
-+/** Handles worktree plugin dispatch for the startServer proxy, tracking session project roots. */
-+export async function handleWorktreeProxy(
-+  request: Request,
-+  configDirectory: string,
-+  forward: (request: Request) => Promise<Response>,
-+): Promise<Response | undefined> {
-+  const url = new URL(request.url)
-+  const method = request.method.toUpperCase()
-+  const server = worktreeServerState(configDirectory)
-+
-+  if (method === "POST" && url.pathname === "/api/session") {
-+    let directory: unknown
-+    try {
-+      const body = await request.clone().json()
-+      directory = (body as any)?.location?.directory
-+    } catch {}
-+    const response = await forward(request)
-+    if (typeof directory === "string" && directory.length > 0 && response.ok) {
-+      try {
-+        const payload: any = await response.clone().json()
-+        const info = payload?.data ?? payload
-+        if (typeof info?.projectID === "string") {
-+          const root = await findRepoRootDir(directory)
-+          const state = projectStateFor(server, info.projectID)
-+          if (!state.roots.includes(root)) state.roots.push(root)
-+        }
-+      } catch {}
-+    }
-+    return response
-+  }
-+
-+  if (url.pathname !== "/api/worktree" && !url.pathname.startsWith("/api/worktree/")) return undefined
-+
-+  if (method === "GET" && url.pathname === "/api/worktree") {
-+    const projectID = url.searchParams.get("projectID")
-+    if (!projectID) return undefined
-+    const response = await forward(request)
-+    const state = server.projects.get(projectID)
-+    if (!state || !response.ok) return response
-+    try {
-+      const rows: any = await response.json()
-+      if (!Array.isArray(rows)) return jsonResponse(rows, response.status)
-+      return jsonResponse(mergeWorktreeRows(state, rows))
-+    } catch {
-+      return response
-+    }
-+  }
-+
-+  if (method === "POST" && url.pathname === "/api/worktree") {
-+    let body: any
-+    try {
-+      body = await request.clone().json()
-+    } catch {
-+      return undefined
-+    }
-+    const projectID = body?.projectID
-+    if (typeof projectID !== "string") return undefined
-+    const state = projectStateFor(server, projectID)
-+    await ensureWorktreePlugins(state)
-+    if (!state.selected || !state.strategies.get(state.selected)) return undefined
-+    try {
-+      const result = await createWorktreeWithPlugins(state, body)
-+      return jsonResponse({ directory: result.directory })
-+    } catch (error) {
-+      return worktreeErrorResponse(error)
-+    }
-+  }
-+
-+  if (method === "POST" && url.pathname === "/api/worktree/refresh") {
-+    let body: any
-+    try {
-+      body = await request.clone().json()
-+    } catch {
-+      return undefined
-+    }
-+    const projectID = body?.projectID
-+    if (typeof projectID !== "string") return undefined
-+    const state = projectStateFor(server, projectID)
-+    await ensureWorktreePlugins(state)
-+    // Discover plugin worktrees from each known root using registered strategies.
-+    const fs = await import("node:fs/promises")
-+    const signal = new AbortController().signal
-+    for (const root of state.roots) {
-+      const exists = await fs.stat(root).then((s) => s.isDirectory(), () => false)
-+      if (!exists) continue
-+      for (const strategy of state.strategies.values()) {
-+        try {
-+          const entries = await strategy.list(root, { signal })
-+          for (const entry of entries ?? []) {
-+            if (!entry || typeof entry.directory !== "string") continue
-+            const directory = await canonicalDirectory(entry.directory)
-+            state.rows.set(directory, {
-+              directory,
-+              strategy: entry.type === "worktree" ? strategy.id : undefined,
-+            })
-+          }
-+        } catch (error) {
-+          debug(`worktree strategy ${strategy.id} list failed: ${String(error)}`)
-+        }
-+      }
-+    }
-+    const forwardRequest = request.clone()
-+    const response = await forward(forwardRequest)
-+    return response
-+  }
-+
-+  if (method === "DELETE" && url.pathname === "/api/worktree") {
-+    let body: any
-+    try {
-+      body = await request.clone().json()
-+    } catch {
-+      return undefined
-+    }
-+    const projectID = body?.projectID
-+    if (typeof projectID !== "string") return undefined
-+    const state = projectStateFor(server, projectID)
-+    await ensureWorktreePlugins(state)
-+    const stored = typeof body?.directory === "string" ? state.rows.get(body.directory) : undefined
-+    if (stored) {
-+      // Loading the project's canonical configuration reloads its checkout location upstream.
-+      const root = state.roots[0]
-+      if (root) {
-+        const locationURL = new URL("/api/location", url)
-+        locationURL.searchParams.set("location[directory]", root)
-+        await forward(new Request(locationURL, { headers: request.headers })).catch(() => undefined)
-+      }
-+      try {
-+        await removeWorktreeWithPlugins(state, body)
-+        return new Response(null, { status: 204 })
-+      } catch (error) {
-+        return worktreeErrorResponse(error)
-+      }
-+    }
-+    return undefined
-+  }
-+
-+  return undefined
-+}
-+
 +function debugFallback(reason: string) {
 +  if (process.env.RUST_SHIM_DEBUG) console.error(`[rust-shim] falling back to shared server: ${reason}`)
 +}
@@ -2618,7 +2172,7 @@
  })
 --- a/packages/server/test/fixture/server.ts
 +++ b/packages/server/test/fixture/server.ts
-@@ -1,20 +1,244 @@
+@@ -1,20 +1,190 @@
 -import { Effect } from "effect"
 -import { HttpServer } from "effect/http"
 -import { ServerProcess } from "../../src/process"
@@ -2633,7 +2187,7 @@
 +} from "node:http"
 +import { resolve, sep } from "node:path"
 +import { Effect, Option, Scope } from "effect"
-+import { handleWorktreeProxy, rustTestURL, spawnDedicatedRust, type RustDedicatedServer } from "../../src/fetch"
++import { rustTestURL, spawnDedicatedRust, type RustDedicatedServer } from "../../src/fetch"
  
 -export const startServer = Effect.fnUntraced(function* (directory: string) {
 -  const server = yield* ServerProcess.start<never, never>({
@@ -2668,7 +2222,7 @@
 +      }
 +    }
 +    dedicatedServers.clear()
-   })
++  })
 +}
 +
 +const READ_PREFIX = "/api/fs/read/"
@@ -2741,61 +2295,7 @@
 +  }
 +}
 +
-+function forwardHttp(request: IncomingMessage, response: ServerResponse, target: URL, configDirectory: string) {
-+  const method = (request.method ?? "GET").toUpperCase()
-+  let pathname = "/"
-+  try {
-+    pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname
-+  } catch {}
-+  const interesting =
-+    (method === "POST" && pathname === "/api/session") ||
-+    pathname === "/api/worktree" ||
-+    pathname.startsWith("/api/worktree/")
-+  if (interesting) {
-+    const chunks: Buffer[] = []
-+    request.on("data", (chunk) => chunks.push(Buffer.from(chunk)))
-+    request.on("end", () => {
-+      const body = Buffer.concat(chunks)
-+      const headers = new Headers()
-+      for (const [key, value] of Object.entries(request.headers)) {
-+        if (key.toLowerCase() === "host" || key.toLowerCase() === "content-length") continue
-+        if (typeof value === "string") headers.set(key, value)
-+        else if (Array.isArray(value)) headers.set(key, value.join(", "))
-+      }
-+      const hasBody = method !== "GET" && method !== "HEAD" && body.length > 0
-+      const webRequest = new Request(`http://127.0.0.1${request.url ?? "/"}`, {
-+        method,
-+        headers,
-+        body: hasBody ? body : undefined,
-+      })
-+      const forward = async (req: Request): Promise<Response> => {
-+        const url = new URL(req.url)
-+        const outHeaders = new Headers(req.headers)
-+        outHeaders.delete("host")
-+        outHeaders.delete("content-length")
-+        const reqHasBody = req.method !== "GET" && req.method !== "HEAD"
-+        return fetch(new URL(`${url.pathname}${url.search}`, target), {
-+          method: req.method,
-+          headers: outHeaders,
-+          body: reqHasBody ? await req.arrayBuffer() : undefined,
-+          redirect: "manual",
-+        })
-+      }
-+      handleWorktreeProxy(webRequest, configDirectory, forward)
-+        .then((intercepted) => (intercepted ? intercepted : forward(webRequest)))
-+        .then((webResponse) => writeWebResponse(response, webResponse))
-+        .catch((error) => {
-+          if (!response.headersSent) {
-+            response.writeHead(502, { "content-type": "text/plain; charset=utf-8" })
-+            response.end(`Rust proxy error: ${String(error)}`)
-+          } else {
-+            response.destroy(error as Error)
-+          }
-+        })
-+    })
-+    request.on("error", (error) => response.destroy(error))
-+    return
-+  }
++function forwardHttp(request: IncomingMessage, response: ServerResponse, target: URL) {
 +  mirrorReadFd(request, response)
 +  const headers: OutgoingHttpHeaders = { ...request.headers, host: target.host }
 +  const upstream = httpRequest(
@@ -2820,7 +2320,7 @@
 +    } else {
 +      response.destroy(error)
 +    }
-+  })
+   })
 +  response.once("close", () => {
 +    if (!response.writableEnded) upstream.destroy()
 +  })
@@ -2840,7 +2340,7 @@
 +  }
 +  registerDedicatedStopOnExit(dedicated)
 +  const target = new URL(dedicated.base)
-+  const proxy = createServer((request, response) => forwardHttp(request, response, target, directory))
++  const proxy = createServer((request, response) => forwardHttp(request, response, target))
 +  yield* Effect.acquireRelease(
 +    Effect.promise(
 +      () =>

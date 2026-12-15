@@ -133,11 +133,14 @@ graph (unchanged from the prior baseline).
   (Iroh-fixture placeholder, workerd WebSocketPair).
 - **Still shim/intercept-assisted C/B legs:** usage, generate, video,
   job, voice, schema-error, session-shell, session-diff, vcs,
-  worktree, client-mcp, rpc-handler-errors, session-instances,
+  client-mcp, rpc-handler-errors, session-instances,
   flag-channel, and the third remote-access leg.
   `session-admit-location` routes now reach Rust through the r48
   `createEmbeddedRoutes` forwarder (Session create/inbox remain shim
   HTTP proxies); `artifact` is Rust-served end to end through the r48
   plugin-host transform seam, including the PATCH-after-removal 404;
   `provider` pending-window filtering/404 is Rust-owned through the r48
-  seam. Runner green is not Rust-only evidence.
+  seam; `worktree` is Rust-served through the r48 plugin-host worktree
+  engine (`ctx.worktree`/`ctx.storage`, delegate setup create, strategy
+  list/remove, Rust inventory merge) with the Bun-side shim engine
+  removed. Runner green is not Rust-only evidence.

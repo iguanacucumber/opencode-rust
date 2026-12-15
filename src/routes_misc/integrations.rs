@@ -2527,6 +2527,167 @@ pub(crate) fn worktree_project_known(s: &crate::AppState, pid: &str) -> bool {
         .any(|i| i.get("projectID").and_then(|v| v.as_str()) == Some(pid))
 }
 
+fn worktree_read_json_file(path: &std::path::Path) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
+}
+
+fn worktree_plugin_roots(entries: &[Value]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.get("strategy").and_then(|v| v.as_str()).is_none())
+        .filter_map(|e| e.get("directory").and_then(|v| v.as_str()).map(|d| d.to_string()))
+        .collect()
+}
+
+fn worktree_plugin_config_root(roots: &[String]) -> Option<String> {
+    for root in roots {
+        let path = std::path::Path::new(root).join("opencode.json");
+        if let Some(config) = worktree_read_json_file(&path) {
+            if config
+                .get("plugins")
+                .and_then(|v| v.as_array())
+                .is_some_and(|items| !items.is_empty())
+            {
+                return Some(root.clone());
+            }
+        }
+    }
+    None
+}
+
+fn worktree_resolve_configured_dir(base: &str, raw: &str) -> String {
+    let path = std::path::Path::new(raw);
+    if path.is_absolute() {
+        raw.to_string()
+    } else {
+        std::path::Path::new(base).join(path).display().to_string()
+    }
+}
+
+fn worktree_plugin_destination(roots: &[String], config_dir: &str) -> String {
+    for root in roots {
+        let path = std::path::Path::new(root).join("opencode.json");
+        if let Some(config) = worktree_read_json_file(&path) {
+            if let Some(dir) = config
+                .pointer("/worktree/directory")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+            {
+                return worktree_resolve_configured_dir(root, dir);
+            }
+        }
+    }
+    let global_path = std::path::Path::new(config_dir).join("opencode.json");
+    if let Some(config) = worktree_read_json_file(&global_path) {
+        if let Some(dir) = config
+            .pointer("/worktree/directory")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+        {
+            return worktree_resolve_configured_dir(config_dir, dir);
+        }
+    }
+    std::path::Path::new(config_dir).join("worktrees").display().to_string()
+}
+
+fn worktree_boot_meta(s: &crate::AppState, pid: &str, roots: &[String], config_root: &str) -> Value {
+    let destination = worktree_plugin_destination(roots, &s.directory);
+    json!({
+        "projectID": pid,
+        "configDirectory": s.directory,
+        "roots": roots,
+        "destination": destination,
+        "location": {
+            "directory": config_root,
+            "project": {
+                "id": pid,
+                "directory": config_root,
+                "canonical": config_root,
+            },
+        },
+    })
+}
+
+struct WorktreePluginContext {
+    config_root: String,
+    boot: Value,
+    state: Value,
+}
+
+fn worktree_selected_strategy(state: &Value) -> Option<String> {
+    let selected = state.get("selected").and_then(|v| v.as_str())?;
+    if selected.is_empty() {
+        return None;
+    }
+    let registered = state
+        .get("strategies")
+        .and_then(|v| v.as_array())
+        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(selected)));
+    registered.then(|| selected.to_string())
+}
+
+fn worktree_merge_rows_into(entries: &mut Vec<Value>, source: &Value) {
+    for key in ["rows", "entries"] {
+        let Some(rows) = source.get(key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for row in rows {
+            let Some(directory) = row.get("directory").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let strategy = row.get("strategy").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+            worktree_upsert(entries, directory, strategy);
+        }
+    }
+}
+
+fn worktree_merge_plugin_rows(pid: &str, source: &Value) {
+    let mut guard = lock_worktree_inventory();
+    let entries = guard.entry(pid.to_string()).or_default();
+    worktree_merge_rows_into(entries, source);
+}
+
+fn worktree_plugin_error_response(result: &Value) -> axum::response::Response {
+    let message = result
+        .get("message")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("Worktree operation failed");
+    let force_required = result.get("forceRequired").and_then(|v| v.as_bool()) == Some(true);
+    let body = if force_required {
+        worktree_error_body_force(message)
+    } else {
+        worktree_error_body(message)
+    };
+    err_status(StatusCode::BAD_REQUEST, body).into_response()
+}
+
+async fn worktree_plugin_ensure(
+    s: &crate::AppState,
+    pid: &str,
+    stored: &[Value],
+) -> Option<WorktreePluginContext> {
+    let roots = worktree_plugin_roots(stored);
+    let config_root = worktree_plugin_config_root(&roots)?;
+    let boot = worktree_boot_meta(s, pid, &roots, &config_root);
+    match crate::plugin_host::plugin_worktree_boot_async(&config_root, &boot).await {
+        Ok(state) => {
+            worktree_merge_plugin_rows(pid, &state);
+            Some(WorktreePluginContext {
+                config_root,
+                boot,
+                state,
+            })
+        }
+        Err(error) if error == crate::plugin_host::NO_PLUGIN_HOST => None,
+        Err(error) => {
+            tracing::warn!(target: "plugin_host", project = pid, error = %error, "worktree plugin boot failed");
+            None
+        }
+    }
+}
+
 pub(crate) fn worktree_not_found(pid: &str) -> axum::response::Response {
     err_status(StatusCode::NOT_FOUND, worktree_error_body(&format!("Project not found: {pid}")))
 }
@@ -2692,6 +2853,49 @@ pub(crate) async fn worktree_create_route(State(s): State<crate::AppState>, body
     if let Some(parent) = target_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    if let Some(plugin) = worktree_plugin_ensure(&s, &pid, &stored).await {
+        if let Some(strategy_id) = worktree_selected_strategy(&plugin.state) {
+            let mut input = json!({
+                "directory": target,
+                "sourceDirectory": source,
+            });
+            if let Some(branch) = parsed
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+            {
+                input["branch"] = json!(branch);
+            }
+            match crate::plugin_host::plugin_worktree_create_async(
+                &plugin.config_root,
+                &plugin.boot,
+                &strategy_id,
+                &input,
+            )
+            .await
+            {
+                Ok(result) if result.get("kind").and_then(|v| v.as_str()) == Some("ok") => {
+                    let directory = result
+                        .get("directory")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(&target)
+                        .to_string();
+                    worktree_merge_plugin_rows(&pid, &result);
+                    {
+                        let mut guard = lock_worktree_inventory();
+                        worktree_upsert(guard.entry(pid.clone()).or_default(), &directory, Some(&strategy_id));
+                    }
+                    return Json(json!({"directory": directory})).into_response();
+                }
+                Ok(result) => return worktree_plugin_error_response(&result),
+                Err(error) if error == crate::plugin_host::NO_PLUGIN_HOST => {}
+                Err(error) => {
+                    return err_status(StatusCode::BAD_REQUEST, worktree_error_body(&error)).into_response();
+                }
+            }
+        }
+    }
     match std::process::Command::new("git")
         .args(["-C", &source, "worktree", "add", "--detach", "--", &target, git_ref])
         .output()
@@ -2794,10 +2998,40 @@ pub(crate) async fn worktree_delete_route(
         }
     };
     let target = std::path::Path::new(&dir);
-    // Non-git strategy rows (plugin strategies upstream; no JS plugin host
-    // here): dirty-check via git status when the target is a repo, then
-    // remove the directory recursively.
+    // Non-git strategy rows: run the plugin strategy registered in the
+    // canonical project config through the Rust plugin host. The canonical
+    // checkout was already re-registered above (upstream `load(row.worktree)`
+    // reloads it before strategy removal, even on a failure).
     if strategy != "git" {
+        let plugin = worktree_plugin_ensure(&s, &pid, &stored).await;
+        if let Some(plugin) = plugin {
+            let input = json!({"directory": dir, "force": force});
+            match crate::plugin_host::plugin_worktree_remove_async(
+                &plugin.config_root,
+                &plugin.boot,
+                &strategy,
+                &input,
+            )
+            .await
+            {
+                Ok(result) if result.get("kind").and_then(|v| v.as_str()) == Some("ok") => {
+                    drop_row(&pid, &dir);
+                    if let Some(main) = &canonical {
+                        if std::path::Path::new(main).is_dir() {
+                            crate::location_tracker::register(main);
+                        }
+                    }
+                    return StatusCode::NO_CONTENT.into_response();
+                }
+                Ok(result) => return worktree_plugin_error_response(&result),
+                Err(error) if error != crate::plugin_host::NO_PLUGIN_HOST => {
+                    return err_status(StatusCode::BAD_REQUEST, worktree_error_body(&error)).into_response();
+                }
+                Err(_) => {}
+            }
+        }
+        // Fallback when the plugin strategy host is unavailable: dirty-check
+        // via git status when the target is a repo, then remove recursively.
         if !force && target.is_dir() && git_status_dirty(&dir) {
             return err_status(
                 StatusCode::BAD_REQUEST,
@@ -3023,8 +3257,27 @@ pub(crate) async fn worktree_refresh(State(s): State<crate::AppState>, body: axu
             }
         }
     }
+    // Plugin worktree strategies (r48): bootstrap the canonical config's
+    // plugin host, include any rows created during setup (delegate plugins),
+    // and discover plugin worktrees from every stored root.
+    let all_roots = worktree_plugin_roots(&stored);
+    if let Some(plugin) = worktree_plugin_ensure(&s, &pid, &stored).await {
+        worktree_merge_rows_into(&mut entries, &plugin.state);
+        match crate::plugin_host::plugin_worktree_refresh_async(
+            &plugin.config_root,
+            &plugin.boot,
+            &all_roots,
+        )
+        .await
+        {
+            Ok(result) => worktree_merge_rows_into(&mut entries, &result),
+            Err(error) if error == crate::plugin_host::NO_PLUGIN_HOST => {}
+            Err(error) => {
+                tracing::warn!(target: "plugin_host", project = %pid, error = %error, "worktree plugin refresh failed");
+            }
+        }
+    }
     lock_worktree_inventory().insert(pid, entries);
-    let _ = &s;
     StatusCode::NO_CONTENT.into_response()
 }
 

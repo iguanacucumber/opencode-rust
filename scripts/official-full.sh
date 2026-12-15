@@ -13,6 +13,7 @@
 # after the v15 trust-peer forwarder + native session tokens (3/3);
 # provider joined upstream-c in r21 via the shim pending-plugin registry (1/1);
 # r48 moved the pending-window provider filtering/404 into Rust via seam;
+# r48 moved the worktree plugin engine from the Bun shim into Rust plugin_host;
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -137,7 +138,7 @@ ROWS=(
 	"voice.test.ts|C|upstream-c|C-partial: fake Voice catalog + SDP/WS token intercept; upstream-c 1/1 verified r16/r17 (was r10 No)"
 	"workerd-machine-link.test.ts|C|NOT-RUN|ServerWorkerd + WorkerdMachineLink over WebSocketPair; makeWorker Link.connect (r10 No)"
 	"workerd.test.ts|C|NOT-RUN|ServerWorkerd DurableObject storage; ~24-service replacement graph; TestClock alarms (r10 No)"
-	"worktree.test.ts|C|upstream-c|Non-plugin tests HTTP via startServer with external git fixtures; JS worktree plugin legs are SUT (r10 Partial)"
+	"worktree.test.ts|C|upstream-c|r48 Rust plugin-host worktree engine: plugin strategy setup/create/remove/list, delegate setup create, Rust inventory merge; upstream-c 6/6"
 )
 
 err() { printf 'official-full: %s\n' "$*" >&2; }

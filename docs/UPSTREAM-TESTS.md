@@ -54,12 +54,15 @@ seam-reported SDK plugin is pending), forwards `session-admit-location`
 through `createEmbeddedRoutes` (Rust routes, Session create/inbox HTTP
 proxies, Location keys via Rust `/api/debug/location`), and makes
 `artifact` fully Rust-served (Rust plugin host provider, env-gated
-transform seam for provider removal, Rust PATCH 404); Rust test suites
-**1785 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
+transform seam for provider removal, Rust PATCH 404), and moves the
+worktree plugin engine into the Rust plugin host (`ctx.worktree`,
+`ctx.storage`, plugin strategy create/remove/list, delegate setup creates)
+with the Bun-side shim worktree proxy removed; Rust test suites
+**1786 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
 NOT-RUN / 7 pending entries are unchanged; see
 `docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
-`docs/r48-artifact-transform.md`, `docs/r48-provider-pending.md`, and
-`docs/r48-shim.diff`. The Round-42 paragraph below is kept as the
+`docs/r48-artifact-transform.md`, `docs/r48-provider-pending.md`,
+`docs/r48-worktree-plugin-engine.md`, and `docs/r48-shim.diff`. The Round-42 paragraph below is kept as the
 historical record.
 
 **Round 42 current state (2026-12-13, HEAD `a29c5a5`; supersedes the
@@ -175,7 +178,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `voice.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_events.rs` (active + ignored) | PASS |
 | `workerd-machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `workerd.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
-| `worktree.test.ts` | C | 6 pass / 0 fail — PASS (C-run r19) | `official_pty.rs` (active) | PASS |
+| `worktree.test.ts` | C | 6 pass / 0 fail — PASS (C-run r48 Rust plugin-host engine) | `official_pty.rs` (active) + `plugin_host.rs` worktree roundtrip | PASS |
 | **Total** | **A 18 / B 2 / C 49 = 69** | **A (r42): 57 pass / 0 fail (57 tests, 22 files); B: 42 pass / 0 fail (42 tests, 13 files); C: 36 pass / 0 fail (36 tests, 15 files); routes 212/212 registered** | Port tally superseded — see Round-42 summary above (`flag-channel` and `process` now have active ports; full recount not redone this round) | **A fully-pass 22/22; B fully-pass 13/13; C fully-pass 15/15 (upstream-c FILES)** |
 
 ## Totals reconciliation (evidence vs brief)
