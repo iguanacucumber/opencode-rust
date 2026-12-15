@@ -18,6 +18,7 @@ mod oauth_callback;
 mod oauth_flow;
 mod options;
 mod pairing;
+mod plugin_host;
 mod plugin_rpc;
 mod providers;
 mod pty_ws;
@@ -539,7 +540,22 @@ async fn list_commands(
     if let Some(g) = loc_gate(&dir) {
         return g;
     }
-    located(&dir, config::discover_commands(&dir)).into_response()
+    let mut commands = config::discover_commands(&dir);
+    let plugin_commands = crate::plugin_host::plugin_command_list_async(&dir).await;
+    for command in plugin_commands {
+        let Some(name) = command.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(existing) = commands
+            .iter_mut()
+            .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(name))
+        {
+            *existing = command;
+        } else {
+            commands.push(command);
+        }
+    }
+    located(&dir, commands).into_response()
 }
 
 async fn list_skills(
@@ -1075,7 +1091,7 @@ async fn session_prompt(
             sess.info["model"] = m.clone();
         }
     }
-    let text = prompt_text(&body).await;
+    let mut text = prompt_text(&body).await;
     // V2 semantics: enqueue inbox item first (its id becomes the stored
     // user message id), return it immediately; execution async.
     let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer");
@@ -1085,6 +1101,25 @@ async fn session_prompt(
         .filter(|x| !x.is_empty())
         .map(|x| x.to_string())
         .unwrap_or_else(|| crate::types::gen_id("msg"));
+    // Plugin `session.prompt` hooks may rewrite the admitted prompt text.
+    let prompt_dir = crate::session::lock_unpoisoned(&s.engine.sessions)
+        .get(&id)
+        .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+        .unwrap_or_else(|| s.directory.clone());
+    let prompt_event = json!({
+        "sessionID": id.clone(),
+        "messageID": item_id.clone(),
+        "prompt": {"text": text.clone()},
+        "delivery": delivery,
+    });
+    match crate::plugin_host::trigger_hook_async(&prompt_dir, "session", "prompt", &prompt_event).await {
+        Ok(updated) => {
+            if let Some(rewritten) = updated.pointer("/prompt/text").and_then(|v| v.as_str()) {
+                text = rewritten.to_string();
+            }
+        }
+        Err(error) => tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed"),
+    }
     let mut payload = json!({"text": text.clone()});
     let sess_dir = crate::session::lock_unpoisoned(&s.engine.sessions)
         .get(&id)

@@ -2307,21 +2307,26 @@ impl Engine {
     /// message's attachments; otherwise a fresh `msg_` id is minted
     /// and the caller's `text` is used verbatim with no files (the
     /// pre-inbox direct-prompt path).
-    fn next_user_message(&self, session_id: &str, text: String) -> (String, String, Vec<Value>) {
-        let (id, text, files, _skills) = self.next_user_message_with_skills(session_id, text);
-        (id, text, files)
+    fn next_user_message(&self, session_id: &str, text: String) -> (String, String, Vec<Value>, bool) {
+        let (id, text, files, _skills, from_inbox) = self.next_user_message_with_skills_and_source(session_id, text);
+        (id, text, files, from_inbox)
     }
 
     fn next_user_message_with_skills(&self, session_id: &str, text: String) -> (String, String, Vec<Value>, Vec<Value>) {
+        let (id, text, files, skills, _from_inbox) = self.next_user_message_with_skills_and_source(session_id, text);
+        (id, text, files, skills)
+    }
+
+    fn next_user_message_with_skills_and_source(&self, session_id: &str, text: String) -> (String, String, Vec<Value>, Vec<Value>, bool) {
         match self.take_next_user_inbox(session_id) {
             Some(item) => {
                 let queued_text = inbox_payload_text(&item.payload);
                 let text = if queued_text.is_empty() { text } else { queued_text };
                 let files = inbox_payload_files(&item.payload);
                 let skills = item.payload.get("skills").and_then(Value::as_array).cloned().unwrap_or_default();
-                (item.id, text, files, skills)
+                (item.id, text, files, skills, true)
             }
-            None => (gen_id("msg"), text, Vec::new(), Vec::new()),
+            None => (gen_id("msg"), text, Vec::new(), Vec::new(), false),
         }
     }
 
@@ -2970,6 +2975,7 @@ impl Engine {
             }
         };
         let cwd = PathBuf::from(&self.directory);
+        let sess_dir = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
 
         // Delivery: pop the next pending `user` inbox item when one
         // is queued — its id becomes this user message's id, its
@@ -2980,7 +2986,25 @@ impl Engine {
         // an unknown explicit model settles as a provider-error
         // assistant after this, never as an invisible abort that
         // leaves the queued item unconsumed forever.
-        let (user_id, text, inbox_files, inbox_skills) = self.next_user_message_with_skills(session_id, text);
+        let (user_id, mut text, inbox_files, inbox_skills, from_inbox) = self.next_user_message_with_skills_and_source(session_id, text);
+        // Direct `run_prompt` calls did not pass through the HTTP prompt
+        // admission path, so run the `session.prompt` plugin hook here.
+        if !from_inbox {
+            let prompt_event = serde_json::json!({
+                "sessionID": session_id,
+                "messageID": user_id,
+                "prompt": {"text": text},
+                "delivery": "steer",
+            });
+            match crate::plugin_host::trigger_hook_async(&sess_dir, "session", "prompt", &prompt_event).await {
+                Ok(updated) => {
+                    if let Some(rewritten) = updated.pointer("/prompt/text").and_then(Value::as_str) {
+                        text = rewritten.to_string();
+                    }
+                }
+                Err(error) => tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed"),
+            }
+        }
         // Attachments: inbox payload files first, then any direct
         // files. Externalizing stores each blob content-addressed
         // and yields media-ref parts appended after the text part;
@@ -2990,7 +3014,6 @@ impl Engine {
         // `files` for user messages and drops `content`).
         let mut all_files = inbox_files;
         all_files.extend(direct_files);
-        let sess_dir = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
         let media_blob_on = crate::config::experimental_media_blob(&sess_dir);
         let file_refs = if media_blob_on {
             // Blob-store failure propagates (upstream `save` orDie):
@@ -3113,8 +3136,30 @@ impl Engine {
         // Configured local MCP and attached client-MCP defs are rebuilt per
         // step inside the loop, so a child respawn, server list change, or
         // attach/detach mid-loop is picked up like upstream `Mcp.tools()`
-        // running every step.
-        let base_tool_defs = tools::visible_tool_defs(&self.directory);
+        // running every step. Plugin tools are resolved once per prompt run
+        // and participate in the same base list/policy filtering.
+        let plugin_tool_infos = crate::plugin_host::plugin_tools_async(&sess_dir).await;
+        let mut base_tool_defs = tools::visible_tool_defs(&self.directory);
+        for info in &plugin_tool_infos {
+            let probe = tools::ToolPermissionRequest {
+                action: info.permission_action(),
+                resources: vec!["*".to_string()],
+                save: Vec::new(),
+            };
+            if matches!(
+                tools::decide_tool_policy(&self.directory, &probe),
+                tools::ToolPolicyDecision::Deny { .. }
+            ) {
+                continue;
+            }
+            let def = ToolDef {
+                name: info.id.clone(),
+                description: info.description.clone(),
+                parameters: info.parameters.clone(),
+            };
+            base_tool_defs.retain(|existing| existing.name != def.name);
+            base_tool_defs.push(def);
+        }
         let max_steps = max_steps_from_env();
         let system = system_prompt(&self.directory);
         let mut last_assistant = Value::Null;
@@ -3125,9 +3170,7 @@ impl Engine {
                 break;
             }
             let mut msgs = self.to_chat(session_id);
-            if !system.is_empty() {
-                msgs.insert(0, ChatMessage::text("system", system.clone()));
-            }
+            let mut system_text = system.clone();
             // Local configured + attached client-MCP tools for this step:
             // local runtime tools contribute mapped defs (filtered by
             // `tool.use` deny), attached tools shadow same-named local/base
@@ -3155,6 +3198,23 @@ impl Engine {
                 if !tool_defs.iter().any(|existing| existing.name == def.name) {
                     tool_defs.push(def.clone());
                 }
+            }
+            if let Err(error) = apply_session_context_hook(
+                &sess_dir,
+                session_id,
+                &agent,
+                &pid,
+                &mid,
+                &mut system_text,
+                &mut msgs,
+                &mut tool_defs,
+            )
+            .await
+            {
+                tracing::warn!(target: "plugin_host", error = %error, "session.context plugin hook failed");
+            }
+            if !system_text.is_empty() {
+                msgs.insert(0, ChatMessage::text("system", system_text));
             }
             let started = now_ms();
             let assistant_id = gen_id("msg");
@@ -3408,28 +3468,75 @@ impl Engine {
                     // edit, ...), each evaluated in order below — the closest
                     // Rust shape to upstream's per-assert `Permission.assert`
                     // calls (see the mapping table in tools.rs).
+                    let plugin_permission_tool = plugin_tool_infos.iter().find(|tool| tool.id == call.name);
                     let requests: Vec<tools::ToolPermissionRequest> =
-                        match mcp_tools.iter().find(|(route, _)| route.mapped_name == call.name) {
-                            Some((route, _)) => vec![tools::ToolPermissionRequest {
+                        if let Some((route, _)) = mcp_tools.iter().find(|(route, _)| route.mapped_name == call.name) {
+                            vec![tools::ToolPermissionRequest {
                                 action: route.mapped_name.clone(),
                                 resources: vec!["*".to_string()],
                                 save: vec!["*".to_string()],
-                            }],
-                            None if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&self.directory) => {
-                                tools::machine_tool_permission_requests(&call.name, &call.input, &cwd)
-                            }
-                            None => vec![tools::tool_permission_request(&call.name, &call.input, &cwd)],
+                            }]
+                        } else if let Some(plugin_tool) = plugin_permission_tool {
+                            vec![tools::ToolPermissionRequest {
+                                action: plugin_tool.permission_action(),
+                                resources: vec!["*".to_string()],
+                                save: vec!["*".to_string()],
+                            }]
+                        } else if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&self.directory) {
+                            tools::machine_tool_permission_requests(&call.name, &call.input, &cwd)
+                        } else {
+                            vec![tools::tool_permission_request(&call.name, &call.input, &cwd)]
                         };
                     for request in &requests {
                         if permission_block.is_some() || lock_unpoisoned(&self.cancelled).contains(session_id) {
                             break;
                         }
-                        match tools::decide_tool_policy(&self.directory, request) {
-                            tools::ToolPolicyDecision::Deny { message, .. } => {
+                        let decision = tools::decide_tool_policy(&self.directory, request);
+                        let base_effect = match &decision {
+                            tools::ToolPolicyDecision::Deny { .. } => "deny",
+                            tools::ToolPolicyDecision::Ask { .. } => "ask",
+                            tools::ToolPolicyDecision::Allow { .. } => "allow",
+                        };
+                        let mut effective_effect = base_effect.to_string();
+                        let mut hook_message: Option<String> = None;
+                        let hook_event = serde_json::json!({
+                            "sessionID": session_id,
+                            "agent": agent,
+                            "action": request.action,
+                            "resources": request.resources,
+                            "metadata": {},
+                            "effect": base_effect,
+                            "message": match &decision {
+                                tools::ToolPolicyDecision::Deny { message, .. } => Some(message.clone()),
+                                _ => None,
+                            },
+                        });
+                        match crate::plugin_host::trigger_hook_async(&sess_dir, "permission", "evaluate", &hook_event).await {
+                            Ok(updated) => {
+                                if let Some(effect) = updated.get("effect").and_then(Value::as_str) {
+                                    if matches!(effect, "allow" | "ask" | "deny") {
+                                        effective_effect = effect.to_string();
+                                    }
+                                }
+                                hook_message = updated.get("message").and_then(Value::as_str).map(str::to_string);
+                            }
+                            Err(error) => {
+                                tracing::warn!(target: "plugin_host", error = %error, "permission.evaluate plugin hook failed");
+                            }
+                        }
+                        match effective_effect.as_str() {
+                            "deny" => {
+                                let message = hook_message
+                                    .or_else(|| match &decision {
+                                        tools::ToolPolicyDecision::Deny { message, .. } => Some(message.clone()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| format!("Permission {} was denied", request.action));
                                 permission_block = Some(("permission.rejected".to_string(), message));
                                 break;
                             }
-                            tools::ToolPolicyDecision::Ask { save_denied } => {
+                            "ask" => {
+                                let save_denied = decision.save_denied();
                                 let save = if save_denied { Vec::new() } else { request.save.clone() };
                                 let request_id = gen_id("per");
                                 let wire = permission_request_wire(
@@ -3474,7 +3581,7 @@ impl Engine {
                                     }
                                 }
                             }
-                            tools::ToolPolicyDecision::Allow { .. } => {}
+                            _ => {}
                         }
                     }
                 }
@@ -3669,6 +3776,39 @@ impl Engine {
                             )
                         }
                     }
+                } else if let Some(plugin_tool) = plugin_tool_infos.iter().find(|tool| tool.id == call.name) {
+                    let plugin_ctx = serde_json::json!({
+                        "sessionID": session_id,
+                        "agent": agent,
+                        "messageID": assistant_id,
+                        "id": call.id,
+                        "codemode": false,
+                    });
+                    let outcome =
+                        crate::plugin_host::call_plugin_tool_async(&self.directory, &plugin_tool.id, &call.input, &plugin_ctx).await;
+                    if lock_unpoisoned(&self.cancelled).contains(session_id) {
+                        cancelled_during_tools = true;
+                        tool_error_part(
+                            &call.id,
+                            &call.name,
+                            input,
+                            "aborted",
+                            "Tool execution interrupted",
+                            started,
+                            now_ms(),
+                            false,
+                        )
+                    } else {
+                        match outcome {
+                            crate::plugin_host::PluginToolOutcome::Ok { text, .. } => {
+                                successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
+                                completed_tool_part(&call.id, &call.name, input, &text, started, now_ms())
+                            }
+                            crate::plugin_host::PluginToolOutcome::Error { message, .. } => {
+                                tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true)
+                            }
+                        }
+                    }
                 } else if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&self.directory) {
                     // Machine tools (round46 P3): peer/fs driver RPCs
                     // are async, so await the executor here in the
@@ -3846,6 +3986,99 @@ fn normalize_mcp_tool_component(value: &str) -> String {
 fn attached_mcp_mapped_name(server: &str, tool: &str) -> String {
     let namespace = normalize_mcp_tool_component(server).replace('.', "_");
     format!("{}_{}", namespace, normalize_mcp_tool_component(tool))
+}
+
+/// Run the `session.context` plugin hook against the step's system
+/// prompt, chat history and model-visible tool definitions. Supports
+/// mutating `system` text parts, `messages`, and (description/input
+/// schema of) `tools`; unknown/additive tools are ignored because they
+/// have no executable dispatch entry.
+async fn apply_session_context_hook(
+    directory: &str,
+    session_id: &str,
+    agent: &str,
+    pid: &str,
+    mid: &str,
+    system: &mut String,
+    messages: &mut Vec<ChatMessage>,
+    tools: &mut Vec<ToolDef>,
+) -> Result<(), String> {
+    let mut tools_map = serde_json::Map::new();
+    for def in tools.iter() {
+        tools_map.insert(
+            def.name.clone(),
+            serde_json::json!({
+                "description": def.description,
+                "input": def.parameters,
+            }),
+        );
+    }
+    let system_parts: Vec<Value> = if system.is_empty() {
+        Vec::new()
+    } else {
+        vec![serde_json::json!({"type": "text", "text": system})]
+    };
+    let event = serde_json::json!({
+        "sessionID": session_id,
+        "agent": agent,
+        "model": {"providerID": pid, "id": mid},
+        "system": system_parts,
+        "messages": serde_json::to_value(&*messages).unwrap_or_else(|_| Value::Array(Vec::new())),
+        "options": {},
+        "tools": Value::Object(tools_map),
+    });
+    let updated = crate::plugin_host::trigger_hook_async(directory, "session", "context", &event).await?;
+    if let Some(parts) = updated.get("system").and_then(Value::as_array) {
+        let mut joined: Vec<String> = Vec::new();
+        for part in parts {
+            if let Some(text) = part.as_str() {
+                if !text.is_empty() {
+                    joined.push(text.to_string());
+                }
+            } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    joined.push(text.to_string());
+                }
+            }
+        }
+        *system = joined.join("\n");
+    }
+    if let Some(updated_messages) = updated.get("messages").and_then(Value::as_array) {
+        let mut parsed = Vec::with_capacity(updated_messages.len());
+        let mut valid = true;
+        for message in updated_messages {
+            match serde_json::from_value::<ChatMessage>(message.clone()) {
+                Ok(item) => parsed.push(item),
+                Err(_) => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid {
+            *messages = parsed;
+        }
+    }
+    if let Some(updated_tools) = updated.get("tools").and_then(Value::as_object) {
+        let mut next: Vec<ToolDef> = Vec::new();
+        for def in tools.iter() {
+            let Some(patched) = updated_tools.get(&def.name) else {
+                // Removing a tool from the context tools map hides it from
+                // the model for this step.
+                continue;
+            };
+            let mut next_def = def.clone();
+            if let Some(description) = patched.get("description").and_then(Value::as_str) {
+                next_def.description = description.to_string();
+            }
+            if let Some(input) = patched.get("input").filter(|value| value.is_object()) {
+                next_def.parameters = input.clone();
+            }
+            next.push(next_def);
+        }
+        *tools = next;
+    }
+    Ok(())
 }
 
 /// Candidate attached-server names for `directory`: registered
@@ -7240,7 +7473,7 @@ mod tests {
                     .clone(),
             )
             .unwrap();
-        let (message_id, _, _) = engine.next_user_message(&id, "fallback".to_string());
+        let (message_id, _, _, _) = engine.next_user_message(&id, "fallback".to_string());
         assert_eq!(message_id, delivered.id);
         assert_eq!(engine.db.refcount(&solo).unwrap(), 1);
         assert!(
@@ -7297,7 +7530,7 @@ mod tests {
             assert_eq!(engine.get_inbox(&id, &first_id).unwrap().delivery, "steer");
 
             // Delivering the oldest user item consumes it durably.
-            let (message_id, text, _) = engine.next_user_message(&id, "fallback".to_string());
+            let (message_id, text, _, _) = engine.next_user_message(&id, "fallback".to_string());
             assert_eq!(message_id, first_id);
             assert_eq!(text, "survive restart");
             let wire = engine.list_inbox(&id);
@@ -7343,7 +7576,7 @@ mod tests {
             "queue",
         );
 
-        let (message_id, text, files) = engine.next_user_message(&id, "direct fallback".to_string());
+        let (message_id, text, files, _) = engine.next_user_message(&id, "direct fallback".to_string());
         assert_eq!(message_id, queued.id);
         assert_eq!(text, "queued prompt");
         assert_eq!(
@@ -7358,7 +7591,7 @@ mod tests {
         assert_eq!(engine.get_inbox(&id, &synthetic.id), Some(synthetic.clone()));
 
         // No user item left: fresh id, direct text, no files.
-        let (fresh_id, text, files) = engine.next_user_message(&id, "direct fallback".to_string());
+        let (fresh_id, text, files, _) = engine.next_user_message(&id, "direct fallback".to_string());
         assert!(fresh_id.starts_with("msg_"));
         assert_ne!(fresh_id, queued.id);
         assert_eq!(text, "direct fallback");
@@ -7367,7 +7600,7 @@ mod tests {
         // A queued user item without payload text keeps its id but
         // falls back to the direct text.
         let bare = engine.enqueue(&id, "user", serde_json::json!({}), "steer");
-        let (message_id, text, files) = engine.next_user_message(&id, "direct fallback".to_string());
+        let (message_id, text, files, _) = engine.next_user_message(&id, "direct fallback".to_string());
         assert_eq!(message_id, bare.id);
         assert_eq!(text, "direct fallback");
         assert!(files.is_empty());
@@ -8326,6 +8559,197 @@ mod tests {
         );
         assert!(prompt.contains(&expected), "prompt: {prompt}");
         assert!(!prompt.contains("<name>plain</name>"), "prompt: {prompt}");
+    }
+
+    #[derive(Clone)]
+    struct PluginLoopProvider {
+        responses: Arc<Mutex<Vec<Vec<StreamEvent>>>>,
+        requests: Arc<Mutex<Vec<(Vec<ChatMessage>, Vec<ToolDef>)>>>,
+    }
+
+    impl Provider for PluginLoopProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+
+        fn stream_chat<'a>(
+            &'a self,
+            _model: &'a ModelInfo,
+            messages: &'a [ChatMessage],
+            tools: &'a [ToolDef],
+            _session_id: &'a str,
+            _trace_headers: &'a [(String, String)],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push((messages.to_vec(), tools.to_vec()));
+            let mut responses = self.responses.lock().unwrap_or_else(|err| err.into_inner());
+            let events = if responses.is_empty() {
+                vec![
+                    StreamEvent::TextDelta("done".to_string()),
+                    StreamEvent::Done {
+                        finish_reason: Some("stop".to_string()),
+                    },
+                ]
+            } else {
+                responses.remove(0)
+            };
+            Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(events.into_iter().map(Ok))) as BoxStream) })
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_tools_hooks_and_permissions_wire_into_prompt_loop() {
+        let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+        let root = std::env::temp_dir().join(format!("opencode-rust-session-plugin-loop-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(root.join("loop-plugin")).unwrap();
+        std::fs::write(root.join("opencode.json"), r#"{"plugins":["./loop-plugin"]}"#).unwrap();
+        std::fs::write(
+            root.join("loop-plugin/index.js"),
+            r#"
+import { Plugin } from "@opencode/plugin";
+export default Plugin.define({
+  id: "loop-plugin",
+  async setup(ctx) {
+    await ctx.session.hook("prompt", (event) => {
+      event.prompt.text += " [prompt-hook]";
+    });
+    await ctx.session.hook("context", (event) => {
+      event.system.push({ type: "text", text: "CTX-HOOK" });
+      if (event.tools.plugin_echo) event.tools.plugin_echo.description = "Hooked echo";
+    });
+    await ctx.permission.hook("evaluate", (event) => {
+      if (event.action === "forbidden") {
+        event.effect = "deny";
+        event.message = "plugin denied this tool";
+      }
+    });
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "plugin_echo",
+        description: "Echo",
+        input: { type: "object", properties: { value: { type: "string" } }, required: ["value"] },
+        execute: async (input, toolCtx) => "echo:" + input.value + ":" + toolCtx.sessionID,
+      });
+      editor.add({
+        name: "blocked_tool",
+        description: "Blocked",
+        input: {},
+        options: { permission: "forbidden" },
+        execute: async () => "should not run",
+      });
+    });
+    await ctx.tool.hook("execute.before", (event) => {
+      if (event.tool === "plugin_echo" && event.input && event.input.value === "mutate") {
+        event.input.value = "mutated";
+      }
+    });
+  },
+});
+"#,
+        )
+        .unwrap();
+
+        let provider = PluginLoopProvider {
+            responses: Arc::new(Mutex::new(vec![vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_echo".to_string()),
+                    name: Some("plugin_echo".to_string()),
+                    args_delta: r#"{"value":"mutate"}"#.to_string(),
+                },
+                StreamEvent::ToolCallDelta {
+                    index: 1,
+                    id: Some("call_blocked".to_string()),
+                    name: Some("blocked_tool".to_string()),
+                    args_delta: "{}".to_string(),
+                },
+                StreamEvent::Done {
+                    finish_reason: Some("tool-calls".to_string()),
+                },
+            ]])),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let model: ModelInfo = serde_json::from_value(serde_json::json!({
+            "id": "mock",
+            "modelID": "mock",
+            "providerID": "mock",
+            "type": "chat",
+            "name": "Mock",
+            "settings": {},
+            "headers": {},
+            "capabilities": {},
+            "variants": []
+        }))
+        .unwrap();
+        let registry = Arc::new(Registry {
+            providers: vec![Arc::new(provider.clone())],
+            infos: Vec::new(),
+            models: std::sync::RwLock::new(vec![model]),
+        });
+        let engine = Engine::new(
+            registry,
+            EventBus::new(),
+            Arc::new(Db::in_memory().unwrap()),
+            root.display().to_string(),
+        );
+        let info = engine
+            .create_session_with(CreateSessionInput {
+                location: Some(serde_json::json!({"directory": root.display().to_string()})),
+                model: Some(serde_json::json!({"providerID": "mock", "id": "mock"})),
+                permissions: Some(serde_json::json!([{"action":"*","resource":"*","effect":"allow"}])),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = info["id"].as_str().unwrap().to_string();
+
+        engine.run_prompt(&id, "hi".to_string()).await.expect("prompt loop");
+
+        let requests = provider.requests.lock().unwrap_or_else(|err| err.into_inner());
+        assert!(!requests.is_empty(), "provider was called");
+        let (messages, tools) = &requests[0];
+        assert_eq!(messages[0].role, "system", "messages: {messages:?}");
+        assert_eq!(
+            messages[0].content.as_ref().and_then(Value::as_str),
+            Some("CTX-HOOK"),
+            "context hook system part applied: {messages:?}"
+        );
+        let user_text = messages
+            .iter()
+            .find(|message| message.role == "user")
+            .and_then(|message| message.content.as_ref())
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert_eq!(user_text, "hi [prompt-hook]");
+        let echo_def = tools.iter().find(|tool| tool.name == "plugin_echo").expect("plugin tool offered");
+        assert_eq!(echo_def.description, "Hooked echo");
+        assert!(tools.iter().any(|tool| tool.name == "blocked_tool"));
+        drop(requests);
+
+        let messages = engine.messages(&id);
+        let assistant = messages
+            .iter()
+            .find(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
+            .expect("assistant message");
+        let parts = assistant.get("content").and_then(Value::as_array).unwrap();
+        let echo_part = parts
+            .iter()
+            .find(|part| part.get("name").and_then(Value::as_str) == Some("plugin_echo"))
+            .expect("echo tool part");
+        assert_eq!(echo_part.pointer("/state/status").and_then(Value::as_str), Some("completed"));
+        let echo_text = echo_part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(echo_text, format!("echo:mutated:{id}"));
+        let blocked_part = parts
+            .iter()
+            .find(|part| part.get("name").and_then(Value::as_str) == Some("blocked_tool"))
+            .expect("blocked tool part");
+        assert_eq!(blocked_part.pointer("/state/status").and_then(Value::as_str), Some("error"));
+        assert_eq!(
+            blocked_part.pointer("/state/error/message").and_then(Value::as_str),
+            Some("plugin denied this tool")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
