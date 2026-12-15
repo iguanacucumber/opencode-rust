@@ -32,6 +32,7 @@ mod tools;
 mod tunnel_mux;
 mod tunnel_ws;
 mod types;
+mod upload;
 mod websearch;
 mod workerd;
 
@@ -1436,8 +1437,44 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> any
     Ok(track)
 }
 
-async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
-    let mut body = body;
+async fn session_import(State(s): State<AppState>, headers: axum::http::HeaderMap, body: axum::body::Body) -> impl IntoResponse {
+    let limit = crate::upload::DEFAULT_BODY_LIMIT_BYTES;
+    if crate::upload::content_length_exceeds(&headers, limit) {
+        return crate::upload::payload_too_large_response(limit);
+    }
+    let has_json_content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            let mime = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            mime == "application/json" || mime.ends_with("+json")
+        })
+        .unwrap_or(false);
+    if !has_json_content_type {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected request with `Content-Type: application/json`",
+        )
+            .into_response();
+    }
+    let bytes = match crate::upload::read_body_bounded(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(crate::upload::BodyReadError::TooLarge { limit }) => {
+            return crate::upload::payload_too_large_response(limit);
+        }
+        Err(crate::upload::BodyReadError::Stream(message)) => {
+            tracing::warn!("session import body failed: {message}");
+            return crate::upload::invalid_payload_response("Failed to read request body");
+        }
+        Err(crate::upload::BodyReadError::Io(error)) => {
+            tracing::warn!("session import body read failed: {error}");
+            return crate::upload::invalid_payload_response("Failed to read request body");
+        }
+    };
+    let mut body: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return crate::upload::invalid_payload_response("request body must be a JSON object"),
+    };
     let loc_owned;
     let location: &Value = match body.get("location") {
         Some(l) => l,

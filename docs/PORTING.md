@@ -16,7 +16,7 @@ Source: anomalyco/opencode @ v2.5.1 (TypeScript/Effect). Target: standalone Rust
 | PTY WebSocket transport | src/pty_ws.rs (`PtyHub`/`PtyHandle`, WS handler; `pty_hub` in AppState in src/main.rs) — caveat: `ws_handler` spawns via `spawn_terminal`, a real PTY through util-linux `script(1)` when present on PATH (initial winsize via an `stty cols/rows; exec …` prefix; 80x24 for `ws_handler`) with stdio-pipe fallback when `script` is absent/fails; post-spawn resize is real `TIOCSWINSZ` on master-backed (`portable-pty`) terminals, record-only on script/stdio fallbacks (see src/pty_ws.rs) |
 | Persistent PTY + connect tickets | src/pty_ws.rs `PersistentPtyHub` + `TicketStore` (both held in AppState as `pty_persistent`/`pty_tickets` in src/main.rs; `TicketStore::mint`/`consume` wired in the persistent-pty handlers in src/routes_misc.rs) — caveat: those handlers are backed by `PtyHub` live children + static `PERSISTENT_PTYS` metadata (round 23: hub children drain stdout/stderr into a bounded 2 MiB replay ring from spawn, and Info `output` offsets, snapshot/read text and connect replay read the live handle directly — `PERSISTENT_REPLAY_CAPACITY_BYTES` in src/pty_ws.rs, persistent handlers in src/routes_misc.rs); `PersistentPtyHub` is bookkeeping only (spawns nothing, no process-global bridge in its `snapshot`) and is not the route backing store |
 | Experimental space sync | src/space.rs `SpaceStore` (MVS; `space_store` in AppState, handlers in src/routes_misc.rs) — caveat: `<db>.space.json` sidecar persistence by default, no upstream SQLite transaction/offline store |
-| Experimental blob/media | `blobs`/`blob_catalog`/`blob_refs` tables + DB-first catalog API (`put_catalog2_with_blob`, `get_catalog_wire`, `list_catalog_wire_page`, `patch_catalog_full`, `delete_catalog`) in src/storage.rs; handlers (`blob_*`/`media_get`) in src/routes_misc.rs, prompt-path externalize in src/session.rs `Engine::externalize_attachments` — DB-first (no full-byte in-memory static): bytes+catalog written atomically in one transaction, newest-first cursor pagination whose cursor carries its session/mime filter, patch/delete persisted in the DB, restart-durable; `POST /api/experimental/blob` has a bounded 512 MiB route body limit (`BLOB_MAX_UPLOAD_BYTES`, tested >2 MiB in tests/blob_store.rs) though the upload body is still buffered in memory; session import and fs write keep the 2 MiB default body limit |
+| Experimental blob/media | `blobs`/`blob_catalog`/`blob_refs` tables + DB-first catalog API (`put_catalog2_with_blob`, `put_catalog2_with_blob_file`, `get_catalog_wire`, `list_catalog_wire_page`, `patch_catalog_full`, `delete_catalog`) in src/storage.rs; handlers (`blob_*`/`media_get`) in src/routes_misc.rs, prompt-path externalize in src/session.rs `Engine::externalize_attachments` — DB-first (no full-byte in-memory static): bytes+catalog written atomically in one transaction, newest-first cursor pagination whose cursor carries its session/mime filter, patch/delete persisted in the DB, restart-durable; streaming upload helpers in src/upload.rs: `POST /api/experimental/blob` streams to a bounded temp file (512 MiB cap `BLOB_MAX_UPLOAD_BYTES`) with incremental SHA-256, then inserts bytes into SQLite via incremental blob I/O without a full-body RAM buffer; fs write streams to a same-directory temp and atomically renames (explicit 2 MiB cap, JSON/raw forms preserved); session import uses an explicit bounded 2 MiB body reader with clear 413 and existing rollback cleanup (`tests/upload_streaming.rs`, `tests/blob_store.rs`, `tests/session_import_cleanup.rs`) |
 | Local MCP runtime | `src/mcp_runtime.rs` (configured `type: "local"` stdio servers, spawned once per `(directory, name)`); session prompt-loop exposure in src/session.rs (configured local tools from the runtime's cached `tools/list`, attached client-MCP precedence via `combine_mcp_tool_routes`); handlers in src/routes_misc.rs (`/api/mcp` list, PUT/DELETE/connect/disconnect; MCP Apps bookkeeping only) — lifecycle: `initialize` handshake/response, `notifications/initialized`, paginated `tools/list`, bounded framing (16 MiB) / stderr tail / startup+catalog+execution timeouts, `tools/call` routing, lazy refresh after `notifications/tools/list_changed`, reconnect/respawn of a dead child, and `connect_server`/`disconnect_server`/`remove_server`/`add_server`/`shutdown_all`/`shutdown_for_directory` hooks; `/api/location/reload` calls `shutdown_for_directory`, main shutdown calls `shutdown_all` (see Limitations for what is still absent) |
 | Server pairing | src/pairing.rs `PairingStore` (in-memory codes/tokens) + `pair_create`/`pair_connect` handlers in src/main.rs (`POST /api/pair`, `GET /auth/connect/{code}`) — registered as part of the round-8 212/212 route set |
 | One-shot text generation | `generate_text` in src/providers/mod.rs + `generate_text_handler` in src/routes_misc.rs |
@@ -182,10 +182,17 @@ stores (see Limitations).
   Listing is newest-first (`created DESC, id ASC`) with cursor pagination
   whose opaque anchor carries its session/mime filter and overrides query
   filters (`blob_cursor_encode`/`blob_cursor_decode` in `src/routes_misc.rs`).
-  `POST /api/experimental/blob` carries a route-level 512 MiB
-  `DefaultBodyLimit` (`BLOB_MAX_UPLOAD_BYTES`; `tests/blob_store.rs` uploads
-  >2 MiB); the request body itself is still buffered as `Bytes` before the
-  write, and session import / fs write keep the axum 2 MiB default.
+  `POST /api/experimental/blob` enforces a 512 MiB streaming cap
+  (`BLOB_MAX_UPLOAD_BYTES`; `tests/blob_store.rs` uploads >2 MiB and
+  `tests/upload_streaming.rs` covers chunked uploads, incremental SHA-256
+  and temp cleanup): the body streams to a guarded temp file while hashing
+  and is then written to SQLite via incremental blob I/O in the same
+  transaction as the catalog row (`put_catalog2_with_blob_file`), with no
+  full-body memory buffer. Session import reads a bounded 2 MiB body
+  (`src/upload.rs`) with clear JSON 413 responses; fs write streams to a
+  guarded same-directory temp file and atomically renames it over the
+  target (explicit 2 MiB cap, JSON/raw forms preserved, temp cleanup on
+  errors).
 - `Engine` keeps process-local session state (`sessions`, `running`,
   `cancelled`, in-memory `inbox`) and persists messages/sessions through
   `Db`. `run_prompt` drives the provider stream and tool loop, emits events,
@@ -293,13 +300,15 @@ stores (see Limitations).
   (`mcp_app_call` returns a stub `{"isError":true,"content":[]}` when the
   app gate passes, `mcp_app_resource` is forbidden).
 - **Blob/media.** See Storage above: DB-first catalog/bytes, atomic
-  `put_catalog2_with_blob`, newest-first filter-carrying cursor pagination
-  (`list_catalog_wire_page`), DB-persisted patch (`patch_catalog_full`) and
-  delete (`delete_catalog`, shared bytes dropped only when no catalog row
-  or ref still names the hash), restart durability, and the bounded
-  512 MiB `POST /api/experimental/blob` body limit. Caveat: the upload body
-  is still buffered in memory as `Bytes` (bounded, not streamed), and
-  session import / fs write remain on the 2 MiB default body limit.
+  `put_catalog2_with_blob`/`put_catalog2_with_blob_file`, newest-first
+  filter-carrying cursor pagination (`list_catalog_wire_page`), DB-persisted
+  patch (`patch_catalog_full`) and delete (`delete_catalog`, shared bytes
+  dropped only when no catalog row or ref still names the hash), restart
+  durability, and the bounded 512 MiB streamed `POST /api/experimental/blob`
+  upload (bounded temp file + incremental SHA-256 + incremental SQLite blob
+  I/O, temp guard cleanup). Session import is explicitly capped at 2 MiB with
+  JSON 413 responses; fs write streams to a same-directory temp file with
+  atomic rename and temp cleanup under the same explicit 2 MiB cap.
 
 ### Verified numbers (re-verified 2026-12-13)
 
@@ -461,9 +470,11 @@ What these numbers do **not** mean:
    no remote MCP runtime, no MCP resources/prompts/skills surface beyond an
    empty `/api/mcp/resource` catalog, and no real MCP Apps calls (the app
    call route returns a stub `isError` body). Blob storage is DB-first with
-   a bounded 512 MiB upload limit on `POST /api/experimental/blob`, but the
-   upload body is still buffered in memory and session import / fs write
-   keep the 2 MiB default body limit. Automation's background scheduler
+   a bounded 512 MiB streamed upload on `POST /api/experimental/blob`
+   (guarded temp file + incremental SHA-256 + incremental SQLite blob I/O),
+   session import uses an explicit bounded 2 MiB streaming body reader with
+   clear 413s, and fs write uses a guarded same-directory temp + atomic
+   rename under the same explicit 2 MiB cap. Automation's background scheduler
    (`spawn_automation_scheduler`) covers `at`/`every`/`cron` with per-id
    claims and disabled-directory skip (plus lazy ticks on list/get/resume);
    event triggers remain rejected over stateless HTTP.
