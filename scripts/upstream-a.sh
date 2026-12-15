@@ -83,6 +83,7 @@ FILES=(
 	config
 	env-secret
 	heap-dump
+	machine-routes
 	mcp-route
 	message
 	permission-duplicate-id

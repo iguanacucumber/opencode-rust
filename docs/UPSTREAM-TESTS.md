@@ -38,6 +38,22 @@ supersedes the `fce2b00` numbers in "Round 18 final"; the A/B per-file
 Real column below is historical (r3/r4/r7-end) and is not re-dated, while
 the C rows carry the r19 C-run. See "Round 19 re-verification" at the end.
 
+**Round 46 current state (2026-12-15, base `6d8c057`; supersedes
+Round-42 runner counts for current work):** `scripts/official-full.sh`
+`--check` OK (69 embedded = 69 on disk), computed table **50
+runnable-unique, 19 NOT-RUN** (runner mentions A 23 / B 13 / C 15 /
+NOT-RUN 19 = 70 because `model` is in both A and B). Latest full runs,
+exit 0 each: **A 64/64 (23 files)** with `machine-routes` 7/7 Rust-served
+via the process-shim dedicated spawn + real WS link; **B 42/42 (13
+files)** with `integration-policy` now Rust-forwarded via `src/routes.ts`;
+**C 36/36 (15 files)** with `codemode-api`/`provider`/`remote-access` HTTP
+legs Rust-forwarded (provider keeps pending-window shim; `remote-access`
+third leg upstream TS boot; `client-mcp` forced onto upstream TS graph);
+Rust test suites **1783 passed, 0 failed**. Remaining shim-assisted C/B
+legs and the 19 NOT-RUN / 7 pending entries are unchanged; see
+`docs/r46-strict-parity-slice.md` and `docs/r46-shim.diff`. The Round-42
+paragraph below is kept as the historical record.
+
 **Round 42 current state (2026-12-13, HEAD `a29c5a5`; supersedes the
 Round-19 `Latest:` totals above for runner counts — dated sections
 below kept as records):** ported official suites **342 active / 0 fail /
@@ -87,8 +103,8 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `auth.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
 | `automation.test.ts` | A | 0 pass / 3 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
 | `browser-tunnel.test.ts` | C (+WS/SSE) | 2 pass / 0 fail — PASS (upstream-a gated r42) | `official_pty.rs` (active ticket-gate legs) + `official_experimental.rs` (active refused-without-plugin) | PASS (gated; shim + Rust RPC/gateway) |
-| `client-mcp.test.ts` | C (+WS) | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
-| `codemode-api.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_mcp.rs` (ignored-only) | PASS · ignored-only port |
+| `client-mcp.test.ts` | C (+WS) | 6 pass / 0 fail — PASS (C-run r46, forced upstream TS graph) | `official_mcp.rs` (active client-MCP host legs; ignored-only table historical) | PASS (TS route graph) |
+| `codemode-api.test.ts` | C | 1 pass / 0 fail — PASS (C-run r46 Rust-forwarded createRoutes) | `official_mcp.rs` (active self-router transport port) | PASS |
 | `config.test.ts` | A | 2 pass / 7 fail — FAIL (r4 latest; r3 was 0/9) | `official_config.rs` (active) | FAIL |
 | `cors.test.ts` | C | 2 pass / 0 fail — PASS (B-run r7-end) | `official_security.rs` (ignored-only) | PASS · ignored-only port |
 | `defect-response.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
@@ -102,11 +118,11 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `generate.test.ts` | C | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_events.rs` (active error-shapes + ignored) | FAIL |
 | `handler-policy.test.ts` | C | Not run | `official_security.rs` (active analogue shapes) | Not run |
 | `heap-dump.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
-| `integration-policy.test.ts` | C | 0 pass / 1 fail — FAIL (B-run r7-end) | `official_providers.rs` (ignored-only) | FAIL · ignored-only port |
+| `integration-policy.test.ts` | C | 1 pass / 0 fail — PASS (B-run r46 Rust-forwarded createRoutes) | `official_providers.rs` (active policy/provider legs) | PASS |
 | `job.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_experimental.rs` (ignored-only) | PASS · ignored-only port |
 | `machine-iroh.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
-| `machine-routes.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
+| `machine-routes.test.ts` | C (+WS) | 7 pass / 0 fail — PASS (upstream-a r46, Rust-served via process shim + WS link) | `official_experimental.rs` (active machine-route/file/shell/spawn legs) | PASS (r46 exit) |
 | `machine-workspace-routes.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `mcp-route.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_mcp.rs` (ignored-only for its cases) | FAIL · ignored-only port |
 | `media.test.ts` | C | 0 pass / 2 fail — FAIL (B-run r7-end) | `official_events.rs` (active + ignored) | FAIL |
@@ -118,12 +134,12 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `persistent-pty-handoff.test.ts` | C | Not run | `official_pty.rs` (active handoff mirrors) | Not run · active mirrors |
 | `persistent-pty.test.ts` | C (+WS) | 7 pass / 0 fail — PASS (upstream-a gated r26) | `official_pty.rs` (active) | PASS (gated) |
 | `process.test.ts` | C (+WS/SSE) | 4 pass / 0 fail — PASS (upstream-a gated; joined r41, gated evidence r33 — T2/T4 Rust-served, T1/T3 vacuous TS-boot) | `official_security.rs` (active raw-target-guard legs; `official_pty.rs` header context only for this file) | PASS (gated, 2 legs vacuous) |
-| `provider.test.ts` | C | 1 pass / 0 fail — PASS (C-run r21) | `official_providers.rs` (active shapes; plugin pending via shim) | PASS |
+| `provider.test.ts` | C | 1 pass / 0 fail — PASS (C-run r46 Rust-forwarded createRoutes) | `official_providers.rs` (active shapes; plugin pending via shim) | PASS (pending filter shim-assisted) |
 | `pty-socket.property.test.ts` | C | Not run | `official_pty.rs` (active property leg) + `official_pty_socket.rs` (active, in 12-test suite) | Not run · active mirrors |
 | `pty-socket.test.ts` | C | Not run | `official_pty.rs` (active wire legs) + `official_pty_socket.rs` (active, in 12-test suite) | Not run · active mirrors |
 | `pty-transport.test.ts` | B | 2 pass / 0 fail — PASS (B-run r7-end) | `official_pty.rs` (ignored-only) | PASS · ignored-only port |
 | `push-routes.test.ts` | A | 2 pass / 0 fail — PASS (r3) | `official_experimental.rs` (active stub + ignored) | PASS |
-| `remote-access.test.ts` | C | 3 pass / 0 fail — PASS (C-run r19) | `official_security.rs` (active pair-policy test) | PASS · Rust-served HTTP + upstream process leg |
+| `remote-access.test.ts` | C | 3 pass / 0 fail — PASS (C-run r46 Rust-forwarded createRoutes) | `official_security.rs` (active pair-policy test) | PASS · 2 Rust-served HTTP + 1 upstream process leg |
 | `request-site.test.ts` | C | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_security.rs` (ignored-only) | FAIL · ignored-only port |
 | `request-tracing.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `rpc-handler-errors.test.ts` | C | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |

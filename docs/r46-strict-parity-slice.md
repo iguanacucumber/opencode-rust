@@ -1,0 +1,135 @@
+# R46 — strict parity slice: machine-routes + Rust-served createRoutes
+
+Date: 2026-12-15. Base commit `6d8c057`; the upstream shim lives only under
+`/tmp/opencode/upstream` (test-only patches), with a full snapshot against
+pristine v2.5.1 at `docs/r46-shim.diff`.
+
+## Result (fresh binary, all commands exit 0)
+
+| Runner | Result | Files |
+|---|---|---:|
+| `scripts/upstream-a.sh` | **64 pass / 0 fail** | 23 |
+| `scripts/upstream-b.sh` | **42 pass / 0 fail** | 13 |
+| `scripts/upstream-c.sh` | **36 pass / 0 fail** | 15 |
+| `cargo test --locked --tests` | **1783 passed / 0 failed** | 29 test targets |
+
+`scripts/official-full.sh --check`: 69 embedded = 69 on disk. Computed
+table now **50 runnable-unique, 19 NOT-RUN** (was 49/20); runner mentions
+A 23 / B 13 / C 15 / NOT-RUN 19 = 70 (`model` counted in A and B).
+
+## Rust fixes
+
+### Machine file read: probe, validators, Range
+
+`src/routes_misc/machines.rs::machine_worker_file_read` now mirrors
+upstream `serveFile` over the machine driver instead of returning one
+whole-file 200:
+
+- one-byte probe read (`range:{offset:0,length:1}`) establishes type,
+  size, and mtime and catches refusals before headers;
+- `ETag` / `Last-Modified`, `If-None-Match` / `If-Modified-Since` 304,
+  `If-Range`, single `Range` 206 with `Content-Range`/`Accept-Ranges`,
+  and 416 `bytes */<size>`;
+- the actual read uses the requested byte range (`range:{offset,length}`)
+  and rechecks size/mtime against the probe (changed-file 500);
+- cache/download headers preserved (`private, no-cache, no-transform`,
+  `no-referrer`, etc.).
+
+### Machine file list: symlinks resolved to target type
+
+`machine_worker_file_list` probes each worker `symlink` entry with a
+zero-byte `read` (`range:{offset:0,length:0}`), matching upstream
+`handlers/machine.ts:613-634`: `wrong_kind{actual}` maps to the actual
+file/directory type, dangling links and non-transient failures are
+dropped, and transient failures map to the machine-offline error.
+
+### Machine file ticket gate: single params, method scope, empty ticket
+
+`src/main.rs` middleware now uses `query_single_nonempty` (upstream
+`singleSearchParam` semantics): a duplicated or empty query key is not a
+single usable value. The file-read ticket exemption is limited to
+`GET`/`HEAD` on `/api/experimental/machine/file/read` with exactly one
+non-empty `path` and `ticket` whose HMAC verifies against that path;
+duplicate path/ticket values and bogus ticket POSTs fall through to the
+Basic gate (401) rather than exempting. Empty `ticket=` still counts as
+absent in `machine_file_read`/`machine_file_write`, so Basic credentials
+serve the read as upstream does. The Rust-only file/write bridge keeps
+its ticket branch and existing tests.
+
+### Rust tests updated/added
+
+- `tests/official_experimental.rs` `machine_routes_file_via_worker_leg`
+  and `machine_routes_windows_share_refused_before_asking` now answer the
+  probe + ranged full read and symlink probe, asserting the new protocol
+  shape (206 covered by the upstream `machine-routes.test.ts` leg too).
+- `src/main.rs` unit test `single_search_param_matches_effect_semantics`.
+
+## Upstream harness / Rust-served coverage changes
+
+### `machine-routes.test.ts` exits NOT-RUN (upstream-a)
+
+Added to `scripts/upstream-a.sh` FILES: **7/7 pass** via the process-shim
+dedicated spawn + real WebSocket machine link. Rust serves management
+routes, pairing/hello/update, worker file read/list (including Windows
+share/device refusal and symlink listing), file tickets/ticket smuggling,
+and file range reads. `ServerAuth` helpers in the test only mint
+tickets/session tokens; Rust verifies them natively. `Iroh.Testing`
+offline injection is not needed by the standalone Rust child. This closes
+the r47 `machine-routes` waiver row's located S residual (Windows
+share/device paths) as an active upstream test plus the existing Rust
+`machine_routes_windows_share_refused_before_asking` leg.
+
+### `src/routes.ts` createRoutes forwarder restored (v17)
+
+`createRoutes` now returns a shim `Layer` under `NODE_ENV=test`
+(`RUST_SHIM_ROUTES=0` / `RUST_SHIM=0` / real-server-boot bypass keep the
+upstream TS graph). It forwards `HttpRouter` requests to a dedicated Rust
+child (shared `RUST_TEST_URL` fallback), carrying test-only peer/host
+headers when `RUST_SHIM_TRUST_PEER=1`, and provides minimal
+`LocationServiceMap` (Location+Permission), `CodeModeApi`, and
+`SdkPlugins` fakes. `options.fetch` is excluded so `fetch-option.test.ts`
+remains on the upstream graph (the embedder fetch callback is its SUT).
+The provider pending window drops configured providers while an SDK
+plugin's activation effect is pending (pending GET → 404), and the
+SdkPlugins fake forks the plugin's Effect with a minimal context.
+
+Rust-served route-layer results:
+
+- `integration-policy.test.ts` (B) — createRoutes HTTP now reaches Rust;
+  policy filters `/api/integration`, credentials, wellknown and providers.
+- `codemode-api.test.ts` (C) — `CodeModeApi.Service.fetch` forwards to
+  Rust main routes with the server's injected Basic credential; all three
+  assertions are answered by Rust.
+- `remote-access.test.ts` (C) — first two tests reach Rust with trusted
+  peer/host headers; native HMAC session tokens/cookies and pair-policy
+  403/200 behavior. Third test (`ServerProcess.start` policy report)
+  remains an upstream TS boot because C clears `RUST_SHIM_PROCESS`.
+- `provider.test.ts` (C) — `SdkPlugins.register` runs the activation
+  effect to its Deferred gate; `/api/provider` reads are Rust responses
+  with the configured provider filtered while pending, and pending
+  `/api/provider/custom` returns 404. The pending-window filter is still
+  shim-assisted (Rust currently lists config providers immediately).
+
+`createEmbeddedRoutes` is intentionally left on the upstream TS graph, so
+`rpc-handler-errors`, `session-admit-location`, `session-instances` and
+`flag-channel` remain TS-graph/shared-fixture evidence. `client-mcp` is
+forced to `RUST_SHIM_ROUTES=0` in `scripts/upstream-c.sh` because its fake
+Mcp/Tool/LocationLifecycle services are constructed in the upstream route
+graph (unchanged from the prior baseline).
+
+## Still open (honest ledger)
+
+- **19 upstream files NOT-RUN** (`auth`, `defect-response`, `event-feed`,
+  `fetch-option`, `flag-channel`, `handler-policy`, `machine-iroh`,
+  `machine-link`, `options`, `persistent-pty-handoff`, `pty-socket*` ×2,
+  `request-tracing`, `service-status`, `session-instances`, `space-store`,
+  `sse-failure`, `workerd*` ×2).
+- **7 pending ported official tests** unchanged: 5 in
+  `tests/official_events.rs` (4 TS-internal EventFeed/SSE injection forms +
+  live-xAI entitlement), 2 in `tests/official_experimental.rs`
+  (Iroh-fixture placeholder, workerd WebSocketPair).
+- **Still shim/intercept-assisted C/B legs:** usage, generate, video,
+  job, voice, artifact, schema-error, session-shell, session-diff, vcs,
+  worktree, client-mcp, rpc-handler-errors, session-admit-location,
+  session-instances, flag-channel, provider pending window, and the
+  third remote-access leg. Runner green is not Rust-only evidence.

@@ -1465,12 +1465,10 @@ pub(crate) fn machine_worker_driver(kind: &MachinePrefix) -> Option<(String, std
     crate::machine_driver::live_driver(name).map(|driver| (name.clone(), driver))
 }
 
-/// Serve one whole-file worker `read` via the driver (first leg:
-/// no ranged streaming; HTTP `Range` therefore gets the full 200
-/// body — upstream probes+ranges, `handlers/machine.ts:572-604`).
-/// Validators mirror `serve_file`'s weak etag from the worker's
-/// `info` (`size`/`mtimeMs`).
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+/// Serve one worker `read` via the driver with upstream `serveFile`
+/// semantics: a one-byte probe read establishes type/size/mtime and
+/// catches refusals before headers, conditional validators answer 304,
+/// and a valid `Range` reads only the requested slice and answers 206.
 pub(crate) async fn machine_worker_file_read(
     driver: &std::sync::Arc<crate::machine_driver::MachineDriver>,
     name: &str,
@@ -1482,47 +1480,138 @@ pub(crate) async fn machine_worker_file_read(
     let Some(path) = machine_worker_path(name, rest) else {
         return file_not_found(text);
     };
-    let outcome = driver.fs_call(crate::machine_wire::FileCall::Read { path, range: None }).await;
-    let (info, bytes) = match outcome {
-        Ok(FsOutcome::Read { info, bytes }) => (info, bytes),
+    // A one-byte read follows symlinks, checks the kind, and opens the
+    // file, so refusals surface before any header is sent (upstream probe).
+    let probe = driver
+        .fs_call(crate::machine_wire::FileCall::Read {
+            path: path.clone(),
+            range: Some(crate::machine_wire::ReadRange { offset: 0, length: 1 }),
+        })
+        .await;
+    let info = match probe {
+        Ok(FsOutcome::Read { info, .. }) => info,
         Ok(_) => return file_not_found(text),
         Err(e) => return machine_worker_error(name, text, "File", e),
     };
+    let size = info.size;
     let mtime_ms = info.mtime_ms.max(0.0) as i64;
-    let etag = format!("W/\"{:x}-{:x}\"", info.size, mtime_ms);
-    let mut hs: Vec<(String, String)> = vec![
+    let etag = format!("W/\"{:x}-{:x}\"", size, mtime_ms);
+    let mut validator_headers: Vec<(String, String)> = vec![
         ("cache-control".to_string(), "private, no-cache, no-transform".to_string()),
         ("etag".to_string(), etag.clone()),
     ];
-    if mtime_ms > 0 {
-        hs.push(("last-modified".to_string(), format_http_date(mtime_ms)));
+    let last_modified = if mtime_ms > 0 { Some(format_http_date(mtime_ms)) } else { None };
+    if let Some(lm) = &last_modified {
+        validator_headers.push(("last-modified".to_string(), lm.clone()));
     }
-    let not_modified = match header_str(headers, "if-none-match") {
-        Some(inm) => inm.split(',').any(|tag| tag.trim() == "*" || strip_weak(tag) == strip_weak(&etag)),
-        None => match header_str(headers, "if-modified-since") {
-            Some(ims) => mtime_ms > 0 && parse_http_date(&ims).is_some_and(|t| t >= mtime_ms),
-            None => false,
-        },
+    let not_modified = if let Some(inm) = header_str(headers, "if-none-match") {
+        inm.split(',').any(|tag| tag.trim() == "*" || strip_weak(tag) == strip_weak(&etag))
+    } else if let Some(ims) = header_str(headers, "if-modified-since") {
+        match (&last_modified, parse_http_date(&ims)) {
+            (Some(lm), Some(ims_ms)) => parse_http_date(lm).is_some_and(|lm_ms| lm_ms <= ims_ms),
+            _ => false,
+        }
+    } else {
+        false
     };
-    hs.extend(download_headers(text));
     if not_modified {
+        let mut hs = validator_headers;
+        hs.extend(download_headers(text));
         return bytes_response(StatusCode::NOT_MODIFIED, hs, Vec::new());
     }
-    hs.push(("content-length".to_string(), bytes.len().to_string()));
-    bytes_response(StatusCode::OK, hs, bytes)
+
+    // Range is gated by If-Range just as upstream `serveFile`.
+    let mut range: Option<(u64, u64)> = None;
+    if let Some(range_header) = header_str(headers, "range") {
+        let if_range_ok = match header_str(headers, "if-range") {
+            None => true,
+            Some(v) => {
+                let t = v.trim_start();
+                if t.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("w/")) || t.starts_with('"') {
+                    strip_weak(&v) == strip_weak(&etag)
+                } else {
+                    match (&last_modified, parse_http_date(&v)) {
+                        (Some(lm), Some(d)) => parse_http_date(lm) == Some(d),
+                        _ => false,
+                    }
+                }
+            }
+        };
+        if if_range_ok {
+            match parse_byte_range(&range_header, size) {
+                ByteRange::Range { start, end } => range = Some((start, end)),
+                ByteRange::Unsatisfiable => {
+                    return bytes_response(
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        vec![
+                            ("accept-ranges".to_string(), "bytes".to_string()),
+                            ("cache-control".to_string(), "private, no-store".to_string()),
+                            ("content-range".to_string(), format!("bytes */{size}")),
+                        ],
+                        Vec::new(),
+                    );
+                }
+                ByteRange::Undefined => {}
+            }
+        }
+    }
+    let (start, len) = match range {
+        Some((st, en)) => (st, en - st + 1),
+        None => (0, size),
+    };
+    let bytes = if len == 0 {
+        Vec::new()
+    } else {
+        match driver
+            .fs_call(crate::machine_wire::FileCall::Read {
+                path,
+                range: Some(crate::machine_wire::ReadRange {
+                    offset: start,
+                    length: len,
+                }),
+            })
+            .await
+        {
+            Ok(FsOutcome::Read { info: read_info, bytes }) => {
+                if read_info.size != info.size || read_info.mtime_ms != info.mtime_ms {
+                    return err_status(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        crate::types::err_body("UnknownError", &format!("{text} changed while it was read"), Vec::new()),
+                    );
+                }
+                bytes
+            }
+            Ok(_) => return file_not_found(text),
+            Err(e) => return machine_worker_error(name, text, "File", e),
+        }
+    };
+    let mut hs = validator_headers;
+    hs.extend(download_headers(text));
+    hs.push(("accept-ranges".to_string(), "bytes".to_string()));
+    let status = if range.is_some() {
+        let (st, en) = range.unwrap();
+        hs.push(("content-range".to_string(), format!("bytes {st}-{en}/{size}")));
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    hs.push(("content-length".to_string(), len.to_string()));
+    bytes_response(status, hs, bytes)
 }
 
-/// Serve one worker `list` via the driver (first leg: symlink
-/// entries are dropped rather than probe-read to their target type,
-/// upstream `handlers/machine.ts:613-634`; `other` drops likewise).
+/// Serve one worker `list` via the driver (upstream
+/// `handlers/machine.ts:613-634`): a symlink is probed with a zero-byte
+/// read so it lists as what it points to; a dangling link or one whose
+/// target the worker refuses is left out, while `wrong_kind` reports
+/// the actual target type.
 pub(crate) async fn machine_worker_file_list(
     driver: &std::sync::Arc<crate::machine_driver::MachineDriver>,
     name: &str,
     rest: &str,
     text: &str,
 ) -> axum::response::Response {
-    use crate::machine_driver::FsOutcome;
-    use crate::machine_wire::FileType;
+    use crate::machine_driver::{FileError, FsOutcome};
+    use crate::machine_wire::{FileCall, FileType, ReadRange};
     let Some(path) = machine_worker_path(name, rest) else {
         return err_status(
             StatusCode::NOT_FOUND,
@@ -1533,7 +1622,7 @@ pub(crate) async fn machine_worker_file_list(
             ),
         );
     };
-    let outcome = driver.fs_call(crate::machine_wire::FileCall::List { path: path.clone() }).await;
+    let outcome = driver.fs_call(FileCall::List { path: path.clone() }).await;
     let entries = match outcome {
         Ok(FsOutcome::List(entries)) => entries,
         Ok(_) => Vec::new(),
@@ -1542,15 +1631,46 @@ pub(crate) async fn machine_worker_file_list(
     let base = path.trim_end_matches('/');
     let mut items: Vec<Value> = Vec::new();
     for entry in entries {
+        let join = if base.is_empty() {
+            format!("/{}", entry.name)
+        } else {
+            format!("{base}/{}", entry.name)
+        };
         let entry_type = match entry.file_type {
             FileType::File => "file",
             FileType::Directory => "directory",
-            FileType::Symlink | FileType::Other => continue,
+            FileType::Symlink => {
+                let probe = driver
+                    .fs_call(FileCall::Read {
+                        path: join,
+                        range: Some(ReadRange { offset: 0, length: 0 }),
+                    })
+                    .await;
+                match probe {
+                    Ok(FsOutcome::Read { info, .. }) => match info.file_type {
+                        FileType::File => "file",
+                        FileType::Directory => "directory",
+                        FileType::Symlink | FileType::Other => continue,
+                    },
+                    Err(FileError::WrongKind { actual, .. }) => match actual {
+                        FileType::File => "file",
+                        FileType::Directory => "directory",
+                        FileType::Symlink | FileType::Other => continue,
+                    },
+                    Err(FileError::NotFound { .. }) => continue,
+                    Err(FileError::Failed { transient: false, .. }) => continue,
+                    Err(e @ FileError::Failed { transient: true, .. }) => {
+                        return machine_worker_error(name, text, "Directory", e);
+                    }
+                    Ok(_) => continue,
+                }
+            }
+            FileType::Other => continue,
         };
         items.push(json!({
             "path": format!("{name}:{base}/{}", entry.name),
             "type": entry_type,
-            "_dir": entry.file_type == FileType::Directory,
+            "_dir": entry_type == "directory",
         }));
     }
     items.sort_by(|a, b| {
@@ -1577,8 +1697,9 @@ pub(crate) async fn machine_file_read(
         return bad_request("path is required and must be a string");
     };
     // Ticket/auth first (upstream order), then flag gate and parse.
+    // An empty `ticket=` counts as absent, so Basic credentials still serve.
     if let Some(password) = server_password() {
-        if let Some(ticket) = q.get("ticket") {
+        if let Some(ticket) = q.get("ticket").filter(|t| !t.is_empty()) {
             if !machine_ticket_valid(ticket, &text, &password, crate::types::now_ms()) {
                 return err_status(
                     StatusCode::UNAUTHORIZED,
@@ -1787,9 +1908,10 @@ pub(crate) async fn machine_file_write(
     let Some(text) = machine_path_text(&q).or(body_text) else {
         return bad_request("path is required and must be a string");
     };
-    // Ticket/auth first (upstream read order), then flag gate.
+    // Ticket/auth first (upstream read order), then flag gate. An empty
+    // `ticket=` counts as absent, so Basic credentials still serve.
     if let Some(password) = server_password() {
-        if let Some(ticket) = q.get("ticket") {
+        if let Some(ticket) = q.get("ticket").filter(|t| !t.is_empty()) {
             if !machine_ticket_valid(ticket, &text, &password, crate::types::now_ms()) {
                 return err_status(
                     StatusCode::UNAUTHORIZED,

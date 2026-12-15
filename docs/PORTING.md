@@ -335,15 +335,15 @@ stores (see Limitations).
   JSON 413 responses; fs write streams to a same-directory temp file with
   atomic rename and temp cleanup under the same explicit 2 MiB cap.
 
-### Verified numbers (re-verified 2026-12-13)
+### Verified numbers (A/B/C latest re-verification 2026-12-15; bench rows historical 2026-12-13)
 
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
 | Rust ported official suites | **366 active pass, 0 fail, 7 pending** | `tests/official_*.rs`; **366 active** (incl. 3 auth regressions, 5 session-stream tests, machine-routes pins, shell/spawn legs r42–r45, RPC trio flipped r47, phase-0 known-method leg, windows-share leg); pending = 7 `#[ignore]` anchors (5 events + 2 experimental + 0 mcp); recomputed by anchored grep (373 `official_*` `#[test]`/`#[tokio::test]` attrs − 7 ignores = 366); bot block confirms 366/366, 7 pending (HEAD `cb49fc9`); newer suites in separate non-`official_*` files (`tests/automation_events.rs`, `tests/automation_scheduler.rs`, `tests/blob_store.rs`, `tests/local_mcp_runtime.rs`, `tests/remote_mcp_runtime.rs`) do not change the official count |
-| Upstream A | **57/57 pass, 0 fail** | 22 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot) and `browser-tunnel` 2 gated (r42); arithmetic vs the r36 ledger: 51/51 (20 files) + `process` 4 + `browser-tunnel` 2 = 57/57 (22 files) |
-| Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
-| Upstream C-partial | **36/36 pass, 0 fail** | 15 files (upstream-c `FILES=` list, grep-counted): `artifact` 1, `client-mcp` 6, `codemode-api` 1, `job` 1, `machine-workspace-routes` 2, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 = 36 (per-file passes sum to 36 in the cached `upstream-c.json`, verified this round) |
+| Upstream A | **64/64 pass, 0 fail** | 23 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot), `browser-tunnel` 2 gated (r42), and `machine-routes` 7 Rust-served via process shim + real WS link (r46); arithmetic: 57/57 (22 files) + machine-routes 7 = 64/64 (23 files) |
+| Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2; `integration-policy` now Rust-forwarded via createRoutes (r46) |
+| Upstream C-partial | **36/36 pass, 0 fail** | 15 files (upstream-c `FILES=` list, grep-counted): `artifact` 1, `client-mcp` 6, `codemode-api` 1, `job` 1, `machine-workspace-routes` 2, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 = 36 (per-file passes sum to 36 in the cached `upstream-c.json`, verified r46). r46 `createRoutes` forwarder: `codemode-api`/`remote-access` (2 HTTP tests; third is upstream TS boot)/`provider` Rust-forwarded (provider keeps shim pending filter); `client-mcp` remains upstream TS graph via `RUST_SHIM_ROUTES=0`; other intercepts remain shim-assisted |
 | Live provider smokes | **PASS** | Go: `opencode-go/deepseek-v4.1-flash` → `smoke-ok` persisted (the first candidate `glm-5.2` was rejected as not included in the account's Go plan). OpenRouter: `openrouter/meta/muse-ember-1.1:free` → `smoke-ok` persisted. Both manual and key-gated. |
 | Release bench, startup/latency | **~57 ms** spawn→first `/api/info` (57.3 ms, round-19) | 2026-12-13, `docs/PERF.md` Round 19-6, release binary 10,026,488 B; `/api/model` 0.77 ms avg, `/api/info` 0.56 ms avg (n=100); startup predates the streaming parse and may change slightly — not re-benched, no new figure claimed |
 | Release steady idle RSS, post-catalog-refresh | **21,940 KiB release** post Arc interning | 2026-12-13, `docs/PERF.md` Round 20 Arc interning: 415 models, flat ready→+10 s; streaming-parse step was 32.7 MiB release / 44.4 MiB debug (`Round 19 catalog memory fix`, flat over 24 s) — superseded; pre-fix ~108–109 MiB historical |
@@ -369,17 +369,20 @@ What these numbers do **not** mean:
   figures only as startup-phase figures, never as steady idle RSS; the
   loaded TS server is not a like-for-like baseline either.
 - **C 36/36 is a runner ledger, not the strict C tally.** It is 36 passing
-  cases across 15 files; several are shim-assisted (createRoutes forwarder,
-  Job/voice/artifact service intercepts). `remote-access` is 2 Rust-served
-  HTTP tests plus one upstream `ServerProcess.start` policy leg, because the
-  C runner leaves `RUST_SHIM_PROCESS` unset. The strict C classification remains
-  4 Yes / 8 Partial / 37 No of 49 C files unless a future round recounts it
-  from Rust-served evidence.
-- **B 42/42 is shim-assisted.** The last structural B blocker in r17 was
-  `integration-policy`; round 18 passed it through the local `src/routes.ts`
-  createRoutes forwarder. `space` and `fs` also rely on shim-side fixtures.
-  The result is real under that harness, but it is not proof that the Rust
-  server alone answered every B assertion.
+  cases across 15 files; several are shim-assisted (Job/voice/artifact service
+  intercepts, VCS/worktree plugin hooks). Since r46 the `src/routes.ts`
+  `createRoutes` forwarder sends `codemode-api`, `provider`, and the two HTTP
+  tests of `remote-access` through Rust (provider still uses the shim pending
+  filter; the third `remote-access` leg is an upstream TS boot because the C
+  runner leaves `RUST_SHIM_PROCESS` unset). `client-mcp` is forced onto the
+  upstream TS graph because its fake Mcp/Tool/LocationLifecycle services live
+  there. The strict C classification remains 4 Yes / 8 Partial / 37 No of 49
+  C files unless a future round recounts it from Rust-served evidence.
+- **B 42/42 is shim-assisted.** `integration-policy` now forwards through the
+  local `src/routes.ts` createRoutes forwarder to Rust (r46), but `space` and
+  `fs` still rely on shim-side fixtures. The result is real under that
+  harness, but it is not proof that the Rust server alone answered every B
+  assertion.
 
 ### Honest limitations
 
@@ -442,13 +445,13 @@ What these numbers do **not** mean:
    in-repo worker runtime; a cross-run against the external
    `opencode-worker` binary remains unverified — do not claim full
    upstream machine-Iroh parity for the upstream file.
-4. **20 upstream files are NOT-RUN** (49 unique runnable of 69 files in
-   `scripts/official-full.sh` computed table at HEAD `a29c5a5`:
-   `--check` OK, 69 embedded = 69 on disk; runner mentions
-   A 22 / B 13 / C 15 / NOT-RUN 20 = 70 because `model` is in both
-   A and B). Per-file classes in `docs/r36-final-assessment.md` §1,
-   whose 22/47 ledger predates two exits: `process` joined upstream-a
-   gated in r41 and `browser-tunnel` in r42 (22 − 2 = 20). They need in-process TS/`createRoutes`
+4. **19 upstream files are NOT-RUN** (50 unique runnable of 69 files in
+   `scripts/official-full.sh` computed table, r46: `--check` OK, 69 embedded =
+   69 on disk; runner mentions A 23 / B 13 / C 15 / NOT-RUN 19 = 70 because
+   `model` is in both A and B). Exits since the r36 ledger: `process` joined
+   upstream-a gated in r41, `browser-tunnel` in r42, and `machine-routes`
+   joined upstream-a r46 (Rust-served via process shim + real WS link, 7/7).
+   The remaining 19 need in-process TS/`createRoutes`
    graphs, direct unit harnesses, fake services/`TestClock`, workerd/Iroh,
    native PTY daemons, `ServerProcess.start` transforms, or a JS plugin host.
    `scripts/official-full.sh` lists the per-file reason; this is separate from
@@ -553,11 +556,14 @@ What these numbers do **not** mean:
   + 0 mcp (373 attrs − 7 anchored ignores = 366 active). The three
   round-19 auth regressions are active, so the ported suite is
   366 active / 0 fail — bot-confirmed block: 366/366 at `cb49fc9`.
-- A/B/C sums re-verified 2026-12-15 against the rebuilt binary (HEAD
-  `d84f4b3`): A 57/57, B 42/42, C 36/36, all runners exit 0; Rust test
-  suites 1782 passed, 0 failed. See `docs/r45-parity-reverify.md` for the
-  three Rust fixes (automation leader lease, pty location tracking,
-  artifact provider summary) and `docs/r45-shim.diff` for the shim snapshot.
+- A/B/C sums re-verified 2026-12-15 against the rebuilt binary (base
+  `6d8c057` + r46 changes): A 64/64 across 23 files, B 42/42, C 36/36, all
+  runners exit 0; Rust test suites 1783 passed, 0 failed. See
+  `docs/r46-strict-parity-slice.md` for the machine-routes enablement,
+  machine file range/symlink/auth Rust fixes, createRoutes Rust forwarder
+  (integration-policy/codemode-api/remote-access/provider), and
+  `docs/r46-shim.diff` for the current shim snapshot. Earlier r45 baseline:
+  A 57/57, B 42/42, C 36/36, 1782 passed (`docs/r45-parity-reverify.md`).
 - A/B/C sums re-run in r44 after the tmpfs harness restore
   (`docs/r44-harness-restore.md`, full matrix exit 0): A 57/57
   across 22 files, B 42/42 across 13 files, C 36/36 across 15 files.
@@ -586,8 +592,8 @@ What these numbers do **not** mean:
   above, 7), `docs/r17-iroh.md` (dated r17 defer-Iroh audit: carrier
   first; transport has since landed r42–r44, see limitation 3),
   `docs/r18-createroutes.md` (dated r18 audit: 30 NOT-RUN C files at that
-  time and createRoutes ceiling; current HEAD `a29c5a5`:
-  **20 NOT-RUN / 49 runnable-unique** per the `scripts/official-full.sh`
+  time and createRoutes ceiling; current r46:
+  **19 NOT-RUN / 50 runnable-unique** per the `scripts/official-full.sh`
   computed table — this supersedes the stale "27 NOT-RUN (42 runnable)"
   prose flagged in `docs/r36-final-assessment.md` §5, and r36's own
   22/47 ledger predates the r41 `process` and r42 `browser-tunnel`
