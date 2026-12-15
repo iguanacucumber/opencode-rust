@@ -107,14 +107,19 @@
 
 use crate::types::{BoxStream, ChatMessage, ModelInfo, Provider, StreamEvent, ToolDef};
 use anyhow::Context;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 /// Chat-completions path appended to the configured `baseURL`.
 pub const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
@@ -141,11 +146,38 @@ pub const GOOGLE_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis
 /// `settings.apiVersion` (matches the upstream Azure provider default).
 pub const AZURE_DEFAULT_API_VERSION: &str = "v1";
 
+/// Default Google Cloud Vertex AI location when neither config nor env names one.
+pub const VERTEX_DEFAULT_LOCATION: &str = "us-central1";
+
+/// Default Vertex AI publisher for model ids without a publisher prefix.
+pub const VERTEX_DEFAULT_PUBLISHER: &str = "google";
+
+/// OAuth token endpoint used for Google service-account / ADC exchanges.
+pub const VERTEX_DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+
+/// OAuth scope requested for Vertex AI access.
+const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+
+/// Bound for one OAuth token exchange request.
+const VERTEX_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hard bound for one metadata-server request (metadata fallback is opt-in).
+const VERTEX_METADATA_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default GCE metadata server host; only contacted when metadata fallback is enabled.
+const VERTEX_DEFAULT_METADATA_BASE: &str = "http://metadata.google.internal";
+
+const VERTEX_METADATA_TOKEN_PATH: &str = "/computeMetadata/v1/instance/service-accounts/default/token";
+const VERTEX_METADATA_PROJECT_PATH: &str = "/computeMetadata/v1/project/project-id";
+
 /// Default AWS region when neither settings nor the environment names one.
 pub const BEDROCK_DEFAULT_REGION: &str = "us-east-1";
 
-/// AWS SigV4 service name used for Bedrock Runtime requests.
+/// AWS SigV4 service name used for Bedrock Runtime Converse requests.
 const BEDROCK_SIGV4_SERVICE: &str = "bedrock";
+
+/// AWS SigV4 service name used for the Bedrock Mantle endpoint.
+const BEDROCK_MANTLE_SIGV4_SERVICE: &str = "bedrock-mantle";
 
 /// Upper bound for one AWS event-stream frame; a malformed length field must
 /// not make the parser buffer unbounded bytes.
@@ -165,29 +197,38 @@ pub enum Transport {
     /// Google Gemini `generateContent` streaming (`POST
     /// {baseURL}/models/{model}:streamGenerateContent?alt=sse`).
     GoogleGenerateContent,
+    /// Google Vertex AI `generateContent` streaming (`POST
+    /// {baseURL}/projects/{project}/locations/{location}/publishers/{publisher}/models/{model}:streamGenerateContent?alt=sse`).
+    GoogleVertex,
     /// Azure `OpenAI` chat completions (`api-key` + `api-version`).
     AzureChatCompletions,
     /// AWS Bedrock Converse streaming (`POST
     /// {baseURL}/model/{model}/converse-stream`, SigV4 or bearer auth, AWS
     /// event-stream binary reply).
     Bedrock,
+    /// AWS Bedrock Mantle `OpenAI`-compatible chat completions (`POST
+    /// {baseURL}/chat/completions`, Bedrock API key bearer or SigV4).
+    BedrockMantle,
 }
 
 impl Transport {
     /// Pick the transport from a provider package id. Missing packages keep
     /// the chat-completions default; an unrecognised package means the entry
-    /// is not claimed by this module. `google-vertex` is deliberately not
-    /// claimed: it needs Vertex publisher paths and service-account auth.
+    /// is not claimed by this module.
     fn from_package(package: Option<&str>) -> Option<Self> {
         let Some(package) = package else {
             return Some(Self::ChatCompletions);
         };
         let package = package.to_ascii_lowercase();
-        if package.contains("anthropic") {
-            Some(Self::AnthropicMessages)
+        if package.contains("vertex") {
+            Some(Self::GoogleVertex)
+        } else if package.contains("mantle") {
+            Some(Self::BedrockMantle)
         } else if package.contains("bedrock") {
             Some(Self::Bedrock)
-        } else if package.contains("google") && !package.contains("vertex") {
+        } else if package.contains("anthropic") {
+            Some(Self::AnthropicMessages)
+        } else if package.contains("google") {
             Some(Self::GoogleGenerateContent)
         } else if package.contains("azure") {
             Some(Self::AzureChatCompletions)
@@ -204,14 +245,32 @@ impl Transport {
             _ => None,
         }
     }
-}
 
-fn is_bedrock_package(package: &str) -> bool {
-    package.to_ascii_lowercase().contains("bedrock")
+    fn is_aws_bedrock(self) -> bool {
+        matches!(self, Self::Bedrock | Self::BedrockMantle)
+    }
 }
 
 fn is_bedrock_provider_id(id: &str) -> bool {
     id.eq_ignore_ascii_case("amazon-bedrock") || id.eq_ignore_ascii_case("bedrock")
+}
+
+fn is_bedrock_mantle_provider_id(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id == "mantle" || id == "bedrock-mantle" || id == "amazon-bedrock-mantle" || id == "amazon-bedrock/mantle"
+}
+
+fn is_google_vertex_provider_id(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id == "google-vertex" || id == "google-vertex-anthropic" || id == "vertex" || id == "google-vertex-ai"
+}
+
+fn is_mantle_endpoint_setting(raw: &Value, settings: &Map<String, Value>) -> bool {
+    let value = setting_str(settings, &["endpoint", "apiEndpoint", "api_endpoint"]).or_else(|| raw.get("endpoint").and_then(Value::as_str));
+    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("mantle"))
+        || setting_bool(settings, &["mantle"])
+            .or_else(|| raw.get("mantle").and_then(Value::as_bool))
+            .unwrap_or(false)
 }
 
 /// Static AWS credentials parsed from provider settings. Environment
@@ -227,6 +286,857 @@ pub struct BedrockCredentials {
 enum BedrockAuth {
     Bearer(String),
     SigV4(BedrockCredentials),
+}
+
+/// `settings.auth` mode for AWS Bedrock / Bedrock Mantle transports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BedrockAuthMode {
+    Auto,
+    Bearer,
+    SigV4,
+    Invalid(String),
+}
+
+fn parse_bedrock_auth_value(value: Option<&Value>) -> BedrockAuthMode {
+    let text = match value {
+        Some(Value::String(text)) => text.trim().to_ascii_lowercase(),
+        Some(Value::Object(map)) => map
+            .get("type")
+            .or_else(|| map.get("mode"))
+            .or_else(|| map.get("scheme"))
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_ascii_lowercase())
+            .unwrap_or_default(),
+        Some(Value::Null) | None => return BedrockAuthMode::Auto,
+        Some(other) => other.to_string().trim().to_ascii_lowercase(),
+    };
+    match text.as_str() {
+        "" | "auto" | "default" => BedrockAuthMode::Auto,
+        "bearer" | "bearer-token" | "bearer_token" | "api-key" | "api_key" | "apikey" | "token" | "bedrock-api-key" => {
+            BedrockAuthMode::Bearer
+        }
+        "sigv4" | "sig-v4" | "aws" | "aws-sigv4" | "iam" | "access-key" | "access_key" | "accesskey" => BedrockAuthMode::SigV4,
+        _ => BedrockAuthMode::Invalid(format!("unsupported settings.auth mode {text:?} (expected bearer, sigv4, or auto)")),
+    }
+}
+
+fn configured_bedrock_auth_mode(raw: &Value, settings: &Map<String, Value>) -> BedrockAuthMode {
+    let value = setting_json(settings, &["auth", "authMode", "authentication"])
+        .or_else(|| raw.get("auth"))
+        .or_else(|| raw.get("authMode"));
+    parse_bedrock_auth_value(value)
+}
+
+#[derive(Clone)]
+enum VertexCredentialSource {
+    ServiceAccount {
+        client_email: String,
+        private_key: String,
+        token_uri: String,
+    },
+    AuthorizedUser {
+        client_id: String,
+        client_secret: String,
+        refresh_token: String,
+        token_uri: String,
+    },
+    Static(String),
+    Metadata {
+        base: String,
+    },
+    Unavailable(String),
+}
+
+struct VertexCachedToken {
+    access_token: String,
+    refresh_at: Instant,
+}
+
+#[derive(Clone, Default)]
+struct VertexTokenCache {
+    inner: Arc<Mutex<Option<VertexCachedToken>>>,
+}
+
+impl VertexTokenCache {
+    fn get_valid(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cached = guard.as_ref()?;
+        (Instant::now() < cached.refresh_at).then(|| cached.access_token.clone())
+    }
+
+    fn store(&self, access_token: String, expires_in: u64) {
+        let skew_secs = (expires_in / 10).min(60);
+        let lifetime = Duration::from_secs(expires_in.saturating_sub(skew_secs));
+        let refresh_at = if lifetime.is_zero() {
+            Instant::now()
+        } else {
+            Instant::now() + lifetime
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(VertexCachedToken { access_token, refresh_at });
+    }
+
+    fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
+
+#[derive(Clone)]
+struct VertexAuthContext {
+    source: VertexCredentialSource,
+    cache: VertexTokenCache,
+}
+
+impl VertexAuthContext {
+    fn metadata_base(&self) -> Option<&str> {
+        match &self.source {
+            VertexCredentialSource::Metadata { base } => Some(base.as_str()),
+            _ => None,
+        }
+    }
+
+    fn invalidate(&self) {
+        self.cache.clear();
+    }
+
+    /// Return a cached OAuth access token, exchanging or refreshing credentials
+    /// when needed. Static tokens and the opt-in metadata fallback return
+    /// immediately/by a bounded local request respectively.
+    async fn access_token(&self, client: &reqwest::Client) -> anyhow::Result<String> {
+        if let VertexCredentialSource::Static(token) = &self.source {
+            return Ok(token.clone());
+        }
+        if let Some(token) = self.cache.get_valid() {
+            return Ok(token);
+        }
+        let (token, expires_in) = match &self.source {
+            VertexCredentialSource::ServiceAccount {
+                client_email,
+                private_key,
+                token_uri,
+            } => {
+                let now = current_unix_secs();
+                let assertion = build_vertex_jwt_assertion(client_email, private_key, token_uri, now)?;
+                let body = format!(
+                    "grant_type={}&assertion={}",
+                    form_encode("urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                    form_encode(&assertion)
+                );
+                exchange_vertex_token(client, token_uri, body, "google-vertex token exchange").await?
+            }
+            VertexCredentialSource::AuthorizedUser {
+                client_id,
+                client_secret,
+                refresh_token,
+                token_uri,
+            } => {
+                let body = format!(
+                    "grant_type=refresh_token&client_id={}&client_secret={}&refresh_token={}",
+                    form_encode(client_id),
+                    form_encode(client_secret),
+                    form_encode(refresh_token)
+                );
+                exchange_vertex_token(client, token_uri, body, "google-vertex token refresh").await?
+            }
+            VertexCredentialSource::Metadata { base } => fetch_vertex_metadata_token(client, base).await?,
+            VertexCredentialSource::Static(_) => unreachable!("static tokens returned above"),
+            VertexCredentialSource::Unavailable(message) => anyhow::bail!("{message}"),
+        };
+        self.cache.store(token.clone(), expires_in);
+        Ok(token)
+    }
+}
+
+struct VertexSettings {
+    project: Option<String>,
+    location: String,
+    publisher: String,
+    auth: VertexAuthContext,
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn pem_to_der(pem: &str) -> anyhow::Result<Vec<u8>> {
+    let pem = if !pem.contains('\n') && pem.contains("\\n") {
+        pem.replace("\\n", "\n")
+    } else {
+        pem.to_owned()
+    };
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect();
+    if body.is_empty() {
+        anyhow::bail!("Google service-account private_key is empty");
+    }
+    STANDARD
+        .decode(body.as_bytes())
+        .context("decode Google service-account private_key PEM")
+}
+
+fn build_vertex_jwt_assertion(client_email: &str, private_key: &str, token_uri: &str, now_secs: u64) -> anyhow::Result<String> {
+    let header = json!({"alg": "RS256", "typ": "JWT"});
+    let claims = json!({
+        "iss": client_email,
+        "scope": VERTEX_SCOPE,
+        "aud": token_uri,
+        "iat": now_secs,
+        "exp": now_secs.saturating_add(3600),
+    });
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string().as_bytes()),
+        URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes())
+    );
+    let der = pem_to_der(private_key)?;
+    let key_pair = RsaKeyPair::from_pkcs8(&der).map_err(|error| anyhow::anyhow!("invalid Google service-account private key: {error}"))?;
+    let mut signature = vec![0u8; key_pair.public().modulus_len()];
+    key_pair
+        .sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), signing_input.as_bytes(), &mut signature)
+        .map_err(|_| anyhow::anyhow!("failed to sign Google service-account JWT assertion"))?;
+    Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(&signature)))
+}
+
+fn form_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn vertex_token_error_detail(text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        let description = value
+            .get("error_description")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("error").and_then(Value::as_str))
+            .or_else(|| value.pointer("/error/message").and_then(Value::as_str));
+        if let Some(description) = description.filter(|description| !description.is_empty()) {
+            if let Some(code) = value.get("error").and_then(Value::as_str).filter(|code| *code != description) {
+                return format!("{code}: {description}");
+            }
+            return description.to_owned();
+        }
+    }
+    truncate_body(text.trim(), 512)
+}
+
+fn parse_vertex_expires_in(value: &Value) -> u64 {
+    match value.get("expires_in") {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .map(|value| value as u64)
+            })
+            .unwrap_or(0),
+        Some(Value::String(text)) => text.trim().parse().unwrap_or(0),
+        _ => 3600,
+    }
+}
+
+async fn exchange_vertex_token(client: &reqwest::Client, token_uri: &str, body: String, context: &str) -> anyhow::Result<(String, u64)> {
+    let response = tokio::time::timeout(
+        VERTEX_TOKEN_TIMEOUT,
+        client
+            .post(token_uri)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .body(body)
+            .send(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{context} timed out after {} s", VERTEX_TOKEN_TIMEOUT.as_secs()))?
+    .with_context(|| format!("{context} request failed"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = vertex_token_error_detail(&text);
+        if detail.is_empty() {
+            anyhow::bail!("{context} failed with status {status}");
+        }
+        anyhow::bail!("{context} failed with status {status}: {detail}");
+    }
+    let value: Value = serde_json::from_str(&text).with_context(|| format!("{context} response was not valid JSON"))?;
+    let access_token = value
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{context} response missing access_token"))?
+        .to_owned();
+    Ok((access_token, parse_vertex_expires_in(&value)))
+}
+
+fn vertex_metadata_url(base: &str, path: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    if path == VERTEX_METADATA_TOKEN_PATH && base.ends_with("/token") {
+        return base.to_owned();
+    }
+    if let Some(prefix) = base.strip_suffix("/token") {
+        return format!("{prefix}{path}");
+    }
+    format!("{base}{path}")
+}
+
+async fn fetch_vertex_metadata_token(client: &reqwest::Client, base: &str) -> anyhow::Result<(String, u64)> {
+    let url = vertex_metadata_url(base, VERTEX_METADATA_TOKEN_PATH);
+    let response = tokio::time::timeout(
+        VERTEX_METADATA_TIMEOUT,
+        client
+            .get(&url)
+            .header("Metadata-Flavor", "Google")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "google-vertex metadata token request timed out after {} s",
+            VERTEX_METADATA_TIMEOUT.as_secs()
+        )
+    })?
+    .context("google-vertex metadata token request failed")?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = truncate_body(text.trim(), 512);
+        if detail.is_empty() {
+            anyhow::bail!("google-vertex metadata token request failed with status {status}");
+        }
+        anyhow::bail!("google-vertex metadata token request failed with status {status}: {detail}");
+    }
+    let value: Value = serde_json::from_str(&text).context("google-vertex metadata token response was not valid JSON")?;
+    let access_token = value
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("google-vertex metadata token response missing access_token"))?
+        .to_owned();
+    Ok((access_token, parse_vertex_expires_in(&value)))
+}
+
+async fn fetch_vertex_metadata_project(client: &reqwest::Client, base: &str) -> anyhow::Result<String> {
+    let url = vertex_metadata_url(base, VERTEX_METADATA_PROJECT_PATH);
+    let response = tokio::time::timeout(VERTEX_METADATA_TIMEOUT, client.get(&url).header("Metadata-Flavor", "Google").send())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "google-vertex metadata project request timed out after {} s",
+                VERTEX_METADATA_TIMEOUT.as_secs()
+            )
+        })?
+        .context("google-vertex metadata project request failed")?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("google-vertex metadata project request failed with status {status}");
+    }
+    let project = text.trim();
+    if project.is_empty() {
+        anyhow::bail!("google-vertex metadata project response was empty");
+    }
+    Ok(project.to_owned())
+}
+
+fn parse_vertex_credentials_json(
+    value: &Value,
+    origin: &str,
+    token_uri_override: Option<&str>,
+) -> Result<(VertexCredentialSource, Option<String>), String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("google-vertex {origin}: credentials must be a JSON object"))?;
+    let token_uri = token_uri_override
+        .map(str::to_owned)
+        .or_else(|| {
+            object
+                .get("token_uri")
+                .or_else(|| object.get("token_uri_default"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|uri| !uri.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| VERTEX_DEFAULT_TOKEN_URI.to_owned());
+    let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+    let project_id = object
+        .get("project_id")
+        .or_else(|| object.get("quota_project_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|project| !project.is_empty())
+        .map(ToOwned::to_owned);
+    if kind == "service_account" || (object.contains_key("client_email") && object.contains_key("private_key")) {
+        let client_email = object
+            .get("client_email")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|email| !email.is_empty())
+            .ok_or_else(|| format!("google-vertex {origin}: service account missing client_email"))?
+            .to_owned();
+        let private_key = object
+            .get("private_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| format!("google-vertex {origin}: service account missing private_key"))?
+            .to_owned();
+        return Ok((
+            VertexCredentialSource::ServiceAccount {
+                client_email,
+                private_key,
+                token_uri,
+            },
+            project_id,
+        ));
+    }
+    if kind == "authorized_user" || (object.contains_key("refresh_token") && object.contains_key("client_id")) {
+        let client_id = object
+            .get("client_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("google-vertex {origin}: authorized_user credentials missing client_id"))?
+            .to_owned();
+        let client_secret = object
+            .get("client_secret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("google-vertex {origin}: authorized_user credentials missing client_secret"))?
+            .to_owned();
+        let refresh_token = object
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("google-vertex {origin}: authorized_user credentials missing refresh_token"))?
+            .to_owned();
+        return Ok((
+            VertexCredentialSource::AuthorizedUser {
+                client_id,
+                client_secret,
+                refresh_token,
+                token_uri,
+            },
+            project_id,
+        ));
+    }
+    if let Some(token) = object
+        .get("access_token")
+        .or_else(|| object.get("accessToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        return Ok((VertexCredentialSource::Static(token.to_owned()), project_id));
+    }
+    Err(format!(
+        "google-vertex {origin}: unsupported credentials type {:?} (expected service_account, authorized_user, or access_token)",
+        if kind.is_empty() { "<missing>" } else { kind }
+    ))
+}
+
+fn read_vertex_credentials_file(
+    path: &Path,
+    origin: &str,
+    token_uri_override: Option<&str>,
+) -> Result<(VertexCredentialSource, Option<String>), String> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "google-vertex {origin}: failed to read credentials file {}: {error}",
+            path.display()
+        )
+    })?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "google-vertex {origin}: credentials file {} is not valid JSON: {error}",
+            path.display()
+        )
+    })?;
+    parse_vertex_credentials_json(&value, origin, token_uri_override)
+}
+
+fn parse_vertex_credentials_value(
+    value: &Value,
+    origin: &str,
+    token_uri_override: Option<&str>,
+) -> Result<(VertexCredentialSource, Option<String>), String> {
+    match value {
+        Value::Object(_) => parse_vertex_credentials_json(value, origin, token_uri_override),
+        Value::String(text) => {
+            let expanded = expand_env_templates(text.trim());
+            let text = expanded.trim();
+            if text.starts_with('{') {
+                let value: Value =
+                    serde_json::from_str(text).map_err(|error| format!("google-vertex {origin}: credentials JSON is invalid: {error}"))?;
+                parse_vertex_credentials_json(&value, origin, token_uri_override)
+            } else {
+                read_vertex_credentials_file(Path::new(text), origin, token_uri_override)
+            }
+        }
+        _ => Err(format!("google-vertex {origin}: credentials must be a JSON object or file path")),
+    }
+}
+
+fn normalize_metadata_base(value: &str) -> String {
+    let value = value.trim().trim_end_matches('/');
+    if value.starts_with("http://") || value.starts_with("https://") {
+        value.to_owned()
+    } else {
+        format!("http://{value}")
+    }
+}
+
+fn vertex_metadata_setting(value: &Value) -> Option<String> {
+    match value {
+        Value::Bool(true) => Some(VERTEX_DEFAULT_METADATA_BASE.to_owned()),
+        Value::Bool(false) | Value::Null => None,
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "" | "false" | "0" | "off" | "disabled" => None,
+            "true" | "1" | "on" | "enabled" => Some(VERTEX_DEFAULT_METADATA_BASE.to_owned()),
+            _ => Some(normalize_metadata_base(text.trim())),
+        },
+        Value::Object(map) => {
+            if map.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let url = map
+                .get("url")
+                .or_else(|| map.get("baseUrl"))
+                .or_else(|| map.get("baseURL"))
+                .or_else(|| map.get("host"))
+                .or_else(|| map.get("endpoint"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|url| !url.is_empty());
+            if let Some(url) = url {
+                return Some(normalize_metadata_base(url));
+            }
+            if map.get("enabled").and_then(Value::as_bool) == Some(true) {
+                return Some(VERTEX_DEFAULT_METADATA_BASE.to_owned());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn configured_vertex_metadata_base(raw: &Value, settings: &Map<String, Value>) -> Option<String> {
+    let configured = setting_json(
+        settings,
+        &[
+            "metadataServer",
+            "metadata_server",
+            "metadataHost",
+            "metadata_host",
+            "gceMetadata",
+            "gce_metadata",
+        ],
+    )
+    .or_else(|| raw.get("metadataServer"))
+    .or_else(|| raw.get("metadata_server"));
+    if let Some(value) = configured {
+        return vertex_metadata_setting(value);
+    }
+    for name in ["GCE_METADATA_HOST", "GOOGLE_METADATA_HOST", "GOOGLE_VERTEX_METADATA_SERVER"] {
+        if let Some(host) = env_nonempty(name) {
+            return Some(normalize_metadata_base(&host));
+        }
+    }
+    None
+}
+
+fn resolve_vertex_credentials(
+    raw: &Value,
+    settings: &Map<String, Value>,
+    token_uri_override: Option<&str>,
+    metadata_base: Option<String>,
+) -> (VertexCredentialSource, Option<String>) {
+    if let Some(token) = setting_str(settings, &["accessToken", "access_token", "token"])
+        .or_else(|| raw.get("accessToken").and_then(Value::as_str))
+        .or_else(|| raw.get("access_token").and_then(Value::as_str))
+        .and_then(secret_value)
+        .or_else(|| env_nonempty("GOOGLE_VERTEX_ACCESS_TOKEN"))
+    {
+        return (VertexCredentialSource::Static(token), None);
+    }
+    let inline = setting_json(
+        settings,
+        &[
+            "credentials",
+            "serviceAccount",
+            "service_account",
+            "serviceAccountJson",
+            "service_account_json",
+            "googleCredentials",
+            "credentialsFile",
+            "credentials_file",
+            "credentialsPath",
+            "credentials_path",
+        ],
+    )
+    .or_else(|| raw.get("credentials"))
+    .or_else(|| raw.get("credentialsFile"))
+    .or_else(|| raw.get("serviceAccount"));
+    if let Some(value) = inline {
+        let origin = "settings.credentials";
+        match parse_vertex_credentials_value(value, origin, token_uri_override) {
+            Ok((source, project_id)) => return (source, project_id),
+            Err(error) => return (VertexCredentialSource::Unavailable(error), None),
+        }
+    }
+    if let Some(path) = env_nonempty("GOOGLE_APPLICATION_CREDENTIALS") {
+        let path = expand_env_templates(&path);
+        let path = path.trim();
+        match read_vertex_credentials_file(Path::new(path), "GOOGLE_APPLICATION_CREDENTIALS", token_uri_override) {
+            Ok((source, project_id)) => return (source, project_id),
+            Err(error) => return (VertexCredentialSource::Unavailable(error), None),
+        }
+    }
+    let adc_path = env_nonempty("CLOUDSDK_CONFIG")
+        .map(|dir| PathBuf::from(dir).join("application_default_credentials.json"))
+        .or_else(|| env_nonempty("HOME").map(|home| PathBuf::from(home).join(".config/gcloud/application_default_credentials.json")));
+    if let Some(path) = adc_path.filter(|path| path.is_file()) {
+        match read_vertex_credentials_file(&path, "application default credentials", token_uri_override) {
+            Ok((source, project_id)) => return (source, project_id),
+            Err(error) => return (VertexCredentialSource::Unavailable(error), None),
+        }
+    }
+    if let Some(token) = setting_str(settings, &["apiKey", "api_key"])
+        .or_else(|| raw.get("apiKey").and_then(Value::as_str))
+        .or_else(|| raw.get("api_key").and_then(Value::as_str))
+        .and_then(secret_value)
+    {
+        return (VertexCredentialSource::Static(token), None);
+    }
+    if let Some(base) = metadata_base {
+        return (VertexCredentialSource::Metadata { base }, None);
+    }
+    (
+        VertexCredentialSource::Unavailable(
+            "google-vertex credentials not configured: set GOOGLE_APPLICATION_CREDENTIALS or settings.credentials (metadata server fallback is disabled unless settings.metadataServer / GCE_METADATA_HOST is set)"
+                .to_owned(),
+        ),
+        None,
+    )
+}
+
+fn configured_vertex_project(raw: &Value, settings: &Map<String, Value>, credential_project: Option<String>) -> Option<String> {
+    let keys = ["project", "projectId", "projectID", "project_id"];
+    for value in [
+        keys.iter().find_map(|key| setting_str(settings, &[*key])),
+        keys.iter().find_map(|key| raw.get(*key).and_then(Value::as_str)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(project) = secret_value(value) {
+            return Some(project);
+        }
+    }
+    for name in [
+        "GOOGLE_CLOUD_PROJECT",
+        "GCLOUD_PROJECT",
+        "GOOGLE_PROJECT_ID",
+        "VERTEX_PROJECT",
+        "VERTEX_PROJECT_ID",
+    ] {
+        if let Some(project) = env_nonempty(name) {
+            return Some(project);
+        }
+    }
+    credential_project
+}
+
+fn configured_vertex_location(raw: &Value, settings: &Map<String, Value>) -> String {
+    let keys = ["location", "vertexLocation", "vertex_location", "region"];
+    for value in [
+        keys.iter().find_map(|key| setting_str(settings, &[*key])),
+        keys.iter().find_map(|key| raw.get(*key).and_then(Value::as_str)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(location) = secret_value(value) {
+            return location;
+        }
+    }
+    for name in [
+        "GOOGLE_CLOUD_LOCATION",
+        "VERTEX_LOCATION",
+        "GOOGLE_CLOUD_REGION",
+        "VERTEX_REGION",
+        "GOOGLE_REGION",
+    ] {
+        if let Some(location) = env_nonempty(name) {
+            return location;
+        }
+    }
+    VERTEX_DEFAULT_LOCATION.to_owned()
+}
+
+fn configured_vertex_publisher(raw: &Value, settings: &Map<String, Value>) -> String {
+    let keys = ["publisher", "vertexPublisher", "vertex_publisher"];
+    keys.iter()
+        .find_map(|key| setting_str(settings, &[*key]))
+        .or_else(|| keys.iter().find_map(|key| raw.get(*key).and_then(Value::as_str)))
+        .map(str::trim)
+        .filter(|publisher| !publisher.is_empty())
+        .map_or_else(|| VERTEX_DEFAULT_PUBLISHER.to_owned(), ToOwned::to_owned)
+}
+
+fn configured_vertex_settings(raw: &Value, settings: &Map<String, Value>) -> VertexSettings {
+    let metadata_base = configured_vertex_metadata_base(raw, settings);
+    let token_uri_override = setting_str(settings, &["tokenURI", "tokenUri", "tokenURL", "tokenUrl", "token_uri"])
+        .or_else(|| raw.get("tokenURI").and_then(Value::as_str))
+        .or_else(|| raw.get("tokenURL").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|uri| !uri.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| credential_env_base(&["GOOGLE_OAUTH_TOKEN_URL", "VERTEX_TOKEN_URI", "GOOGLE_TOKEN_URI"]));
+    let (source, credential_project) = resolve_vertex_credentials(raw, settings, token_uri_override.as_deref(), metadata_base);
+    let project = configured_vertex_project(raw, settings, credential_project);
+    let location = configured_vertex_location(raw, settings);
+    let publisher = configured_vertex_publisher(raw, settings);
+    VertexSettings {
+        project,
+        location,
+        publisher,
+        auth: VertexAuthContext {
+            source,
+            cache: VertexTokenCache::default(),
+        },
+    }
+}
+
+fn vertex_default_base_url(location: &str) -> String {
+    let location = location.trim();
+    if location.eq_ignore_ascii_case("global") {
+        "https://aiplatform.googleapis.com/v1".to_owned()
+    } else {
+        format!("https://{location}-aiplatform.googleapis.com/v1")
+    }
+}
+
+fn mantle_default_base_url(region: &str) -> String {
+    format!("https://bedrock-mantle.{region}.api.aws/v1")
+}
+
+fn credential_env_base(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| env_nonempty(name))
+}
+
+fn vertex_model_target(model_id: &str, default_publisher: &str) -> (String, String) {
+    let id = model_id.trim().trim_start_matches('/');
+    if let Some(rest) = id.strip_prefix("publishers/") {
+        if let Some((publisher, model)) = rest.split_once("/models/") {
+            return (publisher.to_owned(), model.to_owned());
+        }
+    }
+    if let Some(index) = id.find("/publishers/") {
+        let rest = &id[index + "/publishers/".len()..];
+        if let Some((publisher, model)) = rest.split_once("/models/") {
+            return (publisher.to_owned(), model.to_owned());
+        }
+    }
+    if let Some(rest) = id.strip_prefix("models/") {
+        return (default_publisher.to_owned(), rest.to_owned());
+    }
+    if let Some((publisher, rest)) = id.split_once('/') {
+        if !publisher.is_empty() && !rest.is_empty() && !matches!(publisher, "projects" | "locations" | "models" | "publishers") {
+            return (publisher.to_owned(), rest.trim_start_matches("models/").to_owned());
+        }
+    }
+    (default_publisher.to_owned(), id.to_owned())
+}
+
+fn encode_vertex_model_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for &byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'@') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn vertex_stream_url(base_url: &str, project: &str, location: &str, publisher: &str, model: &str) -> String {
+    let path = format!(
+        "/projects/{}/locations/{}/publishers/{}/models/{}:streamGenerateContent?alt=sse",
+        encode_vertex_model_segment(project),
+        encode_vertex_model_segment(location),
+        encode_vertex_model_segment(publisher),
+        encode_vertex_model_segment(model)
+    );
+    join_base_path(base_url, &path)
+}
+
+fn vertex_models_url(base_url: &str, project: &str, location: &str, publisher: &str) -> String {
+    let path = format!(
+        "/projects/{}/locations/{}/publishers/{}/models",
+        encode_vertex_model_segment(project),
+        encode_vertex_model_segment(location),
+        encode_vertex_model_segment(publisher)
+    );
+    join_base_path(base_url, &path)
+}
+
+fn vertex_publisher_model_from_name(name: &str) -> Option<(String, String)> {
+    let name = name.trim().trim_start_matches('/');
+    if let Some(index) = name.find("/publishers/") {
+        let rest = &name[index + "/publishers/".len()..];
+        if let Some((publisher, model)) = rest.split_once("/models/") {
+            if !publisher.is_empty() && !model.is_empty() {
+                return Some((publisher.to_owned(), model.to_owned()));
+            }
+        }
+    }
+    if let Some(rest) = name.strip_prefix("publishers/") {
+        if let Some((publisher, model)) = rest.split_once("/models/") {
+            if !publisher.is_empty() && !model.is_empty() {
+                return Some((publisher.to_owned(), model.to_owned()));
+            }
+        }
+    }
+    if let Some((publisher, model)) = name.split_once("/models/") {
+        if !publisher.is_empty() && !model.is_empty() && !publisher.contains('/') {
+            return Some((publisher.to_owned(), model.to_owned()));
+        }
+    }
+    if let Some(model) = name.strip_prefix("models/") {
+        if !model.is_empty() {
+            return Some((VERTEX_DEFAULT_PUBLISHER.to_owned(), model.to_owned()));
+        }
+    }
+    if let Some((publisher, model)) = name.split_once('/') {
+        if !publisher.is_empty() && !model.is_empty() {
+            return Some((publisher.to_owned(), model.to_owned()));
+        }
+    }
+    if name.is_empty() {
+        None
+    } else {
+        Some((VERTEX_DEFAULT_PUBLISHER.to_owned(), name.to_owned()))
+    }
 }
 
 /// Parsed `settings.timeout`: absent means the client/provider default,
@@ -272,6 +1182,19 @@ const RESERVED_BODY_KEYS: &[&str] = &[
     "credentials",
     "auth",
     "profile",
+    "project",
+    "project_id",
+    "projectId",
+    "location",
+    "publisher",
+    "tokenURI",
+    "tokenUri",
+    "tokenURL",
+    "tokenUrl",
+    "metadataServer",
+    "serviceAccount",
+    "credentialsFile",
+    "endpoint",
 ];
 
 /// Body keys owned by [`build_anthropic_body`]; values for these in
@@ -316,6 +1239,19 @@ const PROVIDER_SETTING_KEYS: &[&str] = &[
     "credentials",
     "auth",
     "profile",
+    "project",
+    "project_id",
+    "projectId",
+    "location",
+    "publisher",
+    "tokenURI",
+    "tokenUri",
+    "tokenURL",
+    "tokenUrl",
+    "metadataServer",
+    "serviceAccount",
+    "credentialsFile",
+    "endpoint",
 ];
 
 /// Bedrock Converse body keys managed by [`build_bedrock_body`]; values for
@@ -361,6 +1297,16 @@ pub struct ConfigProvider {
     /// Static AWS credentials from Bedrock settings; env credentials are used
     /// when absent.
     pub bedrock_credentials: Option<BedrockCredentials>,
+    /// `settings.auth` (`auto`/`bearer`/`sigv4`) for Bedrock transports.
+    bedrock_auth_mode: BedrockAuthMode,
+    /// Google Cloud project for Vertex AI publisher URLs.
+    pub vertex_project: Option<String>,
+    /// Google Cloud location/region for Vertex AI publisher URLs.
+    pub vertex_location: String,
+    /// Default Vertex AI publisher (normally `google`).
+    pub vertex_publisher: String,
+    /// Vertex AI credential source + OAuth token cache.
+    vertex_auth: Option<VertexAuthContext>,
     pub retry: crate::providers::RetryPolicy,
     /// Instance-local override set by
     /// [`ConfigProvider::set_integration_credential`].
@@ -387,8 +1333,13 @@ impl ConfigProvider {
             integration_id: None,
             timeout: None,
             api_version: None,
-            region: bedrock_region_from_env(),
+            region: bedrock_region_from_env(false),
             bedrock_credentials: None,
+            bedrock_auth_mode: BedrockAuthMode::Auto,
+            vertex_project: None,
+            vertex_location: VERTEX_DEFAULT_LOCATION.to_owned(),
+            vertex_publisher: VERTEX_DEFAULT_PUBLISHER.to_owned(),
+            vertex_auth: None,
             retry: crate::providers::RetryPolicy::from_env(),
             integration_credential: Arc::new(RwLock::new(None)),
             registry_credentials: false,
@@ -458,51 +1409,157 @@ impl ConfigProvider {
         self
     }
 
-    /// Resolve Bedrock auth at request time: configured `apiKey` (or
-    /// `AWS_BEARER_TOKEN_BEDROCK`) wins as bearer auth; otherwise static
-    /// credentials from settings or the AWS environment are used for SigV4.
+    /// Resolve AWS auth at request time. `settings.auth` selects `auto`
+    /// (configured key / AWS bearer env wins, else SigV4), `bearer` (key
+    /// required) or `sigv4` (credentials required, configured key ignored).
     fn resolve_bedrock_auth(&self) -> anyhow::Result<BedrockAuth> {
-        let resolved_key = self.resolved_api_key();
-        let bearer = resolved_key
+        let is_mantle = self.transport == Transport::BedrockMantle;
+        let label = if is_mantle { "config bedrock mantle" } else { "config bedrock" };
+        let bearer_token = || {
+            self.resolved_api_key()
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| is_mantle.then(|| env_nonempty("BEDROCK_MANTLE_API_KEY")).flatten())
+                .or_else(|| env_nonempty("AWS_BEARER_TOKEN_BEDROCK"))
+        };
+        match &self.bedrock_auth_mode {
+            BedrockAuthMode::Auto => {
+                if let Some(token) = bearer_token() {
+                    Ok(BedrockAuth::Bearer(token))
+                } else {
+                    Ok(BedrockAuth::SigV4(self.sigv4_credentials(label)?))
+                }
+            }
+            BedrockAuthMode::Bearer => {
+                let token = bearer_token().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{label}: settings.auth=bearer but no Bedrock API key is configured: set settings.apiKey, BEDROCK_MANTLE_API_KEY, or AWS_BEARER_TOKEN_BEDROCK"
+                    )
+                })?;
+                Ok(BedrockAuth::Bearer(token))
+            }
+            BedrockAuthMode::SigV4 => Ok(BedrockAuth::SigV4(self.sigv4_credentials(label)?)),
+            BedrockAuthMode::Invalid(message) => anyhow::bail!("{label}: {message}"),
+        }
+    }
+
+    fn sigv4_credentials(&self, label: &str) -> anyhow::Result<BedrockCredentials> {
+        if let Some(credentials) = &self.bedrock_credentials {
+            return Ok(credentials.clone());
+        }
+        let access_key_id = env_nonempty("AWS_ACCESS_KEY_ID").ok_or_else(|| {
+            anyhow::anyhow!(
+                "{label}: AWS credentials missing: set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, configure settings.apiKey for bearer auth, or configure settings.credentials"
+            )
+        })?;
+        let secret_access_key =
+            env_nonempty("AWS_SECRET_ACCESS_KEY").ok_or_else(|| anyhow::anyhow!("{label}: AWS_SECRET_ACCESS_KEY is not set"))?;
+        let session_token = env_nonempty("AWS_SESSION_TOKEN");
+        Ok(BedrockCredentials {
+            access_key_id,
+            secret_access_key,
+            session_token,
+        })
+    }
+
+    async fn vertex_access_token(&self) -> anyhow::Result<String> {
+        let auth = self
+            .vertex_auth
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("google-vertex: provider was not configured with Vertex auth"))?;
+        auth.access_token(&self.client).await
+    }
+
+    fn require_vertex_project(&self) -> anyhow::Result<String> {
+        self.vertex_project
             .as_deref()
             .map(str::trim)
-            .filter(|key| !key.is_empty())
+            .filter(|project| !project.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| env_nonempty("AWS_BEARER_TOKEN_BEDROCK"));
-        if let Some(token) = bearer {
-            return Ok(BedrockAuth::Bearer(token));
+            .or_else(|| {
+                [
+                    "GOOGLE_CLOUD_PROJECT",
+                    "GCLOUD_PROJECT",
+                    "GOOGLE_PROJECT_ID",
+                    "VERTEX_PROJECT",
+                    "VERTEX_PROJECT_ID",
+                ]
+                .iter()
+                .find_map(|name| env_nonempty(name))
+            })
+            .ok_or_else(|| anyhow::anyhow!("google-vertex project is not configured: set settings.project or GOOGLE_CLOUD_PROJECT"))
+    }
+
+    async fn resolve_vertex_project(&self) -> anyhow::Result<String> {
+        if let Ok(project) = self.require_vertex_project() {
+            return Ok(project);
         }
-        let credentials = if let Some(credentials) = &self.bedrock_credentials {
-            credentials.clone()
-        } else {
-            let access_key_id = env_nonempty("AWS_ACCESS_KEY_ID").ok_or_else(|| {
-                anyhow::anyhow!(
-                    "config bedrock: AWS credentials missing: set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, configure settings.apiKey for bearer auth, or configure settings.credentials"
-                )
-            })?;
-            let secret_access_key =
-                env_nonempty("AWS_SECRET_ACCESS_KEY").ok_or_else(|| anyhow::anyhow!("config bedrock: AWS_SECRET_ACCESS_KEY is not set"))?;
-            let session_token = env_nonempty("AWS_SESSION_TOKEN");
-            BedrockCredentials {
-                access_key_id,
-                secret_access_key,
-                session_token,
+        let metadata = self
+            .vertex_auth
+            .as_ref()
+            .and_then(|auth| auth.metadata_base())
+            .map(ToOwned::to_owned);
+        if let Some(base) = metadata {
+            match fetch_vertex_metadata_project(&self.client, &base).await {
+                Ok(project) => return Ok(project),
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "google-vertex project is not configured: set settings.project or GOOGLE_CLOUD_PROJECT ({error})"
+                    ));
+                }
             }
-        };
-        Ok(BedrockAuth::SigV4(credentials))
+        }
+        self.require_vertex_project()
+    }
+
+    fn vertex_location_value(&self) -> String {
+        let location = self.vertex_location.trim();
+        if location.is_empty() {
+            configured_vertex_location(&Value::Null, &Map::new())
+        } else {
+            location.to_owned()
+        }
+    }
+
+    fn vertex_publisher_value(&self) -> &str {
+        let publisher = self.vertex_publisher.trim();
+        if publisher.is_empty() {
+            VERTEX_DEFAULT_PUBLISHER
+        } else {
+            publisher
+        }
+    }
+
+    fn aws_sigv4_service(&self) -> &'static str {
+        if self.transport == Transport::BedrockMantle {
+            let runtime_host = reqwest::Url::parse(&self.base_url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+                .is_some_and(|host| host.contains("bedrock-runtime"));
+            if runtime_host {
+                BEDROCK_SIGV4_SERVICE
+            } else {
+                BEDROCK_MANTLE_SIGV4_SERVICE
+            }
+        } else {
+            BEDROCK_SIGV4_SERVICE
+        }
     }
 
     /// Build a provider from one `providers.<id>` (or legacy
     /// `provider.<id>`) entry. Returns `None` when the entry does not
-    /// qualify for generic dispatch: it has an unsupported package (Google
-    /// Vertex among them), or it has no usable `baseURL` and no transport
-    /// default (Google). Packages containing `anthropic` select
-    /// [`Transport::AnthropicMessages`], packages containing `bedrock` (or a
-    /// package-less id `amazon-bedrock`/`bedrock`) select
-    /// [`Transport::Bedrock`], non-Vertex `google` selects
-    /// [`Transport::GoogleGenerateContent`], `azure` selects
+    /// qualify for generic dispatch: it has an unsupported package, or it
+    /// has no usable `baseURL` and no transport default. Packages containing
+    /// `vertex` select [`Transport::GoogleVertex`], `mantle` selects
+    /// [`Transport::BedrockMantle`], `bedrock` selects [`Transport::Bedrock`],
+    /// `anthropic` selects [`Transport::AnthropicMessages`], non-Vertex
+    /// `google` selects [`Transport::GoogleGenerateContent`], `azure` selects
     /// [`Transport::AzureChatCompletions`], and `openai-compatible` (or no
-    /// package) keeps chat completions.
+    /// package) keeps chat completions. Package-less ids `google-vertex`,
+    /// `google-vertex-anthropic`, `amazon-bedrock`/`bedrock`, and
+    /// `bedrock-mantle`/`amazon-bedrock-mantle` select their transports too.
     #[must_use]
     pub fn from_config(id: &str, raw: &Value) -> Option<Self> {
         if id.is_empty() || !raw.is_object() {
@@ -512,17 +1569,38 @@ impl ConfigProvider {
         let package = configured_package(raw, &settings);
         let mut transport = match package.as_deref() {
             Some(package) => Transport::from_package(Some(package))?,
+            None if is_bedrock_mantle_provider_id(id) => Transport::BedrockMantle,
+            None if is_google_vertex_provider_id(id) => Transport::GoogleVertex,
             None if is_bedrock_provider_id(id) => Transport::Bedrock,
             None => Transport::ChatCompletions,
         };
+        if transport == Transport::Bedrock && is_mantle_endpoint_setting(raw, &settings) {
+            transport = Transport::BedrockMantle;
+        }
+        let is_vertex = transport == Transport::GoogleVertex;
         let is_bedrock = transport == Transport::Bedrock;
-        let region = if is_bedrock {
-            configured_bedrock_region(raw, &settings)
+        let is_mantle = transport == Transport::BedrockMantle;
+        let is_aws = transport.is_aws_bedrock();
+        let vertex = is_vertex.then(|| configured_vertex_settings(raw, &settings));
+        let region = if is_aws {
+            configured_bedrock_region(raw, &settings, is_mantle)
         } else {
             String::new()
         };
         let base_url = configured_base_url(raw, &settings)
+            .or_else(|| {
+                is_vertex
+                    .then(|| credential_env_base(&["GOOGLE_VERTEX_BASE_URL", "VERTEX_BASE_URL"]))
+                    .flatten()
+            })
+            .or_else(|| {
+                is_mantle
+                    .then(|| credential_env_base(&["AWS_BEDROCK_BASE_URL", "BEDROCK_MANTLE_API_BASE", "BEDROCK_MANTLE_BASE_URL"]))
+                    .flatten()
+            })
             .or_else(|| transport.default_base_url().map(ToOwned::to_owned))
+            .or_else(|| vertex.as_ref().map(|vertex| vertex_default_base_url(&vertex.location)))
+            .or_else(|| is_mantle.then(|| mantle_default_base_url(&region)))
             .or_else(|| is_bedrock.then(|| bedrock_default_base_url(&region)))?;
         // Legacy Azure entries migrated to `@ai-sdk/openai-compatible` keep
         // their `azure` id and resource URL; infer the Azure wire shape from
@@ -538,7 +1616,7 @@ impl ConfigProvider {
         }
         let timeout = configured_timeout(&settings);
         let api_version = (transport == Transport::AzureChatCompletions).then(|| configured_api_version(raw, &settings));
-        let api_key = if is_bedrock {
+        let api_key = if is_aws {
             configured_bedrock_api_key(raw, &settings)
         } else {
             configured_api_key(raw, &settings)
@@ -560,9 +1638,16 @@ impl ConfigProvider {
         provider.registry_credentials = true;
         provider.timeout = timeout;
         provider.api_version = api_version;
-        if is_bedrock {
+        if let Some(vertex) = vertex {
+            provider.vertex_project = vertex.project;
+            provider.vertex_location = vertex.location;
+            provider.vertex_publisher = vertex.publisher;
+            provider.vertex_auth = Some(vertex.auth);
+        }
+        if is_aws {
             provider.region = region;
             provider.bedrock_credentials = configured_bedrock_credentials(raw, &settings);
+            provider.bedrock_auth_mode = configured_bedrock_auth_mode(raw, &settings);
         }
         Some(provider)
     }
@@ -592,13 +1677,10 @@ pub fn collect_config_providers(cfg: &Value) -> Vec<ConfigProvider> {
     providers
 }
 
-/// One config provider eligible for `GET {baseURL}/models` discovery.
+/// One config provider eligible for model discovery.
 struct DiscoveryTarget {
     id: String,
-    integration_id: Option<String>,
-    base_url: String,
-    api_key: Option<String>,
-    headers: BTreeMap<String, String>,
+    provider: ConfigProvider,
     package: Option<String>,
 }
 
@@ -680,35 +1762,17 @@ fn discovery_target(id: &str, raw: &Value) -> Option<DiscoveryTarget> {
         return None;
     }
     let package = configured_package(raw, &settings);
-    // Bedrock has no `GET /models` endpoint on the runtime host; configured
-    // models are catalogued from config definitions instead.
-    if package.as_deref().is_some_and(is_bedrock_package) || (package.is_none() && is_bedrock_provider_id(id)) {
+    let provider = ConfigProvider::from_config(id, raw)?;
+    // Bedrock Converse has no `GET /models` endpoint on the runtime host;
+    // configured models are catalogued from config definitions instead.
+    // Bedrock Mantle exposes an OpenAI-compatible `/models` route and is a
+    // discovery target.
+    if provider.transport == Transport::Bedrock {
         return None;
     }
-    let base_url = configured_base_url(raw, &settings).or_else(|| {
-        Transport::from_package(package.as_deref())
-            .and_then(Transport::default_base_url)
-            .map(ToOwned::to_owned)
-    })?;
-    let integration_id = raw
-        .get("integrationID")
-        .or_else(|| raw.get("integrationId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            setting_str(&settings, &["integrationID", "integrationId"])
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(ToOwned::to_owned)
-        });
     Some(DiscoveryTarget {
         id: id.to_owned(),
-        integration_id,
-        base_url,
-        api_key: configured_api_key(raw, &settings).filter(|key| !key.is_empty()),
-        headers: configured_headers(raw, &settings),
+        provider,
         package,
     })
 }
@@ -793,20 +1857,54 @@ fn configured_api_version(raw: &Value, settings: &Map<String, Value>) -> String 
         .map_or_else(|| AZURE_DEFAULT_API_VERSION.to_owned(), ToOwned::to_owned)
 }
 
-fn configured_bedrock_region(raw: &Value, settings: &Map<String, Value>) -> String {
-    let configured = setting_str(settings, &["region"]).or_else(|| raw.get("region").and_then(Value::as_str));
-    if let Some(region) = configured {
-        let region = expand_env_templates(region.trim());
-        let region = region.trim();
+fn configured_bedrock_region(raw: &Value, settings: &Map<String, Value>, is_mantle: bool) -> String {
+    for candidate in [setting_str(settings, &["region"]), raw.get("region").and_then(Value::as_str)]
+        .into_iter()
+        .flatten()
+    {
+        let expanded = expand_env_templates(candidate.trim());
+        let region = expanded.trim();
         if !region.is_empty() && !region.contains("{env:") && !region.contains("${") {
             return region.to_owned();
         }
     }
-    bedrock_region_from_env()
+    // `settings.credentials.region` / `raw.credentials.region` are accepted
+    // below an explicit `settings.region` / `raw.region` override.
+    for source in [
+        setting_json(settings, &["credentials"]),
+        raw.get("credentials"),
+        raw.get("options").and_then(|options| options.get("credentials")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_object)
+    {
+        let region = ["region", "awsRegion", "aws_region", "regionName", "region_name"]
+            .iter()
+            .find_map(|key| {
+                source
+                    .iter()
+                    .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+                    .and_then(|(_, value)| value.as_str())
+            });
+        if let Some(region) = region {
+            let expanded = expand_env_templates(region.trim());
+            let region = expanded.trim();
+            if !region.is_empty() && !region.contains("{env:") && !region.contains("${") {
+                return region.to_owned();
+            }
+        }
+    }
+    bedrock_region_from_env(is_mantle)
 }
 
-fn bedrock_region_from_env() -> String {
-    for name in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+fn bedrock_region_from_env(is_mantle: bool) -> String {
+    let names: &[&str] = if is_mantle {
+        &["BEDROCK_MANTLE_REGION", "AWS_REGION_NAME", "AWS_REGION", "AWS_DEFAULT_REGION"]
+    } else {
+        &["AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION"]
+    };
+    for name in names {
         if let Some(region) = env_nonempty(name) {
             return region;
         }
@@ -822,11 +1920,25 @@ fn env_nonempty(name: &str) -> Option<String> {
 }
 
 fn configured_bedrock_credentials(raw: &Value, settings: &Map<String, Value>) -> Option<BedrockCredentials> {
-    let source = setting_json(settings, &["credentials"])
-        .or_else(|| raw.get("credentials"))
-        .and_then(Value::as_object);
+    let credential_objects: Vec<&Map<String, Value>> = [
+        setting_json(settings, &["credentials"]).and_then(Value::as_object),
+        raw.get("credentials").and_then(Value::as_object),
+        raw.get("options")
+            .and_then(|options| options.get("credentials"))
+            .and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let lookup = |keys: &[&str]| -> Option<String> {
-        let from_object = source.and_then(|object| keys.iter().find_map(|key| object.get(*key)).and_then(Value::as_str));
+        let from_object = credential_objects.iter().find_map(|object| {
+            keys.iter().find_map(|key| {
+                object
+                    .iter()
+                    .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+                    .and_then(|(_, value)| value.as_str())
+            })
+        });
         let from_settings = setting_str(settings, keys);
         let from_raw = keys.iter().find_map(|key| raw.get(*key).and_then(Value::as_str));
         from_object.or(from_settings).or(from_raw).and_then(secret_value)
@@ -857,29 +1969,79 @@ fn bedrock_converse_url(base_url: &str, model_id: &str) -> String {
 }
 
 async fn discover_provider_models(client: &reqwest::Client, target: &DiscoveryTarget) -> Vec<ModelInfo> {
-    let url = join_base_path(&target.base_url, MODELS_PATH);
-    let mut headers: Vec<(String, String)> = target.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
-    let integration_id = target.integration_id.as_deref().filter(|id| !id.is_empty()).unwrap_or(&target.id);
-    let effective_key =
-        crate::providers::integration_credential_key(integration_id).or_else(|| target.api_key.clone().filter(|key| !key.is_empty()));
-    if let Some(key) = effective_key.as_deref().filter(|key| !key.is_empty()) {
-        if target.package.as_deref().is_some_and(is_google_package) {
-            push_header(&mut headers, "x-goog-api-key", key);
-        } else if target.package.as_deref().is_some_and(is_azure_package) {
-            push_header(&mut headers, "api-key", key);
-        } else {
-            push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
-        }
-    }
-    let request = apply_headers(client.get(&url).header(reqwest::header::ACCEPT, "application/json"), &headers);
+    let provider = &target.provider;
+    let package = target.package.as_deref();
+    let transport = provider.transport;
     let result = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-        let response = request.send().await?.error_for_status()?;
-        let value = response.json::<Value>().await?;
-        Ok::<Value, reqwest::Error>(value)
+        let mut headers: Vec<(String, String)> = provider.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
+        let url = match transport {
+            Transport::GoogleVertex => {
+                let project = provider.resolve_vertex_project().await?;
+                let location = provider.vertex_location_value();
+                let publisher = provider.vertex_publisher_value().to_owned();
+                let token = provider.vertex_access_token().await?;
+                push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                vertex_models_url(&provider.base_url, &project, &location, &publisher)
+            }
+            Transport::BedrockMantle => {
+                let url = join_base_path(&provider.base_url, MODELS_PATH);
+                match provider.resolve_bedrock_auth()? {
+                    BedrockAuth::Bearer(token) => {
+                        push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                    }
+                    BedrockAuth::SigV4(credentials) => {
+                        let region = if provider.region.trim().is_empty() {
+                            bedrock_region_from_env(true)
+                        } else {
+                            provider.region.clone()
+                        };
+                        let datetime = current_amz_datetime();
+                        let signed = sign_aws_sigv4(
+                            "GET",
+                            &url,
+                            &headers,
+                            &[],
+                            &credentials,
+                            &region,
+                            provider.aws_sigv4_service(),
+                            &datetime,
+                        )?;
+                        headers = signed.headers;
+                    }
+                }
+                url
+            }
+            _ => {
+                let url = join_base_path(&provider.base_url, MODELS_PATH);
+                if let Some(key) = provider.resolved_api_key().filter(|key| !key.trim().is_empty()) {
+                    if package.is_some_and(is_google_package) {
+                        push_header(&mut headers, "x-goog-api-key", &key);
+                    } else if package.is_some_and(is_azure_package) {
+                        push_header(&mut headers, "api-key", &key);
+                    } else {
+                        push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+                    }
+                }
+                url
+            }
+        };
+        let request = apply_headers(client.get(&url).header(reqwest::header::ACCEPT, "application/json"), &headers);
+        let response = request.send().await.context("discovery request failed")?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("discovery request failed with status {status}");
+        }
+        response.json::<Value>().await.context("discovery response was not valid JSON")
     })
     .await;
     match result {
-        Ok(Ok(value)) => parse_discovered_models(&target.id, target.package.as_deref(), &value),
+        Ok(Ok(value)) => {
+            if transport == Transport::GoogleVertex {
+                parse_vertex_discovered_models(&target.id, package, &value)
+            } else {
+                parse_discovered_models(&target.id, package, &value)
+            }
+        }
         Ok(Err(error)) => {
             tracing::debug!(provider = %target.id, error = %error, "config provider model discovery failed");
             Vec::new()
@@ -889,6 +2051,52 @@ async fn discover_provider_models(client: &reqwest::Client, target: &DiscoveryTa
             Vec::new()
         }
     }
+}
+
+fn parse_vertex_discovered_models(provider_id: &str, package: Option<&str>, value: &Value) -> Vec<ModelInfo> {
+    let items = value
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("data").and_then(Value::as_array))
+        .or_else(|| value.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut models: Vec<ModelInfo> = Vec::new();
+    for item in items {
+        if !item.is_object() {
+            continue;
+        }
+        let Some(raw_name) = item
+            .get("name")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let Some((publisher, model_name)) = vertex_publisher_model_from_name(raw_name) else {
+            continue;
+        };
+        let id = if publisher == VERTEX_DEFAULT_PUBLISHER {
+            model_name
+        } else {
+            format!("{publisher}/{model_name}")
+        };
+        if models.iter().any(|model| model.id == id) {
+            continue;
+        }
+        let name = item
+            .get("displayName")
+            .or_else(|| item.get("display_name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned);
+        let mut model = discovered_model(provider_id, package, id, name);
+        model.settings = json!({"publisher": publisher}).into();
+        models.push(model);
+    }
+    models
 }
 
 fn is_google_package(package: &str) -> bool {
@@ -1221,7 +2429,8 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     body.insert("model".into(), Value::String(model.model_id.clone()));
     body.insert(
         "messages".into(),
-        serde_json::to_value(messages).context("serialize chat messages for config provider request")?,
+        serde_json::to_value(crate::providers::openai_compatible_messages(messages))
+            .context("serialize chat messages for config provider request")?,
     );
     body.insert("stream".into(), Value::Bool(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
@@ -1260,24 +2469,13 @@ fn is_provider_setting_key(key: &str) -> bool {
 }
 
 /// Plain-text rendering of a [`ChatMessage`] `content` value for the
-/// Anthropic translation: a string as-is, an array of parts joined with
-/// `\n` keeping string parts and each part's `text` field (images are
-/// dropped — this helper is text-only), `null`/missing as empty, and any
-/// other value as compact JSON.
+/// Anthropic/Google/Bedrock translations: a string as-is, an array of parts
+/// joined with `\n` keeping string parts and each part's `text` field
+/// (images are dropped — this helper is text-only), `null`/missing as empty,
+/// the structured tool-error marker's text, and any other object as compact
+/// JSON.
 fn content_text(content: Option<&Value>) -> String {
-    match content {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| match part {
-                Value::String(text) => Some(text.as_str()),
-                other => other.get("text").and_then(Value::as_str),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(other) => other.to_string(),
-    }
+    crate::providers::message_content_text(content)
 }
 
 fn anthropic_text_block(text: &str) -> Value {
@@ -1620,13 +2818,17 @@ pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
                 .as_deref()
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("config anthropic: tool message missing tool_call_id"))?;
+            let mut block = json!({
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": content_text(message.content.as_ref()),
+            });
+            if crate::providers::content_is_tool_error(message.content.as_ref()) {
+                block["is_error"] = json!(true);
+            }
             translated.push(json!({
                 "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": tool_use_id,
-                    "content": content_text(message.content.as_ref()),
-                }],
+                "content": [block],
             }));
             continue;
         }
@@ -1691,6 +2893,13 @@ fn bedrock_text_blocks(content: Option<&Value>) -> Vec<Value> {
         }
         Some(Value::Array(parts)) => {
             for part in parts {
+                if part.is_object() && crate::providers::content_is_tool_error(Some(part)) {
+                    let text = crate::providers::message_content_text(Some(part));
+                    if !text.is_empty() {
+                        blocks.push(json!({ "text": text }));
+                    }
+                    continue;
+                }
                 let text = match part {
                     Value::String(text) => Some(text.as_str()),
                     other => other.get("text").and_then(Value::as_str),
@@ -1701,7 +2910,7 @@ fn bedrock_text_blocks(content: Option<&Value>) -> Vec<Value> {
             }
         }
         Some(other) => {
-            let text = other.to_string();
+            let text = crate::providers::message_content_text(Some(other));
             if !text.is_empty() {
                 blocks.push(json!({ "text": text }));
             }
@@ -1855,11 +3064,12 @@ pub fn build_bedrock_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[
                 .as_deref()
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("config bedrock: tool message missing tool_call_id"))?;
+            let is_error = crate::providers::content_is_tool_error(message.content.as_ref());
             let tool_result = json!({
                 "toolResult": {
                     "toolUseId": tool_use_id,
                     "content": [{ "text": content_text(message.content.as_ref()) }],
-                    "status": "success",
+                    "status": if is_error { "error" } else { "success" },
                 }
             });
             push_bedrock_user_message(&mut translated, vec![tool_result]);
@@ -2504,14 +3714,26 @@ fn parse_google_sse_text(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
     events
 }
 
-/// Convert a buffered, non-streaming Gemini reply into normalized events.
+/// Convert a buffered, non-streaming Gemini/Vertex reply into normalized
+/// events. Vertex streaming without `alt=sse` (and some proxies) returns a
+/// JSON array of response chunks, so both a single object and an array are
+/// accepted.
 fn google_non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
     let mut tool_index = 0;
     let mut has_tool_calls = false;
-    google_events(&value, &mut tool_index, &mut has_tool_calls)
+    let mut events = Vec::new();
+    match &value {
+        Value::Array(items) => {
+            for item in items {
+                events.extend(google_events(item, &mut tool_index, &mut has_tool_calls));
+            }
+        }
+        other => events.extend(google_events(other, &mut tool_index, &mut has_tool_calls)),
+    }
+    events
 }
 
 /// IEEE CRC-32 (polynomial `0xEDB88320`), used by the AWS event-stream
@@ -3257,11 +4479,11 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
     let is_sse = content_type.contains("text/event-stream");
     if is_sse {
         return match transport {
-            Transport::ChatCompletions | Transport::AzureChatCompletions => {
+            Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => {
                 assemble_tool_calls(crate::providers::sse_openai_stream(response.bytes_stream()))
             }
             Transport::AnthropicMessages => assemble_tool_calls(sse_anthropic_stream(response.bytes_stream())),
-            Transport::GoogleGenerateContent => sse_google_stream(response.bytes_stream()),
+            Transport::GoogleGenerateContent | Transport::GoogleVertex => sse_google_stream(response.bytes_stream()),
             Transport::Bedrock => unreachable!("bedrock handled above"),
         };
     }
@@ -3269,23 +4491,27 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
         Ok(text) => {
             let events: Vec<anyhow::Result<StreamEvent>> = if text.trim_start().starts_with("data:") {
                 match transport {
-                    Transport::ChatCompletions | Transport::AzureChatCompletions => crate::providers::parse_sse_text(&text),
+                    Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => {
+                        crate::providers::parse_sse_text(&text)
+                    }
                     Transport::AnthropicMessages => super::go::parse_anthropic_sse_line(&text),
-                    Transport::GoogleGenerateContent => parse_google_sse_text(&text),
+                    Transport::GoogleGenerateContent | Transport::GoogleVertex => parse_google_sse_text(&text),
                     Transport::Bedrock => unreachable!("bedrock handled above"),
                 }
             } else {
                 match transport {
-                    Transport::ChatCompletions | Transport::AzureChatCompletions => non_stream_events(&text),
+                    Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => non_stream_events(&text),
                     Transport::AnthropicMessages => anthropic_non_stream_events(&text),
-                    Transport::GoogleGenerateContent => google_non_stream_events(&text),
+                    Transport::GoogleGenerateContent | Transport::GoogleVertex => google_non_stream_events(&text),
                     Transport::Bedrock => unreachable!("bedrock handled above"),
                 }
             };
             let stream = Box::pin(futures_util::stream::iter(events));
             match transport {
-                Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::AnthropicMessages => assemble_tool_calls(stream),
-                Transport::GoogleGenerateContent => stream,
+                Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::AnthropicMessages | Transport::BedrockMantle => {
+                    assemble_tool_calls(stream)
+                }
+                Transport::GoogleGenerateContent | Transport::GoogleVertex => stream,
                 Transport::Bedrock => unreachable!("bedrock handled above"),
             }
         }
@@ -3357,6 +4583,27 @@ impl Provider for ConfigProvider {
                         .with_context(|| format!("build config google request body for model {}", model.model_id))?,
                     google_stream_url(&self.base_url, &model.model_id),
                 ),
+                Transport::GoogleVertex => {
+                    let body = build_google_body(model, messages, tools)
+                        .with_context(|| format!("build config google vertex request body for model {}", model.model_id))?;
+                    let project = self.resolve_vertex_project().await?;
+                    let location = self.vertex_location_value();
+                    let default_publisher = model
+                        .settings
+                        .as_object()
+                        .and_then(|settings| {
+                            settings
+                                .iter()
+                                .find(|(key, _)| key.eq_ignore_ascii_case("publisher"))
+                                .and_then(|(_, value)| value.as_str())
+                                .map(str::trim)
+                                .filter(|publisher| !publisher.is_empty())
+                        })
+                        .unwrap_or_else(|| self.vertex_publisher_value());
+                    let (publisher, vertex_model) = vertex_model_target(&model.model_id, default_publisher);
+                    let url = vertex_stream_url(&self.base_url, &project, &location, &publisher, &vertex_model);
+                    (body, url)
+                }
                 Transport::AzureChatCompletions => (
                     build_body(model, messages, tools)
                         .with_context(|| format!("build config azure request body for model {}", model.model_id))?,
@@ -3368,6 +4615,13 @@ impl Provider for ConfigProvider {
                     let bytes = serde_json::to_vec(&body).context("serialize config bedrock request body")?;
                     request_body_bytes = Some(bytes);
                     (body, bedrock_converse_url(&self.base_url, &model.model_id))
+                }
+                Transport::BedrockMantle => {
+                    let body = build_body(model, messages, tools)
+                        .with_context(|| format!("build config bedrock mantle request body for model {}", model.model_id))?;
+                    let bytes = serde_json::to_vec(&body).context("serialize config bedrock mantle request body")?;
+                    request_body_bytes = Some(bytes);
+                    (body, join_base_path(&self.base_url, CHAT_COMPLETIONS_PATH))
                 }
             };
             let mut headers: Vec<(String, String)> = self.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
@@ -3419,20 +4673,25 @@ impl Provider for ConfigProvider {
                         push_header(&mut headers, "x-goog-api-key", key);
                     }
                 }
+                Transport::GoogleVertex => {
+                    let token = self.vertex_access_token().await?;
+                    push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                }
                 Transport::AzureChatCompletions => {
                     if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty()) {
                         push_header(&mut headers, "api-key", key);
                     }
                 }
-                Transport::Bedrock => {
+                Transport::Bedrock | Transport::BedrockMantle => {
                     push_header(&mut headers, "content-type", "application/json");
+                    let is_mantle = self.transport == Transport::BedrockMantle;
                     match self.resolve_bedrock_auth()? {
                         BedrockAuth::Bearer(token) => {
                             push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
                         }
                         BedrockAuth::SigV4(credentials) => {
                             let region = if self.region.trim().is_empty() {
-                                bedrock_region_from_env()
+                                bedrock_region_from_env(is_mantle)
                             } else {
                                 self.region.clone()
                             };
@@ -3445,10 +4704,16 @@ impl Provider for ConfigProvider {
                                 bytes,
                                 &credentials,
                                 &region,
-                                BEDROCK_SIGV4_SERVICE,
+                                self.aws_sigv4_service(),
                                 &datetime,
                             )
-                            .with_context(|| format!("sign config bedrock request for model {}", model.model_id))?;
+                            .with_context(|| {
+                                format!(
+                                    "sign config {} request for model {}",
+                                    if is_mantle { "bedrock mantle" } else { "bedrock" },
+                                    model.model_id
+                                )
+                            })?;
                             headers = signed.headers;
                         }
                     }
@@ -3599,19 +4864,42 @@ mod tests {
         .expect("legacy anthropic config provider");
         assert_eq!(legacy.transport, Transport::AnthropicMessages);
 
-        // Google generative-ai selects Gemini streaming and defaults its
-        // base URL; google-vertex stays unclaimed (publisher paths + ADC).
+        // Google generative-ai selects Gemini streaming and defaults its base
+        // URL; google-vertex selects the publisher-path Vertex transport.
         let google = ConfigProvider::from_config("google", &json!({"package": "aisdk:@ai-sdk/google", "settings": {"apiKey": "g"}}))
             .expect("google config provider");
         assert_eq!(google.transport, Transport::GoogleGenerateContent);
         assert_eq!(google.base_url, GOOGLE_DEFAULT_BASE_URL);
-        assert!(
-            ConfigProvider::from_config(
-                "vertex",
-                &json!({"package": "aisdk:@ai-sdk/google-vertex", "settings": {"baseURL": "http://127.0.0.1:9/v1"}})
-            )
-            .is_none()
-        );
+        let vertex = ConfigProvider::from_config(
+            "vertex",
+            &json!({
+                "package": "aisdk:@ai-sdk/google-vertex",
+                "settings": {
+                    "baseURL": "http://127.0.0.1:9/v1",
+                    "project": "proj-1",
+                    "location": "europe-west4",
+                    "apiKey": "vertex-token"
+                }
+            }),
+        )
+        .expect("vertex config provider");
+        assert_eq!(vertex.transport, Transport::GoogleVertex);
+        assert_eq!(vertex.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(vertex.vertex_project.as_deref(), Some("proj-1"));
+        assert_eq!(vertex.vertex_location, "europe-west4");
+        let vertex_by_id = ConfigProvider::from_config(
+            "google-vertex",
+            &json!({"settings": {"project": "proj-1", "location": "europe-west4", "fetchModels": false}}),
+        )
+        .expect("vertex by id config provider");
+        assert_eq!(vertex_by_id.transport, Transport::GoogleVertex);
+        assert_eq!(vertex_by_id.base_url, "https://europe-west4-aiplatform.googleapis.com/v1");
+        let vertex_global = ConfigProvider::from_config(
+            "google-vertex",
+            &json!({"settings": {"project": "proj-1", "location": "global", "fetchModels": false}}),
+        )
+        .expect("vertex global config provider");
+        assert_eq!(vertex_global.base_url, "https://aiplatform.googleapis.com/v1");
 
         // Azure keeps chat completions but uses api-key + api-version.
         let azure = ConfigProvider::from_config(
@@ -3667,6 +4955,34 @@ mod tests {
             .expect("bedrock short id config provider");
         assert_eq!(short_id.transport, Transport::Bedrock);
         assert_eq!(short_id.base_url, "https://bedrock-runtime.ap-southeast-2.amazonaws.com");
+
+        // Bedrock Mantle packages/ids select the OpenAI-compatible transport
+        // and derive the regional bedrock-mantle host.
+        let mantle = ConfigProvider::from_config(
+            "bedrock-mantle",
+            &json!({"package": "aisdk:@ai-sdk/amazon-bedrock/mantle", "settings": {"region": "us-west-2", "apiKey": "bk"}}),
+        )
+        .expect("mantle config provider");
+        assert_eq!(mantle.transport, Transport::BedrockMantle);
+        assert_eq!(mantle.base_url, "https://bedrock-mantle.us-west-2.api.aws/v1");
+        assert_eq!(mantle.region, "us-west-2");
+        let mantle_by_id = ConfigProvider::from_config(
+            "amazon-bedrock-mantle",
+            &json!({"settings": {"region": "eu-west-1", "fetchModels": false}}),
+        )
+        .expect("mantle by id config provider");
+        assert_eq!(mantle_by_id.transport, Transport::BedrockMantle);
+        assert_eq!(mantle_by_id.base_url, "https://bedrock-mantle.eu-west-1.api.aws/v1");
+        let mantle_endpoint = ConfigProvider::from_config(
+            "bedrock-custom",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {"region": "us-east-2", "endpoint": "mantle", "fetchModels": false}
+            }),
+        )
+        .expect("mantle endpoint setting config provider");
+        assert_eq!(mantle_endpoint.transport, Transport::BedrockMantle);
+        assert_eq!(mantle_endpoint.base_url, "https://bedrock-mantle.us-east-2.api.aws/v1");
 
         // Unknown packages remain unclaimed.
         assert!(
@@ -6360,5 +7676,766 @@ mod tests {
             .expect("no-auth request");
         let _ = stream.collect::<Vec<_>>().await;
         assert_eq!(server7.captured_header("Authorization"), None);
+    }
+
+    const TEST_VERTEX_PRIVATE_KEY: &str = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCyn39tCRWOWC48\n",
+        "ag/IscJUK7XHzqJAJI/5nIqooAmwLhc8vmH18bV2cJhkTvMrJxk7QqmBqd2T1Wog\n",
+        "DC1NnCcuOist/ryQK29SqFxzMMQVo8ChhIq1vefaDPTJ8H6t7ksYMKPco9YTioz8\n",
+        "ZRVcMRmlwX650h3CpAfG//MEj6PusFZdmslO7gf6vJx1fcP0LrF8EGe01MIVhoxo\n",
+        "lTwAbX47WETZBRl3AprA3UKsoh3dsh4HvzZrmfrEGpvTBl1pmSc4XruVmsKvpIwa\n",
+        "Ahk4LatK6pGIIgHPm6fToCI9e1sSJiIHlNKm1E8Q/HiLEM7VQGZQfOg1DSTqLrJC\n",
+        "R/vkXNqrAgMBAAECggEANdmC027JKlwoODtrXcBFSxXQXBfN71N2ejR40uRId241\n",
+        "wDDPHJPNdpL0Rk1M3uYPI7/xlS8OJ0rQDzBMmhio8TVFHj0tQLNvgLZUBMAfZTy0\n",
+        "Tp1EKg1B8Ak25QhVUH9F8Vl8lQBpggOjhFW/DkeZKVD/sOqI4UyNMa+o5medbtAG\n",
+        "kgJQnfoIzpqdZGLCEKxGLoSxGpJEEtSFk+8W5Gw+z6R4wV3SWaLwmerzRS3IUCsv\n",
+        "NiIlFYR9lVYO0IdnLl6K7/Hvdk+L9A9hDPSwFfJLgO2k1evcjT5PNecjXiLr9kk2\n",
+        "l9949ot1hsmz8g12f5w303Asl7hkFPQpkdGfFZTsjQKBgQDWZvDKXjAH6UAxeE2A\n",
+        "uRwWm118pC+mzGqvGJb572dSMbc9w1XUmo6/sllxq4vIsbRbqaYBftrUXz9cWDe1\n",
+        "HjHcbIYRpgqxsQaP5BEN6qEqwGCHDtgdFAm9Z8NOB6ose5d/8foBqzjrf8ki8FTP\n",
+        "4Z9hl1MQzU2QYZyX7kj+r6q+7QKBgQDVR3WlxA0ZhvgWSdWW5UrQlm4viI7jxq5v\n",
+        "vByRJmh0ghZp9LvVpp5WxeIYqxcaj55TQ0QjJUIUiOuzl/vcrTURA6QrV3jep6UN\n",
+        "RwDEXhVp/IcGZDYbu/eLnIgNt36a5ny9rpGqDZEJCF7ask30/+p+FykngEAeBFB7\n",
+        "NWiITeC09wKBgQCuvSVAebVBrVvRNdBMuhFnZ2axIAtqMS492Jerye92cOh8YQhC\n",
+        "B1mSaOQ3HW4GurZZApI2o9HrxlkYhRmZ9qsCkDxQg/gxTCsh+OnhYrnJ4xKI4JNI\n",
+        "V718beYiYWLTcENQVsHAvHDelr4ySJeG+cbxPejIR9sQck2zEdTSJg/OHQKBgDnR\n",
+        "2KQq5T5BZ+pq89unp8OqtI5wYASCLXIfNkNnfTPwvHDXJ0EBnbV6ihQT9fx+aPa7\n",
+        "qrI4fJSilfunPWGTF2rYaN5TJXJ/UnCqChwyQW3tRxHFgyG7sJ2Jvxyw3ULTL4gg\n",
+        "1l6atPIU8doqMpYz9vdeAgsyaq94jfUJAqDJNBz7AoGBALVjab3FexZOyUsI8vGk\n",
+        "L5LHO0kgCxfu/B1/+kh5CsM5O2WX4T6QvpJeUCy6Wm7NibbZsnJrh7jyTB+vEE7Y\n",
+        "XVx33SI0EIxxeNeRs5sBG2NwQGObYu8UFKVtNGpVyKD3i6A83WC5+kaTtj/QRCC6\n",
+        "hG7ZB0N/bPECkTVjNbY49RN6\n",
+        "-----END PRIVATE KEY-----\n",
+    );
+
+    fn request_path(request: &str) -> &str {
+        request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("")
+    }
+
+    fn request_body_text(request: &str) -> &str {
+        request.split("\r\n\r\n").nth(1).unwrap_or("")
+    }
+
+    fn vertex_service_account_config(server: &FakeServer, token_uri: String, expires_in: u64) -> Value {
+        json!({
+            "package": "aisdk:@ai-sdk/google-vertex",
+            "settings": {
+                "baseURL": server.base_url.clone(),
+                "project": "proj-1",
+                "location": "us-central1",
+                "tokenURI": token_uri,
+                "credentials": {
+                    "type": "service_account",
+                    "client_email": "svc@example.test",
+                    "private_key": TEST_VERTEX_PRIVATE_KEY,
+                    "token_uri": format!("{}/oauth2/token", server.base_url),
+                    "project_id": "proj-from-key"
+                },
+                "expires_in_test_hint": expires_in,
+                "fetchModels": false
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn vertex_service_account_jwt_exchange_is_cached_and_maps_sse() {
+        let token_body = json!({"access_token": "ya29-token-1", "expires_in": 3600, "token_type": "Bearer"}).to_string();
+        let server = spawn_fake_server_sequence(vec![
+            (200, "OK".into(), "application/json".into(), vec![], token_body),
+            (200, "OK".into(), "text/event-stream".into(), vec![], google_sse_body()),
+            (200, "OK".into(), "text/event-stream".into(), vec![], google_sse_body()),
+        ]);
+        let provider = ConfigProvider::from_config(
+            "google-vertex",
+            &vertex_service_account_config(&server, format!("{}/oauth2/token", server.base_url), 3600),
+        )
+        .expect("vertex service-account provider")
+        .with_retry_policy(no_retry());
+        assert_eq!(provider.vertex_project.as_deref(), Some("proj-1"));
+        assert_eq!(provider.vertex_location, "us-central1");
+
+        let mut model = test_model(json!({}));
+        model.model_id = "gemini-2.5-flash".into();
+        let messages = [ChatMessage::text("user", "hello")];
+        for call in 0..2 {
+            let stream = provider
+                .stream_chat(&model, &messages, &[], "session-vertex", &[])
+                .await
+                .unwrap_or_else(|error| panic!("vertex stream call {call}: {error}"));
+            let events = collect(stream).await;
+            let text: String = events
+                .iter()
+                .filter_map(|event| match event {
+                    StreamEvent::TextDelta(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, "Hello");
+            assert!(has_finish_reason(&events, "tool_calls"), "{events:?}");
+            assert!(events.iter().any(|event| matches!(
+                event,
+                StreamEvent::ToolCallDelta { id: Some(id), name: Some(name), .. }
+                    if id == "call_1" && name == "lookup"
+            )));
+        }
+
+        let requests = server.requests.lock().expect("requests lock").clone();
+        assert_eq!(requests.len(), 3, "one token exchange + two model requests: {requests:?}");
+        assert_eq!(request_path(&requests[0]), "/v1/oauth2/token");
+        let token_request = &requests[0];
+        assert_eq!(
+            header_from_request(token_request, "content-type").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        let token_form = request_body_text(token_request);
+        assert!(
+            token_form.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"),
+            "{token_form}"
+        );
+        let assertion = token_form
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("assertion="))
+            .expect("assertion form field");
+        let segments: Vec<&str> = assertion.split('.').collect();
+        assert_eq!(segments.len(), 3, "JWT has three segments");
+        let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(segments[0]).expect("jwt header")).expect("json");
+        assert_eq!(header["alg"], json!("RS256"));
+        assert_eq!(header["typ"], json!("JWT"));
+        let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(segments[1]).expect("jwt claims")).expect("json");
+        assert_eq!(claims["iss"], json!("svc@example.test"));
+        assert_eq!(claims["scope"], json!("https://www.googleapis.com/auth/cloud-platform"));
+        assert_eq!(claims["aud"], json!(format!("{}/oauth2/token", server.base_url)));
+        assert!(claims["exp"].as_u64().expect("exp") > claims["iat"].as_u64().expect("iat"));
+        assert!(!segments[2].is_empty());
+
+        for request in &requests[1..] {
+            assert_eq!(
+                request_path(request),
+                "/v1/projects/proj-1/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+            );
+            assert_eq!(
+                header_from_request(request, "Authorization").as_deref(),
+                Some("Bearer ya29-token-1")
+            );
+            assert_eq!(header_from_request(request, "x-goog-api-key"), None);
+            let body: Value = serde_json::from_str(request_body_text(request)).expect("vertex body");
+            assert_eq!(body["contents"], json!([{"role": "user", "parts": [{"text": "hello"}]}]));
+            assert!(body.get("model").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn vertex_token_cache_refreshes_after_expiry_and_maps_token_errors() {
+        let token_one = json!({"access_token": "token-1", "expires_in": 0}).to_string();
+        let token_two = json!({"access_token": "token-2", "expires_in": 3600}).to_string();
+        let server = spawn_fake_server_sequence(vec![
+            (200, "OK".into(), "application/json".into(), vec![], token_one),
+            (200, "OK".into(), "text/event-stream".into(), vec![], google_sse_body()),
+            (200, "OK".into(), "application/json".into(), vec![], token_two),
+            (200, "OK".into(), "text/event-stream".into(), vec![], google_sse_body()),
+        ]);
+        let provider = ConfigProvider::from_config(
+            "google-vertex",
+            &vertex_service_account_config(&server, format!("{}/oauth2/token", server.base_url), 0),
+        )
+        .expect("vertex provider")
+        .with_retry_policy(no_retry());
+        let mut model = test_model(json!({}));
+        model.model_id = "gemini-2.5-flash".into();
+        let messages = [ChatMessage::text("user", "hello")];
+        for call in 0..2 {
+            let stream = provider
+                .stream_chat(&model, &messages, &[], "session-refresh", &[])
+                .await
+                .unwrap_or_else(|error| panic!("refresh call {call}: {error}"));
+            let _ = collect(stream).await;
+        }
+        let requests = server.requests.lock().expect("requests lock").clone();
+        assert_eq!(requests.len(), 4, "expired token must trigger a refresh: {requests:?}");
+        assert_eq!(
+            header_from_request(&requests[1], "Authorization").as_deref(),
+            Some("Bearer token-1")
+        );
+        assert_eq!(
+            header_from_request(&requests[3], "Authorization").as_deref(),
+            Some("Bearer token-2")
+        );
+
+        let error_server = spawn_fake_server(
+            400,
+            "Bad Request",
+            "application/json",
+            json!({"error": "invalid_grant", "error_description": "bad assertion"}).to_string(),
+        );
+        let error_provider = ConfigProvider::from_config(
+            "google-vertex",
+            &vertex_service_account_config(&error_server, format!("{}/oauth2/token", error_server.base_url), 3600),
+        )
+        .expect("vertex error provider")
+        .with_retry_policy(no_retry());
+        let result = error_provider.stream_chat(&model, &messages, &[], "session-error", &[]).await;
+        let error = match result {
+            Ok(_) => panic!("token error must fail before model request"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("400"), "{message}");
+        assert!(message.contains("invalid_grant"), "{message}");
+        assert!(message.contains("bad assertion"), "{message}");
+        assert_eq!(error_server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn vertex_publisher_mapping_stream_and_non_stream_shapes() {
+        let sse_server = spawn_fake_server(200, "OK", "text/event-stream", google_sse_body());
+        let provider = ConfigProvider::from_config(
+            "google-vertex",
+            &json!({
+                "package": "aisdk:@ai-sdk/google-vertex",
+                "settings": {
+                    "baseURL": sse_server.base_url.clone(),
+                    "project": "proj-2",
+                    "location": "europe-west4",
+                    "accessToken": "vertex-static-token",
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("vertex provider")
+        .with_retry_policy(no_retry());
+        let mut model = test_model(json!({"temperature": 0.3}));
+        model.model_id = "meta/llama-3.1-405b".into();
+        let messages = [ChatMessage::text("system", "be terse"), ChatMessage::text("user", "hello")];
+        let tool = ToolDef {
+            name: "lookup".into(),
+            description: "Lookup".into(),
+            parameters: json!({"type": "object"}),
+        };
+        let stream = provider
+            .stream_chat(&model, &messages, &[tool], "session-pub", &[])
+            .await
+            .expect("vertex publisher stream");
+        let events = collect(stream).await;
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        let captured = sse_server.captured();
+        assert!(
+            captured.starts_with(
+                "POST /v1/projects/proj-2/locations/europe-west4/publishers/meta/models/llama-3.1-405b:streamGenerateContent?alt=sse"
+            ),
+            "request: {captured}"
+        );
+        assert_eq!(
+            header_from_request(&captured, "Authorization").as_deref(),
+            Some("Bearer vertex-static-token")
+        );
+        let body: Value = serde_json::from_str(request_body_text(&captured)).expect("vertex body");
+        assert_eq!(body["systemInstruction"], json!({"parts": [{"text": "be terse"}]}));
+        assert_eq!(body["generationConfig"], json!({"temperature": 0.3}));
+        assert!(body["tools"][0]["functionDeclarations"][0]["name"] == json!("lookup"));
+        assert!(body.get("baseURL").is_none());
+        assert!(body.get("project").is_none());
+
+        // Full resource names map back to publisher + model id, and a
+        // buffered JSON array reply (Vertex without alt=sse) parses too.
+        let arr_server = spawn_fake_server(
+            200,
+            "OK",
+            "application/json",
+            json!([
+                {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hel"}]}}]},
+                {"candidates": [{"content": {"role": "model", "parts": [{"text": "lo"}]}, "finishReason": "STOP"}], "usageMetadata": {"candidatesTokenCount": 2}}
+            ])
+            .to_string(),
+        );
+        let provider = ConfigProvider::from_config(
+            "google-vertex",
+            &json!({
+                "package": "aisdk:@ai-sdk/google-vertex",
+                "settings": {
+                    "baseURL": arr_server.base_url.clone(),
+                    "project": "proj-2",
+                    "location": "us-central1",
+                    "apiKey": "vertex-key-token",
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("vertex array provider")
+        .with_retry_policy(no_retry());
+        let mut model = test_model(json!({}));
+        model.model_id = "projects/proj-2/locations/us-central1/publishers/google/models/gemini-2.5-flash".into();
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-array", &[])
+            .await
+            .expect("vertex array stream");
+        let events = collect(stream).await;
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        assert!(
+            arr_server.captured().starts_with(
+                "POST /v1/projects/proj-2/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+            ),
+            "{}",
+            arr_server.captured()
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_config_models_reads_vertex_publisher_models_with_bearer() {
+        let server = spawn_fake_server(
+            200,
+            "OK",
+            "application/json",
+            json!({
+                "models": [
+                    {
+                        "name": "projects/proj-d/locations/europe-west4/publishers/google/models/gemini-2.5-flash",
+                        "displayName": "Gemini 2.5 Flash"
+                    },
+                    {
+                        "name": "projects/proj-d/locations/europe-west4/publishers/meta/models/llama-3.1-405b"
+                    },
+                    {"name": ""}
+                ]
+            })
+            .to_string(),
+        );
+        let cfg = json!({
+            "providers": {
+                "google-vertex": {
+                    "package": "aisdk:@ai-sdk/google-vertex",
+                    "settings": {
+                        "baseURL": server.base_url.clone(),
+                        "project": "proj-d",
+                        "location": "europe-west4",
+                        "accessToken": "vertex-discovery-token"
+                    }
+                }
+            }
+        });
+        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        let ids: Vec<&str> = discovered.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-2.5-flash", "meta/llama-3.1-405b"]);
+        assert_eq!(discovered[0].name, "Gemini 2.5 Flash");
+        assert_eq!(discovered[0].settings["publisher"], json!("google"));
+        assert_eq!(discovered[1].settings["publisher"], json!("meta"));
+        let captured = server.captured();
+        assert_eq!(
+            request_path(&captured),
+            "/v1/projects/proj-d/locations/europe-west4/publishers/google/models"
+        );
+        assert_eq!(
+            header_from_request(&captured, "Authorization").as_deref(),
+            Some("Bearer vertex-discovery-token")
+        );
+        assert_eq!(header_from_request(&captured, "x-goog-api-key"), None);
+    }
+
+    #[tokio::test]
+    async fn vertex_metadata_fallback_is_opt_in_and_uses_metadata_flavor() {
+        let server = spawn_fake_server_sequence(vec![
+            (
+                200,
+                "OK".into(),
+                "application/json".into(),
+                vec![],
+                json!({"access_token": "metadata-token", "expires_in": 3600}).to_string(),
+            ),
+            (200, "OK".into(), "text/event-stream".into(), vec![], google_sse_body()),
+        ]);
+        let metadata_base = server.base_url.trim_end_matches("/v1").to_owned();
+        let provider = ConfigProvider::from_config(
+            "google-vertex",
+            &json!({
+                "package": "aisdk:@ai-sdk/google-vertex",
+                "settings": {
+                    "baseURL": server.base_url.clone(),
+                    "project": "proj-meta",
+                    "location": "us-central1",
+                    "metadataServer": metadata_base,
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("metadata vertex provider")
+        .with_retry_policy(no_retry());
+        let mut model = test_model(json!({}));
+        model.model_id = "gemini-2.5-flash".into();
+        let messages = [ChatMessage::text("user", "hello")];
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-meta", &[])
+            .await
+            .expect("metadata token stream");
+        let _ = collect(stream).await;
+        let requests = server.requests.lock().expect("requests lock").clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            request_path(&requests[0]),
+            "/computeMetadata/v1/instance/service-accounts/default/token"
+        );
+        assert_eq!(header_from_request(&requests[0], "Metadata-Flavor").as_deref(), Some("Google"));
+        assert_eq!(
+            header_from_request(&requests[1], "Authorization").as_deref(),
+            Some("Bearer metadata-token")
+        );
+
+        // Without credentials and without an explicit metadata server, the
+        // fallback stays off and no network request is made.
+        let has_adc = std::env::var("GOOGLE_APPLICATION_CREDENTIALS").is_ok()
+            || std::env::var("HOME")
+                .ok()
+                .map(|home| {
+                    PathBuf::from(home)
+                        .join(".config/gcloud/application_default_credentials.json")
+                        .is_file()
+                })
+                .unwrap_or(false)
+            || std::env::var("GCE_METADATA_HOST").is_ok();
+        if !has_adc {
+            let offline = ConfigProvider::from_config(
+                "google-vertex",
+                &json!({
+                    "package": "aisdk:@ai-sdk/google-vertex",
+                    "settings": {
+                        "baseURL": "http://127.0.0.1:9/v1",
+                        "project": "proj-meta",
+                        "location": "us-central1",
+                        "fetchModels": false
+                    }
+                }),
+            )
+            .expect("offline vertex provider");
+            let result = offline.stream_chat(&model, &messages, &[], "session-offline", &[]).await;
+            let error = match result {
+                Ok(_) => panic!("metadata fallback must be opt-in"),
+                Err(error) => error,
+            };
+            let message = error.to_string();
+            assert!(message.contains("credentials not configured"), "{message}");
+            assert!(message.contains("metadata server fallback is disabled"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_chat_bedrock_honors_auth_mode_and_credentials_region() {
+        let server = spawn_binary_fake_server(200, "OK", "application/vnd.amazon.eventstream", bedrock_wire_event_body());
+        let provider = ConfigProvider::from_config(
+            "amazon-bedrock",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {
+                    "baseURL": server.base_url.clone(),
+                    "apiKey": "ignored-bearer-gotcha",
+                    "auth": "sigv4",
+                    "credentials": {
+                        "accessKeyId": "AKIDREGION",
+                        "secretAccessKey": "SECRETREGION",
+                        "region": "eu-central-1"
+                    },
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("bedrock sigv4 provider")
+        .with_retry_policy(no_retry());
+        assert_eq!(provider.region, "eu-central-1");
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "hello")];
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-auth", &[])
+            .await
+            .expect("bedrock sigv4 stream");
+        let _ = collect(stream).await;
+        let authorization = server.captured_header("Authorization").expect("sigv4 Authorization");
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDREGION/"),
+            "{authorization}"
+        );
+        assert!(authorization.contains("/eu-central-1/bedrock/aws4_request"), "{authorization}");
+        assert_ne!(authorization, "Bearer ignored-bearer-gotcha");
+        assert!(server.captured_header("x-amz-date").is_some());
+
+        // settings.region overrides credentials.region, for host derivation
+        // and the SigV4 credential scope alike.
+        let derived = ConfigProvider::from_config(
+            "amazon-bedrock",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {
+                    "region": "us-west-2",
+                    "credentials": {
+                        "accessKeyId": "AKIDREGION",
+                        "secretAccessKey": "SECRETREGION",
+                        "region": "eu-central-1"
+                    },
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("bedrock overridden region");
+        assert_eq!(derived.region, "us-west-2");
+        assert_eq!(derived.base_url, "https://bedrock-runtime.us-west-2.amazonaws.com");
+
+        let credentials_only = ConfigProvider::from_config(
+            "amazon-bedrock",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {
+                    "credentials": {
+                        "accessKeyId": "AKIDREGION",
+                        "secretAccessKey": "SECRETREGION",
+                        "region": "ap-southeast-2"
+                    },
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("bedrock credentials region");
+        assert_eq!(credentials_only.region, "ap-southeast-2");
+        assert_eq!(credentials_only.base_url, "https://bedrock-runtime.ap-southeast-2.amazonaws.com");
+
+        // Explicit bearer mode uses the API key even when credentials exist.
+        let bearer_server = spawn_binary_fake_server(200, "OK", "application/vnd.amazon.eventstream", bedrock_wire_event_body());
+        let bearer = ConfigProvider::from_config(
+            "amazon-bedrock",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {
+                    "baseURL": bearer_server.base_url.clone(),
+                    "apiKey": "bedrock-api-key",
+                    "auth": "bearer",
+                    "credentials": {"accessKeyId": "AKID", "secretAccessKey": "SECRET"},
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("bedrock bearer provider")
+        .with_retry_policy(no_retry());
+        let stream = bearer
+            .stream_chat(&model, &messages, &[], "session-bearer-mode", &[])
+            .await
+            .expect("bedrock bearer stream");
+        let _ = collect(stream).await;
+        assert_eq!(
+            bearer_server.captured_header("Authorization").as_deref(),
+            Some("Bearer bedrock-api-key")
+        );
+        assert_eq!(bearer_server.captured_header("x-amz-date"), None);
+
+        let invalid = ConfigProvider::from_config(
+            "amazon-bedrock",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "auth": "nope", "fetchModels": false}
+            }),
+        )
+        .expect("invalid auth mode provider");
+        let result = invalid.stream_chat(&model, &messages, &[], "session-invalid-auth", &[]).await;
+        let error = match result {
+            Ok(_) => panic!("unknown auth mode errors"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("unsupported settings.auth mode"), "{error}");
+    }
+
+    #[test]
+    fn build_bedrock_body_preserves_tool_error_status() {
+        let model = test_model(json!({}));
+        let mut success = ChatMessage::text("tool", "found");
+        success.tool_call_id = Some("call_ok".into());
+        let mut object_error = ChatMessage::text("tool", "");
+        object_error.tool_call_id = Some("call_err".into());
+        object_error.content = Some(json!({"text": "boom", "is_error": true}));
+        let mut array_error = ChatMessage::text("tool", "");
+        array_error.tool_call_id = Some("call_arr".into());
+        array_error.content = Some(json!([{"type": "text", "text": "denied", "is_error": true}]));
+        let mut generic_error = ChatMessage::text("tool", "");
+        generic_error.tool_call_id = Some("call_generic".into());
+        generic_error.content = Some(json!({"error": "bad request"}));
+
+        let body = build_bedrock_body(&model, &[success, object_error, array_error, generic_error], &[]).expect("bedrock body");
+        let blocks = body["messages"][0]["content"].as_array().expect("merged user content");
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0]["toolResult"]["status"], json!("success"));
+        assert_eq!(blocks[0]["toolResult"]["content"], json!([{"text": "found"}]));
+        assert_eq!(blocks[1]["toolResult"]["status"], json!("error"));
+        assert_eq!(blocks[1]["toolResult"]["content"], json!([{"text": "boom"}]));
+        assert_eq!(blocks[2]["toolResult"]["status"], json!("error"));
+        assert_eq!(blocks[2]["toolResult"]["content"], json!([{"text": "denied"}]));
+        assert_eq!(blocks[3]["toolResult"]["status"], json!("error"));
+        assert_eq!(blocks[3]["toolResult"]["content"], json!([{"text": "bad request"}]));
+
+        // OpenAI-compatible bodies unwrap the internal marker to plain text.
+        let openai = build_body(&model, &[ChatMessage::text("user", "hi")], &[]).expect("openai body");
+        assert_eq!(openai["messages"][0]["content"], json!("hi"));
+        let mut marker_error = ChatMessage::text("tool", "");
+        marker_error.tool_call_id = Some("call_x".into());
+        marker_error.content = Some(json!({"text": "failed", "is_error": true}));
+        let normalized = build_body(&model, &[marker_error], &[]).expect("normalized openai body");
+        assert_eq!(normalized["messages"][0]["content"], json!("failed"));
+    }
+
+    fn mantle_sse_body() -> String {
+        [
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":"Hel"}}]}"#,
+            "",
+            r#"data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}"#,
+            "",
+            r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+            "",
+            "data: [DONE]",
+            "",
+        ]
+        .join("\n")
+    }
+
+    #[tokio::test]
+    async fn stream_chat_mantle_bearer_and_sigv4_auth() {
+        let bearer_server = spawn_fake_server(200, "OK", "text/event-stream", mantle_sse_body());
+        let provider = ConfigProvider::from_config(
+            "bedrock-mantle",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock/mantle",
+                "settings": {
+                    "baseURL": bearer_server.base_url.clone(),
+                    "region": "us-west-2",
+                    "apiKey": "mantle-api-key",
+                    "auth": "bearer",
+                    "credentials": {"accessKeyId": "AKID", "secretAccessKey": "SECRET"},
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("mantle bearer provider")
+        .with_retry_policy(no_retry());
+        let model = test_model(json!({"temperature": 0.2}));
+        let messages = [ChatMessage::text("user", "hello")];
+        let tool = ToolDef {
+            name: "lookup".into(),
+            description: "Lookup".into(),
+            parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+        };
+        let stream = provider
+            .stream_chat(&model, &messages, &[tool], "session-mantle", &[])
+            .await
+            .expect("mantle bearer stream");
+        let events = collect(stream).await;
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        assert!(has_finish_reason(&events, "stop"), "{events:?}");
+        let captured = bearer_server.captured();
+        assert!(captured.starts_with("POST /v1/chat/completions"), "request: {captured}");
+        assert_eq!(
+            header_from_request(&captured, "Authorization").as_deref(),
+            Some("Bearer mantle-api-key")
+        );
+        assert_eq!(header_from_request(&captured, "x-amz-date"), None);
+        assert_eq!(header_from_request(&captured, "content-type").as_deref(), Some("application/json"));
+        let body: Value = serde_json::from_str(request_body_text(&captured)).expect("mantle body");
+        assert_eq!(body["model"], json!("mock-1"));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["messages"], json!([{"role": "user", "content": "hello"}]));
+        assert_eq!(body["temperature"], json!(0.2));
+        assert_eq!(body["tools"][0]["function"]["name"], json!("lookup"));
+        assert!(body.get("region").is_none());
+        assert!(body.get("auth").is_none());
+
+        let sigv4_server = spawn_fake_server(200, "OK", "text/event-stream", mantle_sse_body());
+        let sigv4 = ConfigProvider::from_config(
+            "amazon-bedrock-mantle",
+            &json!({
+                "settings": {
+                    "baseURL": sigv4_server.base_url.clone(),
+                    "region": "eu-west-1",
+                    "apiKey": "ignored-in-sigv4",
+                    "auth": "sigv4",
+                    "credentials": {"accessKeyId": "AKIDMANTLE", "secretAccessKey": "SECRETMANTLE"},
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("mantle sigv4 provider")
+        .with_retry_policy(no_retry());
+        let stream = sigv4
+            .stream_chat(&model, &messages, &[], "session-mantle-sig", &[])
+            .await
+            .expect("mantle sigv4 stream");
+        let _ = collect(stream).await;
+        let captured = sigv4_server.captured();
+        assert!(captured.starts_with("POST /v1/chat/completions"), "request: {captured}");
+        let authorization = header_from_request(&captured, "Authorization").expect("mantle sigv4 authorization");
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDMANTLE/"),
+            "{authorization}"
+        );
+        assert!(authorization.contains("/eu-west-1/bedrock-mantle/aws4_request"), "{authorization}");
+        assert_ne!(authorization, "Bearer ignored-in-sigv4");
+        assert!(header_from_request(&captured, "x-amz-date").is_some());
+        let body: Value = serde_json::from_str(request_body_text(&captured)).expect("mantle sigv4 body");
+        assert_eq!(body["model"], json!("mock-1"));
+    }
+
+    #[tokio::test]
+    async fn mantle_models_are_registered_from_config_and_discoverable() {
+        let server = spawn_fake_server(
+            200,
+            "OK",
+            "application/json",
+            json!({"data": [{"id": "openai.gpt-oss-120b-1:0", "name": "GPT OSS 120B"}, {"id": "anthropic.claude-x"}]}).to_string(),
+        );
+        let cfg = json!({
+            "providers": {
+                "bedrock-mantle": {
+                    "package": "aisdk:@ai-sdk/amazon-bedrock/mantle",
+                    "settings": {
+                        "baseURL": server.base_url.clone(),
+                        "region": "us-east-1",
+                        "apiKey": "mantle-discovery-key"
+                    },
+                    "models": {
+                        "openai.gpt-oss-120b-1:0": {"name": "Configured GPT OSS"}
+                    }
+                }
+            }
+        });
+        let mut registry = super::super::build_registry();
+        registry.merge_config(&cfg);
+        assert!(registry.get("bedrock-mantle").is_some(), "mantle provider registered for dispatch");
+        assert_eq!(
+            registry
+                .model("bedrock-mantle", "openai.gpt-oss-120b-1:0")
+                .map(|model| model.name)
+                .as_deref(),
+            Some("Configured GPT OSS")
+        );
+        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        let ids: Vec<&str> = discovered.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["openai.gpt-oss-120b-1:0", "anthropic.claude-x"]);
+        let captured = server.captured();
+        assert!(captured.starts_with("GET /v1/models"), "request: {captured}");
+        assert_eq!(
+            header_from_request(&captured, "Authorization").as_deref(),
+            Some("Bearer mantle-discovery-key")
+        );
     }
 }

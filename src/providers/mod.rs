@@ -852,6 +852,114 @@ pub fn build_registry_with_config(cfg: &Value) -> Registry {
     registry
 }
 
+/// Whether a tool-result message's `content` carries an error marker. Session
+/// history marks failed tool parts with `{text, is_error: true}` (or an array
+/// part carrying `is_error`/`type: "error"`), so provider adapters can map it
+/// to provider-specific status fields (Bedrock `status: "error"`, Anthropic
+/// `is_error: true`, ...) instead of always reporting success. Plain string
+/// content is never inferred as an error.
+#[must_use]
+pub(crate) fn content_is_tool_error(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::Object(map)) => object_is_tool_error(map),
+        Some(Value::Array(parts)) => parts.iter().any(part_is_tool_error),
+        _ => false,
+    }
+}
+
+fn object_is_tool_error(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("is_error").or_else(|| map.get("isError")).and_then(Value::as_bool) == Some(true)
+        || map.get("type").and_then(Value::as_str).is_some_and(|kind| {
+            matches!(
+                kind.to_ascii_lowercase().as_str(),
+                "error" | "tool-error" | "tool_error" | "tool-result-error"
+            )
+        })
+        || map
+            .get("error")
+            .is_some_and(|error| !error.is_null() && *error != Value::Bool(false))
+        || map
+            .get("state")
+            .and_then(|state| state.get("status"))
+            .and_then(Value::as_str)
+            .is_some_and(|status| matches!(status.to_ascii_lowercase().as_str(), "error" | "failed" | "errored"))
+}
+
+fn part_is_tool_error(part: &Value) -> bool {
+    part.as_object().is_some_and(|map| {
+        object_is_tool_error(map) || (map.get("is_error").or_else(|| map.get("isError")).and_then(Value::as_bool) == Some(true))
+    })
+}
+
+fn message_content_part_text(part: &Value) -> Option<&str> {
+    match part {
+        Value::String(text) => Some(text.as_str()),
+        Value::Object(map) => map
+            .get("text")
+            .and_then(Value::as_str)
+            .or_else(|| map.get("content").and_then(Value::as_str)),
+        _ => None,
+    }
+}
+
+fn tool_object_text(map: &serde_json::Map<String, Value>) -> String {
+    if let Some(text) = map.get("text").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    if let Some(error) = map.get("error").filter(|error| !error.is_null()) {
+        if let Some(text) = error.as_str() {
+            return text.to_owned();
+        }
+        if let Some(text) = error.get("message").and_then(Value::as_str) {
+            return text.to_owned();
+        }
+        return error.to_string();
+    }
+    if let Some(message) = map.get("message").and_then(Value::as_str) {
+        return message.to_owned();
+    }
+    Value::Object(map.clone()).to_string()
+}
+
+/// Plain-text rendering of message `content`, including the structured
+/// tool-error marker (`{text, is_error}`) produced by session history. Used
+/// by provider adapters for tool-result content; non-marker objects still
+/// render as compact JSON.
+#[must_use]
+pub(crate) fn message_content_text(content: Option<&Value>) -> String {
+    match content {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| message_content_part_text(part).map(ToOwned::to_owned))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::Object(map)) => tool_object_text(map),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Clone OpenAI-compatible messages, unwrapping the internal tool-error
+/// content marker to plain text so server-side markers never leak into the
+/// wire body of a chat-completions request.
+#[must_use]
+pub(crate) fn openai_compatible_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|message| {
+            if content_is_tool_error(message.content.as_ref()) {
+                let mut normalized = message.clone();
+                normalized.content = Some(Value::String(message_content_text(message.content.as_ref())));
+                normalized
+            } else {
+                message.clone()
+            }
+        })
+        .collect()
+}
+
 /// Parse an OpenAI-style SSE byte stream into normalized StreamEvents.
 /// Handles `data: {...}` lines, `[DONE]`, text/reasoning/tool_call deltas, usage.
 pub(crate) fn parse_sse_text(text: &str) -> Vec<anyhow::Result<crate::types::StreamEvent>> {

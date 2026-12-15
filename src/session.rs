@@ -2735,7 +2735,7 @@ impl Engine {
                 "assistant" => {
                     let mut texts: Vec<String> = Vec::new();
                     let mut calls: Vec<Value> = Vec::new();
-                    let mut results: Vec<(String, String, String)> = Vec::new();
+                    let mut results: Vec<(String, String, String, bool)> = Vec::new();
                     if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
                         for part in parts {
                             match part.get("type").and_then(|t| t.as_str()) {
@@ -2786,18 +2786,19 @@ impl Engine {
                                                         .join("\n")
                                                 })
                                                 .unwrap_or_default();
-                                            Some(content)
+                                            Some((content, false))
                                         }
-                                        "error" | "failed" | "errored" => Some(
+                                        "error" | "failed" | "errored" => Some((
                                             part.pointer("/state/error/message")
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("Tool execution failed")
                                                 .to_string(),
-                                        ),
+                                            true,
+                                        )),
                                         _ => None,
                                     };
-                                    if let Some(result) = result {
-                                        results.push((id, name, result));
+                                    if let Some((result, is_error)) = result {
+                                        results.push((id, name, result, is_error));
                                     }
                                 }
                                 _ => {}
@@ -2811,16 +2812,41 @@ impl Engine {
                     if !texts.is_empty() || cm.tool_calls.is_some() {
                         out.push(cm);
                     }
-                    for (id, name, text) in results {
-                        let mut tm = ChatMessage::text("tool", text);
+                    for (id, name, text, is_error) in results {
+                        let mut tm = if is_error {
+                            let mut message = ChatMessage::text("tool", "");
+                            message.content = Some(serde_json::json!({"text": text, "is_error": true}));
+                            message
+                        } else {
+                            ChatMessage::text("tool", text)
+                        };
                         tm.tool_call_id = Some(id);
                         tm.name = Some(name);
                         out.push(tm);
                     }
                 }
                 "tool" => {
-                    let text = m.pointer("/content/0/text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let mut cm = ChatMessage::text("tool", text);
+                    let is_error = m.pointer("/content/0/is_error").and_then(Value::as_bool) == Some(true)
+                        || m.pointer("/content/0/isError").and_then(Value::as_bool) == Some(true)
+                        || m.get("is_error").and_then(Value::as_bool) == Some(true)
+                        || m.pointer("/state/status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|status| matches!(status, "error" | "failed" | "errored"))
+                        || m.pointer("/content/0/status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|status| matches!(status, "error" | "failed" | "errored"));
+                    let text = if m.pointer("/content/0/text").and_then(Value::as_str).is_some() {
+                        m.pointer("/content/0/text").and_then(Value::as_str).unwrap_or("").to_string()
+                    } else {
+                        content_text(&m)
+                    };
+                    let mut cm = if is_error {
+                        let mut message = ChatMessage::text("tool", "");
+                        message.content = Some(serde_json::json!({"text": text, "is_error": true}));
+                        message
+                    } else {
+                        ChatMessage::text("tool", text)
+                    };
                     cm.tool_call_id = m.pointer("/content/0/id").and_then(|v| v.as_str()).map(|s| s.to_string());
                     cm.name = m.pointer("/content/0/name").and_then(|v| v.as_str()).map(|s| s.to_string());
                     out.push(cm);
