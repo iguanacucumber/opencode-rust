@@ -4117,6 +4117,37 @@ mod tests {
     }
 
     #[test]
+    fn normalize_config_merges_legacy_and_native_references() {
+        let info = normalized(json!({
+            "reference": {
+                "legacy": {"path": "../legacy", "description": "Legacy", "hidden": true},
+                "string": "./docs",
+                "duplicate": {"path": "../old"}
+            },
+            "references": {
+                "native": {"repository": "owner/repo", "branch": "main", "description": "SDK", "hidden": false},
+                "duplicate": {"path": "../new"},
+                "bad": 1
+            }
+        }));
+        assert_eq!(
+            info["references"],
+            json!({
+                "legacy": {"path": "../legacy", "description": "Legacy", "hidden": true},
+                "string": "./docs",
+                "native": {"repository": "owner/repo", "branch": "main", "description": "SDK", "hidden": false},
+                "duplicate": {"path": "../new"}
+            })
+        );
+        assert!(!info.as_object().unwrap().contains_key("reference"));
+
+        let info = normalized(json!({"references": false}));
+        assert!(!info.as_object().unwrap().contains_key("references"));
+        let info = normalized(json!({"references": {}}));
+        assert_eq!(info["references"], json!({}));
+    }
+
+    #[test]
     fn normalize_config_merges_permissions_experimental_and_compaction() {
         let info = normalized(json!({
             "experimental": {

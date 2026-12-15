@@ -4572,7 +4572,9 @@ fn token_field(m: &Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// `AGENTS.md` contents from filesystem root down to `directory`, joined.
+/// `AGENTS.md` contents from filesystem root down to `directory`, joined,
+/// plus `<available_references>` guidance when configured references carry
+/// descriptions (upstream `ReferenceInstructions` initial generation).
 fn system_prompt(directory: &str) -> String {
     let mut chain: Vec<PathBuf> = Vec::new();
     let mut cur = PathBuf::from(directory);
@@ -4591,6 +4593,9 @@ fn system_prompt(directory: &str) -> String {
                 parts.push(text.to_string());
             }
         }
+    }
+    if let Some(guidance) = crate::reference::guidance(directory) {
+        parts.push(guidance);
     }
     parts.join("\n\n")
 }
@@ -8041,6 +8046,34 @@ mod tests {
         assert_eq!((ordered[1].id.as_str(), ordered[1].name.as_str()), ("call_b", "write"));
         assert_eq!(ordered[1].args, "{\"path\":\"b\"}");
         assert!(calls.is_empty(), "ordered calls consume the accumulator");
+    }
+
+    #[test]
+    fn system_prompt_includes_described_reference_guidance() {
+        let root = std::env::temp_dir().join(format!("opencode-rust-session-refs-{}-{}", std::process::id(), now_ms()));
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(
+            root.join("opencode.json"),
+            serde_json::json!({
+                "references": {
+                    "docs": {"path": "./docs", "description": "Use for docs"},
+                    "plain": {"path": "./plain"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("AGENTS.md"), "Base rules\n").unwrap();
+        let prompt = super::system_prompt(&root.display().to_string());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(prompt.starts_with("Base rules"), "prompt: {prompt}");
+        let expected = format!(
+            "<available_references>\n  <reference>\n    <name>docs</name>\n    <path>{}</path>\n    <description>Use for docs</description>\n  </reference>\n</available_references>",
+            docs.display()
+        );
+        assert!(prompt.contains(&expected), "prompt: {prompt}");
+        assert!(!prompt.contains("<name>plain</name>"), "prompt: {prompt}");
     }
 }
 
