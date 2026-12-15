@@ -26,6 +26,8 @@ const def = {
   methods: {
     echo: { input: { type: "string" }, output: { type: "string" } },
     fail: { input: { type: "string" }, output: { type: "string" } },
+    emitValue: { input: { type: "number" }, output: { type: "number" } },
+    burst: { input: { type: "number" }, output: { type: "number" } },
   },
   events: {
     ping: {
@@ -48,6 +50,14 @@ export default {
       fail: async () => {
         await reg.events.emit("ping", { n: 2 });
         throw new Error("private handler detail");
+      },
+      emitValue: async (value) => {
+        await reg.events.emit("ping", { n: value });
+        return value;
+      },
+      burst: async (value) => {
+        for (let i = 0; i < 3; i++) await reg.events.emit("ping", { n: value + i });
+        return value;
       },
     });
   },
@@ -517,4 +527,48 @@ fn plugin_setup_emitted_event_publishes_on_unknown_id_dispatch() {
 
     let event = read_matching_event(&mut conn, "rpc.events_demo.boot", Duration::from_secs(5));
     assert_plugin_envelope(&event, "rpc.events_demo.boot", json!({"phase": "setup"}), &directory);
+}
+
+/// Multiple events emitted from one dispatch drain in emission order, and
+/// concurrent dispatches each publish their own queued event exactly once.
+#[test]
+fn rpc_events_publish_in_emission_order_and_across_concurrent_dispatches() {
+    let server = start_plugin_server("events-demo-plugin", EVENTS_PLUGIN_JS);
+    let directory = server.directory.display().to_string();
+    let mut conn = connect_sse(server.port, "/api/event?types=rpc.events_demo.ping");
+    assert_eq!(conn.status, 200, "rpc-filtered SSE must subscribe");
+    assert_eq!(
+        parse_event_frame(&conn.read_frame(Duration::from_secs(3))).get("type"),
+        Some(&json!("server.connected"))
+    );
+
+    let (status, body) = http_request(server.port, "POST", "/api/rpc/events_demo/burst", Some(r#"{"input":100}"#));
+    assert_eq!(status, 200, "burst body: {body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"output": 100}));
+    for expected in [100, 101, 102] {
+        let event = read_matching_event(&mut conn, "rpc.events_demo.ping", Duration::from_secs(5));
+        assert_plugin_envelope(&event, "rpc.events_demo.ping", json!({"n": expected}), &directory);
+    }
+
+    let requests: Vec<_> = (0..4)
+        .map(|index| {
+            std::thread::spawn(move || {
+                let body = format!("{{\"input\":{}}}", 20 + index);
+                http_request(server.port, "POST", "/api/rpc/events_demo/emitValue", Some(&body))
+            })
+        })
+        .collect();
+    for (index, handle) in requests.into_iter().enumerate() {
+        let (status, body) = handle.join().expect("concurrent rpc thread");
+        assert_eq!(status, 200, "emitValue {index} body: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"output": 20 + index}));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        let event = read_matching_event(&mut conn, "rpc.events_demo.ping", Duration::from_secs(5));
+        assert_plugin_envelope(&event, "rpc.events_demo.ping", event["data"].clone(), &directory);
+        let n = event["data"]["n"].as_i64().expect("numeric n");
+        assert!(seen.insert(n), "duplicate event n={n}: {event}");
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), vec![20, 21, 22, 23]);
 }

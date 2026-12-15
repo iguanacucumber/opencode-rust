@@ -3465,9 +3465,15 @@ async fn main() -> anyhow::Result<()> {
     crate::tunnel_ws::add_reserved_local_port(port);
     tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());
     service_status.ready();
+    let scheduler_abort = automation_scheduler.abort_handle();
     let serve_result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            // Stop background work and MCP children as soon as shutdown is
+            // requested so an in-flight tool call is released instead of
+            // holding graceful connection draining open until its timeout.
+            scheduler_abort.abort();
+            crate::mcp_runtime::shutdown_all();
             // Upstream routes-scope release on stop: every live
             // machine link is sent the bare 1008 close first, so a
             // peer sees a graceful policy-violation close, not a TCP

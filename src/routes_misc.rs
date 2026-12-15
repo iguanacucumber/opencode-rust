@@ -3272,7 +3272,15 @@ pub fn load_automations(db: &crate::storage::Db) {
     }
 }
 
+/// Serializes durable automation writes with in-memory create/update/delete
+/// mutations. Persistence always re-reads the current in-memory entry while
+/// holding this lock, so a slow tick or action can never resurrect a
+/// concurrently deleted automation or overwrite a newer update with an old
+/// snapshot.
+static AUTOMATION_PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
 fn persist_automation_by_id(db: &crate::storage::Db, id: &str) {
+    let _persist = AUTOMATION_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let entry = lock_automations()
         .iter()
         .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id))
@@ -3282,11 +3290,22 @@ fn persist_automation_by_id(db: &crate::storage::Db, id: &str) {
     }
 }
 
-fn persist_all_automations(db: &crate::storage::Db) {
-    let rows: Vec<Value> = lock_automations().iter().cloned().collect();
-    for entry in &rows {
-        let _ = db.put_automation(entry);
+fn persist_automations_by_id(db: &crate::storage::Db, ids: &[String]) {
+    for id in ids {
+        persist_automation_by_id(db, id);
     }
+}
+
+fn insert_automation_persisted(db: &crate::storage::Db, entry: Value) {
+    let _persist = AUTOMATION_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = db.put_automation(&entry);
+    lock_automations().push(entry);
+}
+
+fn delete_automation_persisted(db: &crate::storage::Db, id: &str) {
+    let _persist = AUTOMATION_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    lock_automations().retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id));
+    let _ = db.delete_automation(id);
 }
 
 fn automation_advance(entry: &Value, now: i64, manual: bool, force_done: bool) -> (Option<String>, Option<i64>, bool) {
@@ -3805,76 +3824,91 @@ async fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool)
 }
 
 async fn tick_automations(s: &crate::AppState) {
-    // Single tick at a time: the background loop and lazy list/get/resume
-    // ticks share this async lock.
-    let _tick_guard = AUTOMATION_TICK_LOCK.lock().await;
-    let now = crate::types::now_ms();
-    let due_ids: Vec<String> = lock_automations()
-        .iter()
-        .filter(|e| {
-            e.get("status").and_then(|v| v.as_str()) == Some("active")
-                && e.get("nextDueAt").and_then(|v| v.as_i64()).is_some_and(|d| d <= now)
-        })
-        .filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(str::to_owned))
-        .collect();
-    let mut changed = false;
-    for id in due_ids {
-        // Claim per automation; selection isn't admission because a manual
-        // run, pause or delete may race the tick.
-        let Some(_run_guard) = automation_claim(&id) else {
-            continue;
-        };
-        let entry = lock_automations()
-            .iter()
-            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-            .cloned();
-        let Some(entry) = entry else {
-            continue;
-        };
+    // The global tick lock only serializes selection/claim plus the cheap
+    // expired/disabled transitions. Long shell/code/model actions execute in
+    // detached per-id tasks after the lock is released, so one slow action
+    // never blocks other due automations or API requests.
+    let mut claimed: Vec<(AutomationRunGuard, Value)> = Vec::new();
+    let mut changed_ids: Vec<String> = Vec::new();
+    {
+        let _tick_guard = AUTOMATION_TICK_LOCK.lock().await;
         let now = crate::types::now_ms();
-        if entry.get("status").and_then(|v| v.as_str()) != Some("active") {
-            continue;
-        }
-        let Some(due_at) = entry.get("nextDueAt").and_then(|v| v.as_i64()) else {
-            continue;
-        };
-        if due_at > now {
-            continue;
-        }
-        // Event automations are driven by MCP watches, never by the timer.
-        if entry.pointer("/trigger/type").and_then(|v| v.as_str()) == Some("event") {
-            continue;
-        }
-        let expires = entry.get("expires").and_then(|v| v.as_i64());
-        if expires.is_some_and(|e| now > e) && now - due_at >= 60_000 {
-            automation_store_update(&id, move |obj| {
-                obj.insert("status".to_string(), json!("done"));
-                obj.insert("lastOutcome".to_string(), json!("expired"));
-                obj.remove("nextDueAt");
-                obj.insert(
-                    "time".to_string(),
-                    json!({"created": entry.pointer("/time/created").cloned().unwrap_or_else(|| json!(now)), "updated": now}),
-                );
-            });
-            changed = true;
-            continue;
-        }
-        let directory = entry.get("directory").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-        if !directory.is_empty() && !automations_enabled(&directory) {
-            let already_disabled = entry.get("lastOutcome").and_then(|v| v.as_str()) == Some("disabled");
-            if !already_disabled {
-                automation_store_update(&id, move |obj| {
-                    obj.insert("lastOutcome".to_string(), json!("disabled"));
-                });
-                changed = true;
+        let due_ids: Vec<String> = lock_automations()
+            .iter()
+            .filter(|e| {
+                e.get("status").and_then(|v| v.as_str()) == Some("active")
+                    && e.get("nextDueAt").and_then(|v| v.as_i64()).is_some_and(|d| d <= now)
+            })
+            .filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(str::to_owned))
+            .collect();
+        for id in due_ids {
+            // Claim per automation; selection isn't admission because a manual
+            // run, pause or delete may race the tick.
+            let Some(run_guard) = automation_claim(&id) else {
+                continue;
+            };
+            let entry = lock_automations()
+                .iter()
+                .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                .cloned();
+            let Some(entry) = entry else {
+                continue;
+            };
+            let now = crate::types::now_ms();
+            if entry.get("status").and_then(|v| v.as_str()) != Some("active") {
+                continue;
             }
-            continue;
+            let Some(due_at) = entry.get("nextDueAt").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            if due_at > now {
+                continue;
+            }
+            // Event automations are driven by MCP watches, never by the timer.
+            if entry.pointer("/trigger/type").and_then(|v| v.as_str()) == Some("event") {
+                continue;
+            }
+            let expires = entry.get("expires").and_then(|v| v.as_i64());
+            if expires.is_some_and(|e| now > e) && now - due_at >= 60_000 {
+                automation_store_update(&id, move |obj| {
+                    obj.insert("status".to_string(), json!("done"));
+                    obj.insert("lastOutcome".to_string(), json!("expired"));
+                    obj.remove("nextDueAt");
+                    obj.insert(
+                        "time".to_string(),
+                        json!({"created": entry.pointer("/time/created").cloned().unwrap_or_else(|| json!(now)), "updated": now}),
+                    );
+                });
+                changed_ids.push(id);
+                continue;
+            }
+            let directory = entry.get("directory").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            if !directory.is_empty() && !automations_enabled(&directory) {
+                let already_disabled = entry.get("lastOutcome").and_then(|v| v.as_str()) == Some("disabled");
+                if !already_disabled {
+                    automation_store_update(&id, move |obj| {
+                        obj.insert("lastOutcome".to_string(), json!("disabled"));
+                    });
+                    changed_ids.push(id);
+                }
+                continue;
+            }
+            claimed.push((run_guard, entry));
         }
-        execute_automation(s, &entry, false).await;
-        changed = true;
     }
-    if changed {
-        persist_all_automations(&s.engine.db);
+    if !changed_ids.is_empty() {
+        persist_automations_by_id(&s.engine.db, &changed_ids);
+    }
+    for (run_guard, entry) in claimed {
+        let state = s.clone();
+        tokio::spawn(async move {
+            let _run_guard = run_guard;
+            execute_automation(&state, &entry, false).await;
+            let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if !id.is_empty() {
+                persist_automation_by_id(&state.engine.db, id);
+            }
+        });
     }
 }
 
@@ -3967,6 +4001,100 @@ mod automation_trigger_tests {
         assert_eq!(
             automation_advance(&entry, 10_000, false, false),
             (Some("done".to_string()), None, false)
+        );
+    }
+
+    fn unique_automation_id(label: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("aut_test_{label}_{}_{nanos}", std::process::id())
+    }
+
+    #[test]
+    fn persist_changed_ids_refreshes_latest_and_never_resurrects_deleted() {
+        let db = crate::storage::Db::in_memory().expect("in-memory db");
+        let kept_id = unique_automation_id("kept");
+        let untouched_id = unique_automation_id("untouched");
+        let deleted_id = unique_automation_id("deleted");
+        let make = |id: &str, status: &str| {
+            json!({
+                "id": id,
+                "name": id,
+                "projectID": "global",
+                "directory": "/tmp",
+                "trigger": {"type": "every", "every": "1 hour"},
+                "tz": "UTC",
+                "action": {"type": "shell", "command": "true"},
+                "status": status,
+                "runCount": 0,
+                "time": {"created": 1, "updated": 1},
+            })
+        };
+        insert_automation_persisted(&db, make(&kept_id, "active"));
+        insert_automation_persisted(&db, make(&untouched_id, "active"));
+        insert_automation_persisted(&db, make(&deleted_id, "active"));
+
+        // Mutation in memory only; persistence picks up the current value.
+        automation_store_update(&kept_id, |obj| {
+            obj.insert("status".to_string(), json!("paused"));
+            obj.insert("runCount".to_string(), json!(7));
+        });
+        // Changed id list includes a deleted id and omits an untouched id: only
+        // the live kept entry is written, never the tombstoned one.
+        persist_automations_by_id(&db, &[kept_id.clone(), deleted_id.clone()]);
+        let stored = db.get_automation(&kept_id).unwrap().expect("kept row");
+        assert_eq!(stored["status"], "paused");
+        assert_eq!(stored["runCount"], 7);
+        assert!(db.get_automation(&untouched_id).unwrap().is_some());
+
+        delete_automation_persisted(&db, &deleted_id);
+        assert!(db.get_automation(&deleted_id).unwrap().is_none());
+        // A late tick persistence for an id deleted concurrently must not
+        // resurrect the durable row.
+        persist_automations_by_id(&db, &[deleted_id.clone()]);
+        assert!(db.get_automation(&deleted_id).unwrap().is_none());
+
+        delete_automation_persisted(&db, &kept_id);
+        delete_automation_persisted(&db, &untouched_id);
+        assert!(lock_automations().iter().all(|entry| {
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+            id != kept_id && id != untouched_id && id != deleted_id
+        }));
+    }
+
+    #[test]
+    fn persist_and_delete_race_converges_without_resurrection() {
+        let db = std::sync::Arc::new(crate::storage::Db::in_memory().expect("in-memory db"));
+        let id = unique_automation_id("race");
+        insert_automation_persisted(
+            &db,
+            json!({
+                "id": id,
+                "name": "race",
+                "status": "active",
+                "runCount": 0,
+            }),
+        );
+        let writer_db = std::sync::Arc::clone(&db);
+        let writer_id = id.clone();
+        let writer = std::thread::spawn(move || {
+            for run in 1..=300 {
+                automation_store_update(&writer_id, |obj| {
+                    obj.insert("runCount".to_string(), json!(run));
+                });
+                persist_automation_by_id(&writer_db, &writer_id);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        delete_automation_persisted(&db, &id);
+        writer.join().expect("writer thread");
+        assert!(db.get_automation(&id).unwrap().is_none(), "delete must win over later persist");
+        assert!(
+            lock_automations()
+                .iter()
+                .all(|entry| entry.get("id").and_then(Value::as_str) != Some(id.as_str()))
         );
     }
 }
@@ -4298,8 +4426,7 @@ async fn automation_create(State(s): State<crate::AppState>, body: axum::body::B
         }
     }
     let out = automation_info(&entry);
-    let _ = s.engine.db.put_automation(&entry);
-    lock_automations().push(entry);
+    insert_automation_persisted(&s.engine.db, entry);
     Json(json!({"data": out})).into_response()
 }
 
@@ -4494,8 +4621,7 @@ async fn automation_delete(State(s): State<crate::AppState>, Path(id): Path<Stri
     match automation_find_visible(&id) {
         Err(resp) => resp.into_response(),
         Ok(_) => {
-            lock_automations().retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
-            let _ = s.engine.db.delete_automation(&id);
+            delete_automation_persisted(&s.engine.db, &id);
             StatusCode::NO_CONTENT.into_response()
         }
     }
@@ -5104,7 +5230,8 @@ async fn mcp_list(State(s): State<crate::AppState>) -> Json<Value> {
             continue;
         }
         let connected = entry.get("_connected").and_then(|v| v.as_bool()).unwrap_or(false);
-        let disabled = entry.pointer("/config/disabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let disabled = entry.pointer("/config/disabled").and_then(|v| v.as_bool()).unwrap_or(false)
+            || entry.pointer("/config/enabled").and_then(|v| v.as_bool()) == Some(false);
         let status = if disabled && !connected {
             json!({"status": "disabled"})
         } else if connected {
@@ -5160,7 +5287,8 @@ async fn mcp_add(State(s): State<crate::AppState>, Path(server): Path<String>, b
         )
         .into_response();
     }
-    let disabled = config.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let disabled =
+        config.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false) || config.get("enabled").and_then(|v| v.as_bool()) == Some(false);
     let mut guard = lock_mcp_servers();
     let entry = json!({"name": server, "config": config.clone(), "_connected": !disabled});
     if let Some(existing) = guard

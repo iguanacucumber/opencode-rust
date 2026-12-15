@@ -1153,6 +1153,7 @@ if (typeof globalThis.__opencode_log === "function") {
 
 const __rpcRegistry = new Map();
 const __rpcEventSubscribers = new Map();
+const __pluginEventStreams = new Map();
 const __MAX_LOCAL_EVENT_QUEUE = 1024;
 let __currentPlugin = -1;
 let __locationDirectory = ".";
@@ -1346,6 +1347,7 @@ globalThis.__opencode_rpc_event_subscriber_count = (type) => {
   return subscribers ? subscribers.size : 0;
 };
 function __makeEventStream(type) {
+  const ownerPlugin = __currentPlugin;
   const queue = [];
   const waiters = [];
   let done = false;
@@ -1372,11 +1374,26 @@ function __makeEventStream(type) {
     done = true;
     remove();
     queue.length = 0;
+    if (ownerPlugin >= 0) {
+      const streams = __pluginEventStreams.get(ownerPlugin);
+      if (streams) {
+        streams.delete(finish);
+        if (!streams.size) __pluginEventStreams.delete(ownerPlugin);
+      }
+    }
     while (waiters.length) {
       const resolve = waiters.shift();
       resolve({ value: undefined, done: true });
     }
   };
+  if (ownerPlugin >= 0) {
+    let streams = __pluginEventStreams.get(ownerPlugin);
+    if (!streams) {
+      streams = new Set();
+      __pluginEventStreams.set(ownerPlugin, streams);
+    }
+    streams.add(finish);
+  }
   const iterator = {
     next() {
       if (done) return Promise.resolve({ value: undefined, done: true });
@@ -1452,6 +1469,15 @@ globalThis.__opencode_rollback_plugin = (index) => {
     if (kept.length) __rpcRegistry.set(id, kept);
     else __rpcRegistry.delete(id);
     __publishMeta(id);
+  }
+  const streams = __pluginEventStreams.get(wanted);
+  if (streams) {
+    __pluginEventStreams.delete(wanted);
+    for (const finish of Array.from(streams)) {
+      try {
+        finish();
+      } catch (_) {}
+    }
   }
 };
 globalThis.__opencode_make_ctx = (options, locationDirectory, version) => {
@@ -2606,6 +2632,54 @@ export default {
         off();
         return { calls, subscribed, afterThrow, afterSecond };
       },
+      onOffBeforeEvent: async () => {
+        const client = ctx.rpc.client(def);
+        let calls = 0;
+        const off = client.events.on("ping", () => { calls += 1; });
+        const before = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        off();
+        const after = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        await reg.events.emit("ping", { value: 1 });
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+        return { before, after, calls };
+      },
+      onOffDuringHandler: async () => {
+        const client = ctx.rpc.client(def);
+        let calls = 0;
+        let off;
+        off = client.events.on("ping", () => {
+          calls += 1;
+          off();
+        });
+        await reg.events.emit("ping", { value: 2 });
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+        const afterFirst = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        await reg.events.emit("ping", { value: 3 });
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+        const afterSecond = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        return { calls, afterFirst, afterSecond };
+      },
+      returnResolvesWaiters: async () => {
+        const client = ctx.rpc.client(def);
+        const iterator = client.events.subscribe("ping")[Symbol.asyncIterator]();
+        const first = iterator.next();
+        const second = iterator.next();
+        const before = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        await iterator.return();
+        const a = await first;
+        const b = await second;
+        const after = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        const post = await iterator.next();
+        return {
+          before,
+          after,
+          aDone: a.done,
+          bDone: b.done,
+          aEmpty: a.value === undefined,
+          bEmpty: b.value === undefined,
+          postDone: post.done,
+        };
+      },
     });
   },
 };
@@ -2717,6 +2791,38 @@ export default {
         assert_eq!(cleanup, json!({ "calls": 1, "subscribed": 1, "afterThrow": 0, "afterSecond": 0 }));
         assert_eq!(drain_events(&key).len(), 2);
 
+        let off_before = match dispatch(&key, "events-probe", "onOffBeforeEvent", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected onOffBeforeEvent outcome, got {other:?}"),
+        };
+        assert_eq!(off_before, json!({ "before": 1, "after": 0, "calls": 0 }));
+        assert_eq!(drain_events(&key).len(), 1);
+
+        let off_during = match dispatch(&key, "events-probe", "onOffDuringHandler", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected onOffDuringHandler outcome, got {other:?}"),
+        };
+        assert_eq!(off_during, json!({ "calls": 1, "afterFirst": 0, "afterSecond": 0 }));
+        assert_eq!(drain_events(&key).len(), 2);
+
+        let waiters = match dispatch(&key, "events-probe", "returnResolvesWaiters", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected returnResolvesWaiters outcome, got {other:?}"),
+        };
+        assert_eq!(
+            waiters,
+            json!({
+                "before": 1,
+                "after": 0,
+                "aDone": true,
+                "bDone": true,
+                "aEmpty": true,
+                "bEmpty": true,
+                "postDone": true,
+            })
+        );
+        assert!(drain_events(&key).is_empty());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2761,6 +2867,88 @@ export default {
         assert_eq!(drained[0].data, json!({ "value": 7 }));
         assert!(drain_events(&noncanonical).is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_setup_rolls_back_event_listeners_and_streams() {
+        let root = temp_root("rollback-events");
+        let leaky = write_plugin(
+            &root,
+            "leaky/index.js",
+            r#"
+export default {
+  id: "leaky-plugin",
+  setup: async (ctx) => {
+    globalThis.__leak_calls = 0;
+    const def = {
+      id: "events-rpc",
+      methods: {},
+      events: {
+        ping: {
+          schema: {
+            type: "object",
+            properties: { value: { type: "number" } },
+            required: ["value"],
+          },
+        },
+      },
+    };
+    const client = ctx.rpc.client(def);
+    client.events.on("ping", () => { globalThis.__leak_calls += 1; });
+    const waiter = client.events.subscribe("ping")[Symbol.asyncIterator]().next();
+    globalThis.__leak_waiter = waiter;
+    throw new Error("setup fails after subscribing");
+  },
+};
+"#,
+        );
+        let probe = write_plugin(
+            &root,
+            "probe/index.js",
+            r#"
+const def = {
+  id: "events-rpc",
+  methods: { noop: { input: { type: "string" }, output: { type: "string" } } },
+  events: {
+    ping: {
+      schema: {
+        type: "object",
+        properties: { value: { type: "number" } },
+        required: ["value"],
+      },
+    },
+  },
+};
+export default {
+  id: "probe-plugin",
+  setup: async (ctx) => {
+    const reg = await ctx.rpc.register(def, { noop: async (value) => value });
+    await ctx.rpc.register("probe-check", {
+      check: async () => {
+        const subs = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        await reg.events.emit("ping", { value: 1 });
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+        const waiter = await globalThis.__leak_waiter;
+        return { subs, calls: globalThis.__leak_calls, waiterDone: waiter.done };
+      },
+    });
+  },
+};
+"#,
+        );
+        let key = unique_key("rollback-events");
+        ensure_loaded_with_targets(&key, vec![leaky, probe]);
+        let outcome = dispatch(&key, "probe-check", "check", &body(JsonValue::Null));
+        assert_eq!(
+            outcome,
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(json!({
+                "subs": 0,
+                "calls": 0,
+                "waiterDone": true,
+            }))))
+        );
+        assert_eq!(drain_events(&key).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
