@@ -11,6 +11,7 @@ mod machine_driver;
 mod machine_iroh;
 mod machine_noise;
 mod machine_wire;
+mod machine_worker;
 mod machine_workspace;
 mod mcp_runtime;
 mod oauth_callback;
@@ -75,6 +76,9 @@ pub struct AppState {
     /// Present only when `OPENCODE_RUST_PROFILE=workerd`.
     pub workerd: Option<Arc<workerd::WorkerdProfile>>,
     pub jobs: Arc<job::JobStore>,
+    /// Unified machine store singleton shared with link handling,
+    /// peer orchestration, tools and workspace/file routes.
+    pub machine_store: &'static machine::MachineStore,
 }
 
 fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
@@ -3027,6 +3031,10 @@ async fn main() -> anyhow::Result<()> {
         let code = cli_client::run(&cli_args).await;
         std::process::exit(code);
     }
+    if cli_args.get(1).map(String::as_str) == Some("worker") {
+        let code = machine_worker::run_worker_cli(&cli_args[2..]).await;
+        std::process::exit(code);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -3208,6 +3216,7 @@ async fn main() -> anyhow::Result<()> {
         service_status: service_status::SharedServiceStatus::new(),
         workerd: workerd_profile,
         jobs: Arc::new(job::JobStore::new()),
+        machine_store: machine::global(),
     };
 
     // Background catalog refresh loop: listener binds immediately with the
@@ -3642,6 +3651,7 @@ mod tests {
                 service_status: crate::service_status::SharedServiceStatus::new(),
                 workerd: None,
                 jobs: Arc::new(crate::job::JobStore::new()),
+                machine_store: crate::machine::global(),
             },
             root,
         )

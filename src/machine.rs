@@ -1,49 +1,61 @@
-//! In-memory machine store for the experimental machine ops (r6 notes §4).
+//! Unified in-memory machine store (experimental machine ops).
 //!
-//! Holds registered machines and multi-use file tickets. Process-local
-//! only: a restart loses both maps. There is no link transport behind
-//! this store, but invite `join` strings are self-contained payloads
-//! (`"ocjoin_" + base64url(JSON{name, reach, expires})`) redeemable via
-//! [`MachineStore::redeem_invite`] on any store instance, and file
-//! tickets are bearer ids bound to the exact `(machine, path)` pair
-//! they were minted for.
+//! Single source of truth for machine records + multi-use file tickets.
+//! Process-local only: a restart loses both maps. HTTP machine routes,
+//! the machine-link accept/refusal/drop binding, the peer driver's
+//! `paired()`/`changed()` checks, the `machine_*` tools and the
+//! workspace/file routes all read and mutate the same singleton
+//! ([`global`]), and route-shaped helpers appear in `routes_misc` only
+//! as thin wrappers over this store.
+//!
+//! Invite join strings use the upstream `join.ts` wire shape:
+//! `"ocjoin_" + base64url(JSON{v: 1, home, secret, expires, reach})`
+//! where `home` and `secret` are 32-byte base64url keys. `secret` is
+//! retained on the record (spent on pairing) so link handshakes can
+//! admit a fresh worker by secret and paired keys reconnect. A file
+//! ticket is a bearer id bound to the exact `(machine, path)` pair it
+//! was minted for.
 //!
 //! Wire shapes emitted here:
-//! - [`MachineStore::add`] returns the spec `Machine.Invite`:
-//!   `{name, join, expires, reach}` (`expires` in ms, TTL
-//!   [`INVITE_TTL_MS`]; `join` ≤ [`JOIN_MAX_LEN`] chars).
+//! - [`MachineStore::add`] / [`MachineStore::invite_at`] return the spec
+//!   `Machine.Invite`: `{name, join, expires, reach}` (`expires` in ms,
+//!   TTL [`INVITE_TTL_MS`]; `join` ≤ [`JOIN_MAX_LEN`] chars).
 //! - [`MachineStore::list`] / [`MachineStore::get`] return spec
-//!   `Machine.Info` minimal: `{id, status}` with an `online` status of
-//!   host `os`/`arch`/`version` and no `connection` (r6 §4.2).
+//!   `Machine.Info`: `{id, status}` with the route statuses (`unpaired`,
+//!   `offline`, `online` from the hello overlay, `incompatible` from a
+//!   refusal).
 //! - [`MachineStore::mint_ticket`] returns `{ticket, expires_in}` with
 //!   `expires_in` = [`TICKET_EXPIRES_IN`] (seconds), for the route layer
 //!   to embed in the spec `Machine.FileTicket` URL.
 //!
-//! [`MachineStore::add`] error kinds (the `String` in `Err`):
+//! [`MachineStore::add`] / [`invite_at`] error kinds (the `String` in
+//! `Err`):
 //! - [`ERR_INVALID_NAME`] (`"invalid_name"`): name fails
 //!   `^[a-z][a-z0-9-]{1,62}$` or is `"local"`.
-//! - [`ERR_INVALID_REACH`] (`"invalid_reach"`): an item is not exactly
-//!   `{type: "url", url: string}`.
+//! - [`ERR_INVALID_REACH`] (`"invalid_reach"`): reach items fail the
+//!   upstream `InviteReach` shape (`{type:"url",url}` or
+//!   `{type:"iroh",relays?}`).
 //! - [`ERR_JOIN_TOO_LONG`] (`"join_too_long"`): minted `join` exceeds
-//!   [`JOIN_MAX_LEN`] (unreachable at the current join size; kept as the
-//!   §4.3 guard).
+//!   [`JOIN_MAX_LEN`].
+//! - [`ERR_ALREADY_PAIRED`] (`"already_paired"`): the machine already
+//!   has a proven worker key and `replace` was not requested.
 //!
 //! [`MachineStore::redeem_invite`] error kinds:
 //! - [`ERR_MALFORMED_JOIN`] (`"malformed_join"`): missing `ocjoin_`
-//!   prefix, bad/non-canonical base64url, non-JSON or non-object
-//!   payload, or a payload `{name, reach, expires}` failing shape
-//!   validation (name/reach rules as in `add`, `expires` an integer).
+//!   prefix, bad/non-canonical base64url, invalid join payload shape, or
+//!   no pending invite in this store matches the secret.
 //! - [`ERR_EXPIRED_JOIN`] (`"expired_join"`): well-formed payload whose
 //!   `expires` is at or before now (validity is `now < expires`).
 //!
-//! A failed `add` or redeem leaves the store unchanged. Re-adding a
-//! name upserts `reach` and the invite expiry (never a conflict) and
-//! preserves the original `added_ms`. Removing a machine does not
-//! revoke its tickets; reads re-check machine existence separately
-//! (r6 §4.4).
+//! A failed `add` or redeem leaves the store unchanged. Re-adding an
+//! unpaired name upserts `reach` and the invite expiry and preserves the
+//! original `added_ms`; re-adding a paired name needs `replace` and
+//! preserves the pairing until the new join is completed. Removing a
+//! machine does not revoke its tickets; reads re-check machine existence
+//! separately (r6 §4.4).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 
@@ -67,6 +79,10 @@ pub const JOIN_MAX_LEN: usize = 4096;
 /// [`MachineStore::add`] error kind: invalid machine name.
 #[allow(dead_code)]
 pub const ERR_INVALID_NAME: &str = "invalid_name";
+
+/// [`MachineStore::invite_at`] error kind: already paired without `replace`.
+#[allow(dead_code)]
+pub const ERR_ALREADY_PAIRED: &str = "already_paired";
 
 /// [`MachineStore::add`] error kind: malformed `reach`.
 #[allow(dead_code)]
@@ -100,15 +116,12 @@ fn is_valid_name(name: &str) -> bool {
     bytes.next().is_some_and(|b| b.is_ascii_lowercase()) && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Every item exactly `{type: "url", url: string}` (spec `Machine.Reach`).
+/// Every item matches upstream `InviteReach` (`Machine.Reach` URL or
+/// `{type:"iroh", relays?: string[]}`), reusing the carrier-leg
+/// validator so invite payloads share one reach shape.
 #[allow(dead_code)]
 fn is_valid_reach(reach: &[Value]) -> bool {
-    reach.iter().all(|item| {
-        let Some(map) = item.as_object() else {
-            return false;
-        };
-        map.len() == 2 && map.get("type").and_then(Value::as_str) == Some("url") && map.get("url").is_some_and(Value::is_string)
-    })
+    crate::machine_carrier::validate_invite_reach(reach).is_ok()
 }
 
 #[allow(dead_code)]
@@ -116,7 +129,7 @@ const BASE64URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn
 
 /// Manual base64url encoding (no padding), for the invite payload.
 #[allow(dead_code)]
-fn base64url_encode(data: &[u8]) -> String {
+pub(crate) fn base64url_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let n = u32::from_be_bytes([0, chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)]);
@@ -137,7 +150,7 @@ fn base64url_encode(data: &[u8]) -> String {
 /// (`len % 4 == 1`), or a non-canonical encoding (non-zero trailing
 /// bits) is rejected.
 #[allow(dead_code)]
-fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     let trimmed = input.trim_end_matches('=');
     if trimmed.is_empty() || trimmed.len() % 4 == 1 {
         return None;
@@ -172,19 +185,81 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     (base64url_encode(&out) == trimmed).then_some(out)
 }
 
-/// One registered machine.
+/// One registered machine, shared by HTTP routes, link binding,
+/// peer driver accessors and tools.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
-pub struct MachineEntry {
+pub struct MachineRecord {
     /// Machine name (also the map key).
     pub name: String,
-    /// Caller-supplied `reach` entries, verbatim.
+    /// Caller-supplied reach entries plus any appended iroh entry.
     pub reach: Vec<Value>,
+    /// Pending invite secret (base64url 32 bytes; empty when spent/none).
+    pub invite_secret: String,
     /// Pending-invite expiry in Unix ms (`added_ms + INVITE_TTL_MS`,
-    /// refreshed on re-add).
+    /// refreshed on invite/re-add).
     pub invite_expires_ms: i64,
+    /// Whether the pending invite allows replacing an existing pairing.
+    pub invite_replace: bool,
     /// First registration instant in Unix ms (preserved on re-add).
     pub added_ms: i64,
+    /// Proven worker Ed25519 key (base64url) persisted once a handshake
+    /// joins this machine: `Some` = paired.
+    pub worker_key: Option<String>,
+    /// Socket id currently serving this machine's link, claimed at
+    /// hello-accept.
+    pub live_socket: Option<u64>,
+    /// Prebuilt `online` status overlay from the live hello; cleared on drop.
+    pub online_status: Option<Value>,
+    /// Last hello refusal reason, cleared on the next accepted hello.
+    pub refusal: Option<Value>,
+}
+
+/// Backwards-compatible alias for the older store surface.
+#[allow(dead_code)]
+pub type MachineEntry = MachineRecord;
+
+impl MachineRecord {
+    /// The proven worker key (base64url), if paired.
+    #[must_use]
+    pub fn worker_key(&self) -> Option<&str> {
+        self.worker_key.as_deref()
+    }
+
+    /// Spec `Machine.Info` status for this record (without live route refresh).
+    #[must_use]
+    pub fn status_wire(&self) -> Value {
+        if let Some(online) = &self.online_status {
+            online.clone()
+        } else if let Some(reason) = &self.refusal {
+            json!({"type": "incompatible", "reason": reason})
+        } else if self.worker_key.is_some() {
+            json!({"type": "offline"})
+        } else {
+            json!({"type": "unpaired"})
+        }
+    }
+
+    /// Spec `Machine.Info` `{id, status}` for this record.
+    #[must_use]
+    pub fn info_wire(&self) -> Value {
+        json!({"id": self.name, "status": self.status_wire()})
+    }
+
+    fn fresh(name: &str, reach: Vec<Value>, now_ms: i64) -> Self {
+        Self {
+            name: name.to_owned(),
+            reach,
+            invite_secret: String::new(),
+            invite_expires_ms: 0,
+            invite_replace: false,
+            added_ms: now_ms,
+            worker_key: None,
+            live_socket: None,
+            online_status: None,
+            refusal: None,
+        }
+    }
 }
 
 /// Store state: machines by name, tickets by ticket id.
@@ -192,7 +267,7 @@ pub struct MachineEntry {
 #[allow(dead_code)]
 pub struct Inner {
     /// Registered machines, keyed by name (iteration is name-sorted).
-    pub machines: BTreeMap<String, MachineEntry>,
+    pub machines: BTreeMap<String, MachineRecord>,
     /// Ticket id → `(machine, exact path, expiry_ms)`. Multi-use until
     /// expiry; verification never consumes.
     pub tickets: HashMap<String, (String, String, i64)>,
@@ -202,6 +277,15 @@ pub struct Inner {
 #[allow(dead_code)]
 pub struct MachineStore {
     pub inner: Mutex<Inner>,
+}
+
+static GLOBAL: LazyLock<MachineStore> = LazyLock::new(MachineStore::new);
+
+/// Process-wide singleton shared by every machine surface (same pattern
+/// as `machine_workspace::global`). `AppState` also exposes it.
+#[must_use]
+pub fn global() -> &'static MachineStore {
+    &GLOBAL
 }
 
 impl Default for MachineStore {
@@ -220,11 +304,12 @@ impl MachineStore {
         }
     }
 
-    /// Register (or re-register) `name` with `reach` and mint an invite.
+    /// Register (or re-invite) `name` with `reach` and mint an invite.
     ///
     /// Returns the `Machine.Invite` wire value. Errors are the documented
     /// kinds ([`ERR_INVALID_NAME`], [`ERR_INVALID_REACH`],
-    /// [`ERR_JOIN_TOO_LONG`]); on error the store is unchanged.
+    /// [`ERR_JOIN_TOO_LONG`], [`ERR_ALREADY_PAIRED`]); on error the store
+    /// is unchanged.
     pub fn add(&self, name: &str, reach: &[Value]) -> Result<Value, String> {
         self.add_at(name, reach, crate::types::now_ms())
     }
@@ -232,6 +317,14 @@ impl MachineStore {
     /// Like [`MachineStore::add`], but stamped at the injected `now_ms`
     /// (deterministic tests / clock injection).
     pub fn add_at(&self, name: &str, reach: &[Value], now_ms: i64) -> Result<Value, String> {
+        self.invite_at(name, reach, false, now_ms)
+    }
+
+    /// Mint a fresh invite for `name` (`Machines.invite`): validates the
+    /// name and reach, rejects an already-paired machine unless
+    /// `replace`, generates a random 32-byte secret, and stores the
+    /// invite expiry on the unified record.
+    pub fn invite_at(&self, name: &str, reach: &[Value], replace: bool, now_ms: i64) -> Result<Value, String> {
         if !is_valid_name(name) {
             return Err(ERR_INVALID_NAME.to_owned());
         }
@@ -239,29 +332,29 @@ impl MachineStore {
             return Err(ERR_INVALID_REACH.to_owned());
         }
         let expires = now_ms.saturating_add(INVITE_TTL_MS);
+        let secret = base64url_encode(&random_seed_32());
+        let home = home_b64url();
         let reach = reach.to_vec();
-        let payload = json!({"name": name, "reach": &reach, "expires": expires});
+        let payload = json!({"v": 1, "home": home, "secret": secret, "expires": expires, "reach": &reach});
         let join = format!("ocjoin_{}", base64url_encode(payload.to_string().as_bytes()));
         if join.len() > JOIN_MAX_LEN {
             return Err(ERR_JOIN_TOO_LONG.to_owned());
         }
         let mut inner = lock(&self.inner);
-        match inner.machines.get_mut(name) {
-            Some(entry) => {
-                entry.reach.clone_from(&reach);
-                entry.invite_expires_ms = expires;
+        if let Some(entry) = inner.machines.get_mut(name) {
+            if entry.worker_key.is_some() && !replace {
+                return Err(ERR_ALREADY_PAIRED.to_owned());
             }
-            None => {
-                inner.machines.insert(
-                    name.to_owned(),
-                    MachineEntry {
-                        name: name.to_owned(),
-                        reach: reach.clone(),
-                        invite_expires_ms: expires,
-                        added_ms: now_ms,
-                    },
-                );
-            }
+            entry.reach.clone_from(&reach);
+            entry.invite_secret = secret;
+            entry.invite_expires_ms = expires;
+            entry.invite_replace = replace;
+        } else {
+            let mut record = MachineRecord::fresh(name, reach.clone(), now_ms);
+            record.invite_secret = secret;
+            record.invite_expires_ms = expires;
+            record.invite_replace = replace;
+            inner.machines.insert(name.to_owned(), record);
         }
         Ok(json!({
             "name": name,
@@ -271,17 +364,10 @@ impl MachineStore {
         }))
     }
 
-    /// Redeem a `join` string minted by [`MachineStore::add`]: decode
-    /// its `{name, reach, expires}` payload, validate it (expiry
-    /// against the wall clock), and persist the machine in this store.
-    ///
-    /// Returns the spec `Machine.Info` value for the redeemed machine
-    /// (same wire as [`MachineStore::get`] / [`MachineStore::list`]).
-    /// Errors are [`ERR_MALFORMED_JOIN`] / [`ERR_EXPIRED_JOIN`]; on
-    /// error the store is unchanged. Redeeming is multi-use until
-    /// expiry (never consumed), and upserts like `add` when the name
-    /// is already registered (preserving the original `added_ms`,
-    /// taking `reach`/invite expiry from the payload).
+    /// Redeem a canonical `join` string against this store's pending
+    /// invites: decode `{v:1,home,secret,expires,reach}`, validate the
+    /// 32-byte keys and reach, check expiry against the wall clock and
+    /// return the matching machine's spec `Machine.Info` value.
     pub fn redeem_invite(&self, join: &str) -> Result<Value, String> {
         self.redeem_invite_at(join, crate::types::now_ms())
     }
@@ -305,61 +391,96 @@ impl MachineStore {
         let Some(obj) = payload.as_object() else {
             return Err(malformed());
         };
-        if obj.len() != 3 {
+        if obj.len() != 5 {
             return Err(malformed());
         }
-        let (Some(name), Some(reach), Some(expires)) = (
-            obj.get("name").and_then(Value::as_str),
-            obj.get("reach").and_then(Value::as_array),
+        let (Some(v), Some(home), Some(secret), Some(expires), Some(reach)) = (
+            obj.get("v").and_then(Value::as_i64),
+            obj.get("home").and_then(Value::as_str),
+            obj.get("secret").and_then(Value::as_str),
             obj.get("expires").and_then(Value::as_i64),
+            obj.get("reach").and_then(Value::as_array),
         ) else {
             return Err(malformed());
         };
-        if !is_valid_name(name) || !is_valid_reach(reach) {
+        if v != 1
+            || base64url_decode(home).as_ref().is_none_or(|key| key.len() != 32)
+            || base64url_decode(secret).as_ref().is_none_or(|key| key.len() != 32)
+            || !is_valid_reach(reach)
+        {
             return Err(malformed());
         }
         if expires <= now_ms {
             return Err(ERR_EXPIRED_JOIN.to_owned());
         }
-        let name = name.to_owned();
-        let reach = reach.clone();
-        let mut inner = lock(&self.inner);
-        let entry = match inner.machines.get_mut(&name) {
-            Some(existing) => {
-                existing.reach.clone_from(&reach);
-                existing.invite_expires_ms = expires;
-                existing.clone()
-            }
-            None => {
-                let entry = MachineEntry {
-                    name: name.clone(),
-                    reach: reach.clone(),
-                    invite_expires_ms: expires,
-                    added_ms: now_ms,
-                };
-                inner.machines.insert(name, entry.clone());
-                entry
-            }
+        let inner = lock(&self.inner);
+        let Some(entry) = inner.machines.values().find(|entry| entry.invite_secret == secret) else {
+            return Err(malformed());
         };
-        Ok(info_wire(&entry))
+        Ok(entry.info_wire())
     }
 
     /// All machines as spec `Machine.Info` values, sorted by id.
     #[must_use]
     pub fn list(&self) -> Vec<Value> {
-        lock(&self.inner).machines.values().map(info_wire).collect()
+        lock(&self.inner).machines.values().map(MachineRecord::info_wire).collect()
     }
 
     /// One machine as a `Machine.Info` value, or `None` if unknown.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Value> {
-        lock(&self.inner).machines.get(name).map(info_wire)
+        lock(&self.inner).machines.get(name).map(MachineRecord::info_wire)
     }
 
-    /// One stored entry (including `reach`/invite fields), or `None`.
+    /// One stored record (including route/link fields), or `None`.
     #[must_use]
-    pub fn get_entry(&self, name: &str) -> Option<MachineEntry> {
+    pub fn get_entry(&self, name: &str) -> Option<MachineRecord> {
         lock(&self.inner).machines.get(name).cloned()
+    }
+
+    /// Alias for [`Self::get_entry`] used by the route layer.
+    #[must_use]
+    pub fn get_record(&self, name: &str) -> Option<MachineRecord> {
+        self.get_entry(name)
+    }
+
+    /// All records sorted by name (cloned snapshot).
+    #[must_use]
+    pub fn snapshot_records(&self) -> Vec<MachineRecord> {
+        lock(&self.inner).machines.values().cloned().collect()
+    }
+
+    /// Whether `name` is registered.
+    #[must_use]
+    pub fn registered(&self, name: &str) -> bool {
+        lock(&self.inner).machines.contains_key(name)
+    }
+
+    /// The proven worker key for `machine`: outer `None` = no record,
+    /// `Some(None)` = known but never paired, `Some(Some(key))` = paired.
+    #[must_use]
+    pub fn worker_key(&self, name: &str) -> Option<Option<String>> {
+        lock(&self.inner)
+            .machines
+            .get(name)
+            .map(|rec| rec.worker_key().map(ToOwned::to_owned))
+    }
+
+    /// Mutate one existing record under the store lock; `None` when
+    /// `name` is unknown. Closure must not call back into the store.
+    pub fn with_record_mut<T>(&self, name: &str, f: impl FnOnce(&mut MachineRecord) -> T) -> Option<T> {
+        let mut inner = lock(&self.inner);
+        inner.machines.get_mut(name).map(f)
+    }
+
+    /// Insert an empty record for `name`, replacing any previous one
+    /// (test-only seed used by link/route unit tests).
+    #[cfg(test)]
+    pub fn seed_record(&self, name: &str) {
+        let mut inner = lock(&self.inner);
+        inner
+            .machines
+            .insert(name.to_owned(), MachineRecord::fresh(name, Vec::new(), crate::types::now_ms()));
     }
 
     /// Delete `name`; `true` if it was registered. Tickets minted for
@@ -584,18 +705,11 @@ pub fn home_b64url() -> String {
     home_b64url_for_seed(home_seed())
 }
 
-/// Spec `Machine.Info` for one entry: host facts only, no `connection`.
+/// Spec `Machine.Info` for one entry (kept as a helper for tests/callers
+/// that used the pre-unification surface).
 #[allow(dead_code)]
 fn info_wire(entry: &MachineEntry) -> Value {
-    json!({
-        "id": entry.name,
-        "status": {
-            "type": "online",
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "version": env!("CARGO_PKG_VERSION"),
-        },
-    })
+    entry.info_wire()
 }
 
 #[cfg(test)]
@@ -629,6 +743,17 @@ mod tests {
         assert_eq!(entry.reach, url_reach());
         assert_eq!(entry.invite_expires_ms, T0 + INVITE_TTL_MS);
         assert_eq!(entry.added_ms, T0);
+        assert!(!entry.invite_secret.is_empty());
+        // One canonical join shape: `{v:1, home, secret, expires, reach}`.
+        let join = invite["join"].as_str().unwrap();
+        let payload: Value = serde_json::from_slice(&base64url_decode(join.strip_prefix("ocjoin_").unwrap()).unwrap()).unwrap();
+        assert_eq!(keys(&payload), BTreeSet::from(["expires", "home", "reach", "secret", "v"]));
+        assert_eq!(payload["v"], json!(1));
+        assert_eq!(payload["home"], json!(home_b64url()));
+        assert_eq!(payload["secret"], json!(entry.invite_secret));
+        assert_eq!(payload["expires"], json!(T0 + INVITE_TTL_MS));
+        assert_eq!(payload["reach"], json!(url_reach()));
+        assert_eq!(base64url_decode(payload["secret"].as_str().unwrap()).unwrap().len(), 32);
     }
 
     #[test]
@@ -662,13 +787,12 @@ mod tests {
     fn add_rejects_invalid_reach_and_leaves_store_unchanged() {
         let store = MachineStore::new();
         let bad: Vec<Vec<Value>> = vec![
-            vec![json!({"type": "iroh"})],
             vec![json!({"type": "url"})],
             vec![json!({"url": "ws://x"})],
             vec![json!({"type": "url", "url": 7})],
             vec![json!({"type": "url", "url": "ws://x", "extra": true})],
             vec![Value::String("ws://x".into())],
-            vec![json!({"type": "url", "url": "ws://x"}), json!({"type": "iroh", "relays": []})],
+            vec![json!({"type": "iroh", "relays": [42]})],
         ];
         for reach in &bad {
             assert_eq!(
@@ -678,6 +802,25 @@ mod tests {
             );
         }
         assert!(store.list().is_empty());
+        // Canonical InviteReach accepts URL and iroh entries together.
+        let ok = [json!({"type": "url", "url": "ws://x"}), json!({"type": "iroh"})];
+        assert!(store.add_at("alpha", &ok, T0).is_ok());
+    }
+
+    #[test]
+    fn paired_add_requires_replace_and_preserves_pairing_until_rejoin() {
+        let store = MachineStore::new();
+        store.add_at("alpha", &url_reach(), T0).unwrap();
+        let mut key = [0u8; 32];
+        key[0] = 7;
+        let key_b64 = base64url_encode(&key);
+        store
+            .with_record_mut("alpha", |rec| rec.worker_key = Some(key_b64.clone()))
+            .unwrap();
+        assert_eq!(store.add_at("alpha", &url_reach(), T0 + 1), Err(ERR_ALREADY_PAIRED.to_owned()));
+        let replaced = store.invite_at("alpha", &url_reach(), true, T0 + 2).unwrap();
+        assert_eq!(replaced["name"], "alpha");
+        assert_eq!(store.worker_key("alpha"), Some(Some(key_b64)), "pairing kept until re-join");
     }
 
     #[test]
@@ -709,12 +852,19 @@ mod tests {
         assert_eq!(list[1]["id"], "zeta");
         for info in &list {
             assert_eq!(keys(info), BTreeSet::from(["id", "status"]));
-            assert_eq!(keys(&info["status"]), BTreeSet::from(["arch", "os", "type", "version"]));
-            assert_eq!(info["status"]["type"], "online");
-            assert_eq!(info["status"]["os"], json!(std::env::consts::OS));
-            assert_eq!(info["status"]["arch"], json!(std::env::consts::ARCH));
-            assert_eq!(info["status"]["version"], json!(env!("CARGO_PKG_VERSION")));
+            assert_eq!(keys(&info["status"]), BTreeSet::from(["type"]));
+            assert_eq!(info["status"]["type"], "unpaired");
         }
+        // Link state + pairing feed the same record's status.
+        store.with_record_mut("alpha", |rec| {
+            rec.online_status = Some(json!({"type": "online", "os": "linux", "arch": "x64"}));
+        });
+        assert_eq!(store.get("alpha").unwrap()["status"]["type"], "online");
+        store.with_record_mut("alpha", |rec| {
+            rec.online_status = None;
+            rec.worker_key = Some("key".to_owned());
+        });
+        assert_eq!(store.get("alpha").unwrap()["status"]["type"], "offline");
     }
 
     #[test]
@@ -808,36 +958,37 @@ mod tests {
         let invite = source.add_at("alpha", &url_reach(), T0).unwrap();
         let join = invite["join"].as_str().unwrap().to_owned();
 
-        // The join payload is exactly `{name, reach, expires}`.
+        // The join payload is exactly the upstream canonical wire.
         let payload: Value = serde_json::from_slice(&base64url_decode(join.strip_prefix("ocjoin_").unwrap()).unwrap()).unwrap();
-        assert_eq!(
-            payload,
-            json!({"name": "alpha", "reach": url_reach(), "expires": T0 + INVITE_TTL_MS})
-        );
+        assert_eq!(keys(&payload), BTreeSet::from(["expires", "home", "reach", "secret", "v"]));
+        assert_eq!(payload["v"], 1);
+        assert_eq!(payload["reach"], json!(url_reach()));
+        assert_eq!(payload["expires"], T0 + INVITE_TTL_MS);
 
-        // Redeeming into a fresh store persists the machine there.
-        let target = MachineStore::new();
-        let info = target.redeem_invite_at(&join, T0 + 1).unwrap();
+        // Redeeming matches this store's pending invite secret and
+        // returns the same Machine.Info wire as list/get.
+        let info = source.redeem_invite_at(&join, T0 + 1).unwrap();
         assert_eq!(keys(&info), BTreeSet::from(["id", "status"]));
         assert_eq!(info["id"], "alpha");
-        assert_eq!(target.list(), vec![info]);
-        let entry = target.get_entry("alpha").unwrap();
+        assert_eq!(source.list(), vec![info.clone()]);
+        assert_eq!(source.get("alpha").unwrap(), info);
+        let entry = source.get_entry("alpha").unwrap();
         assert_eq!(entry.reach, url_reach());
         assert_eq!(entry.invite_expires_ms, T0 + INVITE_TTL_MS);
-        assert_eq!(entry.added_ms, T0 + 1);
+        assert_eq!(entry.added_ms, T0);
 
-        // Wall-clock wrapper redeems a just-minted join on another store.
+        // A different store has no matching pending invite.
+        assert_eq!(
+            MachineStore::new().redeem_invite_at(&join, T0 + 1),
+            Err(ERR_MALFORMED_JOIN.to_owned())
+        );
+
+        // Wall-clock wrapper redeems a just-minted join on its store.
         let other = MachineStore::new();
         let minted = other.add("beta", &url_reach()).unwrap();
-        let third = MachineStore::new();
-        let info = third.redeem_invite(minted["join"].as_str().unwrap()).unwrap();
+        let info = other.redeem_invite(minted["join"].as_str().unwrap()).unwrap();
         assert_eq!(info["id"], "beta");
-        assert!(third.list().iter().any(|m| m["id"] == "beta"));
-
-        // Redeeming on the originating store upserts, preserving `added_ms`.
-        source.redeem_invite_at(&join, T0 + 2).unwrap();
-        assert_eq!(source.get_entry("alpha").unwrap().added_ms, T0);
-        assert_eq!(source.list().len(), 1);
+        assert!(other.list().iter().any(|m| m["id"] == "beta"));
     }
 
     #[test]
@@ -848,12 +999,13 @@ mod tests {
         let expires = T0 + INVITE_TTL_MS;
 
         // One ms before expiry still redeems.
-        assert!(MachineStore::new().redeem_invite_at(&join, expires - 1).is_ok());
+        assert!(source.redeem_invite_at(&join, expires - 1).is_ok());
         for now in [expires, expires + 1] {
             let target = MachineStore::new();
             assert_eq!(target.redeem_invite_at(&join, now), Err(ERR_EXPIRED_JOIN.to_owned()), "now {now}");
             assert!(target.list().is_empty());
             assert_eq!(target.get_entry("alpha"), None);
+            assert_eq!(source.get_entry("alpha").unwrap().name, "alpha");
         }
     }
 
@@ -863,6 +1015,8 @@ mod tests {
         let invite = source.add_at("alpha", &url_reach(), T0).unwrap();
         let join = invite["join"].as_str().unwrap().to_owned();
         let payload = join.strip_prefix("ocjoin_").unwrap().to_owned();
+        let secret = base64url_encode(&[9u8; 32]);
+        let home = home_b64url();
 
         // Flip the first payload char: the first decoded byte is no
         // longer `{`, so the payload cannot parse as a JSON object.
@@ -872,11 +1026,21 @@ mod tests {
         let truncated = format!("ocjoin_{}", &payload[..payload.len() / 2]);
 
         let craft = |v: Value| format!("ocjoin_{}", base64url_encode(v.to_string().as_bytes()));
-        let bad_name = craft(json!({"name": "Bad Name", "reach": url_reach(), "expires": T0 + 1000}));
-        let bad_reach = craft(json!({"name": "alpha", "reach": [{"type": "iroh"}], "expires": T0 + 1000}));
-        let missing_expires = craft(json!({"name": "alpha", "reach": url_reach()}));
-        let extra_key = craft(json!({"name": "alpha", "reach": url_reach(), "expires": T0 + 1000, "extra": true}));
-        let string_expires = craft(json!({"name": "alpha", "reach": url_reach(), "expires": "soon"}));
+        let canonical = |v: i64, home: &str, secret: &str, expires: Value, reach: Value| json!({"v": v, "home": home, "secret": secret, "expires": expires, "reach": reach});
+        let bad_version = craft(canonical(2, &home, &secret, json!(T0 + 1000), json!(url_reach())));
+        let bad_home = craft(canonical(1, "short", &secret, json!(T0 + 1000), json!(url_reach())));
+        let bad_secret = craft(canonical(1, &home, "short", json!(T0 + 1000), json!(url_reach())));
+        let bad_reach = craft(canonical(1, &home, &secret, json!(T0 + 1000), json!([{"type": "url"}])));
+        let missing_expires = craft(json!({"v": 1, "home": home, "secret": secret, "reach": url_reach()}));
+        let extra_key = craft(json!({"v": 1, "home": home, "secret": secret, "expires": T0 + 1000, "reach": url_reach(), "extra": true}));
+        let string_expires = craft(canonical(1, &home, &secret, json!("soon"), json!(url_reach())));
+        let unknown_secret = craft(canonical(
+            1,
+            &home,
+            &base64url_encode(&[8u8; 32]),
+            json!(T0 + 1000),
+            json!(url_reach()),
+        ));
         let not_json = format!("ocjoin_{}", base64url_encode(b"hello"));
         let not_object = craft(json!(["alpha"]));
 
@@ -888,11 +1052,14 @@ mod tests {
             "ocjoin_!!!".to_owned(),
             flipped,
             truncated,
-            bad_name,
+            bad_version,
+            bad_home,
+            bad_secret,
             bad_reach,
             missing_expires,
             extra_key,
             string_expires,
+            unknown_secret,
             not_json,
             not_object,
         ];
@@ -905,6 +1072,8 @@ mod tests {
             );
             assert!(target.list().is_empty(), "store unchanged for {case:?}");
         }
+        // The real payload (without its prefix) is not a join either.
+        assert_eq!(source.redeem_invite_at(&payload, T0 + 1), Err(ERR_MALFORMED_JOIN.to_owned()));
     }
 
     #[test]
@@ -1083,24 +1252,22 @@ mod response_tests {
         let invite = source.add_at("alpha", &url_reach(), T0).unwrap();
         let join = invite["join"].as_str().unwrap().to_owned();
 
-        let target = MachineStore::new();
-        let (status, body) = redeem_response_at(&target, &join, T0 + 1);
+        let (status, body) = redeem_response_at(&source, &join, T0 + 1);
         assert_eq!(status, 200);
         assert_eq!(keys(&body), BTreeSet::from(["id", "status"]));
         assert_eq!(body["id"], "alpha");
-        assert_eq!(body["status"]["type"], "online");
-        assert_eq!(body, target.get("alpha").unwrap());
-        assert_eq!(target.list(), vec![body]);
+        assert_eq!(body["status"]["type"], "unpaired");
+        assert_eq!(body, source.get("alpha").unwrap());
+        assert_eq!(source.list(), vec![body]);
 
-        // Wall-clock wrapper redeems a just-minted join on another store.
+        // Wall-clock wrapper redeems a just-minted join on its store.
         let other = MachineStore::new();
         let (status, body) = invite_response(&other, "beta", &url_reach());
         assert_eq!(status, 200);
-        let third = MachineStore::new();
-        let (status, body) = redeem_response(&third, body["join"].as_str().unwrap());
+        let (status, body) = redeem_response(&other, body["join"].as_str().unwrap());
         assert_eq!(status, 200);
         assert_eq!(body["id"], "beta");
-        assert!(third.get("beta").is_some());
+        assert!(other.get("beta").is_some());
     }
 
     #[test]
@@ -1137,7 +1304,7 @@ mod response_tests {
         let join = invite["join"].as_str().unwrap().to_owned();
         let expires = T0 + INVITE_TTL_MS;
 
-        assert_eq!(redeem_response_at(&MachineStore::new(), &join, expires - 1).0, 200);
+        assert_eq!(redeem_response_at(&source, &join, expires - 1).0, 200);
         for now in [expires, expires + 1] {
             let target = MachineStore::new();
             let (status, body) = redeem_response_at(&target, &join, now);
@@ -1146,6 +1313,9 @@ mod response_tests {
             assert_invalid_request(&body, ERR_EXPIRED_JOIN, "join");
             assert!(target.list().is_empty(), "store unchanged at {now}");
             assert_eq!(target.get_entry("alpha"), None);
+            let (status, body) = redeem_response_at(&source, &join, now);
+            assert_eq!(status, 400, "source now {now}");
+            assert_invalid_request(&body, ERR_EXPIRED_JOIN, "join");
         }
     }
 
@@ -1161,10 +1331,14 @@ mod response_tests {
         assert_eq!(body["reach"], json!(url_reach()));
         assert!(store.get("alpha").is_some());
 
-        // Same inputs at the same instant mint the identical invite.
+        // Fresh stores mint fresh secrets (different join strings) with
+        // the same wire shape and expiry.
         let fresh = MachineStore::new();
-        assert_eq!(invite_response_at(&fresh, "alpha", &url_reach(), T0), (200, body.clone()));
-        assert_eq!(fresh.add_at("alpha", &url_reach(), T0).unwrap(), body);
+        let (status, fresh_body) = invite_response_at(&fresh, "alpha", &url_reach(), T0);
+        assert_eq!(status, 200);
+        assert_ne!(fresh_body["join"], body["join"]);
+        assert_eq!(fresh_body["expires"], body["expires"]);
+        assert_eq!(fresh_body["reach"], body["reach"]);
 
         // Wall-clock wrapper.
         let (status, body) = invite_response(&MachineStore::new(), "beta", &url_reach());
@@ -1189,7 +1363,7 @@ mod response_tests {
         }
 
         let store = MachineStore::new();
-        let (status, body) = invite_response_at(&store, "alpha", &[json!({"type": "iroh"})], T0);
+        let (status, body) = invite_response_at(&store, "alpha", &[json!({"type": "url"})], T0);
         assert_eq!(status, 400);
         assert_invalid_request(&body, ERR_INVALID_REACH, "reach");
         assert!(store.list().is_empty());
