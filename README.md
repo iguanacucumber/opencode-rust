@@ -25,7 +25,15 @@ Config env (defaults): `OPENCODE_RUST_PORT=4096` (env wins over `--port`), `OPEN
 <!-- BENCH:START -->
 ### CI release benchmark (auto-updated)
 
-_Awaiting first CI run — the `bench` workflow (`.github/workflows/bench.yml`) re-runs `scripts/bench-release.sh` on every push to `main` and commits the fresh numbers here. Runner hardware varies; treat as a trend signal, not comparable to the local measurements above._
+_Auto-updated by CI (`bench` job, `scripts/bench-release.sh`) on 2026-12-15 — commit `cbc74d8`, binary sha256 `215a987e34c7…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
+
+| Metric | CI release bench |
+|---|---:|
+| Cold startup → first `/api/info` (50 ms poll) | 75.2 ms |
+| Idle RSS (ready + 0.2 s, pre-refresh) | 33.3 MiB (34136 KiB) |
+| `/api/model` latency (n=100, sequential curl) | 0.506 ms avg (p95 0.645) |
+| `/api/info` latency (n=100, sequential curl) | 0.400 ms avg (p95 0.479) |
+| Binary size | 27.3 MiB (28,658,704 B) |
 <!-- BENCH:END -->
 
 <!-- OFFICIAL-TESTS:START -->
