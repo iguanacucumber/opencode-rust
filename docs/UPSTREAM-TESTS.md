@@ -58,7 +58,7 @@ transform seam for provider removal, Rust PATCH 404), and moves the
 worktree plugin engine into the Rust plugin host (`ctx.worktree`,
 `ctx.storage`, plugin strategy create/remove/list, delegate setup creates)
 with the Bun-side shim worktree proxy removed; Rust test suites
-**1794 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
+**1795 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
 NOT-RUN / 7 pending entries are unchanged; see
 `docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
 `docs/r48-artifact-transform.md`, `docs/r48-provider-pending.md`,
@@ -153,7 +153,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `remote-access.test.ts` | C | 3 pass / 0 fail — PASS (C-run r46 Rust-forwarded createRoutes) | `official_security.rs` (active pair-policy test) | PASS · 2 Rust-served HTTP + 1 upstream process leg |
 | `request-site.test.ts` | C | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_security.rs` (ignored-only) | FAIL · ignored-only port |
 | `request-tracing.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
-| `rpc-handler-errors.test.ts` | C | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
+| `rpc-handler-errors.test.ts` | C | 2 pass / 0 fail — PASS (C-run r48 Rust seam) | `official_events.rs` (`rpc_override_seam_*`) | PASS |
 | `schema-error.test.ts` | C | 1 pass / 0 fail — PASS (C-run r48 Rust seam) | `official_security.rs` (decode) + `official_events.rs` (encoding seam) | PASS |
 | `service-status.test.ts` | C | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
 | `session-admit-location.test.ts` | C | Not run | `official_session2.rs` (ignored-only) | Not run · ignored-only port |

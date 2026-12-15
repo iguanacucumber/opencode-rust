@@ -1056,6 +1056,41 @@ pub(crate) async fn rpc_plugin_dispatch(
     method: String,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
+    // In-memory SdkPlugins registration seam (`rpc-handler-errors.test.ts`):
+    // the shim captured `ctx.rpc.register` handlers in its own process and
+    // reported this request's execution outcome; Rust maps it to the wire
+    // shapes (defect detail logged only, never echoed).
+    if let Some(over) = crate::routes_misc::rpc_override() {
+        let seam_rpc = over.get("rpcID").and_then(Value::as_str).unwrap_or("");
+        let seam_method = over.get("method").and_then(Value::as_str).unwrap_or("");
+        let seam_dir = over.get("directory").and_then(Value::as_str).unwrap_or("");
+        if seam_rpc == rpc_id && seam_method == method && (seam_dir.is_empty() || seam_dir == location_directory) {
+            crate::routes_misc::clear_rpc_override();
+            let outcome = over.get("outcome").cloned().unwrap_or(Value::Null);
+            return match outcome.get("kind").and_then(Value::as_str) {
+                Some("ok") => match outcome.get("output").cloned() {
+                    Some(value) if !value.is_null() => Json(json!({"output": value})).into_response(),
+                    _ => Json(json!({})).into_response(),
+                },
+                Some("invalid_input") => rpc_invalid_input(
+                    outcome.get("message").and_then(Value::as_str).unwrap_or("Invalid RPC input").to_string(),
+                ),
+                Some("invalid_output") => rpc_invalid_output(
+                    outcome.get("message").and_then(Value::as_str).unwrap_or("Invalid RPC output").to_string(),
+                ),
+                Some("declared_error") => rpc_declared_error(
+                    outcome.get("type").and_then(Value::as_str).unwrap_or("rpc.error").to_string(),
+                    outcome.get("message").and_then(Value::as_str).unwrap_or("RPC call failed").to_string(),
+                    outcome.get("data").cloned(),
+                ),
+                _ => {
+                    let detail = outcome.get("detail").and_then(Value::as_str).unwrap_or("handler defect");
+                    tracing::error!(target: "plugin_rpc", rpcID = %rpc_id, method = %method, defect = %detail, "rpc handler failed (shim seam)");
+                    rpc_internal_error()
+                }
+            };
+        }
+    }
     let loc = location_directory.clone();
     let (id, meth) = (rpc_id.clone(), method.clone());
     let joined = tokio::task::spawn_blocking(move || crate::plugin_rpc::dispatch(&loc, &id, &meth, &body)).await;
