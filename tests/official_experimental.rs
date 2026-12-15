@@ -6759,3 +6759,96 @@ fn machine_tool_list_prompt_loop_leg() {
     assert_contains(&messages, "gpu", "machine_list result contains the paired machine");
     assert_contains(&messages, "online", "machine_list result status online");
 }
+
+// ---------------------------------------------------------------------------
+// Round48 — in-repo worker stdio mode black-box leg: `opencode-rust worker
+// stdio` speaks the upstream 4-byte big-endian length-prefixed wire JSON
+// contract (WorkerClient.stdio / opencode-worker stdio): emits a protocol-3
+// hello, serves the fs leg, and ends cleanly when stdin closes.
+// ---------------------------------------------------------------------------
+
+fn worker_stdio_write_frame(stdin: &mut impl Write, payload: &[u8]) {
+    let len = u32::try_from(payload.len()).expect("worker frame len");
+    stdin.write_all(&len.to_be_bytes()).expect("write worker frame header");
+    stdin.write_all(payload).expect("write worker frame payload");
+    stdin.flush().expect("flush worker frame");
+}
+
+fn worker_stdio_read_frame(reader: &mut impl Read) -> Vec<u8> {
+    let mut header = [0u8; 4];
+    reader.read_exact(&mut header).expect("read worker frame header");
+    let len = u32::from_be_bytes(header) as usize;
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).expect("read worker frame payload");
+    payload
+}
+
+#[test]
+fn worker_stdio_black_box_fs_framing() {
+    let dir = std::env::temp_dir().join(format!("opencode-worker-cli-{}", unique_suffix()));
+    std::fs::create_dir_all(&dir).expect("create worker temp dir");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .args(["worker", "stdio", "--no-peer", "--home"])
+        .arg(dir.display().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn worker stdio");
+    let mut stdin = child.stdin.take().expect("worker stdin");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("worker stdout"));
+
+    // First frame is the protocol-3 hello naming the configured home.
+    let hello: serde_json::Value = serde_json::from_slice(&worker_stdio_read_frame(&mut stdout)).expect("hello json");
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["protocol"], 3);
+    assert_eq!(hello["home"], dir.display().to_string());
+    assert_eq!(hello["processes"], serde_json::json!([]));
+
+    let note = dir.join("note.txt");
+    let write = serde_json::json!({
+        "type": "fs",
+        "req": 1,
+        "call": "write",
+        "path": note.display().to_string(),
+        "bytes": base64_encode(b"via worker stdio"),
+    });
+    worker_stdio_write_frame(&mut stdin, write.to_string().as_bytes());
+    let reply: serde_json::Value = serde_json::from_slice(&worker_stdio_read_frame(&mut stdout)).expect("write reply json");
+    assert_eq!(reply["type"], "fs");
+    assert_eq!(reply["req"], 1);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["result"], serde_json::Value::Null);
+    assert_eq!(std::fs::read(&note).expect("worker wrote file"), b"via worker stdio");
+
+    let read = serde_json::json!({
+        "type": "fs",
+        "req": 2,
+        "call": "read",
+        "path": note.display().to_string(),
+    });
+    worker_stdio_write_frame(&mut stdin, read.to_string().as_bytes());
+    let reply: serde_json::Value = serde_json::from_slice(&worker_stdio_read_frame(&mut stdout)).expect("read reply json");
+    assert_eq!(reply["req"], 2);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["result"]["info"]["type"], "file");
+    assert_eq!(reply["result"]["bytes"], serde_json::json!(base64_encode(b"via worker stdio")));
+
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait().expect("poll worker stdio") {
+            Some(status) => {
+                assert!(status.success(), "worker stdio exit status: {status:?}");
+                break;
+            }
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("worker stdio did not exit after stdin EOF");
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

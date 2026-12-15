@@ -15119,91 +15119,47 @@ async fn job_cancel(State(s): State<crate::AppState>, Path(id): Path<String>) ->
     StatusCode::NO_CONTENT.into_response()
 }
 
-// --- machines: local subset (docs/r6-machine-notes.md §4) ---
-// No `src/machine.rs` and no AppState machine field exist, so the store is a
-// process-local static here (deviation from a shared `MachineStore`).
-// Registered names alias this server's directory for confined file reads.
-// Link sessions bind into this store at hello-accept / refusal / drop
-// (`machine_link_accepted`/`_refused`/`_dropped` from `tunnel_ws`), and
-// the update leg dispatches over the live socket; the full worker
-// driver (files/spawn) is deferred (docs/r42-worker-protocol.md §3).
+// --- machines: unified store (`src/machine.rs::MachineStore`) ---
+// The process-wide `machine::global()` singleton is the single source
+// of truth: HTTP routes, the machine-link accept/refusal/drop binding
+// in `tunnel_ws`, the `machine_driver` peer/tool accessors and the
+// workspace/file paths all see the same records and one canonical join
+// shape. Registered machine names alias this server's directory for
+// confined file reads when no live worker serves them.
 
-#[allow(dead_code)]
-struct MachineRecord {
-    name: String,
-    reach: Value,
-    invite_secret: String,
-    invite_expires: i64,
-    invite_replace: bool,
-    /// Proven worker Ed25519 key (base64url), persisted when a
-    /// handshake joins (or re-pairs) this machine: `Some` = paired
-    /// (upstream `keys.has(id)`, driving `offline` after a drop and
-    /// the already-paired add conflict). `None` = never joined.
-    worker_key: Option<String>,
-    /// Socket id currently serving this machine's link, claimed at
-    /// hello-accept (`tunnel_ws::claim_link_socket_machine`).
-    live_socket: Option<u64>,
-    /// Prebuilt `online` status overlay from the live hello
-    /// (`{os, arch, version?, connection}`); cleared on drop.
-    online_status: Option<Value>,
-    /// Last hello refusal reason (`protocol-mismatch` /
-    /// `protocol-error` JSON), cleared on the next accepted hello;
-    /// drives the `incompatible` status while no link is live.
-    refusal: Option<Value>,
-}
+use crate::machine::{MachineRecord, global as machine_store};
 
-impl MachineRecord {
-    /// The proven worker key (base64url), if paired: accessor
-    /// only, no behavior change (round45 P2 `paired()` lookup).
-    #[must_use]
-    pub(crate) fn worker_key(&self) -> Option<&str> {
-        self.worker_key.as_deref()
-    }
-}
-
-static MACHINES: Mutex<Vec<MachineRecord>> = Mutex::new(Vec::new());
-
-/// The proven worker key for `machine` (round45 P2): outer `None`
-/// = no such machine record, `Some(None)` = known but never
-/// paired, `Some(Some(key))` = paired under `key` (base64url).
-/// Read by the peer orchestration's `paired()` lookup in
-/// `machine_driver`; no behavior change.
+/// The proven worker key for `machine` (outer `None` = no such record,
+/// `Some(None)` = known but never paired, `Some(Some(key))` = paired).
 #[must_use]
 pub(crate) fn machine_worker_key(name: &str) -> Option<Option<String>> {
-    lock_machines()
-        .iter()
-        .find(|m| m.name == name)
-        .map(|rec| rec.worker_key().map(ToOwned::to_owned))
-}
-
-fn lock_machines() -> MutexGuard<'static, Vec<MachineRecord>> {
-    MACHINES.lock().unwrap_or_else(|e| e.into_inner())
+    machine_store().worker_key(name)
 }
 
 /// Snapshot the responder config for one machine-link connection
 /// (WS upgrade in `machine_link_upgrade`, Iroh serve loop in
 /// `tunnel_ws::spawn_machine_iroh_serve`): the home seed plus every
 /// pending invite secret and paired worker key copied out of the
-/// machine store, so no store lock is held across a socket's life
-/// and admission is identical on both transports — an unknown
-/// worker key is admitted only with a live invite secret
-/// byte-equal to one whose invite has not expired; a paired key
-/// reconnects whatever secret it carries (`identify` first).
-/// Refreshed per connection accept, never per message.
+/// unified machine store, so no store lock is held across a socket's
+/// life and admission is identical on both transports — an unknown
+/// worker key is admitted only with a live invite secret byte-equal to
+/// one whose invite has not expired; a paired key reconnects whatever
+/// secret it carries (`identify` first). Refreshed per connection
+/// accept, never per message.
 pub(crate) fn machine_link_config_snapshot() -> crate::tunnel_ws::MachineLinkConfig {
-    let guard = lock_machines();
-    let invites = guard
+    let records = machine_store().snapshot_records();
+    let invites = records
         .iter()
         .filter_map(|rec| {
             let secret = crate::tunnel_ws::decode_link_secret_b64url(&rec.invite_secret)?;
             Some(crate::tunnel_ws::LinkInviteSecret {
                 machine: rec.name.clone(),
                 secret,
-                expires_ms: rec.invite_expires,
+                expires_ms: rec.invite_expires_ms,
             })
         })
         .collect::<Vec<_>>();
-    let paired = guard
+    let paired = records
         .iter()
         .filter_map(|rec| {
             let key = crate::tunnel_ws::decode_link_secret_b64url(rec.worker_key.as_deref()?)?;
@@ -15218,65 +15174,57 @@ pub(crate) fn machine_link_config_snapshot() -> crate::tunnel_ws::MachineLinkCon
 }
 
 fn machine_registered(name: &str) -> bool {
-    lock_machines().iter().any(|m| m.name == name)
+    machine_store().registered(name)
 }
 
-/// Persist a proven worker key on `rec`, spending the pending
-/// invite when this proof is a fresh join (or a replace re-pair
-/// under a new key): upstream `Machines.join` writes the key and
-/// removes the invite on the try. A reconnect under the already
-/// stored key is a paired reconnect (`identify` first) and leaves
-/// any pending invite untouched.
-fn record_proven_worker_key(rec: &mut MachineRecord, key_b64: &str) {
+/// Persist a proven worker key on `rec`, spending the pending invite
+/// when this proof is a fresh join (or a replace re-pair under a new
+/// key): upstream `Machines.join` writes the key and removes the invite
+/// on the try. Returns `true` when an existing different key was
+/// replaced (the caller performs peer-link cleanup after dropping the
+/// store lock). A reconnect under the already stored key is a paired
+/// reconnect (`identify` first) and leaves any pending invite untouched.
+fn record_proven_worker_key(rec: &mut MachineRecord, key_b64: &str) -> bool {
     if rec.worker_key.as_deref() != Some(key_b64) {
-        // Re-pairing under a *different* key (round45 P2, upstream
-        // `join` :638-646): the old key's worker is another worker,
-        // so peer links involving this machine are taken out of
-        // the pair map and recorded ended for each survivor
-        // BEFORE any close is sent, and its forwards are
-        // forgotten. The best-effort closes run after this
-        // synchronous step (upstream `ensuring endLinks` :646):
-        // spawned when a runtime is current, else left queued in
-        // `endedLinks` for replay on the survivor's next
-        // hello-accept. Deviation: upstream also disconnects the
-        // old worker here (`machine.disconnect`, :640); Rust's
-        // claim path supersedes the socket when the *new* worker
-        // says hello, and this recording seam adds no disconnect.
         let replaced = rec.worker_key.is_some();
         rec.invite_secret.clear();
         rec.worker_key = Some(key_b64.to_owned());
-        if replaced {
-            let ending = crate::machine_driver::take_peer_links_for_machine(&rec.name);
-            crate::machine_driver::forget_peer_forwards_for_machine(&rec.name);
-            for (survivor, link) in &ending {
-                crate::machine_driver::record_ended_link(survivor, link);
-            }
-            if !ending.is_empty()
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
-                handle.spawn(async move {
-                    crate::machine_driver::end_peer_links(&ending).await;
-                });
-            }
-        }
+        replaced
+    } else {
+        false
     }
 }
 
-/// Bind a hello-accepted link socket into the HTTP store: the
-/// machine is paired under the proven key, any refusal clears,
-/// and the hello overlay (os/arch/version?, `{type:
-/// connection_type}` — `"websocket"` on the WS carrier, `"iroh"`
-/// on the Iroh carrier) goes live until the socket drops. Called
-/// from the link run loop at hello-accept
+/// Re-pairing under a *different* key (round45 P2, upstream `join`
+/// :638-646): the old key's worker is another worker, so peer links
+/// involving this machine are taken out of the pair map and recorded
+/// ended for each survivor BEFORE any close is sent, and its forwards
+/// are forgotten. Runs outside the store lock.
+fn finish_repaired_peer_links(machine: &str) {
+    let ending = crate::machine_driver::take_peer_links_for_machine(machine);
+    crate::machine_driver::forget_peer_forwards_for_machine(machine);
+    for (survivor, link) in &ending {
+        crate::machine_driver::record_ended_link(survivor, link);
+    }
+    if !ending.is_empty()
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        handle.spawn(async move {
+            crate::machine_driver::end_peer_links(&ending).await;
+        });
+    }
+}
+
+/// Bind a hello-accepted link socket into the unified store: the
+/// machine is paired under the proven key, any refusal clears, and the
+/// hello overlay (os/arch/version?, `{type: connection_type}` — `"websocket"`
+/// on the WS carrier, `"iroh"` on the Iroh carrier) goes live until the
+/// socket drops. Called from the link run loop at hello-accept
 /// (`tunnel_ws::machine_link_ws_run` / the Iroh serve loop).
 ///
-/// `route` is the Iroh path snapshot at accept time
-/// (`(path, rtt_ms)` with upstream's `"direct"`/`"relayed"`
-/// literals, schema `Machine.Transport`) for the Iroh carrier and
-/// `None` on WebSocket (whose transport carries no route): stored
-/// as `connection.route` on iroh statuses. List reads refresh it
-/// live via [`machine_route_overlay`] (upstream reads the route
-/// from `conn.paths()` on each status read, `iroh.ts:137-150`).
+/// `route` is the Iroh path snapshot at accept time (`(path, rtt_ms)`
+/// with upstream's `"direct"`/`"relayed"` literals, schema
+/// `Machine.Transport`) for the Iroh carrier and `None` on WebSocket.
 pub(crate) fn machine_link_accepted(
     socket_id: u64,
     machine: &str,
@@ -15303,22 +15251,23 @@ pub(crate) fn machine_link_accepted(
         map.insert("connection".to_owned(), connection);
     }
     let key_b64 = base64url(&worker_key);
-    let mut guard = lock_machines();
-    let Some(rec) = guard.iter_mut().find(|m| m.name == machine) else {
-        return;
-    };
-    record_proven_worker_key(rec, &key_b64);
-    rec.refusal = None;
-    rec.online_status = Some(status);
-    rec.live_socket = Some(socket_id);
+    let replaced = machine_store().with_record_mut(machine, |rec| {
+        let replaced = record_proven_worker_key(rec, &key_b64);
+        rec.refusal = None;
+        rec.online_status = Some(status);
+        rec.live_socket = Some(socket_id);
+        replaced
+    });
+    if replaced == Some(true) {
+        finish_repaired_peer_links(machine);
+    }
 }
 
-/// Record a refused hello (protocol mismatch / unreadable first
-/// message) from a proven worker key: the key is paired (the join
-/// spent its invite during the handshake), and — unless another
-/// socket is live serving this machine (upstream `refuse` only
-/// fires off-`Connected`) — the machine reads `incompatible`
-/// until its next accepted hello.
+/// Record a refused hello (protocol mismatch / unreadable first message)
+/// from a proven worker key: the key is paired (the join spent its
+/// invite during the handshake), and — unless another socket is live
+/// serving this machine (upstream `refuse` only fires off-`Connected`)
+/// — the machine reads `incompatible` until its next accepted hello.
 pub(crate) fn machine_link_refused(_socket_id: u64, machine: &str, worker_key: [u8; 32], refusal: crate::tunnel_ws::LinkHelloRefusal) {
     let reason = match &refusal {
         crate::tunnel_ws::LinkHelloRefusal::ProtocolMismatch { worker } => {
@@ -15336,30 +15285,29 @@ pub(crate) fn machine_link_refused(_socket_id: u64, machine: &str, worker_key: [
         crate::tunnel_ws::LinkHelloRefusal::ProtocolError => json!({"type": "protocol-error"}),
     };
     let key_b64 = base64url(&worker_key);
-    let mut guard = lock_machines();
-    let Some(rec) = guard.iter_mut().find(|m| m.name == machine) else {
-        return;
-    };
-    record_proven_worker_key(rec, &key_b64);
-    if rec.live_socket.is_none() {
-        rec.refusal = Some(reason);
-        rec.online_status = None;
+    let replaced = machine_store().with_record_mut(machine, |rec| {
+        let replaced = record_proven_worker_key(rec, &key_b64);
+        if rec.live_socket.is_none() {
+            rec.refusal = Some(reason);
+            rec.online_status = None;
+        }
+        replaced
+    });
+    if replaced == Some(true) {
+        finish_repaired_peer_links(machine);
     }
 }
 
-/// Unbind a dropped link socket: the hello overlay ends (the
-/// machine falls back to `offline` when paired, upstream
-/// `keys.has(id)`), but a superseded socket must not clear its
-/// replacement's claim.
+/// Unbind a dropped link socket: the hello overlay ends (the machine
+/// falls back to `offline` when paired, upstream `keys.has(id)`), but a
+/// superseded socket must not clear its replacement's claim.
 pub(crate) fn machine_link_dropped(socket_id: u64, machine: &str) {
-    let mut guard = lock_machines();
-    let Some(rec) = guard.iter_mut().find(|m| m.name == machine) else {
-        return;
-    };
-    if rec.live_socket == Some(socket_id) {
-        rec.live_socket = None;
-        rec.online_status = None;
-    }
+    let _ = machine_store().with_record_mut(machine, |rec| {
+        if rec.live_socket == Some(socket_id) {
+            rec.live_socket = None;
+            rec.online_status = None;
+        }
+    });
 }
 
 /// The stored live `online` status overlay for `machine`, if any
@@ -15368,31 +15316,16 @@ pub(crate) fn machine_link_dropped(socket_id: u64, machine: &str) {
 #[allow(dead_code)]
 #[must_use]
 pub(crate) fn machine_live_status(name: &str) -> Option<Value> {
-    lock_machines()
-        .iter()
-        .find(|m| m.name == name)
-        .and_then(|m| m.online_status.clone())
+    machine_store().get_record(name).and_then(|rec| rec.online_status)
 }
 
-/// Test-only: insert an empty machine record so a tunnel_ws
-/// loopback serve test's hello-accept binds a stored status
-/// (`machine_link_accepted` no-ops for unknown names, as in
-/// production where `machine_add` creates the record first).
+/// Test-only: insert an empty machine record so a tunnel_ws loopback
+/// serve test's hello-accept binds a stored status
+/// (`machine_link_accepted` no-ops for unknown names, as in production
+/// where `machine_add` creates the record first).
 #[cfg(test)]
 pub(crate) fn seed_machine_record_for_test(name: &str) {
-    let mut guard = lock_machines();
-    guard.retain(|m| m.name != name);
-    guard.push(MachineRecord {
-        name: name.to_owned(),
-        reach: json!([]),
-        invite_secret: String::new(),
-        invite_expires: 0,
-        invite_replace: false,
-        worker_key: None,
-        live_socket: None,
-        online_status: None,
-        refusal: None,
-    });
+    machine_store().seed_record(name);
 }
 
 /// List-time Iroh route freshness (upstream `describe()` is read on
@@ -15435,19 +15368,7 @@ mod machine_route_tests {
     }
 
     fn seed_record(name: &str) {
-        let mut guard = lock_machines();
-        guard.retain(|m| m.name != name);
-        guard.push(MachineRecord {
-            name: name.to_owned(),
-            reach: json!([]),
-            invite_secret: String::new(),
-            invite_expires: 0,
-            invite_replace: false,
-            worker_key: None,
-            live_socket: None,
-            online_status: None,
-            refusal: None,
-        });
+        machine_store().seed_record(name);
     }
 
     #[test]
@@ -15545,6 +15466,73 @@ mod machine_route_tests {
             crate::machine_driver::ended_links("rm-p2-gone").is_empty(),
             "removed machine's own ended queue is dropped (:510)"
         );
+    }
+
+    // ---- unified MachineStore regression: one record seen by every path ----
+
+    #[test]
+    fn unified_store_add_via_store_visible_in_list_link_peer_and_delete() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("uni-{}-{seq}", std::process::id());
+        let reach = vec![json!({"type": "url", "url": "ws://127.0.0.1:4096"})];
+
+        // Add through the unified MachineStore path (formerly the
+        // standalone store): canonical join + one record.
+        let now = crate::types::now_ms();
+        let invite = machine_store().invite_at(&name, &reach, false, now).expect("invite via store");
+        assert_eq!(invite["name"], name);
+        let join = invite["join"].as_str().unwrap();
+        let payload: Value = serde_json::from_slice(&crate::machine::base64url_decode(join.strip_prefix("ocjoin_").unwrap()).unwrap())
+            .expect("canonical join payload");
+        assert_eq!(payload["v"], 1);
+        let secret = payload["secret"].as_str().unwrap().to_owned();
+
+        // Route registration + list + peer key accessor all read it.
+        assert!(machine_registered(&name));
+        assert_eq!(machine_worker_key(&name), Some(None));
+        let list = machine_list_data();
+        let entry = list.iter().find(|entry| entry["id"] == name).expect("listed");
+        assert_eq!(entry["status"]["type"], "unpaired");
+        let config = machine_link_config_snapshot();
+        assert!(
+            config.invites.iter().any(|invite| {
+                invite.machine == name && invite.secret.as_slice() == crate::machine::base64url_decode(&secret).unwrap().as_slice()
+            }),
+            "link snapshot sees the same invite secret"
+        );
+
+        // Link accept/refuse/drop update the same record visible through
+        // both route list and store get/list, and pair the peer key.
+        machine_link_accepted(7, &name, &hello(), [7u8; 32], "websocket", None);
+        let key_b64 = base64url(&[7u8; 32]);
+        assert_eq!(machine_worker_key(&name), Some(Some(key_b64.clone())));
+        assert_eq!(machine_store().get(&name).unwrap()["status"]["type"], json!("online"));
+        assert_eq!(
+            machine_list_data().iter().find(|entry| entry["id"] == name).unwrap()["status"]["type"],
+            json!("online")
+        );
+        assert!(
+            machine_link_config_snapshot()
+                .paired
+                .iter()
+                .any(|(key, machine)| *key == [7u8; 32] && machine == &name)
+        );
+        machine_link_dropped(7, &name);
+        assert_eq!(machine_store().get(&name).unwrap()["status"]["type"], json!("offline"));
+        machine_link_refused(8, &name, [7u8; 32], crate::tunnel_ws::LinkHelloRefusal::ProtocolError);
+        assert_eq!(machine_store().get(&name).unwrap()["status"]["type"], json!("incompatible"));
+        // A fresh accepted link clears the refusal again.
+        machine_link_accepted(9, &name, &hello(), [7u8; 32], "websocket", None);
+        assert_eq!(machine_store().get(&name).unwrap()["status"]["type"], json!("online"));
+
+        // Delete path: record ended links then remove via the shared store.
+        assert!(machine_removed_record_ended_links(&name).is_empty());
+        assert!(machine_store().remove(&name));
+        assert!(!machine_registered(&name));
+        assert_eq!(machine_worker_key(&name), None);
+        assert!(machine_list_data().iter().all(|entry| entry["id"] != name));
+        assert_eq!(machine_store().get_entry(&name), None);
     }
 
     // ---- round47: Windows share/device rests (machine-routes.test.ts
@@ -15651,11 +15639,7 @@ mod machine_route_tests {
 /// dial entry only — no HTTP surface.
 #[allow(dead_code)]
 pub(crate) async fn dial_machine_by_reach(name: &str) -> Option<(crate::machine_iroh::SendStream, crate::machine_iroh::RecvStream)> {
-    let reach = {
-        let guard = lock_machines();
-        let rec = guard.iter().find(|m| m.name == name)?;
-        rec.reach.as_array()?.clone()
-    };
+    let reach = machine_store().get_record(name)?.reach;
     crate::machine_iroh::dial_reach(&reach, crate::machine_iroh::home_endpoint_id()).await
 }
 
@@ -15799,15 +15783,6 @@ fn valid_machine_version(version: &str) -> bool {
             .all(|p| !p.is_empty() && (p.len() == 1 || !p.starts_with('0')) && p.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn random_bytes(n: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut buf);
-    }
-    buf
-}
-
 fn base64url(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
@@ -15843,25 +15818,17 @@ fn machine_not_found(name: &str) -> axum::response::Response {
 /// offline (paired, no connection) and unpaired (known, never joined).
 #[must_use]
 pub(crate) fn machine_list_data() -> Vec<Value> {
-    let mut guard = lock_machines();
-    guard.sort_by(|a, b| a.name.cmp(&b.name));
-    guard
-        .iter()
+    machine_store()
+        .snapshot_records()
+        .into_iter()
         .map(|rec| {
             // Iroh route freshness: override the accept-time snapshot
             // with the live conn's current selected path when the
-            // connection is still registered (paths can appear or
-            // change after hello-accept, e.g. a redial whose paths
-            // the home reports a moment later).
+            // connection is still registered.
             let fresh_route = rec.live_socket.and_then(crate::tunnel_ws::iroh_conn_paths);
-            let status = if let Some(online) = &rec.online_status {
-                machine_route_overlay(online, fresh_route)
-            } else if let Some(reason) = &rec.refusal {
-                json!({"type": "incompatible", "reason": reason})
-            } else if rec.worker_key.is_some() {
-                json!({"type": "offline"})
-            } else {
-                json!({"type": "unpaired"})
+            let status = match &rec.online_status {
+                Some(online) => machine_route_overlay(online, fresh_route),
+                None => rec.status_wire(),
             };
             json!({"id": rec.name, "status": status})
         })
@@ -15932,7 +15899,9 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
     // Already paired (upstream `Machines.invite`): a second invite
     // for a joined machine conflicts unless `replace` re-pairs it —
     // no fresh secret is stored, so the live pairing is untouched.
-    if !replace && lock_machines().iter().any(|m| m.name == name && m.worker_key.is_some()) {
+    // The store enforces the same rule atomically; this early check
+    // keeps the pre-bind ordering.
+    if !replace && machine_store().worker_key(&name).is_some_and(|key| key.is_some()) {
         return err_status(
             StatusCode::CONFLICT,
             crate::types::err_body(
@@ -15968,46 +15937,39 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
     if bound {
         reach_with_iroh.push(crate::machine_iroh::iroh_reach_entry());
     }
-    let expires = crate::types::now_ms() + 300_000;
-    let secret = base64url(&random_bytes(32));
-    // Home identity is the server's one persistent seed (shared with
-    // the link handler via `machine::home_seed`), never per-add random:
-    // a real worker checks it against link message 2 after restart.
-    let home = crate::machine::home_b64url();
-    let join_payload = json!({"v": 1, "home": home, "secret": secret, "expires": expires, "reach": &reach_with_iroh});
-    let join = format!("ocjoin_{}", base64url(join_payload.to_string().as_bytes()));
-    if join.len() > 4096 {
-        return err_status(
+    // One canonical invite path through the unified store: generates the
+    // 32-byte secret, canonical join payload (persistent home key) and
+    // records reach/expiry/pairing fields on the shared record.
+    match machine_store().invite_at(&name, &reach_with_iroh, replace, crate::types::now_ms()) {
+        Ok(invite) => Json(json!({"data": invite})).into_response(),
+        Err(kind) if kind == crate::machine::ERR_ALREADY_PAIRED => err_status(
+            StatusCode::CONFLICT,
+            crate::types::err_body(
+                "ConflictError",
+                &format!("\"{name}\" is already paired. Use replace to pair it again."),
+                vec![("resource", json!(name))],
+            ),
+        )
+        .into_response(),
+        Err(kind) if kind == crate::machine::ERR_JOIN_TOO_LONG => err_status(
             StatusCode::BAD_REQUEST,
             crate::types::err_body(
                 "InvalidRequestError",
                 "\"reach\" join string exceeds 4096 characters",
                 vec![("kind", json!("join_too_long")), ("field", json!("reach"))],
             ),
-        );
+        )
+        .into_response(),
+        Err(kind) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!("invalid machine invite request: {kind}"),
+                vec![("field", json!("reach"))],
+            ),
+        )
+        .into_response(),
     }
-    {
-        let mut guard = lock_machines();
-        if let Some(rec) = guard.iter_mut().find(|m| m.name == name) {
-            rec.reach = Value::Array(reach_with_iroh.clone());
-            rec.invite_secret = secret.clone();
-            rec.invite_expires = expires;
-            rec.invite_replace = replace;
-        } else {
-            guard.push(MachineRecord {
-                name: name.clone(),
-                reach: Value::Array(reach_with_iroh.clone()),
-                invite_secret: secret,
-                invite_expires: expires,
-                invite_replace: replace,
-                worker_key: None,
-                live_socket: None,
-                online_status: None,
-                refusal: None,
-            });
-        }
-    }
-    Json(json!({"data": {"name": name, "join": join, "expires": expires, "reach": reach_with_iroh}})).into_response()
 }
 
 /// Upstream registers no GET on `/api/experimental/machine/{name}`
@@ -16048,12 +16010,7 @@ async fn machine_remove(State(s): State<crate::AppState>, Path(name): Path<Strin
     // anything (upstream :514-515 records inside the lock; the
     // closes run after, `ensuring endLinks` :522).
     let ending = machine_removed_record_ended_links(&name);
-    let existed = {
-        let mut guard = lock_machines();
-        let before = guard.len();
-        guard.retain(|m| m.name != name);
-        guard.len() != before
-    };
+    let existed = machine_store().remove(&name);
     if existed {
         // Removal ends the machine and its live link at once
         // (upstream `Machines.remove`): bare 1008 close. The
@@ -16122,7 +16079,7 @@ async fn machine_update(
     // No live link: the offline 503 (`NotSent`), worded by why
     // there is no connection (upstream handler + `describeRefusal`).
     let Some(hello) = crate::tunnel_ws::live_machine_hello(&name) else {
-        let refusal = lock_machines().iter().find(|m| m.name == name).and_then(|m| m.refusal.clone());
+        let refusal = machine_store().get_record(&name).and_then(|rec| rec.refusal);
         let message = match refusal {
             Some(reason) if reason.get("type").and_then(Value::as_str) == Some("protocol-mismatch") => {
                 let worker = reason.pointer("/worker").map(Value::to_string).unwrap_or_default();
@@ -19395,6 +19352,7 @@ mod video_generation_tests {
             service_status: crate::service_status::SharedServiceStatus::new(),
             workerd: None,
             jobs: Arc::new(crate::job::JobStore::new()),
+            machine_store: crate::machine::global(),
         }
     }
 
@@ -19689,6 +19647,7 @@ mod media_blob_tests {
             service_status: crate::service_status::SharedServiceStatus::new(),
             workerd: None,
             jobs: Arc::new(crate::job::JobStore::new()),
+            machine_store: crate::machine::global(),
         }
     }
 
@@ -19948,6 +19907,7 @@ mod shell_lifecycle_tests {
             service_status: crate::service_status::SharedServiceStatus::new(),
             workerd: None,
             jobs: Arc::new(crate::job::JobStore::new()),
+            machine_store: crate::machine::global(),
         };
         let capture_dir = shell_output_dir(&directory);
         ShellTestEnv { state, dir, capture_dir }
