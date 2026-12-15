@@ -6042,11 +6042,23 @@ async fn blob_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<Str
         },
         None => None,
     };
-    let limit = q
-        .get("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(BLOB_LIST_DEFAULT_LIMIT)
-        .clamp(1, BLOB_LIST_MAX_LIMIT);
+    let limit = match q.get("limit") {
+        None => BLOB_LIST_DEFAULT_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=BLOB_LIST_MAX_LIMIT).contains(&n) => n,
+            _ => {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::err_body(
+                        "InvalidRequestError",
+                        &format!("invalid limit: {raw:?}"),
+                        vec![("kind", json!("Query")), ("field", json!("limit"))],
+                    ),
+                )
+                .into_response();
+            }
+        },
+    };
     // A cursor carries its page's filter and overrides query sessionID/mime
     // (upstream blob-store.ts:119-120).
     let (session_filter, mime_filter) = match &anchor {
@@ -6243,16 +6255,13 @@ async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -
         Err(e) => return blob_internal_error(e).into_response(),
     }
     // `Db::delete_catalog` (one transaction) removes refs keyed by this
-    // catalog id plus the catalog row, and returns `Some(hash)` only when no
-    // other catalog row and no ref (bare-hash or catalog-id keyed) still
-    // names the bytes. Dropping the shared `blobs` row only in that case
-    // preserves upstream's shared-file semantics.
-    match s.engine.db.delete_catalog(&id) {
-        Ok(Some(hash)) => {
-            let _ = s.engine.db.delete_blob(&hash);
-        }
-        Ok(None) => {}
-        Err(e) => return blob_internal_error(e).into_response(),
+    // catalog id, the catalog row, and — only when no other catalog row and
+    // no ref (bare-hash or catalog-id keyed) still names the bytes — the
+    // shared `blobs` row itself. Keeping the bytes drop inside that same
+    // transaction preserves upstream's shared-file semantics without a
+    // delete-vs-upload race on the content hash.
+    if let Err(e) = s.engine.db.delete_catalog(&id) {
+        return blob_internal_error(e).into_response();
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -19937,6 +19946,8 @@ mod shell_lifecycle_tests {
             password: None,
             pairing: Arc::new(crate::pairing::PairingStore::default()),
             service_status: crate::service_status::SharedServiceStatus::new(),
+            workerd: None,
+            jobs: Arc::new(crate::job::JobStore::new()),
         };
         let capture_dir = shell_output_dir(&directory);
         ShellTestEnv { state, dir, capture_dir }
