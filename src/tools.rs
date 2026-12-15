@@ -899,7 +899,14 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
 /// nonexistent) — never a non-zero exit, which is a successful `Ok` carrying
 /// its code. Session-shell handlers map `Err` to upstream's declared
 /// `503 ServiceUnavailableError{service:"shell"}` (`session-shell.test.ts`).
+#[cfg(test)]
 pub fn run_shell_capture(command: &str, cwd: &Path) -> Result<(String, i32), String> {
+    run_shell_capture_with_pid(command, cwd, |_| {})
+}
+
+/// Like [`run_shell_capture`], reporting the spawned child pid right after
+/// spawn so callers can cancel it (session shell jobs).
+pub fn run_shell_capture_with_pid<F: FnOnce(u32)>(command: &str, cwd: &Path, on_pid: F) -> Result<(String, i32), String> {
     let mut child = Command::new("bash")
         .arg("-c")
         .arg(command)
@@ -909,6 +916,7 @@ pub fn run_shell_capture(command: &str, cwd: &Path) -> Result<(String, i32), Str
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
+    on_pid(child.id());
     let stdout_buf = Arc::new(Mutex::new(Vec::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     let stdout_thread = spawn_reader(child.stdout.take(), Arc::clone(&stdout_buf));
