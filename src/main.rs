@@ -3,6 +3,7 @@ mod catalog;
 mod cli_client;
 mod config;
 mod events;
+mod job;
 mod location_tracker;
 mod machine;
 mod machine_carrier;
@@ -73,6 +74,7 @@ pub struct AppState {
     pub service_status: service_status::SharedServiceStatus,
     /// Present only when `OPENCODE_RUST_PROFILE=workerd`.
     pub workerd: Option<Arc<workerd::WorkerdProfile>>,
+    pub jobs: Arc<job::JobStore>,
 }
 
 fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
@@ -592,6 +594,9 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
     };
     match s.engine.create_session_with(input) {
         Ok(info) => {
+            if let Some(parent_id) = info.get("parentID").and_then(|v| v.as_str()).map(str::to_owned) {
+                crate::job::start_subagent(&s.engine, &s.jobs, &s.bus, &parent_id, &info);
+            }
             routes_misc::seed_worktree_inventory(&info);
             Json(json!({"data": crate::types::session_info_wire(&info)})).into_response()
         }
@@ -809,10 +814,46 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
         .or_else(|| info.get("directory").and_then(|v| v.as_str()))
         .unwrap_or(&s.directory)
         .to_string();
-    let (cmd2, cwd2) = (command.clone(), std::path::PathBuf::from(cwd_s));
-    let joined = tokio::task::spawn_blocking(move || tools::run_shell_capture(&cmd2, &cwd2)).await;
+    let shell_id = crate::types::gen_id("sh");
+    let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let cancel_pid = pid_slot.clone();
+    let job = s.jobs.start(crate::job::JobStart {
+        id: shell_id.clone(),
+        session_id: id.clone(),
+        title: Some(command.clone()),
+        spec: crate::job::JobSpec::Shell {
+            shell_id: shell_id.clone(),
+            command: command.clone(),
+        },
+        background: false,
+        cancel: Some(Box::new(move || {
+            let pid = cancel_pid.load(std::sync::atomic::Ordering::SeqCst);
+            if pid > 0 {
+                crate::job::terminate_pid(pid);
+            }
+        })),
+    });
+    crate::job::publish_updated(&s.bus, &job);
+    let (cmd2, cwd2, spawn_pid) = (command.clone(), std::path::PathBuf::from(cwd_s), pid_slot.clone());
+    let spawn_jobs = s.jobs.clone();
+    let spawn_shell_id = shell_id.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        tools::run_shell_capture_with_pid(&cmd2, &cwd2, move |pid| {
+            spawn_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+            if spawn_jobs
+                .get(&spawn_shell_id)
+                .is_some_and(|job| job.status == crate::job::JobStatus::Cancelled)
+            {
+                crate::job::terminate_pid(pid);
+            }
+        })
+    })
+    .await;
     match joined {
         Ok(Ok((output, code))) => {
+            if let Some(done) = s.jobs.finish(&shell_id, crate::job::JobStatus::Completed) {
+                crate::job::publish_updated(&s.bus, &done);
+            }
             let text = tools::session_shell_virtual_text(&command, &output, code);
             // Mirror session_synthetic's mapping for the same callee:
             // permanent storage failure (r43) -> 500 db_error_body
@@ -832,20 +873,30 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
                     .into_response(),
             }
         }
-        Ok(Err(e)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(crate::types::err_body(
-                "ServiceUnavailableError",
-                &e,
-                vec![("service", json!("shell"))],
-            )),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(crate::types::err_body("UnknownError", &e.to_string(), vec![])),
-        )
-            .into_response(),
+        Ok(Err(e)) => {
+            if let Some(done) = s.jobs.finish(&shell_id, crate::job::JobStatus::Error) {
+                crate::job::publish_updated(&s.bus, &done);
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(crate::types::err_body(
+                    "ServiceUnavailableError",
+                    &e,
+                    vec![("service", json!("shell"))],
+                )),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            if let Some(done) = s.jobs.finish(&shell_id, crate::job::JobStatus::Error) {
+                crate::job::publish_updated(&s.bus, &done);
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(crate::types::err_body("UnknownError", &e.to_string(), vec![])),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1083,6 +1134,7 @@ async fn session_prompt(
     let resume = body.get("resume").and_then(|v| v.as_bool()).unwrap_or(true);
     if resume {
         let engine = s.engine.clone();
+        let jobs = s.jobs.clone();
         let sid = id.clone();
         let run_text = text.clone();
         let trace = crate::providers::traceparent_headers(&headers);
@@ -1092,7 +1144,9 @@ async fn session_prompt(
             // session-id-only, `running` marker cleared) and
             // surfaces here as a generic Err, so the existing
             // `session.execution.failed` bus event still fires.
-            if let Err(e) = engine.run_prompt_supervised(&sid, run_text, Vec::new(), trace).await {
+            let result = engine.run_prompt_supervised(&sid, run_text, Vec::new(), trace).await;
+            crate::job::finish_subagent(&engine, &jobs, &engine.bus, &sid, result.is_ok());
+            if let Err(e) = result {
                 engine
                     .bus
                     .session_event("session.execution.failed", &sid, json!({"error": e.to_string()}));
@@ -3153,6 +3207,7 @@ async fn main() -> anyhow::Result<()> {
         pairing: Arc::new(pairing::PairingStore::default()),
         service_status: service_status::SharedServiceStatus::new(),
         workerd: workerd_profile,
+        jobs: Arc::new(job::JobStore::new()),
     };
 
     // Background catalog refresh loop: listener binds immediately with the
@@ -3586,6 +3641,7 @@ mod tests {
                 pairing: Arc::new(crate::pairing::PairingStore::default()),
                 service_status: crate::service_status::SharedServiceStatus::new(),
                 workerd: None,
+                jobs: Arc::new(crate::job::JobStore::new()),
             },
             root,
         )

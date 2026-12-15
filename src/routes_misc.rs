@@ -3560,6 +3560,7 @@ async fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool)
                 match created {
                     Ok(info) => {
                         let child = info.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                        crate::job::start_subagent(&s.engine, &s.jobs, &s.bus, &owner, &info);
                         (child.clone(), format!("Started subagent {child}"))
                     }
                     Err(_) => {
@@ -3573,12 +3574,14 @@ async fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool)
             };
             // Enqueue the prompt (async model execution, failures surface as events).
             let engine = s.engine.clone();
+            let jobs = s.jobs.clone();
             let prompt_text = prompt.clone();
             let target_clone = target_id.clone();
             tokio::spawn(async move {
-                let _ = engine
+                let result = engine
                     .run_prompt_supervised(&target_clone, prompt_text, Vec::new(), Vec::new())
                     .await;
+                crate::job::finish_subagent(&engine, &jobs, &engine.bus, &target_clone, result.is_ok());
             });
             let runs = snapshot.get("runCount").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
             automation_store_update(&id, move |obj| {
@@ -5536,12 +5539,26 @@ fn video_status_error(status: &Value) -> String {
         .to_owned()
 }
 
-fn finish_video_job_failed(id: &str, reason: &str, error: &str) {
+fn finish_video_job_failed(state: &crate::AppState, id: &str, reason: &str, error: &str) {
+    {
+        let mut jobs = lock_video_jobs();
+        if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
+            job["status"] = json!("failed");
+            job["error"] = json!(error);
+            job["reason"] = json!(reason);
+        }
+    }
+    if let Some(done) = state.jobs.finish(id, crate::job::JobStatus::Error) {
+        crate::job::publish_updated(&state.bus, &done);
+    }
+}
+
+fn finish_video_job_cancelled(id: &str) {
     let mut jobs = lock_video_jobs();
     if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
         job["status"] = json!("failed");
-        job["error"] = json!(error);
-        job["reason"] = json!(reason);
+        job["error"] = json!("The video generation was cancelled");
+        job["reason"] = json!("cancelled");
     }
 }
 
@@ -5556,10 +5573,15 @@ fn store_video_output(state: &crate::AppState, id: &str, bytes: &[u8], mime: &st
         .db
         .put_catalog2_with_blob(&blob_id, &hash, bytes, mime, None, None, Some("video"), None)
         .map_err(|e| format!("blob storage unavailable: {e}"))?;
-    let mut jobs = lock_video_jobs();
-    if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
-        job["status"] = json!("completed");
-        job["blobs"] = json!([{"id": blob_id, "mime": mime, "bytes": bytes.len()}]);
+    {
+        let mut jobs = lock_video_jobs();
+        if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
+            job["status"] = json!("completed");
+            job["blobs"] = json!([{"id": blob_id, "mime": mime, "bytes": bytes.len()}]);
+        }
+    }
+    if let Some(done) = state.jobs.finish(id, crate::job::JobStatus::Completed) {
+        crate::job::publish_updated(&state.bus, &done);
     }
     Ok(())
 }
@@ -5610,7 +5632,7 @@ async fn poll_video_job(
             } else {
                 format!("video generation timed out: {last_error}")
             };
-            finish_video_job_failed(&id, "unknown", &message);
+            finish_video_job_failed(&state, &id, "unknown", &message);
             return;
         }
         let status = match provider.video_status(&polling_url).await {
@@ -5629,23 +5651,23 @@ async fn poll_video_job(
                     .and_then(Value::as_str)
                     .filter(|url| !url.is_empty())
                 else {
-                    finish_video_job_failed(&id, "unknown", "video generation returned no output");
+                    finish_video_job_failed(&state, &id, "unknown", "video generation returned no output");
                     return;
                 };
                 match download_video_output(&provider, url).await {
                     Ok((bytes, mime)) => {
                         if let Err(error) = store_video_output(&state, &id, &bytes, &mime) {
-                            finish_video_job_failed(&id, "unknown", &error);
+                            finish_video_job_failed(&state, &id, "unknown", &error);
                         }
                     }
-                    Err(error) => finish_video_job_failed(&id, "unknown", &error),
+                    Err(error) => finish_video_job_failed(&state, &id, "unknown", &error),
                 }
                 return;
             }
             "failed" | "cancelled" | "expired" => {
                 let reason = status.get("status").and_then(Value::as_str).unwrap_or("failed");
                 let error = video_status_error(&status);
-                finish_video_job_failed(&id, reason, &error);
+                finish_video_job_failed(&state, &id, reason, &error);
                 return;
             }
             _ => {}
@@ -5653,11 +5675,23 @@ async fn poll_video_job(
     }
 }
 
+#[cfg(test)]
 async fn start_video_job(
     s: &crate::AppState,
     provider: crate::providers::openrouter::OpenRouterProvider,
     model: &crate::types::ModelInfo,
     prompt: &str,
+) -> Result<Value, axum::response::Response> {
+    start_video_job_with_owner(s, provider, model, prompt, None, None).await
+}
+
+async fn start_video_job_with_owner(
+    s: &crate::AppState,
+    provider: crate::providers::openrouter::OpenRouterProvider,
+    model: &crate::types::ModelInfo,
+    prompt: &str,
+    session_id: Option<String>,
+    path: Option<String>,
 ) -> Result<Value, axum::response::Response> {
     if !model.provider_id.eq_ignore_ascii_case("openrouter") {
         return Err(video_provider_failure(
@@ -5684,7 +5718,8 @@ async fn start_video_job(
         "model": model.model_id.clone(),
         "prompt": prompt,
     }));
-    tokio::spawn(poll_video_job(
+    let path = path.unwrap_or_else(|| format!("{id}.mp4"));
+    let poll_handle = tokio::spawn(poll_video_job(
         s.clone(),
         id.clone(),
         polling_url,
@@ -5692,6 +5727,20 @@ async fn start_video_job(
         VIDEO_POLL_INTERVAL,
         VIDEO_POLL_TIMEOUT,
     ));
+    let abort = poll_handle.abort_handle();
+    let cancel_id = id.clone();
+    let job = s.jobs.start(crate::job::JobStart {
+        id: id.clone(),
+        session_id: session_id.unwrap_or_else(|| crate::job::GLOBAL_SESSION_ID.to_owned()),
+        title: Some(path.clone()),
+        spec: crate::job::JobSpec::Video { path },
+        background: true,
+        cancel: Some(Box::new(move || {
+            abort.abort();
+            finish_video_job_cancelled(&cancel_id);
+        })),
+    });
+    crate::job::publish_updated(&s.bus, &job);
     Ok(json!({"id": id, "status": "running"}))
 }
 
@@ -5745,7 +5794,17 @@ async fn generate_video_create(State(s): State<crate::AppState>, body: axum::bod
     if provider.api_key.as_deref().filter(|key| !key.is_empty()).is_none() {
         return generate_unavailable("Generation credentials are unavailable").into_response();
     }
-    match start_video_job(&s, provider, &model, &prompt).await {
+    let session_id = parsed
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let path = parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    match start_video_job_with_owner(&s, provider, &model, &prompt, session_id, path).await {
         Ok(data) => Json(json!({"data": data})).into_response(),
         Err(resp) => resp,
     }
@@ -9790,12 +9849,50 @@ async fn shell_list(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!(data)))
 }
 
+fn shell_run_pid(id: &str) -> Option<u32> {
+    lock_shell_runs()
+        .iter()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id))
+        .and_then(|e| {
+            e.get("_pid")
+                .or_else(|| e.get("pid"))
+                .and_then(Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok())
+        })
+        .filter(|p| *p > 0)
+}
+
+fn shell_kill_run(id: &str) {
+    if let Some(pid) = shell_run_pid(id) {
+        crate::job::terminate_pid(pid);
+    }
+}
+
+/// Session owner for a shell job: `metadata.sessionID` (opaque shell
+/// metadata) or a top-level `sessionID`, falling back to the location-scoped
+/// synthetic owner used by job listings without a session filter.
+fn shell_job_session(parsed: &Value, metadata: &Value) -> String {
+    parsed
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .or_else(|| metadata.get("sessionID").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .unwrap_or(crate::job::GLOBAL_SESSION_ID)
+        .to_owned()
+}
+
 /// Watcher for one machine shell (round43 §3, option B streamed
 /// `start`): poll the driver's merged output snapshot by offset into
 /// the record's `_output`, arm the timeout (SIGTERM, then SIGKILL
 /// after the 3 s grace), and settle the record on exit. Missing
 /// record (deleted mid-run) stops the watcher without publishing.
-async fn shell_machine_watcher(handle: crate::machine_driver::ProcessHandle, id: String, bus: crate::events::EventBus, timeout_ms: u64) {
+async fn shell_machine_watcher(
+    handle: crate::machine_driver::ProcessHandle,
+    id: String,
+    bus: crate::events::EventBus,
+    timeout_ms: u64,
+    jobs: Arc<crate::job::JobStore>,
+) {
     use crate::machine_driver::{ExitOutcome, OutputView};
     use crate::machine_wire::Signal;
     let mut buf: Vec<u8> = Vec::new();
@@ -9916,6 +10013,14 @@ async fn shell_machine_watcher(handle: crate::machine_driver::ProcessHandle, id:
             }
             shell_publish(&bus, "shell.deleted", json!({"id": item.id}));
         }
+        let job_status = if status == "killed" {
+            crate::job::JobStatus::Error
+        } else {
+            crate::job::JobStatus::Completed
+        };
+        if let Some(done) = jobs.finish(&id, job_status) {
+            crate::job::publish_updated(&bus, &done);
+        }
     }
 }
 
@@ -9930,6 +10035,7 @@ async fn shell_create_on_machine(
     rest: String,
     timeout_ms: u64,
     metadata: Value,
+    job_session: String,
 ) -> axum::response::Response {
     let today_message = format!("Working directory does not exist on {machine}: {rest}");
     // Flag gate (round43 §4): flag-off keeps today's 503 verbatim.
@@ -10003,10 +10109,28 @@ async fn shell_create_on_machine(
     lock_shell_runs().push(entry);
     shell_machine_handle_insert(&id, handle.clone());
     shell_emit(&s, "shell.created", json!({"info": response_info.clone()}), session_id.as_deref());
+    let cancel_id = id.clone();
+    let job = s.jobs.start(crate::job::JobStart {
+        id: id.clone(),
+        session_id: job_session,
+        title: Some(command.clone()),
+        spec: crate::job::JobSpec::Shell {
+            shell_id: id.clone(),
+            command: command.clone(),
+        },
+        background: true,
+        cancel: Some(Box::new(move || {
+            if let Some(handle) = shell_machine_handle_take(&cancel_id) {
+                handle.kill(crate::machine_wire::Signal::Sigterm);
+            }
+        })),
+    });
+    crate::job::publish_updated(&s.bus, &job);
     let bus = s.bus.clone();
+    let jobs = s.jobs.clone();
     let watch_id = id.clone();
     tokio::spawn(async move {
-        shell_machine_watcher(handle, watch_id, bus, timeout_ms).await;
+        shell_machine_watcher(handle, watch_id, bus, timeout_ms, jobs).await;
     });
     Json(located(&s.directory, response_info)).into_response()
 }
@@ -10032,11 +10156,12 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
         .filter(|t| *t > 0)
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS);
     let metadata = parsed.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    let job_session = shell_job_session(&parsed, &metadata);
     // Machine cwd (round43 §3): spawn on the worker via its driver —
     // never a local spawn. Runs before the local no-execution-plane
     // gate below, which is local-only (the worker is the plane here).
     if let Some((machine, rest)) = shell_machine_candidate(&cwd_raw) {
-        return shell_create_on_machine(&s, command, machine, rest, timeout_ms, metadata).await;
+        return shell_create_on_machine(&s, command, machine, rest, timeout_ms, metadata, job_session).await;
     }
     if let Some(resp) = crate::profile_service_unavailable(&s, "shell") {
         return resp;
@@ -10072,6 +10197,19 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
     let response_info = shell_info(&entry);
     lock_shell_runs().push(entry);
     shell_emit(&s, "shell.created", json!({"info": response_info.clone()}), session_id.as_deref());
+    let cancel_id = id.clone();
+    let job = s.jobs.start(crate::job::JobStart {
+        id: id.clone(),
+        session_id: job_session,
+        title: Some(command.clone()),
+        spec: crate::job::JobSpec::Shell {
+            shell_id: id.clone(),
+            command: command.clone(),
+        },
+        background: true,
+        cancel: Some(Box::new(move || shell_kill_run(&cancel_id))),
+    });
+    crate::job::publish_updated(&s.bus, &job);
     // Spawn off the async worker (`spawn_blocking`, timed); stdout+stderr are
     // merged (`exec 2>&1` in the shell) and streamed straight into the capture
     // file. The child pid is stored as soon as it spawns so `shell_delete` can
@@ -10080,18 +10218,29 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
     let thread_id = id.clone();
     let pid_id = id.clone();
     let shell_args = vec!["-c".to_string(), format!("exec 2>&1\n{command}")];
+    let jobs = s.jobs.clone();
+    let bus = s.bus.clone();
     tokio::spawn(async move {
+        let jobs_pid = jobs.clone();
         let joined = tokio::task::spawn_blocking(move || {
             run_shell_capture_to_file("/bin/bash", &shell_args, &cwd, timeout_ms, capture_file, move |pid| {
-                let mut guard = lock_shell_runs();
-                if let Some(e) = guard
-                    .iter_mut()
-                    .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(pid_id.as_str()))
                 {
-                    if let Some(obj) = e.as_object_mut() {
-                        obj.insert("pid".to_string(), json!(pid));
-                        obj.insert("_pid".to_string(), json!(pid));
+                    let mut guard = lock_shell_runs();
+                    if let Some(e) = guard
+                        .iter_mut()
+                        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(pid_id.as_str()))
+                    {
+                        if let Some(obj) = e.as_object_mut() {
+                            obj.insert("pid".to_string(), json!(pid));
+                            obj.insert("_pid".to_string(), json!(pid));
+                        }
                     }
+                }
+                if jobs_pid
+                    .get(&pid_id)
+                    .is_some_and(|job| job.status == crate::job::JobStatus::Cancelled)
+                {
+                    crate::job::terminate_pid(pid);
                 }
             })
         })
@@ -10104,7 +10253,15 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
                 spawn_error: Some(e.to_string()),
             },
         };
+        let job_status = if outcome.spawn_error.is_some() {
+            crate::job::JobStatus::Error
+        } else {
+            crate::job::JobStatus::Completed
+        };
         shell_finish_local(&state, &thread_id, outcome);
+        if let Some(done) = jobs.finish(&thread_id, job_status) {
+            crate::job::publish_updated(&bus, &done);
+        }
     });
     Json(located(&s.directory, response_info)).into_response()
 }
@@ -14874,20 +15031,83 @@ async fn machine_link_upgrade(State(s): State<crate::AppState>, req: axum::extra
         .into_response()
 }
 
-async fn job_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
-    if let Some(session_id) = q.get("sessionID") {
+fn job_query_invalid(field: &str, message: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::BAD_REQUEST,
+        crate::types::err_body(
+            "InvalidRequestError",
+            message,
+            vec![("kind", json!("Query")), ("field", json!(field))],
+        ),
+    )
+}
+
+async fn job_list(State(s): State<crate::AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> axum::response::Response {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let session_id = match crate::query_one(&pairs, "sessionID") {
+        Some(value) if value.is_empty() => {
+            return job_query_invalid("sessionID", "Expected a session ID string, got empty string");
+        }
+        Some(value) => Some(value),
+        None => None,
+    };
+    let kind = match crate::query_one(&pairs, "kind") {
+        Some(value) => match crate::job::JobKind::parse(&value) {
+            Some(kind) => Some(kind),
+            None => {
+                return job_query_invalid(
+                    "kind",
+                    &format!("Expected one of shell, subagent, image, video, codemode; got {value:?}"),
+                );
+            }
+        },
+        None => None,
+    };
+    let status = match crate::query_one(&pairs, "status") {
+        Some(value) => match crate::job::JobStatus::parse(&value) {
+            Some(status) => Some(status),
+            None => {
+                return job_query_invalid(
+                    "status",
+                    &format!("Expected one of running, completed, error, cancelled; got {value:?}"),
+                );
+            }
+        },
+        None => None,
+    };
+    let descendants = match crate::query_one(&pairs, "descendants") {
+        Some(value) if value == "true" => true,
+        Some(value) if value == "false" => false,
+        Some(value) => {
+            return job_query_invalid("descendants", &format!("Expected \"true\" or \"false\", got {value:?}"));
+        }
+        None => false,
+    };
+    if let Some(session_id) = session_id.as_deref() {
         if !session_exists(&s, session_id) {
             return session_not_found_resp(session_id);
         }
     }
-    // No job store behind this route yet (populated listings need the
-    // injected Job.Service equivalent): known-session and unfiltered
-    // listings are the empty located list, as the former stub answered.
-    Json(located(&s.directory, json!([]))).into_response()
+    let parent_of =
+        |session_id: &str| session_info(&s, session_id).and_then(|info| info.get("parentID").and_then(Value::as_str).map(str::to_owned));
+    let items = s.jobs.list(
+        &crate::job::JobFilter {
+            session_id,
+            kind,
+            status,
+            descendants,
+        },
+        &parent_of,
+    );
+    let data: Vec<Value> = items.iter().map(crate::job::JobInfo::to_json).collect();
+    Json(json!({"data": data})).into_response()
 }
 
-async fn job_cancel(Path(_id): Path<String>) -> StatusCode {
-    StatusCode::NO_CONTENT
+async fn job_cancel(State(s): State<crate::AppState>, Path(id): Path<String>) -> axum::response::Response {
+    if let Some(info) = s.jobs.cancel(&id) {
+        crate::job::publish_updated(&s.bus, &info);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 // --- machines: local subset (docs/r6-machine-notes.md §4) ---
@@ -17704,11 +17924,12 @@ fn session_is_running(id: &str) -> bool {
 
 /// Spawn `run_prompt` like main's `session_prompt`, tracking the session
 /// in `RUNNING_SESSIONS` so `experimental.session.wait` can poll it.
-fn spawn_session_run(engine: std::sync::Arc<crate::session::Engine>, id: String, text: String) {
+fn spawn_session_run(engine: std::sync::Arc<crate::session::Engine>, jobs: std::sync::Arc<crate::job::JobStore>, id: String, text: String) {
     running_mark(&id);
     tokio::spawn(async move {
         let result = engine.run_prompt_supervised(&id, text, Vec::new(), Vec::new()).await;
         running_clear(&id);
+        crate::job::finish_subagent(&engine, &jobs, &engine.bus, &id, result.is_ok());
         if let Err(e) = result {
             engine
                 .bus
@@ -17882,7 +18103,7 @@ async fn session_command(State(s): State<crate::AppState>, Path(id): Path<String
     }
     let delivery = parsed.get("delivery").and_then(Value::as_str).unwrap_or("steer");
     s.engine.enqueue(&id, "user", payload, delivery);
-    spawn_session_run(s.engine.clone(), id, substituted);
+    spawn_session_run(s.engine.clone(), s.jobs.clone(), id, substituted);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -17890,8 +18111,9 @@ async fn session_background(State(s): State<crate::AppState>, Path(id): Path<Str
     if !session_exists(&s, &id) {
         return session_not_found_resp(&id).into_response();
     }
-    // No async/backgroundable tool registry exists (tools run synchronously
-    // inside run_prompt): idle no-op, correct per spec for idle sessions.
+    for info in s.jobs.background_session(&id) {
+        crate::job::publish_updated(&s.bus, &info);
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -18470,7 +18692,7 @@ async fn session_skill_activate(State(s): State<crate::AppState>, Path(id): Path
     s.engine.db.insert_event(Some(&id), "session.skill.activated", &event_data).ok();
     let resume = parsed.get("resume").and_then(Value::as_bool).unwrap_or(true);
     if resume {
-        spawn_session_run(s.engine.clone(), id, String::new());
+        spawn_session_run(s.engine.clone(), s.jobs.clone(), id, String::new());
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -19163,6 +19385,7 @@ mod video_generation_tests {
             pairing: Arc::new(crate::pairing::PairingStore::default()),
             service_status: crate::service_status::SharedServiceStatus::new(),
             workerd: None,
+            jobs: Arc::new(crate::job::JobStore::new()),
         }
     }
 
@@ -19456,6 +19679,7 @@ mod media_blob_tests {
             pairing: Arc::new(crate::pairing::PairingStore::default()),
             service_status: crate::service_status::SharedServiceStatus::new(),
             workerd: None,
+            jobs: Arc::new(crate::job::JobStore::new()),
         }
     }
 
