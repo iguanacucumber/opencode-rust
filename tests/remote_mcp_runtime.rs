@@ -1334,17 +1334,18 @@ fn remote_mcp_routes_lifecycle_and_error_statuses() {
     assert_eq!(status, 204);
     assert!(status_row(server.port, "dynamic").is_none(), "removed remote gone from statuses");
 
-    // Invalid configured remote reports a failed status row; connect refuses
-    // it with a validation error before mutating runtime state.
+    // Invalid configured remote reports a failed status row; connecting it is
+    // a no-op ACK because the failed status is already authoritative.
     let (status, body) = http_post(server.port, "/api/experimental/mcp/bad/connect", "");
-    assert_eq!(status, 400, "bad connect body: {body}");
+    assert_eq!(status, 204, "bad connect body: {body}");
     let bad = wait_status(server.port, "bad", "failed");
     assert!(
         bad["status"]["error"].as_str().unwrap_or("").contains("Invalid MCP server URL"),
         "bad={bad}"
     );
 
-    // Runtime add validates before mutating overrides/tombstones/handles.
+    // Schema-valid remote config with semantic header error is stored and
+    // reported as failed; structural validation is covered by local_mcp_runtime.
     let bad_headers = json!({
         "config": {
             "type": "remote",
@@ -1354,12 +1355,9 @@ fn remote_mcp_routes_lifecycle_and_error_statuses() {
     })
     .to_string();
     let (status, body) = http_put(server.port, "/api/experimental/mcp/badheaders", &bad_headers);
-    assert_eq!(status, 400, "badheaders body: {body}");
-    assert!(body.contains("header"), "badheaders body: {body}");
-    assert!(
-        status_row(server.port, "badheaders").is_none(),
-        "invalid add must not mutate runtime state"
-    );
+    assert_eq!(status, 204, "badheaders body: {body}");
+    let row = wait_status(server.port, "badheaders", "failed");
+    assert!(row["status"]["error"].as_str().unwrap_or("").contains("header"), "row={row}");
 
     // Startup timeout and auth failure (without leaking configured secret).
     let (status, _) = http_post(server.port, "/api/experimental/mcp/slow/connect", "");

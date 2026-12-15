@@ -3291,7 +3291,17 @@ fn event_non_public_bus_types_not_delivered() {
         r#"{"integrationID":"round20-gate","value":"sk-s","activate":true}"#,
     );
     assert_eq!(resp.status, 200, "gate sentinel credential body: {}", resp.body);
-    let frame = conn.read_frame(Duration::from_secs(5));
+    // Credential creation publishes credential.updated then
+    // credential.switched; skip the public updated frame.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let frame = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for credential.switched");
+        let frame = conn.read_frame(remaining);
+        if frame.contains("\"type\":\"credential.switched\"") {
+            break frame;
+        }
+    };
     assert!(
         frame.contains("\"type\":\"credential.switched\""),
         "public credential.switched still delivered after gated event: {frame}"
