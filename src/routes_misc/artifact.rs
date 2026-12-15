@@ -844,12 +844,47 @@ pub(crate) async fn shim_usage_override(body: axum::body::Bytes) -> impl IntoRes
     }
 }
 
+/// Test-only seam for an injected fake `Generate.video` provider: the shim
+/// probes the fake once at boot (start/status/result) and reports the bytes
+/// + mime; Rust then owns the job lifecycle, blob store, restart reads, and
+/// blob-deletion semantics.
+pub(crate) async fn shim_video_override(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    match parsed.get("mode").and_then(Value::as_str) {
+        Some("fake_provider") => {
+            let bytes_b64 = parsed.get("bytesBase64").and_then(Value::as_str).unwrap_or("");
+            let bytes = crate::routes_misc::env_heap::base64_decode(bytes_b64);
+            match bytes {
+                Some(bytes) if !bytes.is_empty() && bytes.len() <= crate::routes_misc::VIDEO_MAX_BYTES => {
+                    crate::routes_misc::set_video_override(Some(parsed));
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                _ => err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::invalid_request("fake_provider override requires non-empty bytesBase64 within size limit"),
+                )
+                .into_response(),
+            }
+        }
+        Some("none") | None => {
+            crate::routes_misc::set_video_override(None);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown video override mode: {other}")),
+        )
+        .into_response(),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
         .route("/__rust_shim/sdk_plugin_pending", post(shim_sdk_plugin_pending))
         .route("/__rust_shim/generate_override", post(shim_generate_override))
         .route("/__rust_shim/usage_override", post(shim_usage_override))
+        .route("/__rust_shim/video_override", post(shim_video_override))
 }
 
 pub(crate) async fn artifact_list(

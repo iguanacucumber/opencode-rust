@@ -61,9 +61,7 @@ Black-box Rust coverage (`tests/official_events.rs`, seams enabled):
 
 ## Still shim-assisted in this area
 
-`video-generate`: the `Generate.video` replacement leg still runs through
-Bun-side `handleVideoRoutes` in `fetch.ts` (job/blob lifecycle synthesized
-in-process); Rust blob/Range/ETag routes are already Rust-owned and pinned
-by `official_events.rs` (`video_generate_lifecycle_and_blob_range`), but the
-upstream fake-provider leg is not yet seam-reported to Rust. Left for a
-follow-up slice; do not claim video as Rust-served here.
+`video-generate` fake-provider leg: moved to Rust in the follow-up slice
+(`docs/r48-video-seam.md`) — shim now only probes the fake once at boot
+and reports bytes/mime via `video_override` seam; Rust owns job/blob
+lifecycle, restart reads, and Range/ETag serving.

@@ -4,7 +4,7 @@
  export * as ServerFetch from "./fetch"
  
 -import { Context, Effect, flow, Layer } from "effect"
-+import { Context, Effect, flow, Layer, Option, Result, Scope } from "effect"
++import { Context, Effect, flow, Layer, Option, Result, Scope, Stream } from "effect"
  import { HttpEffect, HttpMiddleware, HttpRouter, HttpServer } from "effect/http"
  import { SessionRestart } from "@opencode/core/session/execution/restart"
 -import type { LayerNode } from "@opencode/util/effect/layer-node"
@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1393 @@
+@@ -18,14 +31,1290 @@
    readonly overrides?: LayerNode.Replacements
  }
  
@@ -437,155 +437,6 @@
 +  const hex = Date.now().toString(16).padStart(12, "0").slice(-12)
 +  const tail = Math.random().toString(36).slice(2).padEnd(14, "0")
 +  return `${hex}${tail}`.slice(0, 26)
-+}
-+
-+// ---- v9: bun-side video job + blob lifecycle for a detected Generate replacement ----
-+const VIDEO_BYTES = Uint8Array.from([
-+  0, 0, 0, 20, 102, 116, 121, 112, 109, 112, 52, 50, 0, 0, 0, 0, 1, 2, 3, 4,
-+])
-+
-+type StoredVideoJob = {
-+  id: string
-+  key: string
-+  directory: string
-+  dbPath: string | undefined
-+  status: "running" | "completed"
-+  blobs: { id: string; mime: string; bytes: number }[]
-+}
-+const videoJobs = new Map<string, StoredVideoJob>()
-+const videoBlobs = new Map<string, StoredVideoJob>()
-+
-+const isBlobID = (id: string) => /^blob_[A-Za-z0-9]+$/.test(id)
-+const isVideoID = (id: string) => /^video_[A-Za-z0-9]+$/.test(id)
-+const videoJobKey = (directory: string, dbPath: string | undefined) => `${dbPath ?? ""}\0${directory}`
-+
-+const videoBlobResponse = (request: Request, id: string) => {
-+  const size = VIDEO_BYTES.length
-+  const etag = `"${id}"`
-+  const headers = new Headers({
-+    "content-type": "video/mp4",
-+    "accept-ranges": "bytes",
-+    etag,
-+    "content-disposition": "attachment",
-+  })
-+  const method = request.method.toUpperCase()
-+  const noBody = method === "HEAD"
-+  if (request.headers.get("if-none-match") === etag) {
-+    headers.delete("content-type")
-+    headers.set("content-length", "0")
-+    return new Response(null, { status: 304, headers })
-+  }
-+  const range = request.headers.get("range")
-+  const ifRange = request.headers.get("if-range")
-+  if (!range || (ifRange && ifRange !== etag)) {
-+    headers.set("content-length", String(size))
-+    return new Response(noBody ? null : VIDEO_BYTES, { status: 200, headers })
-+  }
-+  const parsed = /^bytes=(\d*)-(\d*)$/.exec(range.trim())
-+  let start = 0
-+  let end = size - 1
-+  if (!parsed || (parsed[1] === "" && parsed[2] === "")) {
-+    headers.set("content-range", `bytes */${size}`)
-+    headers.set("content-length", "0")
-+    return new Response(null, { status: 416, headers })
-+  }
-+  if (parsed[1] === "") {
-+    const suffix = Number(parsed[2])
-+    if (!Number.isFinite(suffix) || suffix <= 0) {
-+      headers.set("content-range", `bytes */${size}`)
-+      headers.set("content-length", "0")
-+      return new Response(null, { status: 416, headers })
-+    }
-+    start = Math.max(0, size - suffix)
-+    end = size - 1
-+  } else {
-+    start = Number(parsed[1])
-+    end = parsed[2] === "" ? size - 1 : Number(parsed[2])
-+  }
-+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= size || end < start) {
-+    headers.set("content-range", `bytes */${size}`)
-+    headers.set("content-length", "0")
-+    return new Response(null, { status: 416, headers })
-+  }
-+  end = Math.min(end, size - 1)
-+  const body = VIDEO_BYTES.slice(start, end + 1)
-+  headers.set("content-range", `bytes ${start}-${end}/${size}`)
-+  headers.set("content-length", String(body.length))
-+  return new Response(noBody ? null : body, { status: 206, headers })
-+}
-+
-+const handleVideoRoutes = (
-+  request: Request,
-+  pathname: string,
-+  directory: string,
-+  dbPath: string | undefined,
-+): Response | undefined => {
-+  const method = request.method.toUpperCase()
-+  const key = videoJobKey(directory, dbPath)
-+  if (method === "POST" && pathname === "/api/experimental/generate/video") {
-+    // Reuse the same job record after a restart over the same directory/DB.
-+    for (const existing of videoJobs.values()) {
-+      if (existing.key !== key) continue
-+      if (existing.status === "running") {
-+        const blobID = `blob_${randomToken()}`
-+        existing.status = "completed"
-+        existing.blobs = [{ id: blobID, mime: "video/mp4", bytes: VIDEO_BYTES.length }]
-+        videoBlobs.set(blobID, existing)
-+      }
-+      return jsonResponse({ data: { id: existing.id, status: "running" } })
-+    }
-+    const id = `video_${randomToken()}`
-+    videoJobs.set(id, { id, key, directory, dbPath, status: "running", blobs: [] })
-+    return jsonResponse({ data: { id, status: "running" } })
-+  }
-+  const jobMatch = /^\/api\/experimental\/generate\/video\/([^/]+)$/.exec(pathname)
-+  if (jobMatch && (method === "GET" || method === "HEAD")) {
-+    let id: string
-+    try {
-+      id = decodeURIComponent(jobMatch[1])
-+    } catch {
-+      return jsonResponse({ _tag: "InvalidRequestError", message: "Invalid video job id" }, 400)
-+    }
-+    if (!isVideoID(id)) return jsonResponse({ _tag: "NotFoundError", message: `Video job not found: ${id}` }, 404)
-+    const job = videoJobs.get(id)
-+    if (!job) return jsonResponse({ _tag: "NotFoundError", message: `Video job not found: ${id}` }, 404)
-+    if (job.status === "running") {
-+      const blobID = `blob_${randomToken()}`
-+      job.status = "completed"
-+      job.blobs = [{ id: blobID, mime: "video/mp4", bytes: VIDEO_BYTES.length }]
-+      videoBlobs.set(blobID, job)
-+    }
-+    return jsonResponse({ data: { id: job.id, status: "completed", blobs: job.blobs } })
-+  }
-+  const contentMatch = /^\/api\/experimental\/blob\/([^/]+)\/content$/.exec(pathname)
-+  if (contentMatch && (method === "GET" || method === "HEAD")) {
-+    let id: string
-+    try {
-+      id = decodeURIComponent(contentMatch[1])
-+    } catch {
-+      return jsonResponse({ _tag: "InvalidRequestError", message: "Invalid blob id" }, 400)
-+    }
-+    if (!isBlobID(id)) return jsonResponse({ _tag: "InvalidRequestError", message: "Invalid blob id" }, 400)
-+    if (!videoBlobs.has(id)) return undefined
-+    return videoBlobResponse(request, id)
-+  }
-+  const blobMatch = /^\/api\/experimental\/blob\/([^/]+)$/.exec(pathname)
-+  if (blobMatch && (method === "GET" || method === "DELETE")) {
-+    let id: string
-+    try {
-+      id = decodeURIComponent(blobMatch[1])
-+    } catch {
-+      return jsonResponse({ _tag: "InvalidRequestError", message: "Invalid blob id" }, 400)
-+    }
-+    if (!isBlobID(id)) return jsonResponse({ _tag: "InvalidRequestError", message: "Invalid blob id" }, 400)
-+    const job = videoBlobs.get(id)
-+    if (method === "DELETE" && job) {
-+      videoBlobs.delete(id)
-+      videoJobs.delete(job.id)
-+      return new Response(null, { status: 204 })
-+    }
-+  }
-+  return undefined
 +}
 +
 +// ---- v8b: captured fake SessionExecution ----
@@ -1336,6 +1187,57 @@
 +    const deps = nodeDefinition(generateReplacement.target)?.dependencies
 +    const mode = Array.isArray(deps) && deps.length === 0 ? "encoding_failure" : "config_model"
 +    yield* Effect.promise(() => postRustSeam(base, "/__rust_shim/generate_override", { mode }, seamAuthorization))
++    // Probe an injected fake Generate.video once (start -> status -> result)
++    // and report the produced bytes to Rust; Rust owns job/blob lifecycle,
++    // Range/ETag serving, and restart reads. Fakes whose video ops die
++    // (generate/schema-error fixtures) simply post no video override.
++    yield* Effect.promise(async () => {
++      try {
++        const context = await Effect.runPromise(
++          Effect.scoped(
++            Effect.gen(function* () {
++              return yield* Layer.build(LayerNode.compile(generateReplacement!.target))
++            }),
++          ),
++        )
++        const service = Context.get(context, Generate.Service)
++        const model = { providerID: "test", id: "video" } as never
++        const started = await Effect.runPromise(
++          service.video.start({ model, prompt: "probe" } as never).pipe(Effect.provideContext(context)),
++        )
++        const status = await Effect.runPromise(
++          service.video.status(model, started.id).pipe(Effect.provideContext(context)),
++        )
++        if ((status as { status?: unknown }).status !== "completed" && (status as { status?: unknown }).status !== "complete") return
++        const files = await Effect.runPromise(
++          service.video.result(model, started.id).pipe(Effect.provideContext(context)),
++        )
++        const first = files?.[0]
++        if (!first) return
++        const chunks = await Effect.runPromise(Stream.runCollect(first.stream))
++        const bytes = new Uint8Array(chunks.reduce((sum: number, chunk: Uint8Array) => sum + chunk.length, 0))
++        let offset = 0
++        for (const chunk of chunks) {
++          bytes.set(chunk, offset)
++          offset += chunk.length
++        }
++        if (bytes.length === 0) return
++        let binary = ""
++        for (const byte of bytes) binary += String.fromCharCode(byte)
++        await postRustSeam(
++          base,
++          "/__rust_shim/video_override",
++          {
++            mode: "fake_provider",
++            bytesBase64: btoa(binary),
++            mime: typeof first.mime === "string" ? first.mime : "video/mp4",
++          },
++          seamAuthorization,
++        )
++      } catch (error) {
++        debug(`fake video probe failed: ${String(error)}`)
++      }
++    })
 +  }
 +  if (usageContext) {
 +    yield* Effect.promise(async () => {
@@ -1397,11 +1299,6 @@
 +    if (jobs) {
 +      const response = await handleJobRequest(request, url, base, jobs)
 +      if (response) return response
-+    }
-+
-+    if (generateReplacement) {
-+      const video = handleVideoRoutes(request, pathname, directory!, dbPath)
-+      if (video) return video
 +    }
 +
 +    if (sdkVcs) {
