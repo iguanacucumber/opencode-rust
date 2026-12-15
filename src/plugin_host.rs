@@ -1766,6 +1766,18 @@ const shim = globalThis.__opencode_shim || {};
 export const Plugin = shim.Plugin || { define: (plugin) => plugin };
 export const definePlugin = Plugin.define;
 export const Rpc = shim.Rpc || { define: (definition) => definition };
+export const Worktree = shim.Worktree || {
+  OperationError: class WorktreeOperationError extends Error {
+    constructor(options) {
+      const value = typeof options === 'string' ? { message: options } : (options || {});
+      super(value.message === undefined ? 'Worktree operation failed' : String(value.message));
+      this.name = 'Worktree.OperationError';
+      this._tag = 'Worktree.OperationError';
+      if (value.forceRequired !== undefined) this.forceRequired = value.forceRequired;
+    }
+  },
+  StrategyID: { make: (value) => String(value) },
+};
 export const Tool = shim.Tool || { Error: class ToolError extends Error { constructor(options) { super(typeof options === 'string' ? options : options && options.message || 'Tool failed'); this._tag = 'Tool.Error'; this.name = 'Tool.Error'; if (options && typeof options === 'object') { this.metadata = options.metadata; this.error = options.error; } } } };
 export default Plugin;
 ";
@@ -1980,8 +1992,136 @@ pub(crate) fn has_pending_sdk_plugins(location: &str) -> bool {
     guard.get(&key).is_some_and(|set| !set.is_empty())
 }
 
+pub(crate) fn host_fs_mkdir(path: &str) -> bool {
+    if path.trim().is_empty() {
+        return false;
+    }
+    std::fs::create_dir_all(path).is_ok()
+}
+
+pub(crate) fn host_fs_realpath(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|value| value.display().to_string())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+pub(crate) fn host_fs_exists(path: &str) -> bool {
+    std::path::Path::new(path).exists()
+}
+
+/// Bounded local process execution for worktree plugin callbacks
+/// (`Bun.spawn`). Args/options arrive as JSON from the plugin host prelude;
+/// output is returned as JSON `{code, stdout, stderr}`.
+pub(crate) fn host_spawn(args_json: &str, options_json: &str) -> String {
+    let error_json = |message: String| {
+        serde_json::json!({"code": -1, "stdout": "", "stderr": message}).to_string()
+    };
+    let args: Vec<String> = match serde_json::from_str(args_json) {
+        Ok(value) => value,
+        Err(error) => return error_json(format!("Bun.spawn argv parse failed: {error}")),
+    };
+    if args.is_empty() || args.len() > 128 {
+        return error_json("Bun.spawn expects 1..128 argv entries".to_string());
+    }
+    if args.iter().any(|arg| arg.len() > 16 * 1024) {
+        return error_json("Bun.spawn argument too long".to_string());
+    }
+    let options: JsonValue = serde_json::from_str(options_json).unwrap_or(JsonValue::Null);
+    let mut command = std::process::Command::new(&args[0]);
+    command.args(&args[1..]);
+    if let Some(cwd) = options.get("cwd").and_then(JsonValue::as_str).filter(|value| !value.is_empty()) {
+        command.current_dir(cwd);
+    }
+    if let Some(env) = options.get("env").and_then(JsonValue::as_object) {
+        for (key, value) in env {
+            if let Some(text) = value.as_str() {
+                command.env(key, text);
+            }
+        }
+    }
+    match command.output() {
+        Ok(output) => {
+            let truncate = |bytes: &[u8]| -> String {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                if text.len() > 256 * 1024 {
+                    format!("{}... [truncated]", &text[..256 * 1024])
+                } else {
+                    text
+                }
+            };
+            serde_json::json!({
+                "code": output.status.code().unwrap_or(-1),
+                "stdout": truncate(&output.stdout),
+                "stderr": truncate(&output.stderr),
+            })
+            .to_string()
+        }
+        Err(error) => error_json(format!("Bun.spawn failed: {error}")),
+    }
+}
+
 fn host_request(location: &str, op: &str, payload: JsonValue) -> Result<JsonValue, String> {
     crate::plugin_rpc::host_request(location, op, payload)
+}
+
+fn worktree_host_request(
+    location: &str,
+    boot: &JsonValue,
+    op: &str,
+    payload: JsonValue,
+) -> Result<JsonValue, String> {
+    crate::plugin_rpc::host_request_with_boot(location, Some(boot.clone()), op, payload)
+}
+
+/// Bootstrap the Rust plugin host for a worktree project's canonical plugin
+/// config location and return the JS engine's strategy/row snapshot.
+pub(crate) fn plugin_worktree_boot(location: &str, boot: &JsonValue) -> Result<JsonValue, String> {
+    worktree_host_request(location, boot, "worktree_boot", boot.clone())
+}
+
+/// Create through a selected plugin worktree strategy. `input` carries the
+/// precomputed `{directory, sourceDirectory, branch?}` target.
+pub(crate) fn plugin_worktree_create(
+    location: &str,
+    boot: &JsonValue,
+    strategy_id: &str,
+    input: &JsonValue,
+) -> Result<JsonValue, String> {
+    let payload = serde_json::json!({
+        "boot": boot,
+        "projectID": boot.get("projectID").cloned().unwrap_or(JsonValue::Null),
+        "strategyID": strategy_id,
+        "input": input,
+    });
+    worktree_host_request(location, boot, "worktree_create", payload)
+}
+
+pub(crate) fn plugin_worktree_remove(
+    location: &str,
+    boot: &JsonValue,
+    strategy_id: &str,
+    input: &JsonValue,
+) -> Result<JsonValue, String> {
+    let payload = serde_json::json!({
+        "boot": boot,
+        "projectID": boot.get("projectID").cloned().unwrap_or(JsonValue::Null),
+        "strategyID": strategy_id,
+        "input": input,
+    });
+    worktree_host_request(location, boot, "worktree_remove", payload)
+}
+
+pub(crate) fn plugin_worktree_refresh(
+    location: &str,
+    boot: &JsonValue,
+    roots: &[String],
+) -> Result<JsonValue, String> {
+    let payload = serde_json::json!({
+        "boot": boot,
+        "projectID": boot.get("projectID").cloned().unwrap_or(JsonValue::Null),
+        "roots": roots,
+    });
+    worktree_host_request(location, boot, "worktree_refresh", payload)
 }
 
 fn is_no_host(error: &str) -> bool {
@@ -2228,6 +2368,57 @@ pub(crate) async fn plugin_artifact_call_async(location: &str, provider: &str, o
         .map_err(|error| format!("plugin artifact task failed: {error}"))?
 }
 
+pub(crate) async fn plugin_worktree_boot_async(location: &str, boot: &JsonValue) -> Result<JsonValue, String> {
+    let location = location.to_string();
+    let boot = boot.clone();
+    tokio::task::spawn_blocking(move || plugin_worktree_boot(&location, &boot))
+        .await
+        .map_err(|error| format!("plugin worktree boot task failed: {error}"))?
+}
+
+pub(crate) async fn plugin_worktree_create_async(
+    location: &str,
+    boot: &JsonValue,
+    strategy_id: &str,
+    input: &JsonValue,
+) -> Result<JsonValue, String> {
+    let location = location.to_string();
+    let boot = boot.clone();
+    let strategy_id = strategy_id.to_string();
+    let input = input.clone();
+    tokio::task::spawn_blocking(move || plugin_worktree_create(&location, &boot, &strategy_id, &input))
+        .await
+        .map_err(|error| format!("plugin worktree create task failed: {error}"))?
+}
+
+pub(crate) async fn plugin_worktree_remove_async(
+    location: &str,
+    boot: &JsonValue,
+    strategy_id: &str,
+    input: &JsonValue,
+) -> Result<JsonValue, String> {
+    let location = location.to_string();
+    let boot = boot.clone();
+    let strategy_id = strategy_id.to_string();
+    let input = input.clone();
+    tokio::task::spawn_blocking(move || plugin_worktree_remove(&location, &boot, &strategy_id, &input))
+        .await
+        .map_err(|error| format!("plugin worktree remove task failed: {error}"))?
+}
+
+pub(crate) async fn plugin_worktree_refresh_async(
+    location: &str,
+    boot: &JsonValue,
+    roots: &[String],
+) -> Result<JsonValue, String> {
+    let location = location.to_string();
+    let boot = boot.clone();
+    let roots = roots.to_vec();
+    tokio::task::spawn_blocking(move || plugin_worktree_refresh(&location, &boot, &roots))
+        .await
+        .map_err(|error| format!("plugin worktree refresh task failed: {error}"))?
+}
+
 #[cfg(test)]
 mod ts_tests {
     use super::*;
@@ -2443,6 +2634,142 @@ mod host_tests {
         assert!(has_pending_sdk_plugins(&location));
         set_sdk_plugin_pending(&location, "other", false);
         assert!(!has_pending_sdk_plugins(&location));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worktree_plugin_host_boot_create_refresh_remove_roundtrip() {
+        init_log();
+        let root = temp_root("worktree");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["-c", "user.email=test@opencode.test", "-c", "user.name=Test", "commit", "--allow-empty", "-q", "-m", "root"]);
+
+        let destination = root.join("copies");
+        let plugin = r#"
+import { Plugin, Worktree } from "@opencode/plugin"
+
+export default Plugin.define({
+  id: "test.worktree",
+  async setup(ctx) {
+    const id = typeof ctx.options.strategy === "string" ? ctx.options.strategy : "test-copy"
+    await ctx.worktree.transform((editor) =>
+      editor.add({
+        id,
+        async create(input, { signal }) {
+          await git(
+            input.sourceDirectory,
+            ["worktree", "add", "--detach", "--", input.directory, input.branch ?? "HEAD"],
+            signal,
+          )
+          await ctx.storage.set(`tree:${input.directory}`, input.sourceDirectory)
+          return { directory: input.directory }
+        },
+        async remove(input, { signal }) {
+          const source = await ctx.storage.get(`tree:${input.directory}`)
+          if (typeof source !== "string") throw new Worktree.OperationError({ message: "Worktree source not found" })
+          await git(source, ["worktree", "remove", ...(input.force ? ["--force"] : []), input.directory], signal, !input.force)
+          await ctx.storage.remove(`tree:${input.directory}`)
+        },
+        async list(sourceDirectory, { signal }) {
+          signal.throwIfAborted()
+          const rows = await ctx.storage.scan({ prefix: "tree:" })
+          return rows.entries
+            .filter((row) => row.value === sourceDirectory)
+            .map((row) => ({ directory: row.key.slice(5), type: "worktree" }))
+        },
+      }),
+    )
+  },
+})
+
+async function git(directory, args, signal, forceRequired = false) {
+  const child = Bun.spawn(["git", "-C", directory, ...args], { stdout: "pipe", stderr: "pipe", signal })
+  const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+  if (code !== 0) throw new Worktree.OperationError({ message: stderr, forceRequired })
+}
+"#;
+        let delegate = r#"
+import { Plugin } from "@opencode/plugin"
+
+export default Plugin.define({
+  id: "test.worktree-delegate",
+  async setup(ctx) {
+    const projectID = ctx.options.projectID ?? ctx.location.project.id
+    if (typeof projectID !== "string") throw new Error("Missing target project")
+    await ctx.worktree.create({ projectID, name: "delegated" })
+  },
+})
+"#;
+        write_file(&repo, "worktree-plugin/index.ts", plugin);
+        write_file(&repo, "worktree-delegate/index.ts", delegate);
+        let config = json!({
+            "worktree": {"directory": destination.display().to_string()},
+            "plugins": [
+                {"package": "./worktree-plugin", "options": {"strategy": "target-copy"}},
+                {"package": "./worktree-delegate"},
+            ],
+        });
+        write_file(&repo, "opencode.json", &config.to_string());
+
+        let repo_str = repo.display().to_string();
+        let dest_str = destination.display().to_string();
+        let boot = json!({
+            "projectID": "proj_test",
+            "configDirectory": root.display().to_string(),
+            "roots": [repo_str],
+            "destination": dest_str,
+            "location": {
+                "directory": repo_str,
+                "project": {"id": "proj_test", "directory": repo_str, "canonical": repo_str},
+            },
+        });
+        let booted = plugin_worktree_boot(&repo_str, &boot).expect("worktree boot");
+        assert_eq!(booted["selected"], json!("target-copy"), "selected strategy: {booted}");
+        let delegated = destination.join("delegated");
+        assert!(delegated.is_dir(), "delegate setup created directory: {booted}");
+        assert!(
+            booted["rows"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["directory"] == json!(delegated.display().to_string()) && row["strategy"] == json!("target-copy"))),
+            "delegate setup row recorded: {booted}"
+        );
+        let refreshed = plugin_worktree_refresh(&repo_str, &boot, &[repo_str.clone()]).expect("worktree refresh");
+        assert!(
+            refreshed["entries"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["directory"] == json!(delegated.display().to_string()) && row["strategy"] == json!("target-copy"))),
+            "strategy list discovers delegated worktree: {refreshed}"
+        );
+
+        let custom = destination.join("custom");
+        let created = plugin_worktree_create(
+            &repo_str,
+            &boot,
+            "target-copy",
+            &json!({"directory": custom.display().to_string(), "sourceDirectory": repo_str, "branch": "HEAD"}),
+        )
+        .expect("worktree create");
+        assert_eq!(created["kind"], json!("ok"), "create result: {created}");
+        assert!(custom.is_dir(), "created target exists: {created}");
+        let removed = plugin_worktree_remove(
+            &repo_str,
+            &boot,
+            "target-copy",
+            &json!({"directory": custom.display().to_string(), "force": false}),
+        )
+        .expect("worktree remove");
+        assert_eq!(removed["kind"], json!("ok"), "remove result: {removed}");
+        assert!(!custom.exists(), "removed target deleted");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -198,13 +198,17 @@ fn plugin_version() -> String {
 /// calls join the one in-flight load (the registry lock is held across
 /// the load handshake).
 fn ensure_loaded(location: &str) -> Arc<LocationHandle> {
+    ensure_loaded_with_boot(location, None)
+}
+
+fn ensure_loaded_with_boot(location: &str, boot: Option<JsonValue>) -> Arc<LocationHandle> {
     let key = location_key(location);
     let mut map = locations().lock().unwrap_or_else(|err| err.into_inner());
     if let Some(handle) = map.get(&key) {
         return Arc::clone(handle);
     }
     let targets = discover(location);
-    let handle = spawn_location(location, targets);
+    let handle = spawn_location(location, targets, boot);
     map.insert(key, Arc::clone(&handle));
     handle
 }
@@ -218,7 +222,7 @@ fn ensure_loaded_with_targets(location: &str, targets: Vec<PluginTarget>) -> Arc
     if let Some(handle) = map.get(&key) {
         return Arc::clone(handle);
     }
-    let handle = spawn_location(location, targets);
+    let handle = spawn_location(location, targets, None);
     map.insert(key, Arc::clone(&handle));
     handle
 }
@@ -229,6 +233,25 @@ fn ensure_loaded_with_targets(location: &str, targets: Vec<PluginTarget>) -> Arc
 /// plugin thread.
 pub(crate) fn host_request(location: &str, op: &str, payload: JsonValue) -> Result<JsonValue, String> {
     let handle = ensure_loaded(location);
+    send_host_request(&handle, op, payload)
+}
+
+/// Like [`host_request`], but injects worktree boot metadata into the JS
+/// context before plugins load (needed when a plugin's setup calls
+/// `ctx.worktree.create` using project location/roots). If the location's
+/// thread already exists the boot payload is ignored here and later
+/// `worktree_boot` host ops update the JS engine state.
+pub(crate) fn host_request_with_boot(
+    location: &str,
+    boot: Option<JsonValue>,
+    op: &str,
+    payload: JsonValue,
+) -> Result<JsonValue, String> {
+    let handle = ensure_loaded_with_boot(location, boot);
+    send_host_request(&handle, op, payload)
+}
+
+fn send_host_request(handle: &Arc<LocationHandle>, op: &str, payload: JsonValue) -> Result<JsonValue, String> {
     let Some(tx) = &handle.tx else {
         return Err(crate::plugin_host::NO_PLUGIN_HOST.to_string());
     };
@@ -250,7 +273,7 @@ pub(crate) fn host_request(location: &str, op: &str, payload: JsonValue) -> Resu
     }
 }
 
-fn spawn_location(location: &str, targets: Vec<PluginTarget>) -> Arc<LocationHandle> {
+fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonValue>) -> Arc<LocationHandle> {
     let meta = Arc::new(Mutex::new(HashMap::new()));
     let events = Arc::new(Mutex::new(VecDeque::new()));
     let plugins = Arc::new(Mutex::new(Vec::new()));
@@ -268,9 +291,10 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>) -> Arc<LocationHan
     let thread_events = Arc::clone(&events);
     let thread_plugins = Arc::clone(&plugins);
     let thread_location = location.to_string();
+    let thread_boot = boot;
     let spawned = std::thread::Builder::new()
         .name("plugin-rpc".to_string())
-        .spawn(move || thread_main(rx, targets, thread_meta, thread_events, thread_plugins, thread_location, ready_tx));
+        .spawn(move || thread_main(rx, targets, thread_meta, thread_events, thread_plugins, thread_location, thread_boot, ready_tx));
     match spawned {
         Ok(_) => {
             // Load-to-settlement before any lookup proceeds (§6.2).
@@ -415,6 +439,7 @@ fn thread_main(
     events: Arc<Mutex<VecDeque<PluginEvent>>>,
     plugins: Arc<Mutex<Vec<LoadedPlugin>>>,
     location: String,
+    boot: Option<JsonValue>,
     ready: mpsc::Sender<()>,
 ) {
     let roots: Vec<PathBuf> = targets.iter().map(|target| target.root.clone()).collect();
@@ -437,6 +462,19 @@ fn thread_main(
     };
     context.with(|ctx| {
         install_host_fns(&ctx, &meta, &events, &location);
+        if let Some(boot) = boot.as_ref() {
+            match serde_json::to_string(boot) {
+                Ok(text) => {
+                    let literal = serde_json::to_string(&text).unwrap_or_else(|_| "\"{}\"".to_string());
+                    if let Err(error) = ctx.eval::<(), _>(format!("globalThis.__opencode_boot_meta = JSON.parse({literal})")) {
+                        tracing::warn!(target: "plugin_rpc", location, error = %err_message(&ctx, &error), "plugin worktree boot metadata eval failed");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(target: "plugin_rpc", location, error = %error, "plugin worktree boot metadata encode failed");
+                }
+            }
+        }
         if let Err(error) = ctx.eval::<(), _>(PRELUDE) {
             tracing::error!(target: "plugin_rpc", location, error = %err_message(&ctx, &error), "plugin rpc prelude failed");
             let _ = ready.send(());
@@ -550,6 +588,24 @@ fn install_host_fns(
     });
     if let Ok(event_fn) = event_fn {
         let _ = ctx.globals().set("__opencode_rpc_event", event_fn);
+    }
+    // Worktree plugin host filesystem/process callbacks. These are direct
+    // synchronous calls on the JS thread (never through the location channel),
+    // so plugin setup/callbacks can create worktrees or spawn local git while
+    // already inside a host dispatch.
+    if let Ok(func) = Function::new(ctx.clone(), |path: String| crate::plugin_host::host_fs_mkdir(&path)) {
+        let _ = ctx.globals().set("__opencode_fs_mkdir", func);
+    }
+    if let Ok(func) = Function::new(ctx.clone(), |path: String| crate::plugin_host::host_fs_realpath(&path)) {
+        let _ = ctx.globals().set("__opencode_fs_realpath", func);
+    }
+    if let Ok(func) = Function::new(ctx.clone(), |path: String| crate::plugin_host::host_fs_exists(&path)) {
+        let _ = ctx.globals().set("__opencode_fs_exists", func);
+    }
+    if let Ok(func) = Function::new(ctx.clone(), |args: String, options: String| {
+        crate::plugin_host::host_spawn(&args, &options)
+    }) {
+        let _ = ctx.globals().set("__opencode_spawn", func);
     }
 }
 
@@ -895,8 +951,21 @@ fn outcome_from_json(value: &JsonValue) -> PluginOutcome {
 // ---------------------------------------------------------------------------
 
 const SHIM_PLUGIN_SOURCE: &str = r"
-export const Plugin = {
+const shim = globalThis.__opencode_shim || {};
+export const Plugin = shim.Plugin || {
   define: (plugin) => plugin,
+};
+export const Worktree = shim.Worktree || {
+  OperationError: class OperationError extends Error {
+    constructor(options) {
+      const value = typeof options === 'string' ? { message: options } : (options || {});
+      super(value.message === undefined ? 'Worktree operation failed' : String(value.message));
+      this.name = 'Worktree.OperationError';
+      this._tag = 'Worktree.OperationError';
+      if (value.forceRequired !== undefined) this.forceRequired = value.forceRequired;
+    }
+  },
+  StrategyID: { make: (value) => String(value) },
 };
 export function definePlugin(plugin) {
   return plugin;

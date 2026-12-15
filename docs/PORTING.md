@@ -344,7 +344,7 @@ stores (see Limitations).
 | Rust ported official suites | **366 active pass, 0 fail, 7 pending** | `tests/official_*.rs`; **366 active** (incl. 3 auth regressions, 5 session-stream tests, machine-routes pins, shell/spawn legs r42–r45, RPC trio flipped r47, phase-0 known-method leg, windows-share leg); pending = 7 `#[ignore]` anchors (5 events + 2 experimental + 0 mcp); recomputed by anchored grep (373 `official_*` `#[test]`/`#[tokio::test]` attrs − 7 ignores = 366); bot block confirms 366/366, 7 pending (HEAD `cb49fc9`); newer suites in separate non-`official_*` files (`tests/automation_events.rs`, `tests/automation_scheduler.rs`, `tests/blob_store.rs`, `tests/local_mcp_runtime.rs`, `tests/remote_mcp_runtime.rs`) do not change the official count |
 | Upstream A | **64/64 pass, 0 fail** | 23 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot), `browser-tunnel` 2 gated (r42), and `machine-routes` 7 Rust-served via process shim + real WS link (r46); arithmetic: 57/57 (22 files) + machine-routes 7 = 64/64 (23 files) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2; `integration-policy` now Rust-forwarded via createRoutes (r46) |
-| Upstream C-partial | **36/36 pass, 0 fail** | 15 files (upstream-c `FILES=` list, grep-counted): `artifact` 1, `client-mcp` 6, `codemode-api` 1, `job` 1, `machine-workspace-routes` 2, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 = 36 (per-file passes sum to 36 in the cached `upstream-c.json`, verified r46). r46 `createRoutes` forwarder: `codemode-api`/`remote-access` (2 HTTP tests; third is upstream TS boot)/`provider` Rust-forwarded; r48 provider pending-window filtering/404 is Rust-owned via env-gated seam (`docs/r48-provider-pending.md`); r48 `createEmbeddedRoutes` forwarder: `session-admit-location` Rust-forwarded (Session create/inbox HTTP proxies; Location keys via Rust `/api/debug/location`; `docs/r48-session-admit-forwarder.md`); r48 `artifact` fully Rust-served via Rust plugin host + env-gated artifact transform seam for provider removal (`docs/r48-artifact-transform.md`); `client-mcp` remains upstream TS graph via `RUST_SHIM_ROUTES=0`; other intercepts remain shim-assisted |
+| Upstream C-partial | **36/36 pass, 0 fail** | 15 files (upstream-c `FILES=` list, grep-counted): `artifact` 1, `client-mcp` 6, `codemode-api` 1, `job` 1, `machine-workspace-routes` 2, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 = 36 (per-file passes sum to 36 in the cached `upstream-c.json`, verified r46). r46 `createRoutes` forwarder: `codemode-api`/`remote-access` (2 HTTP tests; third is upstream TS boot)/`provider` Rust-forwarded; r48 provider pending-window filtering/404 is Rust-owned via env-gated seam (`docs/r48-provider-pending.md`); r48 `createEmbeddedRoutes` forwarder: `session-admit-location` Rust-forwarded (Session create/inbox HTTP proxies; Location keys via Rust `/api/debug/location`; `docs/r48-session-admit-forwarder.md`); r48 `artifact` fully Rust-served via Rust plugin host + env-gated artifact transform seam for provider removal (`docs/r48-artifact-transform.md`); r48 `worktree` fully Rust-served (Bun-side worktree plugin engine removed from shim; Rust plugin host boots canonical project config, runs plugin strategies via `ctx.worktree`/`ctx.storage`/`ctx.location.project`, merges rows into inventory; `docs/r48-worktree-plugin-engine.md`); `client-mcp` remains upstream TS graph via `RUST_SHIM_ROUTES=0`; other intercepts remain shim-assisted |
 | Live provider smokes | **PASS** | Go: `opencode-go/deepseek-v4.1-flash` → `smoke-ok` persisted (the first candidate `glm-5.2` was rejected as not included in the account's Go plan). OpenRouter: `openrouter/meta/muse-ember-1.1:free` → `smoke-ok` persisted. Both manual and key-gated. |
 | Release bench, startup/latency | **~57 ms** spawn→first `/api/info` (57.3 ms, round-19) | 2026-12-13, `docs/PERF.md` Round 19-6, release binary 10,026,488 B; `/api/model` 0.77 ms avg, `/api/info` 0.56 ms avg (n=100); startup predates the streaming parse and may change slightly — not re-benched, no new figure claimed |
 | Release steady idle RSS, post-catalog-refresh | **21,940 KiB release** post Arc interning | 2026-12-13, `docs/PERF.md` Round 20 Arc interning: 415 models, flat ready→+10 s; streaming-parse step was 32.7 MiB release / 44.4 MiB debug (`Round 19 catalog memory fix`, flat over 24 s) — superseded; pre-fix ~108–109 MiB historical |
@@ -371,14 +371,17 @@ What these numbers do **not** mean:
   loaded TS server is not a like-for-like baseline either.
 - **C 36/36 is a runner ledger, not the strict C tally.** It is 36 passing
   cases across 15 files; several remain shim-assisted (Job/voice service
-  intercepts, VCS/worktree plugin hooks). Since r46 the `src/routes.ts`
+  intercepts, VCS hooks), while `worktree` is now fully Rust-served by the
+  r48 plugin-host worktree engine. Since r46 the `src/routes.ts`
   `createRoutes` forwarder sends `codemode-api`, `provider`, and the two HTTP
   tests of `remote-access` through Rust (provider pending filtering is now
   Rust-owned via the r48 seam; the third `remote-access` leg is an upstream TS boot because the C
   runner leaves `RUST_SHIM_PROCESS` unset); r48 forwards
   `session-admit-location` via `createEmbeddedRoutes` and makes `artifact`
   fully Rust-served (Rust plugin host + env-gated transform seam; see
-  `docs/r48-artifact-transform.md`). `client-mcp` is forced onto the
+  `docs/r48-artifact-transform.md`); r48 also moves the worktree plugin
+  engine into the Rust plugin host (`docs/r48-worktree-plugin-engine.md`).
+  `client-mcp` is forced onto the
   upstream TS graph because its fake Mcp/Tool/LocationLifecycle services live
   there. The strict C classification remains 4 Yes / 8 Partial / 37 No of 49
   C files unless a future round recounts it from Rust-served evidence.
@@ -561,8 +564,8 @@ What these numbers do **not** mean:
   round-19 auth regressions are active, so the ported suite is
   366 active / 0 fail — bot-confirmed block: 366/366 at `cb49fc9`.
 - A/B/C sums re-verified 2026-12-15 against the rebuilt binary (base
-  `6d8c057` + r46 changes): A 64/64 across 23 files, B 42/42, C 36/36, all
-  runners exit 0; Rust test suites 1783 passed, 0 failed. See
+  `6d8c057` + r46/r48 changes): A 64/64 across 23 files, B 42/42, C 36/36, all
+  runners exit 0; Rust test suites 1786 passed, 0 failed. See
   `docs/r46-strict-parity-slice.md` for the machine-routes enablement,
   machine file range/symlink/auth Rust fixes, createRoutes Rust forwarder
   (integration-policy/codemode-api/remote-access/provider), plus r48's

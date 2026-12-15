@@ -1119,6 +1119,85 @@ const Result = {
 };
 
 // ===========================================================================
+// Minimal Fetch Response + Bun.spawn emulation for worktree plugins
+// ===========================================================================
+
+if (typeof globalThis.Response === "undefined") {
+  globalThis.Response = class Response {
+    constructor(body, init) {
+      this.status = init && typeof init.status === "number" ? init.status : 200;
+      this.statusText = init && typeof init.statusText === "string" ? init.statusText : "";
+      this.ok = this.status >= 200 && this.status < 300;
+      this.headers = (init && init.headers) || {};
+      this._deferred = undefined;
+      if (body === undefined || body === null) {
+        this._body = "";
+      } else if (typeof body === "string") {
+        this._body = body;
+      } else if (body instanceof Uint8Array) {
+        this._body = new TextDecoder().decode(body);
+      } else if (body && typeof body.text === "function") {
+        this._deferred = body;
+      } else if (body && body.buffer) {
+        this._body = new TextDecoder().decode(new Uint8Array(body.buffer));
+      } else {
+        this._body = String(body);
+      }
+    }
+    async text() {
+      if (this._deferred) return String(await this._deferred.text());
+      return this._body === undefined ? "" : String(this._body);
+    }
+    async json() {
+      return JSON.parse(await this.text());
+    }
+    async arrayBuffer() {
+      const text = await this.text();
+      return new TextEncoder().encode(text).buffer;
+    }
+  };
+}
+
+if (typeof globalThis.Bun === "undefined") {
+  globalThis.Bun = {
+    spawn(command, options) {
+      if (!Array.isArray(command) || command.length === 0) throw new Error("Bun.spawn expects a non-empty argv array");
+      const opt = options && typeof options === "object" ? options : {};
+      if (opt.signal && opt.signal.aborted) {
+        const aborted = new Error("Aborted");
+        aborted.name = "AbortError";
+        throw aborted;
+      }
+      if (typeof globalThis.__opencode_spawn !== "function") {
+        throw new Error("Bun.spawn is not available in this plugin host");
+      }
+      const spawnOptions = {};
+      if (typeof opt.cwd === "string") spawnOptions.cwd = opt.cwd;
+      if (opt.env && typeof opt.env === "object") spawnOptions.env = opt.env;
+      const raw = globalThis.__opencode_spawn(JSON.stringify(command.map((value) => String(value))), JSON.stringify(spawnOptions));
+      let result;
+      try {
+        result = JSON.parse(String(raw));
+      } catch (error) {
+        throw new Error("Bun.spawn returned invalid result: " + __hostErrMsg(error));
+      }
+      if (opt.signal && opt.signal.aborted) {
+        const aborted = new Error("Aborted");
+        aborted.name = "AbortError";
+        throw aborted;
+      }
+      return {
+        exited: Promise.resolve(typeof result.code === "number" ? result.code : -1),
+        stdout: typeof result.stdout === "string" ? result.stdout : "",
+        stderr: typeof result.stderr === "string" ? result.stderr : "",
+        pid: 0,
+        kill() {},
+      };
+    },
+  };
+}
+
+// ===========================================================================
 // Tool.Error + shims exposed to modules
 // ===========================================================================
 
@@ -1173,10 +1252,32 @@ function __checkRpcReserved(definition) {
   return definition;
 }
 
+class __WorktreeOperationError extends Error {
+  constructor(options) {
+    const value = typeof options === "string" ? { message: options } : (options && typeof options === "object" ? options : {});
+    super(value.message === undefined ? "Worktree operation failed" : String(value.message));
+    this.name = "Worktree.OperationError";
+    this._tag = "Worktree.OperationError";
+    this.__isWorktreeOperationError = true;
+    if (value.forceRequired !== undefined) {
+      this.forceRequired = value.forceRequired === true;
+      this.data = { message: this.message, ...(this.forceRequired ? { forceRequired: true } : {}) };
+    } else {
+      this.data = { message: this.message };
+    }
+  }
+}
+
+const __Worktree = {
+  OperationError: __WorktreeOperationError,
+  StrategyID: { make: (value) => String(value) },
+};
+
 globalThis.__opencode_shim = {
   Plugin: { define: (plugin) => plugin, definePlugin: (plugin) => plugin },
   Rpc: { define: __checkRpcReserved },
   Tool: __Tool,
+  Worktree: __Worktree,
 };
 
 globalThis.__opencode_effect = Effect;
@@ -1236,6 +1337,10 @@ const __host = {
   hooks: [],
   artifactTransforms: [],
   artifactState: { providers: new Map(), defaultId: undefined, errors: [] },
+  worktreeBoot: globalThis.__opencode_boot_meta || null,
+  worktreeTransforms: [],
+  worktreeState: { strategies: new Map(), selected: undefined, errors: [] },
+  worktreeProjects: new Map(),
   actions: [],
   nextRegistrationId: 1,
 };
@@ -1479,6 +1584,15 @@ function __registerTransform(kind, plugin, callback) {
       __rebuildArtifacts(false);
       throw error;
     }
+  } else if (kind === "worktree") {
+    __host.worktreeTransforms.push(entry);
+    try {
+      __rebuildWorktreeStrategies(true);
+    } catch (error) {
+      __host.worktreeTransforms = __host.worktreeTransforms.filter((item) => item !== entry);
+      __rebuildWorktreeStrategies(false);
+      throw error;
+    }
   }
   return {
     dispose: async () => {
@@ -1491,6 +1605,9 @@ function __registerTransform(kind, plugin, callback) {
       } else if (kind === "artifact") {
         __host.artifactTransforms = __host.artifactTransforms.filter((item) => item !== entry);
         __rebuildArtifacts(false);
+      } else if (kind === "worktree") {
+        __host.worktreeTransforms = __host.worktreeTransforms.filter((item) => item !== entry);
+        __rebuildWorktreeStrategies(false);
       }
     },
   };
@@ -1886,6 +2003,274 @@ function __makeArtifactDomain(pluginIndex) {
   };
 }
 
+// ===========================================================================
+// Worktree plugin engine (Rust plugin host)
+// ===========================================================================
+
+function __worktreeBootMeta() {
+  return __host.worktreeBoot || globalThis.__opencode_boot_meta || null;
+}
+
+function __worktreeSetBoot(boot) {
+  if (!boot || typeof boot !== "object") return;
+  __host.worktreeBoot = boot;
+  globalThis.__opencode_boot_meta = boot;
+}
+
+function __worktreePid(boot) {
+  const meta = boot || __worktreeBootMeta();
+  return String(meta && meta.projectID ? meta.projectID : "global");
+}
+
+function __worktreeProject(pid) {
+  const key = String(pid || "global");
+  if (!__host.worktreeProjects.has(key)) {
+    __host.worktreeProjects.set(key, { storage: new Map(), rows: new Map() });
+  }
+  return __host.worktreeProjects.get(key);
+}
+
+function __worktreeMkdirp(path) {
+  if (typeof globalThis.__opencode_fs_mkdir !== "function") return;
+  const ok = globalThis.__opencode_fs_mkdir(String(path));
+  if (ok === false) throw new Error("Failed to create worktree directory: " + String(path));
+}
+
+function __worktreeCanonical(path) {
+  if (typeof globalThis.__opencode_fs_realpath === "function") {
+    try {
+      return String(globalThis.__opencode_fs_realpath(String(path)));
+    } catch (_) {}
+  }
+  return String(path);
+}
+
+function __worktreeExists(path) {
+  if (typeof globalThis.__opencode_fs_exists === "function") {
+    try {
+      return !!globalThis.__opencode_fs_exists(String(path));
+    } catch (_) {}
+  }
+  return false;
+}
+
+function __worktreeJoin(base, name) {
+  const left = String(base).replace(/[\\/]+$/, "");
+  const right = String(name).replace(/^[\\/]+/, "");
+  return left + "/" + right;
+}
+
+function __worktreeErrorPayload(error) {
+  const message = __hostErrMsg(error);
+  const forceRequired = !!(error && (error.forceRequired === true || (error.data && error.data.forceRequired === true)));
+  return { kind: "error", message, ...(forceRequired ? { forceRequired: true } : {}) };
+}
+
+function __worktreeSnapshot(pid) {
+  const boot = __worktreeBootMeta();
+  const state = __host.worktreeState;
+  const project = __worktreeProject(pid || __worktreePid(boot));
+  return {
+    selected: state.selected === undefined ? null : state.selected,
+    strategies: Array.from(state.strategies.keys()),
+    rows: Array.from(project.rows.values()),
+    errors: state.errors.slice(),
+  };
+}
+
+function __rebuildWorktreeStrategies(throwOnError, targetEntries) {
+  const transforms = targetEntries || __host.worktreeTransforms;
+  const state = { strategies: new Map(), selected: undefined, errors: [] };
+  for (const entry of transforms) {
+    const snapshotStrategies = new Map(state.strategies);
+    const snapshotSelected = state.selected;
+    const editor = {
+      add(definition) {
+        if (!definition || typeof definition !== "object") throw new Error("worktree editor.add expects an object");
+        if (typeof definition.id !== "string" || !definition.id) throw new Error("worktree strategy id is required");
+        state.strategies.set(definition.id, definition);
+        state.selected = definition.id;
+      },
+    };
+    try {
+      const result = entry.callback(editor);
+      if (__isThenable(result) || __isEffect(result)) throw new Error("worktree.transform callback must be synchronous");
+    } catch (error) {
+      state.strategies = snapshotStrategies;
+      state.selected = snapshotSelected;
+      const message = "worktree.transform failed: " + __hostErrMsg(error);
+      state.errors.push({ plugin: entry.plugin, message });
+      if (throwOnError) throw new Error(message);
+      __hostLog("warn", [message]);
+    }
+  }
+  __host.worktreeState = state;
+  return state;
+}
+
+function __makeWorktreeDomain(pluginIndex) {
+  return {
+    async transform(callback) {
+      return __registerTransform("worktree", pluginIndex, callback);
+    },
+    async reload() {
+      __rebuildWorktreeStrategies(false);
+    },
+    async create(input) {
+      return __worktreePluginCreate(input || {}, undefined);
+    },
+    async remove(input) {
+      return __worktreePluginRemove(input || {}, undefined);
+    },
+    async list(input) {
+      const pid = __worktreePid(__worktreeBootMeta());
+      return Array.from(__worktreeProject(pid).rows.values());
+    },
+    async refresh() {},
+  };
+}
+
+function __makeStorageDomain() {
+  return {
+    async get(key) {
+      const project = __worktreeProject(__worktreePid(__worktreeBootMeta()));
+      return project.storage.get(String(key));
+    },
+    async set(key, value) {
+      const project = __worktreeProject(__worktreePid(__worktreeBootMeta()));
+      project.storage.set(String(key), value);
+    },
+    async remove(key) {
+      const project = __worktreeProject(__worktreePid(__worktreeBootMeta()));
+      project.storage.delete(String(key));
+    },
+    async scan(input) {
+      const project = __worktreeProject(__worktreePid(__worktreeBootMeta()));
+      const prefix = input && typeof input.prefix === "string" ? input.prefix : "";
+      const entries = [];
+      for (const [key, value] of project.storage.entries()) {
+        if (key.startsWith(prefix)) entries.push({ key, value });
+      }
+      return { entries };
+    },
+  };
+}
+
+async function __worktreeInvokeCreate(project, strategy, input) {
+  let signal;
+  try {
+    signal = new AbortController().signal;
+  } catch (_) {
+    signal = { aborted: false, throwIfAborted() {}, addEventListener() {}, removeEventListener() {} };
+  }
+  const created = await __settlePluginResult(
+    strategy.create(
+      {
+        directory: input.directory,
+        sourceDirectory: input.sourceDirectory,
+        branch: input.branch,
+      },
+      { signal },
+    ),
+  );
+  const resultDirectory = __worktreeCanonical(
+    created && typeof created.directory === "string" && created.directory ? created.directory : input.directory,
+  );
+  project.rows.set(resultDirectory, { directory: resultDirectory, strategy: strategy.id });
+  return { directory: resultDirectory, strategy: strategy.id };
+}
+
+async function __worktreePluginCreate(input, strategyIdOverride) {
+  const boot = __worktreeBootMeta();
+  if (!boot) throw new Error("worktree plugin host is not booted");
+  const pid = String((input && input.projectID) || boot.projectID || "global");
+  const project = __worktreeProject(pid);
+  const state = __host.worktreeState;
+  const strategyId = strategyIdOverride || state.selected;
+  const strategy = strategyId ? state.strategies.get(strategyId) : undefined;
+  if (!strategy) throw new Error("no worktree strategy selected");
+  const destination =
+    input && typeof input.directory === "string" && input.directory
+      ? input.directory
+      : boot.destination || __worktreeJoin(boot.configDirectory || ".", "worktrees");
+  __worktreeMkdirp(destination);
+  const sourceDirectory =
+    (input && typeof input.from === "string" && input.from) ||
+    ((Array.isArray(boot.roots) && boot.roots[0]) || boot.configDirectory || ".");
+  const name =
+    input && typeof input.name === "string" && input.name
+      ? input.name
+      : "wt-" + Math.random().toString(36).slice(2, 10);
+  let directory = __worktreeJoin(destination, name);
+  let suffix = 1;
+  while (__worktreeExists(directory)) {
+    suffix += 1;
+    directory = __worktreeJoin(destination, name + "-" + suffix);
+  }
+  const created = await __worktreeInvokeCreate(project, strategy, {
+    directory,
+    sourceDirectory,
+    branch: input && input.branch,
+  });
+  return { directory: created.directory };
+}
+
+async function __worktreePluginRemove(input, strategyIdOverride) {
+  const boot = __worktreeBootMeta();
+  const pid = String((input && input.projectID) || (boot && boot.projectID) || "global");
+  const project = __worktreeProject(pid);
+  const directory = String((input && input.directory) || "");
+  const canonical = __worktreeCanonical(directory);
+  const stored = project.rows.get(directory) || project.rows.get(canonical);
+  const strategyId = strategyIdOverride || (stored && stored.strategy) || __host.worktreeState.selected;
+  const strategy = strategyId ? __host.worktreeState.strategies.get(strategyId) : undefined;
+  if (!strategy) throw new Error("no worktree strategy selected");
+  let signal;
+  try {
+    signal = new AbortController().signal;
+  } catch (_) {
+    signal = { aborted: false, throwIfAborted() {}, addEventListener() {}, removeEventListener() {} };
+  }
+  await __settlePluginResult(
+    strategy.remove({ directory, force: !!(input && input.force) }, { signal }),
+  );
+  project.rows.delete(directory);
+  project.rows.delete(canonical);
+}
+
+async function __worktreeRefreshStrategies(payload) {
+  const boot = payload.boot || __worktreeBootMeta();
+  const pid = __worktreePid(boot);
+  const project = __worktreeProject(pid);
+  const state = __host.worktreeState;
+  const roots = Array.isArray(payload.roots) ? payload.roots : boot && Array.isArray(boot.roots) ? boot.roots : [];
+  const entries = [];
+  for (const root of roots) {
+    if (!__worktreeExists(root)) continue;
+    for (const strategy of state.strategies.values()) {
+      try {
+        let signal;
+        try {
+          signal = new AbortController().signal;
+        } catch (_) {
+          signal = { aborted: false, throwIfAborted() {}, addEventListener() {}, removeEventListener() {} };
+        }
+        const listed = await __settlePluginResult(strategy.list(root, { signal }));
+        for (const entry of listed || []) {
+          if (!entry || typeof entry.directory !== "string") continue;
+          const directory = __worktreeCanonical(entry.directory);
+          const strat = entry.type === "worktree" ? strategy.id : undefined;
+          entries.push({ directory, ...(strat ? { strategy: strat } : {}) });
+          project.rows.set(directory, { directory, ...(strat ? { strategy: strat } : {}) });
+        }
+      } catch (error) {
+        __hostLog("warn", ["worktree strategy " + strategy.id + " list failed: " + __hostErrMsg(error)]);
+      }
+    }
+  }
+  return { ...__worktreeSnapshot(pid), entries };
+}
+
 function __makeExperimentalDomain(pluginIndex, base) {
   const result = Object.assign({}, base && typeof base === "object" ? base : {});
   result.artifact = __makeArtifactDomain(pluginIndex);
@@ -1899,11 +2284,21 @@ function __makeExperimentalDomain(pluginIndex, base) {
 const __baseMakeCtx = globalThis.__opencode_make_ctx;
 globalThis.__opencode_make_ctx = (options, locationDirectory, version) => {
   const base = __baseMakeCtx(options, locationDirectory, version);
+  if (!base.options || typeof base.options !== "object" || Array.isArray(base.options)) base.options = {};
   const pluginIndex = __hostCurrentPlugin();
   base.tool = __hybridDomain(__makeToolDomain(pluginIndex));
   base.command = __hybridDomain(__makeCommandDomain(pluginIndex));
   base.permission = __hybridDomain(__makePermissionDomain(pluginIndex));
   base.session = __hybridDomain(__makeSessionDomain(pluginIndex, locationDirectory));
+  base.storage = __hybridDomain(__makeStorageDomain());
+  base.worktree = __hybridDomain(__makeWorktreeDomain(pluginIndex));
+  const boot = __worktreeBootMeta();
+  if (boot && boot.location && typeof boot.location === "object") {
+    if (boot.location.project) base.location.project = boot.location.project;
+    if (boot.location.directory && (!base.location.directory || base.location.directory === ".")) {
+      base.location.directory = boot.location.directory;
+    }
+  }
   const experimental = __makeExperimentalDomain(pluginIndex, base.experimental);
   experimental.artifact = __hybridDomain(experimental.artifact);
   base.experimental = experimental;
@@ -1923,9 +2318,11 @@ globalThis.__opencode_rollback_plugin = (index) => {
   __host.commandTransforms = __host.commandTransforms.filter((entry) => entry.plugin !== wanted);
   __host.hooks = __host.hooks.filter((entry) => entry.plugin !== wanted);
   __host.artifactTransforms = __host.artifactTransforms.filter((entry) => entry.plugin !== wanted);
+  __host.worktreeTransforms = __host.worktreeTransforms.filter((entry) => entry.plugin !== wanted);
   __rebuildTools(false);
   __rebuildCommands(false);
   __rebuildArtifacts(false);
+  __rebuildWorktreeStrategies(false);
 };
 
 // ===========================================================================
@@ -2175,6 +2572,61 @@ globalThis.__opencode_host_dispatch = async (op, payloadText) => {
           providers: Array.from(__host.artifactState.providers.values()).map(__artifactProviderMetadata),
           default: __host.artifactState.defaultId === undefined ? null : __host.artifactState.defaultId,
         };
+        break;
+      }
+      case "worktree_boot": {
+        __worktreeSetBoot(payload);
+        const pid = __worktreePid(payload);
+        result = __worktreeSnapshot(pid);
+        break;
+      }
+      case "worktree_create": {
+        if (payload && payload.boot) __worktreeSetBoot(payload.boot);
+        const boot = payload && payload.boot ? payload.boot : __worktreeBootMeta();
+        const pid = String((payload && payload.projectID) || __worktreePid(boot));
+        const project = __worktreeProject(pid);
+        const state = __host.worktreeState;
+        const strategyId = (payload && payload.strategyID) || state.selected;
+        const strategy = strategyId ? state.strategies.get(strategyId) : undefined;
+        if (!strategy) {
+          result = { kind: "error", message: "no worktree strategy selected" };
+          break;
+        }
+        try {
+          const input = (payload && payload.input) || {};
+          const created = await __worktreeInvokeCreate(project, strategy, {
+            directory: String(input.directory || ""),
+            sourceDirectory: String(input.sourceDirectory || ""),
+            branch: input.branch,
+          });
+          result = {
+            kind: "ok",
+            directory: created.directory,
+            strategy: created.strategy,
+            rows: Array.from(project.rows.values()),
+          };
+        } catch (error) {
+          result = __worktreeErrorPayload(error);
+        }
+        break;
+      }
+      case "worktree_remove": {
+        if (payload && payload.boot) __worktreeSetBoot(payload.boot);
+        const boot = payload && payload.boot ? payload.boot : __worktreeBootMeta();
+        const pid = String((payload && payload.projectID) || __worktreePid(boot));
+        const project = __worktreeProject(pid);
+        try {
+          const input = Object.assign({}, (payload && payload.input) || {}, { projectID: pid });
+          await __worktreePluginRemove(input, payload && payload.strategyID);
+          result = { kind: "ok", rows: Array.from(project.rows.values()) };
+        } catch (error) {
+          result = __worktreeErrorPayload(error);
+        }
+        break;
+      }
+      case "worktree_refresh": {
+        if (payload && payload.boot) __worktreeSetBoot(payload.boot);
+        result = await __worktreeRefreshStrategies(payload || {});
         break;
       }
       default:
