@@ -1873,21 +1873,99 @@ async fn fs_find(
     Json(located(&root_dir, json!(data))).into_response()
 }
 
+const FS_WRITE_TEMP_PREFIX: &str = "opencode-rust-fs";
+const FS_WRITE_SPOOL_PREFIX: &str = "opencode-rust-fs-spool";
+
+/// Parse a spooled fs/write temp file as a JSON object only when it looks
+/// like one (first non-whitespace byte `{`), preserving the handler's old
+/// `serde_json::from_slice::<Value>(&body)` JSON-form detection without
+/// reading binary raw uploads back into memory.
+fn fs_write_json_object(path: &std::path::Path) -> Option<serde_json::Map<String, Value>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 8192];
+    let read = file.read(&mut head).ok()?;
+    let first = head[..read].iter().copied().find(|byte| !byte.is_ascii_whitespace());
+    if first != Some(b'{') {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    match serde_json::from_reader::<_, Value>(std::io::BufReader::new(file)) {
+        Ok(Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
+fn fs_write_internal_error(error: impl std::fmt::Display) -> axum::response::Response {
+    err_body(StatusCode::INTERNAL_SERVER_ERROR, "UnknownError", error.to_string()).into_response()
+}
+
+fn fs_write_parent(target: &std::path::Path) -> &std::path::Path {
+    target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
 async fn fs_write(
     State(s): State<crate::AppState>,
     Query(q): Query<HashMap<String, String>>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> impl IntoResponse {
     if let Some(resp) = crate::profile_service_unavailable(&s, "filesystem") {
         return resp;
     }
+    let limit = crate::upload::DEFAULT_BODY_LIMIT_BYTES;
+    if crate::upload::content_length_exceeds(&headers, limit) {
+        return crate::upload::payload_too_large_response(limit);
+    }
     let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
-    let mut content = body.to_vec();
     let mut raw_path = q.get("path").cloned();
+    let query_has_path = raw_path.as_deref().is_some_and(|path| !path.is_empty());
+    // If ?path= is known, stream directly to a temp file in the target's
+    // directory (same filesystem, so rename is atomic). Otherwise spool to a
+    // guarded temp file first; the JSON `{path, content}` form determines its
+    // target only after the bounded body arrives.
+    let temp = if query_has_path {
+        let target = match confine(&root_dir, raw_path.as_deref().unwrap_or_default()) {
+            Ok(path) => path,
+            Err(error) => return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", error).into_response(),
+        };
+        let parent = fs_write_parent(&target);
+        if parent != std::path::Path::new(".") {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                return fs_write_internal_error(error);
+            }
+        }
+        match crate::upload::stream_body_to_temp(body, parent, FS_WRITE_TEMP_PREFIX, limit).await {
+            Ok(temp) => temp,
+            Err(crate::upload::BodyReadError::TooLarge { limit }) => {
+                return crate::upload::payload_too_large_response(limit);
+            }
+            Err(crate::upload::BodyReadError::Stream(message)) => {
+                tracing::warn!("fs write body failed: {message}");
+                return crate::upload::invalid_payload_response("Failed to read request body");
+            }
+            Err(crate::upload::BodyReadError::Io(error)) => return fs_write_internal_error(error),
+        }
+    } else {
+        match crate::upload::stream_body_to_temp(body, &std::env::temp_dir(), FS_WRITE_SPOOL_PREFIX, limit).await {
+            Ok(temp) => temp,
+            Err(crate::upload::BodyReadError::TooLarge { limit }) => {
+                return crate::upload::payload_too_large_response(limit);
+            }
+            Err(crate::upload::BodyReadError::Stream(message)) => {
+                tracing::warn!("fs write body failed: {message}");
+                return crate::upload::invalid_payload_response("Failed to read request body");
+            }
+            Err(crate::upload::BodyReadError::Io(error)) => return fs_write_internal_error(error),
+        }
+    };
     // Accept either spec-style raw body + ?path=, or a JSON {path, content} body.
-    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&body) {
+    let mut content_from_field: Option<String> = None;
+    if let Some(map) = fs_write_json_object(temp.path()) {
         let keys_ok = map
             .keys()
             .all(|k| matches!(k.as_str(), "path" | "content" | "contents" | "data" | "text" | "directory"));
@@ -1896,7 +1974,7 @@ async fn fs_write(
                 .iter()
                 .find_map(|k| map.get(*k).and_then(|v| v.as_str()));
             if let Some(text) = field {
-                content = text.as_bytes().to_vec();
+                content_from_field = Some(text.to_owned());
             }
             if raw_path.is_none() {
                 raw_path = map.get("path").and_then(|v| v.as_str()).map(|v| v.to_owned());
@@ -1912,16 +1990,43 @@ async fn fs_write(
             return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", e).into_response();
         }
     };
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return err_body(StatusCode::INTERNAL_SERVER_ERROR, "UnknownError", e.to_string()).into_response();
-            }
+    let parent = fs_write_parent(&target);
+    if parent != std::path::Path::new(".") {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return fs_write_internal_error(e);
         }
     }
-    match std::fs::write(&target, &content) {
-        Ok(()) => Json(located(&root_dir, json!({"path": target.display().to_string()}))).into_response(),
-        Err(e) => err_body(StatusCode::INTERNAL_SERVER_ERROR, "UnknownError", e.to_string()).into_response(),
+    if query_has_path {
+        // Already streamed to a temp in the target directory; JSON content
+        // fields rewrite it in place before the single atomic rename.
+        if let Some(text) = content_from_field {
+            use std::io::Write as _;
+            let rewrite = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(temp.path())?;
+                file.write_all(text.as_bytes())?;
+                file.flush()
+            })();
+            if let Err(error) = rewrite {
+                return fs_write_internal_error(error);
+            }
+        }
+        match temp.persist(&target) {
+            Ok(()) => Json(located(&root_dir, json!({"path": target.display().to_string()}))).into_response(),
+            Err(e) => fs_write_internal_error(e),
+        }
+    } else {
+        let staged = if let Some(text) = content_from_field {
+            crate::upload::TempFile::create_with_bytes(parent, FS_WRITE_TEMP_PREFIX, text.as_bytes())
+        } else {
+            crate::upload::TempFile::create_by_copying(parent, FS_WRITE_TEMP_PREFIX, temp.path())
+        };
+        match staged {
+            Ok(staged) => match staged.persist(&target) {
+                Ok(()) => Json(located(&root_dir, json!({"path": target.display().to_string()}))).into_response(),
+                Err(e) => fs_write_internal_error(e),
+            },
+            Err(e) => fs_write_internal_error(e),
+        }
     }
 }
 
@@ -6291,8 +6396,12 @@ async fn blob_create(
     State(s): State<crate::AppState>,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> impl IntoResponse {
+    let limit = BLOB_MAX_UPLOAD_BYTES as u64;
+    if crate::upload::content_length_exceeds(&headers, limit) {
+        return crate::upload::payload_too_large_response(limit);
+    }
     if let Some(sid) = q.get("sessionID") {
         if !session_exists(&s, sid) {
             return err_status(
@@ -6307,8 +6416,23 @@ async fn blob_create(
         }
     }
     let name = q.get("name").cloned();
-    let bytes: &[u8] = &body;
-    let (_, mut mime) = detect_blob_type(bytes, name.as_deref());
+    // Stream to a bounded temp file (512 MiB cap) while hashing incrementally;
+    // the guard removes the temp file on body error, limit rejection or
+    // disconnect before a DB transaction is ever started.
+    let temp = match crate::upload::stream_body_to_temp(body, &std::env::temp_dir(), "opencode-rust-blob", limit).await {
+        Ok(temp) => temp,
+        Err(crate::upload::BodyReadError::TooLarge { limit }) => {
+            return crate::upload::payload_too_large_response(limit);
+        }
+        Err(crate::upload::BodyReadError::Stream(message)) => {
+            tracing::warn!("blob upload body failed: {message}");
+            return crate::upload::invalid_payload_response("Failed to read request body");
+        }
+        Err(crate::upload::BodyReadError::Io(error)) => {
+            return blob_unavailable(format!("upload temp file: {error}")).into_response();
+        }
+    };
+    let (_, mut mime) = detect_blob_type(temp.prefix(), name.as_deref());
     // Sniff/extension detection wins; only its octet-stream fallback defers
     // to the claimed Content-Type header (docs/r8-media-notes.md §4 create:
     // sniffed ?? header ?? octet-stream), preserving existing wire shapes.
@@ -6321,22 +6445,43 @@ async fn blob_create(
         }
     }
     let blob_type = blob_type_for_mime(&mime);
-    let hash = crate::storage::sha256_hex(bytes);
+    let hash = temp.sha256.clone();
     let blob_id = make_blob_id();
-    // Bytes and catalog row persist atomically in SQLite; no in-memory blob
-    // cache retains uploaded content.
-    if let Err(e) = s.engine.db.put_catalog2_with_blob(
-        &blob_id,
-        &hash,
-        bytes,
-        &mime,
-        name.as_deref(),
-        q.get("sessionID").map(String::as_str),
-        Some(&blob_type),
-        None,
-    ) {
-        return blob_unavailable(e).into_response();
+    let temp_path = temp.path().to_path_buf();
+    let size = temp.size as i64;
+    let session_id = q.get("sessionID").cloned();
+    let db = s.engine.db.clone();
+    let insert_id = blob_id.clone();
+    let insert_hash = hash.clone();
+    let insert_mime = mime.clone();
+    let insert_name = name.clone();
+    let insert_type = blob_type.clone();
+    // Bytes are streamed from the temp file into SQLite incremental blob I/O
+    // inside the same transaction as the catalog row (DB-first atomic insert);
+    // no full-body buffer is retained in memory.
+    let inserted = tokio::task::spawn_blocking(move || {
+        db.put_catalog2_with_blob_file(
+            &insert_id,
+            &insert_hash,
+            &temp_path,
+            size,
+            &insert_mime,
+            insert_name.as_deref(),
+            session_id.as_deref(),
+            Some(&insert_type),
+            None,
+        )
+    })
+    .await;
+    match inserted {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return blob_unavailable(e).into_response(),
+        Err(join_error) => {
+            tracing::error!("blob insert task failed: {join_error}");
+            return blob_unavailable("blob insert task failed").into_response();
+        }
     }
+    drop(temp);
     match s.engine.db.get_catalog_wire(&blob_id) {
         Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
         Ok(None) => blob_unavailable("stored blob row disappeared").into_response(),

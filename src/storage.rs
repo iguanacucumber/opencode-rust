@@ -2285,6 +2285,78 @@ impl Db {
         Ok(())
     }
 
+    /// Create a blob catalog row and its shared content-addressed bytes in
+    /// one transaction, streaming the bytes from `file_path` into SQLite via
+    /// incremental blob I/O instead of requiring the whole body in memory.
+    /// Same transaction/do-nothing-on-conflict semantics as
+    /// [`Db::put_catalog2_with_blob`]: a hash that already exists keeps its
+    /// first mime/created bytes, while the catalog row carries its own wire
+    /// fields. Any file read / SQL failure rolls the transaction back.
+    pub fn put_catalog2_with_blob_file(
+        &self,
+        id: &str,
+        hash: &str,
+        file_path: &Path,
+        size: i64,
+        mime: &str,
+        name: Option<&str>,
+        session_id: Option<&str>,
+        blob_type: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(size >= 0, "blob size must be non-negative");
+        let mut source = std::fs::File::open(file_path).with_context(|| format!("open blob upload temp {}", file_path.display()))?;
+        let actual_len = source
+            .metadata()
+            .with_context(|| format!("stat blob upload temp {}", file_path.display()))?
+            .len();
+        anyhow::ensure!(
+            actual_len == size as u64,
+            "blob upload temp size mismatch: expected {size} bytes, got {actual_len}"
+        );
+        let metadata_json = metadata.filter(|v| !v.is_null()).map(|v| v.to_string());
+        let stored_type = blob_type
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| blob_type_for_mime(mime).to_string());
+        let now = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let existing: Option<i64> = tx
+            .query_row("SELECT rowid FROM blobs WHERE hash = ?1", [hash], |row| row.get(0))
+            .optional()?;
+        if existing.is_none() {
+            tx.execute(
+                "INSERT INTO blobs(hash, mime, data, created) VALUES(?1, ?2, ZEROBLOB(?3), ?4)",
+                rusqlite::params![hash, mime, size, now],
+            )?;
+            if size > 0 {
+                let row_id = tx.last_insert_rowid();
+                let mut blob = tx.blob_open(rusqlite::MAIN_DB, "blobs", "data", row_id, false)?;
+                let mut buffer = vec![0u8; 64 * 1024];
+                let mut offset = 0usize;
+                loop {
+                    use std::io::Read as _;
+                    let read = source.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    blob.write_at(&buffer[..read], offset)?;
+                    offset += read;
+                }
+                anyhow::ensure!(offset as i64 == size, "blob upload temp ended at {offset} bytes, expected {size}");
+                blob.close()?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO blob_catalog(id, hash, mime, size, created, metadata_json, name, session_id, type, updated) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![id, hash, mime, size, now, metadata_json, name, session_id, stored_type, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Catalog row `id` plus its stored bytes, both read under one lock.
     /// Returns `None` when the catalog row is absent or its content-addressed
     /// byte row is missing (handlers map both to not-found, matching
@@ -5031,6 +5103,140 @@ mod tests {
             .unwrap();
         assert!(db.get_catalog_wire(id_missing_bytes).unwrap().is_some());
         assert!(db.get_catalog_content_wire(id_missing_bytes).unwrap().is_none());
+    }
+
+    #[test]
+    fn blob_catalog_file_insert_atomic_shared_empty_and_rollback() {
+        let db = Db::in_memory().unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("opencode-rust-storage-blob-file-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = b"file-streamed-bytes";
+        let hash = sha256_hex(bytes);
+        let file_a = dir.join("a.bin");
+        std::fs::write(&file_a, bytes).unwrap();
+
+        db.put_catalog2_with_blob_file(
+            "blob_file_a",
+            &hash,
+            &file_a,
+            bytes.len() as i64,
+            "image/png",
+            Some("a.png"),
+            Some("ses_1"),
+            None,
+            Some(&serde_json::json!({"k": 1})),
+        )
+        .unwrap();
+        assert_eq!(db.get_blob(&hash).unwrap(), Some((bytes.to_vec(), "image/png".to_string())));
+        let wire_a = db.get_catalog_wire("blob_file_a").unwrap().unwrap();
+        assert_eq!(wire_a["hash"], hash);
+        assert_eq!(wire_a["type"], "image");
+        assert_eq!(wire_a["mime"], "image/png");
+        assert_eq!(wire_a["bytes"], bytes.len());
+        assert_eq!(wire_a["metadata"], serde_json::json!({"k": 1}));
+        assert_eq!(db.get_catalog_content_wire("blob_file_a").unwrap().unwrap().1, bytes);
+
+        // Sharing the hash keeps the first blob row's mime/created; the
+        // second catalog row carries its own wire fields.
+        let file_b = dir.join("b.bin");
+        std::fs::write(&file_b, bytes).unwrap();
+        db.put_catalog2_with_blob_file(
+            "blob_file_b",
+            &hash,
+            &file_b,
+            bytes.len() as i64,
+            "text/plain",
+            Some("b.txt"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.get_blob(&hash).unwrap(), Some((bytes.to_vec(), "image/png".to_string())));
+        let wire_b = db.get_catalog_wire("blob_file_b").unwrap().unwrap();
+        assert_eq!(wire_b["mime"], "text/plain");
+        assert_eq!(wire_b["type"], "file");
+        assert_eq!(wire_b["name"], "b.txt");
+
+        // Empty file stores an empty blob distinct from absent.
+        let empty_hash = sha256_hex(b"");
+        let empty_file = dir.join("empty.bin");
+        std::fs::write(&empty_file, b"").unwrap();
+        db.put_catalog2_with_blob_file(
+            "blob_file_empty",
+            &empty_hash,
+            &empty_file,
+            0,
+            "application/octet-stream",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_blob(&empty_hash).unwrap(),
+            Some((Vec::new(), "application/octet-stream".to_string()))
+        );
+        assert_eq!(db.get_catalog_content_wire("blob_file_empty").unwrap().unwrap().1, Vec::<u8>::new());
+
+        // Missing file fails without creating catalog/blob rows.
+        let missing_hash = sha256_hex(b"missing");
+        assert!(
+            db.put_catalog2_with_blob_file(
+                "blob_file_missing",
+                &missing_hash,
+                &dir.join("missing.bin"),
+                7,
+                "text/plain",
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(db.get_catalog("blob_file_missing").unwrap().is_none());
+        assert!(db.get_blob(&missing_hash).unwrap().is_none());
+
+        // A catalog-insert failure rolls back the already-written blob row
+        // (bytes + catalog are one transaction).
+        let rollback_hash = sha256_hex(b"rollback-file-bytes");
+        let rollback_file = dir.join("rollback.bin");
+        std::fs::write(&rollback_file, b"rollback-file-bytes").unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_catalog_file BEFORE INSERT ON blob_catalog \
+                 WHEN NEW.id = 'blob_file_fail' BEGIN SELECT RAISE(ABORT, 'forced catalog failure'); END",
+            )
+            .unwrap();
+        assert!(
+            db.put_catalog2_with_blob_file(
+                "blob_file_fail",
+                &rollback_hash,
+                &rollback_file,
+                19,
+                "text/plain",
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(db.get_catalog("blob_file_fail").unwrap().is_none());
+        assert!(
+            db.get_blob(&rollback_hash).unwrap().is_none(),
+            "catalog failure must roll back the blob write"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
