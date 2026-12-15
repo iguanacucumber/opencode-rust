@@ -784,10 +784,72 @@ pub(crate) async fn shim_sdk_plugin_pending(
     StatusCode::NO_CONTENT.into_response()
 }
 
+pub(crate) async fn shim_generate_override(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    match parsed.get("mode").and_then(Value::as_str) {
+        Some("encoding_failure") | Some("config_model") => {
+            crate::routes_misc::set_generate_override(Some(parsed));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("none") | None => {
+            crate::routes_misc::set_generate_override(None);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown generate override mode: {other}")),
+        )
+        .into_response(),
+    }
+}
+
+pub(crate) async fn shim_usage_override(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    match parsed.get("mode").and_then(Value::as_str) {
+        Some("limits") => {
+            if !parsed.get("data").is_some_and(Value::is_object) {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::invalid_request("limits override requires object data"),
+                )
+                .into_response();
+            }
+            crate::routes_misc::set_usage_override(Some(parsed));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("null") => {
+            crate::routes_misc::set_usage_override(Some(parsed));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("unavailable") => {
+            if parsed.get("message").and_then(Value::as_str).is_none() {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::invalid_request("unavailable override requires message"),
+                )
+                .into_response();
+            }
+            crate::routes_misc::set_usage_override(Some(parsed));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("none") | None => {
+            crate::routes_misc::set_usage_override(None);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown usage override mode: {other}")),
+        )
+        .into_response(),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
         .route("/__rust_shim/sdk_plugin_pending", post(shim_sdk_plugin_pending))
+        .route("/__rust_shim/generate_override", post(shim_generate_override))
+        .route("/__rust_shim/usage_override", post(shim_usage_override))
 }
 
 pub(crate) async fn artifact_list(

@@ -14,6 +14,7 @@
 # provider joined upstream-c in r21 via the shim pending-plugin registry (1/1);
 # r48 moved the pending-window provider filtering/404 into Rust via seam;
 # r48 moved the worktree plugin engine from the Bun shim into Rust plugin_host;
+# r48 moved generate/usage/schema-error service outcomes behind Rust env-gated seams;
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -86,7 +87,7 @@ ROWS=(
 	"flag-channel.test.ts|C|NOT-RUN|createEmbeddedRoutes; Global/TestAI/Image layer substitution; Flag.Overrides provideService (r10 No)"
 	"flag.test.ts|C|upstream-b|ServerFetch.make + Flag.Overrides string channel translated by shim v5 to OPENCODE_FLAGS (r10 Yes)"
 	"fs.test.ts|C|upstream-b|startServer HTTP tests black-box; MCP subprocess spawn-count and bun-process fd-count legs remain (r10 Partial)"
-	"generate.test.ts|C|upstream-b|ServerFetch.make; test 2 injection-free HTTP; test 1 fake Generate.node.replace voided (r10 Partial)"
+	"generate.test.ts|C|upstream-b|r48 Rust Generate seam: fake Generate config-model outcome reported to Rust; Rust text handler + base-config model (2/2)"
 	"handler-policy.test.ts|C|NOT-RUN|Direct failedMessageDecode/missingSession unit from handlers/session-error (r10 No)"
 	"heap-dump.test.ts|A|upstream-a|POST /api/debug/heap-dump via ServerFetch.make; Global replace is tmp-root plumbing only"
 	"integration-policy.test.ts|C|upstream-b|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); Rust filters integrations/providers under policies"
@@ -114,7 +115,7 @@ ROWS=(
 	"request-site.test.ts|C|upstream-b|Test 1 black-box via startServer; test 2 direct RequestSite.rejected unit vacuous (r10 Partial)"
 	"request-tracing.test.ts|C|NOT-RUN|Custom Tracer.make span parentage assertions; direct withoutParentSpan (r10 No)"
 	"rpc-handler-errors.test.ts|C|upstream-c|Shim fake SdkPlugins rpc.register capture + executor defect mapping; unregistered forwards to Rust (r23 2/2)"
-	"schema-error.test.ts|C|upstream-c|Shim captured Fake Generate non-string result synthesizes upstream UnknownError encoding failure (r27 1/1)"
+	"schema-error.test.ts|C|upstream-c|r48 Rust encoding-failure seam: Rust 500 UnknownError + ref, Rust 400 Payload decode (1/1)"
 	"service-status.test.ts|C|NOT-RUN|Direct Status.make state-machine unit; no HTTP (r10 No)"
 	"session-admit-location.test.ts|C|upstream-c|r48 createEmbeddedRoutes Rust forwarder: Rust synthetic/compact/inbox routes + Session create/inbox HTTP proxies; Location keys read Rust /api/debug/location (1/1)"
 	"session-create.test.ts|A|upstream-a|HTTP create/read via ServerFetch handler; schema decode assertion-side"
@@ -132,7 +133,7 @@ ROWS=(
 	"space-store.test.ts|C|NOT-RUN|Direct SpaceStore via LayerNode.compile; recordedSql; Deferred gates (r10 No)"
 	"space.test.ts|B|upstream-b|ServerFetch HTTP plus SSE /api/event framed data chunks across restarts (official B)"
 	"sse-failure.test.ts|C|NOT-RUN|Own HttpApi app + mock HttpClient + schemaErrorLayer; not real server routes (r10 No)"
-	"usage.test.ts|C|upstream-b|ServerFetch.make; fake UsageLimits override voided/intercepted by shim; signed-out test genuine (r10 Partial, r11 Partial-star)"
+	"usage.test.ts|C|upstream-b|r48 Rust UsageLimits seam: injected get() outcome reported to Rust; Rust envelope/null/503 mapping (3/3)"
 	"vcs.test.ts|C|upstream-c|HTTP-shaped git/hg tests via serveRoutes/startServer/ServerFetch; fake VCS provider registration leg remains (r10 Partial)"
 	"video-generate.test.ts|C|upstream-c|Blob CRUD test pure HTTP; fake Generate.video node.replace leg voided (r10 Partial)"
 	"voice.test.ts|C|upstream-c|C-partial: fake Voice catalog + SDP/WS token intercept; upstream-c 1/1 verified r16/r17 (was r10 No)"

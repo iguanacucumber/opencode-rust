@@ -126,7 +126,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `flag-channel.test.ts` | C | Not run | `official_config.rs` (active Rust-native port: `flag_channel_endpoint_defaults_*`, `flag_channel_media_blob_*`) + `official_events.rs` (active media-flag leg) | Not run · active port (r36 class (c)) |
 | `flag.test.ts` | C | 4 pass / 1 fail — FAIL (B-run r7-end) | `official_config.rs` (active, shape only) | FAIL |
 | `fs.test.ts` | C | 1 pass / 4 fail — FAIL (B-run r7-end) | `official_config.rs` (active + ignored) | FAIL |
-| `generate.test.ts` | C | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_events.rs` (active error-shapes + ignored) | FAIL |
+| `generate.test.ts` | C | 2 pass / 0 fail — PASS (B-run r48 Rust Generate seam) | `official_events.rs` (active error-shapes + `generate_override_seams_*`) | PASS |
 | `handler-policy.test.ts` | C | Not run | `official_security.rs` (active analogue shapes) | Not run |
 | `heap-dump.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
 | `integration-policy.test.ts` | C | 1 pass / 0 fail — PASS (B-run r46 Rust-forwarded createRoutes) | `official_providers.rs` (active policy/provider legs) | PASS |
@@ -154,7 +154,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `request-site.test.ts` | C | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_security.rs` (ignored-only) | FAIL · ignored-only port |
 | `request-tracing.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `rpc-handler-errors.test.ts` | C | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
-| `schema-error.test.ts` | C | Not run | `official_security.rs` (active request-decoding subset) | Not run |
+| `schema-error.test.ts` | C | 1 pass / 0 fail — PASS (C-run r48 Rust seam) | `official_security.rs` (decode) + `official_events.rs` (encoding seam) | PASS |
 | `service-status.test.ts` | C | Not run | `official_mcp.rs` (ignored-only) | Not run · ignored-only port |
 | `session-admit-location.test.ts` | C | Not run | `official_session2.rs` (ignored-only) | Not run · ignored-only port |
 | `session-create.test.ts` | A | 2 pass / 0 fail — PASS (r3, confirmed r4) | `official_session.rs` (active) | PASS |
@@ -172,7 +172,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `space-store.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `space.test.ts` | B | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_experimental.rs` (ignored-only) | FAIL · ignored-only port |
 | `sse-failure.test.ts` | C (+SSE) | Not run | `official_events.rs` (ignored-only) | Not run · ignored-only port |
-| `usage.test.ts` | C | 1 pass / 2 fail — FAIL (B-run r7-end) | `official_providers.rs` (active, tolerant shape only) | FAIL |
+| `usage.test.ts` | C | 3 pass / 0 fail — PASS (B-run r48 Rust seam) | `official_providers.rs` (shape) + `official_events.rs` (`usage_override_seams_*`) | PASS |
 | `vcs.test.ts` | C | 6 pass / 0 fail — PASS (C-run r19) | `official_pty.rs` (active) | PASS · 6 cases (hg test adds 1) |
 | `video-generate.test.ts` | C | 2 pass / 0 fail — PASS (C-run r19) | `official_events.rs` (active + ignored) | PASS |
 | `voice.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_events.rs` (active + ignored) | PASS |

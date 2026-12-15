@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1411 @@
+@@ -18,14 +31,1393 @@
    readonly overrides?: LayerNode.Replacements
  }
  
@@ -409,19 +409,25 @@
 +const sdkPluginsReplacement = (overrides: readonly unknown[]) =>
 +  findReplacement(overrides, (view) => view.source === SdkPlugins.node)
 +
-+/** Top-level `model: "provider/model"` from the Rust startup directory's config. */
-+const latestModel = async (directory: string | undefined) => {
-+  if (!directory) return undefined
-+  const fs = await import("node:fs/promises")
-+  const path = await import("node:path")
++/** Post one env-gated test seam record to the dedicated Rust child. */
++const postRustSeam = async (
++  base: string,
++  path: string,
++  body: unknown,
++  authorization?: string,
++) => {
++  const headers: Record<string, string> = { "content-type": "application/json" }
++  if (authorization) headers.authorization = authorization
 +  try {
-+    const parsed: unknown = JSON.parse(await fs.readFile(path.join(directory, "opencode.json"), "utf8"))
-+    if (!isPlainObject(parsed) || typeof parsed.model !== "string") return undefined
-+    const slash = parsed.model.indexOf("/")
-+    if (slash <= 0 || slash === parsed.model.length - 1) return undefined
-+    return { providerID: parsed.model.slice(0, slash), model: parsed.model.slice(slash + 1) }
-+  } catch {
-+    return undefined
++    const response = await fetch(`${base.replace(/\/+$/, "")}${path}`, {
++      method: "POST",
++      headers,
++      body: JSON.stringify(body),
++      redirect: "manual",
++    })
++    if (!response.ok) debug(`rust seam ${path} failed: ${response.status}`)
++  } catch (error) {
++    debug(`rust seam ${path} error: ${String(error)}`)
 +  }
 +}
 +
@@ -1306,6 +1312,7 @@
 +          noExecutionPlane,
 +          appChannel: options.app?.channel,
 +          flagsProvided,
++          testSeams: Boolean(usageReplacement || generateReplacement),
 +        },
 +      ),
 +    )
@@ -1324,12 +1331,14 @@
 +
 +  const base = acquired.base
 +  const stop = acquired.stop
-+  const handler = async (request: Request): Promise<Response> => {
-+    const url = new URL(request.url)
-+    const pathname = url.pathname
-+    const method = request.method.toUpperCase()
-+
-+    if (usageContext && method === "GET" && pathname === "/api/experimental/usage/limits") {
++  const seamAuthorization = options.password ? `Basic ${btoa(`opencode:${options.password}`)}` : undefined
++  if (generateReplacement) {
++    const deps = nodeDefinition(generateReplacement.target)?.dependencies
++    const mode = Array.isArray(deps) && deps.length === 0 ? "encoding_failure" : "config_model"
++    yield* Effect.promise(() => postRustSeam(base, "/__rust_shim/generate_override", { mode }, seamAuthorization))
++  }
++  if (usageContext) {
++    yield* Effect.promise(async () => {
 +      const outcome = await Effect.runPromise(
 +        Effect.result(
 +          Effect.gen(function* () {
@@ -1338,19 +1347,25 @@
 +          }).pipe(Effect.provideContext(usageContext!)),
 +        ),
 +      )
++      let payload: unknown
 +      if (Result.isFailure(outcome)) {
 +        const message = (outcome.failure as { message?: unknown } | undefined)?.message
-+        return jsonResponse(
-+          {
-+            _tag: "ServiceUnavailableError",
-+            message: typeof message === "string" ? message : "Usage limits unavailable",
-+            service: "opencode",
-+          },
-+          503,
-+        )
++        payload = {
++          mode: "unavailable",
++          message: typeof message === "string" ? message : "Usage limits unavailable",
++        }
++      } else if (outcome.success === undefined) {
++        payload = { mode: "null" }
++      } else {
++        payload = { mode: "limits", data: outcome.success }
 +      }
-+      return jsonResponse({ data: outcome.success ?? null })
-+    }
++      await postRustSeam(base, "/__rust_shim/usage_override", payload, seamAuthorization)
++    })
++  }
++  const handler = async (request: Request): Promise<Response> => {
++    const url = new URL(request.url)
++    const pathname = url.pathname
++    const method = request.method.toUpperCase()
 +
 +    if (execution && method === "POST") {
 +      const match = /^\/api\/session\/([^/]+)\/prompt$/.exec(pathname)
@@ -1385,39 +1400,6 @@
 +    }
 +
 +    if (generateReplacement) {
-+      if (
-+        method === "POST" &&
-+        (pathname === "/api/experimental/generate/text" || pathname === "/api/experimental/generate")
-+      ) {
-+        let body: any
-+        try {
-+          body = await request.clone().json()
-+        } catch {
-+          return jsonResponse(
-+            { _tag: "InvalidRequestError", kind: "Payload", message: "Invalid request payload" },
-+            400,
-+          )
-+        }
-+        if (!isPlainObject(body) || typeof body.prompt !== "string") {
-+          return jsonResponse(
-+            { _tag: "InvalidRequestError", kind: "Payload", message: "Invalid request payload" },
-+            400,
-+          )
-+        }
-+        const deps = nodeDefinition(generateReplacement.target)?.dependencies
-+        if (Array.isArray(deps) && deps.length === 0) {
-+          return jsonResponse(
-+            {
-+              _tag: "UnknownError",
-+              message: "Server failed to encode its response. Check server logs for details.",
-+              ref: `err_${randomToken().slice(0, 12)}`,
-+            },
-+            500,
-+          )
-+        }
-+        const model = await latestModel(directory)
-+        return jsonResponse({ data: { text: JSON.stringify(model ? { model } : {}) } })
-+      }
 +      const video = handleVideoRoutes(request, pathname, directory!, dbPath)
 +      if (video) return video
 +    }
