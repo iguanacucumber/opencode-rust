@@ -1370,7 +1370,7 @@
  import { PermissionSaved } from "@opencode/core/permission/saved"
  import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
  import { PtyTicket } from "@opencode/core/pty/ticket"
-@@ -53,9 +56,9 @@
+@@ -53,9 +56,10 @@
  import { WorkspaceConnector } from "@opencode/core/environment/workspace-connector"
  import { Watcher } from "@opencode/core/filesystem/watcher"
  import { FileWatch } from "@opencode/core/filesystem/file-watch"
@@ -1378,11 +1378,23 @@
 +import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse, UrlParams } from "effect/http"
  import { HttpApiBuilder } from "effect/http-api"
 -import { Context, Effect, Layer, Option } from "effect"
-+import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
++import { Socket } from "effect/socket"
++import { Cause, Context, Effect, Exit, Layer, Option, Queue, Schema } from "effect"
  import { Base64 } from "effect/encoding"
  import { Api } from "./api"
  import { ServerAuth } from "./auth"
-@@ -135,11 +138,435 @@
+@@ -69,6 +73,10 @@
+ import { ServerPairing } from "./pairing"
+ import { RemoteAccess } from "./remote-access"
+ import { layer } from "./location"
++import { LocationLifecycle } from "@opencode/core/location-lifecycle"
++import { Tool } from "@opencode/core/tool"
++import { McpTool } from "@opencode/core/tool/mcp"
++import { runPtySocket } from "./handlers/pty-socket"
+ import { formLocationLayer } from "./middleware/form-location"
+ import { sessionLocationLayer } from "./middleware/session-location"
+ import { ServerInfo } from "./server-info"
+@@ -135,11 +143,629 @@
  ] as const
  const applicationServices = LayerNode.group(applicationServiceNodes)
  
@@ -1449,9 +1461,15 @@
 +  return hasExecution
 +}
 +
-+const rustShimRouter = (forward: (request: Request) => Promise<Response>): HttpRouter.HttpRouter =>
++const rustShimRouter = (
++  forward: (request: Request) => Promise<Response>,
++  bridgeUpgrade?: (
++    request: HttpServerRequest.HttpServerRequest,
++    web: Request,
++  ) => Effect.Effect<HttpServerResponse.HttpServerResponse, never, never>,
++): HttpRouter.HttpRouter =>
 +  ({
-+    prefixed: () => rustShimRouter(forward),
++    prefixed: () => rustShimRouter(forward, bridgeUpgrade),
 +    add: () => Effect.void,
 +    addAll: () => Effect.void,
 +    addGlobalMiddleware: () => Effect.void,
@@ -1459,6 +1477,13 @@
 +      Effect.gen(function* () {
 +        const request = yield* HttpServerRequest.HttpServerRequest
 +        const web = yield* HttpServerRequest.toWeb(request)
++        if (
++          bridgeUpgrade &&
++          web.headers.get("upgrade")?.toLowerCase() === "websocket" &&
++          new URL(web.url).pathname === "/api/experimental/client-mcp"
++        ) {
++          return yield* bridgeUpgrade(request, web)
++        }
 +        if (process.env.RUST_SHIM_TRUST_PEER === "1") {
 +          const peer = Option.getOrUndefined(request.remoteAddress)
 +          if (peer) {
@@ -1638,7 +1663,10 @@
 +        } catch {}
 +      }
 +      const forward = async (request: Request): Promise<Response> => {
-+        const match = /^\/api\/rpc\/([^/]+)\/([^/]+)$/.exec(new URL(request.url).pathname)
++        const parsedUrl = new URL(request.url)
++        if (request.method.toUpperCase() === "POST" && parsedUrl.pathname === "/api/location/reload")
++          bumpLifecycleGeneration(parsedUrl.searchParams.get("location[directory]") ?? directory)
++        const match = /^\/api\/rpc\/([^/]+)\/([^/]+)$/.exec(parsedUrl.pathname)
 +        if (match && request.method.toUpperCase() === "POST")
 +          await reportRpcOutcome(request, decodeURIComponent(match[1]), decodeURIComponent(match[2]))
 +        return forwardToRust(request)
@@ -1688,8 +1716,182 @@
 +          directory,
 +          project: { id: directory, directory, canonical: directory },
 +        } as never)
++      // Client-MCP bridge state: per-directory lifecycle generations. The
++      // reload bump closes the current generation synchronously before the
++      // reload forwards to Rust (which closes attached sockets with 1012);
++      // proxied sockets retain their generation until they drain.
++      type LifecycleGen = { closed: boolean; retained: number; service?: any }
++      const lifecycleGens = new Map<string, LifecycleGen>()
++      const lifecycleGenFor = (dir: string): LifecycleGen => {
++        let gen = lifecycleGens.get(dir)
++        if (!gen) {
++          gen = { closed: false, retained: 0 }
++          lifecycleGens.set(dir, gen)
++        }
++        return gen
++      }
++      const bumpLifecycleGeneration = (dir: string) => {
++        const previous = lifecycleGenFor(dir)
++        previous.closed = true
++        lifecycleGens.set(dir, { closed: false, retained: 0 })
++      }
++      const lifecycleServiceFor = (dir: string) => {
++        const gen = lifecycleGenFor(dir)
++        if (!gen.service) {
++          gen.service = {
++            isClosed: () => gen.closed,
++            isRetained: () => gen.retained > 0,
++            retain: Effect.sync(() => {
++              gen.retained++
++            }),
++            shutdown: Effect.sync(() => {
++              gen.closed = true
++            }),
++            awaitShutdown: Effect.never,
++          }
++        }
++        return gen.service
++      }
++      const seamPostJson = async (path: string, body: unknown) => {
++        const headers = new Headers({ "content-type": "application/json" })
++        if (authorization) headers.set("authorization", authorization)
++        const response = await forwardToRust(
++          new Request(`http://opencode.local${path}`, { method: "POST", headers, body: JSON.stringify(body) }),
++        )
++        const payload: any = await response.json().catch(() => undefined)
++        return { ok: response.ok, payload }
++      }
++      const fetchClientMcpTools = async (dir: string): Promise<any[]> => {
++        try {
++          const { payload } = await seamPostJson("/__rust_shim/client_mcp_tools", { directory: dir })
++          return Array.isArray(payload?.tools) ? payload.tools : []
++        } catch {
++          return []
++        }
++      }
++      const normalizeMcpName = (value: string) => value.replace(/[^a-zA-Z0-9_-]/g, "_")
++      const mcpServiceFor = (dir: string) =>
++        Mcp.Service.of({
++          tools: () => Effect.promise(async () => fetchClientMcpTools(dir)),
++          callTool: (input: any) =>
++            Effect.promise(async () => {
++              const { ok, payload } = await seamPostJson("/__rust_shim/client_mcp_call", {
++                directory: dir,
++                server: input.server,
++                name: input.name,
++                args: input.args ?? {},
++                sessionID: input.sessionID ? String(input.sessionID) : undefined,
++              })
++              if (!ok || payload?.result === undefined)
++                throw new Error(typeof payload?.message === "string" ? payload.message : `MCP tool call failed: ${input.server}/${input.name}`)
++              return payload.result
++            }),
++          servers: () => Effect.succeed([]),
++          awaitStartup: () => Effect.void,
++        } as never)
++      const mcpToolServiceFor = (dir: string) =>
++        McpTool.Service.of({
++          flush: Effect.promise(async () => {
++            await fetchClientMcpTools(dir)
++          }),
++        } as never)
++      const toolServiceFor = (dir: string) =>
++        Tool.Service.of({
++          list: () =>
++            Effect.promise(async () =>
++              (await fetchClientMcpTools(dir)).map((tool: any) => ({
++                id: `${normalizeMcpName(String(tool.server)).replaceAll(".", "_")}_${normalizeMcpName(String(tool.name))}`,
++                name: tool.name,
++              })),
++            ),
++        } as never)
++      // WebSocket upgrade bridge: the test dials the shim router; dial Rust
++      // with the same query/headers and pump frames both ways, propagating
++      // close codes (1011 attach failure, 1012 reload) verbatim.
++      const clientMcpBridge = (request: HttpServerRequest.HttpServerRequest, web: Request) =>
++        Effect.scoped(
++          Effect.gen(function* () {
++            const url = new URL(web.url)
++            const dir = url.searchParams.get("location[directory]") ?? directory
++            const target = new URL(`${base.replace(/\/+$/, "")}/api/experimental/client-mcp${url.search}`)
++            target.protocol = target.protocol === "https:" ? "wss:" : "ws:"
++            const headers: Record<string, string> = {}
++            const auth = web.headers.get("authorization")
++            if (auth) headers.authorization = auth
++            const cookie = web.headers.get("cookie")
++            if (cookie) headers.cookie = cookie
++            const BunWebSocket = (globalThis as any).WebSocket
++            const bunWs = new BunWebSocket(target, { headers })
++            const outbox = yield* Queue.unbounded<any>()
++            bunWs.addEventListener("message", (event: any) => {
++              const data =
++                event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : event.data
++              Queue.offerUnsafe(outbox, data)
++            })
++            bunWs.addEventListener("close", (event: any) => {
++              Queue.offerUnsafe(outbox, new Socket.CloseEvent(event.code ?? 1011, event.reason ?? ""))
++            })
++            bunWs.addEventListener("error", () => {})
++            // Dial Rust first: only an accepted attach (101) upgrades the
++            // Effect socket, so rejected attaches (bad name/ticket/auth)
++            // never surface as `open` on the test client.
++            const opened = yield* Effect.promise(
++              () =>
++                new Promise<boolean>((done) => {
++                  if (bunWs.readyState === 1) return done(true)
++                  const timer = setTimeout(() => done(false), 5000)
++                  const finish = (value: boolean) => {
++                    clearTimeout(timer)
++                    done(value)
++                  }
++                  bunWs.addEventListener("open", () => finish(true), { once: true })
++                  bunWs.addEventListener("close", () => finish(false), { once: true })
++                }),
++            )
++            if (!opened) {
++              try {
++                bunWs.close()
++              } catch {}
++              return HttpServerResponse.empty()
++            }
++            const gen = lifecycleGenFor(dir)
++            gen.retained++
++            const socket = yield* Effect.orDie(request.upgrade)
++            const decoder = new TextDecoder()
++            yield* runPtySocket({
++              socket,
++              outbox,
++              onMessage: (message: string | Uint8Array) =>
++                Effect.sync(() => {
++                  try {
++                    if (typeof message === "string") bunWs.send(message)
++                    else {
++                      try {
++                        bunWs.send(decoder.decode(message))
++                      } catch {
++                        bunWs.send(message)
++                      }
++                    }
++                  } catch {}
++                }),
++              detach: () => {
++                gen.retained = Math.max(0, gen.retained - 1)
++                try {
++                  bunWs.close()
++                } catch {}
++              },
++            })
++            return HttpServerResponse.empty()
++          }),
++        ).pipe(Effect.orDie)
 +      const contextFor = (directory: string) =>
-+        Context.make(Location.Service, locationFor(directory)).pipe(Context.add(Permission.Service, permission))
++        Context.make(Location.Service, locationFor(directory)).pipe(
++          Context.add(Permission.Service, permission),
++          Context.add(Mcp.Service, mcpServiceFor(directory)),
++          Context.add(Tool.Service, toolServiceFor(directory)),
++          Context.add(McpTool.Service, mcpToolServiceFor(directory)),
++          Context.add(LocationLifecycle.Service, lifecycleServiceFor(directory)),
++        )
 +      const rustLoadedLocations = () =>
 +        Effect.tryPromise({
 +          try: async () => {
@@ -1713,7 +1915,7 @@
 +        cachedContexts: (ref: { readonly directory: string }) =>
 +          Effect.succeed([contextFor(String(ref.directory))]),
 +        invalidate: () => Effect.void,
-+        reload: Effect.void,
++        reload: Effect.sync(() => bumpLifecycleGeneration(directory)),
 +        keys: rustLoadedLocations(),
 +        has: (ref: { readonly directory: string }) =>
 +          Effect.map(rustLoadedLocations(), (keys) => keys.includes(String(ref.directory))),
@@ -1792,10 +1994,14 @@
 +          }),
 +        all: () => [...storedSdkPlugins.values()],
 +      } as never)
-+      return Context.make(HttpRouter.HttpRouter, rustShimRouter(forward)).pipe(
++      return Context.make(HttpRouter.HttpRouter, rustShimRouter(forward, clientMcpBridge)).pipe(
 +        Context.add(CodeModeApi.Service, api),
 +        Context.add(LocationServiceMap.Service, locations as never),
 +        Context.add(SdkPlugins.Service, sdkPlugins as never),
++        Context.add(Mcp.Service, mcpServiceFor(directory)),
++        Context.add(Tool.Service, toolServiceFor(directory)),
++        Context.add(McpTool.Service, mcpToolServiceFor(directory)),
++        Context.add(LocationLifecycle.Service, lifecycleServiceFor(directory)),
 +        Context.add(Session.Service, sessionService as never),
 +      )
 +    }),
@@ -1818,7 +2024,7 @@
    return makeRoutes(options.password ? Option.some(options.password) : Option.none(), options, serviceURLs, overrides)
  }
  
-@@ -155,12 +582,17 @@
+@@ -155,12 +781,17 @@
    /** @deprecated Pass `Instance.node.replace(instances)` first in `overrides`. Removed in the next minor. */
    instances?: InstanceNode,
  ) {

@@ -2429,6 +2429,127 @@ fn cm_pm_has_stop_assistant(messages: &Value) -> bool {
         .is_some_and(|arr| arr.iter().any(|m| m["type"] == "assistant" && m["finish"] == "stop"))
 }
 
+fn spawn_with_test_seams() -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for official-mcp server");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}.db"));
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("OPENCODE_RUST_PASSWORD", "")
+        .env("OPENCODE_RUST_TEST_SEAMS", "1")
+        .env_remove("OPENCODE_RUST_CHANNEL")
+        .env_remove("RUST_SHIM_CHANNEL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
+/// Round 48: Rust-owned client-MCP seam reads (`client-mcp.test.ts`):
+/// attached fake-host tools surface through `client_mcp_tools` (raw entry
+/// preserved + owning server), and `client_mcp_call` relays to the host
+/// with `_meta` sessionID stamping and returns its result verbatim.
+#[test]
+fn client_mcp_seam_tools_and_call_relay_to_attached_host() {
+    let server = spawn_with_test_seams();
+    let ticket = mint_client_mcp_ticket(server.port, "tui");
+    let dir_enc = percent_encode_component(&server.directory.display().to_string());
+    let path = format!("/api/experimental/client-mcp?name=tui&ticket={ticket}&location%5Bdirectory%5D={dir_enc}");
+    let mut stream = ws_connect_cm(server.port, &path);
+    client_mcp_fake_host_handshake_cm(
+        &mut stream,
+        r#"[{"name":"open_terminal","description":"Open a terminal","inputSchema":{"type":"object"}}]"#,
+    );
+
+    let mut host_stream = stream.try_clone().expect("clone client-mcp stream for host thread");
+    let relay_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let host_stop = Arc::new(AtomicBool::new(false));
+    let thread_calls = relay_calls.clone();
+    let thread_stop = host_stop.clone();
+    let host_thread = std::thread::spawn(move || {
+        while !thread_stop.load(Ordering::SeqCst) {
+            let Some((opcode, payload)) = ws_recv_frame_cm(&mut host_stream, Duration::from_millis(500)) else {
+                continue;
+            };
+            if opcode != 1 {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            if text.contains("\"tools/call\"") {
+                thread_calls.lock().unwrap_or_else(|err| err.into_inner()).push(text.clone());
+                let id = client_mcp_frame_id_cm(&text);
+                client_mcp_reply_result_cm(
+                    &mut host_stream,
+                    &id,
+                    r#"{"content":[{"type":"text","text":"opened"}]}"#,
+                );
+            }
+        }
+    });
+
+    let dir_str = server.directory.display().to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let (status, body) = http_post(
+            server.port,
+            "/__rust_shim/client_mcp_tools",
+            &json!({"directory": dir_str}).to_string(),
+        );
+        assert_eq!(status, 200, "client_mcp_tools seam body: {body}");
+        let value: Value = serde_json::from_str(&body).expect("tools seam JSON");
+        if let Some(tools) = value["tools"].as_array() {
+            if tools.iter().any(|tool| {
+                tool["server"] == "tui"
+                    && tool["name"] == "open_terminal"
+                    && tool["inputSchema"]["type"] == "object"
+            }) {
+                found = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(found, "attached tui/open_terminal surfaces via tools seam");
+
+    let (status, body) = http_post(
+        server.port,
+        "/__rust_shim/client_mcp_call",
+        &json!({"directory": dir_str, "server": "tui", "name": "open_terminal", "args": {}, "sessionID": "ses_client_mcp"}).to_string(),
+    );
+    assert_eq!(status, 200, "client_mcp_call seam body: {body}");
+    let value: Value = serde_json::from_str(&body).expect("call seam JSON");
+    assert_eq!(value["result"]["content"][0]["text"], "opened", "call seam result: {body}");
+
+    let calls = relay_calls.lock().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(calls.len(), 1, "host saw exactly one tools/call: {calls:?}");
+    assert!(
+        calls[0].contains("ses_client_mcp"),
+        "host call carries _meta sessionID: {}",
+        calls[0]
+    );
+    drop(calls);
+
+    host_stop.store(true, Ordering::SeqCst);
+    ws_send_close_cm(&mut stream);
+    let _ = host_thread.join();
+}
+
 /// Round26-4: a fake WS host attached as `echohost` (a configured local
 /// MCP server in the fixture config — the shadow case) advertising
 /// `echo_tool` surfaces in the prompt loop as `echohost_echo_tool`;

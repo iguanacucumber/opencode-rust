@@ -45,8 +45,8 @@
 #
 # createRoutes forwarder (RUST_SHIM_ROUTES, default on under bun test): Rust-serves
 # integration-policy/codemode-api/remote-access/provider in upstream-b/c.
-# client-mcp is forced to RUST_SHIM_ROUTES=0 here because its fake Mcp/Tool/
-# LocationLifecycle services are built in the upstream TS route graph (unchanged).
+# client-mcp forwards to Rust like the other files (WS bridge + MCP seams,
+# r48); only its ServerProcess test needs RUST_SHIM_PROCESS=1 per-file.
 #
 # session-shell: Rust owns the 503s; the shim only translates the
 # unavailable-plane replacement into OPENCODE_RUST_NO_EXECUTION_PLANE=1
@@ -558,12 +558,13 @@ for f in "${FILES[@]}"; do
 
 	log="$LOGDIR/$f.log"
 	printf '==> %s ... ' "$f"
-	# client-mcp's fake Mcp/Tool/LocationLifecycle services live in the upstream
-	# TS route graph; the createRoutes Rust forwarder would drop them. Keep that
-	# file on the real TS graph unless the caller explicitly forces the shim.
-	if [ "$f" = "client-mcp" ] && [ "${RUST_SHIM_ROUTES:-}" != "1" ]; then
+	# client-mcp is Rust-served through the createRoutes forwarder (r48):
+	# the shim bridges the WebSocket upgrade to Rust and its in-location
+	# Mcp/Tool/McpTool/LocationLifecycle fakes read Rust state via seams.
+	# Its ServerProcess test additionally needs the process shim gate.
+	if [ "$f" = "client-mcp" ]; then
 		run_rc=0
-		nice -n 10 env RUST_SHIM_ROUTES=0 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
+		nice -n 10 env RUST_SHIM_PROCESS=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
 	else
 		run_rc=0
 		nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
