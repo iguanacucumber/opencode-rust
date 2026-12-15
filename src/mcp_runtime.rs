@@ -349,6 +349,12 @@ fn top_level_timeouts(cfg: &Value, mcp: &serde_json::Map<String, Value>) -> McpT
     timeouts
 }
 
+fn base_timeouts_for_dir(dir: &str) -> McpTimeouts {
+    let cfg = crate::config::base_config_for(dir);
+    let mcp = cfg.get("mcp").and_then(Value::as_object);
+    mcp.map_or_else(McpTimeouts::default, |m| top_level_timeouts(&cfg, m))
+}
+
 fn parse_local_config(server: &Value, base_timeouts: &McpTimeouts) -> Result<LocalServerConfig, String> {
     let command = server
         .get("command")
@@ -580,9 +586,12 @@ fn effective_configured_servers(dir: &str) -> Vec<ParsedServer> {
 }
 
 /// Raw effective config entry for `name` (override first, else merged config),
-/// ignoring tombstones. Used for force-connect/failed-status details.
+/// excluding tombstoned entries. Used for force-connect details.
 fn raw_configured_entry(dir: &str, name: &str) -> Option<Value> {
     let key = (dir.to_string(), name.to_string());
+    if lock(&*TOMBSTONES).contains(&key) {
+        return None;
+    }
     if let Some(value) = lock(&*OVERRIDES).get(&key).cloned() {
         return Some(value);
     }
@@ -3515,6 +3524,7 @@ pub fn connect_server(dir: &str, name: &str) -> Result<(), String> {
         .find(|server| server.name == name)
         .ok_or_else(|| format!("MCP server '{name}' was not found"))?;
     let key = (dir.to_string(), name.to_string());
+    let base_timeouts = base_timeouts_for_dir(dir);
     let (config, forced) = match parsed.kind {
         ParsedServerKind::Local(config) => (ServerConfig::Local(config), false),
         ParsedServerKind::Remote(config) => (ServerConfig::Remote(config), false),
@@ -3527,14 +3537,21 @@ pub fn connect_server(dir: &str, name: &str) -> Result<(), String> {
                 obj.remove("disabled");
                 obj.remove("enabled");
             }
-            match parse_server_entry(name, &enabled, &McpTimeouts::default(), true).map(|server| server.kind) {
+            match parse_server_entry(name, &enabled, &base_timeouts, true).map(|server| server.kind) {
                 Some(ParsedServerKind::Local(local)) => (ServerConfig::Local(local), true),
                 Some(ParsedServerKind::Remote(remote)) => (ServerConfig::Remote(remote), true),
                 Some(ParsedServerKind::Invalid(error)) => return Err(error),
                 _ => return Err(format!("MCP server '{name}' is disabled")),
             }
         }
-        ParsedServerKind::Invalid(error) => return Err(error),
+        // A known server whose config is invalid already reports `failed` in
+        // server_statuses; connecting it is a no-op ACK rather than a 400.
+        ParsedServerKind::Invalid(_) => {
+            if let Some(old) = lock(&*REGISTRY).remove(&key) {
+                stop_handle(old);
+            }
+            return Ok(());
+        }
     };
     if forced {
         lock(&*FORCE_CONNECT).insert(key.clone());
@@ -3555,6 +3572,7 @@ pub fn connect_server(dir: &str, name: &str) -> Result<(), String> {
     }
     if let Err(error) = launch_new(created) {
         tracing::debug!("mcp_runtime({dir}/{name}): connect attempt failed immediately: {error}");
+        return Err(error);
     }
     Ok(())
 }
@@ -3631,10 +3649,28 @@ pub fn remove_server(dir: &str, name: &str) -> Result<(), String> {
 /// for `dir` and start it immediately when it is an enabled local server.
 /// Clears any remove tombstone for the name.
 #[allow(dead_code)]
-pub fn add_server(dir: &str, name: &str, config: &Value) -> Result<(), String> {
-    if !config.is_object() {
+fn validate_add_server_shape(config: &Value) -> Result<(), String> {
+    let Some(object) = config.as_object() else {
         return Err("MCP server config must be an object".to_string());
+    };
+    match object.get("type").and_then(Value::as_str) {
+        Some("local") => parse_local_config(config, &McpTimeouts::default()).map(|_| ()),
+        Some("remote") => {
+            if object.get("url").and_then(Value::as_str).is_none() {
+                return Err("MCP remote server config is missing a url string".to_string());
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!("unsupported MCP server type: {other}")),
+        None => Err("MCP server config is missing a type".to_string()),
     }
+}
+
+pub fn add_server(dir: &str, name: &str, config: &Value) -> Result<(), String> {
+    // Structural validation precedes every mutation of overrides/tombstones/
+    // force-connect/registry state. Remote URL/header semantic errors are
+    // still stored and surfaced as a `failed` status row, matching connect.
+    validate_add_server_shape(config)?;
     let parsed = configured_entries_with_status(name, config).ok_or_else(|| "invalid MCP server config".to_string())?;
     // Validate the underlying shape too when disabled so malformed configs
     // are rejected before mutating overrides/tombstones/handles.
@@ -3644,14 +3680,11 @@ pub fn add_server(dir: &str, name: &str, config: &Value) -> Result<(), String> {
             obj.remove("disabled");
             obj.remove("enabled");
         }
-        if let Some(inner) = parse_server_entry(name, &enabled, &McpTimeouts::default(), true)
+        if let Some(inner) = parse_server_entry(name, &enabled, &base_timeouts_for_dir(dir), true)
             && let ParsedServerKind::Invalid(error) = inner.kind
         {
             return Err(error);
         }
-    }
-    if let ParsedServerKind::Invalid(error) = &parsed.kind {
-        return Err(error.clone());
     }
     let key = (dir.to_string(), name.to_string());
     lock(&*OVERRIDES).insert(key.clone(), config.clone());
@@ -4532,5 +4565,208 @@ for line in sys.stdin:
         assert!(by_name("bad")["status"]["error"].is_string());
         assert_eq!(by_name("rem")["status"]["status"], "pending");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_server_validates_shape_before_mutating_and_surfaces_semantic_failures() {
+        let root = unique_temp_dir("add-validation");
+        let dir_str = root.display().to_string();
+        write_config(&root, &json!({}));
+
+        // Structural invalids are rejected without leaving an override/row.
+        for (name, cfg) in [
+            ("missing_type", json!({"command": ["/bin/echo"]})),
+            ("bad_type", json!({"type": "http", "url": "https://example.invalid"})),
+            ("local_no_command", json!({"type": "local"})),
+            ("local_empty_command", json!({"type": "local", "command": []})),
+            ("local_bad_command", json!({"type": "local", "command": ["/bin/echo", 7]})),
+            ("remote_no_url", json!({"type": "remote"})),
+            (
+                "disabled_bad_remote",
+                json!({"type": "remote", "url": "ftp://example.invalid", "disabled": true}),
+            ),
+        ] {
+            assert!(add_server(&dir_str, name, &cfg).is_err(), "{name} should be rejected");
+            assert!(!server_configured(&dir_str, name), "{name} must not be configured");
+            assert!(
+                server_statuses(&dir_str).iter().all(|row| row["name"] != name),
+                "{name} must not appear in statuses"
+            );
+            let key = (dir_str.clone(), name.to_string());
+            assert!(!lock(&*OVERRIDES).contains_key(&key), "{name} mutated overrides");
+            assert!(!lock(&*TOMBSTONES).contains(&key), "{name} mutated tombstones");
+        }
+
+        // Schema-valid remote configs with semantic URL/header errors are
+        // accepted and reported as failed status rows (never a panic/400).
+        add_server(&dir_str, "bad_url", &json!({"type": "remote", "url": "ftp://example.invalid/mcp"})).unwrap();
+        add_server(
+            &dir_str,
+            "bad_headers",
+            &json!({"type": "remote", "url": "http://127.0.0.1:9/mcp", "headers": {"X-Bad": 7}}),
+        )
+        .unwrap();
+        let statuses = server_statuses(&dir_str);
+        let by_name = |name: &str| statuses.iter().find(|row| row["name"] == name).cloned().unwrap_or(Value::Null);
+        assert_eq!(by_name("bad_url")["status"]["status"], "failed");
+        assert!(
+            by_name("bad_url")["status"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Invalid MCP server URL")
+        );
+        assert_eq!(by_name("bad_headers")["status"]["status"], "failed");
+        assert!(by_name("bad_headers")["status"]["error"].as_str().unwrap_or("").contains("header"));
+        assert!(server_configured(&dir_str, "bad_url"));
+        // Connecting a configured failure ACKs (status already failed).
+        connect_server(&dir_str, "bad_url").unwrap();
+        assert_eq!(
+            server_statuses(&dir_str).into_iter().find(|row| row["name"] == "bad_url").unwrap()["status"]["status"],
+            "failed"
+        );
+        shutdown_for_directory(&dir_str);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_tombstone_hides_configured_and_add_clears_it() {
+        let root = unique_temp_dir("tombstone");
+        let dir_str = root.display().to_string();
+        write_config(
+            &root,
+            &json!({"mcp": {"servers": {
+                "gone": {"type": "local", "command": ["/bin/echo"], "disabled": true}
+            }}}),
+        );
+        assert!(server_configured(&dir_str, "gone"));
+        assert_eq!(server_statuses(&dir_str).len(), 1);
+        remove_server(&dir_str, "gone").unwrap();
+        assert!(!server_configured(&dir_str, "gone"), "tombstone hides configured status");
+        assert!(server_statuses(&dir_str).is_empty(), "tombstone hides status row");
+        assert!(connect_server(&dir_str, "gone").is_err());
+        assert!(disconnect_server(&dir_str, "gone").is_err());
+        assert!(remove_server(&dir_str, "gone").is_err());
+
+        add_server(
+            &dir_str,
+            "gone",
+            &json!({"type": "local", "command": ["/bin/echo"], "disabled": true}),
+        )
+        .unwrap();
+        assert!(server_configured(&dir_str, "gone"), "add clears tombstone");
+        assert_eq!(server_statuses(&dir_str).len(), 1);
+        // remove existing override also tombstones and clears runtime state.
+        remove_server(&dir_str, "gone").unwrap();
+        assert!(!server_configured(&dir_str, "gone"));
+        assert_eq!(server_statuses(&dir_str).len(), 0);
+        shutdown_for_directory(&dir_str);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn force_connect_overrides_disabled_until_disconnect() {
+        let root = unique_temp_dir("force-connect");
+        let dir_str = root.display().to_string();
+        let server = setup_fake(&root, "off", json!({}));
+        let mut disabled = server.clone();
+        disabled["disabled"] = json!(true);
+        write_config(&root, &json!({"mcp": {"servers": {"off": disabled}}}));
+
+        ensure_mcp_for_location(&dir_str);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            server_statuses(&dir_str)[0]["status"]["status"],
+            "disabled",
+            "disabled server must not start on ensure"
+        );
+        assert!(live_pid(&dir_str, "off").is_none());
+
+        connect_server(&dir_str, "off").unwrap();
+        wait_connected(&dir_str, "off");
+        assert_eq!(
+            server_statuses(&dir_str)[0]["status"]["status"],
+            "connected",
+            "forced connect overrides disabled config"
+        );
+        assert!(lock(&*FORCE_CONNECT).contains(&(dir_str.clone(), "off".to_string())));
+        ensure_mcp_for_location(&dir_str);
+        assert_eq!(server_statuses(&dir_str)[0]["status"]["status"], "connected");
+
+        disconnect_server(&dir_str, "off").unwrap();
+        assert_eq!(server_statuses(&dir_str)[0]["status"]["status"], "disabled");
+        assert!(!lock(&*FORCE_CONNECT).contains(&(dir_str.clone(), "off".to_string())));
+        ensure_mcp_for_location(&dir_str);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            server_statuses(&dir_str)[0]["status"]["status"],
+            "disabled",
+            "disconnect clears forced override"
+        );
+        assert!(live_pid(&dir_str, "off").is_none());
+        cleanup(&dir_str, "off", &root);
+    }
+
+    #[test]
+    fn writer_queue_is_bounded_and_full_queue_fails_server() {
+        let root = unique_temp_dir("writer-queue");
+        let dir_str = root.display().to_string();
+        let config = LocalServerConfig {
+            command: vec!["/bin/cat".to_string()],
+            cwd: None,
+            environment: HashMap::new(),
+            timeouts: McpTimeouts::default(),
+        };
+        let handle = ServerHandle::new(&dir_str, "queue", ServerConfig::Local(config));
+        let (tx, rx) = mpsc::sync_channel::<String>(1);
+        assert_eq!(WRITER_QUEUE_CAPACITY, 64);
+        *lock(&handle.writer_tx) = Some(tx);
+        assert!(handle.send_frame(&json!({"n": 1})).is_ok());
+        let error = handle.send_frame(&json!({"n": 2})).expect_err("second frame fills bounded queue");
+        assert!(error.contains("write queue full"), "error={error}");
+        assert!(matches!(handle.phase(), Phase::Dead(_)), "full queue marks server dead");
+        assert_eq!(rx.try_recv().unwrap(), "{\"n\":1}\n");
+        drop(rx);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_for_directory_reaps_children_and_clears_forced_state() {
+        let root = unique_temp_dir("shutdown-dir");
+        let dir_str = root.display().to_string();
+        let server = setup_fake(&root, "shut", json!({}));
+        write_config(
+            &root,
+            &json!({"mcp": {"servers": {
+                "shut": server,
+                "off": {"type": "local", "command": ["/bin/echo"], "disabled": true}
+            }}}),
+        );
+        ensure_mcp_for_location(&dir_str);
+        await_local_mcp_startup(&dir_str, DEFAULT_STARTUP_GRACE);
+        wait_connected(&dir_str, "shut");
+        let pid = live_pid(&dir_str, "shut").expect("child pid");
+        connect_server(&dir_str, "off").unwrap();
+        assert!(lock(&*FORCE_CONNECT).contains(&(dir_str.clone(), "off".to_string())));
+
+        shutdown_for_directory(&dir_str);
+        assert!(live_pid(&dir_str, "shut").is_none(), "child reaped");
+        assert!(!lock(&*FORCE_CONNECT).contains(&(dir_str.clone(), "off".to_string())));
+        let statuses = server_statuses(&dir_str);
+        let by_name = |name: &str| statuses.iter().find(|row| row["name"] == name).cloned().unwrap_or(Value::Null);
+        assert_eq!(by_name("shut")["status"]["status"], "pending");
+        assert_eq!(by_name("off")["status"]["status"], "disabled");
+        // Process no longer alive after shutdown (kill(pid, 0) fails).
+        #[cfg(unix)]
+        {
+            let alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            assert!(!alive, "killed MCP child {pid} should be gone");
+        }
+        cleanup(&dir_str, "shut", &root);
     }
 }

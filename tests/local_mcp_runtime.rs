@@ -893,6 +893,16 @@ fn mcp_routes_reflect_local_runtime_lifecycle() {
     let (status, body) = http_method(server.port, "DELETE", "/api/experimental/mcp/added", None);
     assert_eq!(status, 204, "added mcp remove body: {body}");
     assert!(mcp_status(server.port, "added").is_none(), "added server removed");
+
+    // Structurally invalid add is rejected before mutation and leaves no row.
+    let invalid_add = json!({"config": {"type": "local", "command": []}}).to_string();
+    let (status, body) = http_method(server.port, "PUT", "/api/experimental/mcp/invalid", Some(&invalid_add));
+    assert_eq!(status, 400, "invalid mcp add body: {body}");
+    assert!(body.contains("InvalidRequestError"), "invalid mcp add error shape: {body}");
+    assert!(
+        mcp_status(server.port, "invalid").is_none(),
+        "invalid add must not create status row"
+    );
 }
 
 #[test]

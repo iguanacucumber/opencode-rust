@@ -268,3 +268,45 @@ fn scheduler_skips_automations_in_disabled_directory() {
     assert_eq!(current["runCount"], 1, "automation runCount after re-enable: {current}");
     assert_eq!(current["lastOutcome"], "fired", "automation outcome after re-enable: {current}");
 }
+
+/// Regression: the scheduler must not hold its global tick lock across a long
+/// shell action. A slow due automation (created first, so selected first) must
+/// not delay a second due automation; both run concurrently in independent
+/// claimed tasks.
+#[test]
+fn scheduler_runs_due_actions_concurrently_without_holding_tick_lock() {
+    let server = start_server();
+    server.write_config("{\"automations\":true}");
+    let session_id = create_session(server.port);
+    let slow_id = create_shell_automation(
+        server.port,
+        &session_id,
+        "slow",
+        "in 100 millis",
+        "sleep 2; echo slow > slow-marker.txt",
+    );
+    let fast_id = create_shell_automation(server.port, &session_id, "fast", "in 100 millis", "echo fast > fast-marker.txt");
+
+    let fast_marker = server.directory.join("fast-marker.txt");
+    let slow_marker = server.directory.join("slow-marker.txt");
+    assert!(
+        wait_for_file(&fast_marker, Duration::from_millis(1200)),
+        "fast automation was blocked behind the slow action"
+    );
+    assert!(
+        !slow_marker.exists(),
+        "slow action should still be running when the fast action completes"
+    );
+
+    let fast = poll_until_done(server.port, &fast_id, Instant::now() + Duration::from_secs(5));
+    assert_eq!(fast["runCount"], 1, "fast runCount: {fast}");
+    assert_eq!(fast["lastOutcome"], "fired", "fast outcome: {fast}");
+
+    let slow = poll_until_done(server.port, &slow_id, Instant::now() + Duration::from_secs(7));
+    assert_eq!(slow["runCount"], 1, "slow runCount: {slow}");
+    assert_eq!(slow["lastOutcome"], "fired", "slow outcome: {slow}");
+    assert!(
+        slow["lastOutput"].as_str().unwrap_or("").contains("Exit code: 0"),
+        "slow output: {slow}"
+    );
+}
