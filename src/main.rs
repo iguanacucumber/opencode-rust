@@ -430,6 +430,19 @@ async fn default_model(
     }
 }
 
+/// Config-defined provider IDs for `dir` (upstream config providers are
+/// activated after SDK plugins; while an SDK plugin is pending they are not
+/// yet registered and are hidden from provider reads).
+fn pending_config_provider_ids(dir: &str) -> Vec<String> {
+    if !crate::plugin_host::has_pending_sdk_plugins(dir) {
+        return Vec::new();
+    }
+    providers::config_provider_infos(&config::load(dir).raw)
+        .into_iter()
+        .map(|provider| provider.id)
+        .collect()
+}
+
 async fn list_providers(
     State(s): State<AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
@@ -440,6 +453,7 @@ async fn list_providers(
     if let Some(g) = loc_gate(&dir) {
         return g;
     }
+    let pending_config = pending_config_provider_ids(&dir);
     // Managed-policy gate: providers whose integration is denied by
     // `integration.use` (or denied by id via `provider.use`) are dropped.
     let infos: Vec<_> = s
@@ -447,6 +461,9 @@ async fn list_providers(
         .infos
         .iter()
         .filter(|p| {
+            if pending_config.iter().any(|id| id == &p.id) {
+                return false;
+            }
             let integration = p.integration_id.clone().unwrap_or_else(|| {
                 if p.id == "opencode" || p.id.starts_with("opencode-") {
                     "opencode".to_string()
@@ -473,7 +490,13 @@ async fn get_provider(
     if let Some(g) = loc_gate(&dir) {
         return g;
     }
-    match s.registry.infos.iter().find(|p| p.id == id) {
+    let pending_config = pending_config_provider_ids(&dir);
+    match s
+        .registry
+        .infos
+        .iter()
+        .find(|p| p.id == id && !pending_config.iter().any(|pending| pending == &p.id))
+    {
         Some(p) => located(&dir, p.clone()).into_response(),
         None => (
             StatusCode::NOT_FOUND,

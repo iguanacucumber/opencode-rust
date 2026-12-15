@@ -10,10 +10,9 @@
 //! - `model.test.ts`: config-defined `custom`/`chat` model must appear in
 //!   `/api/model`; `?types=image` excludes it, `types=image&types=chat`
 //!   includes it.
-//! - `provider.test.ts`: only the stable shapes translate (list wrapper,
-//!   known providers, not-found error). Its slow-plugin assertion — reads
-//!   answer *without* the not-yet-activated custom provider — needs plugin
-//!   activation blocking, which this binary has no black-box equivalent for.
+//! - `provider.test.ts`: list wrapper, known providers, not-found error, and
+//!   the pending SDK-plugin window (r48 test seam hides config providers while
+//!   a plugin activation is pending; `provider_pending_window_hides_configured_provider`).
 //! - `usage.test.ts`: its three cases inject a `UsageLimits` service
 //!   (workspace limits, signed-out `null`, unavailable `503`). No env/config
 //!   black-box input reaches such a service here, so only the tolerant
@@ -112,6 +111,10 @@ fn start_server(with_custom_config: bool) -> Server {
 /// Variant spawn helper: write `opencode_json` as `<directory>/opencode.json`
 /// before spawning (the file `config::load` reads for policies/providers/mcp).
 fn start_server_with_config(opencode_json: Option<&str>) -> Server {
+    start_server_with_config_seams(opencode_json, false)
+}
+
+fn start_server_with_config_seams(opencode_json: Option<&str>, test_seams: bool) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-providers-{suffix}"));
@@ -121,16 +124,21 @@ fn start_server_with_config(opencode_json: Option<&str>) -> Server {
     }
     let db_path = std::env::temp_dir().join(format!("opencode-rust-providers-{suffix}.db"));
 
-    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
+    command
         .env("OPENCODE_RUST_PORT", PORT.to_string())
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn opencode-rust binary");
+        .stderr(Stdio::null());
+    if test_seams {
+        command.env("OPENCODE_RUST_TEST_SEAMS", "1");
+    } else {
+        command.env_remove("OPENCODE_RUST_TEST_SEAMS");
+    }
+    let child = command.spawn().expect("spawn opencode-rust binary");
 
     let mut server = Server {
         child,
@@ -449,6 +457,38 @@ fn provider_get_and_not_found_shape() {
     // `message`*); assert the field, not the exact wording.
     assert_contains(&body, "\"message\":\"", "provider not found message field");
     assert_not_contains(&body, "\"message\":\"\"", "provider not found message non-empty");
+}
+
+#[test]
+fn provider_pending_window_hides_configured_provider() {
+    let server = start_server_with_config_seams(Some(CUSTOM_CONFIG), true);
+    let port = server.port;
+    let seam = server.located_path("/__rust_shim/sdk_plugin_pending");
+    let (status, body) = http_request("POST", port, &seam, Some(r#"{"pluginID":"slow-plugin","pending":true}"#));
+    assert_eq!(status, 204, "pending seam start body: {body}");
+
+    let path = server.located_path("/api/provider");
+    let (status, body) = http_get(port, &path);
+    assert_eq!(status, 200, "pending provider list body: {body}");
+    assert_contains(&body, "\"location\":{\"directory\":", "pending provider location");
+    assert_contains(&body, "\"id\":\"opencode-go\"", "pending list keeps built-ins");
+    assert_not_contains(&body, "\"id\":\"custom\"", "pending list hides configured provider");
+
+    let (status, body) = http_get(port, "/api/provider/custom");
+    assert_eq!(status, 404, "pending configured provider get body: {body}");
+    assert_contains(&body, "\"_tag\":\"ProviderNotFoundError\"", "pending get error tag");
+    assert_contains(&body, "\"providerID\":\"custom\"", "pending get providerID");
+
+    for route in ["/api/agent", "/api/model", "/api/skill", "/api/integration"] {
+        let (status, body) = http_get(port, &server.located_path(route));
+        assert_eq!(status, 200, "pending {route} body: {body}");
+    }
+
+    let (status, body) = http_request("POST", port, &seam, Some(r#"{"pluginID":"slow-plugin","pending":false}"#));
+    assert_eq!(status, 204, "pending seam end body: {body}");
+    let (status, body) = http_get(port, "/api/provider/custom");
+    assert_eq!(status, 200, "activated configured provider get body: {body}");
+    assert_contains(&body, "\"id\":\"custom\"", "activated provider visible");
 }
 
 #[test]

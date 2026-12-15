@@ -2032,7 +2032,7 @@
  import { HttpApiBuilder } from "effect/http-api"
  import { Context, Effect, Layer, Option } from "effect"
  import { Base64 } from "effect/encoding"
-@@ -135,11 +138,373 @@
+@@ -135,11 +138,317 @@
  ] as const
  const applicationServices = LayerNode.group(applicationServiceNodes)
  
@@ -2062,35 +2062,6 @@
 +  } catch {}
 +  return undefined
 +}
-+
-+const rustShimConfigProviderIDs = (content: string | undefined): Set<string> => {
-+  const ids = new Set<string>()
-+  if (!content) return ids
-+  try {
-+    const parsed: unknown = JSON.parse(content)
-+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-+      const providers = (parsed as Record<string, unknown>).providers
-+      if (providers !== null && typeof providers === "object" && !Array.isArray(providers)) {
-+        for (const id of Object.keys(providers)) ids.add(id)
-+      }
-+    }
-+  } catch {}
-+  return ids
-+}
-+
-+const pendingSdkPlugins = new Map<string, Set<string>>()
-+const registerPendingSdkPlugin = (directory: string, pluginID: string) => {
-+  let set = pendingSdkPlugins.get(directory)
-+  if (!set) pendingSdkPlugins.set(directory, (set = new Set()))
-+  set.add(pluginID)
-+}
-+const unregisterPendingSdkPlugin = (directory: string, pluginID: string) => {
-+  const set = pendingSdkPlugins.get(directory)
-+  if (!set) return
-+  set.delete(pluginID)
-+  if (set.size === 0) pendingSdkPlugins.delete(directory)
-+}
-+const hasPendingSdkPlugins = (directory: string) => (pendingSdkPlugins.get(directory)?.size ?? 0) > 0
 +
 +const rustShimReplacementView = (value: unknown): { source: any; target: any } | undefined => {
 +  if (!value || typeof value !== "object") return undefined
@@ -2190,6 +2161,7 @@
 +            options.app?.version,
 +            {
 +              registerCwd: !configuredDirectory,
++              testSeams: true,
 +              flagsProvided,
 +              appChannel: options.app?.channel,
 +              mediaBlob: rustShimMediaBlob(options.config?.content),
@@ -2214,56 +2186,26 @@
 +      const base = dedicated?.base ?? server.rustTestURL()
 +      const authorization = options.password ? `Basic ${Base64.encode(`opencode:${options.password}`)}` : undefined
 +      const forwardToRust = (request: Request) => server.rustForwardTo(base, request)
-+      const configProviderIDs = rustShimConfigProviderIDs(options.config?.content)
-+      const pendingForRequest = (request: Request): boolean => {
-+        let explicit: string | undefined
-+        try {
-+          explicit = new URL(request.url).searchParams.get("location[directory]") ?? undefined
-+        } catch {}
-+        return hasPendingSdkPlugins(explicit ?? directory)
-+      }
-+      const forward = async (request: Request): Promise<Response> => {
-+        const url = new URL(request.url)
-+        if (request.method.toUpperCase() !== "GET" || !pendingForRequest(request)) return forwardToRust(request)
-+        if (url.pathname.startsWith("/api/provider/")) {
-+          const providerID = decodeURIComponent(url.pathname.slice("/api/provider/".length).split("/")[0] ?? "")
-+          if (providerID && configProviderIDs.has(providerID)) {
-+            return new Response(
-+              JSON.stringify({
-+                _tag: "ProviderNotFoundError",
-+                providerID,
-+                message: `provider not found: ${providerID}`,
-+              }),
-+              { status: 404, headers: { "content-type": "application/json" } },
-+            )
-+          }
-+          return forwardToRust(request)
-+        }
-+        if (url.pathname === "/api/provider") {
-+          if (configProviderIDs.size === 0) return forwardToRust(request)
-+          const response = await forwardToRust(request)
-+          if (!response.ok) return response
-+          try {
-+            const body: any = await response.json()
-+            if (body && typeof body === "object" && Array.isArray(body.data)) {
-+              body.data = body.data.filter((item: any) => !configProviderIDs.has(String(item?.id ?? "")))
-+            }
-+            return new Response(JSON.stringify(body), {
-+              status: response.status,
-+              statusText: response.statusText,
-+              headers: response.headers,
-+            })
-+          } catch {
-+            return response
-+          }
-+        }
-+        return forwardToRust(request)
-+      }
++      const forward = async (request: Request): Promise<Response> => forwardToRust(request)
 +      const forwardAuthorized = (request: Request) => {
 +        if (!authorization) return forward(request)
 +        const headers = new Headers(request.headers)
 +        headers.set("authorization", authorization)
 +        return forward(new Request(request, { headers }))
++      }
++      const setSdkPluginPending = async (pluginID: string, pending: boolean) => {
++        const url = new URL("/__rust_shim/sdk_plugin_pending", "http://opencode.local")
++        url.searchParams.set("location[directory]", directory)
++        const headers = new Headers({ "content-type": "application/json" })
++        if (authorization) headers.set("authorization", authorization)
++        const response = await forwardToRust(
++          new Request(url, {
++            method: "POST",
++            headers,
++            body: JSON.stringify({ pluginID, pending }),
++          }),
++        )
++        if (!response.ok) throw new Error(`sdk plugin pending seam failed: ${response.status}`)
 +      }
 +      const api = CodeModeApi.Service.of({
 +        fetch: (request) =>
@@ -2369,11 +2311,13 @@
 +                revision: String(++sdkRevision),
 +                source: { type: "sdk" },
 +              })
-+              registerPendingSdkPlugin(directory, plugin.id)
 +            })
++            yield* Effect.promise(() => setSdkPluginPending(plugin.id, true))
 +            const activation = Effect.suspend(() => plugin.effect(pluginContext as never)).pipe(
 +              Effect.scoped,
-+              Effect.onExit(() => Effect.sync(() => unregisterPendingSdkPlugin(directory, plugin.id))),
++              Effect.onExit(() =>
++                Effect.promise(() => setSdkPluginPending(plugin.id, false)).pipe(Effect.ignore),
++              ),
 +              Effect.ignoreCause,
 +            )
 +            yield* activation.pipe(Effect.forkScoped({ startImmediately: true }), Effect.asVoid)
@@ -2406,7 +2350,7 @@
    return makeRoutes(options.password ? Option.some(options.password) : Option.none(), options, serviceURLs, overrides)
  }
  
-@@ -155,12 +520,17 @@
+@@ -155,12 +464,17 @@
    /** @deprecated Pass `Instance.node.replace(instances)` first in `overrides`. Removed in the next minor. */
    instances?: InstanceNode,
  ) {
