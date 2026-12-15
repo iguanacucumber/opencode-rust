@@ -3,12 +3,9 @@
 //! `:67-72`; listener fields in `HttpListenerOptions`, `:60-65`).
 //!
 //! Upstream range is `0..=65_535` (`options.ts:62`) and
-//! `options.test.ts:7-9` accepts ephemeral port `0` (an embedder can
-//! read back the bound port). This port deliberately narrows to
-//! `1..=65_535`: the standalone binary gets its port from
-//! `OPENCODE_RUST_PORT` / `--port` and has no channel to report an
-//! ephemeral bind back, so `0` is a configuration error here (the
-//! caller exits before bind; see `main`). Test `:11-14` rejections
+//! `options.test.ts:7-9` accepts ephemeral port `0`; the standalone
+//! listener binds it through the OS and reports the actual bound port in
+//! its listening log line and `/api/info`. Test `:11-14` rejections
 //! (`-1`, `65_536`) carry over unchanged.
 //!
 //! The remaining upstream cases (`options.test.ts:16-42`: optional
@@ -31,9 +28,9 @@ pub struct ServerOptions {
     pub host: String,
 }
 
-/// Decode a port string to `1..=65535`.
+/// Decode a port string to `0..=65535` (`0` requests an ephemeral bind).
 ///
-/// `None` for `0`, values above `65535`, negatives, empty, and any
+/// `None` for values above `65535`, negatives, empty, and any
 /// non-numeric input (surrounding whitespace is trimmed first).
 #[must_use]
 pub fn decode_port(v: &str) -> Option<u16> {
@@ -41,7 +38,7 @@ pub fn decode_port(v: &str) -> Option<u16> {
     if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    v.parse::<u16>().ok().filter(|port| *port >= 1)
+    v.parse::<u16>().ok()
 }
 
 /// Decode listener options from optional port/host strings.
@@ -53,7 +50,7 @@ pub fn decode_port(v: &str) -> Option<u16> {
 pub fn decode_options(port_str: Option<&str>, host_str: Option<&str>) -> Result<ServerOptions, String> {
     let port = match port_str {
         None => DEFAULT_PORT,
-        Some(v) => decode_port(v).ok_or_else(|| format!("invalid port {v:?}: expected an integer in 1..=65535"))?,
+        Some(v) => decode_port(v).ok_or_else(|| format!("invalid port {v:?}: expected an integer in 0..=65535"))?,
     };
     let host = match host_str {
         None => DEFAULT_HOST.to_string(),
@@ -67,14 +64,13 @@ pub fn decode_options(port_str: Option<&str>, host_str: Option<&str>) -> Result<
 mod tests {
     use super::*;
 
-    // Upstream `options.test.ts:7-9` accepts port 0; the standalone
-    // binary cannot report an ephemeral bind, so 0 is rejected here
-    // (pinned black-box at process level in
-    // `tests/official_experimental.rs` `options_schema`).
+    // Upstream `options.test.ts:7-9` accepts ephemeral port 0; pinned at
+    // process level in `tests/official_experimental.rs` `options_schema`.
     #[test]
-    fn port_zero_rejected() {
-        assert_eq!(decode_port("0"), None);
-        assert_eq!(decode_port("0000"), None);
+    fn port_zero_accepted_as_ephemeral() {
+        assert_eq!(decode_port("0"), Some(0));
+        assert_eq!(decode_port("0000"), Some(0));
+        assert_eq!(decode_options(Some("0"), None).expect("port 0 valid").port, 0);
     }
 
     // Upstream `options.test.ts:11-14`: -1 and 65_536 are rejected.
@@ -124,7 +120,7 @@ mod tests {
 
     #[test]
     fn options_invalid_port_is_err_not_fallback() {
-        for v in ["0", "-1", "65536", "abc", ""] {
+        for v in ["-1", "65536", "abc", ""] {
             let err = decode_options(Some(v), None).expect_err("invalid port must fail");
             assert!(err.contains("invalid port"), "error names the field: {err}");
         }

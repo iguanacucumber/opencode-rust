@@ -132,7 +132,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `media.test.ts` | C | 0 pass / 2 fail — FAIL (B-run r7-end) | `official_events.rs` (active + ignored) | FAIL |
 | `message.test.ts` | A | 0 pass / 2 fail — FAIL (r3) | `official_session2.rs` (active + pending) | FAIL |
 | `model.test.ts` | C | 1 pass / 0 fail — PASS (B-run r7-end; r3, confirmed r4) | `official_providers.rs` (active) | PASS · (C-class file, run for regression) |
-| `options.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
+| `options.test.ts` | C | Not run | `official_experimental.rs` (`options_schema` active: port range + r48 ephemeral port 0 / bound-port `/api/info`; embedder fields N/A) | Not run · black-box port cases active |
 | `permission-duplicate-id.test.ts` | A | 1 pass / 0 fail — PASS (r3) | `official_security.rs` (active) | PASS |
 | `permission-saved.test.ts` | A | 1 pass / 0 fail — PASS (r3) | `official_security.rs` (active) | PASS |
 | `persistent-pty-handoff.test.ts` | C | Not run | `official_pty.rs` (active handoff mirrors) | Not run · active mirrors |
