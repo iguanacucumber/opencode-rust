@@ -15026,6 +15026,104 @@ fn artifact_store_error(e: String) -> axum::response::Response {
     )
 }
 
+fn artifact_b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn artifact_plugin_assets(published: &BTreeMap<String, Vec<u8>>) -> Value {
+    let mut assets = serde_json::Map::new();
+    for (path, bytes) in published {
+        assets.insert(
+            path.clone(),
+            json!({
+                "bytesBase64": artifact_b64_encode(bytes),
+                "contentType": artifact_mime(path, bytes),
+            }),
+        );
+    }
+    Value::Object(assets)
+}
+
+fn artifact_plugin_require_support(
+    provider: &Value,
+    all_providers: &[Value],
+    needs: &[String],
+    visibility: &str,
+) -> Result<(), axum::response::Response> {
+    let capability_strings: Vec<&str> = provider
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let audience_strings: Vec<&str> = provider
+        .get("audiences")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut lacks: Vec<String> = needs
+        .iter()
+        .filter(|need| !capability_strings.contains(&need.as_str()))
+        .cloned()
+        .collect();
+    if !audience_strings.contains(&visibility) {
+        lacks.push(format!("{visibility} artifacts"));
+    }
+    if lacks.is_empty() {
+        return Ok(());
+    }
+    let provider_id = provider.get("id").and_then(Value::as_str).unwrap_or("provider");
+    let mut capable: Vec<&str> = Vec::new();
+    for candidate in all_providers {
+        let caps: Vec<&str> = candidate
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let auds: Vec<&str> = candidate
+            .get("audiences")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if needs.iter().all(|need| caps.contains(&need.as_str())) && auds.contains(&visibility) {
+            if let Some(id) = candidate.get("id").and_then(Value::as_str) {
+                capable.push(id);
+            }
+        }
+    }
+    let suffix = if capable.is_empty() {
+        "No active provider can.".to_string()
+    } else {
+        format!("Active providers that can: {}.", capable.join(", "))
+    };
+    Err(artifact_invalid(
+        &format!(
+            "Provider {provider_id} can't publish this artifact: it doesn't support {}. {suffix}",
+            lacks.join(", ")
+        ),
+        Some("provider"),
+    ))
+}
+
 async fn artifact_list(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
@@ -15073,7 +15171,32 @@ async fn artifact_providers_list(
     if let Some(g) = artifacts_gate_dir(&dir) {
         return g;
     }
-    Json(located(&dir, Value::Array(crate::config::artifact_providers(&dir)))).into_response()
+    let mut providers = crate::config::artifact_providers(&dir);
+    let (plugin_providers, plugin_default) = crate::plugin_host::plugin_artifact_providers_async(&dir).await;
+    let default_id = plugin_default
+        .filter(|id| {
+            plugin_providers
+                .iter()
+                .any(|provider| provider.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        })
+        .unwrap_or_else(|| "local".to_string());
+    providers.extend(plugin_providers);
+    for provider in &mut providers {
+        let is_default = provider.get("id").and_then(Value::as_str) == Some(default_id.as_str());
+        if let Some(object) = provider.as_object_mut() {
+            object.insert("default".to_string(), json!(is_default));
+        }
+    }
+    providers.sort_by(|a, b| {
+        let ad = a.get("default").and_then(Value::as_bool).unwrap_or(false);
+        let bd = b.get("default").and_then(Value::as_bool).unwrap_or(false);
+        bd.cmp(&ad).then_with(|| {
+            let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+            let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+            an.cmp(bn)
+        })
+    });
+    Json(located(&dir, Value::Array(providers))).into_response()
 }
 
 async fn artifact_create(
@@ -15122,21 +15245,98 @@ async fn artifact_create(
         Ok(b) => b,
         Err(r) => return r,
     };
+    let (plugin_providers, plugin_default) = crate::plugin_host::plugin_artifact_providers_async(&dir).await;
     let provider = parsed
         .get("provider")
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
-        .unwrap_or("local")
-        .to_owned();
-    if provider != "local" {
-        return artifact_provider_not_found(&provider);
+        .map(str::to_owned)
+        .or(plugin_default)
+        .unwrap_or_else(|| "local".to_string());
+    let plugin_meta = if provider == "local" {
+        None
+    } else {
+        let found = plugin_providers
+            .iter()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(provider.as_str()))
+            .cloned();
+        if found.is_none() {
+            return artifact_provider_not_found(&provider);
+        }
+        found
+    };
+    let visibility = match (visibility_input.clone(), plugin_meta.as_ref()) {
+        (Some(value), _) => value,
+        (None, Some(meta)) => meta.get("defaultAudience").and_then(Value::as_str).unwrap_or("local").to_string(),
+        (None, None) => "local".to_string(),
+    };
+    let id = crate::types::gen_id("art");
+    let now = crate::types::now_ms();
+    if let Some(meta) = plugin_meta.as_ref() {
+        let mut all_providers = crate::config::artifact_providers(&dir);
+        all_providers.extend(plugin_providers.clone());
+        if let Err(r) = artifact_plugin_require_support(meta, &all_providers, &bundle.needs, &visibility) {
+            return r;
+        }
+        let destination = match crate::plugin_host::plugin_artifact_call_async(
+            &dir,
+            &provider,
+            "destination",
+            &json!({"id": id, "title": title}),
+        )
+        .await
+        {
+            Ok(value) => value.get("value").and_then(Value::as_str).unwrap_or("").to_string(),
+            Err(error) => return artifact_store_error(error),
+        };
+        let publish_input = json!({
+            "id": id,
+            "title": title,
+            "entry": bundle.entry,
+            "visibility": visibility,
+            "destination": destination,
+            "manifest": bundle.manifest.to_json(),
+            "assets": artifact_plugin_assets(&bundle.published),
+            "serverFiles": {},
+            "sessionID": session_id,
+        });
+        let published = match crate::plugin_host::plugin_artifact_call_async(&dir, &provider, "create", &publish_input).await {
+            Ok(value) => value.get("result").cloned().unwrap_or_else(|| json!({})),
+            Err(error) => return artifact_store_error(error),
+        };
+        let url = published.get("url").cloned().unwrap_or(Value::Null);
+        let mut meta = json!({
+            "id": id,
+            "provider": provider,
+            "title": title,
+            "entry": bundle.entry,
+            "url": url,
+            "visibility": visibility,
+            "directory": dir,
+            "destination": destination,
+            "manifest": bundle.manifest.to_json(),
+            "time": {"created": now, "updated": now},
+        });
+        if let Some(receipt) = published.get("receipt").filter(|value| !value.is_null()) {
+            meta["receipt"] = receipt.clone();
+        }
+        if let Some(sid) = &session_id {
+            if let Some(o) = meta.as_object_mut() {
+                o.insert("sessionID".to_string(), json!(sid));
+            }
+        }
+        if let Err(e) = artifact_write_snapshot(&dir, &id, &bundle.published) {
+            return artifact_store_error(e);
+        }
+        if let Err(e) = artifact_save_meta(&dir, &id, &meta) {
+            return artifact_store_error(e);
+        }
+        artifact_index_insert(&id, &dir);
+        return Json(located(&dir, artifact_info_of(&meta))).into_response();
     }
-    let visibility = visibility_input.clone().unwrap_or_else(|| "local".to_string());
     if let Err(r) = artifact_require_support(&bundle.needs, &visibility, visibility_input.as_deref()) {
         return r;
     }
-    let id = crate::types::gen_id("art");
-    let now = crate::types::now_ms();
     let mut meta = json!({
         "id": id,
         "provider": "local",
@@ -15279,10 +15479,69 @@ async fn artifact_patch(
         Err(r) => return r,
     };
     let provider = meta.get("provider").and_then(Value::as_str).unwrap_or("local").to_string();
-    if provider != "local" {
-        return artifact_provider_not_found(&provider);
-    }
     let visibility = meta.get("visibility").and_then(Value::as_str).unwrap_or("local").to_string();
+    let now_plugin = crate::types::now_ms();
+    let existing_sid_plugin = meta.get("sessionID").and_then(Value::as_str).map(str::to_owned);
+    let created_at_plugin = meta.pointer("/time/created").and_then(Value::as_i64).unwrap_or(now_plugin);
+    let final_sid_plugin = session_id.clone().or(existing_sid_plugin);
+    if provider != "local" {
+        let (plugin_providers, _) = crate::plugin_host::plugin_artifact_providers_async(&dir).await;
+        let Some(plugin_meta) = plugin_providers
+            .iter()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(provider.as_str()))
+            .cloned()
+        else {
+            return artifact_provider_not_found(&provider);
+        };
+        let mut all_providers = crate::config::artifact_providers(&dir);
+        all_providers.extend(plugin_providers);
+        if let Err(r) = artifact_plugin_require_support(&plugin_meta, &all_providers, &bundle.needs, &visibility) {
+            return r;
+        }
+        let destination = meta.get("destination").and_then(Value::as_str).unwrap_or("").to_string();
+        let publish_input = json!({
+            "id": id,
+            "title": title,
+            "entry": bundle.entry,
+            "visibility": visibility,
+            "destination": destination,
+            "manifest": bundle.manifest.to_json(),
+            "assets": artifact_plugin_assets(&bundle.published),
+            "serverFiles": {},
+            "receipt": meta.get("receipt").cloned().unwrap_or(Value::Null),
+            "sessionID": final_sid_plugin,
+        });
+        let published = match crate::plugin_host::plugin_artifact_call_async(&dir, &provider, "update", &publish_input).await {
+            Ok(value) => value.get("result").cloned().unwrap_or_else(|| json!({})),
+            Err(error) => return artifact_store_error(error),
+        };
+        if let Some(o) = meta.as_object_mut() {
+            o.insert("title".to_string(), json!(title));
+            o.insert("entry".to_string(), json!(bundle.entry));
+            o.insert("url".to_string(), published.get("url").cloned().unwrap_or(Value::Null));
+            o.insert("manifest".to_string(), bundle.manifest.to_json());
+            o.insert("time".to_string(), json!({"created": created_at_plugin, "updated": now_plugin}));
+            match &final_sid_plugin {
+                Some(sid) => {
+                    o.insert("sessionID".to_string(), json!(sid));
+                }
+                None => {
+                    o.remove("sessionID");
+                }
+            }
+            if let Some(receipt) = published.get("receipt").filter(|value| !value.is_null()) {
+                o.insert("receipt".to_string(), receipt.clone());
+            }
+        }
+        if let Err(e) = artifact_write_snapshot(&dir, &id, &bundle.published) {
+            return artifact_store_error(e);
+        }
+        if let Err(e) = artifact_save_meta(&dir, &id, &meta) {
+            return artifact_store_error(e);
+        }
+        artifact_index_insert(&id, &dir);
+        return Json(located(&dir, artifact_info_of(&meta))).into_response();
+    }
     if let Err(r) = artifact_require_support(&bundle.needs, &visibility, Some(&visibility)) {
         return r;
     }
@@ -15334,7 +15593,20 @@ async fn artifact_delete(
     };
     let provider = meta.get("provider").and_then(Value::as_str).unwrap_or("local").to_string();
     if provider != "local" {
-        return artifact_provider_not_found(&provider);
+        let (plugin_providers, _) = crate::plugin_host::plugin_artifact_providers_async(&dir).await;
+        if !plugin_providers
+            .iter()
+            .any(|entry| entry.get("id").and_then(Value::as_str) == Some(provider.as_str()))
+        {
+            return artifact_provider_not_found(&provider);
+        }
+        let delete_input = json!({
+            "id": id,
+            "receipt": meta.get("receipt").cloned().unwrap_or(Value::Null),
+        });
+        if let Err(error) = crate::plugin_host::plugin_artifact_call_async(&dir, &provider, "delete", &delete_input).await {
+            return artifact_store_error(error);
+        }
     }
     if safe_artifact_id(&id) {
         let _ = std::fs::remove_dir_all(artifact_item_dir(&dir, &id));
@@ -18916,6 +19188,72 @@ async fn session_command(State(s): State<crate::AppState>, Path(id): Path<String
     };
     let text = text.to_owned();
     let dir = session_directory(&info).unwrap_or_else(|| s.directory.clone());
+    let delivery = parsed.get("delivery").and_then(Value::as_str).unwrap_or("steer");
+    // Plugin commands (ctx.command.transform) take precedence over
+    // config/markdown templates when a command with the same name exists.
+    let invocation = json!({
+        "sessionID": id,
+        "prompt": {"text": text},
+        "delivery": delivery,
+    });
+    let plugin_result = crate::plugin_host::plugin_command_execute_async(&dir, &name, &invocation).await;
+    match plugin_result {
+        Ok(result) if result.get("kind").and_then(Value::as_str) == Some("ok") => {
+            let actions = result.get("actions").and_then(Value::as_array).cloned().unwrap_or_default();
+            for action in actions {
+                if action.get("type").and_then(Value::as_str) != Some("session.prompt") {
+                    continue;
+                }
+                let input = action.get("input").cloned().unwrap_or(Value::Null);
+                let action_text = input.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                let action_delivery = input.get("delivery").and_then(Value::as_str).unwrap_or("steer");
+                let prompt_event = json!({
+                    "sessionID": id.clone(),
+                    "messageID": crate::types::gen_id("msg"),
+                    "prompt": {"text": action_text.clone()},
+                    "delivery": action_delivery,
+                });
+                let hooked = match crate::plugin_host::trigger_hook_async(&dir, "session", "prompt", &prompt_event).await {
+                    Ok(updated) => updated
+                        .pointer("/prompt/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&action_text)
+                        .to_string(),
+                    Err(error) => {
+                        tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed");
+                        action_text.clone()
+                    }
+                };
+                let mut action_payload = json!({"text": hooked.clone()});
+                if let Some(action_input) = input.as_object() {
+                    for key in ["files", "agents", "skills"] {
+                        if let Some(value) = action_input.get(key) {
+                            action_payload[key] = value.clone();
+                        }
+                    }
+                }
+                s.engine.enqueue(&id, "user", action_payload, action_delivery);
+                spawn_session_run(s.engine.clone(), s.jobs.clone(), id.clone(), hooked);
+            }
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        Ok(result) if result.get("kind").and_then(Value::as_str) == Some("error") => {
+            let message = result
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Command execution failed")
+                .to_string();
+            return err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("CommandExecutionError", &message, vec![("command", json!(name))]),
+            )
+            .into_response();
+        }
+        Ok(_) => {} // not_found: fall through to config/files template
+        Err(error) => {
+            tracing::warn!(target: "plugin_host", error = %error, "plugin command lookup failed");
+        }
+    }
     let Some(template) = command_template(&dir, &name) else {
         return err_status(
             StatusCode::NOT_FOUND,
@@ -18928,6 +19266,23 @@ async fn session_command(State(s): State<crate::AppState>, Path(id): Path<String
         .into_response();
     };
     let substituted = template.replace("$ARGUMENTS", &text);
+    let prompt_event = json!({
+        "sessionID": id.clone(),
+        "messageID": crate::types::gen_id("msg"),
+        "prompt": {"text": substituted.clone()},
+        "delivery": delivery,
+    });
+    let substituted = match crate::plugin_host::trigger_hook_async(&dir, "session", "prompt", &prompt_event).await {
+        Ok(updated) => updated
+            .pointer("/prompt/text")
+            .and_then(Value::as_str)
+            .unwrap_or(&substituted)
+            .to_string(),
+        Err(error) => {
+            tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed");
+            substituted
+        }
+    };
     let mut payload = json!({"text": substituted.clone()});
     for key in ["files", "agents", "skills"] {
         if let Some(v) = parsed.get(key) {
@@ -18936,7 +19291,6 @@ async fn session_command(State(s): State<crate::AppState>, Path(id): Path<String
             }
         }
     }
-    let delivery = parsed.get("delivery").and_then(Value::as_str).unwrap_or("steer");
     s.engine.enqueue(&id, "user", payload, delivery);
     spawn_session_run(s.engine.clone(), s.jobs.clone(), id, substituted);
     StatusCode::NO_CONTENT.into_response()

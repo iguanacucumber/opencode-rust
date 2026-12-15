@@ -37,7 +37,7 @@
 //! the trio fixture uses the upstream shape (§8.2 of the slice spec).
 
 use rquickjs::{
-    Context, Ctx, Error as JsError, Function, Module, Promise, Runtime, Value,
+    Context, Ctx, Error as JsError, Function, Module, Runtime, Value,
     loader::{ImportAttributes, Loader, Resolver},
 };
 use serde_json::{Value as JsonValue, json};
@@ -147,6 +147,11 @@ enum Request {
         input: JsonValue,
         reply: mpsc::Sender<PluginOutcome>,
     },
+    Host {
+        op: String,
+        payload: JsonValue,
+        reply: mpsc::Sender<Result<JsonValue, String>>,
+    },
 }
 
 /// Process-wide per-location registry. Kept out of `AppState` (the slice
@@ -216,6 +221,33 @@ fn ensure_loaded_with_targets(location: &str, targets: Vec<PluginTarget>) -> Arc
     let handle = spawn_location(location, targets);
     map.insert(key, Arc::clone(&handle));
     handle
+}
+
+/// Send a host operation to the location's JS thread. Public within the
+/// crate for `plugin_host`'s tool/hook/command/artifact APIs. Returns
+/// [`crate::plugin_host::NO_PLUGIN_HOST`] when the location has no loaded
+/// plugin thread.
+pub(crate) fn host_request(location: &str, op: &str, payload: JsonValue) -> Result<JsonValue, String> {
+    let handle = ensure_loaded(location);
+    let Some(tx) = &handle.tx else {
+        return Err(crate::plugin_host::NO_PLUGIN_HOST.to_string());
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let sent = {
+        let sender = tx.lock().unwrap_or_else(|err| err.into_inner());
+        sender.send(Request::Host {
+            op: op.to_string(),
+            payload,
+            reply: reply_tx,
+        })
+    };
+    if sent.is_err() {
+        return Err("plugin host thread unavailable".to_string());
+    }
+    match reply_rx.recv() {
+        Ok(result) => result,
+        Err(_) => Err("plugin host thread unavailable".to_string()),
+    }
 }
 
 fn spawn_location(location: &str, targets: Vec<PluginTarget>) -> Arc<LocationHandle> {
@@ -410,16 +442,31 @@ fn thread_main(
             let _ = ready.send(());
             return;
         }
+        if let Err(error) = ctx.eval::<(), _>(crate::plugin_host::HOST_PRELUDE) {
+            tracing::error!(target: "plugin_rpc", location, error = %err_message(&ctx, &error), "plugin host prelude failed");
+            let _ = ready.send(());
+            return;
+        }
         let mut seen_plugin_ids: HashSet<String> = HashSet::new();
         for (index, target) in targets.iter().enumerate() {
             load_plugin(&ctx, target, index, &location, &mut seen_plugin_ids, &plugins);
         }
         let _ = ready.send(());
         while let Ok(request) = rx.recv() {
-            let Request::Call { id, method, input, reply } = request;
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_call(&ctx, &id, &method, &input)))
-                .unwrap_or_else(|_| PluginOutcome::Defect("plugin rpc engine panic".to_string()));
-            let _ = reply.send(outcome);
+            match request {
+                Request::Call { id, method, input, reply } => {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_call(&ctx, &id, &method, &input)))
+                        .unwrap_or_else(|_| PluginOutcome::Defect("plugin rpc engine panic".to_string()));
+                    let _ = reply.send(outcome);
+                }
+                Request::Host { op, payload, reply } => {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::plugin_host::handle_host_request(&ctx, &op, &payload)
+                    }))
+                    .unwrap_or_else(|_| Err("plugin host engine panic".to_string()));
+                    let _ = reply.send(result);
+                }
+            }
         }
     });
 }
@@ -535,12 +582,10 @@ fn json_to_js<'js>(ctx: &Ctx<'js>, value: &JsonValue) -> Result<Value<'js>, Stri
 }
 
 /// Settle a JS call result: resolve Promises by pumping jobs to
-/// settlement (`Promise::finish`), pass sync values through.
+/// settlement (`Promise::finish`), run Effects through the scoped
+/// Effect emulation, and pass sync values through.
 fn settle_value<'js>(ctx: &Ctx<'js>, result: Value<'js>) -> Result<Value<'js>, String> {
-    if let Ok(promise) = Promise::from_value(result.clone()) {
-        return promise.finish::<Value<'js>>().map_err(|error| err_message(ctx, &error));
-    }
-    Ok(result)
+    crate::plugin_host::settle_effect_value(ctx, result)
 }
 
 fn rollback_plugin(ctx: &Ctx<'_>, index: usize) {
@@ -549,30 +594,6 @@ fn rollback_plugin(ctx: &Ctx<'_>, index: usize) {
 
 fn set_current_plugin(ctx: &Ctx<'_>, index: i64) {
     let _ = ctx.eval::<(), _>(format!("globalThis.__opencode_set_current_plugin({index})"));
-}
-
-/// Detect Effect-flavour imports without executing the module. The
-/// module loader refuses them too; this pre-check gives the refusal a
-/// precise log line and covers modules that would only touch `Effect`
-/// after a syntax-valid load.
-fn source_refuses_effect(source: &str) -> bool {
-    if source.contains("@opencode/plugin/effect") {
-        return true;
-    }
-    for quote in ['"', '\''] {
-        let bare = format!("{quote}effect{quote}");
-        let subpath = format!("{quote}effect/");
-        if source.contains(&format!("from {bare}"))
-            || source.contains(&format!("import {bare}"))
-            || source.contains(&format!("import({bare}"))
-            || source.contains(&format!("from{bare}"))
-            || source.contains(&format!("from {subpath}"))
-            || source.contains(&format!("import({subpath}"))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[allow(clippy::too_many_lines)]
@@ -595,12 +616,19 @@ fn load_plugin(
             return;
         }
     };
-    if source_refuses_effect(&source) {
-        tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, "plugin rpc: effect plugins unsupported in rpc slice, plugin skipped");
-        rollback_plugin(ctx, index);
-        set_current_plugin(ctx, -1);
-        return;
-    }
+    let source = if crate::plugin_host::is_typescript_file(&target.entrypoint) {
+        match crate::plugin_host::transpile_typescript(&source) {
+            Ok(transpiled) => transpiled,
+            Err(error) => {
+                tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %error, "plugin rpc: typescript transpile failed, plugin skipped");
+                rollback_plugin(ctx, index);
+                set_current_plugin(ctx, -1);
+                return;
+            }
+        }
+    } else {
+        source
+    };
     let declared = match Module::declare(ctx.clone(), entrypoint.clone(), source) {
         Ok(module) => module,
         Err(error) => {
@@ -645,14 +673,16 @@ fn load_plugin(
     };
     let default_value: Value<'_> = namespace.get("default").unwrap_or_else(|_| Value::new_undefined(ctx.clone()));
     let (plugin_id, setup_fn): (String, Option<Function<'_>>) = if let Some(object) = default_value.clone().into_object() {
-        let setup: Option<Function<'_>> = object.get::<_, Value<'_>>("setup").ok().and_then(|value| value.into_function());
+        let setup: Option<Function<'_>> = object
+            .get::<_, Value<'_>>("setup")
+            .ok()
+            .and_then(|value| value.into_function())
+            .or_else(|| {
+                // Effect-flavour plugin: `{id, effect(ctx)}`.
+                object.get::<_, Value<'_>>("effect").ok().and_then(|value| value.into_function())
+            });
         if setup.is_none() {
-            let has_effect = object
-                .get::<_, Value<'_>>("effect")
-                .ok()
-                .and_then(|value| value.into_function())
-                .is_some();
-            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, effect = has_effect, "plugin rpc: module has no setup export (effect plugins unsupported in rpc slice), plugin skipped");
+            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, "plugin rpc: module has no setup/effect export, plugin skipped");
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -937,13 +967,18 @@ fn resolve_relative_file(candidate: &Path) -> PathBuf {
     if candidate.is_file() {
         return candidate.to_path_buf();
     }
-    for suffix in ["js", "mjs"] {
-        let with_extension = candidate.with_extension(suffix);
-        if with_extension.is_file() {
-            return with_extension;
+    for suffix in ["js", "mjs", "ts", "tsx"] {
+        // Only append an extension when there is no explicit one, or when
+        // the extension is absent (mirrors TS/Node resolution for imports
+        // like `./helper`).
+        if candidate.extension().is_none() {
+            let with_extension = candidate.with_extension(suffix);
+            if with_extension.is_file() {
+                return with_extension;
+            }
         }
     }
-    for index_name in ["index.js", "index.mjs"] {
+    for index_name in ["index.js", "index.mjs", "index.ts", "index.tsx"] {
         let index = candidate.join(index_name);
         if index.is_file() {
             return index;
@@ -970,17 +1005,8 @@ impl Resolver for PluginResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        match name {
-            "@opencode/plugin" | "@opencode/plugin/promise" | "@opencode/plugin/promise/plugin" => {
-                return Ok("opencode-shim:plugin".to_string());
-            }
-            "@opencode/schema/rpc" => {
-                return Ok("opencode-shim:schema-rpc".to_string());
-            }
-            _ => {}
-        }
-        if name == "effect" || name.starts_with("effect/") {
-            return Err(JsError::new_loading_message(name, "effect plugins unsupported in rpc slice"));
+        if let Some(shim) = crate::plugin_host::resolve_shim(name) {
+            return Ok(shim.to_string());
         }
         let resolved: Option<PathBuf> = if name.starts_with("./") || name.starts_with("../") || name == "." || name == ".." {
             let base_dir = Path::new(base)
@@ -1001,11 +1027,21 @@ impl Resolver for PluginResolver {
         } else {
             None
         };
-        match resolved {
-            Some(path) if self.contained(&path) => Ok(path.display().to_string()),
-            Some(_) => Err(JsError::new_loading_message(name, "rpc plugin import outside plugin directory")),
-            None => Err(JsError::new_loading_message(name, "unsupported bare specifier in rpc slice")),
+        if let Some(path) = resolved {
+            if self.contained(&path) || path.components().any(|part| part.as_os_str() == "node_modules") {
+                return Ok(path.display().to_string());
+            }
+            return Err(JsError::new_loading_message(name, "rpc plugin import outside plugin directory"));
         }
+        // Bare specifier: resolve from local node_modules / caches; no
+        // network install. Shims were handled above.
+        if let Some(path) = crate::plugin_host::resolve_bare_import(Path::new(base), name) {
+            return Ok(path.display().to_string());
+        }
+        Err(JsError::new_loading_message(
+            name,
+            &format!("unsupported bare specifier (not installed locally, no network install): {name}"),
+        ))
     }
 }
 
@@ -1013,6 +1049,9 @@ struct PluginLoader;
 
 impl Loader for PluginLoader {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _attributes: Option<ImportAttributes<'js>>) -> rquickjs::Result<Module<'js>> {
+        if let Some(source) = crate::plugin_host::shim_source(name) {
+            return Module::declare(ctx.clone(), name, source);
+        }
         if name == "opencode-shim:plugin" {
             return Module::declare(ctx.clone(), name, SHIM_PLUGIN_SOURCE);
         }
@@ -1023,11 +1062,20 @@ impl Loader for PluginLoader {
         let extension_ok = path
             .extension()
             .and_then(|value| value.to_str())
-            .is_some_and(|ext| ext == "js" || ext == "mjs");
+            .is_some_and(|ext| matches!(ext, "js" | "mjs" | "ts" | "tsx"));
         if !extension_ok {
-            return Err(JsError::new_loading_message(name, "unsupported plugin module type"));
+            return Err(JsError::new_loading_message(
+                name,
+                "unsupported plugin module type (ESM js/mjs/ts/tsx only)",
+            ));
         }
-        let source = std::fs::read(path).map_err(|_| JsError::new_loading_message(name, "plugin module read failed"))?;
+        let source = std::fs::read_to_string(path).map_err(|_| JsError::new_loading_message(name, "plugin module read failed"))?;
+        let source = if crate::plugin_host::is_typescript_file(path) {
+            crate::plugin_host::transpile_typescript(&source)
+                .map_err(|error| JsError::new_loading_message(name, &format!("typescript transpile failed: {error}")))?
+        } else {
+            source
+        };
         Module::declare(ctx.clone(), name, source)
     }
 }
@@ -1665,40 +1713,18 @@ fn resolve_spec(spec: &str, document_dir: &Path) -> Option<PathBuf> {
     if spec.starts_with('/') {
         return Some(normalize_lexical(Path::new(spec)));
     }
-    None
+    if crate::plugin_host::is_remote_plugin_spec(spec) {
+        return None;
+    }
+    // Bare npm package specifier: local node_modules / global cache only.
+    crate::plugin_host::resolve_package_directory_in(spec, &[document_dir.to_path_buf()])
 }
 
-/// Entrypoint for a directory target: `package.json` `exports["."]`
-/// (string, or `server`/`default`/`import`/`node` condition) resolved
-/// inside the directory, else the first existing of `server.js`,
-/// `server.mjs`, `index.js`, `index.mjs`.
+/// Entrypoint for a directory target: `package.json` `exports`/`main`/
+/// `module` (including .ts/.tsx) resolved inside the directory, else the
+/// first existing server/index source file.
 fn directory_entrypoint(directory: &Path) -> Option<PathBuf> {
-    let package_json = directory.join("package.json");
-    if let Ok(text) = std::fs::read_to_string(&package_json)
-        && let Ok(parsed) = serde_json::from_str::<JsonValue>(&text)
-        && let Some(dot) = parsed.pointer("/exports/.")
-    {
-        let candidate_text: Option<&str> = match dot {
-            JsonValue::String(value) => Some(value.as_str()),
-            JsonValue::Object(map) => ["server", "default", "import", "node", "require"]
-                .iter()
-                .find_map(|key| map.get(*key).and_then(JsonValue::as_str)),
-            _ => None,
-        };
-        if let Some(candidate_text) = candidate_text {
-            let candidate = normalize_lexical(&directory.join(candidate_text));
-            if candidate.starts_with(directory) && candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    for name in ["server.js", "server.mjs", "index.js", "index.mjs"] {
-        let candidate = directory.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    crate::plugin_host::directory_entrypoint_enhanced(directory)
 }
 
 /// Discover local plugin targets for `location` (§6.3): auto-discovered
@@ -1728,12 +1754,7 @@ fn discover(location: &str) -> Vec<PluginTarget> {
             let mut children: Vec<PathBuf> = read.flatten().map(|item| item.path()).collect();
             children.sort();
             for child in children {
-                let extension = child.extension().and_then(|value| value.to_str()).unwrap_or("").to_string();
-                if extension == "ts" {
-                    tracing::warn!(target: "plugin_rpc", path = %child.display(), "plugin rpc: typescript plugin sources unsupported in rpc slice, skipped");
-                    continue;
-                }
-                if child.is_file() && (extension == "js" || extension == "mjs") {
+                if child.is_file() && crate::plugin_host::is_supported_plugin_file(&child) {
                     let raw = child.display().to_string();
                     folded.push(FoldTarget {
                         path: child,
@@ -1785,7 +1806,7 @@ fn discover(location: &str) -> Vec<PluginTarget> {
                 continue;
             }
             let Some(path) = resolve_spec(&spec, &document_dir) else {
-                tracing::debug!(target: "plugin_rpc", spec = %spec, "plugin rpc: npm/remote plugin specifier skipped in rpc slice");
+                tracing::warn!(target: "plugin_rpc", spec = %spec, reason = %crate::plugin_host::describe_unresolved_plugin_spec(&spec), "plugin rpc: plugin specifier unresolved, skipped");
                 continue;
             };
             folded.push(FoldTarget {
@@ -1809,11 +1830,7 @@ fn discover(location: &str) -> Vec<PluginTarget> {
             continue;
         }
         let resolved: Option<(PathBuf, PathBuf, bool)> = if fold.path.is_file() {
-            let extension_ok = fold
-                .path
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_some_and(|ext| ext == "js" || ext == "mjs");
+            let extension_ok = crate::plugin_host::is_supported_plugin_file(&fold.path);
             if extension_ok {
                 let root = fold.path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
                 Some((fold.path.clone(), root, false))
@@ -2118,7 +2135,7 @@ export default {
     }
 
     #[test]
-    fn effect_import_plugin_refused() {
+    fn effect_import_plugin_scoped_emulation() {
         let source = r#"
 import { Effect } from "effect";
 export default {
@@ -2129,7 +2146,10 @@ export default {
 };
 "#;
         let (key, root) = load_single("effect", "index.js", source);
-        assert_eq!(dispatch(&key, "eff", "m", &body(json!("hello"))), PluginDispatch::UnknownId);
+        assert_eq!(
+            dispatch(&key, "eff", "m", &body(json!("hello"))),
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(json!(1))))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
