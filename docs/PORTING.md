@@ -553,6 +553,11 @@ What these numbers do **not** mean:
   + 0 mcp (373 attrs − 7 anchored ignores = 366 active). The three
   round-19 auth regressions are active, so the ported suite is
   366 active / 0 fail — bot-confirmed block: 366/366 at `cb49fc9`.
+- A/B/C sums re-verified 2026-12-15 against the rebuilt binary (HEAD
+  `d84f4b3`): A 57/57, B 42/42, C 36/36, all runners exit 0; Rust test
+  suites 1782 passed, 0 failed. See `docs/r45-parity-reverify.md` for the
+  three Rust fixes (automation leader lease, pty location tracking,
+  artifact provider summary) and `docs/r45-shim.diff` for the shim snapshot.
 - A/B/C sums re-run in r44 after the tmpfs harness restore
   (`docs/r44-harness-restore.md`, full matrix exit 0): A 57/57
   across 22 files, B 42/42 across 13 files, C 36/36 across 15 files.
