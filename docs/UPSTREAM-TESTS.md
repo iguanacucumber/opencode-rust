@@ -49,10 +49,14 @@ files)** with `integration-policy` now Rust-forwarded via `src/routes.ts`;
 **C 36/36 (15 files)** with `codemode-api`/`provider`/`remote-access` HTTP
 legs Rust-forwarded (provider keeps pending-window shim; `remote-access`
 third leg upstream TS boot; `client-mcp` forced onto upstream TS graph);
-Rust test suites **1783 passed, 0 failed**. Remaining shim-assisted C/B
-legs and the 19 NOT-RUN / 7 pending entries are unchanged; see
-`docs/r46-strict-parity-slice.md` and `docs/r46-shim.diff`. The Round-42
-paragraph below is kept as the historical record.
+r48 additionally forwards `session-admit-location` through
+`createEmbeddedRoutes` (Rust routes, Session create/inbox HTTP proxies,
+Location keys via Rust `/api/debug/location`); Rust test suites
+**1783 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
+NOT-RUN / 7 pending entries are unchanged; see
+`docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
+and `docs/r48-shim.diff`. The Round-42 paragraph below is kept as the
+historical record.
 
 **Round 42 current state (2026-12-13, HEAD `a29c5a5`; supersedes the
 Round-19 `Latest:` totals above for runner counts — dated sections

@@ -110,9 +110,13 @@ Rust-served route-layer results:
   `/api/provider/custom` returns 404. The pending-window filter is still
   shim-assisted (Rust currently lists config providers immediately).
 
-`createEmbeddedRoutes` is intentionally left on the upstream TS graph, so
-`rpc-handler-errors`, `session-admit-location`, `session-instances` and
-`flag-channel` remain TS-graph/shared-fixture evidence. `client-mcp` is
+`createEmbeddedRoutes` forwards to Rust only for the allowlisted core
+replacement set containing `SessionExecution` (r48:
+`session-admit-location`, routes + session create/inbox/compact/inbox
+list served by Rust; Location keys read Rust `/api/debug/location`).
+`rpc-handler-errors`, `session-instances` and `flag-channel` remain
+TS-graph/shared-fixture evidence; see
+`docs/r48-session-admit-forwarder.md`. `client-mcp` is
 forced to `RUST_SHIM_ROUTES=0` in `scripts/upstream-c.sh` because its fake
 Mcp/Tool/LocationLifecycle services are constructed in the upstream route
 graph (unchanged from the prior baseline).
@@ -130,6 +134,8 @@ graph (unchanged from the prior baseline).
   (Iroh-fixture placeholder, workerd WebSocketPair).
 - **Still shim/intercept-assisted C/B legs:** usage, generate, video,
   job, voice, artifact, schema-error, session-shell, session-diff, vcs,
-  worktree, client-mcp, rpc-handler-errors, session-admit-location,
-  session-instances, flag-channel, provider pending window, and the
-  third remote-access leg. Runner green is not Rust-only evidence.
+  worktree, client-mcp, rpc-handler-errors, session-instances,
+  flag-channel, provider pending window, and the third remote-access
+  leg. `session-admit-location` routes now reach Rust through the r48
+  `createEmbeddedRoutes` forwarder (Session create/inbox remain shim
+  HTTP proxies). Runner green is not Rust-only evidence.

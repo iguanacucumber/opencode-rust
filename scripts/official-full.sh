@@ -114,7 +114,7 @@ ROWS=(
 	"rpc-handler-errors.test.ts|C|upstream-c|Shim fake SdkPlugins rpc.register capture + executor defect mapping; unregistered forwards to Rust (r23 2/2)"
 	"schema-error.test.ts|C|upstream-c|Shim captured Fake Generate non-string result synthesizes upstream UnknownError encoding failure (r27 1/1)"
 	"service-status.test.ts|C|NOT-RUN|Direct Status.make state-machine unit; no HTTP (r10 No)"
-	"session-admit-location.test.ts|C|upstream-c|Shim fake Session create/inbox proxies + source-allowlist gate; Rust compact inbox enqueue (r30 1/1)"
+	"session-admit-location.test.ts|C|upstream-c|r48 createEmbeddedRoutes Rust forwarder: Rust synthetic/compact/inbox routes + Session create/inbox HTTP proxies; Location keys read Rust /api/debug/location (1/1)"
 	"session-create.test.ts|A|upstream-a|HTTP create/read via ServerFetch handler; schema decode assertion-side"
 	"session-delete-interactions.test.ts|A|upstream-a|HTTP via fixture/interactions polling helper; no service injection"
 	"session-diff.test.ts|C|upstream-b|All asserts HTTP via ServerFetch.make but fake SessionExecution wake setup voided (r10 Partial)"
