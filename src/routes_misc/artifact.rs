@@ -791,6 +791,10 @@ pub(crate) async fn artifact_providers_list(
     for provider in &mut providers {
         let is_default = provider.get("id").and_then(Value::as_str) == Some(default_id.as_str());
         if let Some(object) = provider.as_object_mut() {
+            // Upstream `Artifact.Provider` wire summary omits the prompt and
+            // handler closures; the plugin runtime's internal descriptor
+            // carries `prompt`, so strip it from the list response.
+            object.remove("prompt");
             object.insert("default".to_string(), json!(is_default));
         }
     }
