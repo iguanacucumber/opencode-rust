@@ -1112,7 +1112,7 @@ impl Engine {
 
     fn db_messages_with_rowids(&self, session_id: &str) -> Vec<(i64, Value)> {
         let result = (|| -> rusqlite::Result<Vec<(i64, Value)>> {
-            let conn = lock_unpoisoned(&self.db.conn);
+            let conn = self.db.conn.lock_unpoisoned();
             let mut stmt = conn.prepare("SELECT rowid, id, data_json FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
             let rows = stmt.query_map([session_id], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
@@ -2579,7 +2579,7 @@ impl Engine {
             let mut refs_removed = true;
             if !owned_mids.is_empty() {
                 let result = {
-                    let conn = lock_unpoisoned(&self.db.conn);
+                    let conn = self.db.conn.lock_unpoisoned();
                     let mut res = Ok(());
                     for mid in &owned_mids {
                         if let Err(e) = conn.execute(
@@ -5308,7 +5308,7 @@ impl Engine {
             .collect();
         let mut permanent: Option<SessionError> = None;
         {
-            let conn = lock_unpoisoned(&self.db.conn);
+            let conn = self.db.conn.lock_unpoisoned();
             let seq: Option<i64> = conn
                 .query_row(
                     "SELECT rowid FROM messages WHERE session_id = ?1 AND id = ?2",

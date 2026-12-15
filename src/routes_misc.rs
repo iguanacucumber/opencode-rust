@@ -257,6 +257,11 @@ async fn plugin_update(
         };
         targets.push(target.to_string());
     }
+    if !targets.is_empty()
+        && let Some(resp) = crate::profile_service_unavailable_message(&s, "npm", "Npm.add is not supported in this runtime")
+    {
+        return resp;
+    }
     let inventory = plugin_inventory(&directory);
     let known = plugin_package_targets(&inventory);
     let unknown: Vec<String> = targets
@@ -6187,6 +6192,11 @@ fn video_job_wire(s: &crate::AppState, job: &Value) -> Value {
 }
 
 async fn generate_video_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) =
+        crate::profile_service_unavailable_message(&s, "video-generation", "Video generation is not available in this runtime")
+    {
+        return resp;
+    }
     let parsed = body_json(&body);
     let Some(prompt) = parsed.get("prompt").and_then(|v| v.as_str()) else {
         return err_status(
@@ -6225,6 +6235,11 @@ async fn generate_video_create(State(s): State<crate::AppState>, body: axum::bod
 }
 
 async fn generate_video_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(resp) =
+        crate::profile_service_unavailable_message(&s, "video-generation", "Video generation is not available in this runtime")
+    {
+        return resp;
+    }
     if !valid_video_id(&id) {
         return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid video id")).into_response();
     }
@@ -6443,6 +6458,9 @@ fn blob_cursor_decode(input: &str) -> Option<crate::storage::BlobListAnchor> {
 }
 
 async fn blob_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
     let anchor = match q.get("cursor") {
         Some(cursor) => match blob_cursor_decode(cursor) {
             Some(anchor) => Some(anchor),
@@ -6526,6 +6544,9 @@ async fn blob_create(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
     let limit = BLOB_MAX_UPLOAD_BYTES as u64;
     if crate::upload::content_length_exceeds(&headers, limit) {
         return crate::upload::payload_too_large_response(limit);
@@ -6618,6 +6639,9 @@ async fn blob_create(
 }
 
 async fn blob_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
@@ -6629,6 +6653,9 @@ async fn blob_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> i
 }
 
 async fn blob_patch(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
@@ -6700,6 +6727,9 @@ async fn blob_patch(State(s): State<crate::AppState>, Path(id): Path<String>, bo
 }
 
 async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
@@ -6742,6 +6772,9 @@ fn blob_content_type(mime: &str) -> String {
 }
 
 async fn blob_content(State(s): State<crate::AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
@@ -6981,6 +7014,9 @@ pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, kee
 }
 
 async fn media_get(State(s): State<crate::AppState>, headers: HeaderMap, Path(hash): Path<String>) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "blob", "Blob storage is not available in this runtime") {
+        return resp;
+    }
     let valid = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
     if !valid {
         return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid media hash")).into_response();
@@ -11822,6 +11858,9 @@ fn worktree_not_found(pid: &str) -> axum::response::Response {
 }
 
 async fn worktree_list(State(s): State<crate::AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> impl IntoResponse {
+    if s.workerd.is_some() {
+        return Json(Value::Array(vec![])).into_response();
+    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let Some(pid) = crate::query_one(&pairs, "projectID") else {
         if crate::query_one(&pairs, "location[directory]").is_some() {
@@ -11841,6 +11880,9 @@ async fn worktree_list(State(s): State<crate::AppState>, axum::extract::RawQuery
 }
 
 async fn worktree_create_route(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "worktree", "Worktrees are not available in this runtime") {
+        return resp;
+    }
     let parsed = body_json(&body);
     let Some(pid) = parsed.get("projectID").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
         return err_status(
@@ -12002,6 +12044,9 @@ async fn worktree_delete_route(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "worktree", "Worktrees are not available in this runtime") {
+        return resp;
+    }
     // Upstream `worktree.remove` payload is a JSON body
     // `{projectID, directory, force}` on DELETE (`Worktree.RemoveInput`);
     // query params are accepted as a fallback for direct HTTP callers.
@@ -12204,6 +12249,9 @@ async fn worktree_delete_route(
 }
 
 async fn worktree_refresh(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "worktree", "Worktrees are not available in this runtime") {
+        return resp;
+    }
     let parsed = body_json(&body);
     let Some(pid) = parsed.get("projectID").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
         return StatusCode::NO_CONTENT.into_response();
@@ -12423,11 +12471,14 @@ async fn vcs_info(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
-) -> Json<Value> {
+) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
+        return resp;
+    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
     let provider = if find_git_root(&dir).is_some() { json!("git") } else { Value::Null };
-    Json(located(&dir, json!({"provider": provider})))
+    Json(located(&dir, json!({"provider": provider}))).into_response()
 }
 
 async fn vcs_init(
@@ -12435,6 +12486,9 @@ async fn vcs_init(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
+        return resp;
+    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     if let Some(p) = crate::query_one(&pairs, "provider") {
         if p != "git" {
@@ -13017,11 +13071,14 @@ async fn vcs_status(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
-) -> Json<Value> {
+) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
+        return resp;
+    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
     let Some(root) = git_toplevel(&dir) else {
-        return Json(located(&dir, json!([])));
+        return Json(located(&dir, json!([]))).into_response();
     };
     let mut items = git_status_items(&root);
     let mut stats = if git_has_head(&root) {
@@ -13038,18 +13095,21 @@ async fn vcs_status(
             json!({"file": item.file, "additions": additions, "deletions": deletions, "status": item.status})
         })
         .collect();
-    Json(located(&dir, json!(data)))
+    Json(located(&dir, json!(data))).into_response()
 }
 
 async fn vcs_branches(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
-) -> Json<Value> {
+) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
+        return resp;
+    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
     let Some(root) = git_toplevel(&dir) else {
-        return Json(located(&dir, json!([])));
+        return Json(located(&dir, json!([]))).into_response();
     };
     let limit = crate::query_one(&pairs, "limit")
         .and_then(|v| v.parse::<usize>().ok())
@@ -13068,7 +13128,7 @@ async fn vcs_branches(
             "refs/remotes",
         ],
     );
-    Json(located(&dir, json!(parse_branch_refs(&lines, search.as_deref(), limit))))
+    Json(located(&dir, json!(parse_branch_refs(&lines, search.as_deref(), limit)))).into_response()
 }
 
 async fn vcs_diff(
@@ -13076,6 +13136,9 @@ async fn vcs_diff(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
+        return resp;
+    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
     let Some(root) = git_toplevel(&dir) else {
@@ -13144,6 +13207,9 @@ async fn vcs_base(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
+        return resp;
+    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
     let Some(root) = git_toplevel(&dir) else {
