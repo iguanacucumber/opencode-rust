@@ -2,7 +2,7 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated, parent_id, location_json, metadata_json, permissions_json, time_archived, revert_json";
@@ -1268,9 +1268,98 @@ fn stamp_schema_version(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Additive space-store schema (upstream `20261123115523_space` table shape
+/// plus the Rust store's explicit head and key-order tables). `space` holds
+/// live rows (`value IS NOT NULL`) and tombstones (`value IS NULL`), keyed by
+/// `(space, key)` with revision order indexes. The empty space name `""` holds
+/// metadata rows (`epoch`, `floor:<space>`) like upstream `SpaceRows`, which no
+/// client can name. `space_state` keeps each known space's head (including
+/// spaces that only have order rows), and `space_order` keeps first-appearance
+/// key order. Idempotent so fresh and pre-existing DBs converge at open.
+fn ensure_space_schema(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS space (
+           space TEXT NOT NULL,
+           key TEXT NOT NULL,
+           value TEXT,
+           revision INTEGER NOT NULL,
+           CONSTRAINT space_pk PRIMARY KEY(space, key)
+         );
+         CREATE INDEX IF NOT EXISTS space_revision_idx ON space(space, revision);
+         CREATE INDEX IF NOT EXISTS space_live_idx ON space(space, revision) WHERE value IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS space_tombstone_idx ON space(space, revision, value) WHERE value IS NULL;
+         CREATE TABLE IF NOT EXISTS space_state (
+           space TEXT PRIMARY KEY,
+           head INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS space_order (
+           space TEXT NOT NULL,
+           key TEXT NOT NULL,
+           position INTEGER NOT NULL,
+           PRIMARY KEY(space, key)
+         );
+         CREATE INDEX IF NOT EXISTS space_order_position_idx ON space_order(space, position);",
+    )?;
+    Ok(())
+}
+
+/// Durable snapshot of one space used by the space store's load/save methods.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpaceStored {
+    pub name: String,
+    pub head: u64,
+    pub floor: u64,
+    pub order: Vec<String>,
+    pub live: Vec<(String, String, u64)>,
+    pub dead: Vec<(String, u64)>,
+}
+
+/// Rewrite the rows for the given spaces inside an open transaction. Callers
+/// hold the DB lock and provide the transaction; each space's prior `space`
+/// entries, `space_state` head, `space_order` rows, and floor meta row are
+/// replaced in one atomic commit (or the whole batch rolls back on error).
+fn write_space_rows(tx: &rusqlite::Transaction<'_>, spaces: &[SpaceStored]) -> rusqlite::Result<()> {
+    for sp in spaces {
+        tx.execute("DELETE FROM space WHERE space = ?1", [&sp.name])?;
+        tx.execute("DELETE FROM space_order WHERE space = ?1", [&sp.name])?;
+        tx.execute(
+            "INSERT INTO space_state(space, head) VALUES(?1, ?2) \
+             ON CONFLICT(space) DO UPDATE SET head = excluded.head",
+            rusqlite::params![&sp.name, sp.head as i64],
+        )?;
+        if sp.floor > 0 {
+            tx.execute(
+                "INSERT INTO space(space, key, value, revision) VALUES('', ?1, ?2, 0) \
+                 ON CONFLICT(space, key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![format!("floor:{}", sp.name), sp.floor.to_string()],
+            )?;
+        }
+        {
+            let mut live = tx.prepare("INSERT INTO space(space, key, value, revision) VALUES(?1, ?2, ?3, ?4)")?;
+            for (key, value, revision) in &sp.live {
+                live.execute(rusqlite::params![&sp.name, key, value, *revision as i64])?;
+            }
+        }
+        {
+            let mut dead = tx.prepare("INSERT INTO space(space, key, value, revision) VALUES(?1, ?2, NULL, ?3)")?;
+            for (key, revision) in &sp.dead {
+                dead.execute(rusqlite::params![&sp.name, key, *revision as i64])?;
+            }
+        }
+        {
+            let mut order = tx.prepare("INSERT INTO space_order(space, key, position) VALUES(?1, ?2, ?3)")?;
+            for (position, key) in sp.order.iter().enumerate() {
+                order.execute(rusqlite::params![&sp.name, key, position as i64])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Own SQLite DB (not upstream's). Sessions/messages/events persistence.
 pub struct Db {
     pub conn: Mutex<Connection>,
+    path: Option<PathBuf>,
 }
 
 impl Db {
@@ -1326,11 +1415,15 @@ impl Db {
         compat_views(&conn);
         ensure_credential_schema(&conn)?;
         create_indexes(&conn)?;
+        ensure_space_schema(&conn)?;
         stamp_schema_version(&conn)?;
         // Test-support `SQLITE_FULL` seam (see apply_env_max_page_count):
         // last step of file-DB open, after every migration above.
         apply_env_max_page_count(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: Some(path.to_path_buf()),
+        })
     }
 
     pub fn in_memory() -> anyhow::Result<Self> {
@@ -1356,8 +1449,12 @@ impl Db {
         compat_views(&conn);
         ensure_credential_schema(&conn)?;
         create_indexes(&conn)?;
+        ensure_space_schema(&conn)?;
         stamp_schema_version(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: None,
+        })
     }
 
     pub fn upsert_session(&self, s: &Value) -> anyhow::Result<()> {
@@ -3058,6 +3155,134 @@ impl Db {
             }
         }
         Ok(map)
+    }
+
+    /// File path this DB was opened at, if file-backed (`None` for
+    /// in-memory DBs). Used by `SpaceStore::with_db` to locate a legacy
+    /// `<db>.space.json` sidecar for one-time migration into SQLite.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Load the durable space state into memory: epoch from the `space` meta
+    /// row, plus every space's head, floor, order, live entries, and
+    /// tombstones. Returns `(None, [])` on a fresh DB. A missing `space_state`
+    /// row for rows that exist falls back to their maximum revision.
+    pub fn space_load(&self) -> anyhow::Result<(Option<String>, Vec<SpaceStored>)> {
+        let c = self.conn.lock().map_err(|_| anyhow::anyhow!("space database lock poisoned"))?;
+        let epoch: Option<String> = c
+            .query_row("SELECT value FROM space WHERE space = '' AND key = 'epoch'", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
+            .filter(|e| !e.is_empty());
+        let mut floors: BTreeMap<String, u64> = BTreeMap::new();
+        {
+            let mut stmt = c.prepare("SELECT key, value FROM space WHERE space = '' AND key LIKE 'floor:%'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+            for row in rows {
+                let (key, value) = row?;
+                let Some(space) = key.strip_prefix("floor:") else { continue };
+                let Some(floor) = value.and_then(|v| v.parse::<u64>().ok()) else {
+                    continue;
+                };
+                floors.insert(space.to_string(), floor);
+            }
+        }
+        let mut states: BTreeMap<String, SpaceStored> = BTreeMap::new();
+        for (name, floor) in floors {
+            let st = states.entry(name.clone()).or_default();
+            st.name = name;
+            st.floor = floor;
+        }
+        {
+            let mut stmt = c.prepare("SELECT space, head FROM space_state")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (name, head) = row?;
+                let st = states.entry(name.clone()).or_default();
+                st.name = name;
+                st.head = st.head.max(head.max(0) as u64);
+            }
+        }
+        {
+            let mut stmt = c.prepare("SELECT space, key FROM space_order ORDER BY space, position")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (name, key) = row?;
+                let st = states.entry(name.clone()).or_default();
+                st.name = name;
+                st.order.push(key);
+            }
+        }
+        {
+            let mut stmt = c.prepare("SELECT space, key, value, revision FROM space WHERE space <> '' ORDER BY space, revision, key")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (name, key, value, revision) = row?;
+                let st = states.entry(name.clone()).or_default();
+                st.name = name;
+                let revision = revision.max(0) as u64;
+                st.head = st.head.max(revision);
+                match value {
+                    Some(value) => st.live.push((key, value, revision)),
+                    None => st.dead.push((key, revision)),
+                }
+            }
+        }
+        for st in states.values_mut() {
+            for key in st.live.iter().map(|(key, _, _)| key).chain(st.dead.iter().map(|(key, _)| key)) {
+                if !st.order.contains(key) {
+                    st.order.push(key.clone());
+                }
+            }
+        }
+        Ok((epoch, states.into_values().collect()))
+    }
+
+    /// Atomically rewrite the given spaces' persisted head/floor/order/entries
+    /// in one SQLite transaction. Prior rows for those spaces are replaced only
+    /// inside the transaction, so a failure at any statement rolls the whole
+    /// write back and leaves the previous durable state intact.
+    pub fn space_save(&self, spaces: &[SpaceStored]) -> anyhow::Result<()> {
+        let mut c = self.conn.lock().map_err(|_| anyhow::anyhow!("space database lock poisoned"))?;
+        let tx = c.transaction()?;
+        write_space_rows(&tx, spaces)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Set/replace the space epoch in a single transaction (`reset`).
+    pub fn space_set_epoch(&self, epoch: &str) -> anyhow::Result<()> {
+        let mut c = self.conn.lock().map_err(|_| anyhow::anyhow!("space database lock poisoned"))?;
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO space(space, key, value, revision) VALUES('', 'epoch', ?1, 0) \
+             ON CONFLICT(space, key) DO UPDATE SET value = excluded.value",
+            [epoch],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically replace all durable space state with a migrated sidecar
+    /// snapshot (epoch + every space) in one transaction.
+    pub fn space_import(&self, epoch: &str, spaces: &[SpaceStored]) -> anyhow::Result<()> {
+        let mut c = self.conn.lock().map_err(|_| anyhow::anyhow!("space database lock poisoned"))?;
+        let tx = c.transaction()?;
+        tx.execute_batch("DELETE FROM space; DELETE FROM space_state; DELETE FROM space_order;")?;
+        tx.execute("INSERT INTO space(space, key, value, revision) VALUES('', 'epoch', ?1, 0)", [epoch])?;
+        write_space_rows(&tx, spaces)?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
