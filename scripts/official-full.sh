@@ -12,6 +12,7 @@
 # verified passes (1/1, 2/2, 1/1); remote-access joined upstream-c in r19
 # after the v15 trust-peer forwarder + native session tokens (3/3);
 # provider joined upstream-c in r21 via the shim pending-plugin registry (1/1);
+# r48 moved the pending-window provider filtering/404 into Rust via seam;
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -103,7 +104,7 @@ ROWS=(
 	"persistent-pty-handoff.test.ts|C|NOT-RUN|Direct makePersistentPtyHandoff + core PersistentPty + TestClock; no HTTP (r10 No)"
 	"persistent-pty.test.ts|C|upstream-a|ServerProcess shim forwards pty root/handoff to Rust daemon; attach framing/selection/title parity (r26 7/7 gated)"
 	"process.test.ts|C|upstream-a|ServerProcess shim dedicated spawn; T2 pairing + T4 raw ticket smuggling Rust-served, T1 transform + T3 remoteURLs vacuous TS-boot by eligibility design (r33 4/4 gated)"
-	"provider.test.ts|C|upstream-c|Shim createRoutes fake SdkPlugins pending registry + provider pending filter; Rust config provider served (r46 1/1)"
+	"provider.test.ts|C|upstream-c|r48 Rust pending window: env-gated seam from fake SdkPlugins register; Rust /api/provider list omits config provider + 404 get while pending (1/1)"
 	"pty-socket.property.test.ts|C|NOT-RUN|Direct runPtySocket with fake Effect Socket; fast-check property test (r10 No)"
 	"pty-socket.test.ts|C|NOT-RUN|Direct runPtySocket handler with in-memory fake Socket + Queue (r10 No)"
 	"pty-transport.test.ts|B|upstream-b|Black-box PTY create/token HTTP + real WebSocket connect replay/resize (official B; r10 notes ServerProcess.start path vacuous)"

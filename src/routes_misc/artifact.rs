@@ -760,8 +760,34 @@ pub(crate) async fn shim_artifact_transform(
     }
 }
 
+/// Test-only seam for upstream SDK-plugin activation pending state. The
+/// shim's fake `SdkPlugins.register` reports activation start/end; Rust keeps
+/// the pending window and hides config providers from `/api/provider` while
+/// any SDK plugin is activating.
+pub(crate) async fn shim_sdk_plugin_pending(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    let parsed = body_json(&body);
+    let Some(plugin_id) = parsed.get("pluginID").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", "pluginID is required", vec![("field", json!("pluginID"))]),
+        );
+    };
+    let pending = parsed.get("pending").and_then(Value::as_bool).unwrap_or(true);
+    crate::plugin_host::set_sdk_plugin_pending(&dir, plugin_id, pending);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
-    axum::Router::new().route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
+    axum::Router::new()
+        .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
+        .route("/__rust_shim/sdk_plugin_pending", post(shim_sdk_plugin_pending))
 }
 
 pub(crate) async fn artifact_list(

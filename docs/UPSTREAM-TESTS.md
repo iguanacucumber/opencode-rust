@@ -47,18 +47,20 @@ exit 0 each: **A 64/64 (23 files)** with `machine-routes` 7/7 Rust-served
 via the process-shim dedicated spawn + real WS link; **B 42/42 (13
 files)** with `integration-policy` now Rust-forwarded via `src/routes.ts`;
 **C 36/36 (15 files)** with `codemode-api`/`provider`/`remote-access` HTTP
-legs Rust-forwarded (provider keeps pending-window shim; `remote-access`
-third leg upstream TS boot; `client-mcp` forced onto upstream TS graph);
-r48 additionally forwards `session-admit-location` through
-`createEmbeddedRoutes` (Rust routes, Session create/inbox HTTP proxies,
-Location keys via Rust `/api/debug/location`) and makes `artifact`
-fully Rust-served (Rust plugin host provider, env-gated transform seam
-for provider removal, Rust PATCH 404); Rust test suites **1783 passed,
-0 failed**. Remaining shim-assisted C/B legs and the 19 NOT-RUN / 7
-pending entries are unchanged; see
+legs Rust-forwarded (`remote-access` third leg upstream TS boot;
+`client-mcp` forced onto upstream TS graph); r48 additionally owns the
+provider pending window in Rust (config providers omitted/404 while a
+seam-reported SDK plugin is pending), forwards `session-admit-location`
+through `createEmbeddedRoutes` (Rust routes, Session create/inbox HTTP
+proxies, Location keys via Rust `/api/debug/location`), and makes
+`artifact` fully Rust-served (Rust plugin host provider, env-gated
+transform seam for provider removal, Rust PATCH 404); Rust test suites
+**1785 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
+NOT-RUN / 7 pending entries are unchanged; see
 `docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
-`docs/r48-artifact-transform.md`, and `docs/r48-shim.diff`. The Round-42
-paragraph below is kept as the historical record.
+`docs/r48-artifact-transform.md`, `docs/r48-provider-pending.md`, and
+`docs/r48-shim.diff`. The Round-42 paragraph below is kept as the
+historical record.
 
 **Round 42 current state (2026-12-13, HEAD `a29c5a5`; supersedes the
 Round-19 `Latest:` totals above for runner counts — dated sections
@@ -140,7 +142,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `persistent-pty-handoff.test.ts` | C | Not run | `official_pty.rs` (active handoff mirrors) | Not run · active mirrors |
 | `persistent-pty.test.ts` | C (+WS) | 7 pass / 0 fail — PASS (upstream-a gated r26) | `official_pty.rs` (active) | PASS (gated) |
 | `process.test.ts` | C (+WS/SSE) | 4 pass / 0 fail — PASS (upstream-a gated; joined r41, gated evidence r33 — T2/T4 Rust-served, T1/T3 vacuous TS-boot) | `official_security.rs` (active raw-target-guard legs; `official_pty.rs` header context only for this file) | PASS (gated, 2 legs vacuous) |
-| `provider.test.ts` | C | 1 pass / 0 fail — PASS (C-run r46 Rust-forwarded createRoutes) | `official_providers.rs` (active shapes; plugin pending via shim) | PASS (pending filter shim-assisted) |
+| `provider.test.ts` | C | 1 pass / 0 fail — PASS (C-run r48 Rust pending window) | `official_providers.rs` (active shapes + `provider_pending_window_hides_configured_provider`) | PASS (pending window Rust-owned via seam) |
 | `pty-socket.property.test.ts` | C | Not run | `official_pty.rs` (active property leg) + `official_pty_socket.rs` (active, in 12-test suite) | Not run · active mirrors |
 | `pty-socket.test.ts` | C | Not run | `official_pty.rs` (active wire legs) + `official_pty_socket.rs` (active, in 12-test suite) | Not run · active mirrors |
 | `pty-transport.test.ts` | B | 2 pass / 0 fail — PASS (B-run r7-end) | `official_pty.rs` (ignored-only) | PASS · ignored-only port |

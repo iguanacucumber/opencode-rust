@@ -105,10 +105,9 @@ Rust-served route-layer results:
   403/200 behavior. Third test (`ServerProcess.start` policy report)
   remains an upstream TS boot because C clears `RUST_SHIM_PROCESS`.
 - `provider.test.ts` (C) — `SdkPlugins.register` runs the activation
-  effect to its Deferred gate; `/api/provider` reads are Rust responses
-  with the configured provider filtered while pending, and pending
-  `/api/provider/custom` returns 404. The pending-window filter is still
-  shim-assisted (Rust currently lists config providers immediately).
+  effect to its Deferred gate; r48 moves the pending-window filter and
+  pending `/api/provider/custom` 404 into Rust (`docs/r48-provider-pending.md`),
+  with the shim reporting pending start/end through the env-gated seam.
 
 `createEmbeddedRoutes` forwards to Rust only for the allowlisted core
 replacement set containing `SessionExecution` (r48:
@@ -135,9 +134,10 @@ graph (unchanged from the prior baseline).
 - **Still shim/intercept-assisted C/B legs:** usage, generate, video,
   job, voice, schema-error, session-shell, session-diff, vcs,
   worktree, client-mcp, rpc-handler-errors, session-instances,
-  flag-channel, provider pending window, and the third remote-access
-  leg. `session-admit-location` routes now reach Rust through the r48
+  flag-channel, and the third remote-access leg.
+  `session-admit-location` routes now reach Rust through the r48
   `createEmbeddedRoutes` forwarder (Session create/inbox remain shim
   HTTP proxies); `artifact` is Rust-served end to end through the r48
-  plugin-host transform seam, including the PATCH-after-removal 404.
-  Runner green is not Rust-only evidence.
+  plugin-host transform seam, including the PATCH-after-removal 404;
+  `provider` pending-window filtering/404 is Rust-owned through the r48
+  seam. Runner green is not Rust-only evidence.

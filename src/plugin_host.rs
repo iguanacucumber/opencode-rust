@@ -1942,6 +1942,44 @@ pub(crate) enum PluginToolOutcome {
     Error { message: String, metadata: Option<JsonValue> },
 }
 
+static PENDING_SDK_PLUGINS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>> =
+    std::sync::OnceLock::new();
+
+fn pending_sdk_plugins() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>> {
+    PENDING_SDK_PLUGINS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn sdk_location_key(location: &str) -> String {
+    std::fs::canonicalize(location)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| location.to_string())
+}
+
+/// Test seam state for the upstream SDK-plugin activation window: while a
+/// location has pending SDK plugins, config providers are not yet exposed by
+/// `/api/provider` (upstream activates config providers after SDK plugins).
+pub(crate) fn set_sdk_plugin_pending(location: &str, plugin_id: &str, pending: bool) {
+    if location.trim().is_empty() || plugin_id.trim().is_empty() {
+        return;
+    }
+    let key = sdk_location_key(location);
+    let mut guard = pending_sdk_plugins().lock().unwrap_or_else(|error| error.into_inner());
+    if pending {
+        guard.entry(key).or_default().insert(plugin_id.to_string());
+    } else if let Some(set) = guard.get_mut(&key) {
+        set.remove(plugin_id);
+        if set.is_empty() {
+            guard.remove(&key);
+        }
+    }
+}
+
+pub(crate) fn has_pending_sdk_plugins(location: &str) -> bool {
+    let key = sdk_location_key(location);
+    let guard = pending_sdk_plugins().lock().unwrap_or_else(|error| error.into_inner());
+    guard.get(&key).is_some_and(|set| !set.is_empty())
+}
+
 fn host_request(location: &str, op: &str, payload: JsonValue) -> Result<JsonValue, String> {
     crate::plugin_rpc::host_request(location, op, payload)
 }
@@ -2387,6 +2425,25 @@ mod host_tests {
 
     fn init_log() {
         let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    }
+
+    #[test]
+    fn pending_sdk_plugin_window_tracks_per_location() {
+        let root = temp_root("pending-sdk");
+        let location = root.display().to_string();
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let child_location = child.display().to_string();
+        assert!(!has_pending_sdk_plugins(&location));
+        set_sdk_plugin_pending(&location, "slow", true);
+        assert!(has_pending_sdk_plugins(&location));
+        assert!(!has_pending_sdk_plugins(&child_location));
+        set_sdk_plugin_pending(&location, "other", true);
+        set_sdk_plugin_pending(&location, "slow", false);
+        assert!(has_pending_sdk_plugins(&location));
+        set_sdk_plugin_pending(&location, "other", false);
+        assert!(!has_pending_sdk_plugins(&location));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn tool_names(location: &str) -> Vec<String> {
