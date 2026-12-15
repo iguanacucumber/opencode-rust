@@ -152,6 +152,39 @@ pub(crate) async fn generate_text_handler(
         .into_response();
     };
     let prompt = prompt.to_owned();
+    // Upstream test Generate-service replacement seam (`generate.test.ts`,
+    // `schema-error.test.ts`): the shim reports the injected service shape;
+    // Rust owns the response/error/encoding-failure wire behavior.
+    if let Some(over) = super::generate_override() {
+        match over.get("mode").and_then(Value::as_str) {
+            Some("encoding_failure") => {
+                return err_status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    crate::types::err_body(
+                        "UnknownError",
+                        "Server failed to encode its response. Check server logs for details.",
+                        Vec::new(),
+                    ),
+                )
+                .into_response();
+            }
+            Some("config_model") => {
+                let base = crate::config::base_config_for(&s.directory);
+                let payload = match base
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .and_then(|value| value.split_once('/'))
+                {
+                    Some((provider_id, model_id)) => json!({
+                        "model": {"providerID": provider_id, "model": model_id}
+                    }),
+                    None => json!({}),
+                };
+                return Json(json!({"data": {"text": payload.to_string()}})).into_response();
+            }
+            _ => {}
+        }
+    }
     let model = match parsed.get("model") {
         Some(m) if !m.is_null() => match model_ref(&parsed) {
             Ok((p, mid)) => match resolve_generate_model(&s, &p, &mid, "chat") {

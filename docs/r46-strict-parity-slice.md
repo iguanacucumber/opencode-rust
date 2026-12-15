@@ -131,8 +131,8 @@ graph (unchanged from the prior baseline).
   `tests/official_events.rs` (4 TS-internal EventFeed/SSE injection forms +
   live-xAI entitlement), 2 in `tests/official_experimental.rs`
   (Iroh-fixture placeholder, workerd WebSocketPair).
-- **Still shim/intercept-assisted C/B legs:** usage, generate, video,
-  job, voice, schema-error, session-shell, session-diff, vcs,
+- **Still shim/intercept-assisted C/B legs:** video (fake-provider leg),
+  job, voice, session-shell, session-diff, vcs,
   client-mcp, rpc-handler-errors, session-instances,
   flag-channel, and the third remote-access leg.
   `session-admit-location` routes now reach Rust through the r48
@@ -140,7 +140,9 @@ graph (unchanged from the prior baseline).
   HTTP proxies); `artifact` is Rust-served end to end through the r48
   plugin-host transform seam, including the PATCH-after-removal 404;
   `provider` pending-window filtering/404 is Rust-owned through the r48
-  seam; `worktree` is Rust-served through the r48 plugin-host worktree
+  seam; `generate`/`usage`/`schema-error` outcomes are Rust-owned through
+  r48 env-gated seams (`docs/r48-generate-usage-seam.md`);
+  `worktree` is Rust-served through the r48 plugin-host worktree
   engine (`ctx.worktree`/`ctx.storage`, delegate setup create, strategy
   list/remove, Rust inventory merge) with the Bun-side shim engine
   removed. Runner green is not Rust-only evidence.

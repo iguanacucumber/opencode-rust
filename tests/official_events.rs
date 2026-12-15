@@ -148,6 +148,12 @@ fn start_server_with_config(opencode_json: Option<&str>) -> Server {
     start_server_inner(opencode_json, &[], &[])
 }
 
+/// Round 48 test-seam variant: config + explicit env overrides (e.g.
+/// `OPENCODE_RUST_TEST_SEAMS=1`) for env-gated service override seams.
+fn start_server_with_config_env(opencode_json: Option<&str>, env_overrides: &[(&str, &str)]) -> Server {
+    start_server_inner(opencode_json, &[], env_overrides)
+}
+
 fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str], env_overrides: &[(&str, &str)]) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
@@ -1781,6 +1787,87 @@ fn event_stream_ids_are_unique_per_connection() {
     let stream_b = field_str(&frame_b, "\"stream\":\"");
     assert!(!stream_a.is_empty() && !stream_b.is_empty(), "stream IDs non-empty");
     assert_ne!(stream_a, stream_b, "each stream gets its own ID");
+}
+
+/// Round 48: Rust-owned `generate` / `schema-error` response shapes through
+/// env-gated service override seams. Mirrors the shim setup for upstream
+/// `generate.test.ts` (config model override) and `schema-error.test.ts`
+/// (Generate response-encoding failure -> 500 UnknownError with `ref`,
+/// request decode failure -> 400 InvalidRequestError kind Payload).
+#[test]
+fn generate_override_seams_encoding_failure_and_config_model() {
+    let server = start_server_with_config_env(
+        Some(r#"{"model":"base/default"}"#),
+        &[("OPENCODE_RUST_TEST_SEAMS", "1")],
+    );
+
+    let seam = post_json(server.port, "/__rust_shim/generate_override", r#"{"mode":"encoding_failure"}"#);
+    assert_eq!(seam.status, 204, "generate override seam body: {}", seam.body);
+    let encoding = post_json(server.port, "/api/experimental/generate", r#"{"prompt":"hello"}"#);
+    assert_eq!(encoding.status, 500, "encoding-failure status body: {}", encoding.body);
+    assert_contains(&encoding.body, "\"_tag\":\"UnknownError\"", "encoding failure tag");
+    assert_contains(
+        &encoding.body,
+        "Server failed to encode its response. Check server logs for details.",
+        "encoding failure message",
+    );
+    assert_contains(&encoding.body, "\"ref\":\"err_", "encoding failure ref");
+    let decoding = post_json(server.port, "/api/experimental/generate", r#"{"prompt":1}"#);
+    assert_eq!(decoding.status, 400, "decoding status body: {}", decoding.body);
+    assert_contains(&decoding.body, "\"_tag\":\"InvalidRequestError\"", "decoding error tag");
+    assert_contains(&decoding.body, "\"kind\":\"Payload\"", "decoding error kind");
+
+    let seam = post_json(server.port, "/__rust_shim/generate_override", r#"{"mode":"config_model"}"#);
+    assert_eq!(seam.status, 204, "config-model seam body: {}", seam.body);
+    for path in ["/api/experimental/generate/text", "/api/experimental/generate"] {
+        let ok = post_json(server.port, path, r#"{"prompt":"hello"}"#);
+        assert_eq!(ok.status, 200, "{path} body: {}", ok.body);
+        assert_contains(&ok.body, "\"data\":{\"text\":", "{path} data.text envelope");
+        assert_contains(&ok.body, r#"\"providerID\":\"base\""#, "{path} base providerID");
+        assert_contains(&ok.body, r#"\"model\":\"default\""#, "{path} base model");
+    }
+}
+
+/// Round 48: Rust-owned usage-limits wire shapes through the env-gated
+/// `UsageLimits` override seam (`usage.test.ts` cases: limits object,
+/// signed-out null, unavailable 503 ServiceUnavailableError).
+#[test]
+fn usage_override_seams_limits_null_and_unavailable() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let path = "/api/experimental/usage/limits";
+
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/usage_override",
+        r#"{"mode":"limits","data":{"workspace":{"id":"wrk_anomaly","usageURL":"https://opencode.ai/console/wrk_anomaly/activity/overview"},"budgets":[]}}"#,
+    );
+    assert_eq!(seam.status, 204, "usage limits seam body: {}", seam.body);
+    let limits = http_request(server.port, "GET", path, None);
+    assert_eq!(limits.status, 200, "usage limits status body: {}", limits.body);
+    assert_contains(&limits.body, "\"workspace\":{\"id\":\"wrk_anomaly\"", "usage limits workspace");
+    assert_contains(&limits.body, "\"location\":{", "usage limits location envelope");
+
+    let seam = post_json(server.port, "/__rust_shim/usage_override", r#"{"mode":"null"}"#);
+    assert_eq!(seam.status, 204, "usage null seam body: {}", seam.body);
+    let signed_out = http_request(server.port, "GET", path, None);
+    assert_eq!(signed_out.status, 200, "usage null status body: {}", signed_out.body);
+    assert_contains(&signed_out.body, "\"data\":null", "usage signed-out null");
+
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/usage_override",
+        r#"{"mode":"unavailable","message":"OpenCode Console budgets are unavailable"}"#,
+    );
+    assert_eq!(seam.status, 204, "usage unavailable seam body: {}", seam.body);
+    let unavailable = http_request(server.port, "GET", path, None);
+    assert_eq!(unavailable.status, 503, "usage unavailable status body: {}", unavailable.body);
+    assert_contains(&unavailable.body, "\"_tag\":\"ServiceUnavailableError\"", "usage unavailable tag");
+    assert_contains(
+        &unavailable.body,
+        "\"message\":\"OpenCode Console budgets are unavailable\"",
+        "usage unavailable message",
+    );
+    assert_contains(&unavailable.body, "\"service\":\"opencode\"", "usage unavailable service");
 }
 
 /// ACTIVE Round 13. Real-server `session.log` wire slice (upstream

@@ -476,6 +476,29 @@ async fn websearch_query(
     }
 }
 async fn usage_limits(State(s): State<crate::AppState>) -> impl IntoResponse {
+    // Upstream test service replacement seam (`usage.test.ts`): the shim
+    // reports the injected UsageLimits outcome; Rust owns the wire mapping.
+    if let Some(over) = usage_override() {
+        match over.get("mode").and_then(Value::as_str) {
+            Some("limits") => {
+                return Json(located(&s.directory, over.get("data").cloned().unwrap_or(Value::Null))).into_response();
+            }
+            Some("null") => return Json(located(&s.directory, Value::Null)).into_response(),
+            Some("unavailable") => {
+                let message = over
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Usage limits unavailable");
+                let (status, body) = crate::providers::usage_unavailable_wire(message);
+                return (
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                    Json(body),
+                )
+                    .into_response();
+            }
+            _ => {}
+        }
+    }
     // Wiring per docs/r3-usage-notes.md: no Go key = not signed in -> data:null;
     // key present -> fetch with 10s cap, map via providers helpers; failure -> empty Info.
     // Console base URL configured -> Console budgets path; unavailable -> 503 (r10).
@@ -561,6 +584,29 @@ static MCP_SERVERS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 /// capture files (7 days) are swept at startup.
 static SHELL_RUNS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static HEAP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Env-gated upstream-test service overrides (`OPENCODE_RUST_TEST_SEAMS=1`).
+/// The upstream shim turns in-process `Generate`/`UsageLimits` Effect
+/// replacements into these override records; Rust routes own the resulting
+/// HTTP status/body/error shapes and encoding/decoding failures.
+static GENERATE_OVERRIDE: Mutex<Option<Value>> = Mutex::new(None);
+static USAGE_OVERRIDE: Mutex<Option<Value>> = Mutex::new(None);
+
+pub(crate) fn set_generate_override(value: Option<Value>) {
+    *GENERATE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+pub(crate) fn generate_override() -> Option<Value> {
+    GENERATE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn set_usage_override(value: Option<Value>) {
+    *USAGE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+pub(crate) fn usage_override() -> Option<Value> {
+    USAGE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 macro_rules! lock_store {
     ($name:ident, $store:ident) => {
