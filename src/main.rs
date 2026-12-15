@@ -74,6 +74,9 @@ pub struct AppState {
     pub pty_persistent: Arc<pty_ws::PersistentPtyHub>,
     pub space_store: Arc<space::SpaceStore>,
     pub password: Option<String>,
+    /// Actual listener port once bound (differs from configured port for
+    /// ephemeral port `0`; `/api/info` reports this value).
+    pub bound_port: Arc<std::sync::OnceLock<u16>>,
     pub pairing: Arc<pairing::PairingStore>,
     pub service_status: service_status::SharedServiceStatus,
     /// Present only when `OPENCODE_RUST_PROFILE=workerd`.
@@ -188,7 +191,11 @@ fn pair_connect_redirect(cookie: &str) -> axum::response::Response {
 }
 
 async fn info(State(s): State<AppState>) -> impl IntoResponse {
-    let port = std::env::var("OPENCODE_RUST_PORT").unwrap_or_else(|_| "4096".into());
+    let port = s
+        .bound_port
+        .get()
+        .map(|port| port.to_string())
+        .unwrap_or_else(|| std::env::var("OPENCODE_RUST_PORT").unwrap_or_else(|_| "4096".into()));
     let snap = s.service_status.snapshot();
     let status = service_status::info_status_for(snap.state);
     let mut resp = Json(json!({
@@ -3246,7 +3253,7 @@ async fn main() -> anyhow::Result<()> {
         (Some(v), _) => Some(v),
         (None, Some(Some(v))) => Some(v),
         (None, Some(None)) => {
-            eprintln!("opencode-rust: invalid port: --port requires a value in 1..=65535");
+            eprintln!("opencode-rust: invalid port: --port requires a value in 0..=65535");
             std::process::exit(2);
         }
         (None, None) => None,
@@ -3416,6 +3423,7 @@ async fn main() -> anyhow::Result<()> {
         password: ["OPENCODE_RUST_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"]
             .iter()
             .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty())),
+        bound_port: Arc::new(std::sync::OnceLock::new()),
         pairing: Arc::new(pairing::PairingStore::default()),
         service_status: service_status::SharedServiceStatus::new(),
         workerd: workerd_profile,
@@ -3455,6 +3463,7 @@ async fn main() -> anyhow::Result<()> {
 
     state.space_store.set_bus(state.bus.space_bus.clone());
     let service_status = state.service_status.clone();
+    let bound_port_cell = Arc::clone(&state.bound_port);
     let app = Router::new()
         .route("/api/info", get(info))
         .route("/api/pair", post(pair_create))
@@ -3509,8 +3518,10 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(defect_response_middleware));
 
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
-    crate::tunnel_ws::add_reserved_local_port(port);
-    tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());
+    let bound_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(port);
+    let _ = bound_port_cell.set(bound_port);
+    crate::tunnel_ws::add_reserved_local_port(bound_port);
+    tracing::info!("opencode-rust listening on http://{host}:{bound_port} db={}", db_path.display());
     service_status.ready();
     let scheduler_abort = automation_scheduler.abort_handle();
     let serve_result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
@@ -3870,6 +3881,7 @@ mod tests {
                 pty_persistent: Arc::new(crate::pty_ws::PersistentPtyHub::default()),
                 space_store: Arc::new(crate::space::SpaceStore::new()),
                 password: None,
+                bound_port: Arc::new(std::sync::OnceLock::new()),
                 pairing: Arc::new(crate::pairing::PairingStore::default()),
                 service_status: crate::service_status::SharedServiceStatus::new(),
                 workerd: None,

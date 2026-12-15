@@ -114,11 +114,10 @@ fn start_server_inner(password: Option<&str>) -> Server {
     server
 }
 
-/// Spawn variant with `OPENCODE_RUST_PORT=0` (invalid for the
-/// standalone binary per `src/options.rs`): the child must exit
-/// nonzero before bind instead of falling back to a default port.
-/// Returns the child plus its temp paths for cleanup; caller holds
-/// `SERIAL` for the child's lifetime.
+/// Spawn variant with `OPENCODE_RUST_PORT=0` (upstream options accepts
+/// ephemeral port 0): stdout is piped so the caller can parse the bound
+/// port from the listening log line. Returns the child plus its temp
+/// paths for cleanup; caller holds `SERIAL` for the child's lifetime.
 fn spawn_with_env_port0() -> (Child, PathBuf, PathBuf) {
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-experimental-port0-{suffix}"));
@@ -131,7 +130,7 @@ fn spawn_with_env_port0() -> (Child, PathBuf, PathBuf) {
         .env("OPENCODE_RUST_DIRECTORY", &directory)
         .env_remove("OPENCODE_RUST_PASSWORD")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn opencode-rust binary with OPENCODE_RUST_PORT=0");
@@ -1585,14 +1584,12 @@ fn machine_workspace_crud() {
 /// `Schema.decodeUnknownOption(ServerOptions)` unit file (no HTTP).
 /// Its port-range cases (`:7-14`) are unit-tested in-crate by
 /// `src/options.rs` (`decode_port` / `decode_options`); reproduced
-/// here at process level because the standalone binary's port
-/// arrives via env/`--port`. Deliberate divergence from upstream:
-/// the schema accepts ephemeral port `0` (`options.ts:62`,
-/// `0..=65_535`, asserted `Some` at `options.test.ts:8-9`), but the
-/// Rust decoder requires `1..=65535` — a standalone process cannot
-/// report an ephemeral bind back — so `OPENCODE_RUST_PORT=0` exits
-/// 2 before bind. The remaining upstream cases (`:16-42`: `app`
-/// metadata, `events.persist`, `cors`, embedder `fetch`) have no
+/// here at process level because the standalone binary's port arrives
+/// via env/`--port`. Upstream accepts ephemeral port `0` (`options.ts:62`,
+/// `0..=65_535`, asserted `Some` at `options.test.ts:8-9`); the Rust
+/// listener binds port 0, logs the actual port, reserves that port and
+/// reports it in `/api/info`. The remaining upstream cases (`:16-42`:
+/// `app` metadata, `events.persist`, `cors`, embedder `fetch`) have no
 /// fields in the Rust `{port, host}` shape and are not claimed.
 #[test]
 fn options_schema() {
@@ -1603,22 +1600,56 @@ fn options_schema() {
     assert_eq!(status, 200, "options_schema valid-port /api/info body: {body}");
     drop(server);
 
-    // Port 0: child exits nonzero (code 2) within the timeout.
+    // Port 0: binds an OS-assigned ephemeral port, logs it, and reports
+    // that actual port in /api/info.
     let _serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let (mut child, directory, db_path) = spawn_with_env_port0();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait().expect("poll port0 child process") {
-            Some(status) => break status,
-            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-            None => {
-                let _ = child.kill();
-                panic!("opencode-rust with OPENCODE_RUST_PORT=0 did not exit within 5s");
+    let stdout = child.stdout.take().expect("port0 child stdout piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(rest) = line.split("listening on http://").nth(1) {
+                if let Some(port) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|authority| authority.rsplit(':').next())
+                    .and_then(|value| value.parse::<u16>().ok())
+                {
+                    let _ = tx.send(port);
+                }
+                break;
             }
         }
+    });
+    let bound_port = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(port) => port,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("opencode-rust with OPENCODE_RUST_PORT=0 did not log a bound port within 5s");
+        }
     };
-    assert!(!status.success(), "options_schema port0 must exit nonzero, got {status}");
-    assert_eq!(status.code(), Some(2), "options_schema port0 exit code must be 2, got {status}");
+    assert_ne!(bound_port, 0, "bound ephemeral port must be nonzero");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut info_body = None;
+    while Instant::now() < deadline {
+        if let Ok((status, body)) = try_http_request("GET", bound_port, "/api/info", None) {
+            if status == 200 {
+                info_body = Some(body);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let info_body = info_body.unwrap_or_else(|| panic!("port0 server did not answer GET /api/info on bound port {bound_port}"));
+    assert_contains(
+        &info_body,
+        &format!("\"urls\":[\"http://127.0.0.1:{bound_port}\"]"),
+        "options_schema port0 /api/info reports bound port",
+    );
     for suffix in ["", "-wal", "-shm"] {
         let path = PathBuf::from(format!("{}{}", db_path.display(), suffix));
         let _ = std::fs::remove_file(path);

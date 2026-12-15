@@ -97,7 +97,7 @@ ROWS=(
 	"media.test.ts|C|upstream-b|ServerFetch.make with database.path forwarded; sqlite seeding lands via Rust compat views (r10 Partial, r11 Yes-star)"
 	"message.test.ts|A|upstream-a|OpenCode client over ServerFetch.make handler; type-filter/pagination at HTTP boundary"
 	"model.test.ts|C|upstream-a, upstream-b|serveRoutes dedicated spawn; pluginsLoaded is boot-wait only; aisdk provider config interpreted by Rust (r10 Yes; in both delegate FILES lists)"
-	"options.test.ts|C|NOT-RUN|Direct Schema.decodeUnknownOption(ServerOptions) unit; no HTTP surface (r10 No)"
+	"options.test.ts|C|NOT-RUN|Direct Schema.decodeUnknownOption(ServerOptions) unit; r48 implements ephemeral port 0 + bound-port /api/info (options_schema), embedder-only fields still N/A"
 	"permission-duplicate-id.test.ts|A|upstream-a|Client/handler HTTP only"
 	"permission-saved.test.ts|A|upstream-a|Client/handler HTTP only; Schema assertion-side"
 	"persistent-pty-handoff.test.ts|C|NOT-RUN|Direct makePersistentPtyHandoff + core PersistentPty + TestClock; no HTTP (r10 No)"
