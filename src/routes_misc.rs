@@ -317,7 +317,21 @@ async fn list_flags_out(
     let dir = crate::request_dir(&s, &pairs, &headers);
     Json(crate::config::feature_flags_response(&dir))
 }
-async fn voice_models(State(s): State<crate::AppState>) -> Json<Value> {
+async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
+    // Fake-service seam (`voice.test.ts`): protocol success for this route
+    // is bare `{data}` with no location sibling (exact-body assertion
+    // upstream), unlike the native located envelope below.
+    if let Some(over) = voice_override() {
+        if let Some(error) = over.get("modelsError") {
+            let tag = error.get("tag").and_then(Value::as_str).unwrap_or("");
+            let message = error.get("message").and_then(Value::as_str).unwrap_or("voice request failed");
+            let service = error.get("service").and_then(Value::as_str);
+            return voice_failure_response(tag, message, service);
+        }
+        if let Some(models) = over.get("models") {
+            return Json(json!({"data": models})).into_response();
+        }
+    }
     // Static catalog: OpenAPI `VoiceModel` fields for the four supported
     // entries (engines `openai-live`/`openai-realtime`/`xai-realtime`/
     // `gemini-live`); `default` is the first available entry.
@@ -369,6 +383,7 @@ async fn voice_models(State(s): State<crate::AppState>) -> Json<Value> {
             "default": "gpt-live-1"
         }),
     ))
+    .into_response()
 }
 /// Active stored credential entry for an integration (used by websearch
 /// providers to resolve keys and account-scoped `integration.use` policy).
@@ -608,6 +623,56 @@ pub(crate) fn set_video_override(value: Option<Value>) {
 
 pub(crate) fn video_override() -> Option<Value> {
     VIDEO_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+static VOICE_OVERRIDE: Mutex<Option<Value>> = Mutex::new(None);
+
+pub(crate) fn set_voice_override(value: Option<Value>) {
+    *VOICE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+pub(crate) fn voice_override() -> Option<Value> {
+    VOICE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Map an injected fake Voice failure (`Voice.*Error` tag/message/service)
+/// to the upstream handler wire shape: `*Unavailable*` -> 503
+/// `ServiceUnavailableError`, anything else -> 400 `InvalidRequestError`.
+pub(crate) fn voice_failure_response(tag: &str, message: &str, service: Option<&str>) -> axum::response::Response {
+    if tag.contains("Unavailable") {
+        err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                message,
+                vec![("service", json!(service.unwrap_or("voice")))],
+            ),
+        )
+    } else {
+        err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", message, Vec::new()),
+        )
+    }
+}
+
+/// Per-request job snapshot reported by the shim for injected TS
+/// `Job.Service` jobs (see `shim_job_override`): consumed once by the next
+/// `GET /api/experimental/job`, so a failed seam POST can never serve a
+/// stale snapshot.
+pub(crate) enum JobOverride {
+    Snapshot(Vec<crate::job::JobInfo>),
+    Failure,
+}
+
+static JOB_OVERRIDE: Mutex<Option<JobOverride>> = Mutex::new(None);
+
+pub(crate) fn set_job_override(value: Option<JobOverride>) {
+    *JOB_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+pub(crate) fn take_job_override() -> Option<JobOverride> {
+    JOB_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 pub(crate) fn set_usage_override(value: Option<Value>) {

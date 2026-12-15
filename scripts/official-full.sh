@@ -16,6 +16,7 @@
 # r48 moved the worktree plugin engine from the Bun shim into Rust plugin_host;
 # r48 moved generate/usage/schema-error service outcomes behind Rust env-gated seams;
 # r48 moved the video fake-provider leg behind a Rust video_override seam (probe bytes at boot);
+# r48 moved voice (boot probe) and job (per-request snapshot) behind Rust seams;
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -92,7 +93,7 @@ ROWS=(
 	"handler-policy.test.ts|C|NOT-RUN|Direct failedMessageDecode/missingSession unit from handlers/session-error (r10 No)"
 	"heap-dump.test.ts|A|upstream-a|POST /api/debug/heap-dump via ServerFetch.make; Global replace is tmp-root plumbing only"
 	"integration-policy.test.ts|C|upstream-b|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); Rust filters integrations/providers under policies"
-	"job.test.ts|C|upstream-c|Shim v12 Job-service intercept (job.test.ts 1/1, deps [Database.node] built from closed layer)"
+	"job.test.ts|C|upstream-c|r48 Rust job_override seam: per-request backgroundJobs snapshot reported by shim; Rust filter/session/error shapes (1/1)"
 	"machine-iroh.test.ts|C|NOT-RUN|Native Iroh binding; core Machines/Link services; makeWorker fixture (r10 No)"
 	"machine-link.test.ts|C|NOT-RUN|Direct handlers/machine imports; TestClock; makeWorker dials Link over WS (r10 No)"
 	"machine-routes.test.ts|C|upstream-a|ServerProcess process-shim dedicated spawn + real WS machine link; Rust machine file read range/symlink + ticket/smuggling auth (r46 7/7)"
@@ -137,7 +138,7 @@ ROWS=(
 	"usage.test.ts|C|upstream-b|r48 Rust UsageLimits seam: injected get() outcome reported to Rust; Rust envelope/null/503 mapping (3/3)"
 	"vcs.test.ts|C|upstream-c|HTTP-shaped git/hg tests via serveRoutes/startServer/ServerFetch; fake VCS provider registration leg remains (r10 Partial)"
 	"video-generate.test.ts|C|upstream-c|r48 Rust video_override seam: shim probes fake provider bytes once; Rust job/blob lifecycle, restart reads, Range/ETag (2/2)"
-	"voice.test.ts|C|upstream-c|C-partial: fake Voice catalog + SDP/WS token intercept; upstream-c 1/1 verified r16/r17 (was r10 No)"
+	"voice.test.ts|C|upstream-c|r48 Rust voice_override seam: boot-probed fake Voice outcomes; Rust bare-data shapes + error mapping (1/1)"
 	"workerd-machine-link.test.ts|C|NOT-RUN|ServerWorkerd + WorkerdMachineLink over WebSocketPair; makeWorker Link.connect (r10 No)"
 	"workerd.test.ts|C|NOT-RUN|ServerWorkerd DurableObject storage; ~24-service replacement graph; TestClock alarms (r10 No)"
 	"worktree.test.ts|C|upstream-c|r48 Rust plugin-host worktree engine: plugin strategy setup/create/remove/list, delegate setup create, Rust inventory merge; upstream-c 6/6"

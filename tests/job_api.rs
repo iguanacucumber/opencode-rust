@@ -276,6 +276,61 @@ fn job_ids(items: &[Value]) -> Vec<String> {
     items.iter().filter_map(|item| item["id"].as_str().map(str::to_owned)).collect()
 }
 
+/// Round 48: per-request job snapshot seam (`job.test.ts`): shim reports
+/// injected TS backgroundJobs verbatim; Rust validates, session-checks,
+/// filters (direct/descendants/kind/status), and consumes the snapshot
+/// once. Cleared jobs vanish because the next snapshot omits them.
+#[test]
+fn job_override_seam_snapshot_filters_and_consumes_once() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let (root, _) = create_session(server.port, "{}");
+    let (child, _) = create_session(server.port, &format!(r#"{{"parentID":"{root}"}}"#));
+
+    let snapshot = json!({
+        "mode": "snapshot",
+        "jobs": [
+            {"kind":"shell","id":"sh_root","sessionID":root,"status":"running","title":"bun test","time":{"started":10},"shellID":"sh_root","command":"bun test"},
+            {"kind":"subagent","id":child,"sessionID":root,"status":"running","time":{"started":11},"childSessionID":child,"agent":"explore","description":"audit"},
+            {"kind":"shell","id":"sh_child","sessionID":child,"status":"completed","time":{"started":12,"completed":20},"shellID":"sh_child","command":"pytest"},
+        ],
+    });
+    let seam = post_json(server.port, "/__rust_shim/job_override", &snapshot.to_string());
+    assert_eq!(seam.status, 204, "job seam body: {}", seam.body);
+    assert_eq!(job_ids(&jobs(server.port, &format!("sessionID={root}"))), vec!["sh_root".to_string(), child.clone()]);
+
+    // Consumed once: without a fresh snapshot the native store answers
+    // (only the native subagent job from the child session create).
+    assert_eq!(job_ids(&jobs(server.port, &format!("sessionID={root}"))), vec![child.clone()]);
+
+    let seam = post_json(server.port, "/__rust_shim/job_override", &snapshot.to_string());
+    assert_eq!(seam.status, 204, "job seam repost body: {}", seam.body);
+    assert_eq!(
+        job_ids(&jobs(server.port, &format!("sessionID={root}&descendants=true"))),
+        vec!["sh_root".to_string(), child.clone(), "sh_child".to_string()]
+    );
+    let seam = post_json(server.port, "/__rust_shim/job_override", &snapshot.to_string());
+    assert_eq!(seam.status, 204, "job seam repost2 body: {}", seam.body);
+    assert_eq!(job_ids(&jobs(server.port, &format!("sessionID={root}&kind=shell"))), vec!["sh_root".to_string()]);
+    let seam = post_json(server.port, "/__rust_shim/job_override", &snapshot.to_string());
+    assert_eq!(seam.status, 204, "job seam repost3 body: {}", seam.body);
+    assert_eq!(
+        job_ids(&jobs(server.port, &format!("sessionID={root}&descendants=true&status=completed"))),
+        vec!["sh_child".to_string()]
+    );
+
+    // Unknown session still 404s in Rust.
+    let missing = get(server.port, "/api/experimental/job?sessionID=ses_missing");
+    assert_eq!(missing.status, 404, "unknown session body: {}", missing.body);
+    assert!(missing.body.contains("SessionNotFoundError"), "unknown session tag: {}", missing.body);
+
+    // Failure snapshot maps to Rust 500 Failed to list jobs.
+    let seam = post_json(server.port, "/__rust_shim/job_override", r#"{"mode":"failure"}"#);
+    assert_eq!(seam.status, 204, "job failure seam body: {}", seam.body);
+    let failed = get(server.port, "/api/experimental/job");
+    assert_eq!(failed.status, 500, "job failure body: {}", failed.body);
+    assert!(failed.body.contains("Failed to list jobs"), "job failure message: {}", failed.body);
+}
+
 fn create_shell(port: u16, session_id: &str, command: &str) -> String {
     let body = json!({
         "command": command,

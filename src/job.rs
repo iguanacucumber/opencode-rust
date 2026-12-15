@@ -179,6 +179,45 @@ impl JobInfo {
     }
 }
 
+impl JobInfo {
+    /// Inverse of [`JobInfo::to_json`] for seam snapshots reported by the
+    /// upstream shim (injected TS `Job.Service.backgroundJobs` outcomes).
+    /// Returns `None` on any missing/invalid required field.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let kind = JobKind::parse(value.get("kind")?.as_str()?)?;
+        let status = JobStatus::parse(value.get("status")?.as_str()?)?;
+        let spec = match kind {
+            JobKind::Shell => JobSpec::Shell {
+                shell_id: value.get("shellID")?.as_str()?.to_string(),
+                command: value.get("command")?.as_str()?.to_string(),
+            },
+            JobKind::Subagent => JobSpec::Subagent {
+                child_session_id: value.get("childSessionID")?.as_str()?.to_string(),
+                agent: value.get("agent")?.as_str()?.to_string(),
+                description: value.get("description")?.as_str()?.to_string(),
+            },
+            JobKind::Image => JobSpec::Image {
+                path: value.get("path")?.as_str()?.to_string(),
+                model: value.get("model")?.as_str()?.to_string(),
+            },
+            JobKind::Video => JobSpec::Video {
+                path: value.get("path")?.as_str()?.to_string(),
+            },
+            JobKind::CodeMode => JobSpec::CodeMode,
+        };
+        Some(Self {
+            id: value.get("id")?.as_str()?.to_string(),
+            session_id: value.get("sessionID")?.as_str()?.to_string(),
+            kind,
+            status,
+            title: value.get("title").and_then(Value::as_str).map(str::to_string),
+            started: value.pointer("/time/started")?.as_i64()?,
+            completed: value.pointer("/time/completed").and_then(Value::as_i64),
+            spec,
+        })
+    }
+}
+
 pub type JobCancel = Box<dyn FnOnce() + Send + 'static>;
 
 pub struct JobStart {
@@ -376,31 +415,42 @@ impl JobStore {
                 .map(|entry| entry.info.clone())
                 .collect()
         };
-        entries
-            .into_iter()
-            .filter(|info| {
-                if filter.kind.is_some_and(|kind| info.kind != kind) {
-                    return false;
-                }
-                if filter.status.is_some_and(|status| info.status != status) {
-                    return false;
-                }
-                let Some(session_id) = filter.session_id.as_deref() else {
-                    return true;
-                };
-                if filter.descendants {
-                    descends(info.session_id.as_str(), session_id, parent_of)
-                } else {
-                    info.session_id == session_id
-                }
-            })
-            .collect()
+        filter_jobs(entries, filter, parent_of)
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().entries.len()
     }
+}
+
+/// Filter snapshot/native job infos by kind/status/session (+descendants),
+/// preserving input order. Shared by [`JobStore::list`] and the env-gated
+/// job seam snapshot path.
+pub fn filter_jobs(
+    entries: Vec<JobInfo>,
+    filter: &JobFilter,
+    parent_of: &impl Fn(&str) -> Option<String>,
+) -> Vec<JobInfo> {
+    entries
+        .into_iter()
+        .filter(|info| {
+            if filter.kind.is_some_and(|kind| info.kind != kind) {
+                return false;
+            }
+            if filter.status.is_some_and(|status| info.status != status) {
+                return false;
+            }
+            let Some(session_id) = filter.session_id.as_deref() else {
+                return true;
+            };
+            if filter.descendants {
+                descends(info.session_id.as_str(), session_id, parent_of)
+            } else {
+                info.session_id == session_id
+            }
+        })
+        .collect()
 }
 
 fn matches_session(info: &JobInfo, session_id: &str) -> bool {

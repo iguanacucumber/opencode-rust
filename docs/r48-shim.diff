@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1290 @@
+@@ -18,14 +31,1243 @@
    readonly overrides?: LayerNode.Replacements
  }
  
@@ -627,125 +627,23 @@
 +  return jsonResponse({ data: outcome.success ?? null })
 +}
 +
-+// ---- v11c: voice service intercept ----
-+const voiceFailureResponse = (failure: any) => {
-+  const tag = typeof failure?._tag === "string" ? failure._tag : ""
-+  const message = typeof failure?.message === "string" ? failure.message : "voice request failed"
-+  if (tag.includes("Unavailable")) {
-+    return jsonResponse(
-+      {
-+        _tag: "ServiceUnavailableError",
-+        message,
-+        service: typeof failure?.service === "string" ? failure.service : "voice",
-+      },
-+      503,
-+    )
-+  }
-+  return jsonResponse({ _tag: "InvalidRequestError", message }, 400)
-+}
-+
-+const handleVoiceRequest = async (
-+  request: Request,
-+  pathname: string,
-+  voice: { service: Voice.Interface; context: Context.Context<any> },
-+): Promise<Response | undefined> => {
-+  const method = request.method.toUpperCase()
-+  if (method === "GET" && pathname === "/api/experimental/voice/models") {
-+    const outcome = await Effect.runPromise(
-+      Effect.result(voice.service.models().pipe(Effect.provideContext(voice.context))),
-+    )
-+    if (Result.isFailure(outcome)) return voiceFailureResponse(outcome.failure)
-+    return jsonResponse({ data: outcome.success })
-+  }
-+  if (method === "POST" && pathname === "/api/experimental/voice/session") {
-+    let body: any
-+    try {
-+      body = await request.json()
-+    } catch {
-+      return jsonResponse({ _tag: "InvalidRequestError", message: "Invalid voice session request" }, 400)
-+    }
-+    const outcome = await Effect.runPromise(
-+      Effect.result(voice.service.session(body).pipe(Effect.provideContext(voice.context))),
-+    )
-+    if (Result.isFailure(outcome)) return voiceFailureResponse(outcome.failure)
-+    return jsonResponse({ data: { transport: outcome.success } })
-+  }
-+  return undefined
-+}
-+
-+// ---- v12: job service intercept ----
-+const handleJobRequest = async (
-+  request: Request,
-+  url: URL,
++// ---- v12: job service outcome reporter (per-request seam) ----
++const reportJobsToRust = async (
 +  base: string,
 +  jobs: { service: Job.Interface; context: Context.Context<any> },
-+): Promise<Response | undefined> => {
-+  const method = request.method.toUpperCase()
-+  if (method !== "GET" || url.pathname !== "/api/experimental/job") return undefined
-+  const sessionID = url.searchParams.get("sessionID") ?? undefined
-+  const kind = url.searchParams.get("kind") ?? undefined
-+  const status = url.searchParams.get("status") ?? undefined
-+  const descendants = url.searchParams.get("descendants") === "true"
-+
-+  // Session existence/ownership lookup is Rust-owned.
-+  const parentOf = new Map<string, string | undefined>()
-+  const sessionInfo = async (id: string) => {
-+    if (parentOf.has(id)) return parentOf.get(id) !== null
-+    try {
-+      const response = await fetch(`${base.replace(/\/+$/, "")}/api/session/${encodeURIComponent(id)}`)
-+      if (!response.ok) {
-+        parentOf.set(id, null as any)
-+        return false
-+      }
-+      const body: any = await response.json()
-+      const info = body?.data ?? body
-+      parentOf.set(id, typeof info?.parentID === "string" ? info.parentID : undefined)
-+      return true
-+    } catch {
-+      parentOf.set(id, null as any)
-+      return false
-+    }
-+  }
-+  if (sessionID && !(await sessionInfo(sessionID))) {
-+    return jsonResponse(
-+      {
-+        _tag: "SessionNotFoundError",
-+        sessionID,
-+        message: `Session not found: ${sessionID}`,
-+      },
-+      404,
++  authorization?: string,
++): Promise<void> => {
++  try {
++    const outcome = await Effect.runPromise(
++      Effect.result(jobs.service.backgroundJobs.pipe(Effect.provideContext(jobs.context))),
 +    )
++    const body = Result.isFailure(outcome)
++      ? { mode: "failure" }
++      : { mode: "snapshot", jobs: [...(outcome.success ?? [])] }
++    await postRustSeam(base, "/__rust_shim/job_override", body, authorization)
++  } catch (error) {
++    debug(`job snapshot report failed: ${String(error)}`)
 +  }
-+  const outcome = await Effect.runPromise(
-+    Effect.result(jobs.service.backgroundJobs.pipe(Effect.provideContext(jobs.context))),
-+  )
-+  if (Result.isFailure(outcome)) {
-+    return jsonResponse({ _tag: "UnknownError", message: "Failed to list jobs" }, 500)
-+  }
-+  let items = [...(outcome.success ?? [])] as any[]
-+  if (sessionID) {
-+    const allowed = new Set<string>([sessionID])
-+    if (descendants) {
-+      // Resolve child sessions by walking parent links from each job's owner.
-+      for (const item of items) {
-+        let current: string | undefined = item.sessionID
-+        const seen = new Set<string>()
-+        while (current && !seen.has(current)) {
-+          seen.add(current)
-+          if (current === sessionID) {
-+            allowed.add(item.sessionID)
-+            break
-+          }
-+          if (!(await sessionInfo(current))) break
-+          current = parentOf.get(current) ?? undefined
-+        }
-+      }
-+    }
-+    items = items.filter((item) => allowed.has(item.sessionID))
-+  }
-+  if (kind) items = items.filter((item) => item.kind === kind)
-+  if (status) items = items.filter((item) => item.status === status)
-+  return jsonResponse({ data: items })
 +}
 +
 +// ---- workspace shim: legacy WorkspaceDriver registry override + machine file routes ----
@@ -1163,7 +1061,7 @@
 +          noExecutionPlane,
 +          appChannel: options.app?.channel,
 +          flagsProvided,
-+          testSeams: Boolean(usageReplacement || generateReplacement),
++          testSeams: Boolean(usageReplacement || generateReplacement || voiceReplacement || jobReplacement),
 +        },
 +      ),
 +    )
@@ -1264,6 +1162,67 @@
 +      await postRustSeam(base, "/__rust_shim/usage_override", payload, seamAuthorization)
 +    })
 +  }
++  if (voice) {
++    // Probe the injected fake Voice service once at boot (models + one
++    // session per catalogued model/advertised transport) and report the
++    // outcomes to Rust; Rust owns the wire shapes. Probe failures are
++    // debug-only (native Rust legs then answer).
++    yield* Effect.promise(async () => {
++      try {
++        const modelsOutcome = await Effect.runPromise(
++          Effect.result(voice!.service.models().pipe(Effect.provideContext(voice!.context))),
++        )
++        const payload: Record<string, unknown> = { mode: "fake_service" }
++        if (Result.isFailure(modelsOutcome)) {
++          const failure: any = modelsOutcome.failure
++          payload.modelsError = {
++            tag: typeof failure?._tag === "string" ? failure._tag : "",
++            message: typeof failure?.message === "string" ? failure.message : "voice request failed",
++            ...(typeof failure?.service === "string" ? { service: failure.service } : {}),
++          }
++          payload.sessions = []
++        } else {
++          payload.models = modelsOutcome.success
++          const sessions: unknown[] = []
++          const catalog = (modelsOutcome.success as { models?: Array<{ model?: unknown; transports?: unknown }> })?.models ?? []
++          for (const entry of catalog) {
++            const model = entry?.model
++            if (typeof model !== "string") continue
++            const transports = Array.isArray(entry?.transports) ? entry.transports : []
++            for (const transportType of transports) {
++              if (transportType !== "webrtc" && transportType !== "websocket") continue
++              const transport =
++                transportType === "webrtc" ? { type: "webrtc", sdp: "v=0", dcid: 4 } : { type: "websocket" }
++              const outcome = await Effect.runPromise(
++                Effect.result(
++                  voice!.service.session({ model, transport } as never).pipe(Effect.provideContext(voice!.context)),
++                ),
++              )
++              if (Result.isFailure(outcome)) {
++                const failure: any = outcome.failure
++                sessions.push({
++                  model,
++                  transport,
++                  outcome: {
++                    ok: false,
++                    tag: typeof failure?._tag === "string" ? failure._tag : "",
++                    message: typeof failure?.message === "string" ? failure.message : "voice request failed",
++                    ...(typeof failure?.service === "string" ? { service: failure.service } : {}),
++                  },
++                })
++              } else {
++                sessions.push({ model, transport, outcome: { ok: true, transport: outcome.success } })
++              }
++            }
++          }
++          payload.sessions = sessions
++        }
++        await postRustSeam(base, "/__rust_shim/voice_override", payload, seamAuthorization)
++      } catch (error) {
++        debug(`fake voice probe failed: ${String(error)}`)
++      }
++    })
++  }
 +  const handler = async (request: Request): Promise<Response> => {
 +    const url = new URL(request.url)
 +    const pathname = url.pathname
@@ -1291,14 +1250,8 @@
 +      }
 +    }
 +
-+    if (voice) {
-+      const response = await handleVoiceRequest(request, pathname, voice)
-+      if (response) return response
-+    }
-+
-+    if (jobs) {
-+      const response = await handleJobRequest(request, url, base, jobs)
-+      if (response) return response
++    if (jobs && method === "GET" && pathname === "/api/experimental/job") {
++      await reportJobsToRust(base, jobs, seamAuthorization)
 +    }
 +
 +    if (sdkVcs) {

@@ -1937,6 +1937,49 @@ fn video_override_seam_fake_provider_lifecycle() {
     assert_eq!(missing.status, 404, "unknown video job body: {}", missing.body);
 }
 
+/// Round 48: Rust-owned fake Voice service through the env-gated
+/// `voice_override` seam (`voice.test.ts`): bare `{data}` models/session
+/// shapes (no location sibling), webrtc/websocket probe hits, unavailable
+/// error mapping, and `none` restoring the native located catalog.
+#[test]
+fn voice_override_seam_fake_service_bare_data() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let payload = r#"{"mode":"fake_service","models":{"models":[{"model":"fake-live","name":"Fake Live","engine":"openai-live","provider":"openai","transports":["webrtc"],"available":true}],"default":"fake-live"},"sessions":[{"model":"fake-live","transport":{"type":"webrtc","sdp":"v=0"},"outcome":{"ok":true,"transport":{"type":"webrtc","sdp":"answer:fake-live:v=0"}}},{"model":"fake-ws","transport":{"type":"websocket"},"outcome":{"ok":false,"tag":"Voice.UnavailableError","message":"OpenAI API key is required","service":"openai"}}]}"#;
+    let seam = post_json(server.port, "/__rust_shim/voice_override", payload);
+    assert_eq!(seam.status, 204, "voice override seam body: {}", seam.body);
+
+    let models = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(models.status, 200, "voice models body: {}", models.body);
+    assert_contains(&models.body, "\"model\":\"fake-live\"", "override catalog model");
+    assert_contains(&models.body, "\"default\":\"fake-live\"", "override catalog default");
+    assert!(!models.body.contains("\"location\""), "override models bare data, no location: {}", models.body);
+
+    let session = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"fake-live","transport":{"type":"webrtc","sdp":"v=0"}}"#,
+    );
+    assert_eq!(session.status, 200, "voice session body: {}", session.body);
+    assert_contains(&session.body, "\"sdp\":\"answer:fake-live:v=0\"", "override session sdp");
+    assert!(!session.body.contains("\"location\""), "override session bare data: {}", session.body);
+
+    let unavailable = post_json(
+        server.port,
+        "/api/experimental/voice/session",
+        r#"{"model":"fake-ws","transport":{"type":"websocket"}}"#,
+    );
+    assert_eq!(unavailable.status, 503, "voice unavailable body: {}", unavailable.body);
+    assert_contains(&unavailable.body, "\"_tag\":\"ServiceUnavailableError\"", "unavailable tag");
+    assert_contains(&unavailable.body, "\"service\":\"openai\"", "unavailable service");
+
+    let seam = post_json(server.port, "/__rust_shim/voice_override", r#"{"mode":"none"}"#);
+    assert_eq!(seam.status, 204, "voice clear seam body: {}", seam.body);
+    let native = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(native.status, 200, "native voice models body: {}", native.body);
+    assert_contains(&native.body, "\"model\":\"gpt-live-1\"", "native catalog restored");
+    assert_contains(&native.body, "\"location\":{", "native located envelope restored");
+}
+
 /// ACTIVE Round 13. Real-server `session.log` wire slice (upstream
 /// `handlers/session.ts:671-678`): unknown session -> 404
 /// `SessionNotFoundError` JSON pre-stream; created session -> 200
