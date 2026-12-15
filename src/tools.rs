@@ -107,6 +107,52 @@ pub fn tool_defs() -> Vec<ToolDef> {
             description: "End a forward `machine_forward` started.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"id":{"type":"string","description":"The id `machine.forward` returned"}},"required":["id"]}),
         },
+        // Automation tools (upstream `tool/plugin/automation.ts` namespace
+        // `automation`; effective names flattened with `_`). Event-trigger
+        // automations can only be created from a local session tool call.
+        ToolDef {
+            name: "automation_create".into(),
+            description: "Create an automation that runs a prompt, a Code Mode script, or a shell command once at a set time, on an interval, on a cron, or when an MCP server sends an event.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "trigger": {"type": "object"},
+                    "action": {"type": "object"},
+                    "expires": {"type": "string"}
+                },
+                "required": ["name", "trigger", "action"]
+            }),
+        },
+        ToolDef {
+            name: "automation_list".into(),
+            description: "List this project's automations with their status and next run, and the current time.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{}}),
+        },
+        ToolDef {
+            name: "automation_pause".into(),
+            description: "Pause an automation. It keeps its settings and does not run until resumed.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+        },
+        ToolDef {
+            name: "automation_resume".into(),
+            description: "Resume a paused automation. A missed `at` runs once; repeating timers resume at their next slot. Event watches request replay from their saved cursor.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+        },
+        ToolDef {
+            name: "automation_delete".into(),
+            description: "Delete an automation for good.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+        },
+        ToolDef {
+            name: "opencode_list_mcp_events".into(),
+            description: "List the events an MCP server sends. Use one as an automation's event trigger.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"server": {"type": "string", "description": "MCP server name as configured"}},
+                "required": ["server"]
+            }),
+        },
     ]
 }
 
@@ -1807,6 +1853,14 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
     // assert would run (unresolvable path, no machine, same machine),
     // the request carries no resources so managed policy cannot preempt
     // the tool's own validation error.
+    if name == "opencode_list_mcp_events" {
+        let server = non_empty_str_arg(args, "server").unwrap_or("").to_string();
+        return ToolPermissionRequest {
+            action: "opencode_list_mcp_events".to_string(),
+            resources: if server.is_empty() { Vec::new() } else { vec![server.clone()] },
+            save: if server.is_empty() { Vec::new() } else { vec![server] },
+        };
+    }
     if let Some(canonical) = canonical_machine_tool_name(name) {
         let empty = |action: &str| ToolPermissionRequest {
             action: action.to_string(),
@@ -2004,9 +2058,11 @@ pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
     // environment, so upstream's second conjunct
     // (`environment.id === Environment.localID`) always holds here.
     let machines_on = crate::routes_misc::machines_enabled(directory);
+    let automations_on = crate::routes_misc::automations_enabled(directory);
     let defs = tool_defs()
         .into_iter()
         .filter(|def| machines_on || !is_machine_tool(&def.name))
+        .filter(|def| automations_on || !is_automation_tool(&def.name))
         .collect();
     filter_denied_tool_defs_with(defs, |action, resource| {
         crate::routes_misc::policy_match_effect(directory, action, resource)
@@ -2056,6 +2112,21 @@ pub fn canonical_machine_tool_name(name: &str) -> Option<&'static str> {
 #[must_use]
 pub fn is_machine_tool(name: &str) -> bool {
     canonical_machine_tool_name(name).is_some()
+}
+
+/// Whether `name` calls one of the automation CRUD tools.
+#[must_use]
+pub fn is_automation_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "automation_create" | "automation_list" | "automation_pause" | "automation_resume" | "automation_delete"
+    )
+}
+
+/// Whether `name` is the MCP events listing helper tool.
+#[must_use]
+pub fn is_mcp_events_tool(name: &str) -> bool {
+    name == "opencode_list_mcp_events"
 }
 
 /// Where a machine-tool path lives: this server (local) or a paired
