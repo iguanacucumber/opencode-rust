@@ -530,9 +530,21 @@ fn default_home_db_path() -> Option<std::path::PathBuf> {
     }
 }
 
+/// Process-local seed override for embedders such as the workerd profile,
+/// whose Identity lives in Durable Object KV rather than the DB file. Set
+/// before the first [`home_seed`] call; the explicit env override still wins.
+static HOME_SEED_OVERRIDE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+/// Install the workerd-profile Identity seed loaded from Durable Object KV.
+#[allow(dead_code)]
+pub fn set_home_seed_override(seed: [u8; 32]) {
+    let _ = HOME_SEED_OVERRIDE.set(seed);
+}
+
 /// The single home-seed source shared by `machine_add` (join `home`)
 /// and the machine-link handler: env override
-/// ([`MACHINE_HOME_SEED_ENV`]) first, then the DB-persisted seed
+/// ([`MACHINE_HOME_SEED_ENV`]) first, then a profile-injected seed
+/// ([`set_home_seed_override`]), then the DB-persisted seed
 /// ([`home_seed_for_db`]), then a process-stable `/dev/urandom`
 /// fallback (unit contexts with no server DB). The non-env result is
 /// cached per process; the persisted/env value is identical across
@@ -542,6 +554,9 @@ fn default_home_db_path() -> Option<std::path::PathBuf> {
 pub fn home_seed() -> [u8; 32] {
     if let Some(seed) = env_home_seed() {
         return seed;
+    }
+    if let Some(seed) = HOME_SEED_OVERRIDE.get() {
+        return *seed;
     }
     static SEED: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     *SEED.get_or_init(|| {

@@ -3888,6 +3888,17 @@ impl MachineLinkResponder {
         self.rekey_interval
     }
 
+    /// Consume an open session and take its live transport for a workerd
+    /// hibernation resume (`WorkerdMachineLink` keeps the live transport
+    /// in-process because snow cannot export live cipher keys).
+    #[must_use]
+    pub fn into_transport(self) -> Option<crate::machine_noise::Transport> {
+        if self.phase != LINK_PHASE_OPEN {
+            return None;
+        }
+        self.transport
+    }
+
     /// Live transport nonces+counters, once the handshake split
     /// (before hello too); `None` pre-split or after either
     /// cipher failed. See [`crate::machine_noise::Transport::snapshot`].

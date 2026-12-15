@@ -29,6 +29,7 @@ mod tunnel_mux;
 mod tunnel_ws;
 mod types;
 mod websearch;
+mod workerd;
 
 use axum::{
     Json, Router,
@@ -70,6 +71,8 @@ pub struct AppState {
     pub password: Option<String>,
     pub pairing: Arc<pairing::PairingStore>,
     pub service_status: service_status::SharedServiceStatus,
+    /// Present only when `OPENCODE_RUST_PROFILE=workerd`.
+    pub workerd: Option<Arc<workerd::WorkerdProfile>>,
 }
 
 fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
@@ -77,6 +80,23 @@ fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
         "location": {"directory": dir},
         "data": serde_json::to_value(data).unwrap_or(Value::Null)
     }))
+}
+
+/// Workerd profile bare-location refusal: replaces the upstream
+/// `EnvironmentHost.unavailableLayer` execution plane for FS/PTY/shell routes.
+pub(crate) fn profile_service_unavailable(s: &AppState, service: &str) -> Option<axum::response::Response> {
+    s.workerd.as_ref()?;
+    Some(
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(crate::types::err_body(
+                "ServiceUnavailableError",
+                "This location has no execution plane: no workspace is attached and the host cannot spawn processes",
+                vec![("service", json!(service))],
+            )),
+        )
+            .into_response(),
+    )
 }
 
 async fn pair_create(State(s): State<AppState>) -> impl IntoResponse {
@@ -159,7 +179,7 @@ async fn info(State(s): State<AppState>) -> impl IntoResponse {
         "hostname": hostname(),
         "urls": [format!("http://127.0.0.1:{port}")],
         "paths": {"tmp": "/tmp/opencode"},
-        "capabilities": {"persistentPty": true}
+        "capabilities": {"persistentPty": s.workerd.is_none()}
     }))
     .into_response();
     *resp.status_mut() = axum::http::StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
@@ -764,6 +784,9 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
         )
             .into_response();
     };
+    if let Some(resp) = crate::profile_service_unavailable(&s, "shell") {
+        return resp;
+    }
     // Upstream has no wire/env equivalent for a host without an execution
     // plane (Effect `EnvironmentHost.unavailableLayer` +
     // `unavailableSpawnerLayer` replaced at composition root in
@@ -2999,6 +3022,39 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let workerd_profile = match workerd::profile_from_env() {
+        Ok(workerd::ProfileSelection::Default) => None,
+        Ok(workerd::ProfileSelection::Workerd) => {
+            let storage_path = std::env::var("OPENCODE_RUST_WORKERD_STATE")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from);
+            let profile = match workerd::WorkerdProfile::boot(workerd::WorkerdBootOptions {
+                storage_path,
+                services: None,
+            }) {
+                Ok(profile) => profile,
+                Err(err) => {
+                    eprintln!("opencode-rust: workerd profile boot failed: {err}");
+                    std::process::exit(2);
+                }
+            };
+            match profile.ensure_machine_identity() {
+                Ok(seed) => crate::machine::set_home_seed_override(seed),
+                Err(err) => {
+                    eprintln!("opencode-rust: workerd profile identity failed: {err}");
+                    std::process::exit(2);
+                }
+            }
+            profile.spawn_alarm_loop_with(|at_ms| tracing::debug!(at_ms, "workerd profile alarm fired"));
+            Some(profile)
+        }
+        Err(err) => {
+            eprintln!("opencode-rust: {err}");
+            std::process::exit(2);
+        }
+    };
+
     {
         // Seed machine workspaces from served-dir config
         // (`machine.workspaces: [{name|id, directory, provider?}]`).
@@ -3096,12 +3152,14 @@ async fn main() -> anyhow::Result<()> {
             .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty())),
         pairing: Arc::new(pairing::PairingStore::default()),
         service_status: service_status::SharedServiceStatus::new(),
+        workerd: workerd_profile,
     };
 
     // Background catalog refresh loop: listener binds immediately with the
     // fallback catalog; live models.dev data swaps in when ready (config
-    // merge reapplied each cycle, failures back off).
-    {
+    // merge reapplied each cycle, failures back off). The workerd profile
+    // serves the bundled snapshot with no network and no idle timers.
+    if state.workerd.is_none() {
         let reg = state.registry.clone();
         let cache = state.models_json.clone();
         let dir = state.directory.clone();
@@ -3122,7 +3180,7 @@ async fn main() -> anyhow::Result<()> {
     // configured relay mode (unset preserves the N0 default). Spawn
     // is a no-op when the home endpoint cannot bind. (`state` moves
     // into the router below, before the listener binds.)
-    if crate::routes_misc::machines_enabled(&state.directory) {
+    if state.workerd.is_none() && crate::routes_misc::machines_enabled(&state.directory) {
         crate::machine_iroh::init_home_relays(&state.directory);
         crate::tunnel_ws::spawn_machine_iroh_serve();
     }
@@ -3527,6 +3585,7 @@ mod tests {
                 password: None,
                 pairing: Arc::new(crate::pairing::PairingStore::default()),
                 service_status: crate::service_status::SharedServiceStatus::new(),
+                workerd: None,
             },
             root,
         )

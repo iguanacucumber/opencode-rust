@@ -1413,6 +1413,9 @@ async fn fs_list(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable(&s, "filesystem") {
+        return resp;
+    }
     let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let mut rel = q.get("path").cloned();
     if rel.is_none() && !body.is_empty() {
@@ -1648,6 +1651,9 @@ async fn fs_read(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     Path(path): Path<String>,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable(&s, "filesystem") {
+        return resp;
+    }
     let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     // Upstream (handlers/fs.ts): missing/escape/symlink/dir all map to 404 FileNotFoundError.
     let target = match confine(&root_dir, &path) {
@@ -1836,6 +1842,9 @@ async fn fs_find(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable(&s, "filesystem") {
+        return resp;
+    }
     let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let pattern = q
         .get("pattern")
@@ -1871,6 +1880,9 @@ async fn fs_write(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable(&s, "filesystem") {
+        return resp;
+    }
     let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let mut content = body.to_vec();
     let mut raw_path = q.get("path").cloned();
@@ -6645,6 +6657,9 @@ async fn pty_create(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    if let Some(resp) = crate::profile_service_unavailable(&s, "pty") {
+        return resp;
+    }
     // No-execution-plane gate (see session_shell in main.rs): upstream this
     // is the composition-root `EnvironmentHost.unavailableLayer` swap, with
     // the spawner failure mapped to 503 service="pty" before any spawn.
@@ -10022,6 +10037,9 @@ async fn shell_create(State(s): State<crate::AppState>, body: axum::body::Bytes)
     // gate below, which is local-only (the worker is the plane here).
     if let Some((machine, rest)) = shell_machine_candidate(&cwd_raw) {
         return shell_create_on_machine(&s, command, machine, rest, timeout_ms, metadata).await;
+    }
+    if let Some(resp) = crate::profile_service_unavailable(&s, "shell") {
+        return resp;
     }
     let cwd = match crate::tools::validate_workdir(std::path::Path::new(&s.directory), &cwd_raw) {
         Ok(p) => p,
@@ -15707,13 +15725,17 @@ async fn machine_add(State(s): State<crate::AppState>, headers: HeaderMap, body:
     // wait); bind failure/timeout keeps the WS-only reach, upstream's
     // fallback. The appended list is what the join carries, what the
     // store keeps, and what the response returns.
-    crate::machine_iroh::init_home_relays(&s.directory);
     let mut reach_with_iroh = reach_arr.clone();
-    let bound = tokio::time::timeout(std::time::Duration::from_secs(5), crate::machine_iroh::home_endpoint())
-        .await
-        .ok()
-        .flatten()
-        .is_some();
+    let bound = if s.workerd.is_some() {
+        false
+    } else {
+        crate::machine_iroh::init_home_relays(&s.directory);
+        tokio::time::timeout(std::time::Duration::from_secs(5), crate::machine_iroh::home_endpoint())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    };
     if bound {
         reach_with_iroh.push(crate::machine_iroh::iroh_reach_entry());
     }
@@ -19140,6 +19162,7 @@ mod video_generation_tests {
             password: None,
             pairing: Arc::new(crate::pairing::PairingStore::default()),
             service_status: crate::service_status::SharedServiceStatus::new(),
+            workerd: None,
         }
     }
 
@@ -19432,6 +19455,7 @@ mod media_blob_tests {
             password: None,
             pairing: Arc::new(crate::pairing::PairingStore::default()),
             service_status: crate::service_status::SharedServiceStatus::new(),
+            workerd: None,
         }
     }
 
