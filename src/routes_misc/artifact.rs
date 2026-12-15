@@ -1100,6 +1100,71 @@ pub(crate) async fn shim_rpc_override(body: axum::body::Bytes) -> impl IntoRespo
     }
 }
 
+/// Test-only seam backing the shim's fake `Mcp.Service` (`client-mcp.test.ts`):
+/// attached client-MCP tools (server-level, attached shadows configured by
+/// mapped name) merged over configured local MCP tools, raw entries verbatim
+/// plus the owning `server` name.
+pub(crate) async fn shim_client_mcp_tools(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let Some(directory) = parsed.get("directory").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return err_status(StatusCode::BAD_REQUEST, json!({"message": "directory is required"})).into_response();
+    };
+    let mut tools: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |server: &str, raw: &Value, tools: &mut Vec<Value>, seen: &mut std::collections::HashSet<String>| {
+        let Some(name) = raw.get("name").and_then(Value::as_str) else {
+            return;
+        };
+        if !seen.insert(format!("{server}_{name}")) {
+            return;
+        }
+        let mut entry = raw.clone();
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("server".to_string(), json!(server));
+        }
+        tools.push(entry);
+    };
+    for server in crate::pty_ws::client_mcp_attaches(directory) {
+        for raw in crate::pty_ws::client_mcp_attach_tools(directory, &server).unwrap_or_default() {
+            push(&server, &raw, &mut tools, &mut seen);
+        }
+    }
+    for (server, raws) in crate::mcp_runtime::local_mcp_tools(directory) {
+        for raw in &raws {
+            push(&server, raw, &mut tools, &mut seen);
+        }
+    }
+    Json(json!({"tools": tools})).into_response()
+}
+
+/// Test-only seam backing the shim's fake `Mcp.Service.callTool`
+/// (`client-mcp.test.ts`): attached client owns its server name outright,
+/// else configured local MCP relays; errors map to `400 {message}` (the
+/// shim fails with a generic `Error`).
+pub(crate) async fn shim_client_mcp_call(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let bad = |message: &str| err_status(StatusCode::BAD_REQUEST, json!({"message": message})).into_response();
+    let directory = parsed.get("directory").and_then(Value::as_str).filter(|v| !v.is_empty());
+    let server = parsed.get("server").and_then(Value::as_str).filter(|v| !v.is_empty());
+    let name = parsed.get("name").and_then(Value::as_str).filter(|v| !v.is_empty());
+    let (Some(directory), Some(server), Some(name)) = (directory, server, name) else {
+        return bad("directory, server, and name are required");
+    };
+    let args = parsed.get("args").cloned();
+    let session_id = parsed.get("sessionID").and_then(Value::as_str).map(str::to_owned);
+    let result = if crate::pty_ws::client_mcp_attach_for(directory, server).is_some() {
+        crate::pty_ws::client_mcp_call_tool(directory, server, name, args.as_ref(), session_id.as_deref()).await
+    } else if crate::mcp_runtime::server_configured(directory, server) {
+        crate::mcp_runtime::call_tool(directory, server, name, args.unwrap_or_else(|| json!({})), session_id).await
+    } else {
+        Err(format!("MCP server is not available: {server}"))
+    };
+    match result {
+        Ok(result) => Json(json!({"result": result})).into_response(),
+        Err(error) => err_status(StatusCode::BAD_REQUEST, json!({"message": error})).into_response(),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1112,6 +1177,8 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/session_diff_execution", post(shim_session_diff_execution))
         .route("/__rust_shim/vcs_override", post(shim_vcs_override))
         .route("/__rust_shim/rpc_override", post(shim_rpc_override))
+        .route("/__rust_shim/client_mcp_tools", post(shim_client_mcp_tools))
+        .route("/__rust_shim/client_mcp_call", post(shim_client_mcp_call))
 }
 
 pub(crate) async fn artifact_list(

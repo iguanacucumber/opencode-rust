@@ -58,7 +58,7 @@ transform seam for provider removal, Rust PATCH 404), and moves the
 worktree plugin engine into the Rust plugin host (`ctx.worktree`,
 `ctx.storage`, plugin strategy create/remove/list, delegate setup creates)
 with the Bun-side shim worktree proxy removed; Rust test suites
-**1795 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
+**1796 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
 NOT-RUN / 7 pending entries are unchanged; see
 `docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
 `docs/r48-artifact-transform.md`, `docs/r48-provider-pending.md`,
@@ -114,7 +114,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `auth.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
 | `automation.test.ts` | A | 0 pass / 3 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
 | `browser-tunnel.test.ts` | C (+WS/SSE) | 2 pass / 0 fail — PASS (upstream-a gated r42) | `official_pty.rs` (active ticket-gate legs) + `official_experimental.rs` (active refused-without-plugin) | PASS (gated; shim + Rust RPC/gateway) |
-| `client-mcp.test.ts` | C (+WS) | 6 pass / 0 fail — PASS (C-run r46, forced upstream TS graph) | `official_mcp.rs` (active client-MCP host legs; ignored-only table historical) | PASS (TS route graph) |
+| `client-mcp.test.ts` | C (+WS) | 6 pass / 0 fail — PASS (C-run r48 Rust bridge/seams) | `official_mcp.rs` (active client-MCP host legs + `client_mcp_seam_*`) | PASS |
 | `codemode-api.test.ts` | C | 1 pass / 0 fail — PASS (C-run r46 Rust-forwarded createRoutes) | `official_mcp.rs` (active self-router transport port) | PASS |
 | `config.test.ts` | A | 2 pass / 7 fail — FAIL (r4 latest; r3 was 0/9) | `official_config.rs` (active) | FAIL |
 | `cors.test.ts` | C | 2 pass / 0 fail — PASS (B-run r7-end) | `official_security.rs` (ignored-only) | PASS · ignored-only port |

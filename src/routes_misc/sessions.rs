@@ -1067,9 +1067,13 @@ pub(crate) async fn client_mcp_attach(
         // The handler is the MCP client: it needs the same bound
         // name+directory the ticket was consumed against to key the
         // attach registry entry its tools register under.
-        Ok(ws) => ws
-            .on_upgrade(move |socket| crate::pty_ws::client_mcp_ws_handler_named(socket, bound_name, bound_loc))
-            .into_response(),
+        Ok(ws) => {
+            // Attach creates/registers the location upstream-side
+            // (`LocationServiceMap.has` observable via /api/debug/location).
+            crate::location_tracker::register(&bound_loc);
+            ws.on_upgrade(move |socket| crate::pty_ws::client_mcp_ws_handler_named(socket, bound_name, bound_loc))
+                .into_response()
+        }
         Err(e) => e.into_response(),
     }
 }

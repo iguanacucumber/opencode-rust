@@ -20,6 +20,7 @@
 # r48 moved session-diff fake-execution turns behind a Rust per-prompt seam; session-shell reclassified (env translation only);
 # r48 moved vcs SdkPlugins provider outcomes behind a Rust per-request seam;
 # r48 forwards zero-override createEmbeddedRoutes (rpc-handler-errors) to Rust + RPC outcome seam;
+# r48 serves client-mcp from Rust via shim WS bridge + client_mcp_tools/call seams (no TS graph);
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -80,7 +81,7 @@ ROWS=(
 	"auth.test.ts|C|NOT-RUN|Direct ServerAuth unit import; no HTTP surface mints or forges tokens (r10 No)"
 	"automation.test.ts|A|upstream-a|Black-box HTTP via ServerFetch/startServer/ServerProcess; no injection (official A)"
 	"browser-tunnel.test.ts|C|upstream-a|ServerProcess shim + Rust plugin list/attach RPC/gateway/egress; process-shim config materialization (r42 gated 2/2)"
-	"client-mcp.test.ts|C|upstream-c|Forced to upstream TS route graph via RUST_SHIM_ROUTES=0; fake Mcp/Tool/LocationLifecycle services live there (r46 6/6)"
+	"client-mcp.test.ts|C|upstream-c|r48 Rust-served: createRoutes forwarder + shim WS-upgrade bridge (dial-first, close codes verbatim) + client_mcp_tools/call seams + lifecycle fakes; RUST_SHIM_PROCESS=1 per-file (6/6)"
 	"codemode-api.test.ts|C|upstream-c|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); CodeModeApi.fetch reaches Rust main routes directly; /api/codemode/fetch transport parity also tested"
 	"config.test.ts|A|upstream-a|Real HTTP via startServer; opencode.json on disk; schema decode assertion-side only"
 	"cors.test.ts|C|upstream-b|Direct isAllowedCorsOrigin unit (r10 No); in upstream-b.sh FILES but vacuous TS evidence, Rust not under test"
