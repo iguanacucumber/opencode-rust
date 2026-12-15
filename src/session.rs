@@ -2308,14 +2308,20 @@ impl Engine {
     /// and the caller's `text` is used verbatim with no files (the
     /// pre-inbox direct-prompt path).
     fn next_user_message(&self, session_id: &str, text: String) -> (String, String, Vec<Value>) {
+        let (id, text, files, _skills) = self.next_user_message_with_skills(session_id, text);
+        (id, text, files)
+    }
+
+    fn next_user_message_with_skills(&self, session_id: &str, text: String) -> (String, String, Vec<Value>, Vec<Value>) {
         match self.take_next_user_inbox(session_id) {
             Some(item) => {
                 let queued_text = inbox_payload_text(&item.payload);
                 let text = if queued_text.is_empty() { text } else { queued_text };
                 let files = inbox_payload_files(&item.payload);
-                (item.id, text, files)
+                let skills = item.payload.get("skills").and_then(Value::as_array).cloned().unwrap_or_default();
+                (item.id, text, files, skills)
             }
-            None => (gen_id("msg"), text, Vec::new()),
+            None => (gen_id("msg"), text, Vec::new(), Vec::new()),
         }
     }
 
@@ -2706,16 +2712,25 @@ impl Engine {
                         .unwrap_or("")
                         .to_string();
                     // parts may hold multiple texts
-                    if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
+                    let mut user_text = if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
                         let joined = parts
                             .iter()
                             .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        out.push(ChatMessage::text("user", if joined.is_empty() { text } else { joined }));
+                        if joined.is_empty() { text } else { joined }
                     } else {
-                        out.push(ChatMessage::text("user", text));
+                        text
+                    };
+                    if let Some(skills) = m.get("skills").and_then(Value::as_array) {
+                        for skill in skills {
+                            if let Some(skill_text) = skill.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                                user_text.push_str("\n\n");
+                                user_text.push_str(skill_text);
+                            }
+                        }
                     }
+                    out.push(ChatMessage::text("user", user_text));
                 }
                 "assistant" => {
                     let mut texts: Vec<String> = Vec::new();
@@ -2812,6 +2827,14 @@ impl Engine {
                 }
                 "system" => {
                     out.push(ChatMessage::text("system", content_text(&m)));
+                }
+                "skill" => {
+                    let text = content_text(&m);
+                    if !text.is_empty() {
+                        let name = m.get("name").and_then(Value::as_str).unwrap_or("");
+                        let rendered = if name.is_empty() { text } else { format!("{name}\n\n{text}") };
+                        out.push(ChatMessage::text("user", rendered));
+                    }
                 }
                 "synthetic" => {
                     // Providers only accept user/assistant/tool/system roles.
@@ -2931,7 +2954,7 @@ impl Engine {
         // an unknown explicit model settles as a provider-error
         // assistant after this, never as an invisible abort that
         // leaves the queued item unconsumed forever.
-        let (user_id, text, inbox_files) = self.next_user_message(session_id, text);
+        let (user_id, text, inbox_files, inbox_skills) = self.next_user_message_with_skills(session_id, text);
         // Attachments: inbox payload files first, then any direct
         // files. Externalizing stores each blob content-addressed
         // and yields media-ref parts appended after the text part;
@@ -2993,6 +3016,24 @@ impl Engine {
                 // inline `data`/`url` payloads.
                 Value::Array(file_refs.clone())
             };
+        }
+        if !inbox_skills.is_empty() {
+            let skills = Value::Array(
+                inbox_skills
+                    .into_iter()
+                    .filter(|skill| skill.is_object())
+                    .map(|skill| {
+                        let mut out = serde_json::Map::new();
+                        for key in ["id", "name", "text", "mention"] {
+                            if let Some(value) = skill.get(key).filter(|value| !value.is_null()) {
+                                out.insert(key.to_string(), value.clone());
+                            }
+                        }
+                        Value::Object(out)
+                    })
+                    .collect(),
+            );
+            user_msg["skills"] = skills;
         }
         self.push_message(session_id, user_msg);
         let delivered = serde_json::json!({"inboxID": user_id});
@@ -3067,23 +3108,28 @@ impl Engine {
             // defs (`merge_attached_mcp_tool_defs`). The blocking ensure +
             // snapshot/refresh runs off the async worker. `mcp_tools` also
             // drives permission assertions and execution dispatch below.
-            let mcp_tools = {
+            let (mcp_tools, mcp_content_tools) = {
                 let directory = self.directory.clone();
                 match tokio::task::spawn_blocking(move || {
                     crate::mcp_runtime::ensure_mcp_for_location(&directory);
                     crate::mcp_runtime::await_local_mcp_startup(&directory, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
-                    mcp_tool_routes_for_step(&directory)
+                    (mcp_tool_routes_for_step(&directory), mcp_content_tool_defs(&directory))
                 })
                 .await
                 {
                     Ok(tools) => tools,
                     Err(error) => {
                         tracing::warn!("local MCP tool refresh failed: {error}");
-                        Vec::new()
+                        (Vec::new(), Vec::new())
                     }
                 }
             };
-            let tool_defs = merge_attached_mcp_tool_defs(base_tool_defs.clone(), &mcp_tools);
+            let mut tool_defs = merge_attached_mcp_tool_defs(base_tool_defs.clone(), &mcp_tools);
+            for def in &mcp_content_tools {
+                if !tool_defs.iter().any(|existing| existing.name == def.name) {
+                    tool_defs.push(def.clone());
+                }
+            }
             let started = now_ms();
             let assistant_id = gen_id("msg");
             let mut stream = match provider.stream_chat(&model, &msgs, &tool_defs, session_id, trace_headers).await {
@@ -3561,6 +3607,42 @@ impl Engine {
                             Err(error) => tool_error_part(&call.id, &call.name, input, "tool.execution", &error, started, now_ms(), true),
                         }
                     }
+                } else if is_mcp_content_tool(&call.name) && mcp_content_tools.iter().any(|def| def.name == call.name) {
+                    match execute_mcp_content_tool(&self.directory, &call.name, &call.input).await {
+                        Ok(text) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
+                            successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
+                            completed_tool_part(&call.id, &call.name, input, &text, started, now_ms())
+                        }
+                        Ok(_) => {
+                            cancelled_during_tools = true;
+                            tool_error_part(
+                                &call.id,
+                                &call.name,
+                                input,
+                                "aborted",
+                                "Tool execution interrupted",
+                                started,
+                                now_ms(),
+                                false,
+                            )
+                        }
+                        Err(message) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
+                            tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true)
+                        }
+                        Err(_) => {
+                            cancelled_during_tools = true;
+                            tool_error_part(
+                                &call.id,
+                                &call.name,
+                                input,
+                                "aborted",
+                                "Tool execution interrupted",
+                                started,
+                                now_ms(),
+                                false,
+                            )
+                        }
+                    }
                 } else if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&self.directory) {
                     // Machine tools (round46 P3): peer/fs driver RPCs
                     // are async, so await the executor here in the
@@ -3887,6 +3969,150 @@ fn mcp_tool_routes_for_step(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
     let local = configured_mcp_tool_defs(directory);
     let attached = attached_mcp_tool_defs(directory);
     combine_mcp_tool_routes(local, attached)
+}
+
+const MCP_READ_RESOURCE_TOOL: &str = "read_mcp_resource";
+const MCP_LIST_RESOURCES_TOOL: &str = "list_mcp_resources";
+const MCP_LIST_PROMPTS_TOOL: &str = "list_mcp_prompts";
+const MCP_GET_PROMPT_TOOL: &str = "get_mcp_prompt";
+
+fn is_mcp_content_tool(name: &str) -> bool {
+    matches!(
+        name,
+        MCP_READ_RESOURCE_TOOL | MCP_LIST_RESOURCES_TOOL | MCP_LIST_PROMPTS_TOOL | MCP_GET_PROMPT_TOOL
+    )
+}
+
+/// Built-in model tools exposing connected MCP resources/prompts. Only
+/// advertised when a connected server negotiates the corresponding
+/// capability, and filtered by `tool.use` policy like other tools.
+fn mcp_content_tool_defs(directory: &str) -> Vec<ToolDef> {
+    let capabilities = crate::mcp_runtime::local_mcp_capabilities(directory);
+    let has_resources = capabilities.iter().any(|(_, caps)| caps.resources);
+    let has_prompts = capabilities.iter().any(|(_, caps)| caps.prompts);
+    let mut defs = Vec::new();
+    if has_resources {
+        defs.push(ToolDef {
+            name: MCP_READ_RESOURCE_TOOL.to_string(),
+            description: "Read a resource (text or blob content) from a connected MCP server.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name; omit to resolve by URI."},
+                    "uri": {"type": "string"}
+                },
+                "required": ["uri"]
+            }),
+        });
+        defs.push(ToolDef {
+            name: MCP_LIST_RESOURCES_TOOL.to_string(),
+            description: "List resources and resource templates from connected MCP servers.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"server": {"type": "string"}}
+            }),
+        });
+    }
+    if has_prompts {
+        defs.push(ToolDef {
+            name: MCP_GET_PROMPT_TOOL.to_string(),
+            description: "Fetch a prompt template from a connected MCP server with optional string arguments.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string"},
+                    "name": {"type": "string"},
+                    "arguments": {"type": "object", "additionalProperties": {"type": "string"}}
+                },
+                "required": ["server", "name"]
+            }),
+        });
+        defs.push(ToolDef {
+            name: MCP_LIST_PROMPTS_TOOL.to_string(),
+            description: "List prompts from connected MCP servers.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"server": {"type": "string"}}
+            }),
+        });
+    }
+    defs.retain(|def| !mcp_tool_action_denied(directory, &def.name));
+    defs
+}
+
+fn mcp_content_tool_blocking(directory: &str, name: &str, args: &Value) -> Result<String, String> {
+    let server_arg = args
+        .get("server")
+        .or_else(|| args.get("serverName"))
+        .and_then(Value::as_str)
+        .filter(|server| !server.is_empty());
+    match name {
+        MCP_READ_RESOURCE_TOOL => {
+            let uri = args
+                .get("uri")
+                .and_then(Value::as_str)
+                .filter(|uri| !uri.trim().is_empty())
+                .ok_or_else(|| "read_mcp_resource requires a uri".to_string())?;
+            let server = if let Some(server) = server_arg {
+                server.to_string()
+            } else {
+                let catalog = crate::mcp_runtime::local_mcp_resource_catalog(directory);
+                catalog
+                    .pointer("/resources")
+                    .and_then(Value::as_array)
+                    .and_then(|resources| {
+                        resources.iter().find_map(|resource| {
+                            (resource.get("uri").and_then(Value::as_str) == Some(uri))
+                                .then(|| resource.get("server").and_then(Value::as_str).map(str::to_string))
+                                .flatten()
+                        })
+                    })
+                    .or_else(|| {
+                        let mut servers: Vec<String> = crate::mcp_runtime::local_mcp_capabilities(directory)
+                            .into_iter()
+                            .filter(|(_, caps)| caps.resources)
+                            .map(|(server, _)| server)
+                            .collect();
+                        if servers.len() == 1 { servers.pop() } else { None }
+                    })
+                    .ok_or_else(|| format!("No connected MCP server exposes resource {uri}"))?
+            };
+            let content = crate::mcp_runtime::read_resource_blocking(directory, &server, uri)?;
+            let text = crate::mcp_runtime::resource_content_text(&content);
+            if text.is_empty() { Ok(content.to_string()) } else { Ok(text) }
+        }
+        MCP_LIST_RESOURCES_TOOL => {
+            let catalog = crate::mcp_runtime::local_mcp_resource_catalog_for(directory, server_arg);
+            Ok(catalog.to_string())
+        }
+        MCP_LIST_PROMPTS_TOOL => {
+            let catalog = crate::mcp_runtime::local_mcp_prompt_catalog_for(directory, server_arg);
+            Ok(catalog.to_string())
+        }
+        MCP_GET_PROMPT_TOOL => {
+            let server = server_arg.ok_or_else(|| "get_mcp_prompt requires a server".to_string())?;
+            let prompt = args
+                .get("name")
+                .or_else(|| args.get("prompt"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| "get_mcp_prompt requires a name".to_string())?;
+            let arguments = args.get("arguments").cloned().unwrap_or(Value::Null);
+            let result = crate::mcp_runtime::get_prompt_blocking(directory, server, prompt, &arguments)?;
+            let text = crate::mcp_runtime::prompt_result_text(&result);
+            if text.is_empty() { Ok(result.to_string()) } else { Ok(text) }
+        }
+        _ => Err(format!("unknown MCP content tool {name}")),
+    }
+}
+
+async fn execute_mcp_content_tool(directory: &str, name: &str, args: &Value) -> Result<String, String> {
+    let directory = directory.to_string();
+    let name = name.to_string();
+    let args = args.clone();
+    tokio::task::spawn_blocking(move || mcp_content_tool_blocking(&directory, &name, &args))
+        .await
+        .map_err(|error| format!("MCP content tool task failed: {error}"))?
 }
 
 /// Merge MCP defs (local + attached) over the base catalog: any base def

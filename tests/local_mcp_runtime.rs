@@ -81,6 +81,144 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "unknown"}], "isError": True}})
 "#;
 
+const FAKE_MCP_CONTENT_PY: &str = r#"import base64, json, os, sys, time
+log_path = sys.argv[1] if len(sys.argv) > 1 else ""
+def log(event):
+    if not log_path:
+        return
+    with open(log_path, "a") as f:
+        f.write(json.dumps(event) + "\n")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+mode = os.environ.get("FAKE_MCP_CAPS", "all")
+tools = [
+    {"name": "echo", "description": "Echo", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}},
+    {"name": "app_tool", "description": "App tool", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}}},
+     "_meta": {"ui": {"resourceUri": "ui://app/view.html", "visibility": ["model", "app"]}}},
+    {"name": "hidden_app_tool", "description": "Not offered to apps", "inputSchema": {"type": "object"}},
+    {"name": "trigger_resource_change", "description": "Adds a resource", "inputSchema": {"type": "object"}},
+    {"name": "trigger_prompt_change", "description": "Adds a prompt", "inputSchema": {"type": "object"}}
+]
+resources = [
+    {"name": "Alpha", "uri": "test://alpha", "description": "First resource", "mimeType": "text/plain"},
+    {"name": "Blob", "uri": "test://blob", "description": "Binary resource", "mimeType": "application/octet-stream"},
+    {"name": "View", "uri": "ui://app/view.html", "description": "App view", "mimeType": "text/html"}
+]
+templates = [
+    {"name": "Item", "uriTemplate": "test://items/{id}", "description": "Item template", "mimeType": "text/plain"},
+    {"name": "Other", "uriTemplate": "test://other/{id}", "description": "Other template"}
+]
+prompts = [
+    {"name": "greet", "description": "Greeting prompt", "arguments": [{"name": "who", "required": True}]},
+    {"name": "second", "description": "Second prompt"},
+    {"name": "error", "description": "Failing prompt"}
+]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    log({"method": method, "id": mid, "params": params})
+    if method == "initialize":
+        if mode == "resources_only":
+            caps = {"resources": {"subscribe": True, "listChanged": True}}
+        elif mode == "resources_error":
+            caps = {"resources": {}, "tools": {}}
+        else:
+            caps = {
+                "tools": {"listChanged": True},
+                "resources": {"subscribe": True, "listChanged": True},
+                "prompts": {"listChanged": True},
+                "experimental": {"io.modelcontextprotocol/ui": {}}
+            }
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-11-25", "capabilities": caps, "serverInfo": {"name": "content-mcp", "version": "1"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}})
+    elif method == "resources/list":
+        if mode == "resources_error":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32001, "message": "resources exploded"}})
+            continue
+        cursor = params.get("cursor")
+        if cursor is None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"resources": resources[:1], "nextCursor": "r2"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"resources": resources[1:]}})
+    elif method == "resources/templates/list":
+        cursor = params.get("cursor")
+        if cursor is None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"resourceTemplates": templates[:1], "nextCursor": "t2"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"resourceTemplates": templates[1:]}})
+    elif method == "resources/read":
+        uri = params.get("uri")
+        if uri == "test://alpha":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"contents": [{"uri": uri, "mimeType": "text/plain", "text": "alpha content"}]}})
+        elif uri == "test://blob":
+            blob = base64.b64encode(b"blob-bytes").decode()
+            send({"jsonrpc": "2.0", "id": mid, "result": {"contents": [{"uri": uri, "mimeType": "application/octet-stream", "blob": blob}]}})
+        elif uri == "ui://app/view.html":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"contents": [{"uri": uri, "mimeType": "text/html", "text": "<html>app</html>"}]}})
+        elif uri == "test://error":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "read exploded"}})
+        elif uri == "test://large":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"contents": [{"uri": uri, "mimeType": "text/plain", "text": "x" * (1024 * 1024 + 1)}]}})
+        elif uri == "test://slow":
+            time.sleep(0.5)
+            send({"jsonrpc": "2.0", "id": mid, "result": {"contents": [{"uri": uri, "mimeType": "text/plain", "text": "late"}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "unknown resource"}})
+    elif method == "resources/subscribe":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "prompts/list":
+        cursor = params.get("cursor")
+        if cursor is None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"prompts": prompts[:1], "nextCursor": "p2"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"prompts": prompts[1:]}})
+    elif method == "prompts/get":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "greet":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"description": "Greeting", "messages": [
+                {"role": "user", "content": {"type": "text", "text": "Hello " + str(args.get("who", ""))}}
+            ]}})
+        elif name == "second":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"messages": [
+                {"role": "assistant", "content": {"type": "text", "text": "second prompt body"}}
+            ]}})
+        elif name == "fresh":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"messages": [
+                {"role": "user", "content": {"type": "text", "text": "fresh prompt body"}}
+            ]}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32003, "message": "prompt exploded"}})
+    elif method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "echo":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "echo:" + str(args.get("text", ""))}]}})
+        elif name == "app_tool":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "app-called:" + json.dumps(args, sort_keys=True)}], "structuredContent": {"ok": True}}})
+        elif name == "trigger_resource_change":
+            if not any(r.get("uri") == "test://fresh" for r in resources):
+                resources.append({"name": "Fresh", "uri": "test://fresh", "description": "Fresh resource", "mimeType": "text/plain"})
+            send({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "resources changed"}]}})
+        elif name == "trigger_prompt_change":
+            if not any(p.get("name") == "fresh" for p in prompts):
+                prompts.append({"name": "fresh", "description": "Fresh prompt"})
+            send({"jsonrpc": "2.0", "method": "notifications/prompts/list_changed"})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "prompts changed"}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "unknown"}], "isError": True}})
+"#;
+
 struct Server {
     child: Child,
     port: u16,
@@ -822,4 +960,424 @@ fn local_mcp_list_changed_refreshes_tools_between_steps() {
         bodies[2]
     );
     assert!(bodies[2].contains("fresh!"), "fresh tool result replayed: {}", bodies[2]);
+}
+
+fn mcp_row_statuses(port: u16) -> Vec<Value> {
+    let (status, body) = http_get(port, "/api/mcp");
+    assert_eq!(status, 200, "GET /api/mcp body: {body}");
+    serde_json::from_str::<Value>(&body).expect("mcp status JSON")["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn local_mcp_content_resources_prompts_skills_apps_and_prompt_loop() {
+    let suffix = unique_suffix();
+    let script_name = format!("content-mcp-{suffix}.py");
+    let events_name = format!("content-events-{suffix}.jsonl");
+    let responses = vec![
+        pm_tool_call_chunks(&[
+            ("call_read", "read_mcp_resource", r#"{"server":"devserver","uri":"test://blob"}"#),
+            (
+                "call_prompt",
+                "get_mcp_prompt",
+                r#"{"server":"devserver","name":"greet","arguments":{"who":"Ada"}}"#,
+            ),
+            ("call_res_change", "devserver_trigger_resource_change", "{}"),
+            ("call_prompt_change", "devserver_trigger_prompt_change", "{}"),
+        ]),
+        pm_stop_chunks("Done content"),
+    ];
+    let mock = start_mock_provider(responses);
+    let mut config = provider_config(&mock.base_url);
+    config["experimental"] = json!({"mcp_apps": true, "mcp_skills": true});
+    config["mcp"] = json!({
+        "servers": {
+            "devserver": {
+                "type": "local",
+                "command": ["python3", script_name, events_name],
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 5000}
+            }
+        }
+    });
+    let server = spawn_server(&config.to_string(), &[(&script_name, FAKE_MCP_CONTENT_PY)]);
+    let events_path = server.directory.join(&events_name);
+
+    // Resource catalog: paginated resources + templates from a connected server.
+    let (status, body) = http_get(server.port, "/api/mcp/resource");
+    assert_eq!(status, 200, "GET /api/mcp/resource body: {body}");
+    let catalog: Value = serde_json::from_str(&body).expect("catalog JSON");
+    let resources = catalog["data"]["resources"].as_array().expect("resources array");
+    let uris: Vec<&str> = resources.iter().filter_map(|r| r["uri"].as_str()).collect();
+    assert!(uris.contains(&"test://alpha"), "resources={resources:?}");
+    assert!(uris.contains(&"test://blob"), "resources={resources:?}");
+    assert!(uris.contains(&"ui://app/view.html"), "resources={resources:?}");
+    let alpha = resources.iter().find(|r| r["uri"] == "test://alpha").expect("alpha resource");
+    assert_eq!(alpha["server"], "devserver");
+    assert_eq!(alpha["name"], "Alpha");
+    assert_eq!(alpha["description"], "First resource");
+    assert_eq!(alpha["mimeType"], "text/plain");
+    let templates = catalog["data"]["templates"].as_array().expect("templates array");
+    let template_uris: Vec<&str> = templates.iter().filter_map(|t| t["uriTemplate"].as_str()).collect();
+    assert!(
+        template_uris.contains(&"test://items/{id}") && template_uris.contains(&"test://other/{id}"),
+        "templates={templates:?}"
+    );
+    assert_eq!(templates[0]["server"], "devserver");
+    assert_eq!(templates[0]["name"], "Item");
+
+    // Capabilities are negotiated and recorded.
+    let (status, body) = http_get(server.port, "/api/experimental/mcp/devserver/capabilities");
+    assert_eq!(status, 200, "capabilities body: {body}");
+    let caps: Value = serde_json::from_str(&body).expect("caps JSON");
+    assert_eq!(caps["data"]["tools"], true);
+    assert_eq!(caps["data"]["resources"], true);
+    assert_eq!(caps["data"]["resourcesSubscribe"], true);
+    assert_eq!(caps["data"]["prompts"], true);
+    assert_eq!(caps["data"]["apps"], true);
+
+    // MCP prompts are exposed as on-demand skills.
+    let (status, body) = http_get(server.port, "/api/skill");
+    assert_eq!(status, 200, "GET /api/skill body: {body}");
+    let skills: Value = serde_json::from_str(&body).expect("skills JSON");
+    let greet = skills["data"]
+        .as_array()
+        .expect("skills array")
+        .iter()
+        .find(|s| s["id"] == "mcp:devserver:greet")
+        .cloned()
+        .expect("mcp greet skill");
+    assert_eq!(greet["name"], "greet");
+    assert_eq!(greet["description"], "Greeting prompt");
+    assert_eq!(greet["content"], "");
+    assert!(greet["path"].as_str().unwrap_or("").contains("mcp://devserver/prompts/greet"));
+
+    let session_id = create_session(server.port);
+
+    // MCP App ui:// resource read is bounded and forwarded.
+    let app_resource_body = json!({"sessionID": session_id, "uri": "ui://app/view.html"}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/devserver/app/resource", &app_resource_body);
+    assert_eq!(status, 200, "app resource body: {body}");
+    let parsed: Value = serde_json::from_str(&body).expect("app resource JSON");
+    assert_eq!(parsed["data"]["server"], "devserver");
+    assert_eq!(parsed["data"]["uri"], "ui://app/view.html");
+    assert_eq!(parsed["data"]["contents"][0]["type"], "text");
+    assert_eq!(parsed["data"]["contents"][0]["mimeType"], "text/html");
+    assert_eq!(parsed["data"]["contents"][0]["text"], "<html>app</html>");
+
+    // MCP App tool call: metadata-app tool forwards with session meta.
+    let app_call_body = json!({"sessionID": session_id, "name": "app_tool", "arguments": {"x": 7}}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/devserver/app/call", &app_call_body);
+    assert_eq!(status, 200, "app call body: {body}");
+    let parsed: Value = serde_json::from_str(&body).expect("app call JSON");
+    assert_eq!(parsed["data"]["isError"], false);
+    assert_eq!(parsed["data"]["structuredContent"]["ok"], true);
+    assert!(
+        parsed["data"]["content"][0]["text"].as_str().unwrap_or("").contains("app-called:"),
+        "app call body: {body}"
+    );
+    let events = read_events(&events_path);
+    let app_call = events
+        .iter()
+        .find(|event| event["method"] == "tools/call" && event["params"]["name"] == "app_tool")
+        .expect("app tool call logged");
+    assert_eq!(app_call["params"]["_meta"]["ai.opencode/sessionID"], json!(session_id));
+
+    // Non-app tool is refused by the app allowlist.
+    let hidden_body = json!({"sessionID": session_id, "name": "hidden_app_tool"}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/devserver/app/call", &hidden_body);
+    assert_eq!(status, 403, "hidden app tool body: {body}");
+    assert!(body.contains("ForbiddenError"), "body={body}");
+
+    // Prompt loop surfaces content tools and executes resource/prompt reads.
+    post_prompt(server.port, &session_id, "read content");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let terminal = loop {
+        let current = messages(server.port, &session_id);
+        let parts = tool_parts(&current);
+        let has_read = parts
+            .iter()
+            .any(|p| p["name"] == "read_mcp_resource" && p["state"]["status"] == "completed");
+        let has_prompt = parts
+            .iter()
+            .any(|p| p["name"] == "get_mcp_prompt" && p["state"]["status"] == "completed");
+        if has_read && has_prompt && has_stop_assistant(&current) {
+            break current;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for MCP content tools: {current:#?}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let parts = tool_parts(&terminal);
+    let read_part = parts.iter().find(|p| p["name"] == "read_mcp_resource").expect("read part");
+    assert!(
+        read_part["state"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("data:application/octet-stream;base64,YmxvYi1ieXRlcw=="),
+        "blob projection: {read_part:?}"
+    );
+    let prompt_part = parts.iter().find(|p| p["name"] == "get_mcp_prompt").expect("prompt part");
+    assert_eq!(prompt_part["state"]["content"][0]["text"], "Hello Ada");
+    let bodies = mock.bodies();
+    assert!(!bodies.is_empty(), "provider request bodies captured");
+    let offered = body_tool_names(&bodies[0]);
+    for expected in ["read_mcp_resource", "list_mcp_resources", "get_mcp_prompt", "list_mcp_prompts"] {
+        assert!(
+            offered.iter().any(|name| name == expected),
+            "missing content tool {expected}: {offered:?}"
+        );
+    }
+    assert!(
+        offered.iter().any(|name| name == "devserver_app_tool"),
+        "server tool offered: {offered:?}"
+    );
+    assert!(
+        bodies
+            .last()
+            .is_some_and(|body| body.contains("Hello Ada") && body.contains("resources changed")),
+        "next step replays tool results"
+    );
+
+    // list_changed notifications refresh resource catalog and prompt skills.
+    wait_until(
+        || {
+            let (status, body) = http_get(server.port, "/api/mcp/resource");
+            if status != 200 {
+                return false;
+            }
+            let parsed: Value = match serde_json::from_str(&body) {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+            parsed["data"]["resources"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|r| r["uri"] == "test://fresh"))
+        },
+        "refreshed resource catalog",
+    );
+    wait_until(
+        || {
+            let (status, body) = http_get(server.port, "/api/skill");
+            if status != 200 {
+                return false;
+            }
+            let parsed: Value = match serde_json::from_str(&body) {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+            parsed["data"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|s| s["id"] == "mcp:devserver:fresh"))
+        },
+        "refreshed prompt skills",
+    );
+
+    // Session skill activation loads MCP prompt body.
+    let skill_session = create_session(server.port);
+    let activate = json!({"id": "mcp:devserver:greet", "arguments": {"who": "Cara"}, "resume": false}).to_string();
+    let (status, body) = http_post(server.port, &format!("/api/experimental/session/{skill_session}/skill"), &activate);
+    assert_eq!(status, 204, "skill activate body: {body}");
+    let history = messages(server.port, &skill_session);
+    let skill_msg = history["data"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|m| m["type"] == "skill")
+        .cloned()
+        .expect("skill message");
+    assert_eq!(skill_msg["skill"], "mcp:devserver:greet");
+    assert_eq!(skill_msg["text"], "Hello Cara");
+
+    // Prompt-level skill attachment injects prompt body into model context.
+    let attached_session = create_session(server.port);
+    let prompt_body = json!({"text": "use attached skill", "skills": [{"id": "mcp:devserver:second"}]}).to_string();
+    let (status, body) = http_post(server.port, &format!("/api/session/{attached_session}/prompt"), &prompt_body);
+    assert_eq!(status, 200, "prompt with skill body: {body}");
+    wait_until(
+        || mock.bodies().iter().any(|body| body.contains("second prompt body")),
+        "provider sees attached MCP skill text",
+    );
+    let history = messages(server.port, &attached_session);
+    let user_msg = history["data"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|m| m["type"] == "user")
+        .cloned()
+        .expect("user message");
+    assert_eq!(user_msg["skills"][0]["id"], "mcp:devserver:second");
+    assert_eq!(user_msg["skills"][0]["text"], "second prompt body");
+}
+
+#[test]
+fn local_mcp_content_feature_gating_errors_timeouts_and_apps_gate() {
+    let suffix = unique_suffix();
+    let script_name = format!("content-mcp-{suffix}.py");
+    let events_name = format!("content-events-{suffix}.jsonl");
+    let config = json!({
+        "experimental": {"mcp_apps": false, "mcp_skills": false},
+        "mcp": {"servers": {
+            "resonly": {
+                "type": "local",
+                "command": ["python3", script_name, events_name],
+                "environment": {"FAKE_MCP_CAPS": "resources_only"},
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 150}
+            },
+            "brokenres": {
+                "type": "local",
+                "command": ["python3", script_name, format!("broken-{events_name}")],
+                "environment": {"FAKE_MCP_CAPS": "resources_error"},
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 5000}
+            }
+        }}
+    });
+    let server = spawn_server(&config.to_string(), &[(&script_name, FAKE_MCP_CONTENT_PY)]);
+    let events_path = server.directory.join(&events_name);
+
+    // Resources-only server gates off tools and prompts.
+    let (status, body) = http_get(server.port, "/api/mcp/resource");
+    assert_eq!(status, 200, "resource catalog body: {body}");
+    assert!(body.contains("test://alpha"), "body={body}");
+    let (status, body) = http_get(server.port, "/api/skill");
+    assert_eq!(status, 200, "skill list body: {body}");
+    let skills: Value = serde_json::from_str(&body).expect("skills JSON");
+    assert!(
+        skills["data"]
+            .as_array()
+            .is_some_and(|items| !items.iter().any(|s| s["id"].as_str().unwrap_or("").starts_with("mcp:"))),
+        "mcp_skills false gates prompt skills: {body}"
+    );
+    let events = read_events(&events_path);
+    assert!(
+        !events.iter().any(|event| event["method"] == "tools/list"),
+        "resources-only server should not receive tools/list: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| event["method"] == "prompts/list"),
+        "resources-only server should not receive prompts/list: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event["method"] == "resources/templates/list"),
+        "resources server lists templates: {events:?}"
+    );
+
+    // Failing advertised catalog marks server failed with bounded error.
+    wait_until(
+        || {
+            mcp_row_statuses(server.port)
+                .into_iter()
+                .find(|row| row["name"] == "brokenres")
+                .is_some_and(|row| row["status"]["status"] == "failed")
+        },
+        "broken resources server failed status",
+    );
+    let broken = mcp_row_statuses(server.port)
+        .into_iter()
+        .find(|row| row["name"] == "brokenres")
+        .expect("broken row");
+    assert!(
+        broken["status"]["error"].as_str().unwrap_or("").contains("resources/list failed")
+            && broken["status"]["error"].as_str().unwrap_or("").contains("resources exploded"),
+        "broken={broken}"
+    );
+
+    // App routes honor experimental gate and session/server checks.
+    let session_id = {
+        let (status, body) = http_post(server.port, "/api/session", r#"{}"#);
+        assert_eq!(status, 200, "session body: {body}");
+        serde_json::from_str::<Value>(&body).expect("session JSON")["data"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string()
+    };
+    let app_resource = json!({"sessionID": session_id, "uri": "test://alpha"}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/resonly/app/resource", &app_resource);
+    assert_eq!(status, 403, "apps-disabled body: {body}");
+    assert!(body.contains("MCP Apps are not enabled"), "body={body}");
+
+    // Missing app route server/session mapping.
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/missing/app/resource", &app_resource);
+    assert_eq!(status, 403, "apps disabled wins before 404: {body}");
+}
+
+#[test]
+fn local_mcp_content_read_errors_and_timeout_surface_for_apps() {
+    let suffix = unique_suffix();
+    let script_name = format!("content-mcp-{suffix}.py");
+    let events_name = format!("content-events-{suffix}.jsonl");
+    let config = json!({
+        "experimental": {"mcp_apps": true, "mcp_skills": true},
+        "mcp": {"servers": {
+            "devserver": {
+                "type": "local",
+                "command": ["python3", script_name, events_name],
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 120}
+            }
+        }}
+    });
+    let server = spawn_server(&config.to_string(), &[(&script_name, FAKE_MCP_CONTENT_PY)]);
+    let session_id = {
+        let (status, body) = http_post(server.port, "/api/session", r#"{}"#);
+        assert_eq!(status, 200, "session body: {body}");
+        serde_json::from_str::<Value>(&body).expect("session JSON")["data"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string()
+    };
+    for (uri, expected) in [
+        ("test://error", "read exploded"),
+        ("test://large", "exceeds"),
+        ("test://slow", "timed out"),
+    ] {
+        let body = json!({"sessionID": session_id, "uri": uri}).to_string();
+        let (status, response) = http_post(server.port, "/api/experimental/mcp/devserver/app/resource", &body);
+        assert_eq!(status, 400, "app resource {uri} body: {response}");
+        assert!(
+            response.contains(expected),
+            "app resource {uri} should mention {expected}: {response}"
+        );
+    }
+    // Let the mock's still-sleeping slow resources/read response drain before
+    // issuing the next request (the fake stdio server handles requests in order).
+    std::thread::sleep(Duration::from_millis(600));
+    // Prompt JSON-RPC error maps to 502 SkillLoadError.
+    let activate = json!({"id": "mcp:devserver:error", "resume": false}).to_string();
+    let (status, body) = http_post(server.port, &format!("/api/experimental/session/{session_id}/skill"), &activate);
+    assert_eq!(status, 502, "error prompt skill body: {body}");
+    assert!(body.contains("SkillLoadError") && body.contains("prompt exploded"), "body={body}");
+}
+
+#[test]
+fn local_mcp_content_truncated_capabilities_gate_tools_only_server() {
+    let suffix = unique_suffix();
+    let script_name = format!("content-mcp-{suffix}.py");
+    let events_name = format!("content-events-{suffix}.jsonl");
+    let config = json!({
+        "mcp": {"servers": {
+            "toolsrv": {
+                "type": "local",
+                "command": ["python3", script_name, events_name],
+                "environment": {"FAKE_MCP_CAPS": "resources_only"}
+            }
+        }}
+    });
+    // Sanity: resources-only server still starts and lists resources without tools.
+    let server = spawn_server(&config.to_string(), &[(&script_name, FAKE_MCP_CONTENT_PY)]);
+    // Reading the resource catalog is the lazy location-activity trigger
+    // that starts configured servers.
+    let (status, body) = http_get(server.port, "/api/mcp/resource");
+    assert_eq!(status, 200, "resource catalog body: {body}");
+    wait_until(
+        || {
+            mcp_row_statuses(server.port)
+                .iter()
+                .any(|row| row["name"] == "toolsrv" && row["status"]["status"] == "connected")
+        },
+        "resources-only server connected",
+    );
+    let (status, body) = http_get(server.port, "/api/mcp/resource");
+    assert_eq!(status, 200, "resource catalog: {body}");
+    assert!(body.contains("ui://app/view.html"), "body={body}");
 }

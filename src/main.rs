@@ -552,36 +552,68 @@ async fn list_skills(
     if let Some(g) = loc_gate(&dir) {
         return g;
     }
-    located(&dir, config::discover_skills(&dir)).into_response()
+    let dir_for_skills = dir.clone();
+    let data = tokio::task::spawn_blocking(move || {
+        crate::mcp_runtime::ensure_mcp_for_location(&dir_for_skills);
+        crate::mcp_runtime::await_local_mcp_startup(&dir_for_skills, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+        crate::mcp_runtime::all_skills(&dir_for_skills)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!("skill discovery task failed: {error}");
+        Vec::new()
+    });
+    located(&dir, data).into_response()
 }
 
 async fn skill_file_route(State(s): State<AppState>, Path((skill_id, rel)): Path<(String, String)>) -> impl IntoResponse {
     let known = config::discover_skills(&s.directory)
         .iter()
         .any(|sk| sk.get("id").and_then(|v| v.as_str()) == Some(skill_id.as_str()));
-    if !known {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(crate::types::not_found("SkillNotFoundError", "skill", &skill_id)),
-        )
-            .into_response();
+    if known {
+        return match config::skill_file(&s.directory, &skill_id, &rel) {
+            Some((_path, bytes)) => axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/octet-stream")
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(crate::types::err_body(
+                    "FileNotFoundError",
+                    &format!("file not found: {rel}"),
+                    vec![("path", json!(format!("/api/experimental/skill/{skill_id}/file/{rel}")))],
+                )),
+            )
+                .into_response(),
+        };
     }
-    match config::skill_file(&s.directory, &skill_id, &rel) {
-        Some((_path, bytes)) => axum::response::Response::builder()
+    let dir = s.directory.clone();
+    let id = skill_id.clone();
+    let rel_name = rel.trim_start_matches('/').to_string();
+    let resolved = tokio::task::spawn_blocking(move || {
+        crate::mcp_runtime::ensure_mcp_for_location(&dir);
+        crate::mcp_runtime::await_local_mcp_startup(&dir, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+        if id.starts_with("mcp:") && (rel_name == "SKILL.md" || rel_name.is_empty()) {
+            crate::mcp_runtime::resolve_skill_blocking(&dir, &id, None).ok().flatten()
+        } else {
+            None
+        }
+    })
+    .await
+    .unwrap_or(None);
+    if let Some(skill) = resolved {
+        return axum::response::Response::builder()
             .status(StatusCode::OK)
-            .header("content-type", "application/octet-stream")
-            .body(axum::body::Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(crate::types::err_body(
-                "FileNotFoundError",
-                &format!("file not found: {rel}"),
-                vec![("path", json!(format!("/api/experimental/skill/{skill_id}/file/{rel}")))],
-            )),
-        )
-            .into_response(),
+            .header("content-type", "text/markdown; charset=utf-8")
+            .body(axum::body::Body::from(skill.text))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
+    (
+        StatusCode::NOT_FOUND,
+        Json(crate::types::not_found("SkillNotFoundError", "skill", &skill_id)),
+    )
+        .into_response()
 }
 
 // ---- sessions ----
@@ -1054,13 +1086,65 @@ async fn session_prompt(
         .map(|x| x.to_string())
         .unwrap_or_else(|| crate::types::gen_id("msg"));
     let mut payload = json!({"text": text.clone()});
+    let sess_dir = crate::session::lock_unpoisoned(&s.engine.sessions)
+        .get(&id)
+        .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+        .unwrap_or_else(|| s.directory.clone());
+    if let Some(skills) = body.get("skills").and_then(|v| v.as_array()) {
+        let dir_for_skills = sess_dir.clone();
+        let requested = skills.clone();
+        let resolved = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, (String, String)> {
+            let mut out = Vec::new();
+            for skill in requested {
+                let id = skill
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| ("skills[].id is required".to_string(), String::new()))?;
+                let args = skill.get("arguments").cloned();
+                let loaded = crate::mcp_runtime::resolve_skill_blocking(&dir_for_skills, id, args.as_ref())
+                    .map_err(|error| (error, id.to_string()))?;
+                let Some(loaded) = loaded else {
+                    return Err((format!("Skill not found: {id}"), id.to_string()));
+                };
+                let mut entry = json!({
+                    "id": loaded.id,
+                    "name": loaded.name,
+                    "text": loaded.text,
+                });
+                if let Some(mention) = skill.get("mention").filter(|mention| mention.is_object()) {
+                    entry["mention"] = mention.clone();
+                }
+                out.push(entry);
+            }
+            Ok(out)
+        })
+        .await;
+        match resolved {
+            Ok(Ok(entries)) => payload["skills"] = json!(entries),
+            Ok(Err((message, skill_id))) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(crate::types::err_body("SkillLoadError", &message, vec![("skill", json!(skill_id))])),
+                )
+                    .into_response();
+            }
+            Err(error) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(crate::types::err_body(
+                        "SkillLoadError",
+                        &format!("Skill load task failed: {error}"),
+                        vec![("skill", json!(""))],
+                    )),
+                )
+                    .into_response();
+            }
+        }
+    }
     if let Some(files) = body.get("files").and_then(|v| v.as_array()) {
         // With media_blob on for this session's location, a `media:` ref
         // to an unreferenced blob is rejected (upstream prompt steal guard).
-        let sess_dir = crate::session::lock_unpoisoned(&s.engine.sessions)
-            .get(&id)
-            .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
-            .unwrap_or_else(|| s.directory.clone());
         let media_blob_on = crate::config::experimental_media_blob(&sess_dir);
         if media_blob_on {
             for f in files {

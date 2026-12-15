@@ -300,6 +300,12 @@ struct MockState {
     init_delay_ms: u64,
     sse_calls: bool,
     sse_list: bool,
+    sse_content: bool,
+    capabilities: Value,
+    resources: Vec<Value>,
+    resource_templates: Vec<Value>,
+    prompts: Vec<Value>,
+    read_delay_ms: u64,
     tools: Vec<Value>,
     init_count: usize,
     list_count: usize,
@@ -320,6 +326,12 @@ impl MockState {
             init_delay_ms: 0,
             sse_calls: true,
             sse_list: false,
+            sse_content: false,
+            capabilities: json!({"tools": {"listChanged": true}}),
+            resources: Vec::new(),
+            resource_templates: Vec::new(),
+            prompts: Vec::new(),
+            read_delay_ms: 0,
             tools: vec![
                 json!({"name": "echo", "description": "Remote echo", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}),
                 json!({"name": "fail_tool", "description": "Always fails", "inputSchema": {"type": "object"}}),
@@ -524,6 +536,7 @@ fn handle_mock_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) {
             } else {
                 None
             };
+            let capabilities = state.capabilities.clone();
             drop(state);
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
@@ -532,7 +545,7 @@ fn handle_mock_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) {
                 &rpc_id,
                 json!({
                     "protocolVersion": "2025-11-25",
-                    "capabilities": {"tools": {"listChanged": true}},
+                    "capabilities": capabilities,
                     "serverInfo": {"name": "mock-remote", "version": "1"}
                 }),
             );
@@ -616,6 +629,10 @@ fn handle_mock_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) {
                         sse_frames.push(sse_data(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})));
                         rpc_result(&rpc_id, json!({"content": [{"type": "text", "text": "changed"}], "isError": false}))
                     }
+                    "app_tool" => rpc_result(
+                        &rpc_id,
+                        json!({"content": [{"type": "text", "text": format!("remote:{}", args.get("x").and_then(Value::as_u64).unwrap_or(0))}], "isError": false}),
+                    ),
                     _ => rpc_result(&rpc_id, json!({"content": [{"type": "text", "text": "unknown"}], "isError": true})),
                 };
                 (response, state.sse_calls || name == "trigger_change")
@@ -625,6 +642,139 @@ fn handle_mock_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) {
             if use_sse {
                 sse_frames.push(sse_data(&result));
                 write_sse_response(&mut stream, &[], &sse_frames);
+            } else {
+                write_http_response(&mut stream, 200, "OK", "application/json", &[], result.to_string().as_bytes());
+            }
+        }
+        "resources/list" => {
+            let (result, sse) = {
+                let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let cursor = params.get("cursor").and_then(Value::as_str);
+                let page = if cursor.is_none() && state.resources.len() > 1 {
+                    json!({"resources": state.resources.iter().take(1).cloned().collect::<Vec<_>>(), "nextCursor": "res-page-2"})
+                } else {
+                    let items: Vec<Value> = if cursor.is_none() {
+                        state.resources.clone()
+                    } else {
+                        state.resources.iter().skip(1).cloned().collect()
+                    };
+                    json!({"resources": items})
+                };
+                (rpc_result(&rpc_id, page), state.sse_content)
+            };
+            if sse {
+                write_sse_response(&mut stream, &[], &[sse_data(&result)]);
+            } else {
+                write_http_response(&mut stream, 200, "OK", "application/json", &[], result.to_string().as_bytes());
+            }
+        }
+        "resources/templates/list" => {
+            let (result, sse) = {
+                let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let cursor = params.get("cursor").and_then(Value::as_str);
+                let page = if cursor.is_none() && state.resource_templates.len() > 1 {
+                    json!({"resourceTemplates": state.resource_templates.iter().take(1).cloned().collect::<Vec<_>>(), "nextCursor": "tpl-page-2"})
+                } else {
+                    let items: Vec<Value> = if cursor.is_none() {
+                        state.resource_templates.clone()
+                    } else {
+                        state.resource_templates.iter().skip(1).cloned().collect()
+                    };
+                    json!({"resourceTemplates": items})
+                };
+                (rpc_result(&rpc_id, page), state.sse_content)
+            };
+            if sse {
+                write_sse_response(&mut stream, &[], &[sse_data(&result)]);
+            } else {
+                write_http_response(&mut stream, 200, "OK", "application/json", &[], result.to_string().as_bytes());
+            }
+        }
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("").to_string();
+            let delay = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read_delay_ms;
+            if uri == "test://slow" && delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            let result = match uri.as_str() {
+                "test://slow" => rpc_result(
+                    &rpc_id,
+                    json!({"contents": [{"uri": uri, "mimeType": "text/plain", "text": "late"}]}),
+                ),
+                "test://alpha" => rpc_result(
+                    &rpc_id,
+                    json!({"contents": [{"uri": uri, "mimeType": "text/plain", "text": "alpha content"}]}),
+                ),
+                "test://blob" => rpc_result(
+                    &rpc_id,
+                    json!({"contents": [{"uri": uri, "mimeType": "application/octet-stream", "blob": "YmxvYi1ieXRlcw=="}]}),
+                ),
+                "ui://app/view.html" => rpc_result(
+                    &rpc_id,
+                    json!({"contents": [{"uri": uri, "mimeType": "text/html", "text": "<html>remote app</html>"}]}),
+                ),
+                "test://error" => rpc_error(&rpc_id, -32002, "remote read exploded"),
+                "test://large" => {
+                    let large = "x".repeat(1024 * 1024 + 1);
+                    rpc_result(
+                        &rpc_id,
+                        json!({"contents": [{"uri": uri, "mimeType": "text/plain", "text": large}]}),
+                    )
+                }
+                _ => rpc_error(&rpc_id, -32002, "unknown remote resource"),
+            };
+            let sse = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sse_content;
+            if sse {
+                write_sse_response(&mut stream, &[], &[sse_data(&result)]);
+            } else {
+                write_http_response(&mut stream, 200, "OK", "application/json", &[], result.to_string().as_bytes());
+            }
+        }
+        "resources/subscribe" => {
+            let result = rpc_result(&rpc_id, json!({}));
+            write_http_response(&mut stream, 200, "OK", "application/json", &[], result.to_string().as_bytes());
+        }
+        "prompts/list" => {
+            let (result, sse) = {
+                let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let cursor = params.get("cursor").and_then(Value::as_str);
+                let page = if cursor.is_none() && state.prompts.len() > 1 {
+                    json!({"prompts": state.prompts.iter().take(1).cloned().collect::<Vec<_>>(), "nextCursor": "prompt-page-2"})
+                } else {
+                    let items: Vec<Value> = if cursor.is_none() {
+                        state.prompts.clone()
+                    } else {
+                        state.prompts.iter().skip(1).cloned().collect()
+                    };
+                    json!({"prompts": items})
+                };
+                (rpc_result(&rpc_id, page), state.sse_content)
+            };
+            if sse {
+                write_sse_response(&mut stream, &[], &[sse_data(&result)]);
+            } else {
+                write_http_response(&mut stream, 200, "OK", "application/json", &[], result.to_string().as_bytes());
+            }
+        }
+        "prompts/get" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let result = match name {
+                "greet" => rpc_result(
+                    &rpc_id,
+                    json!({"description": "Remote greeting", "messages": [
+                        {"role": "user", "content": {"type": "text", "text": format!("Remote hello {}", args.get("who").and_then(Value::as_str).unwrap_or(""))}}
+                    ]}),
+                ),
+                "second" => rpc_result(
+                    &rpc_id,
+                    json!({"messages": [{"role": "assistant", "content": {"type": "text", "text": "remote second prompt"}}]}),
+                ),
+                _ => rpc_error(&rpc_id, -32003, "remote prompt exploded"),
+            };
+            let sse = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sse_content;
+            if sse {
+                write_sse_response(&mut stream, &[], &[sse_data(&result)]);
             } else {
                 write_http_response(&mut stream, 200, "OK", "application/json", &[], result.to_string().as_bytes());
             }
@@ -1225,4 +1375,339 @@ fn remote_mcp_routes_lifecycle_and_error_statuses() {
     let auth_error = auth_row["status"]["error"].as_str().unwrap_or("");
     assert!(auth_error.contains("401"), "auth row={auth_row}");
     assert!(!auth_error.contains("top-secret-token"), "error leaked secret: {auth_error}");
+}
+
+fn remote_content_capabilities() -> Value {
+    json!({
+        "tools": {"listChanged": true},
+        "resources": {"subscribe": true, "listChanged": true},
+        "prompts": {"listChanged": true},
+        "experimental": {"io.modelcontextprotocol/ui": {}}
+    })
+}
+
+fn remote_content_resources() -> Vec<Value> {
+    vec![
+        json!({"name": "Alpha", "uri": "test://alpha", "description": "Remote first", "mimeType": "text/plain"}),
+        json!({"name": "Blob", "uri": "test://blob", "description": "Remote blob", "mimeType": "application/octet-stream"}),
+        json!({"name": "View", "uri": "ui://app/view.html", "description": "Remote app view", "mimeType": "text/html"}),
+        json!({"name": "Error", "uri": "test://error", "description": "Errors"}),
+        json!({"name": "Large", "uri": "test://large", "description": "Large"}),
+        json!({"name": "Slow", "uri": "test://slow", "description": "Slow"}),
+    ]
+}
+
+fn remote_content_prompts() -> Vec<Value> {
+    vec![
+        json!({"name": "greet", "description": "Remote greeting prompt", "arguments": [{"name": "who", "required": true}]}),
+        json!({"name": "second", "description": "Remote second prompt"}),
+        json!({"name": "error", "description": "Remote failing prompt"}),
+    ]
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn remote_mcp_content_catalog_read_prompt_skills_apps_and_tools() {
+    let mock = MockRemote::start(|state| {
+        state.sse_content = true;
+        state.capabilities = remote_content_capabilities();
+        state.resources = remote_content_resources();
+        state.resource_templates = vec![
+            json!({"name": "Item", "uriTemplate": "test://items/{id}", "description": "Remote item template", "mimeType": "text/plain"}),
+            json!({"name": "Other", "uriTemplate": "test://other/{id}"}),
+        ];
+        state.prompts = remote_content_prompts();
+        state.tools.push(json!({
+            "name": "app_tool",
+            "description": "Remote app tool",
+            "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}}},
+            "_meta": {"ui": {"resourceUri": "ui://app/view.html", "visibility": ["model", "app"]}}
+        }));
+        state
+            .tools
+            .push(json!({"name": "hidden_app_tool", "description": "Not app", "inputSchema": {"type": "object"}}));
+    });
+    let responses = vec![
+        pm_tool_call_chunks(&[
+            ("call_read", "read_mcp_resource", r#"{"server":"remote","uri":"test://blob"}"#),
+            (
+                "call_prompt",
+                "get_mcp_prompt",
+                r#"{"server":"remote","name":"greet","arguments":{"who":"Ada"}}"#,
+            ),
+        ]),
+        pm_stop_chunks("Done remote content"),
+    ];
+    let provider = start_mock_provider(responses);
+    let mut config = provider_config(&provider.base_url);
+    config["experimental"] = json!({"mcp_apps": true, "mcp_skills": true});
+    config["mcp"] = json!({
+        "servers": {
+            "remote": {
+                "type": "remote",
+                "url": mock.url,
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 5000}
+            }
+        }
+    });
+    let server = spawn_server(&config.to_string());
+
+    let (status, body) = http_get(server.port, "/api/mcp/resource");
+    assert_eq!(status, 200, "GET /api/mcp/resource body: {body}");
+    let catalog: Value = serde_json::from_str(&body).expect("catalog JSON");
+    let resources = catalog["data"]["resources"].as_array().expect("resources");
+    let uris: Vec<&str> = resources.iter().filter_map(|r| r["uri"].as_str()).collect();
+    assert!(
+        uris.contains(&"test://alpha") && uris.contains(&"test://blob") && uris.contains(&"ui://app/view.html"),
+        "{uris:?}"
+    );
+    let alpha = resources.iter().find(|r| r["uri"] == "test://alpha").expect("alpha");
+    assert_eq!(alpha["server"], "remote");
+    assert_eq!(alpha["description"], "Remote first");
+    let templates = catalog["data"]["templates"].as_array().expect("templates");
+    assert_eq!(templates.len(), 2, "{templates:?}");
+    assert_eq!(templates[0]["server"], "remote");
+
+    let (status, body) = http_get(server.port, "/api/experimental/mcp/remote/capabilities");
+    assert_eq!(status, 200, "caps body: {body}");
+    let caps: Value = serde_json::from_str(&body).expect("caps JSON");
+    assert_eq!(caps["data"]["resources"], true);
+    assert_eq!(caps["data"]["resourcesSubscribe"], true);
+    assert_eq!(caps["data"]["prompts"], true);
+    assert_eq!(caps["data"]["apps"], true);
+
+    let (status, body) = http_get(server.port, "/api/skill");
+    assert_eq!(status, 200, "skills body: {body}");
+    let skills: Value = serde_json::from_str(&body).expect("skills JSON");
+    let skill_ids: Vec<&str> = skills["data"]
+        .as_array()
+        .expect("skills")
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(
+        skill_ids.contains(&"mcp:remote:greet") && skill_ids.contains(&"mcp:remote:second"),
+        "{skill_ids:?}"
+    );
+
+    let session_id = create_session(server.port);
+    let app_resource = json!({"sessionID": session_id, "uri": "ui://app/view.html"}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/remote/app/resource", &app_resource);
+    assert_eq!(status, 200, "app resource body: {body}");
+    let parsed: Value = serde_json::from_str(&body).expect("app resource JSON");
+    assert_eq!(parsed["data"]["server"], "remote");
+    assert_eq!(parsed["data"]["contents"][0]["text"], "<html>remote app</html>");
+
+    let missing_server = json!({"sessionID": session_id, "uri": "ui://app/view.html"}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/missing/app/resource", &missing_server);
+    assert_eq!(status, 404, "missing server body: {body}");
+    assert!(body.contains("McpServerNotFoundError"), "body={body}");
+    let missing_session = json!({"sessionID": "ses_missing", "uri": "ui://app/view.html"}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/remote/app/resource", &missing_session);
+    assert_eq!(status, 404, "missing session body: {body}");
+    assert!(body.contains("SessionNotFoundError"), "body={body}");
+
+    let app_call = json!({"sessionID": session_id, "name": "app_tool", "arguments": {"x": 3}}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/remote/app/call", &app_call);
+    assert_eq!(status, 200, "app call body: {body}");
+    let parsed: Value = serde_json::from_str(&body).expect("app call JSON");
+    assert_eq!(parsed["data"]["isError"], false);
+    assert!(
+        parsed["data"]["content"][0]["text"].as_str().unwrap_or("").contains("remote:3"),
+        "app call body: {body}"
+    );
+    let hidden = json!({"sessionID": session_id, "name": "hidden_app_tool"}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/remote/app/call", &hidden);
+    assert_eq!(status, 403, "hidden app call body: {body}");
+    assert!(body.contains("does not offer tool hidden_app_tool"), "body={body}");
+
+    post_prompt(server.port, &session_id, "read remote content");
+    let terminal = wait_for_tool_state(
+        server.port,
+        &session_id,
+        |parts| {
+            parts
+                .iter()
+                .any(|p| p["name"] == "read_mcp_resource" && p["state"]["status"] == "completed")
+                && parts
+                    .iter()
+                    .any(|p| p["name"] == "get_mcp_prompt" && p["state"]["status"] == "completed")
+        },
+        "remote MCP content tools",
+    );
+    let parts = tool_parts(&terminal);
+    let read_part = parts.iter().find(|p| p["name"] == "read_mcp_resource").expect("read part");
+    assert_eq!(
+        read_part["state"]["content"][0]["text"],
+        "data:application/octet-stream;base64,YmxvYi1ieXRlcw=="
+    );
+    let prompt_part = parts.iter().find(|p| p["name"] == "get_mcp_prompt").expect("prompt part");
+    assert_eq!(prompt_part["state"]["content"][0]["text"], "Remote hello Ada");
+    let bodies = provider.bodies();
+    let offered = body_tool_names(&bodies[0]);
+    for expected in ["read_mcp_resource", "list_mcp_resources", "get_mcp_prompt", "list_mcp_prompts"] {
+        assert!(offered.iter().any(|name| name == expected), "missing {expected}: {offered:?}");
+    }
+    assert!(offered.iter().any(|name| name == "remote_app_tool"), "{offered:?}");
+
+    let requests = mock.requests();
+    let resource_lists = requests_with_method(&requests, "resources/list");
+    assert!(resource_lists.len() >= 2, "paginated resources/list: {}", resource_lists.len());
+    assert!(
+        resource_lists
+            .iter()
+            .any(|request| request.body["params"]["cursor"] == "res-page-2")
+    );
+    let template_lists = requests_with_method(&requests, "resources/templates/list");
+    assert!(
+        template_lists
+            .iter()
+            .any(|request| request.body["params"]["cursor"] == "tpl-page-2"),
+        "paginated templates/list"
+    );
+    let prompt_lists = requests_with_method(&requests, "prompts/list");
+    assert!(
+        prompt_lists
+            .iter()
+            .any(|request| request.body["params"]["cursor"] == "prompt-page-2"),
+        "paginated prompts/list"
+    );
+    let app_calls = requests_with_method(&requests, "tools/call");
+    let app_call = app_calls
+        .iter()
+        .find(|request| request.body["params"]["name"] == "app_tool")
+        .expect("app tool call recorded");
+    assert_eq!(app_call.body["params"]["_meta"]["ai.opencode/sessionID"], json!(session_id));
+    let prompt_gets = requests_with_method(&requests, "prompts/get");
+    assert!(
+        prompt_gets
+            .iter()
+            .any(|request| request.body["params"]["arguments"]["who"] == "Ada"),
+        "prompts/get arguments forwarded: {prompt_gets:?}"
+    );
+
+    let skill_session = create_session(server.port);
+    let activate = json!({"id": "mcp:remote:greet", "arguments": {"who": "Cara"}, "resume": false}).to_string();
+    let (status, body) = http_post(server.port, &format!("/api/experimental/session/{skill_session}/skill"), &activate);
+    assert_eq!(status, 204, "activate skill body: {body}");
+    let history = messages(server.port, &skill_session);
+    let skill_msg = history["data"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|m| m["type"] == "skill")
+        .cloned()
+        .expect("skill message");
+    assert_eq!(skill_msg["text"], "Remote hello Cara");
+
+    let attached_session = create_session(server.port);
+    let prompt_body = json!({"text": "attach remote skill", "skills": [{"id": "mcp:remote:second"}]}).to_string();
+    let (status, body) = http_post(server.port, &format!("/api/session/{attached_session}/prompt"), &prompt_body);
+    assert_eq!(status, 200, "prompt skill body: {body}");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if provider.bodies().iter().any(|body| body.contains("remote second prompt")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "provider did not receive remote skill text");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn remote_mcp_content_feature_gating_errors_and_timeouts() {
+    let gated = MockRemote::start(|state| {
+        state.capabilities = json!({"resources": {}});
+        state.resources = vec![json!({"name": "Only", "uri": "test://only", "description": "Only resource"})];
+        state.resource_templates = vec![json!({"name": "OnlyTpl", "uriTemplate": "test://only/{id}"})];
+        state.prompts = remote_content_prompts();
+        state.tools = vec![json!({"name": "echo", "inputSchema": {"type": "object"}})];
+    });
+    let config = json!({
+        "experimental": {"mcp_apps": false, "mcp_skills": false},
+        "mcp": {"servers": {
+            "gated": {
+                "type": "remote",
+                "url": gated.url,
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 5000}
+            }
+        }}
+    });
+    let server = spawn_server(&config.to_string());
+    let (status, body) = http_get(server.port, "/api/mcp/resource");
+    assert_eq!(status, 200, "resource catalog body: {body}");
+    assert!(body.contains("test://only"), "body={body}");
+    let (status, body) = http_get(server.port, "/api/skill");
+    assert_eq!(status, 200, "skill list body: {body}");
+    assert!(!body.contains("mcp:gated:"), "mcp_skills false gates skills: {body}");
+    let requests = gated.requests();
+    assert!(
+        requests_with_method(&requests, "tools/list").is_empty(),
+        "tools/list disabled by capabilities"
+    );
+    assert!(
+        requests_with_method(&requests, "prompts/list").is_empty(),
+        "prompts/list disabled by capabilities"
+    );
+    let session_id = {
+        let (status, body) = http_post(server.port, "/api/session", r#"{}"#);
+        assert_eq!(status, 200, "session body: {body}");
+        serde_json::from_str::<Value>(&body).expect("session JSON")["data"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string()
+    };
+    let app_resource = json!({"sessionID": session_id, "uri": "test://only"}).to_string();
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/gated/app/resource", &app_resource);
+    assert_eq!(status, 403, "apps disabled body: {body}");
+    assert!(body.contains("MCP Apps are not enabled"), "body={body}");
+    // `spawn_server` serializes tests through a guard stored on `Server`;
+    // release the first server before spawning the second in this test.
+    drop(server);
+
+    // Error/timeout server with apps enabled.
+    let failing = MockRemote::start(|state| {
+        state.sse_content = false;
+        state.capabilities = remote_content_capabilities();
+        state.resources = remote_content_resources();
+        state.resource_templates = vec![];
+        state.prompts = remote_content_prompts();
+        state.read_delay_ms = 500;
+    });
+    let config = json!({
+        "experimental": {"mcp_apps": true, "mcp_skills": true},
+        "mcp": {"servers": {
+            "failing": {
+                "type": "remote",
+                "url": failing.url,
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 120}
+            }
+        }}
+    });
+    let server = spawn_server(&config.to_string());
+    let session_id = {
+        let (status, body) = http_post(server.port, "/api/session", r#"{}"#);
+        assert_eq!(status, 200, "session body: {body}");
+        serde_json::from_str::<Value>(&body).expect("session JSON")["data"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string()
+    };
+    for (uri, expected) in [
+        ("test://error", "remote read exploded"),
+        ("test://large", "exceeds"),
+        ("test://slow", "timed out"),
+    ] {
+        let body = json!({"sessionID": session_id, "uri": uri}).to_string();
+        let (status, response) = http_post(server.port, "/api/experimental/mcp/failing/app/resource", &body);
+        assert_eq!(status, 400, "app resource {uri} body: {response}");
+        assert!(response.contains(expected), "app resource {uri}: {response}");
+    }
+    let activate = json!({"id": "mcp:failing:error", "resume": false}).to_string();
+    let (status, body) = http_post(server.port, &format!("/api/experimental/session/{session_id}/skill"), &activate);
+    assert_eq!(status, 502, "error prompt skill body: {body}");
+    assert!(
+        body.contains("SkillLoadError") && body.contains("remote prompt exploded"),
+        "body={body}"
+    );
 }
