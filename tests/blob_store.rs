@@ -515,13 +515,15 @@ fn blob_list_newest_first_cursor_filters_and_clamps_limit() {
     let expected_all: Vec<Value> = created.iter().rev().cloned().collect();
     assert_eq!(all_json["data"], json!(expected_all));
 
-    // limit clamps to at least 1 and sane upper bound; bad limit falls back to default.
-    let clamped = list_blobs(server.port, "limit=0").json();
-    assert_eq!(blob_info_ids(&clamped), vec![odd.clone()]);
-    let huge = list_blobs(server.port, "limit=999999").json();
-    assert_eq!(huge["data"].as_array().expect("huge data").len(), created.len());
-    let fallback = list_blobs(server.port, "limit=not-a-number").json();
-    assert_eq!(fallback["data"].as_array().expect("fallback data").len(), created.len());
+    // limit is strictly validated: non-positive, non-numeric, overflow, and
+    // above the page cap are 400s instead of being silently clamped/defaulted.
+    for bad in ["0", "not-a-number", "-1", "999999"] {
+        let resp = list_blobs(server.port, &format!("limit={bad}"));
+        assert_eq!(resp.status, 400, "limit={bad} body: {}", resp.text());
+        let body = resp.json();
+        assert_eq!(body["_tag"], json!("InvalidRequestError"), "limit={bad} body: {body}");
+        assert_eq!(body["message"], json!(format!("invalid limit: {:?}", bad)));
+    }
 
     // Newest-first keyset pagination with next and previous anchors.
     let page1 = list_blobs(server.port, "limit=2").json();

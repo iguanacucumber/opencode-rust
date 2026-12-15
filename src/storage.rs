@@ -2480,11 +2480,12 @@ impl Db {
     }
 
     /// Delete catalog row `id` and its refs (`blob_refs.blob_id = id`), in one
-    /// transaction. Returns `Some(hash)` iff the row existed and, after the
-    /// deletion, no reference to its bytes remains: no other catalog row with
-    /// the same `hash`, and no refs keyed by that `hash` or by a surviving
-    /// catalog id sharing it (such refs are kept, so `None` signals the
-    /// caller must retain the underlying `blobs` row). Missing id -> `None`.
+    /// transaction. When no reference to its bytes remains after the deletion
+    /// (no other catalog row with the same `hash`, and no refs keyed by that
+    /// `hash` or by a surviving catalog id sharing it), the shared `blobs`
+    /// row is dropped in the same transaction. Returns `Some(hash)` iff the
+    /// row existed and its bytes were unreferenced/dropped; `None` for a
+    /// missing id or when bytes are retained. Missing id -> `None`.
     pub fn delete_catalog(&self, id: &str) -> anyhow::Result<Option<String>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -2503,12 +2504,18 @@ impl Db {
             [&hash],
             |r| r.get(0),
         )?;
+        let unreferenced = remaining_catalog == 0 && remaining_refs == 0;
+        if unreferenced {
+            // Drop the shared bytes row in the same transaction that removed
+            // the catalog row/refs. Doing this outside the transaction races a
+            // concurrent upload of the same content hash: the upload could
+            // commit between the two statements and its bytes would then be
+            // deleted. The return value still reports that the hash is gone
+            // (or was the last reference) for callers/tests that inspect it.
+            tx.execute("DELETE FROM blobs WHERE hash = ?1", [&hash])?;
+        }
         tx.commit()?;
-        Ok(if remaining_catalog == 0 && remaining_refs == 0 {
-            Some(hash)
-        } else {
-            None
-        })
+        Ok(unreferenced.then_some(hash))
     }
 
     /// Record that message `message_id` in session `session_id` references
@@ -4860,9 +4867,17 @@ mod tests {
         assert!(db.refs_for_blob("blob_11111111111111111111111111").unwrap().is_empty());
         assert!(db.get_catalog("blob_22222222222222222222222222").unwrap().is_some());
 
-        // Deleting the last row naming the hash returns it (no catalog rows
-        // and no refs remain), so the caller may drop the `blobs` row.
+        db.put_blob(&hash, b"shared-bytes", "video/mp4").unwrap();
+        db.delete_catalog("blob_11111111111111111111111111").unwrap();
+        assert!(
+            db.get_blob(&hash).unwrap().is_some(),
+            "shared bytes remain while catalog row survives"
+        );
+
+        // Deleting the last row naming the hash atomically drops the shared
+        // `blobs` row inside the same transaction.
         assert_eq!(db.delete_catalog("blob_22222222222222222222222222").unwrap(), Some(hash.clone()));
+        assert!(db.get_blob(&hash).unwrap().is_none(), "bytes dropped with last catalog row");
         assert_eq!(db.delete_catalog("blob_22222222222222222222222222").unwrap(), None);
         assert!(db.list_catalog().unwrap().is_empty());
 
