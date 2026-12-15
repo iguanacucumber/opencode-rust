@@ -568,7 +568,7 @@ What these numbers do **not** mean:
   366 active / 0 fail — bot-confirmed block: 366/366 at `cb49fc9`.
 - A/B/C sums re-verified 2026-12-15 against the rebuilt binary (base
   `6d8c057` + r46/r48 changes): A 64/64 across 23 files, B 42/42, C 36/36, all
-  runners exit 0; Rust test suites 1793 passed, 0 failed. See
+  runners exit 0; Rust test suites 1794 passed, 0 failed. See
   `docs/r46-strict-parity-slice.md` for the machine-routes enablement,
   machine file range/symlink/auth Rust fixes, createRoutes Rust forwarder
   (integration-policy/codemode-api/remote-access/provider), plus r48's

@@ -58,7 +58,7 @@ transform seam for provider removal, Rust PATCH 404), and moves the
 worktree plugin engine into the Rust plugin host (`ctx.worktree`,
 `ctx.storage`, plugin strategy create/remove/list, delegate setup creates)
 with the Bun-side shim worktree proxy removed; Rust test suites
-**1793 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
+**1794 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
 NOT-RUN / 7 pending entries are unchanged; see
 `docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
 `docs/r48-artifact-transform.md`, `docs/r48-provider-pending.md`,
@@ -173,7 +173,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `space.test.ts` | B | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_experimental.rs` (ignored-only) | FAIL · ignored-only port |
 | `sse-failure.test.ts` | C (+SSE) | Not run | `official_events.rs` (ignored-only) | Not run · ignored-only port |
 | `usage.test.ts` | C | 3 pass / 0 fail — PASS (B-run r48 Rust seam) | `official_providers.rs` (shape) + `official_events.rs` (`usage_override_seams_*`) | PASS |
-| `vcs.test.ts` | C | 6 pass / 0 fail — PASS (C-run r19) | `official_pty.rs` (active) | PASS · 6 cases (hg test adds 1) |
+| `vcs.test.ts` | C | 6 pass / 1 skip / 0 fail — PASS (C-run r48 Rust seam) | `official_pty.rs` (active + `vcs_override_seam_*`) | PASS · 6 cases (hg test adds 1) |
 | `video-generate.test.ts` | C | 2 pass / 0 fail — PASS (C-run r19) | `official_events.rs` (active + ignored) | PASS |
 | `voice.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_events.rs` (active + ignored) | PASS |
 | `workerd-machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |

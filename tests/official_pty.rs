@@ -104,6 +104,37 @@ fn start_server() -> Server {
     server
 }
 
+fn start_server_with_test_seams() -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for official-pty server");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-pty-{suffix}.db"));
+
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("OPENCODE_RUST_TEST_SEAMS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        keep_db: false,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
 fn start_server_with_db(directory: PathBuf, db_path: PathBuf) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     std::fs::create_dir_all(&directory).expect("create temp directory for official-pty server");
@@ -458,6 +489,53 @@ fn vcs_init_then_status_and_branch_shapes() {
     let (status, body) = http_get(server.port, "/api/vcs/branch");
     assert_eq!(status, 200, "GET /api/vcs/branch after init body: {body}");
     assert_contains(&body, "\"data\":[]", "vcs_branches after init");
+}
+
+/// Round 48: Rust-owned SdkPlugins VCS provider outcomes through the
+/// env-gated `vcs_override` seam (`vcs.test.ts` fake legs): registered
+/// provider without init -> Rust 501 (consume-once, then native 400),
+/// base() success -> bare `{data}`, base() failure -> 503, malformed
+/// seam -> 400.
+#[test]
+fn vcs_override_seam_init_501_and_base_shapes() {
+    let server = start_server_with_test_seams();
+
+    let (status, body) = http_post(
+        server.port,
+        "/__rust_shim/vcs_override",
+        r#"{"mode":"init","providerID":"hg","registered":true,"hasInit":false}"#,
+    );
+    assert_eq!(status, 204, "vcs init seam body: {body}");
+    let (status, body) = http_post(server.port, "/api/vcs/init?provider=hg", "{}");
+    assert_eq!(status, 501, "vcs init unsupported body: {body}");
+    assert_contains(&body, "\"VcsInitNotSupportedError\"", "init 501 tag");
+    assert_contains(&body, "\"providerID\":\"hg\"", "init 501 providerID");
+
+    // Consumed once: native validation answers now.
+    let (status, body) = http_post(server.port, "/api/vcs/init?provider=hg", "{}");
+    assert_eq!(status, 400, "vcs init native body: {body}");
+    assert_contains(&body, "InvalidRequestError", "init native tag");
+
+    let (status, body) = http_post(
+        server.port,
+        "/__rust_shim/vcs_override",
+        r#"{"mode":"base","ok":true,"data":{"commit":"deadbeef"}}"#,
+    );
+    assert_eq!(status, 204, "vcs base seam body: {body}");
+    let (status, body) = http_get(server.port, "/api/vcs/base");
+    assert_eq!(status, 200, "vcs base body: {body}");
+    assert_contains(&body, "\"data\":{\"commit\":\"deadbeef\"}", "base bare data");
+    assert!(!body.contains("\"location\""), "base bare (no location): {body}");
+
+    let (status, body) = http_post(server.port, "/__rust_shim/vcs_override", r#"{"mode":"base","ok":false}"#);
+    assert_eq!(status, 204, "vcs base failure seam body: {body}");
+    let (status, body) = http_get(server.port, "/api/vcs/base");
+    assert_eq!(status, 503, "vcs base failure body: {body}");
+    assert_contains(&body, "ServiceUnavailableError", "base failure tag");
+    assert_contains(&body, "\"service\":\"vcs\"", "base failure service");
+
+    let (status, body) = http_post(server.port, "/__rust_shim/vcs_override", r#"{"mode":"base"}"#);
+    assert_eq!(status, 400, "vcs malformed seam body: {body}");
 }
 
 // --- /api/worktree (worktree.test.ts) ---

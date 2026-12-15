@@ -675,6 +675,20 @@ pub(crate) fn take_job_override() -> Option<JobOverride> {
     JOB_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// Per-request VCS provider outcome reported by the shim for injected
+/// SdkPlugins providers (`vcs.test.ts` fake legs): consumed once by the
+/// next matching `vcs_init`/`vcs_base` request. Raw seam JSON is stored
+/// verbatim; handlers interpret `mode` ("init" | "base").
+static VCS_OVERRIDE: Mutex<Option<Value>> = Mutex::new(None);
+
+pub(crate) fn set_vcs_override(value: Option<Value>) {
+    *VCS_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+pub(crate) fn take_vcs_override() -> Option<Value> {
+    VCS_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 pub(crate) fn set_usage_override(value: Option<Value>) {
     *USAGE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }

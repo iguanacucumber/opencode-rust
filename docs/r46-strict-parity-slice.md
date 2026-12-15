@@ -131,7 +131,7 @@ graph (unchanged from the prior baseline).
   `tests/official_events.rs` (4 TS-internal EventFeed/SSE injection forms +
   live-xAI entitlement), 2 in `tests/official_experimental.rs`
   (Iroh-fixture placeholder, workerd WebSocketPair).
-- **Still shim/intercept-assisted C/B legs:** vcs,
+- **Still shim/intercept-assisted C/B legs:**
   client-mcp, rpc-handler-errors, session-instances,
   flag-channel, and the third remote-access leg.
   `session-admit-location` routes now reach Rust through the r48
@@ -147,6 +147,8 @@ graph (unchanged from the prior baseline).
   (`docs/r48-voice-job-seam.md`); session-diff fake-execution turns are
   Rust-owned via per-prompt seam and session-shell is Rust-served behind
   shim spawn-env translation only (`docs/r48-session-diff-seam.md`);
+  vcs SdkPlugins provider outcomes are Rust-owned via per-request seam
+  (`docs/r48-vcs-seam.md`);
   `worktree` is Rust-served through the r48 plugin-host worktree
   engine (`ctx.worktree`/`ctx.storage`, delegate setup create, strategy
   list/remove, Rust inventory merge) with the Bun-side shim engine
