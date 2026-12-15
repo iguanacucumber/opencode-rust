@@ -219,7 +219,10 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
         }
     }
     body.insert("model".to_owned(), Value::String(model.model_id.clone()));
-    body.insert("messages".to_owned(), serde_json::to_value(messages)?);
+    body.insert(
+        "messages".to_owned(),
+        serde_json::to_value(crate::providers::openai_compatible_messages(messages))?,
+    );
     body.insert("stream".to_owned(), Value::Bool(true));
     body.insert("stream_options".to_owned(), json!({ "include_usage": true }));
     if tools.is_empty() {
@@ -250,19 +253,7 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
 /// text-only), `null` / missing as empty, and any other value as
 /// compact JSON.
 fn go_content_text(content: Option<&Value>) -> String {
-    match content {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| match part {
-                Value::String(text) => Some(text.as_str()),
-                other => other.get("text").and_then(Value::as_str),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(other) => other.to_string(),
-    }
+    crate::providers::message_content_text(content)
 }
 
 /// Value of `key` in `model.settings`, matched case-insensitively.
@@ -433,13 +424,17 @@ pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
                 .as_deref()
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("opencode-go anthropic: tool message missing tool_call_id"))?;
+            let mut block = json!({
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": go_content_text(message.content.as_ref()),
+            });
+            if crate::providers::content_is_tool_error(message.content.as_ref()) {
+                block["is_error"] = json!(true);
+            }
             translated.push(json!({
                 "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": tool_use_id,
-                    "content": go_content_text(message.content.as_ref()),
-                }],
+                "content": [block],
             }));
             continue;
         }

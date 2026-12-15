@@ -173,7 +173,8 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     body.insert("model".into(), Value::String(model.model_id.clone()));
     body.insert(
         "messages".into(),
-        serde_json::to_value(messages).context("serialize chat messages for openrouter request")?,
+        serde_json::to_value(crate::providers::openai_compatible_messages(messages))
+            .context("serialize chat messages for openrouter request")?,
     );
     body.insert("stream".into(), Value::Bool(true));
     body.insert("stream_options".into(), Value::Object(stream_options));
@@ -395,19 +396,7 @@ pub fn responses_supported(model: &ModelInfo) -> bool {
 /// parts such as images are dropped — this helper is text-only), `null` /
 /// missing as empty, and any other value as compact JSON.
 fn chat_content_text(content: Option<&Value>) -> String {
-    match content {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| match part {
-                Value::String(text) => Some(text.as_str()),
-                other => other.get("text").and_then(Value::as_str),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(other) => other.to_string(),
-    }
+    crate::providers::message_content_text(content)
 }
 
 /// One Responses message input item: `{type: "message", role, content:

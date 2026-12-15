@@ -25,6 +25,10 @@ bytes = "1"
 portable-pty = "0.9"
 hmac = "0.12"
 sha2 = "0.10"
+# Vertex AI service-account JWT assertions: RS256 signing via ring (already in
+# the rustls dependency tree) and base64url for JWT segments/form bodies.
+base64 = "0.22"
+ring = "0.17"
 # Machine-link Noise XX + Ed25519 home identity (src/machine_noise.rs;
 # MSRV/size measured in a scratch crate under /tmp, 2026-12-13). Exact pins keep
 # the measured MSRV/size stack: snow 0.10.0 (rust 1.85) on the
