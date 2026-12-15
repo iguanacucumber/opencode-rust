@@ -1018,6 +1018,49 @@ pub(crate) async fn shim_session_diff_execution(
     }
 }
 
+/// Test-only seam for injected SdkPlugins VCS providers (`vcs.test.ts`):
+/// per request the shim reports the selected provider's init support or
+/// base() outcome; Rust owns the 501/503/{data} wire shapes. Consumed
+/// once by the matching handler (`take_vcs_override`).
+pub(crate) async fn shim_vcs_override(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |message: &str| {
+        err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(message),
+        )
+        .into_response()
+    };
+    match parsed.get("mode").and_then(Value::as_str) {
+        Some("init") => {
+            if parsed.get("providerID").and_then(Value::as_str).is_none_or(|v| v.is_empty())
+                || parsed.get("registered").and_then(Value::as_bool).is_none()
+                || parsed.get("hasInit").and_then(Value::as_bool).is_none()
+            {
+                return invalid("init override requires providerID, registered, hasInit");
+            }
+            crate::routes_misc::set_vcs_override(Some(parsed));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("base") => {
+            if parsed.get("ok").and_then(Value::as_bool).is_none() {
+                return invalid("base override requires ok boolean");
+            }
+            crate::routes_misc::set_vcs_override(Some(parsed));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("none") | None => {
+            crate::routes_misc::set_vcs_override(None);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown vcs override mode: {other}")),
+        )
+        .into_response(),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1028,6 +1071,7 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/voice_override", post(shim_voice_override))
         .route("/__rust_shim/job_override", post(shim_job_override))
         .route("/__rust_shim/session_diff_execution", post(shim_session_diff_execution))
+        .route("/__rust_shim/vcs_override", post(shim_vcs_override))
 }
 
 pub(crate) async fn artifact_list(

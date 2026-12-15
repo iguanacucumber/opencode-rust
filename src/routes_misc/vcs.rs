@@ -657,6 +657,18 @@ pub(crate) async fn vcs_base(
     }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
+    // Injected SdkPlugins provider seam (`vcs.test.ts`): per-request
+    // base() outcome reported by the shim; Rust owns bare-{data} success
+    // and the 503 failure shape.
+    if let Some(over) = crate::routes_misc::take_vcs_override() {
+        if over.get("mode").and_then(Value::as_str) == Some("base") {
+            if over.get("ok").and_then(Value::as_bool) == Some(true) {
+                let data = over.get("data").cloned().unwrap_or(Value::Null);
+                return Json(json!({"data": data})).into_response();
+            }
+            return vcs_unavailable("VCS provider could not resolve a review base");
+        }
+    }
     let Some(root) = git_toplevel(&dir) else {
         return Json(located(&dir, Value::Null)).into_response();
     };

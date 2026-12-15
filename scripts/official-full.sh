@@ -18,6 +18,7 @@
 # r48 moved the video fake-provider leg behind a Rust video_override seam (probe bytes at boot);
 # r48 moved voice (boot probe) and job (per-request snapshot) behind Rust seams;
 # r48 moved session-diff fake-execution turns behind a Rust per-prompt seam; session-shell reclassified (env translation only);
+# r48 moved vcs SdkPlugins provider outcomes behind a Rust per-request seam;
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -137,7 +138,7 @@ ROWS=(
 	"space.test.ts|B|upstream-b|ServerFetch HTTP plus SSE /api/event framed data chunks across restarts (official B)"
 	"sse-failure.test.ts|C|NOT-RUN|Own HttpApi app + mock HttpClient + schemaErrorLayer; not real server routes (r10 No)"
 	"usage.test.ts|C|upstream-b|r48 Rust UsageLimits seam: injected get() outcome reported to Rust; Rust envelope/null/503 mapping (3/3)"
-	"vcs.test.ts|C|upstream-c|HTTP-shaped git/hg tests via serveRoutes/startServer/ServerFetch; fake VCS provider registration leg remains (r10 Partial)"
+	"vcs.test.ts|C|upstream-c|r48 Rust vcs_override seam: per-request provider init/base outcomes reported by shim; Rust 501/503/bare-data shapes (6 pass/1 skip)"
 	"video-generate.test.ts|C|upstream-c|r48 Rust video_override seam: shim probes fake provider bytes once; Rust job/blob lifecycle, restart reads, Range/ETag (2/2)"
 	"voice.test.ts|C|upstream-c|r48 Rust voice_override seam: boot-probed fake Voice outcomes; Rust bare-data shapes + error mapping (1/1)"
 	"workerd-machine-link.test.ts|C|NOT-RUN|ServerWorkerd + WorkerdMachineLink over WebSocketPair; makeWorker Link.connect (r10 No)"

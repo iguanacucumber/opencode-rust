@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1206 @@
+@@ -18,14 +31,1204 @@
    readonly overrides?: LayerNode.Replacements
  }
  
@@ -528,56 +528,56 @@
 +
 +const vcsScope = (directory: string) => ({ directory, worktree: directory, canonical: directory })
 +
-+export const runSdkPluginsVcsInit = (
++export const reportSdkPluginsVcsInit = async (
 +  vcs: SdkPluginsVcs | undefined,
 +  url: string | URL,
-+): Response | undefined => {
-+  if (!vcs) return undefined
++  base: string,
++  authorization?: string,
++): Promise<void> => {
++  if (!vcs) return
 +  const parsed = new URL(typeof url === "string" ? url : url.toString())
 +  const providerID = parsed.searchParams.get("provider") ?? "git"
 +  const provider = vcs.providers.get(providerID)
-+  if (!provider) return undefined
-+  if (typeof provider.init !== "function") {
-+    return jsonResponse(
-+      {
-+        _tag: "VcsInitNotSupportedError",
-+        providerID,
-+        message: "VCS provider does not support initialization",
-+      },
-+      501,
-+    )
-+  }
-+  return undefined
++  await postRustSeam(
++    base,
++    "/__rust_shim/vcs_override",
++    {
++      mode: "init",
++      providerID,
++      registered: provider !== undefined,
++      hasInit: typeof provider?.init === "function",
++    },
++    authorization,
++  )
 +}
 +
-+export const runSdkPluginsVcsBase = async (
++export const reportSdkPluginsVcsBase = async (
 +  vcs: SdkPluginsVcs | undefined,
 +  url: string | URL,
 +  locationDir: string,
-+): Promise<Response | undefined> => {
-+  if (!vcs) return undefined
++  base: string,
++  authorization?: string,
++): Promise<void> => {
++  if (!vcs) return
 +  const parsed = new URL(typeof url === "string" ? url : url.toString())
 +  const providerID =
 +    parsed.searchParams.get("provider") ??
 +    vcs.defaults.get(locationDir) ??
 +    (vcs.providers.size === 1 ? [...vcs.providers.keys()][0] : undefined)
-+  if (!providerID) return undefined
++  if (!providerID) return
 +  const provider = vcs.providers.get(providerID)
-+  if (!provider || typeof provider.base !== "function") return undefined
++  if (!provider || typeof provider.base !== "function") return
 +  const outcome = await Effect.runPromise(
 +    Effect.result(provider.base(vcsScope(locationDir)) as Effect.Effect<any, unknown>),
 +  )
-+  if (Result.isFailure(outcome)) {
-+    return jsonResponse(
-+      {
-+        _tag: "ServiceUnavailableError",
-+        service: "vcs",
-+        message: "VCS provider could not resolve a review base",
-+      },
-+      503,
-+    )
-+  }
-+  return jsonResponse({ data: outcome.success ?? null })
++  await postRustSeam(
++    base,
++    "/__rust_shim/vcs_override",
++    Result.isFailure(outcome)
++      ? { mode: "base", ok: false }
++      : { mode: "base", ok: true, data: outcome.success ?? null },
++    authorization,
++  )
 +}
 +
 +// ---- v12: job service outcome reporter (per-request seam) ----
@@ -1014,7 +1014,7 @@
 +          noExecutionPlane,
 +          appChannel: options.app?.channel,
 +          flagsProvided,
-+          testSeams: Boolean(usageReplacement || generateReplacement || voiceReplacement || jobReplacement || executionReplacement),
++          testSeams: Boolean(usageReplacement || generateReplacement || voiceReplacement || jobReplacement || executionReplacement || sdkPluginsReplacement(overrideList)),
 +        },
 +      ),
 +    )
@@ -1219,13 +1219,11 @@
 +
 +    if (sdkVcs) {
 +      if (method === "POST" && pathname === "/api/vcs/init") {
-+        const response = runSdkPluginsVcsInit(sdkVcs, url)
-+        if (response) return response
++        await reportSdkPluginsVcsInit(sdkVcs, url, base, seamAuthorization)
 +      }
 +      if (method === "GET" && pathname === "/api/vcs/base") {
 +        const locationDir = url.searchParams.get("location[directory]") ?? directory!
-+        const response = await runSdkPluginsVcsBase(sdkVcs, url, locationDir)
-+        if (response) return response
++        await reportSdkPluginsVcsBase(sdkVcs, url, locationDir, base, seamAuthorization)
 +      }
 +    }
 +
@@ -1725,7 +1723,7 @@
  function makeRoutes(
 --- a/packages/server/test/fixture/routes.ts
 +++ b/packages/server/test/fixture/routes.ts
-@@ -1,37 +1,221 @@
+@@ -1,37 +1,222 @@
 +import { Artifact } from "@opencode/core/artifact"
 +import { Flag } from "@opencode/core/flag"
  import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -1740,8 +1738,8 @@
 +import {
 +  extractWorkspaceShim,
 +  materializeContentIntoDirectory,
-+  runSdkPluginsVcsBase,
-+  runSdkPluginsVcsInit,
++  reportSdkPluginsVcsBase,
++  reportSdkPluginsVcsInit,
 +  rustForwardTo,
 +  rustTestURL,
 +  spawnDedicatedRust,
@@ -1945,14 +1943,15 @@
 +      if (response) return response
 +    }
 +    if (sdkPluginsVcs) {
++      const seamAuthorization = options.password
++        ? `Basic ${btoa(`opencode:${options.password}`)}`
++        : undefined
 +      if (request.method.toUpperCase() === "POST" && url.pathname === "/api/vcs/init") {
-+        const response = runSdkPluginsVcsInit(sdkPluginsVcs, url)
-+        if (response) return response
++        await reportSdkPluginsVcsInit(sdkPluginsVcs, url, base, seamAuthorization)
 +      }
 +      if (request.method.toUpperCase() === "GET" && url.pathname === "/api/vcs/base") {
 +        const locationDir = url.searchParams.get("location[directory]") ?? directory ?? process.cwd()
-+        const response = await runSdkPluginsVcsBase(sdkPluginsVcs, url, locationDir)
-+        if (response) return response
++        await reportSdkPluginsVcsBase(sdkPluginsVcs, url, locationDir, base, seamAuthorization)
 +      }
 +    }
 +    return rustForwardTo(base, request)

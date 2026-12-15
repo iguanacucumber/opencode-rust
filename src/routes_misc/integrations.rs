@@ -3420,6 +3420,28 @@ pub(crate) async fn vcs_init(
         return resp;
     }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    // Injected SdkPlugins provider seam (`vcs.test.ts`): a registered
+    // provider without init answers Rust-owned 501; unregistered falls
+    // through to native validation below.
+    if let Some(over) = crate::routes_misc::take_vcs_override() {
+        if over.get("mode").and_then(Value::as_str) == Some("init") {
+            let requested = crate::query_one(&pairs, "provider").unwrap_or_else(|| "git".to_string());
+            let seam_provider = over.get("providerID").and_then(Value::as_str).unwrap_or("");
+            let registered = over.get("registered").and_then(Value::as_bool) == Some(true);
+            let has_init = over.get("hasInit").and_then(Value::as_bool) == Some(true);
+            if registered && !has_init && seam_provider == requested {
+                return err_status(
+                    StatusCode::NOT_IMPLEMENTED,
+                    crate::types::err_body(
+                        "VcsInitNotSupportedError",
+                        "VCS provider does not support initialization",
+                        vec![("providerID", json!(requested))],
+                    ),
+                )
+                .into_response();
+            }
+        }
+    }
     if let Some(p) = crate::query_one(&pairs, "provider") {
         if p != "git" {
             return err_status(
