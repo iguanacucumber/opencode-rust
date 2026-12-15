@@ -1,7 +1,9 @@
 //! Experimental space sync store (MVS), per
-//! `docs/r5-space-notes.md` section 3. State is in-memory unless
-//! `OPENCODE_RUST_DB` is set (the server's DB path), in which case a
-//! JSON sidecar (`<db>.space.json`) persists epoch/heads/tombstones
+//! `docs/r5-space-notes.md` section 3. State is in-memory unless a
+//! DB path is resolved (either `OPENCODE_RUST_DB` for
+//! [`SpaceStore::new`], or the explicit resolved path the server
+//! passes to [`SpaceStore::with_db_path`]), in which case a JSON
+//! sidecar (`<db>.space.json`) persists epoch/heads/tombstones
 //! across restarts; see [`SpaceStore::with_persist_path`].
 //!
 //! Wire shapes are spec-exact (`docs/spec/openapi.json`, `Space.*`),
@@ -220,6 +222,20 @@ impl Default for SpaceStore {
 impl SpaceStore {
     pub fn new() -> Self {
         Self::with_persist_path(persist_path_from_env())
+    }
+
+    /// Store persisted next to a resolved server DB path: the
+    /// sidecar is `<db_file_name>.space.json` in the DB's directory
+    /// (the same derivation [`Self::new`] uses for
+    /// `OPENCODE_RUST_DB`), so the server should pass the DB path it
+    /// actually opened — including its XDG-data default when the env
+    /// var is unset — rather than relying on the env var alone.
+    /// `db_path` itself is never read or written. A missing or
+    /// malformed sidecar starts fresh (and the initial persist then
+    /// writes the new epoch); a `db_path` with no file name (e.g.
+    /// `/`) falls back to in-memory only.
+    pub fn with_db_path(db_path: &Path) -> Self {
+        Self::with_persist_path(sidecar_path_for_db(db_path))
     }
 
     /// Store persisted to a JSON sidecar at `path` (`None` = purely
@@ -672,6 +688,15 @@ impl SpaceStore {
     }
 }
 
+/// `<db_file_name>.space.json` next to `db_path` (same directory),
+/// or `None` when `db_path` has no file name.
+fn sidecar_path_for_db(db_path: &Path) -> Option<PathBuf> {
+    let mut path = db_path.to_path_buf();
+    let file = format!("{}.space.json", path.file_name()?.to_string_lossy());
+    path.set_file_name(file);
+    Some(path)
+}
+
 /// Sidecar path for [`SpaceStore::new`]: `<OPENCODE_RUST_DB>.space.json`
 /// next to the server DB, so the epoch survives a restart against the
 /// same DB file. No env (or unit tests) = in-memory only, so tests
@@ -682,10 +707,7 @@ fn persist_path_from_env() -> Option<PathBuf> {
     if db.is_empty() {
         return None;
     }
-    let mut path = PathBuf::from(db);
-    let file = format!("{}.space.json", path.file_name()?.to_string_lossy());
-    path.set_file_name(file);
-    Some(path)
+    sidecar_path_for_db(&PathBuf::from(db))
 }
 
 #[cfg(test)]
@@ -694,8 +716,9 @@ fn persist_path_from_env() -> Option<PathBuf> {
 }
 
 /// Rewrite the sidecar for `inner` (tmp + rename, best-effort: any
-/// I/O error leaves the in-memory store authoritative). No-op when
-/// persistence is disabled. Caller holds the store lock.
+/// I/O error is logged and leaves the in-memory store authoritative,
+/// so writes still succeed). No-op when persistence is disabled.
+/// Caller holds the store lock.
 fn persist_inner(inner: &Inner) {
     let Some(path) = &inner.persist_path else {
         return;
@@ -717,12 +740,36 @@ fn persist_inner(inner: &Inner) {
     let doc = json!({"version": 1, "epoch": inner.epoch, "spaces": spaces});
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!(
+                    path = %parent.display(),
+                    error = %e,
+                    "space store: failed to create sidecar directory"
+                );
+            }
         }
     }
     let tmp = path.with_extension("space-tmp");
-    if std::fs::write(&tmp, doc.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    match std::fs::write(&tmp, doc.to_string()) {
+        Ok(()) => {
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    tmp = %tmp.display(),
+                    error = %e,
+                    "space store: failed to rename sidecar into place"
+                );
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                tmp = %tmp.display(),
+                error = %e,
+                "space store: failed to write sidecar"
+            );
+        }
     }
 }
 
@@ -1569,6 +1616,120 @@ mod tests {
         assert_eq!(snap["epoch"], new_epoch);
         assert_eq!(entry_keys(&snap), ["b", "c"]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn with_db_path_persists_epoch_data_and_tombstones_across_restart_without_env() {
+        // `persist_path_from_env` is stubbed to `None` under
+        // `cfg(test)`, so `SpaceStore::new()` in tests is in-memory
+        // only regardless of `OPENCODE_RUST_DB`; persistence here
+        // must come solely from the explicit DB path.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let db_path = std::env::temp_dir().join(format!("opencode-space-dbpath-{}-{nanos}.db", std::process::id()));
+        let sidecar = sidecar_path_for_db(&db_path).expect("db path has a file name");
+        assert_eq!(
+            sidecar.file_name().expect("sidecar file name").to_string_lossy(),
+            format!("{}.space.json", db_path.file_name().expect("db file name").to_string_lossy())
+        );
+        assert_eq!(sidecar.parent(), db_path.parent());
+        let _ = std::fs::remove_file(&sidecar);
+
+        let epoch = {
+            let store = SpaceStore::with_db_path(&db_path);
+            // Initial persist writes the epoch before any write.
+            assert!(sidecar.exists(), "initial persist writes sidecar: {sidecar:?}");
+            let doc: Value = serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("sidecar readable")).expect("sidecar json");
+            assert_eq!(doc["epoch"], store.epoch());
+            store.write("s", vec![set("a", "1"), set("b", "2")]).expect("write ok");
+            store.write("s", vec![del("a")]).expect("delete ok");
+            store.epoch()
+        };
+
+        // "Restart" with the same resolved DB path: same epoch,
+        // data, and tombstone, with no env involved.
+        let store = SpaceStore::with_db_path(&db_path);
+        assert_eq!(store.epoch(), epoch);
+        assert_eq!(store.head("s"), 3);
+        let snap = store.sync("s", None, 10).expect("sync ok");
+        assert_eq!(snap["type"], "snapshot");
+        assert_eq!(entry_keys(&snap), ["b"]);
+        let delta = store.sync("s", Some(format!("{epoch}.0")), 10).expect("sync ok");
+        assert_eq!(delta["type"], "delta");
+        assert_eq!(delta["deleted"], json!(["a"]));
+        let resp = store.write("s", vec![set("c", "3")]).expect("write after restart");
+        assert_eq!(resp["spaces"][0]["revision"], 4);
+        let _ = std::fs::remove_file(&sidecar);
+    }
+
+    #[test]
+    fn with_db_path_malformed_sidecar_starts_fresh_and_rewrites_epoch() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let db_path = std::env::temp_dir().join(format!("opencode-space-malformed-{}-{nanos}.db", std::process::id()));
+        let sidecar = sidecar_path_for_db(&db_path).expect("db path has a file name");
+        std::fs::write(&sidecar, "not json {{{").expect("seed malformed sidecar");
+
+        let store = SpaceStore::with_db_path(&db_path);
+        assert_eq!(store.head("s"), 0);
+        assert!(!store.epoch().is_empty());
+        // The initial persist rewrote a valid sidecar for the fresh
+        // epoch, and the store is usable.
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("sidecar readable")).expect("sidecar json");
+        assert_eq!(doc["epoch"], store.epoch());
+        store.write("s", vec![set("a", "1")]).expect("write ok");
+        assert_eq!(store.head("s"), 1);
+        let _ = std::fs::remove_file(&sidecar);
+    }
+
+    #[test]
+    fn with_db_path_unwritable_sidecar_does_not_panic_and_stays_usable() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        // Write failure: the sidecar's parent is a regular file, so
+        // `create_dir_all` and the tmp write both fail (ENOTDIR,
+        // regardless of privileges).
+        let blocker = std::env::temp_dir().join(format!("opencode-space-blocker-{}-{nanos}", std::process::id()));
+        std::fs::write(&blocker, b"not a directory").expect("seed blocker file");
+        let db_path = blocker.join("opencode-rust.db");
+        let store = SpaceStore::with_db_path(&db_path);
+        let epoch = store.epoch();
+        assert!(!epoch.is_empty());
+        let resp = store
+            .write("s", vec![set("a", "1"), set("b", "2")])
+            .expect("write ok despite persist failure");
+        assert_eq!(resp["spaces"][0]["revision"], 2);
+        let resp = store.write("s", vec![del("a")]).expect("delete ok despite persist failure");
+        assert_eq!(resp["spaces"][0]["revision"], 3);
+        let snap = store.sync("s", None, 10).expect("sync ok");
+        assert_eq!(entry_keys(&snap), ["b"]);
+        let delta = store.sync("s", Some(format!("{epoch}.0")), 10).expect("sync ok");
+        assert_eq!(delta["deleted"], json!(["a"]));
+        let new_epoch = store.reset();
+        assert_ne!(new_epoch, epoch);
+        assert_eq!(store.head("s"), 3);
+        drop(store);
+        let _ = std::fs::remove_file(&blocker);
+
+        // Rename failure: the sidecar target itself is a directory,
+        // so the tmp write succeeds but the rename cannot land.
+        let db_path = std::env::temp_dir().join(format!("opencode-space-renamefail-{}-{nanos}.db", std::process::id()));
+        let sidecar = sidecar_path_for_db(&db_path).expect("db path has a file name");
+        std::fs::create_dir_all(&sidecar).expect("seed sidecar directory");
+        let store = SpaceStore::with_db_path(&db_path);
+        store.write("s", vec![set("a", "1")]).expect("write ok despite rename failure");
+        assert_eq!(store.head("s"), 1);
+        let snap = store.sync("s", None, 10).expect("sync ok");
+        assert_eq!(entry_keys(&snap), ["a"]);
+        drop(store);
+        let _ = std::fs::remove_file(sidecar.with_extension("space-tmp"));
+        let _ = std::fs::remove_dir_all(&sidecar);
     }
 
     // --- R42 direct-store mirrors of upstream `SpaceRows`

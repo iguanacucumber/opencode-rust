@@ -15,8 +15,9 @@ Source: anomalyco/opencode @ v2.5.1 (TypeScript/Effect). Target: standalone Rust
 | Config/agents/skills discovery | src/config.rs |
 | PTY WebSocket transport | src/pty_ws.rs (`PtyHub`/`PtyHandle`, WS handler; `pty_hub` in AppState in src/main.rs) — caveat: `ws_handler` spawns via `spawn_terminal`, a real PTY through util-linux `script(1)` when present on PATH (initial winsize via an `stty cols/rows; exec …` prefix; 80x24 for `ws_handler`) with stdio-pipe fallback when `script` is absent/fails; post-spawn resize is real `TIOCSWINSZ` on master-backed (`portable-pty`) terminals, record-only on script/stdio fallbacks (see src/pty_ws.rs) |
 | Persistent PTY + connect tickets | src/pty_ws.rs `PersistentPtyHub` + `TicketStore` (both held in AppState as `pty_persistent`/`pty_tickets` in src/main.rs; `TicketStore::mint`/`consume` wired in the persistent-pty handlers in src/routes_misc.rs) — caveat: those handlers are backed by `PtyHub` live children + static `PERSISTENT_PTYS` metadata (round 23: hub children drain stdout/stderr into a bounded 2 MiB replay ring from spawn, and Info `output` offsets, snapshot/read text and connect replay read the live handle directly — `PERSISTENT_REPLAY_CAPACITY_BYTES` in src/pty_ws.rs, persistent handlers in src/routes_misc.rs); `PersistentPtyHub` is bookkeeping only (spawns nothing, no process-global bridge in its `snapshot`) and is not the route backing store |
-| Experimental space sync | src/space.rs `SpaceStore` (in-memory MVS; `space_store` in AppState, handlers in src/routes_misc.rs) — caveat: in-memory only, no persistence/offline store |
-| Experimental blob/media | `blobs`/`blob_catalog`/`blob_refs` tables + `Db::put_blob`/`put_catalog` et al. in src/storage.rs; handlers (`blob_*`/`media_get`) in src/routes_misc.rs, prompt-path externalize in src/session.rs `Engine::externalize_attachments` — caveats: catalog handlers' wire source is still the in-memory `BLOBS` entries (DB catalog shape cannot carry name/sessionID/type/updated, per `blob_create`); `media_get` serves stored bytes from `Db::get_blob` without the upstream referenced-only (`blob_refs`) check (documented deviation in `media_get`); real `media.test.ts` still 0/2 (see Round 9 verification) |
+| Experimental space sync | src/space.rs `SpaceStore` (MVS; `space_store` in AppState, handlers in src/routes_misc.rs) — caveat: `<db>.space.json` sidecar persistence by default, no upstream SQLite transaction/offline store |
+| Experimental blob/media | `blobs`/`blob_catalog`/`blob_refs` tables + DB-first catalog API (`put_catalog2_with_blob`, `get_catalog_wire`, `list_catalog_wire_page`, `patch_catalog_full`, `delete_catalog`) in src/storage.rs; handlers (`blob_*`/`media_get`) in src/routes_misc.rs, prompt-path externalize in src/session.rs `Engine::externalize_attachments` — DB-first (no full-byte in-memory static): bytes+catalog written atomically in one transaction, newest-first cursor pagination whose cursor carries its session/mime filter, patch/delete persisted in the DB, restart-durable; `POST /api/experimental/blob` has a bounded 512 MiB route body limit (`BLOB_MAX_UPLOAD_BYTES`, tested >2 MiB in tests/blob_store.rs) though the upload body is still buffered in memory; session import and fs write keep the 2 MiB default body limit |
+| Local MCP runtime | `src/mcp_runtime.rs` (configured `type: "local"` stdio servers, spawned once per `(directory, name)`); session prompt-loop exposure in src/session.rs (configured local tools from the runtime's cached `tools/list`, attached client-MCP precedence via `combine_mcp_tool_routes`); handlers in src/routes_misc.rs (`/api/mcp` list, PUT/DELETE/connect/disconnect; MCP Apps bookkeeping only) — lifecycle: `initialize` handshake/response, `notifications/initialized`, paginated `tools/list`, bounded framing (16 MiB) / stderr tail / startup+catalog+execution timeouts, `tools/call` routing, lazy refresh after `notifications/tools/list_changed`, reconnect/respawn of a dead child, and `connect_server`/`disconnect_server`/`remove_server`/`add_server`/`shutdown_all`/`shutdown_for_directory` hooks; `/api/location/reload` calls `shutdown_for_directory`, main shutdown calls `shutdown_all` (see Limitations for what is still absent) |
 | Server pairing | src/pairing.rs `PairingStore` (in-memory codes/tokens) + `pair_create`/`pair_connect` handlers in src/main.rs (`POST /api/pair`, `GET /auth/connect/{code}`) — registered as part of the round-8 212/212 route set |
 | One-shot text generation | `generate_text` in src/providers/mod.rs + `generate_text_handler` in src/routes_misc.rs |
 | Decisions generator | `parse_decisions_request`/`generate_decisions` in src/providers/mod.rs + `generate_decisions_handler` in src/routes_misc.rs (`POST /api/experimental/generate/decisions`) |
@@ -57,7 +58,7 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
 - Route coverage: 212/212 HttpApi operations registered (docs/route-coverage.md summary: Registered 212 (100.0%), Missing 0; 212 ops / 171 paths upstream). Caveat: registration is not full behavioral parity — see Follow-ups for the remaining B-class residuals and C-class internals.
 - Real upstream against real TS servers (shim; final round-9 `scripts/upstream-a.sh` + `scripts/upstream-b.sh` runs): A-class 42/44 pass (the 2 failures remain shim-structural, not Rust HTTP parity — `automation.test.ts` "starts one child for a due automation when two servers share a database" and `heap-dump.test.ts` "reports a failed write without blocking later snapshots"; see the round 4/5 bullet above and docs/upstream-shim.md). B-class: 23/42 pass / 19 fail / 0 harness errors (`results.json` summary `{"pass":23,"fail":19,"errors":0,"files":13}` in the final run dir `/tmp/tmp.flBgw1LWCd`; up from 20/42 at round 8 — the flips vs the pre-final 20/42 B run are flag +1 and fetch +2). B files fully passing: `flag` 5/5, `pty-transport` 2/2, `cors` 2/2, `model` 1/1.
 - Shim env (docs/upstream-shim.md, "Round 9 shim v5"): `Flag.Overrides` is now read from the Effect context and forwarded as `OPENCODE_FLAGS` on dedicated spawns, so `flag.test.ts` passes real 5/5 (was 4/1 — the sole round-8 failure, "lets OPENCODE_FLAGS override config", now passes both `full_codemode` and `-full_codemode` subcases). Password forwarding (`options.password` → `OPENCODE_RUST_PASSWORD`) plus an authenticated readiness probe (bare 401 counts as ready) un-breaks the password spawns: the fetch Basic-auth test is no longer in the final B run's fail list. `options.cors` is materialized into the dedicated config on the content-materialize branch; the round-9 commit also records shim `app.version` → env translation. Remaining shim-structural items are in Follow-ups.
-- Media/blob DB: `src/storage.rs` now carries `blobs` (content-addressed bytes) + `blob_catalog` + `blob_refs` tables and the `Db::put_blob`/`put_catalog`/`get_blob`/… API. `blob_create` writes bytes to the DB under their SHA-256 (skipping the write when the hash is already present, upstream `save()` do-nothing-on-conflict semantics) and mirrors a catalog row via `Db::put_catalog`, but the catalog handlers' wire source remains the in-memory `BLOBS` entries (the DB catalog shape cannot carry name/sessionID/type/updated — comment in `blob_create` in src/routes_misc.rs). `media_get` now serves stored bytes from `Db::get_blob` (with a documented deviation: no referenced-only `blob_refs` check yet). The prompt path externalizes inline attachments via `Engine::externalize_attachments` (src/session.rs): bytes stored with `Db::put_blob`, `media:<sha256>` ref parts returned and stored on the message. Caveat: real `media.test.ts` still passes 0/2 — first failure `:108` (opted-in `message.list` receives inline `{data,mime}` vs expected `{uri:"media:…",bytes}`), then `:315` (inbox files) — DB backing landed, real media-ref projection/inbox parity has not (see Follow-ups).
+- Media/blob DB: `src/storage.rs` now carries `blobs` (content-addressed bytes) + `blob_catalog` + `blob_refs` tables and the `Db::put_blob`/`put_catalog`/`get_blob`/… API. `blob_create` writes bytes to the DB under their SHA-256 (skipping the write when the hash is already present, upstream `save()` do-nothing-on-conflict semantics) and mirrors a catalog row via `Db::put_catalog` (at round 9 the catalog handlers' wire source was still in-memory; since superseded — handlers are now DB-first via `get_catalog_wire`/`list_catalog_wire_page`/`patch_catalog_full`/`delete_catalog` in src/storage.rs, with atomic bytes+catalog writes, newest-first filter-carrying cursor pagination, and restart durability; see the Item correspondence blob row and `tests/blob_store.rs`). `media_get` serves stored bytes from `Db::get_blob` (referenced-only gating now goes through `Db::blob_referenced` for the opted-in media-ref paths; see `media_transform_message` in src/routes_misc.rs). The prompt path externalizes inline attachments via `Engine::externalize_attachments` (src/session.rs): bytes stored with `Db::put_blob`, `media:<sha256>` ref parts returned and stored on the message. Caveat (round-9 result, superseded by the re-verified B 42/42 in Verified numbers below): real `media.test.ts` passed 0/2 at round 9 — first failure `:108` (opted-in `message.list` receives inline `{data,mime}` vs expected `{uri:"media:…",bytes}`), then `:315` (inbox files).
 - Real PTY via `script(1)`: `spawn_terminal` in src/pty_ws.rs prefers util-linux `script -qec <inner> /dev/null`, which allocates a real pty slave for the command (`isatty() == true`, line discipline; ONLCR applies), with the initial winsize set inside the pty by an `stty cols <cols> rows <rows>; exec …` prefix before exec (`script_command`); when `script` is absent from PATH or its spawn fails it falls back to stdio pipes and reports `is_real_pty == false`. It is wired into `ws_handler` for the ordinary PTY WebSocket (spawn size 80x24); src/pty_ws.rs unit tests cover the echo/ONLCR (`hello\r\n`), winsize (`stty size` → `37 123` for 123x37), and empty-cmd default-shell cases, and tests/official_pty.rs adds a real WebSocket client asserting the 101 upgrade + echo round-trip (official_pty: 26 active, was 24 at round 8). Caveats: post-spawn resize is real on master-backed terminals (`portable-pty`, r30) and record-only on script/stdio fallbacks; persistent-PTY snapshot/read come from the live `PtyHub` replay ring (r23).
 
 ## Intended divergences / quirks kept
@@ -69,10 +70,10 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
 
 ## Follow-ups
 
-- Plugin JS runtime: E-min RPC slice landed r47 (local Promise-flavour plugin files, `ctx.rpc.register`); full plugin host (tools/hooks/Effect/npm) pending (see `docs/r47-waivers-final.md`). Voice, machine/push: routes exist, implementations pending (see official-classification.md). Space sync landed as in-memory `SpaceStore` in src/space.rs (no persistence). PTY WS transport landed in src/pty_ws.rs with a real PTY via `script(1)` for the ordinary spawn (round 9; initial winsize via `stty`), post-spawn resize is real on master-backed terminals (r30 `portable-pty`), record-only on fallbacks, and persistent-PTY snapshot/read now read the `PtyHub` handle's pre-attach replay ring (2 MiB cap, wired round 23; `PersistentPtyHub` spawns nothing and is not the route backing store).
+- Plugin JS runtime: E-min RPC slice landed r47 (local Promise-flavour plugin files, `ctx.rpc.register`, `src/plugin_rpc.rs` on embedded rquickjs; handler/schema defect trio ports active), extended with in-process `ctx.rpc.client` and `registration.events.emit` queue/drain (`drain_events`, host bus publication not wired yet); full plugin host (Effect plugins, npm, TypeScript sources, plugin tools/hooks, artifact transform) still absent (see `docs/r47-waivers-final.md` status header). workerd still deferred (no `src/workerd.rs`). Space sync is `SpaceStore` in src/space.rs with `<db>.space.json` sidecar persistence derived from the resolved DB path by default (no upstream SQLite transaction/offline layer). PTY WS transport landed in src/pty_ws.rs: preferred spawn is master-backed `portable-pty`, then `script(1)`, then stdio pipes; post-spawn resize is real on the master-backed path and on the Linux `script` fallback (r42), record-only on stdio/off-Linux fallbacks, and persistent-PTY snapshot/read read the `PtyHub` handle's pre-attach replay ring (2 MiB cap, wired round 23; `PersistentPtyHub` spawns nothing and is not the route backing store).
 - B-class residuals (round-10 list; 19/42 B-class tests still fail against real TS servers in the final round-9 B run — 23/42 pass, up from 20/42 at round 8 and 13/42 at round 6; behavioral-parity gaps behind routes that are now all registered (212/212), so registration alone does not close these). Per file, first failing assert in the final-run logs (categories carried from docs/r8-b-analysis.md where the locus is unchanged):
   - `fetch.test.ts` (7/14 fail): missing-folder loop now fails at `/api/session/global/form` 200 vs expected 404 (`:56`; earlier endpoints in that loop now pass); custom-CORS test at `:301` (preflight status/allow-headers parity — Rust now receives the dedicated config, so this is Rust-side); OpenAI OAuth occupy-port tests ×3 at `:453`/`:466`/`:479` (class C, wontfix upstream-b); session-view test at `:516`; pending-session routing test at `:588`. Flipped to pass in round 9: session-interrupt 404 test and the Basic-auth (`password`) test.
-  - `fs.test.ts` (3/5 fail): test 1 MCP-reuse 5 s timeout (no assert frame; MCP spawn-on-location-load still missing, or mark wontfix-C); test 2 Range/conditional at `:216` (If-Modified-Since → 304 vs 200); test 4 HEAD/abort fd-count at `:405` (class C — fds of the bun process). Watch and downloads tests now pass.
+  - `fs.test.ts` (3/5 fail): test 1 MCP-reuse 5 s timeout (no assert frame; the local stdio MCP runtime has since landed in `src/mcp_runtime.rs` — spawn-on-location-load, paginated `tools/list`, `tools/call`, reconnect — so the round-9/10 timeout cause was not re-diagnosed here and is not claimed closed by this docs pass); test 2 Range/conditional at `:216` (If-Modified-Since → 304 vs 200); test 4 HEAD/abort fd-count at `:405` (class C — fds of the bun process). Watch and downloads tests now pass.
   - `media.test.ts` (0/2 fail): `:108` opted-in refs (inline `{data,mime}` received vs `{uri:"media:…",bytes}` expected) and `:315` inbox files — Rust gap (shim `config.content`-when-`config.directory` contributing, per docs/r8-b-analysis.md), despite the round-9 DB byte store + prompt externalize.
   - `usage.test.ts` (2/3 fail): `:66` console-limits match and the unavailable-report test — class C (fake `UsageLimits` service voided by the shim), unchanged.
   - `generate.test.ts` (1/2 fail): `:124` fake `Generate.Service` → 503 vs 200 — class C, unchanged.
@@ -81,9 +82,9 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
   - `request-site.test.ts` (1/2 fail): `:63` expired pairing code 400 vs expected 401 — Rust gap, unchanged (fix per docs/r8-b-analysis.md: every failed `consume` → 401 `UnauthorizedError`).
   - `session-diff.test.ts` (0/1 fail): locus moved — a valid user `?from=` at `:89` now returns 400 `InvalidRequestError` "diff `from` message not found" vs expected 200 `{data:[]}`; the round-8 non-user-`from` validation at `:90` is masked behind it — Rust gap (`from` lookup must find the user message).
   - Closed in round 9: `flag.test.ts` 5/5 (shim `Flag.Overrides` → `OPENCODE_FLAGS` env).
-- C-internals: upstream C-class/internal tests (non-black-box, not exercised via the HTTP shim) remain pending porting; the round-9 "100%" figure covers active tests only, with 97 official tests still pending/ignored.
+- C-internals: upstream C-class/internal tests (non-black-box, not exercised via the HTTP shim) remain pending porting; the current "100%" figure covers active tests only, with 7 ported official tests still pending/ignored (5 `official_events` + 2 `official_experimental` + 0 `official_mcp` — see Verified numbers below).
 - Go live smoke: blocked on `OPENCODE_API_KEY` env (live Go provider smoke pending a key; OAuth credential not reused — see the round 4/5 bullet above).
-- Re-run the release bench on a rebuilt release binary to confirm startup after the catalog streaming-parse change (round-19 bench, 2026-12-13, measured ~57 ms spawn→first `/api/info` and pre-fix ~108.4 MiB post-refresh steady; current post-Arc-interning steady is 21,940 KiB release over 415 models (streaming-parse step was 32.7 MiB release / 44.4 MiB debug, superseded — `docs/PERF.md` Round 19-6 + Round 19 catalog memory fix + Round 20 Arc interning); fallback-phase latency still unmeasured); retry/periodic catalog refresh still pending (docs/STARTUP.md §9.3).
+- Re-run the release bench on a rebuilt release binary to confirm startup after the catalog streaming-parse change (round-19 bench, 2026-12-13, measured ~57 ms spawn→first `/api/info` and pre-fix ~108.4 MiB post-refresh steady; current post-Arc-interning steady is 21,940 KiB release over 415 models (streaming-parse step was 32.7 MiB release / 44.4 MiB debug, superseded — `docs/PERF.md` Round 19-6 + Round 19 catalog memory fix + Round 20 Arc interning); fallback-phase latency still unmeasured); periodic catalog refresh has since landed as `catalog::refresh_loop` (`src/catalog.rs:1637`, spawned from `src/main.rs:3060`; `try_refresh` split still absent — length guard substitutes, `docs/STARTUP.md` §10.4/§11).
 - spawn_blocking for sync tools/DB (async-rust), lock unwrap hardening (REVIEW.md).
 
 ## Round 19 status (2026-12-13)
@@ -96,30 +97,34 @@ numbers. No Rust/upstream suite was run for this docs pass.
 ### Architecture
 
 One standalone Rust binary, edition 2024, MSRV 1.91, `#[tokio::main]` runtime
-with axum 0.8 (`src/main.rs:1856`, `Cargo.toml`). The axum `Router` is built in
+with axum 0.8 (`src/main.rs:2889`, `Cargo.toml`). The axum `Router` is built in
 `src/main.rs` and `src/routes_misc.rs`; route handlers share an `AppState`
-(`src/main.rs:48`): model `Registry`, session `Engine`, event `Bus`,
+(`src/main.rs:56`): model `Registry`, session `Engine`, event `Bus`,
 served directory, pre-serialized `/api/model` body, PTY hubs, `SpaceStore`,
 optional password, pairing store and service status. Config, locations,
 events, MCP, worktree/vcs, pairing and service-status sit around that core;
 the only JS execution in the process is the E-min plugin-RPC slice
 (per-location QuickJS threads, `src/plugin_rpc.rs`, Promise-flavour
-`ctx.rpc.register` only — landed r47; no full plugin host).
+`ctx.rpc.register` landed r47, extended with in-process `ctx.rpc.client`
+calls and `registration.events.emit` queue/drain via `drain_events` —
+host event-bus publication for drained events is not wired, and there
+is no full plugin host).
 
 | Layer | Main implementation | Round-19 state |
 |---|---|---|
-| HTTP surface | `src/main.rs` + `src/routes_misc.rs` | 212/212 spec operations registered (171 paths); 176 `.route(...)` calls / 231 method bindings; 18 extra non-spec routes (see `docs/route-coverage.md`) |
-| Config / agents / skills | `src/config.rs`, `src/catalog.rs` | Per-directory config merge, provider/model catalog, agent/skill discovery; catalog refresh is a background task |
+| HTTP surface | `src/main.rs` + `src/routes_misc.rs` | 212/212 spec operations registered (171 paths); 178 `.route(...)` registrations / 234 method bindings; 18 extra non-spec routes (see `docs/route-coverage.md`) |
+| Config / agents / skills | `src/config.rs`, `src/catalog.rs` | Per-directory config merge, provider/model catalog, agent/skill discovery; catalog refresh is the background `catalog::refresh_loop` (`src/catalog.rs:1637`) spawned before bind (`src/main.rs:3060`, bind at `:3132`) |
 | Events | `src/events.rs`, `EventBus` | SSE envelope `{id,created,type,data}` for the 107-variant V2Event union; broadcast bus feeds event and space streams |
-| Providers | `src/providers/{mod,go,openrouter,config_provider}.rs` | Shared `Provider` trait + normalized `StreamEvent`; Go, OpenRouter and generic config providers (package-dispatched: OpenAI-compatible chat, Anthropic Messages, Google GenerateContent, Azure chat completions) |
-| Storage | `src/storage.rs` | Own SQLite schema via rusqlite 0.44 (bundled), WAL, `user_version=1`; sessions/messages/inbox/events/blobs/catalog/refs/automations/pty state |
+| Providers | `src/providers/{mod,go,openrouter,config_provider}.rs` | Shared `Provider` trait + normalized `StreamEvent`; Go, OpenRouter and generic config providers (package-dispatched: OpenAI-compatible chat, Anthropic Messages, Google GenerateContent, Azure chat completions, AWS Bedrock Converse streaming with SigV4/bearer auth and the AWS binary event-stream parser; `google-vertex` and Bedrock Mantle unclaimed) |
+| Storage | `src/storage.rs` | Own SQLite schema via rusqlite 0.44 (bundled), WAL, `user_version=1`; sessions/messages/inbox/events/blobs/catalog/refs/automations/pty state; blob store is DB-first (`put_catalog2_with_blob` atomic bytes+catalog transaction, `list_catalog_wire_page` newest-first cursor pagination, DB-persisted `patch_catalog_full`/`delete_catalog`, restart-durable) |
 | Session engine | `src/session.rs` `Engine` | Async prompt/tool loop, inbox, revert, fork/switch, diffs; DB persistence through `Db` |
 | Tools | `src/tools.rs` | Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `list`, `webfetch`, `websearch`; snapshots/diffs for write/edit |
 | PTY | `src/pty_ws.rs`, PTY routes in `src/routes_misc.rs` | `PtyHub`/`PtyHandle`, `PersistentPtyHub`, `TicketStore`; ordinary WS spawns a real PTY via util-linux `script(1)` when available; hub/persistent children drain output into a 2 MiB replay ring from spawn (r23) |
-| Space | `src/space.rs` `SpaceStore` | Spec `Space.*` sync/store, bus-backed subscribe, optional JSON sidecar persistence |
-| Machine | `src/machine.rs` `MachineStore`, `src/machine_workspace.rs`, `src/tunnel_ws.rs` | Invite/ticket store, local machine routes, workspace registry, Noise XX Link over WS (Frames echo, r32) |
+| Space | `src/space.rs` `SpaceStore` | Spec `Space.*` sync/store, bus-backed subscribe, `<db>.space.json` sidecar persistence by default (`with_db_path`), failures logged |
+| Machine | `src/machine.rs` `MachineStore`, `src/machine_workspace.rs`, `src/tunnel_ws.rs`, `src/machine_iroh.rs` | Invite/ticket store, local machine routes, workspace registry, Noise XX Link over WS (Frames echo, r32) and over Iroh QUIC (endpoint/dial/relays/serve, r42–r44); home-side peer dispatch (`src/machine_driver.rs`) landed r42–r46, worker↔worker plane external (P4) |
 | Artifact | Artifact routes + local store in `src/routes_misc.rs` | `experimental.artifacts` gate, local on-disk provider under `<directory>/.opencode/artifacts/<id>/` |
-| Automation | Automation routes in `src/routes_misc.rs` | Experimental CRUD/pause/resume/runNow; persisted in SQLite, due runs executed lazily |
+| Automation | Automation routes in `src/routes_misc.rs` | Experimental CRUD/pause/resume/runNow; persisted in SQLite; background scheduler (`spawn_automation_scheduler`, 150 ms) fires due `at`/`every`/`cron` runs with per-id claims (`automation_claim`), serialized runs, and disabled-directory skip, with lazy ticks on list/get/resume; event triggers are still rejected over stateless HTTP |
+| MCP runtime | `src/mcp_runtime.rs`; handlers in `src/routes_misc.rs`; prompt-loop exposure in `src/session.rs` | Configured local stdio servers: spawn per `(directory, name)`, `initialize`/`notifications/initialized` handshake, paginated `tools/list` cache, bounded framing/stderr/timeouts, `tools/call` routing, lazy `list_changed` refresh, reconnect/respawn; `/api/mcp` + PUT/DELETE/connect/disconnect wired to the runtime; attached client-MCP tools take precedence over configured local tools; `/api/location/reload` shuts down directory servers and main shutdown calls `shutdown_all`; no remote runtime, resources/prompts/skills, or real MCP Apps calls (see Limitations) |
 
 Registration is not behavioral completeness: 212/212 means every spec
 operation resolves to a handler, not that every response branch matches
@@ -152,7 +157,10 @@ stores (see Limitations).
   non-Vertex `google` package posts GenerateContent
   (`:streamGenerateContent?alt=sse`, `x-goog-api-key`); an `azure` package
   posts Azure chat completions under `/v1` (`api-key` + `api-version`).
-  AWS Bedrock and `google-vertex` are not claimed.
+  AWS Bedrock (`amazon-bedrock`/Bedrock packages) uses Converse streaming
+  (`/model/{model}/converse-stream`) with SigV4 or bearer auth and the AWS
+  binary event-stream parser; Bedrock Mantle and `google-vertex` are not
+  claimed.
 - Live evidence: OpenRouter free smoke and Go smoke both persisted an assistant
   `smoke-ok` reply through a real session prompt (see Verification). Both are
   manual, env-key-gated checks, not CI.
@@ -165,6 +173,19 @@ stores (see Limitations).
   and `pty_state`, with compatibility views/triggers for the upstream `blob`
   and `session_message` shapes. `Db::in_memory()` is the test path. Drizzle
   file-level interchange is still pending.
+- Blob store is DB-first: `blob_create` persists bytes and the catalog row
+  atomically via `Db::put_catalog2_with_blob` (one transaction; the shared
+  `blobs` row is do-nothing-on-conflict by hash), and get/list/content/patch/
+  delete all read or write through the DB (`get_catalog_wire`,
+  `list_catalog_wire_page`, `patch_catalog_full`, `delete_catalog`) — no
+  full-byte in-memory static remains on that path, so blobs survive restart.
+  Listing is newest-first (`created DESC, id ASC`) with cursor pagination
+  whose opaque anchor carries its session/mime filter and overrides query
+  filters (`blob_cursor_encode`/`blob_cursor_decode` in `src/routes_misc.rs`).
+  `POST /api/experimental/blob` carries a route-level 512 MiB
+  `DefaultBodyLimit` (`BLOB_MAX_UPLOAD_BYTES`; `tests/blob_store.rs` uploads
+  >2 MiB); the request body itself is still buffered as `Bytes` before the
+  write, and session import / fs write keep the axum 2 MiB default.
 - `Engine` keeps process-local session state (`sessions`, `running`,
   `cancelled`, in-memory `inbox`) and persists messages/sessions through
   `Db`. `run_prompt` drives the provider stream and tool loop, emits events,
@@ -182,11 +203,14 @@ stores (see Limitations).
 
 - **PTY.** The ordinary `/api/pty` control plane is a hub-backed stub (create
   registers a pipe child; the visible shape can report `pid: 0`). A WebSocket
-  connect consumes a ticket and calls `ws_handler`, which prefers a real PTY
-  through util-linux `script -qec` (initial winsize via an `stty cols/rows;
-  exec …` prefix) and falls back to stdio pipes with `is_real_pty == false`.
-  Post-spawn resize is recorded only: there is no live pty-slave fd and no
-  `TIOCSWINSZ` (needs `openpty`/`forkpty`). Since round 23, `PtyHub` children
+  connect consumes a ticket and calls `ws_handler`, which prefers a
+  master-backed `portable-pty` spawn, then a real PTY through util-linux
+  `script -qec` (initial winsize via an `stty cols/rows; exec …` prefix),
+  and falls back to stdio pipes with `is_real_pty == false`. Post-spawn
+  resize (`set_size`) is a real `TIOCSWINSZ` (+ `SIGWINCH`) on the
+  master-backed path and, on Linux, on the `script` fallback (r42 slave
+  discovery + `stty`); it stays record-only on the stdio fallback and
+  off-Linux/no-`stty` fallbacks. Since round 23, `PtyHub` children
   drain stdout/stderr from spawn into a bounded 2 MiB replay ring
   (`PERSISTENT_REPLAY_CAPACITY_BYTES`), independent of any attach; the
   persistent routes read that live handle directly — Info `output`
@@ -198,37 +222,91 @@ stores (see Limitations).
   location reload closes sockets with code 1012.
 - **Space.** `SpaceStore` implements the spec write/sync/subscribe/unsubscribe
   shapes, snapshots/deltas, epochs, revisions and tombstones, with closed
-  stream pruning and a bus. State is in-memory unless `OPENCODE_RUST_DB` is
-  set, in which case a `<db>.space.json` sidecar persists epoch/heads/deleted
-  keys across restarts. There is no upstream DB `LayerNode`/recorded-SQL layer
-  and no offline store; the direct-unit `space-store` LayerNode cases remain pending (paged-sync wire leg active).
+  stream pruning and a bus. `src/main.rs` wires
+  `SpaceStore::with_db_path(&db_path)` into `AppState`, so a
+  `<db>.space.json` sidecar derived from the resolved DB path persists epoch/heads/deleted
+  keys across restarts by default; persistence is best-effort atomic
+  tmp+rename with failures logged. There is no upstream DB
+  `LayerNode`/recorded-SQL transaction layer and no offline store; the
+  direct-unit `space-store` LayerNode cases remain pending (paged-sync wire
+  leg active).
 - **Machine.** `MachineStore` is a process-local invite/file-ticket store
   (`ocjoin_` payloads, URL-only reach); the HTTP machine routes use a separate
-  static `MACHINES` subset, so there are still two stores and two join shapes.
-  Machine workspaces are registered from config; tunnel/link WebSockets
-  speak Noise XX + Frames/Link (r32) with persisted home identity (r32-7).
-  Split: Noise/Link over the WebSocket carrier has landed (above); absent
-  is the Iroh endpoint/dial and a machine driver over Iroh — no `iroh`
-  dependency or endpoint exists. The r41 `machine-link` probe
-  (`docs/r41-machine-link.md`) is bun-shim-only evidence (ungated
-  10 pass / 15 fail via the routes-shim bridge), not a runner exit: the
-  file remains NOT-RUN in `scripts/official-full.sh` ROWS, and Rust-side
-  worker spawn/files over the link remain missing (r41 Blockers §1).
+  static `MACHINES` subset (`src/routes_misc.rs`, `static MACHINES`), so
+  there are still two stores. Machine workspaces are registered from
+  config; tunnel/link WebSockets speak Noise XX + Frames/Link (r32) with
+  persisted home identity (r32-7). Split: Noise/Link over the WebSocket
+  carrier has landed (above), and the Iroh transport has landed since
+  r42 — `iroh = "=1.7.0"` (`Cargo.toml`), endpoint lifecycle + relays +
+  by-id dial in `src/machine_iroh.rs`, QUIC serve via
+  `tunnel_ws::spawn_machine_iroh_serve` (spawned in `src/main.rs` when
+  machines are enabled). Home-side peer dispatch/spawn/files and the
+  `machine.*` tools over the peer driver landed r42–r46
+  (`src/machine_driver.rs` `peer_copy`/`peer_forward`/…); the
+  worker↔worker data plane remains the external `opencode-worker`
+  binary (P4, not claimed). Upstream `machine-iroh.test.ts` and
+  `machine-link.test.ts` remain NOT-RUN in `scripts/official-full.sh`
+  ROWS (TS-fixture/TestClock harness forms; see
+  `docs/r47-waivers-final.md` §3) — the r41 `machine-link` probe
+  (`docs/r41-machine-link.md`) is bun-shim-only evidence, not a runner
+  exit.
 - **Artifact.** Artifacts are gated by `experimental.artifacts`, persisted per
   directory as `meta.json` + `files/<relpath>` snapshots, with a process-local
   id→directory index and the spec error shapes. The `local` provider is the
-  only provider; there is no JS/S3 plugin host.
+  only provider; there is no artifact-transform/S3 plugin host (the r47
+  QuickJS slice covers `ctx.rpc.register` plus in-process `ctx.rpc.client`/queued `events.emit`, not artifact transform).
 - **Automation.** Create/list/get/pause/resume/runNow/remove are implemented
   with upstream-shaped validation and errors; records persist in the
-  `automations` table and load at startup. Due work is ticked lazily on
-  list/get/run — there is no background scheduler thread.
+  `automations` table and load at startup. A background scheduler spawned at
+  startup (`spawn_automation_scheduler`, 150 ms interval) fires due
+  `at`/`every`/`cron` automations; each due id is claimed per-id
+  (`automation_claim`) before execution, runs sharing a global tick lock are
+  serialized, and automations in directories where automations are disabled
+  are skipped. List/get/resume also tick synchronously so API reads are
+  never stale; event-trigger automations are still rejected over stateless
+  HTTP (`"Create an event automation from a tool call in a local session"`).
+- **MCP.** Configured `type: "local"` stdio servers run through
+  `src/mcp_runtime.rs`: one process per `(directory, name)`, line-delimited
+  JSON-RPC `initialize` handshake/response, `notifications/initialized`,
+  then paginated `tools/list` (cursor pages capped, cached per server) with
+  bounded stdout framing, a bounded stderr tail, and startup/catalog/
+  execution timeouts. `tools/call` requests are multiplexed by JSON-RPC id
+  to the owning child; a `notifications/tools/list_changed` only marks the
+  cache dirty and the next snapshot lazily re-lists. A dead child is
+  respawned (single-flight) on the next ensure/call. Lifecycle hooks
+  `connect_server`/`disconnect_server`/`remove_server`/`add_server`/
+  `shutdown_all`/`shutdown_for_directory` kill and reap children;
+  `GET /api/mcp` reports `server_statuses`, and the experimental
+  PUT/DELETE/connect/disconnect routes in `src/routes_misc.rs` delegate to
+  those hooks. `/api/location/reload` (`src/main.rs::location_reload`) calls
+  `shutdown_for_directory`, and graceful main shutdown aborts the automation
+  scheduler then calls `shutdown_all` after `axum::serve` returns. In the
+  prompt loop (`src/session.rs`), `configured_mcp_tool_defs` exposes the
+  runtime's cached tools (malformed entries and `tool.use` denies dropped)
+  and `combine_mcp_tool_routes` gives attached client-MCP tools precedence
+  over configured local tools of the same mapped name; calls route to
+  `client_mcp_call_tool` for attached servers and to the runtime's blocking
+  call (offloaded, cancellable) for local ones. Still absent: remote MCP
+  servers (parsed as `Remote`, never spawned by this runtime), MCP
+  resources/prompts/skills (`/api/mcp/resource` returns an empty catalog;
+  no `resources/list`/`prompts/list` calls), and real MCP Apps calls
+  (`mcp_app_call` returns a stub `{"isError":true,"content":[]}` when the
+  app gate passes, `mcp_app_resource` is forbidden).
+- **Blob/media.** See Storage above: DB-first catalog/bytes, atomic
+  `put_catalog2_with_blob`, newest-first filter-carrying cursor pagination
+  (`list_catalog_wire_page`), DB-persisted patch (`patch_catalog_full`) and
+  delete (`delete_catalog`, shared bytes dropped only when no catalog row
+  or ref still names the hash), restart durability, and the bounded
+  512 MiB `POST /api/experimental/blob` body limit. Caveat: the upload body
+  is still buffered in memory as `Bytes` (bounded, not streamed), and
+  session import / fs write remain on the 2 MiB default body limit.
 
 ### Verified numbers (re-verified 2026-12-13)
 
 | Check | Result | Provenance / caveat |
 |---|---|---|
 | Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
-| Rust ported official suites | **366 active pass expected, 0 fail, 7 pending** | `tests/official_*.rs`; **366 active** (incl. 3 auth regressions, 5 session-stream tests, machine-routes pins, shell/spawn legs r42–r45, RPC trio flipped r47, phase-0 known-method leg, windows-share leg); pending = 7 `#[ignore]` anchors (5 events + 2 experimental + 0 mcp); recomputed in r47 by anchored grep (373 `#[test]`/`#[tokio::test]` attrs − 7 ignores = 366); last bot-confirmed block 361/361 at `487a8c8`, bot recomputes on this push |
+| Rust ported official suites | **366 active pass, 0 fail, 7 pending** | `tests/official_*.rs`; **366 active** (incl. 3 auth regressions, 5 session-stream tests, machine-routes pins, shell/spawn legs r42–r45, RPC trio flipped r47, phase-0 known-method leg, windows-share leg); pending = 7 `#[ignore]` anchors (5 events + 2 experimental + 0 mcp); recomputed by anchored grep (373 `official_*` `#[test]`/`#[tokio::test]` attrs − 7 ignores = 366); bot block confirms 366/366, 7 pending (HEAD `cb49fc9`); newer suites in separate non-`official_*` files (`tests/automation_scheduler.rs`, `tests/blob_store.rs`, `tests/local_mcp_runtime.rs`) do not change the official count |
 | Upstream A | **57/57 pass, 0 fail** | 22 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot) and `browser-tunnel` 2 gated (r42); arithmetic vs the r36 ledger: 51/51 (20 files) + `process` 4 + `browser-tunnel` 2 = 57/57 (22 files) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2 |
 | Upstream C-partial | **36/36 pass, 0 fail** | 15 files (upstream-c `FILES=` list, grep-counted): `artifact` 1, `client-mcp` 6, `codemode-api` 1, `job` 1, `machine-workspace-routes` 2, `provider` 1, `remote-access` 3, `rpc-handler-errors` 2, `schema-error` 1, `session-admit-location` 1, `session-shell` 2, `vcs` 6, `video-generate` 2, `voice` 1, `worktree` 6 = 36 (per-file passes sum to 36 in the cached `upstream-c.json`, verified this round) |
@@ -271,16 +349,26 @@ What these numbers do **not** mean:
 
 ### Honest limitations
 
-1. **No JS plugin runtime.** Plugin routes and config shapes exist, but no
-   JS plugin package is executed: `ctx.experimental.artifact.transform`/S3
-   providers, `Plugin.define` hooks, plugin tools and arbitrary
-   `ctx.rpc.register` closures are absent. Plugin-backed artifact ports
-   and the 3 `official_mcp` RPC-registry ports (`broken/handler|schema|nope`)
-   remain structural in Rust alone. Upstream `provider` (upstream-c 1/1)
-   and `rpc-handler-errors` (upstream-c 2/2) now pass via the shim's
-   pending-plugin registry / captured `rpc.register` executor — shim
-   evidence, not Rust plugin execution (see `scripts/official-full.sh`,
-   `docs/r23-ledger.md`). The built-in Rust browser surface has landed
+1. **Scoped JS plugin slice only (no full plugin host).** An embedded
+   QuickJS engine (`rquickjs = "=0.15.0"`, `Cargo.toml`; `src/plugin_rpc.rs`,
+   per-location dedicated threads, process-lifetime registrations)
+   executes local Promise-flavour plugin files for `ctx.rpc.register`
+   (E-min slice, r47): the 3 `official_mcp` RPC-registry ports
+   (`broken/handler|schema|nope`) are active and genuine (handler/schema
+   defects → fixed 500 `rpc.internal`, unknown method on a known id →
+   `rpc.method_not_found`). Still absent: Effect-flavour plugins (refused
+   at load, no Effect emulation), npm/remote packages, TypeScript
+   sources, plugin tools/hooks (`Plugin.define` session/permission/tool/
+   command transforms), host event-bus publication for
+   `registration.events.emit` (in-process `ctx.rpc.client` calls are real
+   and emitted events are queued host-side and drained via `drain_events`,
+   but no coordinator publishes drained events onto the bus yet), and
+   `ctx.experimental.artifact.transform`/S3 providers —
+   plugin-backed artifact ports remain structural. Upstream `provider`
+   (upstream-c 1/1) and `rpc-handler-errors` (upstream-c 2/2) passes via
+   the shim remain shim evidence (see `scripts/official-full.sh`,
+   `docs/r23-ledger.md`); the Rust trio above is the in-binary evidence.
+   The built-in Rust browser surface has landed
    since the r23 assessment: `experimental.browser`
    (`attach`/`state`/`command`/`result`/`tunnel.*`) in
    `routes_misc::rpc_call`, the 30 s single-use ticket gateway
@@ -290,24 +378,35 @@ What these numbers do **not** mean:
    ServerProcess shim + this Rust RPC/gateway surface,
    `scripts/official-full.sh` ROWS, commit `a8a8651`) — that supersedes
    the r36 §1 row-2 runner status only: the gated pass is shim+RPC
-   evidence, and general JS plugin execution in the Rust binary remains
-   absent as above (`docs/r23-browser-tunnel.md` for the original
-   protocol map, `docs/r41-browser-tunnel.md` for the pre-fix probe).
+   evidence (the upstream `opencode.browser` plugin itself is not
+   executed in-binary), and beyond the scoped r47 slice general JS
+   plugin execution in the Rust binary remains absent as above
+   (`docs/r23-browser-tunnel.md` for the original protocol map,
+   `docs/r41-browser-tunnel.md` for the pre-fix probe).
 2. **workerd deferred.** There is no `src/workerd.rs`, Durable-Object storage
    or replacement service graph. A password-gated `/api/info` can satisfy the
    first profile assertion, but there is no workerd runtime behind it; the
    machine-link `WebSocketPair` port is still `#[ignore]`d.
-3. **Iroh deferred (transport only).** Landed: the dependency-free
-   2-byte carrier codec (`src/machine_carrier.rs`, per `docs/r17-iroh.md`),
-   Noise XX handshake + Ed25519 home identity (`src/machine_noise.rs`;
-   persistent home seed in `src/machine.rs`), streammux
-   (`src/tunnel_mux.rs`), and Frames/Link hello/refusal/rekey over the
-   WebSocket carrier (`src/tunnel_ws.rs`, black-box interop in
-   `official_experimental`). Absent: no `iroh` dependency, endpoint
-   lifecycle, QUIC dial/relay, or machine driver over Iroh.
-   `MachineStore` is invite/ticket bookkeeping only, so
-   `machine-iroh.test.ts` does not go green — do not claim machine-Iroh
-   parity (`docs/r36-final-assessment.md` §1 row 8, §4.3).
+3. **Iroh transport landed; upstream `machine-iroh.test.ts` NOT-RUN.**
+   Landed: the `iroh = "=1.7.0"` dependency (`Cargo.toml`), endpoint
+   lifecycle (lazy singleton bound from the persisted home seed,
+   `src/machine_iroh.rs::home_endpoint`), relay modes from
+   `experimental.machine_relays` (`RelaysConfig`), by-id QUIC dial
+   (`dial_reach`/`dial_endpoint`), and the QUIC serve loop
+   (`tunnel_ws::spawn_machine_iroh_serve` →
+   `machine_iroh_serve_loop`, `endpoint.accept()`), alongside the
+   2-byte carrier codec (`src/machine_carrier.rs`, per
+   `docs/r17-iroh.md`), Noise XX handshake + Ed25519 home identity
+   (`src/machine_noise.rs`; persistent home seed in `src/machine.rs`),
+   streammux (`src/tunnel_mux.rs`), and Frames/Link hello/refusal/rekey
+   over the WebSocket carrier (`src/tunnel_ws.rs`, black-box interop in
+   `official_experimental`). Home-side peer driver dispatch landed
+   r42–r46 (`src/machine_driver.rs`). Still NOT-RUN: the upstream
+   `machine-iroh.test.ts` harness itself (TS-fixture carrier/binding
+   units; transport equivalents tested in-crate/over real QUIC —
+   `docs/r47-waivers-final.md` §3), and the worker↔worker data plane is
+   the external `opencode-worker` binary (P4) — do not claim full
+   upstream machine-Iroh parity for the upstream file.
 4. **20 upstream files are NOT-RUN** (49 unique runnable of 69 files in
    `scripts/official-full.sh` computed table at HEAD `a29c5a5`:
    `--check` OK, 69 embedded = 69 on disk; runner mentions
@@ -352,20 +451,32 @@ What these numbers do **not** mean:
    permanent storage codes (13/8/11/26/14) propagate typed messages at
    sync sites (transient 5/6/10 swallow+log), and upstream
    `defect-response.test.ts` remains NOT-RUN (connection-affine). Machine
-   routes still use a static duplicate store; space has no upstream
-   DB/offline layer; automation has no background scheduler (lazy tick);
-   artifact has only the local provider; config providers dispatch by
+   routes still use a static duplicate store; space uses a JSON sidecar
+   (no upstream SQLite transaction/offline layer); artifact has only the local provider; config providers dispatch by
    package to OpenAI-compatible chat, Anthropic Messages, Google
-   GenerateContent, or Azure chat completions (Bedrock/`google-vertex`
-   unclaimed; see Provider stack). Sync tools/DB still block the async
-   prompt loop.
+   GenerateContent, Azure chat completions, or AWS Bedrock Converse
+   streaming (`google-vertex`/Bedrock Mantle unclaimed; see Provider stack).
+   Local stdio MCP tools run end-to-end (handshake, paginated `tools/list`,
+   `tools/call`, lazy `list_changed` refresh, respawn), but there is still
+   no remote MCP runtime, no MCP resources/prompts/skills surface beyond an
+   empty `/api/mcp/resource` catalog, and no real MCP Apps calls (the app
+   call route returns a stub `isError` body). Blob storage is DB-first with
+   a bounded 512 MiB upload limit on `POST /api/experimental/blob`, but the
+   upload body is still buffered in memory and session import / fs write
+   keep the 2 MiB default body limit. Automation's background scheduler
+   (`spawn_automation_scheduler`) covers `at`/`every`/`cron` with per-id
+   claims and disabled-directory skip (plus lazy ticks on list/get/resume);
+   event triggers remain rejected over stateless HTTP.
+   Sync tools/DB still block the async prompt loop.
 7. **Key-gated provider paths.** Go/OpenRouter live smokes and live
    `generate_text` are manual and never CI. Voice is workspace-entitlement
    blocked and cannot be fixed with a key/header (`docs/r17-voice.md`); video
    lifecycle needs a fake provider (the blob/Range leg is Rust-ready,
-   `docs/r17-video.md`). The 366-test figure (373 attrs − 7 anchored
-   ignores, recomputed r47; last bot-confirmed block 361/361 at
-   `487a8c8`) is hermetic and excludes these.
+   `docs/r17-video.md`). The 366-test figure (373 `official_*` attrs − 7 anchored
+   ignores; bot block 366/366 at `cb49fc9`) is hermetic and excludes
+   these; `tests/automation_scheduler.rs`, `tests/blob_store.rs`, and
+   `tests/local_mcp_runtime.rs` are separate suites outside `official_*`
+   and do not change the 366/7 count.
    Live Go smoke re-verified r45 (`docs/r45-live-smoke.md`): exit 0,
    `deepseek-v4.1-flash` persisted (glm-5.2 leg provider-entitlement).
 8. **Benchmark scope.** Single machine, single sequential run, warm catalog
@@ -389,18 +500,17 @@ What these numbers do **not** mean:
   `#[tokio::main]`), `src/storage.rs` (`Db::open`, `in_memory`, schema),
   `src/session.rs` (`Engine`, inbox/revert fields), `src/tools.rs`
   (`tool_defs`), `src/pty_ws.rs` (`PtyHub`, `PersistentPtyHub`, spawn/resize
-  comments), `src/space.rs` (`SpaceStore::new`/sidecar), `src/machine.rs`
+  comments), `src/space.rs` (`SpaceStore::with_db_path`/sidecar), `src/machine.rs`
   (`MachineStore`), the machine/artifact/automation sections of
   `src/routes_misc.rs`, and `src/providers/config_provider.rs`/`go.rs`.
-- Route count from `docs/route-coverage.md` (212 registered / 0 missing; 176
-  `.route` registrations, 231 method bindings, 18 extra routes).
+- Route count from `docs/route-coverage.md` (212 registered / 0 missing; 178
+  `.route(...)` registrations, 234 method bindings, 18 extra routes).
 - Pending count re-checked in r47 with the anchored grep
   (`^\s*#\[ignore\b` over `tests/official_*.rs`, plus a
   `#[test]`/`#[tokio::test]` attr count): 7 = 5 events + 2 experimental
   + 0 mcp (373 attrs − 7 anchored ignores = 366 active). The three
   round-19 auth regressions are active, so the ported suite is
-  366 active / 0 fail locally — CI/bot corroboration on this push
-  (last confirmed block: 361/361 at `487a8c8`).
+  366 active / 0 fail — bot-confirmed block: 366/366 at `cb49fc9`.
 - A/B/C sums re-run in r44 after the tmpfs harness restore
   (`docs/r44-harness-restore.md`, full matrix exit 0): A 57/57
   across 22 files, B 42/42 across 13 files, C 36/36 across 15 files.
@@ -426,7 +536,8 @@ What these numbers do **not** mean:
   21,940 KiB release, 415 models).
 - Cross-checks: `docs/r17-remaining.md` (dated r17 audit: 18 pending
   capability buckets at that time; superseded by the anchored HEAD count
-  above, 10), `docs/r17-iroh.md` (defer Iroh, carrier first),
+  above, 7), `docs/r17-iroh.md` (dated r17 defer-Iroh audit: carrier
+  first; transport has since landed r42–r44, see limitation 3),
   `docs/r18-createroutes.md` (dated r18 audit: 30 NOT-RUN C files at that
   time and createRoutes ceiling; current HEAD `a29c5a5`:
   **20 NOT-RUN / 49 runnable-unique** per the `scripts/official-full.sh`

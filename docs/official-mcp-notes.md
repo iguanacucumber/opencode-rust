@@ -27,9 +27,9 @@ Read before asserting, per assignment. Stub helpers:
 |---|---|---|---|
 | `GET /api/info` | Bare `{version,pid,hostname,urls:[http://127.0.0.1:{OPENCODE_RUST_PORT}],paths:{tmp:"/tmp/opencode"},capabilities:{persistentPty:true}}` (main.rs:51-61, route :321) | Bare `ServerInfo` with exactly those fields (protocol/src/groups/server.ts:5-21,45-47) | ✅ shape matches — **active** |
 | `GET /api/mcp` | `located(dir, [])` — `list_mcp` stub (routes_misc.rs:35,642) | `Location.response(Array(Mcp.Server))`, `mcp.list` (protocol/src/groups/mcp.ts:29-32; element `{name,status,title?,integrationID?}`, schema/src/mcp.ts:120-128) | ✅ empty case matches — **active** (empty only) |
-| `GET /api/plugin` | `located(dir, [])` — `list_plugins` stub (routes_misc.rs:34,638) | `Location.response(Array(Plugin.Info))`, `plugin.list` (protocol/src/groups/plugin.ts:10-13) | ✅ empty case matches — **active** (empty only) |
+| `GET /api/plugin` | `located(dir, Plugin.Info[])` — builtin `opencode.browser` first, then active local Promise plugins loaded in `plugin_rpc` sorted by id (lazy: never-loaded locations list only builtin) | `Location.response(Array(Plugin.Info))`, `plugin.list` (protocol/src/groups/plugin.ts:10-13) | ✅ builtin + loaded local inventory — **active** |
 | `GET /api/mcp/resource` | `located(dir, [])` — `accept_list` (routes_misc.rs:629-631,643) | `data:{resources:[],templates:[]}` (`ResourceCatalog`, schema/src/mcp.ts:148-152; route protocol/src/groups/mcp.ts:109-112) | ❌ data is `[]`, not the catalog object — ignored, P0 |
-| `GET /api/plugin/gui`, `POST /api/plugin/check`, `POST /api/plugin/update` | `located(dir, {})` — `accept_empty` (routes_misc.rs:626-628,639-641) | gui → `Plugin.GuiBundle` or `PluginNotFoundError`; check → `Array(Plugin.Info)` or 400; update → **204** or 400/503 (protocol/src/groups/plugin.ts:23-74) | ❌ object stub diverges on all three (adjacent audit finding; no dedicated test in this file) |
+| `GET /api/plugin/gui`, `POST /api/plugin/check`, `POST /api/plugin/update` | Real handlers: gui resolves prebuilt CommonJS `./gui-experimental` bundle (`Plugin.GuiBundle`, 400 missing id, 404 `PluginNotFoundError`); check validates optional `target` and returns inventory array; update validates `targets`, empty → **204** (protocol/src/groups/plugin.ts:23-74) | gui → `Plugin.GuiBundle` or `PluginNotFoundError`; check → `Array(Plugin.Info)` or 400; update → **204** or 400/503 | ✅ implemented (package manager absent: non-empty valid update targets → 503) — **active** |
 | `PUT/DELETE /api/experimental/mcp/:server`, `.../connect`, `.../disconnect` | **Not registered** → HTML fallback (main.rs:271-273,344; GET-only fallback) | 204 on success, `McpServerNotFoundError` on remove/connect/disconnect (protocol/src/groups/mcp.ts:43-107; handlers/mcp.ts:40-71) | ❌ missing — ignored, P1 |
 | `POST /api/experimental/mcp/:server/app/call`, `.../app/resource` | **Not registered** | `Location.response(...)`; errors `ForbiddenError`/`SessionNotFoundError`(/`McpServerNotFoundError` for resource) (protocol/src/groups/mcp.ts:123-164; handlers/mcp.ts:79-117) | ❌ missing — ignored, P1 |
 | `GET /api/experimental/client-mcp` (WS), `POST .../client-mcp/token` | **Not registered** | WS upgrade, one JSON-RPC message per text frame; token mint behind preflight header + origin check (protocol/src/groups/mcp.ts:166-210; handlers/mcp.ts:118-206) | ❌ missing — ignored, P3 |
@@ -87,10 +87,10 @@ real assertions when the corresponding priority lands.
 1. `GET /api/mcp/resource`: change `accept_list` data `[]` →
    `{resources:[],templates:[]}` (located). Unblocks
    `mcp_resource_catalog_shape`.
-2. Adjacent same-file fixes: `POST /api/plugin/check` data `{}`
-   → `[]`; `POST /api/plugin/update` → 204 No Content;
-   `GET /api/plugin/gui` → bundle or `PluginNotFoundError`
-   (protocol/src/groups/plugin.ts:23-74). No tests yet; add when fixed.
+2. Adjacent same-file fixes (done, gap audit #5): `POST /api/plugin/check`
+   returns inventory; `POST /api/plugin/update` → 204 No Content for empty
+   targets; `GET /api/plugin/gui` serves bundle or `PluginNotFoundError`
+   (protocol/src/groups/plugin.ts:23-74); covered in `tests/official_mcp.rs`.
 
 ### P1 — MCP routes, plugin RPC, service status (no WS)
 

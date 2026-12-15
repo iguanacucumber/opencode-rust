@@ -2497,11 +2497,14 @@ impl Engine {
     /// atomic without a tx spanning both (r20-G7), so on ref failure
     /// a blob this call just stored is deleted iff nothing references
     /// or catalogues it (`delete_blob` needs no schema change);
-    /// pre-existing/shared/catalogued blobs are kept. Returns `true`
-    /// iff this call inserted a new ref — a pre-existing identical
-    /// `(hash, session, message)` triple is not owned by this call
-    /// (so a later import-failure sweep must not roll it back).
-    pub(crate) fn record_import_blob_ref(&self, hash: &str, session_id: &str, message_id: &str) -> bool {
+    /// pre-existing/shared/catalogued blobs are kept. `stored_here` is
+    /// true only when the caller's `put_blob` created the row (not when
+    /// an identical blob already existed), so an `add_ref` failure never
+    /// deletes a pre-existing blob. Returns `true` iff this call inserted
+    /// a new ref — a pre-existing identical `(hash, session, message)`
+    /// triple is not owned by this call (so a later import-failure sweep
+    /// must not roll it back).
+    pub(crate) fn record_import_blob_ref(&self, hash: &str, session_id: &str, message_id: &str, stored_here: bool) -> bool {
         let pre_existing = self
             .db
             .refs_for_blob(hash)
@@ -2516,7 +2519,7 @@ impl Engine {
             Ok(()) => !pre_existing,
             Err(e) => {
                 tracing::error!("failed to record blob {hash} reference for session {session_id} message {message_id}: {e}");
-                if !self.blob_is_catalogued(hash) && !self.db.blob_referenced(hash) {
+                if stored_here && !self.blob_is_catalogued(hash) && !self.db.blob_referenced(hash) {
                     if let Err(de) = self.db.delete_blob(hash) {
                         tracing::error!("failed to remove unreferenced blob {hash} for session {session_id} message {message_id}: {de}");
                     }
@@ -2527,26 +2530,27 @@ impl Engine {
     }
 
     /// r32-4: rollback sweep for a failed import externalize
-    /// (r20-G7 atomicity debt, bounded mitigation): for each distinct
-    /// hash `put_blob`-stored during the failed call, drop only the
-    /// refs this call added, then delete the blob row iff no other
-    /// ref (either keying) and no catalog row names it. Shared or
-    /// catalogued blobs keep their bytes (this call's refs are still
-    /// rolled back, leaving pre-existing refs/catalog intact). Blobs
-    /// not stored by this call are never touched — unlike
-    /// `release_refs_for_messages`, which would also release
-    /// pre-existing refs of the same messages. Residual divergence:
-    /// put+ref+the later `import_session_at` still span separate
-    /// steps (no tx), so a failure after this fn's caller returns
-    /// `Ok` (e.g. an import conflict) is not swept here.
+    /// (r20-G7 atomicity debt, bounded mitigation): drop only the refs
+    /// this call added (under either blob keying), then delete a blob
+    /// row iff this call newly stored it (`stored`) and no other ref
+    /// (either keying) and no catalog row names it. Pre-existing blobs
+    /// are never deleted even when they become unreferenced after the
+    /// rollback; shared or catalogued blobs keep their bytes (this
+    /// call's refs are still rolled back, leaving pre-existing
+    /// refs/catalog intact). Unlike `release_refs_for_messages`, which
+    /// would also release pre-existing refs of the same messages, only
+    /// tracked `(hash, message)` triples are removed. Callers invoke
+    /// this both on externalize's own partial-failure paths and from
+    /// `session_import` when `import_session_at` rejects the payload.
     pub(crate) fn sweep_import_blobs(&self, session_id: &str, stored: &[String], added_refs: &[(String, String)]) {
         let mut hashes: Vec<&str> = Vec::new();
-        for hash in stored {
-            if !hashes.contains(&hash.as_str()) {
+        for hash in stored.iter().map(String::as_str).chain(added_refs.iter().map(|(h, _)| h.as_str())) {
+            if !hashes.contains(&hash) {
                 hashes.push(hash);
             }
         }
         for hash in hashes {
+            let stored_here = stored.iter().any(|h| h == hash);
             let owned_mids: Vec<&str> = added_refs.iter().filter(|(h, _)| h == hash).map(|(_, m)| m.as_str()).collect();
             let referenced_elsewhere = self.db.refs_for_hash(hash).iter().any(|row| {
                 let owned = row.get("blobID").and_then(|v| v.as_str()) == Some(hash)
@@ -2582,7 +2586,7 @@ impl Engine {
                     tracing::error!("failed to remove import blob {hash} references for session {session_id}: {e}");
                 }
             }
-            if refs_removed && !catalogued && !referenced_elsewhere {
+            if stored_here && refs_removed && !catalogued && !referenced_elsewhere {
                 if let Err(de) = self.db.delete_blob(hash) {
                     tracing::error!("failed to remove unreferenced blob {hash} for session {session_id}: {de}");
                 }
@@ -3020,14 +3024,29 @@ impl Engine {
             }
         };
 
+        // Local stdio MCP servers are started (async process spawn) and given a
+        // bounded startup grace before the first step builds tool defs, so a
+        // prompt works even if no location/fs request triggered `ensure` first.
+        {
+            let directory = self.directory.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                crate::mcp_runtime::ensure_mcp_for_location(&directory);
+                crate::mcp_runtime::await_local_mcp_startup(&directory, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+            })
+            .await
+            {
+                tracing::warn!("local MCP startup preparation failed: {error}");
+            }
+        }
+
         // Model-visible catalog: tools whole-action denied by `tool.use`
         // policy are hidden before the provider sees them (upstream
         // `isActionDenied`); execution-time enforcement still applies to
         // resource-specific denies and `experimental.tool.auto` asks.
-        // Attached client-MCP defs are merged per step inside the loop
-        // below (`attached_mcp_tool_defs`), so an attach/detach or a host
-        // `tools/list_changed` mid-loop is picked up like upstream
-        // `Mcp.tools()` running every step.
+        // Configured local MCP and attached client-MCP defs are rebuilt per
+        // step inside the loop, so a child respawn, server list change, or
+        // attach/detach mid-loop is picked up like upstream `Mcp.tools()`
+        // running every step.
         let base_tool_defs = tools::visible_tool_defs(&self.directory);
         let max_steps = max_steps_from_env();
         let system = system_prompt(&self.directory);
@@ -3042,12 +3061,29 @@ impl Engine {
             if !system.is_empty() {
                 msgs.insert(0, ChatMessage::text("system", system.clone()));
             }
-            // Attached client-MCP tools for this step (round26-4): merge
-            // over the built-ins, attached shadowing any same-named base
-            // def (`merge_attached_mcp_tool_defs`). `attached_mcp` also
-            // drives execution dispatch below.
-            let attached_mcp = attached_mcp_tool_defs(&self.directory);
-            let tool_defs = merge_attached_mcp_tool_defs(base_tool_defs.clone(), &attached_mcp);
+            // Local configured + attached client-MCP tools for this step:
+            // local runtime tools contribute mapped defs (filtered by
+            // `tool.use` deny), attached tools shadow same-named local/base
+            // defs (`merge_attached_mcp_tool_defs`). The blocking ensure +
+            // snapshot/refresh runs off the async worker. `mcp_tools` also
+            // drives permission assertions and execution dispatch below.
+            let mcp_tools = {
+                let directory = self.directory.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::mcp_runtime::ensure_mcp_for_location(&directory);
+                    crate::mcp_runtime::await_local_mcp_startup(&directory, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+                    mcp_tool_routes_for_step(&directory)
+                })
+                .await
+                {
+                    Ok(tools) => tools,
+                    Err(error) => {
+                        tracing::warn!("local MCP tool refresh failed: {error}");
+                        Vec::new()
+                    }
+                }
+            };
+            let tool_defs = merge_attached_mcp_tool_defs(base_tool_defs.clone(), &mcp_tools);
             let started = now_ms();
             let assistant_id = gen_id("msg");
             let mut stream = match provider.stream_chat(&model, &msgs, &tool_defs, session_id, trace_headers).await {
@@ -3291,19 +3327,19 @@ impl Engine {
                     && !cancelled_during_tools
                     && !lock_unpoisoned(&self.cancelled).contains(session_id)
                 {
-                    // Attached MCP tools assert under their mapped name
-                    // with `resources: ["*"]`/`save: ["*"]` (upstream
-                    // McpTool `permission.assert`, tool/mcp.ts:105-111);
-                    // local tools keep their derived request. Machine
-                    // tools (round46 P3) yield the upstream assert
-                    // sequence (external_directory, read, edit, ...),
-                    // each evaluated in order below — the closest Rust
-                    // shape to upstream's per-assert `Permission.assert`
+                    // MCP tools (configured local and attached client) assert
+                    // under their mapped name with `resources: ["*"]`/`save:
+                    // ["*"]` (upstream McpTool `permission.assert`,
+                    // tool/mcp.ts:105-111); local built-ins keep their
+                    // derived request. Machine tools (round46 P3) yield the
+                    // upstream assert sequence (external_directory, read,
+                    // edit, ...), each evaluated in order below — the closest
+                    // Rust shape to upstream's per-assert `Permission.assert`
                     // calls (see the mapping table in tools.rs).
                     let requests: Vec<tools::ToolPermissionRequest> =
-                        match attached_mcp.iter().find(|(attached, _)| attached.mapped_name == call.name) {
-                            Some((attached, _)) => vec![tools::ToolPermissionRequest {
-                                action: attached.mapped_name.clone(),
+                        match mcp_tools.iter().find(|(route, _)| route.mapped_name == call.name) {
+                            Some((route, _)) => vec![tools::ToolPermissionRequest {
+                                action: route.mapped_name.clone(),
                                 resources: vec!["*".to_string()],
                                 save: vec!["*".to_string()],
                             }],
@@ -3439,24 +3475,66 @@ impl Engine {
                     )
                 } else if let Some((error_type, message)) = &permission_block {
                     tool_error_part(&call.id, &call.name, input, error_type, message, started, now_ms(), false)
-                } else if let Some((attached, _)) = attached_mcp.iter().find(|(a, _)| a.mapped_name == call.name) {
-                    // Attached client-MCP dispatch (round26-4): relay to
-                    // the attached host instead of local execution. The
-                    // relay stamps `_meta["ai.opencode/sessionID"]`,
-                    // fails promptly on disconnect (pending calls are
-                    // rejected by the socket handler) and otherwise
-                    // times out per the attached execution timeout, so
-                    // a dead host settles as a tool error here, never a
-                    // hung prompt. A cancel that landed mid-relay
-                    // settles the call as aborted.
-                    let relay = crate::pty_ws::client_mcp_call_tool(
-                        &self.directory,
-                        &attached.server,
-                        &attached.tool,
-                        Some(&call.input),
-                        Some(session_id),
-                    )
-                    .await;
+                } else if let Some((route, _)) = mcp_tools.iter().find(|(route, _)| route.mapped_name == call.name) {
+                    let result = match route.source {
+                        McpToolSource::Attached => {
+                            // Attached client-MCP dispatch (round26-4): relay to
+                            // the attached host instead of local execution. The
+                            // relay stamps `_meta["ai.opencode/sessionID"]`,
+                            // fails promptly on disconnect (pending calls are
+                            // rejected by the socket handler) and otherwise
+                            // times out per the attached execution timeout, so
+                            // a dead host settles as a tool error here, never a
+                            // hung prompt. A cancel that landed mid-relay
+                            // settles the call as aborted.
+                            crate::pty_ws::client_mcp_call_tool(
+                                &self.directory,
+                                &route.server,
+                                &route.tool,
+                                Some(&call.input),
+                                Some(session_id),
+                            )
+                            .await
+                        }
+                        McpToolSource::Local => {
+                            // Configured local stdio MCP dispatch: run the
+                            // blocking runtime call off the async worker and
+                            // cooperatively cancel its pending JSON-RPC wait
+                            // when the session is interrupted.
+                            let cancel_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let directory = self.directory.clone();
+                            let server = route.server.clone();
+                            let tool = route.tool.clone();
+                            let arguments = call.input.clone();
+                            let sid = session_id.to_string();
+                            let token_for_call = Arc::clone(&cancel_token);
+                            let mut joined = tokio::task::spawn_blocking(move || {
+                                crate::mcp_runtime::call_tool_blocking_cancellable(
+                                    &directory,
+                                    &server,
+                                    &tool,
+                                    &arguments,
+                                    Some(&sid),
+                                    Some(&token_for_call),
+                                )
+                            });
+                            loop {
+                                tokio::select! {
+                                    result = &mut joined => {
+                                        break match result {
+                                            Ok(result) => result,
+                                            Err(error) => Err(format!("MCP tool call task failed: {error}")),
+                                        };
+                                    }
+                                    () = tokio::time::sleep(Duration::from_millis(25)) => {
+                                        if lock_unpoisoned(&self.cancelled).contains(session_id) {
+                                            cancel_token.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
                     if lock_unpoisoned(&self.cancelled).contains(session_id) {
                         cancelled_during_tools = true;
                         tool_error_part(
@@ -3470,7 +3548,7 @@ impl Engine {
                             false,
                         )
                     } else {
-                        match relay {
+                        match result {
                             Ok(raw) => {
                                 let (is_error, text) = attached_mcp_call_result(&raw);
                                 if is_error {
@@ -3617,14 +3695,22 @@ impl Engine {
     }
 }
 
-/// One attached client-MCP tool as offered to the model: the upstream
-/// mapped name plus the `(server, raw tool)` pair execution dispatch
-/// relays with.
+/// Origin of an MCP tool route: attached client host or configured local
+/// stdio runtime. Attached routes win same-mapped-name conflicts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpToolSource {
+    Attached,
+    Local,
+}
+
+/// One MCP tool as offered to the model: the upstream mapped name plus the
+/// `(server, raw tool)` pair execution dispatch uses, and its origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct AttachedMcpTool {
+struct McpToolRoute {
     mapped_name: String,
     server: String,
     tool: String,
+    source: McpToolSource,
 }
 
 /// Upstream `normalizedName` (`tool/runtime.ts:377`): every character
@@ -3683,6 +3769,72 @@ fn attached_mcp_candidate_servers(directory: &str) -> Vec<String> {
     names
 }
 
+/// Build `(route, def)` from a raw MCP tool definition (attached or local):
+/// non-empty name and object `inputSchema` required, mapped name follows
+/// [`attached_mcp_mapped_name`], description defaults empty, and the schema
+/// `type` defaults to `"object"` (upstream client tools list mapping).
+fn mcp_tool_from_raw(server: &str, tool: &Value, source: McpToolSource) -> Option<(McpToolRoute, ToolDef)> {
+    let raw_name = tool.get("name").and_then(Value::as_str).filter(|name| !name.is_empty())?;
+    let schema = tool.get("inputSchema").filter(|schema| schema.is_object())?;
+    let mapped_name = attached_mcp_mapped_name(server, raw_name);
+    let mut parameters = schema.clone();
+    if let Some(object) = parameters.as_object_mut() {
+        object
+            .entry("type".to_string())
+            .or_insert_with(|| Value::String("object".to_string()));
+    }
+    Some((
+        McpToolRoute {
+            mapped_name: mapped_name.clone(),
+            server: server.to_string(),
+            tool: raw_name.to_string(),
+            source,
+        },
+        ToolDef {
+            name: mapped_name,
+            description: tool.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+            parameters,
+        },
+    ))
+}
+
+/// Whole-action `tool.use` deny probe for an MCP tool's mapped permission
+/// action (upstream `isActionDenied`). Shared by configured local and
+/// attached MCP defs.
+fn mcp_tool_action_denied(directory: &str, mapped_name: &str) -> bool {
+    let probe = tools::ToolPermissionRequest {
+        action: tools::tool_permission_action(mapped_name).to_string(),
+        resources: vec!["*".to_string()],
+        save: Vec::new(),
+    };
+    matches!(tools::decide_tool_policy(directory, &probe), tools::ToolPolicyDecision::Deny { .. })
+}
+
+/// Configured local stdio MCP tool defs for `directory`, sourced from the
+/// runtime's cached (lazily refreshed) `tools/list` catalogs. Malformed
+/// entries and mapped-name duplicates are dropped; schema/description/mapping
+/// rules match attached client MCP tools and `tool.use` deny hides tools.
+fn configured_mcp_tool_defs(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
+    let mut out: Vec<(McpToolRoute, ToolDef)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (server, tools) in crate::mcp_runtime::local_mcp_tools(directory) {
+        for tool in tools {
+            let Some((route, def)) = mcp_tool_from_raw(&server, &tool, McpToolSource::Local) else {
+                continue;
+            };
+            if !seen.insert(route.mapped_name.clone()) {
+                continue;
+            }
+            if mcp_tool_action_denied(directory, &route.mapped_name) {
+                continue;
+            }
+            out.push((route, def));
+        }
+    }
+    out.sort_by(|a, b| a.0.mapped_name.cmp(&b.0.mapped_name).then_with(|| a.0.server.cmp(&b.0.server)));
+    out
+}
+
 /// Attached client-MCP tool defs for `directory` as
 /// `(routing, model-visible def)` pairs, sorted by mapped name. Raw
 /// defs come from `client_mcp_attach_tools` (already filtered to
@@ -3690,72 +3842,64 @@ fn attached_mcp_candidate_servers(directory: &str) -> Vec<String> {
 /// time); malformed survivors and mapped-name duplicates are dropped,
 /// and whole-action `tool.use` denies hide the def like
 /// `visible_tool_defs` does for built-ins.
-fn attached_mcp_tool_defs(directory: &str) -> Vec<(AttachedMcpTool, ToolDef)> {
-    let mut out: Vec<(AttachedMcpTool, ToolDef)> = Vec::new();
+fn attached_mcp_tool_defs(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
+    let mut out: Vec<(McpToolRoute, ToolDef)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for server in attached_mcp_candidate_servers(directory) {
         let Some(tools) = crate::pty_ws::client_mcp_attach_tools(directory, &server) else {
             continue;
         };
         for tool in tools {
-            let Some(raw_name) = tool.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) else {
+            let Some((route, def)) = mcp_tool_from_raw(&server, &tool, McpToolSource::Attached) else {
                 continue;
             };
-            let Some(schema) = tool.get("inputSchema").filter(|schema| schema.is_object()) else {
-                continue;
-            };
-            let mapped_name = attached_mcp_mapped_name(&server, raw_name);
-            if !seen.insert(mapped_name.clone()) {
+            if !seen.insert(route.mapped_name.clone()) {
                 continue;
             }
-            // Whole-action deny hides the tool (upstream `isActionDenied`
-            // over the mapped permission action).
-            let probe = tools::ToolPermissionRequest {
-                action: tools::tool_permission_action(&mapped_name).to_string(),
-                resources: vec!["*".to_string()],
-                save: Vec::new(),
-            };
-            if matches!(tools::decide_tool_policy(directory, &probe), tools::ToolPolicyDecision::Deny { .. }) {
+            if mcp_tool_action_denied(directory, &route.mapped_name) {
                 continue;
             }
-            // Upstream's tool reconstruction defaults the schema `type`
-            // to `"object"` (`client.ts` tools list mapping).
-            let mut parameters = schema.clone();
-            if let Some(object) = parameters.as_object_mut() {
-                object.entry("type".to_string()).or_insert_with(|| serde_json::json!("object"));
-            }
-            out.push((
-                AttachedMcpTool {
-                    mapped_name: mapped_name.clone(),
-                    server: server.clone(),
-                    tool: raw_name.to_string(),
-                },
-                ToolDef {
-                    name: mapped_name,
-                    description: tool.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
-                    parameters,
-                },
-            ));
+            out.push((route, def));
         }
     }
     out.sort_by(|a, b| a.0.mapped_name.cmp(&b.0.mapped_name).then_with(|| a.0.server.cmp(&b.0.server)));
     out
 }
 
-/// Merge attached defs over the base catalog: any base def whose name
-/// a mapped attached tool claims is dropped (attached shadows
-/// configured/local of the same mapped name, upstream `Mcp.tools()`
-/// `index.ts:1394-1398`). Configured stdio MCP tools are not surfaced
-/// as defs in Rust today (`mcp_runtime` only spawns + handshakes), so
-/// in practice this filter is what keeps a future configured def from
-/// duplicating the attached one it shadows.
-fn merge_attached_mcp_tool_defs(base: Vec<ToolDef>, attached: &[(AttachedMcpTool, ToolDef)]) -> Vec<ToolDef> {
-    if attached.is_empty() {
+/// Combine configured local MCP routes with attached client-MCP routes:
+/// attached tools shadow a local tool of the same mapped name (upstream
+/// attached precedence, `Mcp.tools()` `index.ts:1394-1398`), both already
+/// deduped internally. Sorted by mapped name then server.
+fn combine_mcp_tool_routes(local: Vec<(McpToolRoute, ToolDef)>, attached: Vec<(McpToolRoute, ToolDef)>) -> Vec<(McpToolRoute, ToolDef)> {
+    let attached_names: HashSet<String> = attached.iter().map(|(route, _)| route.mapped_name.clone()).collect();
+    let mut combined: Vec<(McpToolRoute, ToolDef)> = local
+        .into_iter()
+        .filter(|(route, _)| !attached_names.contains(&route.mapped_name))
+        .collect();
+    combined.extend(attached);
+    combined.sort_by(|a, b| a.0.mapped_name.cmp(&b.0.mapped_name).then_with(|| a.0.server.cmp(&b.0.server)));
+    combined
+}
+
+/// All MCP tool routes offered this step for `directory` (configured local
+/// plus attached, attached precedence).
+fn mcp_tool_routes_for_step(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
+    let local = configured_mcp_tool_defs(directory);
+    let attached = attached_mcp_tool_defs(directory);
+    combine_mcp_tool_routes(local, attached)
+}
+
+/// Merge MCP defs (local + attached) over the base catalog: any base def
+/// whose name an MCP tool claims is dropped (MCP shadows same-named
+/// built-ins; attached MCP shadows configured local of the same mapped
+/// name via [`combine_mcp_tool_routes`]).
+fn merge_attached_mcp_tool_defs(base: Vec<ToolDef>, mcp_tools: &[(McpToolRoute, ToolDef)]) -> Vec<ToolDef> {
+    if mcp_tools.is_empty() {
         return base;
     }
-    let shadowed: HashSet<&str> = attached.iter().map(|(tool, _)| tool.mapped_name.as_str()).collect();
+    let shadowed: HashSet<&str> = mcp_tools.iter().map(|(route, _)| route.mapped_name.as_str()).collect();
     let mut out: Vec<ToolDef> = base.into_iter().filter(|def| !shadowed.contains(def.name.as_str())).collect();
-    out.extend(attached.iter().map(|(_, def)| def.clone()));
+    out.extend(mcp_tools.iter().map(|(_, def)| def.clone()));
     out
 }
 
@@ -7968,5 +8112,120 @@ mod handler_policy_parity_tests {
         // must simply not panic (the wired site exercises it for real
         // when a subscriber is present).
         super::log_message_decode_failure(&super::error_ref(), "ses_handler_policy", "msg_1");
+    }
+}
+
+#[cfg(test)]
+mod local_mcp_session_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn mcp_tool_mapping_defaults_schema_and_skips_malformed() {
+        let raw = serde_json::json!({
+            "name": "do.thing",
+            "description": "Does a thing",
+            "inputSchema": {"properties": {"q": {"type": "string"}}}
+        });
+        let (route, def) = mcp_tool_from_raw("my.server", &raw, McpToolSource::Local).expect("mapped");
+        assert_eq!(route.mapped_name, "my_server_do_thing");
+        assert_eq!(route.server, "my.server");
+        assert_eq!(route.tool, "do.thing");
+        assert_eq!(route.source, McpToolSource::Local);
+        assert_eq!(def.name, "my_server_do_thing");
+        assert_eq!(def.description, "Does a thing");
+        assert_eq!(def.parameters["type"], serde_json::json!("object"));
+        assert_eq!(def.parameters["properties"]["q"]["type"], serde_json::json!("string"));
+
+        for bad in [
+            serde_json::json!({"inputSchema": {"type": "object"}}),
+            serde_json::json!({"name": "", "inputSchema": {"type": "object"}}),
+            serde_json::json!({"name": "x"}),
+            serde_json::json!({"name": "x", "inputSchema": []}),
+            serde_json::json!("nope"),
+        ] {
+            assert!(mcp_tool_from_raw("s", &bad, McpToolSource::Local).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn combined_mcp_routes_attached_shadow_local_and_base() {
+        let local_tool = serde_json::json!({
+            "name": "echo",
+            "description": "local echo",
+            "inputSchema": {"type": "object"}
+        });
+        let local_other = serde_json::json!({
+            "name": "other",
+            "description": "local other",
+            "inputSchema": {"type": "object"}
+        });
+        let attached_tool = serde_json::json!({
+            "name": "echo",
+            "description": "attached echo",
+            "inputSchema": {"type": "object"}
+        });
+        let local = vec![
+            mcp_tool_from_raw("srv", &local_tool, McpToolSource::Local).unwrap(),
+            mcp_tool_from_raw("srv", &local_other, McpToolSource::Local).unwrap(),
+        ];
+        let attached = vec![mcp_tool_from_raw("srv", &attached_tool, McpToolSource::Attached).unwrap()];
+        let combined = combine_mcp_tool_routes(local, attached);
+        assert_eq!(combined.len(), 2, "{combined:?}");
+        let echo = combined.iter().find(|(r, _)| r.mapped_name == "srv_echo").expect("echo");
+        assert_eq!(echo.0.source, McpToolSource::Attached, "attached shadows local");
+        assert_eq!(echo.1.description, "attached echo");
+        assert!(combined.iter().any(|(r, _)| r.mapped_name == "srv_other"));
+
+        let base = vec![
+            ToolDef {
+                name: "srv_echo".to_string(),
+                description: "builtin collision".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+            ToolDef {
+                name: "bash".to_string(),
+                description: "shell".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        ];
+        let merged = merge_attached_mcp_tool_defs(base, &combined);
+        let names: Vec<&str> = merged.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"bash"));
+        assert!(names.contains(&"srv_other"));
+        assert_eq!(names.iter().filter(|n| **n == "srv_echo").count(), 1);
+        assert_eq!(merged.iter().find(|d| d.name == "srv_echo").unwrap().description, "attached echo");
+    }
+
+    #[test]
+    fn mcp_tool_policy_denies_mapped_action() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("opencode-rust-session-mcp-policy-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("opencode.json"),
+            r#"{"policies":[{"action":"tool.use","resource":"srv_echo:*","effect":"deny"}]}"#,
+        )
+        .unwrap();
+        let dir_str = dir.display().to_string();
+        assert!(mcp_tool_action_denied(&dir_str, "srv_echo"));
+        assert!(!mcp_tool_action_denied(&dir_str, "srv_other"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_call_result_projection_covers_text_resource_and_error_fallbacks() {
+        let text = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "one"},
+                {"type": "resource_link", "uri": "file:///x"},
+                {"type": "resource", "resource": {"uri": "file:///y"}}
+            ]
+        });
+        assert_eq!(attached_mcp_call_result(&text), (false, "one\nfile:///x\nfile:///y".to_string()));
+        let err = serde_json::json!({"isError": true, "content": []});
+        assert_eq!(attached_mcp_call_result(&err), (true, "MCP tool returned an error".to_string()));
+        let structured = serde_json::json!({"structuredContent": {"ok": 1}});
+        assert_eq!(attached_mcp_call_result(&structured), (false, "{\"ok\":1}".to_string()));
     }
 }

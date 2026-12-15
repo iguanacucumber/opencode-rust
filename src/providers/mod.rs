@@ -4,8 +4,8 @@ pub mod openrouter;
 
 use crate::types::{ChatMessage, ModelInfo, Provider, ProviderInfo, StreamEvent};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
 
 // --- Provider request retries (429/5xx backoff, retry-after) ---
 //
@@ -240,6 +240,146 @@ where
             }
         }
     }
+}
+
+// --- Active integration credentials (DB-backed credential store bridge) ---
+//
+// Credentials live in SQLite (`Db::*_credential`) and are selected per
+// integration there. The coordinator loads the active entries after startup
+// and after every credential mutation and calls `Registry::apply_active_credentials`
+// (or the free `apply_active_credentials` / `set_active_credentials`).
+// Providers resolve the active credential at request time, so switching or
+// deleting a credential changes the next request without a restart. This
+// module-level map is process-wide because credentials are global in this
+// server (one registry per process); each provider only consults it when it
+// was built for the registry/from-`from_env` (direct test constructors opt
+// out and can use `set_integration_credential` instead).
+
+static ACTIVE_CREDENTIAL_KEYS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+
+fn active_credential_keys() -> &'static RwLock<HashMap<String, String>> {
+    ACTIVE_CREDENTIAL_KEYS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Active API key/access token currently resolved for `integration_id`.
+/// This is the request-time lookup used by providers; `None` means fall back
+/// to configured/environment credentials.
+#[must_use]
+pub fn integration_credential_key(integration_id: &str) -> Option<String> {
+    let guard = active_credential_keys().read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(integration_id).cloned()
+}
+
+fn credential_secret_from_value(value: &Value) -> Option<String> {
+    match value.get("type").and_then(Value::as_str) {
+        Some("key") => value
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(ToOwned::to_owned),
+        Some("oauth") => value
+            .get("access")
+            .and_then(Value::as_str)
+            .filter(|access| !access.is_empty())
+            .map(ToOwned::to_owned),
+        _ => None,
+    }
+}
+
+/// Extract the usable secret string from a wire `Credential.Entry` (or a
+/// bare `Credential.Value`) for provider auth. Key credentials yield
+/// `value.key`; OAuth credentials yield `value.access` (upstream
+/// `nativeCredentialSettings` maps both to the provider apiKey/token).
+#[must_use]
+pub fn credential_entry_secret(entry: &Value) -> Option<String> {
+    let raw = entry.get("value").unwrap_or(entry);
+    let value = match raw {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(parsed) if parsed.is_object() => parsed,
+            _ => serde_json::json!({"type": "key", "key": text}),
+        },
+        other => other.clone(),
+    };
+    credential_secret_from_value(&value)
+}
+
+/// Replace the process-wide active credential map from wire credential
+/// entries (the result of `Db::list_credentials` or
+/// `Db::active_credentials_map().values()`). Entries with `active: false`
+/// are ignored; for each integration whose selected entry is a key or OAuth
+/// credential, its secret becomes the request-time provider credential.
+/// Any integration without a usable active entry falls back to configured
+/// / environment credentials. Pass an empty slice to clear all overrides.
+pub fn apply_active_credentials(creds: &[Value]) {
+    let mut next: HashMap<String, String> = HashMap::new();
+    for entry in creds {
+        if entry.get("active").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let Some(integration_id) = entry
+            .get("integrationID")
+            .or_else(|| entry.get("integrationId"))
+            .or_else(|| entry.get("integration_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        // Only entries carrying a credential `value` wrapper apply here; a
+        // bare value without integrationID is handled above.
+        if !entry.is_object() || !entry.as_object().is_some_and(|obj| obj.contains_key("value")) {
+            continue;
+        }
+        match credential_entry_secret(entry) {
+            Some(secret) => {
+                next.insert(integration_id.to_owned(), secret);
+            }
+            None => {
+                // Selected credential is not a key/OAuth value (e.g.
+                // external): it does not supply a static provider key, and
+                // it must not leave an older entry's secret active.
+                next.remove(integration_id);
+            }
+        }
+    }
+    let mut guard = active_credential_keys().write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = next;
+}
+
+/// Clear all process-wide active credential overrides (providers fall back
+/// to configured/environment keys).
+#[allow(dead_code)]
+pub fn clear_active_credentials() {
+    let mut guard = active_credential_keys().write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.clear();
+}
+
+/// Convenience coordinator hook mirroring [`Registry::apply_active_credentials`].
+#[allow(dead_code)]
+pub fn set_active_credentials(_registry: &Registry, creds: &[Value]) {
+    apply_active_credentials(creds);
+}
+
+#[cfg(test)]
+pub(crate) struct CredentialTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for CredentialTestGuard {
+    fn drop(&mut self) {
+        clear_active_credentials();
+    }
+}
+
+/// Serialize tests that mutate the process-wide active credential map and
+/// clear it before/after each test.
+#[cfg(test)]
+pub(crate) fn lock_credential_tests() -> CredentialTestGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    clear_active_credentials();
+    CredentialTestGuard { _lock: lock }
 }
 
 pub struct Registry {
@@ -817,6 +957,18 @@ impl Registry {
             *g = models;
         }
     }
+    /// Apply the active credential entries loaded from the DB (wire
+    /// `{id, integrationID, label, active, value}` values) to provider auth.
+    /// Replaces all previous overrides; call after startup and after every
+    /// credential create/update/activate/delete. Integration mapping:
+    /// `openrouter` -> OpenRouter (`Bearer`), `opencode` (or the
+    /// `opencode-go` alias) -> OpenCode Go (`Bearer`), and for config
+    /// providers their configured `integrationID` (or provider id when
+    /// absent) -> that provider's `apiKey`.
+    pub fn apply_active_credentials(&self, creds: &[Value]) {
+        apply_active_credentials(creds);
+    }
+
     pub fn merge_config(&mut self, cfg: &Value) {
         // Config-defined providers are catalogued below; qualifying
         // OpenAI-compatible entries also need a `Provider` impl or
@@ -825,7 +977,7 @@ impl Registry {
         // later config can retarget a provider.
         for provider in config_provider::collect_config_providers(cfg) {
             let id = provider.id.clone();
-            let provider: Arc<dyn Provider> = Arc::new(provider);
+            let provider: Arc<dyn Provider> = Arc::new(provider.with_registry_credentials());
             if let Some(existing) = self.providers.iter_mut().find(|existing| existing.id() == id) {
                 *existing = provider;
             } else {
@@ -1017,6 +1169,84 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn apply_active_credentials_maps_entries_and_ignores_inactive() {
+        let _guard = lock_credential_tests();
+        let registry = Registry {
+            providers: Vec::new(),
+            infos: Vec::new(),
+            models: RwLock::new(Vec::new()),
+        };
+        registry.apply_active_credentials(&[
+            json!({
+                "id": "cred_inactive",
+                "integrationID": "openrouter",
+                "label": "inactive",
+                "active": false,
+                "value": {"type": "key", "key": "inactive-key"}
+            }),
+            json!({
+                "id": "cred_or",
+                "integrationID": "openrouter",
+                "label": "or",
+                "active": true,
+                "value": {"type": "key", "key": "sk-or"}
+            }),
+            json!({
+                "id": "cred_oc",
+                "integrationID": "opencode",
+                "label": "oc",
+                "active": true,
+                "value": {"type": "oauth", "access": "oauth-access-token"}
+            }),
+            json!({
+                "id": "cred_ext",
+                "integrationID": "external-int",
+                "label": "ext",
+                "active": true,
+                "value": {"type": "external", "methodID": "m"}
+            }),
+        ]);
+        assert_eq!(integration_credential_key("openrouter").as_deref(), Some("sk-or"));
+        assert_eq!(integration_credential_key("opencode").as_deref(), Some("oauth-access-token"));
+        assert_eq!(integration_credential_key("external-int"), None);
+
+        // Replacing the map clears integrations absent from the new list.
+        set_active_credentials(
+            &registry,
+            &[json!({
+                "id": "cred_go",
+                "integrationID": "opencode-go",
+                "label": "go",
+                "active": true,
+                "value": {"type": "key", "key": "go-alias-key"}
+            })],
+        );
+        assert_eq!(integration_credential_key("openrouter"), None);
+        assert_eq!(integration_credential_key("opencode"), None);
+        assert_eq!(integration_credential_key("opencode-go").as_deref(), Some("go-alias-key"));
+
+        // A selected non-key value removes any earlier secret for that
+        // integration instead of leaking a stale key.
+        registry.apply_active_credentials(&[
+            json!({
+                "id": "cred_a",
+                "integrationID": "openrouter",
+                "active": true,
+                "value": {"type": "key", "key": "key-a"}
+            }),
+            json!({
+                "id": "cred_b",
+                "integrationID": "openrouter",
+                "active": true,
+                "value": {"type": "external", "methodID": "m"}
+            }),
+        ]);
+        assert_eq!(integration_credential_key("openrouter"), None);
+        clear_active_credentials();
+        assert_eq!(integration_credential_key("opencode-go"), None);
     }
 
     #[test]
@@ -1971,9 +2201,10 @@ const LIVE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5
 pub async fn fetch_all_live_models(registry: &Registry) -> Vec<ModelInfo> {
     let openrouter = openrouter::OpenRouterProvider::from_env();
     let openrouter_live = async move {
+        let key = openrouter.resolved_api_key();
         match tokio::time::timeout(
             LIVE_FETCH_TIMEOUT,
-            fetch_openrouter_models_live(&openrouter.client, &openrouter.base_url, openrouter.api_key.as_deref()),
+            fetch_openrouter_models_live(&openrouter.client, &openrouter.base_url, key.as_deref()),
         )
         .await
         {

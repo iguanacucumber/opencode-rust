@@ -1,6 +1,7 @@
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -869,6 +870,19 @@ fn blob_type_for_mime(mime: &str) -> &'static str {
     }
 }
 
+/// Decoded blob list cursor anchor (upstream `BlobStore.ListAnchor`). The
+/// handlers encode/decode the opaque base64url string; storage uses the
+/// fields for keyset pagination and carries the filter in the cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobListAnchor {
+    pub session_id: Option<String>,
+    pub mime: Option<String>,
+    pub time: i64,
+    pub id: String,
+    /// `true` when `direction == "previous"` (rows newer than the anchor).
+    pub previous: bool,
+}
+
 /// Row (selected with `BLOB_CATALOG_WIRE_COLUMNS`) -> full `Blob.Info` wire
 /// Value, durable across restart: base `{id, type, mime, bytes, size,
 /// time:{created, updated}}`, where `bytes` is the upstream field name and
@@ -1071,6 +1085,132 @@ fn apply_env_max_page_count(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Upstream-compatible `credential` table (see upstream
+/// `credential/sql.ts` and migration `20260611192811_lush_chimera`).
+/// Created on every open for new and pre-existing DBs; `value` stores the
+/// JSON encoding of a `Credential.Value` (`key`/`oauth`/`external`).
+const CREDENTIAL_COLUMNS: &str = "id, integration_id, label, value, active, time_created, time_updated";
+
+fn ensure_credential_schema(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS credential (
+           id TEXT PRIMARY KEY,
+           integration_id TEXT,
+           label TEXT NOT NULL,
+           value TEXT NOT NULL,
+           connector_id TEXT,
+           method_id TEXT,
+           active INTEGER,
+           time_created INTEGER NOT NULL,
+           time_updated INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS idx_credential_integration ON credential(integration_id);",
+    )?;
+    Ok(())
+}
+
+/// Typed error returned by [`Db::create_credential`] when a requested
+/// credential id already exists (upstream HTTP maps this to 409
+/// `ConflictError` with `resource = id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialConflict {
+    pub id: String,
+}
+
+impl std::fmt::Display for CredentialConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Credential already exists: {}", self.id)
+    }
+}
+
+impl std::error::Error for CredentialConflict {}
+
+/// Decode a stored credential value, applying upstream `CredentialLegacy`
+/// migration for old key-shaped rows: `configuration` form answers are
+/// merged into `metadata` (configuration wins) and removed.
+fn normalize_credential_value(raw: Value) -> Value {
+    let Value::Object(mut obj) = raw else {
+        return raw;
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("key") {
+        if let Some(configuration) = obj.remove("configuration") {
+            let mut metadata = obj.get("metadata").and_then(Value::as_object).cloned().unwrap_or_default();
+            if let Some(configuration) = configuration.as_object() {
+                for (key, value) in configuration {
+                    metadata.insert(key.clone(), value.clone());
+                }
+            }
+            obj.insert("metadata".to_owned(), Value::Object(metadata));
+        }
+    }
+    Value::Object(obj)
+}
+
+#[derive(Debug, Clone)]
+struct CredentialRow {
+    id: String,
+    integration_id: Option<String>,
+    label: String,
+    value: Value,
+}
+
+fn credential_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<CredentialRow> {
+    let id: String = row.get(0)?;
+    let integration_id: Option<String> = row.get(1)?;
+    let label: Option<String> = row.get(2)?;
+    let raw_value: Option<String> = row.get(3)?;
+    let value = raw_value
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(normalize_credential_value)
+        .unwrap_or(Value::Null);
+    Ok(CredentialRow {
+        id,
+        integration_id,
+        label: label.unwrap_or_default(),
+        value,
+    })
+}
+
+impl CredentialRow {
+    fn usable(&self) -> bool {
+        self.integration_id.as_deref().is_some_and(|id| !id.is_empty())
+    }
+
+    /// Wire `Credential.Entry`: `{id, integrationID, label, active, value}`.
+    fn entry(&self, active: bool) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "integrationID": self.integration_id.clone().unwrap_or_default(),
+            "label": self.label,
+            "active": active,
+            "value": self.value,
+        })
+    }
+}
+
+/// Turn ordered rows into wire entries, marking the effective selected row
+/// of each integration active (the last row in upstream `asc(active),
+/// asc(time_created), asc(id)` order). This matches upstream route
+/// `entries()` and also gives legacy rows with NULL `active` the same
+/// effective selection as upstream `currentActive`.
+fn credential_entries_from_rows(rows: Vec<CredentialRow>) -> Vec<Value> {
+    let mut selected: HashMap<String, String> = HashMap::new();
+    for row in &rows {
+        if let Some(integration_id) = row.integration_id.as_deref().filter(|id| !id.is_empty()) {
+            selected.insert(integration_id.to_owned(), row.id.clone());
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let active = row
+                .integration_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .is_some_and(|id| selected.get(id).is_some_and(|selected_id| selected_id == &row.id));
+            row.entry(active)
+        })
+        .collect()
+}
+
 /// Indexes for the hot lookups that previously scanned (G8), created
 /// `IF NOT EXISTS` so both fresh and pre-existing DBs converge:
 ///
@@ -1184,6 +1324,7 @@ impl Db {
         // reference the new columns).
         migrate_messages(&conn);
         compat_views(&conn);
+        ensure_credential_schema(&conn)?;
         create_indexes(&conn)?;
         stamp_schema_version(&conn)?;
         // Test-support `SQLITE_FULL` seam (see apply_env_max_page_count):
@@ -1213,6 +1354,7 @@ impl Db {
         migrate_blob_catalog(&conn);
         migrate_messages(&conn);
         compat_views(&conn);
+        ensure_credential_schema(&conn)?;
         create_indexes(&conn)?;
         stamp_schema_version(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
@@ -1997,6 +2139,79 @@ impl Db {
         Ok(())
     }
 
+    /// Create a blob catalog row and its shared content-addressed bytes in
+    /// one transaction. The `blobs` insert is do-nothing-on-conflict so a
+    /// second catalog entry sharing the same bytes keeps the first row's
+    /// mime/created (upstream media `save()` semantics); the catalog row
+    /// carries its own mime/type/name/session/metadata.
+    pub fn put_catalog2_with_blob(
+        &self,
+        id: &str,
+        hash: &str,
+        data: &[u8],
+        mime: &str,
+        name: Option<&str>,
+        session_id: Option<&str>,
+        blob_type: Option<&str>,
+        metadata: Option<&Value>,
+    ) -> anyhow::Result<()> {
+        let metadata_json = metadata.filter(|v| !v.is_null()).map(|v| v.to_string());
+        let stored_type = blob_type
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| blob_type_for_mime(mime).to_string());
+        let now = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO blobs(hash, mime, data, created) VALUES(?1, ?2, ?3, ?4) \
+             ON CONFLICT(hash) DO NOTHING",
+            rusqlite::params![hash, mime, data, now],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO blob_catalog(id, hash, mime, size, created, metadata_json, name, session_id, type, updated) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                id,
+                hash,
+                mime,
+                data.len() as i64,
+                now,
+                metadata_json,
+                name,
+                session_id,
+                stored_type,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Catalog row `id` plus its stored bytes, both read under one lock.
+    /// Returns `None` when the catalog row is absent or its content-addressed
+    /// byte row is missing (handlers map both to not-found, matching
+    /// upstream's missing-file check).
+    pub fn get_catalog_content_wire(&self, id: &str) -> anyhow::Result<Option<(Value, Vec<u8>)>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!("SELECT {BLOB_CATALOG_WIRE_COLUMNS} FROM blob_catalog WHERE id = ?1");
+        let wire = {
+            let mut stmt = c.prepare(&sql)?;
+            let mut rows = stmt.query_map([id], blob_catalog_wire_from_row)?;
+            match rows.next().transpose()? {
+                Some(row) => row,
+                None => return Ok(None),
+            }
+        };
+        let Some(hash) = wire.get("hash").and_then(Value::as_str).filter(|hash| !hash.is_empty()) else {
+            return Ok(None);
+        };
+        let data: Option<Option<Vec<u8>>> = c
+            .query_row("SELECT data FROM blobs WHERE hash = ?1", [hash], |r| r.get(0))
+            .optional()?;
+        Ok(data.flatten().map(|bytes| (wire, bytes)))
+    }
+
     /// Catalog row `id` as `{id, hash, mime, size, time:{created}}`, with
     /// `metadata` present only when stored; `None` if absent.
     pub fn get_catalog(&self, id: &str) -> anyhow::Result<Option<Value>> {
@@ -2042,6 +2257,69 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// One page of catalog rows in wire shape, newest first
+    /// (`created DESC, id ASC` tiebreak), optionally filtered by
+    /// `session_id` and a literal case-sensitive `mime` prefix. A cursor
+    /// `anchor` overrides the passed filters (it carries them) and selects
+    /// rows either older (`direction = "next"`) or newer
+    /// (`direction = "previous"`) than the anchor; previous pages are
+    /// reversed back into newest-first order. Matching upstream
+    /// `BlobStore.list`, `created` is compared as an integer and the mime
+    /// prefix uses `substr` so `%`/`*` are literal characters, not wildcards.
+    pub fn list_catalog_wire_page(
+        &self,
+        session_id: Option<&str>,
+        mime: Option<&str>,
+        limit: usize,
+        anchor: Option<&BlobListAnchor>,
+    ) -> anyhow::Result<Vec<Value>> {
+        let (session_id, mime) = match anchor {
+            Some(anchor) => (anchor.session_id.as_deref(), anchor.mime.as_deref()),
+            None => (session_id, mime),
+        };
+        let previous = anchor.is_some_and(|anchor| anchor.previous);
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(session_id) = session_id {
+            clauses.push("session_id = ?");
+            params.push(rusqlite::types::Value::Text(session_id.to_owned()));
+        }
+        if let Some(mime) = mime {
+            clauses.push("substr(mime, 1, length(?)) = ?");
+            params.push(rusqlite::types::Value::Text(mime.to_owned()));
+            params.push(rusqlite::types::Value::Text(mime.to_owned()));
+        }
+        if let Some(anchor) = anchor {
+            if previous {
+                clauses.push("(created > ? OR (created = ? AND id < ?))");
+            } else {
+                clauses.push("(created < ? OR (created = ? AND id > ?))");
+            }
+            params.push(rusqlite::types::Value::Integer(anchor.time));
+            params.push(rusqlite::types::Value::Integer(anchor.time));
+            params.push(rusqlite::types::Value::Text(anchor.id.clone()));
+        }
+        let where_clause = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let order = if previous { "created ASC, id DESC" } else { "created DESC, id ASC" };
+        let bounded_limit = limit.clamp(1, i64::MAX as usize) as i64;
+        let sql = format!("SELECT {BLOB_CATALOG_WIRE_COLUMNS} FROM blob_catalog {where_clause} ORDER BY {order} LIMIT ?");
+        params.push(rusqlite::types::Value::Integer(bounded_limit));
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), blob_catalog_wire_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        if previous {
+            rows.reverse();
+        }
+        Ok(rows)
+    }
+
     /// Replace catalog `metadata`: `Some(value)` stores it (`Some(null)`
     /// clears), `None` clears. Other fields (incl. `created`) are untouched.
     /// Returns `Ok(true)` iff the row exists. The metadata size cap is the
@@ -2074,8 +2352,9 @@ impl Db {
         metadata: Option<Option<&Value>>,
         now: i64,
     ) -> anyhow::Result<bool> {
-        let c = self.conn.lock().unwrap();
-        let exists: Option<String> = c
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let exists: Option<String> = tx
             .query_row("SELECT id FROM blob_catalog WHERE id = ?1", [id], |r| r.get(0))
             .optional()?;
         if exists.is_none() {
@@ -2086,19 +2365,20 @@ impl Db {
         }
         if let Some(name_patch) = name {
             let stored_name = name_patch.map(str::to_owned);
-            c.execute(
+            tx.execute(
                 "UPDATE blob_catalog SET name = ?1 WHERE id = ?2",
                 rusqlite::params![stored_name, id],
             )?;
         }
         if let Some(metadata_patch) = metadata {
             let metadata_json = metadata_patch.filter(|v| !v.is_null()).map(|v| v.to_string());
-            c.execute(
+            tx.execute(
                 "UPDATE blob_catalog SET metadata_json = ?1 WHERE id = ?2",
                 rusqlite::params![metadata_json, id],
             )?;
         }
-        c.execute("UPDATE blob_catalog SET updated = ?1 WHERE id = ?2", rusqlite::params![now, id])?;
+        tx.execute("UPDATE blob_catalog SET updated = ?1 WHERE id = ?2", rusqlite::params![now, id])?;
+        tx.commit()?;
         Ok(true)
     }
 
@@ -2430,6 +2710,354 @@ impl Db {
         let c = self.conn.lock().unwrap();
         let n = c.execute("DELETE FROM pty_state WHERE id = ?1", [id])?;
         Ok(n > 0)
+    }
+
+    // --- Credentials (upstream `credential` table / `Credential.Service`) ---
+
+    /// Every stored credential as wire `Credential.Entry` values
+    /// `{id, integrationID, label, active, value}`, ordered like upstream
+    /// (`ORDER BY active ASC, time_created ASC, id ASC`; each integration's
+    /// selected credential is last). Rows without an integration id are
+    /// skipped, matching upstream `stored`. The `active` flag marks the
+    /// effective selection even for legacy rows whose `active` column is
+    /// NULL.
+    pub fn list_credentials(&self) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {CREDENTIAL_COLUMNS} FROM credential \
+             WHERE integration_id IS NOT NULL AND integration_id <> '' \
+             ORDER BY active ASC, time_created ASC, id ASC"
+        );
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map([], credential_row_from_sql)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(credential_entries_from_rows(rows))
+    }
+
+    /// Credentials belonging to one integration, in the same shape/order as
+    /// [`Db::list_credentials`].
+    pub fn list_credentials_for(&self, integration_id: &str) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {CREDENTIAL_COLUMNS} FROM credential \
+             WHERE integration_id = ?1 AND integration_id <> '' \
+             ORDER BY active ASC, time_created ASC, id ASC"
+        );
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt
+            .query_map([integration_id], credential_row_from_sql)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(credential_entries_from_rows(rows))
+    }
+
+    /// One credential by id as a wire entry; `None` when absent or its
+    /// `integration_id` is NULL/empty (upstream `stored` skips those).
+    pub fn get_credential(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!("SELECT {CREDENTIAL_COLUMNS} FROM credential WHERE id = ?1");
+        let row = c
+            .query_row(&sql, [id], credential_row_from_sql)
+            .optional()?
+            .filter(CredentialRow::usable);
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let integration_id = row.integration_id.as_deref().unwrap_or_default();
+        let selected: Option<String> = c
+            .query_row(
+                "SELECT id FROM credential WHERE integration_id = ?1 \
+                 ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                [integration_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let active = selected.as_deref() == Some(row.id.as_str());
+        Ok(Some(row.entry(active)))
+    }
+
+    /// Whether a credential id is already stored.
+    pub fn credential_exists(&self, id: &str) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let found: Option<i64> = c
+            .query_row("SELECT 1 FROM credential WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Create a credential from an upstream `Credential.CreateInput`-like
+    /// value: `{id?, integrationID, label?, value, activate?}`. `value` may
+    /// be a raw string (normalized to `{type:"key", key}`) or a credential
+    /// value object. The new row becomes the integration's selection unless
+    /// `activate: false` and that integration already has any credential
+    /// (matching upstream `Credential.create`; if the existing effective
+    /// row is a legacy NULL-active row it is pinned active first). Duplicate
+    /// explicit ids fail with [`CredentialConflict`]. Returns the created
+    /// wire entry.
+    pub fn create_credential(&self, input: &Value) -> anyhow::Result<Value> {
+        let integration_id = input
+            .get("integrationID")
+            .or_else(|| input.get("integration_id"))
+            .or_else(|| input.get("integrationId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("credential missing non-empty string `integrationID`"))?
+            .to_owned();
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| crate::types::gen_id("cred"));
+        let label = input.get("label").and_then(Value::as_str).unwrap_or("default").to_owned();
+        let raw_value = input
+            .get("value")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("credential missing `value`"))?;
+        let value = match raw_value {
+            Value::String(key) => serde_json::json!({"type": "key", "key": key}),
+            other => other,
+        };
+        let value = normalize_credential_value(value);
+        if !value.is_object() {
+            anyhow::bail!("credential `value` must be an object or string");
+        }
+        let requested_activate = input.get("activate").and_then(Value::as_bool);
+
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let existing: Option<String> = tx
+            .query_row("SELECT id FROM credential WHERE id = ?1", [&id], |r| r.get(0))
+            .optional()?;
+        if existing.is_some() {
+            return Err(anyhow::Error::new(CredentialConflict { id }));
+        }
+        // Upstream `currentActive`: desc(active), desc(time_created), desc(id)
+        // (NULL active sorts last in DESC, so any active row beats legacy rows,
+        // then newest time/id; with no active row the newest row is selected).
+        let current: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT id, active FROM credential WHERE integration_id = ?1 \
+                 ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                [&integration_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let activated = requested_activate != Some(false) || current.is_none();
+        if activated {
+            tx.execute("UPDATE credential SET active = 0 WHERE integration_id = ?1", [&integration_id])?;
+        } else if let Some((current_id, current_active)) = &current {
+            // Legacy rows have no active flag and the newest one is selected;
+            // pin it before inserting a newer inactive row.
+            if *current_active != Some(1) {
+                tx.execute("UPDATE credential SET active = 1 WHERE id = ?1", [current_id])?;
+            }
+        }
+        let now = now_ms();
+        let max_created: Option<i64> = tx.query_row("SELECT MAX(time_created) FROM credential", [], |r| r.get(0))?;
+        let time_created = match max_created {
+            Some(max) if max >= now => max.saturating_add(1),
+            _ => now,
+        };
+        tx.execute(
+            "INSERT INTO credential \
+               (id, integration_id, label, value, connector_id, method_id, active, time_created, time_updated) \
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?6)",
+            rusqlite::params![id, integration_id, label, value.to_string(), i64::from(activated), time_created],
+        )?;
+        tx.commit()?;
+        Ok(serde_json::json!({
+            "id": id,
+            "integrationID": integration_id,
+            "label": label,
+            "active": activated,
+            "value": value,
+        }))
+    }
+
+    /// Update a credential's label (upstream `Credential.update(id,
+    /// {label})`). A missing id, a row without `integration_id`, or an
+    /// unchanged label is a silent no-op; a real update bumps
+    /// `time_updated`.
+    pub fn update_credential(&self, id: &str, label: Option<&str>) -> anyhow::Result<()> {
+        self.update_credential_fields(id, label, None)
+    }
+
+    /// Update label and/or secret value (upstream `Credential.update(id,
+    /// {label?, value?})`). Missing credential / unchanged label-only is a
+    /// no-op.
+    pub fn update_credential_fields(&self, id: &str, label: Option<&str>, value: Option<&Value>) -> anyhow::Result<()> {
+        if label.is_none() && value.is_none() {
+            return Ok(());
+        }
+        let normalized_value = value.cloned().map(|raw| {
+            let raw = match raw {
+                Value::String(key) => serde_json::json!({"type": "key", "key": key}),
+                other => other,
+            };
+            normalize_credential_value(raw)
+        });
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let existing: Option<(Option<String>, Option<String>, Option<String>)> = tx
+            .query_row("SELECT integration_id, label, value FROM credential WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((integration_id, existing_label, existing_value)) = existing else {
+            return Ok(());
+        };
+        if integration_id.as_deref().is_none_or(str::is_empty) {
+            return Ok(());
+        }
+        let existing_label = existing_label.unwrap_or_default();
+        if normalized_value.is_none() && label.is_some_and(|label| label == existing_label) {
+            return Ok(());
+        }
+        let next_label = label.unwrap_or(&existing_label);
+        let next_value = match normalized_value {
+            Some(value) => value.to_string(),
+            None => existing_value.unwrap_or_else(|| "null".to_owned()),
+        };
+        tx.execute(
+            "UPDATE credential SET label = ?1, value = ?2, time_updated = ?3 WHERE id = ?4",
+            rusqlite::params![next_label, next_value, now_ms(), id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Patch a credential from a JSON object (`{label?, value?}`), matching
+    /// the HTTP PATCH body shape.
+    pub fn patch_credential(&self, id: &str, patch: &Value) -> anyhow::Result<()> {
+        let label = patch.get("label").and_then(Value::as_str);
+        let value = patch.get("value");
+        self.update_credential_fields(id, label, value)
+    }
+
+    /// Remove a credential (upstream `Credential.remove`). When the removed
+    /// row was the effective selection for its integration and rows remain,
+    /// the newest remaining row (`time_created DESC, id DESC`) is activated
+    /// and all other rows for that integration deactivated. Returns
+    /// `Ok(true)` iff a row was deleted.
+    pub fn delete_credential(&self, id: &str) -> anyhow::Result<bool> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let row: Option<(Option<String>, Option<i64>)> = tx
+            .query_row("SELECT integration_id, active FROM credential WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((integration_id, _)) = row else {
+            return Ok(false);
+        };
+        let integration_id = integration_id.filter(|id| !id.is_empty());
+        let active_id: Option<String> = if let Some(integration_id) = integration_id.as_deref() {
+            tx.query_row(
+                "SELECT id FROM credential WHERE integration_id = ?1 \
+                 ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                [integration_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        tx.execute("DELETE FROM credential WHERE id = ?1", [id])?;
+        if let Some(integration_id) = integration_id.as_deref() {
+            if active_id.as_deref() == Some(id) {
+                let replacement: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM credential WHERE integration_id = ?1 \
+                         ORDER BY time_created DESC, id DESC LIMIT 1",
+                        [integration_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(replacement) = replacement {
+                    tx.execute(
+                        "UPDATE credential SET active = CASE WHEN id = ?2 THEN 1 ELSE 0 END \
+                         WHERE integration_id = ?1",
+                        rusqlite::params![integration_id, replacement],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Select a credential for its integration (upstream
+    /// `Credential.activate`). Unknown id or a row without an integration
+    /// id is a silent no-op; if the target is already the effective
+    /// selection nothing changes; otherwise only the target's integration
+    /// selection changes. Returns `Ok(true)` iff the selection actually
+    /// switched.
+    pub fn activate_credential(&self, id: &str) -> anyhow::Result<bool> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let integration_id: Option<String> = tx
+            .query_row("SELECT integration_id FROM credential WHERE id = ?1", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
+            .filter(|id| !id.is_empty());
+        let Some(integration_id) = integration_id else {
+            return Ok(false);
+        };
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT id FROM credential WHERE integration_id = ?1 \
+                 ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                [&integration_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.as_deref() == Some(id) {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE credential SET active = CASE WHEN id = ?2 THEN 1 ELSE 0 END \
+             WHERE integration_id = ?1",
+            rusqlite::params![integration_id, id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Effective active credential for `integration_id` as a wire entry
+    /// (with `active: true`), or `None` when the integration has no rows.
+    /// Uses upstream `currentActive` order: `active DESC, time_created DESC,
+    /// id DESC` (legacy NULL-active rows fall back to newest).
+    pub fn active_credential(&self, integration_id: &str) -> anyhow::Result<Option<Value>> {
+        if integration_id.is_empty() {
+            return Ok(None);
+        }
+        let c = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {CREDENTIAL_COLUMNS} FROM credential WHERE integration_id = ?1 \
+             ORDER BY active DESC, time_created DESC, id DESC LIMIT 1"
+        );
+        let row = c
+            .query_row(&sql, [integration_id], credential_row_from_sql)
+            .optional()?
+            .filter(CredentialRow::usable);
+        Ok(row.map(|row| row.entry(true)))
+    }
+
+    /// Map `integrationID -> active wire entry` for every integration that
+    /// has at least one stored credential.
+    pub fn active_credentials_map(&self) -> anyhow::Result<BTreeMap<String, Value>> {
+        let mut map = BTreeMap::new();
+        for entry in self.list_credentials()? {
+            if entry.get("active").and_then(Value::as_bool) == Some(true) {
+                if let Some(integration_id) = entry.get("integrationID").and_then(Value::as_str) {
+                    if !integration_id.is_empty() {
+                        map.insert(integration_id.to_owned(), entry);
+                    }
+                }
+            }
+        }
+        Ok(map)
     }
 }
 
@@ -4127,6 +4755,138 @@ mod tests {
     }
 
     #[test]
+    fn blob_catalog_atomic_blob_and_content_fetch() {
+        let db = Db::in_memory().unwrap();
+        let id_a = "blob_000000000011aaaaaaaaaaaaaa";
+        let id_b = "blob_000000000012bbbbbbbbbbbbbb";
+        let id_missing_bytes = "blob_000000000013cccccccccccccc";
+        let bytes = b"shared-bytes";
+        let hash = sha256_hex(bytes);
+
+        db.put_catalog2_with_blob(id_a, &hash, bytes, "image/png", Some("a.png"), Some("ses_1"), None, None)
+            .unwrap();
+        // Same bytes under a second catalog id: the shared byte row keeps the
+        // first mime/created while the second catalog row carries its own wire
+        // fields/type from its mime.
+        db.put_catalog2_with_blob(id_b, &hash, bytes, "text/plain", Some("b.txt"), None, None, None)
+            .unwrap();
+        assert_eq!(db.get_blob(&hash).unwrap(), Some((bytes.to_vec(), "image/png".to_string())));
+        let wire_a = db.get_catalog_wire(id_a).unwrap().unwrap();
+        assert_eq!(wire_a["type"], "image");
+        assert_eq!(wire_a["mime"], "image/png");
+        assert_eq!(wire_a["name"], "a.png");
+        let wire_b = db.get_catalog_wire(id_b).unwrap().unwrap();
+        assert_eq!(wire_b["type"], "file");
+        assert_eq!(wire_b["mime"], "text/plain");
+        assert_eq!(wire_b["name"], "b.txt");
+
+        let (content_wire, content_bytes) = db.get_catalog_content_wire(id_a).unwrap().unwrap();
+        assert_eq!(content_wire["id"], id_a);
+        assert_eq!(content_bytes, bytes);
+        assert_eq!(db.get_catalog_content_wire(id_b).unwrap().unwrap().1, bytes);
+        assert!(db.get_catalog_content_wire("blob_missing").unwrap().is_none());
+
+        // Catalog row with no byte row reads as missing content.
+        db.put_catalog2(id_missing_bytes, &sha256_hex(b"gone"), "video/mp4", 4, None, None, None, None)
+            .unwrap();
+        assert!(db.get_catalog_wire(id_missing_bytes).unwrap().is_some());
+        assert!(db.get_catalog_content_wire(id_missing_bytes).unwrap().is_none());
+    }
+
+    #[test]
+    fn blob_catalog_wire_page_orders_filters_and_pages_by_anchor() {
+        let db = Db::in_memory().unwrap();
+        let ids = [
+            "blob_000000000001aaaaaaaaaaaaaa",
+            "blob_000000000002bbbbbbbbbbbbbb",
+            "blob_000000000003cccccccccccccc",
+            "blob_000000000004dddddddddddddd",
+            "blob_000000000005eeeeeeeeeeeeee",
+        ];
+        let rows = [
+            (ids[0], "video/mp4", "ses_a", 100_i64),
+            (ids[1], "image/png", "ses_b", 200),
+            (ids[2], "video/webm", "ses_a", 300),
+            (ids[3], "text/x-%*", "ses_a", 300),
+            (ids[4], "Video/MP4", "ses_b", 300),
+        ];
+        for (id, mime, session, created) in rows {
+            db.put_catalog2(id, &sha256_hex(id.as_bytes()), mime, 1, None, Some(session), None, None)
+                .unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE blob_catalog SET created = ?1, updated = ?1 WHERE id = ?2",
+                    rusqlite::params![created, id],
+                )
+                .unwrap();
+        }
+        let page_ids =
+            |rows: Vec<Value>| -> Vec<String> { rows.iter().map(|row| row["id"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
+
+        // Newest first: created DESC, id ASC tiebreak.
+        let all = db.list_catalog_wire_page(None, None, 50, None).unwrap();
+        assert_eq!(page_ids(all), vec![ids[2], ids[3], ids[4], ids[1], ids[0]]);
+
+        // Forward paging with next anchor, and backward paging from the
+        // second page's first/last rows restoring newest-first order.
+        let page1 = db.list_catalog_wire_page(None, None, 2, None).unwrap();
+        assert_eq!(page_ids(page1), vec![ids[2], ids[3]]);
+        let next1 = BlobListAnchor {
+            session_id: None,
+            mime: None,
+            time: 300,
+            id: ids[3].to_string(),
+            previous: false,
+        };
+        let page2 = db.list_catalog_wire_page(None, None, 2, Some(&next1)).unwrap();
+        assert_eq!(page_ids(page2), vec![ids[4], ids[1]]);
+        let prev2 = BlobListAnchor {
+            session_id: None,
+            mime: None,
+            time: 300,
+            id: ids[4].to_string(),
+            previous: true,
+        };
+        let back = db.list_catalog_wire_page(None, None, 2, Some(&prev2)).unwrap();
+        assert_eq!(page_ids(back), vec![ids[2], ids[3]]);
+        // Previous from the newest row yields an empty page.
+        let prev_newest = BlobListAnchor {
+            session_id: None,
+            mime: None,
+            time: 300,
+            id: ids[2].to_string(),
+            previous: true,
+        };
+        assert!(db.list_catalog_wire_page(None, None, 2, Some(&prev_newest)).unwrap().is_empty());
+
+        // Case-sensitive literal mime prefix; wildcard characters are literal.
+        let video = db.list_catalog_wire_page(None, Some("video/"), 50, None).unwrap();
+        assert_eq!(page_ids(video), vec![ids[2], ids[0]]);
+        let odd = db.list_catalog_wire_page(None, Some("text/x-%*"), 50, None).unwrap();
+        assert_eq!(page_ids(odd), vec![ids[3]]);
+        assert!(db.list_catalog_wire_page(None, Some("%"), 50, None).unwrap().is_empty());
+        assert!(db.list_catalog_wire_page(None, Some("*"), 50, None).unwrap().is_empty());
+
+        let session_a = db.list_catalog_wire_page(Some("ses_a"), None, 50, None).unwrap();
+        assert_eq!(page_ids(session_a), vec![ids[2], ids[3], ids[0]]);
+
+        // Anchor's carried filter overrides passed filters.
+        let carried = BlobListAnchor {
+            session_id: Some("ses_a".to_string()),
+            mime: Some("video/".to_string()),
+            time: 300,
+            id: ids[2].to_string(),
+            previous: false,
+        };
+        let filtered_page = db
+            .list_catalog_wire_page(Some("ses_b"), Some("image/png"), 50, Some(&carried))
+            .unwrap();
+        assert_eq!(page_ids(filtered_page), vec![ids[0]]);
+    }
+
+    #[test]
     fn blob_referenced_and_refs_for_hash_bridge_keyings() {
         let db = Db::in_memory().unwrap();
         let shared = sha256_hex(b"shared");
@@ -4906,5 +5666,343 @@ mod tests {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    fn credential_test_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("opencode-rust-credential-{tag}-{}-{}.db", std::process::id(), now_ms()))
+    }
+
+    fn cleanup_db_path(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn credentials_persist_across_reopen_and_crud() {
+        let path = credential_test_path("crud");
+        cleanup_db_path(&path);
+
+        let db = Db::open(&path).unwrap();
+        assert!(db.list_credentials().unwrap().is_empty());
+        assert!(db.get_credential("missing").unwrap().is_none());
+        assert!(db.active_credential("openai").unwrap().is_none());
+
+        let created = db
+            .create_credential(&serde_json::json!({
+                "id": "cred_work",
+                "integrationID": "openai",
+                "label": "Work",
+                "value": {"type": "key", "key": "secret"}
+            }))
+            .unwrap();
+        assert_eq!(
+            created,
+            serde_json::json!({
+                "id": "cred_work",
+                "integrationID": "openai",
+                "label": "Work",
+                "active": true,
+                "value": {"type": "key", "key": "secret"}
+            })
+        );
+        assert_eq!(db.get_credential("cred_work").unwrap(), Some(created.clone()));
+        assert_eq!(db.list_credentials().unwrap(), vec![created.clone()]);
+        assert_eq!(db.list_credentials_for("openai").unwrap(), vec![created.clone()]);
+        assert!(db.list_credentials_for("anthropic").unwrap().is_empty());
+        assert_eq!(db.active_credential("openai").unwrap(), Some(created.clone()));
+        assert_eq!(db.active_credentials_map().unwrap().get("openai"), Some(&created));
+
+        // String values normalize to key credentials; default label is "default".
+        let string_value = db
+            .create_credential(&serde_json::json!({
+                "id": "cred_raw",
+                "integrationID": "anthropic",
+                "value": "raw-secret"
+            }))
+            .unwrap();
+        assert_eq!(string_value["label"], "default");
+        assert_eq!(string_value["value"], serde_json::json!({"type": "key", "key": "raw-secret"}));
+        assert_eq!(string_value["active"], true);
+
+        db.update_credential("cred_work", Some("Personal")).unwrap();
+        let updated = db.get_credential("cred_work").unwrap().expect("updated credential");
+        assert_eq!(updated["label"], "Personal");
+        assert_eq!(updated["value"], serde_json::json!({"type": "key", "key": "secret"}));
+        // Unknown id is a silent no-op.
+        db.update_credential("cred_missing", Some("Nope")).unwrap();
+        // Generic patch updates label and/or value.
+        db.patch_credential("cred_work", &serde_json::json!({"value": {"type": "key", "key": "rotated"}}))
+            .unwrap();
+        let rotated = db.get_credential("cred_work").unwrap().expect("rotated credential");
+        assert_eq!(rotated["label"], "Personal");
+        assert_eq!(rotated["value"], serde_json::json!({"type": "key", "key": "rotated"}));
+        drop(db);
+
+        // Persistence across reopen.
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(reopened.list_credentials().unwrap().len(), 2);
+        let persisted = reopened.get_credential("cred_work").unwrap().expect("persisted");
+        assert_eq!(persisted, rotated);
+        assert!(reopened.delete_credential("cred_work").unwrap());
+        assert!(!reopened.delete_credential("cred_work").unwrap());
+        assert!(reopened.get_credential("cred_work").unwrap().is_none());
+        assert!(reopened.active_credential("openai").unwrap().is_none());
+        drop(reopened);
+
+        let after_delete = Db::open(&path).unwrap();
+        assert!(after_delete.get_credential("cred_work").unwrap().is_none());
+        assert_eq!(
+            after_delete
+                .list_credentials()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["cred_raw"]
+        );
+        drop(after_delete);
+        cleanup_db_path(&path);
+    }
+
+    #[test]
+    fn credential_activation_is_scoped_and_unknown_is_noop() {
+        let db = Db::in_memory().unwrap();
+        let older = db
+            .create_credential(&serde_json::json!({
+                "id": "cred_openai_older",
+                "integrationID": "openai",
+                "value": {"type": "key", "key": "older"}
+            }))
+            .unwrap();
+        let newer = db
+            .create_credential(&serde_json::json!({
+                "id": "cred_openai_newer",
+                "integrationID": "openai",
+                "value": {"type": "key", "key": "newer"}
+            }))
+            .unwrap();
+        let other_older = db
+            .create_credential(&serde_json::json!({
+                "id": "cred_anthropic_older",
+                "integrationID": "anthropic",
+                "value": {"type": "key", "key": "other-older"}
+            }))
+            .unwrap();
+        let other_newer = db
+            .create_credential(&serde_json::json!({
+                "id": "cred_anthropic_newer",
+                "integrationID": "anthropic",
+                "value": {"type": "key", "key": "other-newer"}
+            }))
+            .unwrap();
+
+        assert_eq!(older["active"], true);
+        assert_eq!(newer["active"], true);
+        assert_eq!(other_older["active"], true);
+        assert_eq!(other_newer["active"], true);
+
+        // Upstream order: inactive credentials first, selected credential last.
+        let openai = db.list_credentials_for("openai").unwrap();
+        assert_eq!(
+            openai,
+            vec![
+                serde_json::json!({"id": "cred_openai_older", "integrationID": "openai", "label": "default", "active": false, "value": {"type": "key", "key": "older"}}),
+                serde_json::json!({"id": "cred_openai_newer", "integrationID": "openai", "label": "default", "active": true, "value": {"type": "key", "key": "newer"}}),
+            ]
+        );
+        let anthropic = db.list_credentials_for("anthropic").unwrap();
+        assert_eq!(anthropic[0]["id"], "cred_anthropic_older");
+        assert_eq!(anthropic[0]["active"], false);
+        assert_eq!(anthropic[1]["id"], "cred_anthropic_newer");
+        assert_eq!(anthropic[1]["active"], true);
+
+        // Activating an older credential switches only its integration.
+        assert!(db.activate_credential("cred_openai_older").unwrap());
+        let openai = db.list_credentials_for("openai").unwrap();
+        assert_eq!(openai[0]["id"], "cred_openai_newer");
+        assert_eq!(openai[0]["active"], false);
+        assert_eq!(openai[1]["id"], "cred_openai_older");
+        assert_eq!(openai[1]["active"], true);
+        let anthropic = db.list_credentials_for("anthropic").unwrap();
+        assert_eq!(anthropic[0]["id"], "cred_anthropic_older");
+        assert_eq!(anthropic[0]["active"], false);
+        assert_eq!(anthropic[1]["id"], "cred_anthropic_newer");
+        assert_eq!(anthropic[1]["active"], true);
+
+        // Unknown id and re-activating the current selection are no-ops.
+        assert!(!db.activate_credential("cred_missing").unwrap());
+        assert!(!db.activate_credential("cred_openai_older").unwrap());
+        assert_eq!(db.active_credential("openai").unwrap().unwrap()["id"], "cred_openai_older");
+
+        assert!(db.activate_credential("cred_anthropic_older").unwrap());
+        let anthropic = db.list_credentials_for("anthropic").unwrap();
+        assert_eq!(anthropic[0]["id"], "cred_anthropic_newer");
+        assert_eq!(anthropic[0]["active"], false);
+        assert_eq!(anthropic[1]["id"], "cred_anthropic_older");
+        assert_eq!(anthropic[1]["active"], true);
+        assert_eq!(db.active_credential("openai").unwrap().unwrap()["id"], "cred_openai_older");
+
+        // Deleting active credentials promotes the newest remaining row for
+        // that integration only.
+        assert!(db.delete_credential("cred_openai_older").unwrap());
+        let openai = db.list_credentials_for("openai").unwrap();
+        assert_eq!(openai.len(), 1);
+        assert_eq!(openai[0]["id"], "cred_openai_newer");
+        assert_eq!(openai[0]["active"], true);
+        let anthropic = db.list_credentials_for("anthropic").unwrap();
+        assert_eq!(anthropic[1]["id"], "cred_anthropic_older");
+        assert_eq!(anthropic[1]["active"], true);
+
+        assert!(db.delete_credential("cred_anthropic_older").unwrap());
+        assert_eq!(db.active_credential("anthropic").unwrap().unwrap()["id"], "cred_anthropic_newer");
+    }
+
+    #[test]
+    fn credential_deleting_active_promotes_newest_remaining_legacy_rows() {
+        let db = Db::in_memory().unwrap();
+        let oldest = db
+            .create_credential(&serde_json::json!({
+                "integrationID": "openai",
+                "value": {"type": "key", "key": "oldest"}
+            }))
+            .unwrap();
+        let newer = db
+            .create_credential(&serde_json::json!({
+                "integrationID": "openai",
+                "value": {"type": "key", "key": "newer"}
+            }))
+            .unwrap();
+        let newest = db
+            .create_credential(&serde_json::json!({
+                "integrationID": "openai",
+                "value": {"type": "key", "key": "newest"}
+            }))
+            .unwrap();
+        let (oldest_id, newer_id, newest_id) = (
+            oldest["id"].as_str().unwrap().to_owned(),
+            newer["id"].as_str().unwrap().to_owned(),
+            newest["id"].as_str().unwrap().to_owned(),
+        );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE credential SET active = NULL WHERE integration_id = 'openai'", [])
+            .unwrap();
+
+        // Newest legacy row is already the effective selection.
+        assert_eq!(db.active_credential("openai").unwrap().unwrap()["id"], newest_id);
+        assert!(!db.activate_credential(&newest_id).unwrap());
+        assert!(db.delete_credential(&oldest_id).unwrap());
+        assert_eq!(db.active_credential("openai").unwrap().unwrap()["id"], newest_id);
+
+        assert!(db.delete_credential(&newest_id).unwrap());
+        let remaining = db.list_credentials_for("openai").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["id"], newer_id);
+        assert_eq!(remaining[0]["active"], true);
+        assert_eq!(
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT active FROM credential WHERE id = ?1", [&newer_id], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn credential_create_activate_false_keeps_existing_selection_and_conflicts() {
+        let db = Db::in_memory().unwrap();
+        let first = db
+            .create_credential(&serde_json::json!({
+                "id": "cred_0000imported",
+                "integrationID": "openai",
+                "value": {"type": "key", "key": "first"},
+                "activate": false
+            }))
+            .unwrap();
+        assert_eq!(first["id"], "cred_0000imported");
+        assert_eq!(first["active"], true, "first credential always activates");
+
+        let legacy = db
+            .create_credential(&serde_json::json!({
+                "integrationID": "openai",
+                "value": {"type": "key", "key": "legacy"}
+            }))
+            .unwrap();
+        let imported = {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE credential SET active = NULL WHERE integration_id = 'openai'", [])
+                .unwrap();
+            db.create_credential(&serde_json::json!({
+                "integrationID": "openai",
+                "value": {"type": "key", "key": "imported"},
+                "activate": false
+            }))
+            .unwrap()
+        };
+        assert_eq!(imported["active"], false);
+
+        let list = db.list_credentials_for("openai").unwrap();
+        let ids: Vec<&str> = list.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "cred_0000imported",
+                imported["id"].as_str().unwrap(),
+                legacy["id"].as_str().unwrap()
+            ]
+        );
+        assert_eq!(list[0]["active"], false);
+        assert_eq!(list[1]["active"], false);
+        assert_eq!(list[2]["active"], true, "legacy current row is pinned active");
+        assert_eq!(db.active_credential("openai").unwrap().unwrap()["id"], legacy["id"]);
+
+        let duplicate = db
+            .create_credential(&serde_json::json!({
+                "id": "cred_0000imported",
+                "integrationID": "other",
+                "value": {"type": "key", "key": "dup"}
+            }))
+            .unwrap_err();
+        let conflict = duplicate.downcast_ref::<CredentialConflict>().expect("typed conflict");
+        assert_eq!(conflict.id, "cred_0000imported");
+        assert_eq!(duplicate.to_string(), "Credential already exists: cred_0000imported");
+        // Conflict created nothing and changed nothing.
+        assert_eq!(db.list_credentials_for("openai").unwrap(), list);
+        assert!(db.list_credentials_for("other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn credential_legacy_value_configuration_becomes_metadata() {
+        let db = Db::in_memory().unwrap();
+        let legacy = serde_json::json!({
+            "type": "key",
+            "key": "secret",
+            "metadata": {"imported": true, "resourceName": "older"},
+            "configuration": {"resourceName": "answered"}
+        });
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated) \
+                 VALUES ('cred_legacy', 'azure', 'Legacy', ?1, 1, 0, 0)",
+                [legacy.to_string()],
+            )
+            .unwrap();
+        let entry = db.get_credential("cred_legacy").unwrap().expect("legacy row");
+        assert_eq!(
+            entry["value"],
+            serde_json::json!({
+                "type": "key",
+                "key": "secret",
+                "metadata": {"imported": true, "resourceName": "answered"}
+            })
+        );
+        assert_eq!(entry["active"], true);
     }
 }
