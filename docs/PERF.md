@@ -510,7 +510,7 @@ during measurement** (parallel round-20 agents), versus
 round carry heavy load noise (see Caveats). See `docs/r20-perf.md`
 for the summary.
 
-CI benchmark: the `bench` job in `.github/workflows/official-tests.yml`
+CI benchmark: the `bench` workflow (`.github/workflows/bench.yml`)
 runs `scripts/bench-release.sh` (release build, 6 jobs) on every push to
 `main` via `scripts/bench-readme.sh` and bot-commits the fresh numbers
 into the README "CI release benchmark" section. Runner hardware varies
