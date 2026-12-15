@@ -1,17 +1,17 @@
-//! Local stdio MCP client/runtime.
+//! Local stdio and remote Streamable HTTP MCP client/runtime.
 //!
-//! Configured `type: "local"` MCP servers from the merged raw config
-//! (`config::base_config_for`) are spawned once per `(directory, name)`,
-//! negotiated with a line-delimited JSON-RPC handshake (`initialize` ->
-//! response -> `notifications/initialized` -> paginated `tools/list`),
-//! and kept alive with a reader thread routing responses to pending
-//! callers, a writer thread serializing frames, and a bounded stderr
-//! drain. Tool calls are multiplexed by unique JSON-RPC ids with
-//! startup/catalog/execution timeouts from config. A dead child is
-//! respawned safely on the next `ensure`/call (single-flight per key);
-//! explicit lifecycle hooks (`connect_server`, `disconnect_server`,
-//! `remove_server`, `shutdown_all`, `shutdown_for_directory`) kill and
-//! reap children cleanly.
+//! Configured local/remote MCP servers from the merged raw config
+//! (`config::base_config_for`) are started once per `(directory, name)`,
+//! negotiated with a JSON-RPC handshake (`initialize` -> response ->
+//! `notifications/initialized`), and cached with capability-gated paginated
+//! `tools/list`, `resources/list`, `resources/templates/list` and
+//! `prompts/list`. Local children use bounded framing/stderr/timeouts;
+//! remote servers use bounded Streamable HTTP exchange with session tracking
+//! and SSE parsing. Calls are multiplexed by unique JSON-RPC ids with
+//! startup/catalog/execution timeouts; dead handles are respawned/reconnected
+//! safely on the next `ensure`/call; explicit lifecycle hooks
+//! (`connect_server`, `disconnect_server`, `remove_server`, `add_server`,
+//! `shutdown_all`, `shutdown_for_directory`) clean up state.
 //!
 //! Public API:
 //! - [`ensure_mcp_for_location`] starts configured local servers
