@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1923 @@
+@@ -18,14 +31,1857 @@
    readonly overrides?: LayerNode.Replacements
  }
  
@@ -105,7 +105,7 @@
 +    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
 +  }
 +  const response = await fetch(target, init)
-+  return inspectArtifactResponse(request, source, response)
++  return response
 +}
 +
 +type Dedicated = {
@@ -141,6 +141,7 @@
 +  flagsProvided?: boolean
 +  ptyRoot?: string
 +  ptyHandoff?: { directory: string; instanceID: string; ticket: string; expiresAt: number }
++  testSeams?: boolean
 +}
 +
 +export async function spawnDedicatedRust(
@@ -197,6 +198,7 @@
 +      "OPENCODE_RUST_PTY_HANDOFF_INSTANCE_ID",
 +      "OPENCODE_RUST_PTY_HANDOFF_TICKET",
 +      "OPENCODE_RUST_PTY_HANDOFF_EXPIRES_AT",
++      "OPENCODE_RUST_TEST_SEAMS",
 +    ]) delete env[key]
 +    env.OPENCODE_RUST_DIRECTORY = directory
 +    env.OPENCODE_RUST_DB = dbPath
@@ -220,6 +222,7 @@
 +      env.OPENCODE_RUST_PTY_HANDOFF_TICKET = options.ptyHandoff.ticket
 +      env.OPENCODE_RUST_PTY_HANDOFF_EXPIRES_AT = String(options.ptyHandoff.expiresAt)
 +    }
++    if (options.testSeams) env.OPENCODE_RUST_TEST_SEAMS = "1"
 +    const child = spawn(bin, [], {
 +      env,
 +      stdio: ["ignore", "ignore", "ignore"],
@@ -1558,75 +1561,6 @@
 +  return undefined
 +}
 +
-+// ---- artifact provider-removal tracking (Rust owns the plugin provider store) ----
-+const removedArtifactProviders = new Map<string, Set<string>>()
-+const artifactRecordProviders = new Map<string, { provider: string; location?: string }>()
-+
-+export const markArtifactProviderRemoved = (directory: string, providerID: string) => {
-+  let set = removedArtifactProviders.get(directory)
-+  if (!set) removedArtifactProviders.set(directory, (set = new Set()))
-+  set.add(providerID)
-+}
-+
-+export const artifactProviderIsRemoved = (directory: string | undefined, providerID: string) => {
-+  if (!directory) return [...removedArtifactProviders.values()].some((set) => set.has(providerID))
-+  return removedArtifactProviders.get(directory)?.has(providerID) ?? false
-+}
-+
-+export const recordArtifactProvider = (id: string, provider: string, location: string | undefined) => {
-+  artifactRecordProviders.set(id, { provider, location })
-+}
-+
-+const artifactLocationOf = (request: Request, url: URL) => {
-+  const query = url.searchParams.get("location[directory]")
-+  if (query) return query
-+  const header = request.headers.get("x-opencode-directory")
-+  if (header) {
-+    try {
-+      return decodeURIComponent(header)
-+    } catch {
-+      return header
-+    }
-+  }
-+  return undefined
-+}
-+
-+const inspectArtifactResponse = async (request: Request, url: URL, response: Response) => {
-+  const method = request.method.toUpperCase()
-+  const pathname = url.pathname
-+  if (!pathname.startsWith("/api/experimental/artifacts")) return response
-+  if (method === "POST" && pathname === "/api/experimental/artifacts" && response.ok) {
-+    try {
-+      let requestedProvider: string | undefined
-+      try {
-+        const body: any = await request.clone().json()
-+        requestedProvider = typeof body?.provider === "string" ? body.provider : undefined
-+      } catch {}
-+      const payload: any = await response.clone().json()
-+      const info = payload?.data
-+      if (typeof info?.id === "string") {
-+        const provider = typeof info.provider === "string" ? info.provider : requestedProvider
-+        if (provider) recordArtifactProvider(info.id, provider, artifactLocationOf(request, url))
-+      }
-+    } catch {}
-+  }
-+  if (method === "PATCH") {
-+    const match = /^\/api\/experimental\/artifacts\/([^/]+)$/.exec(pathname)
-+    if (match) {
-+      let id = match[1]
-+      try {
-+        id = decodeURIComponent(id)
-+      } catch {}
-+      const record = artifactRecordProviders.get(id)
-+      const location = artifactLocationOf(request, url) ?? record?.location
-+      if (record && artifactProviderIsRemoved(location, record.provider)) {
-+        return jsonResponse({ _tag: "ProviderNotFoundError", providerID: record.provider }, 404)
-+      }
-+    }
-+  }
-+  return response
-+}
-+
 +function debugFallback(reason: string) {
 +  if (process.env.RUST_SHIM_DEBUG) console.error(`[rust-shim] falling back to shared server: ${reason}`)
 +}
@@ -2498,7 +2432,7 @@
  function makeRoutes(
 --- a/packages/server/test/fixture/routes.ts
 +++ b/packages/server/test/fixture/routes.ts
-@@ -1,37 +1,196 @@
+@@ -1,37 +1,221 @@
 +import { Artifact } from "@opencode/core/artifact"
 +import { Flag } from "@opencode/core/flag"
  import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -2512,7 +2446,6 @@
 +import { Context, Effect, Layer, Option, Scope } from "effect"
 +import {
 +  extractWorkspaceShim,
-+  markArtifactProviderRemoved,
 +  materializeContentIntoDirectory,
 +  runSdkPluginsVcsBase,
 +  runSdkPluginsVcsInit,
@@ -2548,22 +2481,48 @@
 +    return yield* Plugin.awaitActivation.pipe(Effect.provide(layer as any))
 +  })
 +
-+/** Minimal Artifact state for tests that read the service out of `server.context` (artifact.test.ts:237-241). */
-+const fakeArtifact = (directory: string) => {
++/**
++ * Minimal Artifact service adapter for tests that read the service out of
++ * `server.context` (artifact.test.ts:237-241). Transform operations are
++ * forwarded to Rust's plugin host via the env-gated test seam; artifact
++ * provider state and PATCH behavior remain Rust-owned.
++ */
++const fakeArtifact = (directory: string, base: () => string) => {
 +  let selected: Artifact.ProviderID | undefined
-+  const editor: Artifact.Editor = {
-+    add: () => {},
-+    remove: (id) => markArtifactProviderRemoved(directory, String(id)),
-+    default: {
-+      get: () => selected,
-+      set: (providerID) => void (selected = providerID),
-+    },
-+  }
 +  const unavailable = () => Effect.die(new Error("Artifact is not available in the Rust shim"))
 +  return Artifact.Service.of({
 +    transform: (update) =>
-+      Effect.sync(() => {
++      Effect.gen(function* () {
++        const operations: Array<Record<string, unknown>> = []
++        const editor: Artifact.Editor = {
++          add: () => {},
++          remove: (id) => {
++            operations.push({ op: "remove", id: String(id) })
++          },
++          default: {
++            get: () => selected,
++            set: (providerID) => {
++              selected = providerID
++              operations.push({ op: "default", id: providerID === undefined ? null : String(providerID) })
++            },
++          },
++        }
 +        update(editor)
++        if (operations.length > 0) {
++          const response = yield* Effect.promise(() => {
++            const url = new URL("/__rust_shim/artifact_transform", "http://opencode.local")
++            url.searchParams.set("location[directory]", directory)
++            return rustForwardTo(
++              base(),
++              new Request(url, {
++                method: "POST",
++                headers: { "content-type": "application/json" },
++                body: JSON.stringify({ operations }),
++              }),
++            )
++          })
++          if (!response.ok) return yield* Effect.die(new Error(`artifact transform failed: ${response.status}`))
++        }
 +        return { dispose: Effect.void }
 +      }),
 +    reload: Effect.void,
@@ -2590,17 +2549,16 @@
 +  } as unknown as Artifact.Interface)
 +}
 +
-+const artifactsByDirectory = new Map<string, ReturnType<typeof fakeArtifact>>()
-+const artifactFor = (directory: string) => {
-+  const existing = artifactsByDirectory.get(directory)
-+  if (existing) return existing
-+  const artifact = fakeArtifact(directory)
-+  artifactsByDirectory.set(directory, artifact)
-+  return artifact
-+}
-+
 +/** The forwarding shim has no real Location graph, but tests still read services off `server.context`. */
-+const fakeContext = (workspace?: WorkspaceShim) => {
++const fakeContext = (base: () => string, workspace?: WorkspaceShim) => {
++  const artifactsByDirectory = new Map<string, ReturnType<typeof fakeArtifact>>()
++  const artifactFor = (directory: string) => {
++    const existing = artifactsByDirectory.get(directory)
++    if (existing) return existing
++    const artifact = fakeArtifact(directory, base)
++    artifactsByDirectory.set(directory, artifact)
++    return artifact
++  }
 +  const contextFor = (directory: string) =>
 +    Context.make(Artifact.Service, artifactFor(directory)) as Context.Context<any>
 +  const layerFor = (directory: string) =>
@@ -2634,8 +2592,8 @@
 -  const handler = Context.get(context, HttpRouter.HttpRouter).asHttpEffect().pipe(HttpEffect.toWebHandlerWith(context))
 +  const workspaceShim =
 +    overrides.length > 0 ? yield* Effect.promise(() => extractWorkspaceShim(overrides)) : undefined
-+  const context = fakeContext(workspaceShim)
 +  let base = rustTestURL()
++  const context = fakeContext(() => base, workspaceShim)
 +  const directory = options.config?.directory
 +  const hasScope = Option.isSome(yield* Effect.serviceOption(Scope.Scope as any))
 +  const flagOverride = yield* Effect.serviceOption(Flag.Overrides as any)
@@ -2660,6 +2618,7 @@
 +          {
 +            flagsProvided,
 +            appChannel: options.app?.channel,
++            testSeams: true,
 +            mediaBlob: (() => {
 +              const content = options.config?.content
 +              if (typeof content !== "string") return undefined

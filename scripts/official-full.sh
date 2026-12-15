@@ -68,7 +68,7 @@ UPSTREAM_DIR="${UPSTREAM_DIR:-/tmp/opencode/upstream}"
 # Reason = short structural/blocker note (docs/official-classification.md
 # harness column, refined by docs/r10-cclass.md / r11-structural.md for C).
 ROWS=(
-	"artifact.test.ts|C|upstream-c|C-partial: JS artifact plugin host + s3 registration shimmed; upstream-c 1/1 verified r16/r17 (was r10 No)"
+	"artifact.test.ts|C|upstream-c|r48 Rust-served end to end: Rust plugin_host s3 provider + routes, env-gated transform seam removes provider, Rust PATCH 404 ProviderNotFoundError (1/1)"
 	"auth.test.ts|C|NOT-RUN|Direct ServerAuth unit import; no HTTP surface mints or forges tokens (r10 No)"
 	"automation.test.ts|A|upstream-a|Black-box HTTP via ServerFetch/startServer/ServerProcess; no injection (official A)"
 	"browser-tunnel.test.ts|C|upstream-a|ServerProcess shim + Rust plugin list/attach RPC/gateway/egress; process-shim config materialization (r42 gated 2/2)"

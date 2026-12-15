@@ -51,12 +51,14 @@ legs Rust-forwarded (provider keeps pending-window shim; `remote-access`
 third leg upstream TS boot; `client-mcp` forced onto upstream TS graph);
 r48 additionally forwards `session-admit-location` through
 `createEmbeddedRoutes` (Rust routes, Session create/inbox HTTP proxies,
-Location keys via Rust `/api/debug/location`); Rust test suites
-**1783 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
-NOT-RUN / 7 pending entries are unchanged; see
+Location keys via Rust `/api/debug/location`) and makes `artifact`
+fully Rust-served (Rust plugin host provider, env-gated transform seam
+for provider removal, Rust PATCH 404); Rust test suites **1783 passed,
+0 failed**. Remaining shim-assisted C/B legs and the 19 NOT-RUN / 7
+pending entries are unchanged; see
 `docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
-and `docs/r48-shim.diff`. The Round-42 paragraph below is kept as the
-historical record.
+`docs/r48-artifact-transform.md`, and `docs/r48-shim.diff`. The Round-42
+paragraph below is kept as the historical record.
 
 **Round 42 current state (2026-12-13, HEAD `a29c5a5`; supersedes the
 Round-19 `Latest:` totals above for runner counts — dated sections
@@ -103,7 +105,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 
 | File | Class | Real bun result (C rows: r19 C-run; A/B rows historical r3/r4/r7-end) | Rust ported suite (`tests/official_*.rs`) | Status |
 |---|---|---|---|---|
-| `artifact.test.ts` | C | 1 pass / 0 fail — PASS (C-run r19) | `official_experimental.rs` (ignored-only) | PASS · ignored-only port |
+| `artifact.test.ts` | C | 1 pass / 0 fail — PASS (C-run r48, Rust-served) | `official_experimental.rs` (local/disabled legs active; plugin leg via r48 upstream-c + `src/plugin_host.rs` tests) | PASS · Rust-served end to end |
 | `auth.test.ts` | C | Not run | `official_security.rs` (ignored-only) | Not run · ignored-only port |
 | `automation.test.ts` | A | 0 pass / 3 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
 | `browser-tunnel.test.ts` | C (+WS/SSE) | 2 pass / 0 fail — PASS (upstream-a gated r42) | `official_pty.rs` (active ticket-gate legs) + `official_experimental.rs` (active refused-without-plugin) | PASS (gated; shim + Rust RPC/gateway) |

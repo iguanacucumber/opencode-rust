@@ -2137,6 +2137,46 @@ globalThis.__opencode_host_dispatch = async (op, payloadText) => {
         result = await __callArtifactProvider(payload.provider, payload.op, payload);
         break;
       }
+      case "artifact_transform": {
+        const operations = Array.isArray(payload.operations) ? payload.operations : [];
+        for (const op of operations) {
+          if (!op || typeof op !== "object" || typeof op.op !== "string") {
+            throw new Error("artifact_transform expects operations with op");
+          }
+          if (op.op === "remove") {
+            if (typeof op.id !== "string" || !op.id) throw new Error("artifact_transform remove requires id");
+          } else if (op.op === "default") {
+            if (op.id !== null && op.id !== undefined && typeof op.id !== "string") {
+              throw new Error("artifact_transform default requires string or null id");
+            }
+          } else {
+            throw new Error("unsupported artifact_transform op: " + op.op);
+          }
+        }
+        const entry = {
+          id: __host.nextRegistrationId++,
+          plugin: -1,
+          callback(editor) {
+            for (const op of operations) {
+              if (op.op === "remove") editor.remove(String(op.id));
+              else if (op.op === "default") editor.default.set(op.id === null || op.id === undefined ? undefined : String(op.id));
+            }
+          },
+        };
+        __host.artifactTransforms.push(entry);
+        try {
+          __rebuildArtifacts(true);
+        } catch (error) {
+          __host.artifactTransforms = __host.artifactTransforms.filter((item) => item !== entry);
+          __rebuildArtifacts(false);
+          throw error;
+        }
+        result = {
+          providers: Array.from(__host.artifactState.providers.values()).map(__artifactProviderMetadata),
+          default: __host.artifactState.defaultId === undefined ? null : __host.artifactState.defaultId,
+        };
+        break;
+      }
       default:
         throw new Error("unknown plugin host op: " + String(op));
     }
