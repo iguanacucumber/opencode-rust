@@ -29,14 +29,14 @@ _Awaiting first CI run — the `bench` job in `.github/workflows/official-tests.
 <!-- BENCH:END -->
 
 <!-- OFFICIAL-TESTS:START -->
-### Official test suite pass rate: **100.0%** (380/380 active tests pass, 7 pending)
+### Official test suite pass rate: **100.0%** (381/381 active tests pass, 7 pending)
 
 _Auto-updated by CI (`official-tests` workflow) on 2026-12-15. Suites port upstream `packages/server/test` (v2.5.1) black-box; real upstream `bun test` A-class results are in `docs/upstream-shim.md`._
 
 | Suite | Pass | Fail | Pending |
 |---|---:|---:|---:|
 | official_config | 18 | 0 | 0 |
-| official_events | 60 | 0 | 5 |
+| official_events | 61 | 0 | 5 |
 | official_experimental | 58 | 0 | 2 |
 | official_mcp | 41 | 0 | 0 |
 | official_permissions | 8 | 0 | 0 |
@@ -50,7 +50,7 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-15. Suites port upstr
 | official_session | 10 | 0 | 0 |
 | official_session2 | 38 | 0 | 0 |
 | official_session_stream | 7 | 0 | 0 |
-| **Total** | **380** | **0** | **7** |
+| **Total** | **381** | **0** | **7** |
 <!-- OFFICIAL-TESTS:END -->
 
 ## Performance
