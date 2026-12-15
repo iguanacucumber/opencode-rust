@@ -56,6 +56,11 @@ iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 # the one feature beyond the r47 scratch probe's default-features config,
 # required for ESM import bare-specifier mapping (§6.6 MUST 1).
 rquickjs = { version = "=0.15.0", features = ["loader"] }
+# Safe wrappers for sending SIGTERM/SIGINT/SIGKILL from the in-repo
+# machine worker (`machine_worker` process lifecycle). Already in the
+# lock graph via portable-pty; direct dependency keeps `unsafe_code`
+# forbidden in this crate.
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 # Black-box machine-link interop test (tests/official_experimental.rs

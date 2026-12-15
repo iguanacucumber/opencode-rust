@@ -6834,6 +6834,49 @@ fn worker_stdio_black_box_fs_framing() {
     assert_eq!(reply["result"]["info"]["type"], "file");
     assert_eq!(reply["result"]["bytes"], serde_json::json!(base64_encode(b"via worker stdio")));
 
+    // Process lifecycle over the same framed stdio contract: start emits
+    // started, then captured output, then exit; release forgets it.
+    let start = serde_json::json!({
+        "type": "start",
+        "id": "p-cli",
+        "argv": ["/bin/sh", "-c", "printf cli-process"],
+        "cwd": dir.display().to_string(),
+        "env": {},
+        "stdin": false,
+    });
+    worker_stdio_write_frame(&mut stdin, start.to_string().as_bytes());
+    let mut saw_started = false;
+    let mut process_output_chunks = Vec::new();
+    let exit = loop {
+        let frame: serde_json::Value = serde_json::from_slice(&worker_stdio_read_frame(&mut stdout)).expect("worker process frame json");
+        match frame["type"].as_str() {
+            Some("started") => {
+                assert_eq!(frame["id"], "p-cli");
+                assert!(frame["pid"].as_u64().is_some_and(|pid| pid > 0));
+                saw_started = true;
+            }
+            Some("output") => {
+                assert!(saw_started, "started precedes output");
+                assert_eq!(frame["id"], "p-cli");
+                assert_eq!(frame["stream"], "stdout");
+                process_output_chunks.push(frame["data"].as_str().expect("output data").to_owned());
+            }
+            Some("exit") => {
+                assert!(saw_started, "started precedes exit");
+                break frame;
+            }
+            other => panic!("unexpected worker process frame {other:?}: {frame}"),
+        }
+    };
+    assert_eq!(process_output_chunks, vec![base64_encode(b"cli-process")]);
+    assert_eq!(exit["id"], "p-cli");
+    assert_eq!(exit["code"], 0);
+    assert_eq!(exit["bytes"], 11);
+    worker_stdio_write_frame(
+        &mut stdin,
+        serde_json::json!({"type": "release", "id": "p-cli"}).to_string().as_bytes(),
+    );
+
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
