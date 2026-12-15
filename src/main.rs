@@ -3080,6 +3080,7 @@ async fn main() -> anyhow::Result<()> {
     let models_json = Arc::new(std::sync::RwLock::new(
         serde_json::to_string(&json!({"location": {"directory": directory}, "data": registry.models_snapshot()})).unwrap_or_default(),
     ));
+    let space_store = Arc::new(space::SpaceStore::with_db(engine.db.clone()));
     let state = AppState {
         registry,
         engine,
@@ -3089,7 +3090,7 @@ async fn main() -> anyhow::Result<()> {
         pty_hub: Arc::new(pty_ws::PtyHub::default()),
         pty_tickets: Arc::new(pty_ws::TicketStore::default()),
         pty_persistent: Arc::new(pty_ws::PersistentPtyHub::default()),
-        space_store: Arc::new(space::SpaceStore::with_db_path(&db_path)),
+        space_store,
         password: ["OPENCODE_RUST_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"]
             .iter()
             .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty())),

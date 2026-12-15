@@ -1,10 +1,14 @@
 //! Experimental space sync store (MVS), per
-//! `docs/r5-space-notes.md` section 3. State is in-memory unless a
-//! DB path is resolved (either `OPENCODE_RUST_DB` for
-//! [`SpaceStore::new`], or the explicit resolved path the server
-//! passes to [`SpaceStore::with_db_path`]), in which case a JSON
-//! sidecar (`<db>.space.json`) persists epoch/heads/tombstones
-//! across restarts; see [`SpaceStore::with_persist_path`].
+//! `docs/r5-space-notes.md` section 3. Hot state stays in memory, but
+//! when a SQLite DB is attached (the server shares its main `Db` via
+//! [`SpaceStore::with_db`], or tests stand alone via
+//! [`SpaceStore::with_db_path`]) epoch/spaces/heads/floors/order/live
+//! entries/tombstones are persisted transactionally in the `space*`
+//! tables. A legacy JSON sidecar (`<db>.space.json`) is imported once
+//! into SQLite on open. With no DB path (`with_db_path` open failure or
+//! [`SpaceStore::with_persist_path`]`(None)`) the store is purely
+//! in-memory. A DB write failure returns an error and leaves the prior
+//! in-memory and durable state untouched.
 //!
 //! Wire shapes are spec-exact (`docs/spec/openapi.json`, `Space.*`),
 //! which differ from the round-6 brief shorthand:
@@ -34,7 +38,7 @@
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::mpsc;
 
 /// Max total UTF-8 bytes of non-null values in one write (keys not
@@ -160,7 +164,7 @@ impl SpacePage {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SpaceState {
     head: u64,
     live: BTreeMap<String, (String, u64)>,
@@ -193,9 +197,6 @@ struct Inner {
     spaces: BTreeMap<String, SpaceState>,
     streams: HashMap<String, Attached>,
     bus: Option<crate::events::SpaceBus>,
-    /// Sidecar path when persistence is enabled (see
-    /// [`SpaceStore::with_persist_path`]); `None` = in-memory only.
-    persist_path: Option<PathBuf>,
 }
 
 /// Drop stream registrations whose receiver is gone (the client
@@ -206,11 +207,17 @@ fn prune_closed_streams(streams: &mut HashMap<String, Attached>) {
     streams.retain(|_, att| !att.tx.is_closed());
 }
 
-/// In-memory MVS space store. One global lock, never held across
-/// `.await`; sends on attached unbounded channels are non-blocking,
-/// so delivery under the lock preserves catch-up/live ordering.
+/// MVS space store backed by hot in-memory state. One global lock,
+/// never held across `.await`; sends on attached unbounded channels are
+/// non-blocking, so delivery under the lock preserves catch-up/live
+/// ordering. When a SQLite `Db` is attached, the store lock is held
+/// across the short synchronous transaction that durably commits a
+/// write/reset before memory is swapped or events are delivered; lock
+/// order is always `SpaceStore.inner` -> `Db.conn`, never the reverse.
 pub struct SpaceStore {
     inner: Mutex<Inner>,
+    /// Durable SQLite backend (`None` = purely in-memory).
+    db: Option<Arc<crate::storage::Db>>,
 }
 
 impl Default for SpaceStore {
@@ -224,49 +231,72 @@ impl SpaceStore {
         Self::with_persist_path(persist_path_from_env())
     }
 
-    /// Store persisted next to a resolved server DB path: the
-    /// sidecar is `<db_file_name>.space.json` in the DB's directory
-    /// (the same derivation [`Self::new`] uses for
-    /// `OPENCODE_RUST_DB`), so the server should pass the DB path it
-    /// actually opened — including its XDG-data default when the env
-    /// var is unset — rather than relying on the env var alone.
-    /// `db_path` itself is never read or written. A missing or
-    /// malformed sidecar starts fresh (and the initial persist then
-    /// writes the new epoch); a `db_path` with no file name (e.g.
-    /// `/`) falls back to in-memory only.
+    /// Store persisted in SQLite next to a resolved server DB path: opens
+    /// that DB (creating the schema if needed), imports a legacy
+    /// `<db>.space.json` sidecar once if present, and loads persistent state.
+    /// If the DB cannot be opened, logs and falls back to in-memory only;
+    /// a `db_path` with no file name also falls back to in-memory.
     pub fn with_db_path(db_path: &Path) -> Self {
-        Self::with_persist_path(sidecar_path_for_db(db_path))
+        if db_path.file_name().is_none() {
+            return Self::in_memory();
+        }
+        match crate::storage::Db::open(db_path) {
+            Ok(db) => Self::with_db(Arc::new(db)),
+            Err(e) => {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    error = %e,
+                    "space store: failed to open SQLite DB; falling back to in-memory persistence"
+                );
+                Self::in_memory()
+            }
+        }
     }
 
-    /// Store persisted to a JSON sidecar at `path` (`None` = purely
-    /// in-memory, as before). Any previously persisted state at
-    /// `path` (epoch, spaces, heads, live entries, tombstones) is
-    /// loaded, so a restart keeps issuing revisions under the same
-    /// epoch; a missing or malformed file starts fresh. Writes and
-    /// resets rewrite the sidecar (tmp + rename, best-effort); stream
-    /// subscriptions are never persisted.
-    pub fn with_persist_path(path: Option<PathBuf>) -> Self {
-        let (epoch, spaces) = path
-            .as_deref()
-            .and_then(load_persisted)
-            .unwrap_or_else(|| (new_epoch(), BTreeMap::new()));
-        let store = Self {
+    /// Share an already-open SQLite `Db` with this store (the server passes
+    /// its main `Db`). Loads existing `space*` state, or imports a legacy
+    /// `<db>.space.json` sidecar once when the DB has no space epoch/rows yet,
+    /// then removes the sidecar after the import transaction commits. Initial
+    /// epoch is persisted before returning. Stream subscriptions are never
+    /// persisted.
+    pub fn with_db(db: Arc<crate::storage::Db>) -> Self {
+        let (epoch, spaces, db) = load_or_migrate_db(db);
+        Self {
             inner: Mutex::new(Inner {
                 epoch,
                 spaces,
                 streams: HashMap::new(),
                 bus: None,
-                persist_path: path,
             }),
-        };
-        // Persist the initial epoch even before the first write, so
-        // a restart with no intervening write keeps the same epoch.
-        store.persist();
-        store
+            db,
+        }
     }
 
-    fn persist(&self) {
-        persist_inner(&self.lock_inner());
+    /// Legacy API: `Some(path)` persists to SQLite at `path`, except a path
+    /// named `*.space.json` is treated as the old sidecar for the DB at the
+    /// stripped path (so existing callers keep upgrading in place); `None`
+    /// is purely in-memory. Use [`Self::with_db_path`] or [`Self::with_db`]
+    /// for the resolved DB path.
+    pub fn with_persist_path(path: Option<PathBuf>) -> Self {
+        let Some(path) = path else {
+            return Self::in_memory();
+        };
+        if let Some(db_path) = db_path_from_sidecar(&path) {
+            return Self::with_db_path(&db_path);
+        }
+        Self::with_db_path(&path)
+    }
+
+    fn in_memory() -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                epoch: new_epoch(),
+                spaces: BTreeMap::new(),
+                streams: HashMap::new(),
+                bus: None,
+            }),
+            db: None,
+        }
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
@@ -305,13 +335,22 @@ impl SpaceStore {
     /// Replace the epoch only (spaces, heads, tombstones, and stream
     /// subscriptions survive). Every previously issued cursor becomes
     /// unusable: the next sync snapshots, subscribe resyncs. Returns
-    /// the new epoch. If a bus is set (see [`Self::set_bus`]), one
-    /// resync frame per known space is published on it.
+    /// the new epoch, durably committed in a single SQLite transaction;
+    /// if the DB write fails, logs and returns the unchanged current
+    /// epoch (in-memory state is not mutated). If a bus is set (see
+    /// [`Self::set_bus`]), one resync frame per known space is published
+    /// on it.
     pub fn reset(&self) -> String {
         let mut inner = self.lock_inner();
-        inner.epoch = new_epoch();
+        let new_epoch = new_epoch();
+        if let Some(db) = &self.db {
+            if let Err(e) = db.space_set_epoch(&new_epoch) {
+                tracing::warn!(error = %e, "space store: failed to persist epoch reset; keeping current epoch");
+                return inner.epoch.clone();
+            }
+        }
+        inner.epoch = new_epoch;
         let epoch = inner.epoch.clone();
-        persist_inner(&inner);
         // No entries change on reset (data survives), so there are
         // no per-change frames to publish; notify bus subscribers
         // per known space that their cursors are now unusable.
@@ -444,11 +483,17 @@ impl SpaceStore {
         let mut space_order: Vec<String> = Vec::new();
         let mut seen_spaces: HashSet<String> = HashSet::new();
         let mut written: Vec<Written> = Vec::new();
+        // Stage mutations on clones of only the touched spaces; the live
+        // state is swapped in (and frames published) only after the SQLite
+        // transaction commits, so a DB failure leaves everything untouched.
+        let mut staged: BTreeMap<String, SpaceState> = BTreeMap::new();
         for ch in changes {
             if seen_spaces.insert(ch.space.clone()) {
                 space_order.push(ch.space.clone());
             }
-            let st = inner.spaces.entry(ch.space.clone()).or_default();
+            let st = staged
+                .entry(ch.space.clone())
+                .or_insert_with(|| inner.spaces.get(&ch.space).cloned().unwrap_or_default());
             if !st.order.contains(&ch.key) {
                 st.order.push(ch.key.clone());
             }
@@ -493,10 +538,21 @@ impl SpaceStore {
         }
         for space in &space_order {
             if let Some(count) = tombstone_counts.get(space) {
-                if let Some(st) = inner.spaces.get_mut(space) {
+                if let Some(st) = staged.get_mut(space) {
                     tombstone_check(st, *count);
                 }
             }
+        }
+
+        if let Some(db) = &self.db {
+            let stored: Vec<crate::storage::SpaceStored> = staged.iter().map(|(name, st)| stored_from_state(name, st)).collect();
+            if let Err(e) = db.space_save(&stored) {
+                tracing::warn!(error = %e, "space store: failed to persist write; state unchanged");
+                return Err(format!("space persistence failed: {e}"));
+            }
+        }
+        for (name, st) in staged {
+            inner.spaces.insert(name, st);
         }
 
         let spaces: Vec<Value> = space_order
@@ -531,7 +587,6 @@ impl SpaceStore {
             }
         }
 
-        persist_inner(&inner);
         Ok(json!({"spaces": spaces}))
     }
 
@@ -697,10 +752,23 @@ fn sidecar_path_for_db(db_path: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Recover the DB path from a legacy `<db>.space.json` sidecar path:
+/// `foo.db.space.json` -> `foo.db`. Returns `None` for non-sidecar names.
+fn db_path_from_sidecar(path: &Path) -> Option<PathBuf> {
+    let file = path.file_name()?.to_string_lossy();
+    let stripped = file.strip_suffix(".space.json")?;
+    if stripped.is_empty() {
+        return None;
+    }
+    let mut db_path = path.to_path_buf();
+    db_path.set_file_name(stripped);
+    Some(db_path)
+}
+
 /// Sidecar path for [`SpaceStore::new`]: `<OPENCODE_RUST_DB>.space.json`
-/// next to the server DB, so the epoch survives a restart against the
-/// same DB file. No env (or unit tests) = in-memory only, so tests
-/// never leak state into each other via a shared sidecar.
+/// next to the server DB, so a pre-SQLite sidecar can be migrated once into
+/// the DB. No env (or unit tests) = in-memory only, so tests never leak state
+/// into each other via a shared DB/sidecar.
 #[cfg(not(test))]
 fn persist_path_from_env() -> Option<PathBuf> {
     let db = std::env::var_os("OPENCODE_RUST_DB")?;
@@ -715,65 +783,104 @@ fn persist_path_from_env() -> Option<PathBuf> {
     None
 }
 
-/// Rewrite the sidecar for `inner` (tmp + rename, best-effort: any
-/// I/O error is logged and leaves the in-memory store authoritative,
-/// so writes still succeed). No-op when persistence is disabled.
-/// Caller holds the store lock.
-fn persist_inner(inner: &Inner) {
-    let Some(path) = &inner.persist_path else {
-        return;
-    };
-    let mut spaces = serde_json::Map::new();
-    for (name, st) in &inner.spaces {
-        let live = serde_json::Value::Object(
-            st.live
-                .iter()
-                .map(|(k, (v, r))| (k.clone(), json!({"value": v, "revision": r})))
-                .collect(),
-        );
-        let dead = serde_json::Value::Object(st.dead.iter().map(|(k, r)| (k.clone(), json!(r))).collect());
-        spaces.insert(
-            name.clone(),
-            json!({"head": st.head, "live": live, "dead": dead, "order": st.order, "floor": st.floor}),
-        );
+fn stored_from_state(name: &str, st: &SpaceState) -> crate::storage::SpaceStored {
+    crate::storage::SpaceStored {
+        name: name.to_string(),
+        head: st.head,
+        floor: st.floor,
+        order: st.order.clone(),
+        live: st.live.iter().map(|(k, (v, r))| (k.clone(), v.clone(), *r)).collect(),
+        dead: st.dead.iter().map(|(k, r)| (k.clone(), *r)).collect(),
     }
-    let doc = json!({"version": 1, "epoch": inner.epoch, "spaces": spaces});
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                tracing::warn!(
-                    path = %parent.display(),
-                    error = %e,
-                    "space store: failed to create sidecar directory"
-                );
+}
+
+fn states_from_stored(stored: Vec<crate::storage::SpaceStored>) -> BTreeMap<String, SpaceState> {
+    let mut spaces = BTreeMap::new();
+    for sp in stored {
+        let mut st = SpaceState {
+            head: sp.head,
+            live: sp.live.into_iter().map(|(k, v, r)| (k, (v, r))).collect(),
+            dead: sp.dead.into_iter().collect(),
+            order: sp.order,
+            floor: sp.floor,
+            deletes_since_check: None,
+        };
+        for key in st.live.keys().chain(st.dead.keys()) {
+            if !st.order.contains(key) {
+                st.order.push(key.clone());
             }
         }
+        spaces.insert(sp.name, st);
     }
-    let tmp = path.with_extension("space-tmp");
-    match std::fs::write(&tmp, doc.to_string()) {
-        Ok(()) => {
-            if let Err(e) = std::fs::rename(&tmp, path) {
-                tracing::warn!(
-                    path = %path.display(),
-                    tmp = %tmp.display(),
-                    error = %e,
-                    "space store: failed to rename sidecar into place"
-                );
-                let _ = std::fs::remove_file(&tmp);
+    spaces
+}
+
+/// Load durable state from `db`, importing a legacy `<db>.space.json` sidecar
+/// once when the SQLite space tables are still empty. Returns the DB handle
+/// too unless loading itself failed (then falls back to in-memory state, so a
+/// broken/corrupt load never overwrites durable data).
+fn load_or_migrate_db(db: Arc<crate::storage::Db>) -> (String, BTreeMap<String, SpaceState>, Option<Arc<crate::storage::Db>>) {
+    match db.space_load() {
+        Ok((db_epoch, stored)) => {
+            if db_epoch.is_none() && stored.is_empty() {
+                if let Some(sidecar) = db.path().and_then(sidecar_path_for_db) {
+                    if sidecar.is_file() {
+                        match load_persisted(&sidecar) {
+                            Some((epoch, states)) => {
+                                let stored: Vec<crate::storage::SpaceStored> =
+                                    states.iter().map(|(name, st)| stored_from_state(name, st)).collect();
+                                match db.space_import(&epoch, &stored) {
+                                    Ok(()) => {
+                                        if let Err(e) = std::fs::remove_file(&sidecar) {
+                                            tracing::warn!(
+                                                path = %sidecar.display(),
+                                                error = %e,
+                                                "space store: imported legacy sidecar but failed to remove it"
+                                            );
+                                        }
+                                        return (epoch, states, Some(db));
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            path = %sidecar.display(),
+                                            error = %e,
+                                            "space store: failed to import legacy sidecar; keeping sidecar and serving its state in-memory"
+                                        );
+                                        return (epoch, states, None);
+                                    }
+                                }
+                            }
+                            None => tracing::warn!(
+                                path = %sidecar.display(),
+                                "space store: ignoring malformed legacy sidecar"
+                            ),
+                        }
+                    }
+                }
             }
+            let epoch = match db_epoch {
+                Some(epoch) => epoch,
+                None => {
+                    let epoch = new_epoch();
+                    if let Err(e) = db.space_set_epoch(&epoch) {
+                        tracing::warn!(error = %e, "space store: failed to persist initial epoch");
+                    }
+                    epoch
+                }
+            };
+            (epoch, states_from_stored(stored), Some(db))
         }
         Err(e) => {
             tracing::warn!(
-                path = %path.display(),
-                tmp = %tmp.display(),
                 error = %e,
-                "space store: failed to write sidecar"
+                "space store: failed to load SQLite state; continuing in-memory only"
             );
+            (new_epoch(), BTreeMap::new(), None)
         }
     }
 }
 
-/// Load a sidecar written by [`persist_inner`]; `None` (fresh start)
+/// Load a legacy sidecar written by the pre-SQLite implementation; `None`
 /// on any missing/malformed/incompatible content.
 fn load_persisted(path: &Path) -> Option<(String, BTreeMap<String, SpaceState>)> {
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
@@ -1618,6 +1725,12 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    fn cleanup_sqlite(path: &Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
     #[test]
     fn with_db_path_persists_epoch_data_and_tombstones_across_restart_without_env() {
         // `persist_path_from_env` is stubbed to `None` under
@@ -1639,13 +1752,24 @@ mod tests {
 
         let epoch = {
             let store = SpaceStore::with_db_path(&db_path);
-            // Initial persist writes the epoch before any write.
-            assert!(sidecar.exists(), "initial persist writes sidecar: {sidecar:?}");
-            let doc: Value = serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("sidecar readable")).expect("sidecar json");
-            assert_eq!(doc["epoch"], store.epoch());
+            // Initial persist writes the epoch into SQLite, not a sidecar.
+            assert!(db_path.exists(), "initial persist opens/writes SQLite DB: {db_path:?}");
+            assert!(!sidecar.exists(), "SQLite persistence must not create a JSON sidecar");
             store.write("s", vec![set("a", "1"), set("b", "2")]).expect("write ok");
             store.write("s", vec![del("a")]).expect("delete ok");
-            store.epoch()
+            let epoch = store.epoch();
+            drop(store);
+            let loaded = crate::storage::Db::open(&db_path)
+                .expect("reopen db")
+                .space_load()
+                .expect("load space state");
+            assert_eq!(loaded.0.as_deref(), Some(epoch.as_str()));
+            let s = loaded.1.iter().find(|sp| sp.name == "s").expect("persisted space s");
+            assert_eq!(s.head, 3);
+            assert_eq!(s.order, vec!["a".to_string(), "b".to_string()]);
+            assert_eq!(s.live, vec![("b".to_string(), "2".to_string(), 2)]);
+            assert_eq!(s.dead, vec![("a".to_string(), 3)]);
+            epoch
         };
 
         // "Restart" with the same resolved DB path: same epoch,
@@ -1661,11 +1785,13 @@ mod tests {
         assert_eq!(delta["deleted"], json!(["a"]));
         let resp = store.write("s", vec![set("c", "3")]).expect("write after restart");
         assert_eq!(resp["spaces"][0]["revision"], 4);
+        drop(store);
+        cleanup_sqlite(&db_path);
         let _ = std::fs::remove_file(&sidecar);
     }
 
     #[test]
-    fn with_db_path_malformed_sidecar_starts_fresh_and_rewrites_epoch() {
+    fn with_db_path_malformed_sidecar_starts_fresh_and_persists_to_sqlite() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1676,14 +1802,242 @@ mod tests {
 
         let store = SpaceStore::with_db_path(&db_path);
         assert_eq!(store.head("s"), 0);
-        assert!(!store.epoch().is_empty());
-        // The initial persist rewrote a valid sidecar for the fresh
-        // epoch, and the store is usable.
-        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("sidecar readable")).expect("sidecar json");
-        assert_eq!(doc["epoch"], store.epoch());
+        let epoch = store.epoch();
+        assert!(!epoch.is_empty());
+        // The malformed sidecar is ignored and the fresh epoch lives in SQLite.
+        let loaded = crate::storage::Db::open(&db_path)
+            .expect("reopen db")
+            .space_load()
+            .expect("load space state");
+        assert_eq!(loaded.0.as_deref(), Some(epoch.as_str()));
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "not json {{{");
         store.write("s", vec![set("a", "1")]).expect("write ok");
         assert_eq!(store.head("s"), 1);
+        drop(store);
+        cleanup_sqlite(&db_path);
         let _ = std::fs::remove_file(&sidecar);
+    }
+
+    #[test]
+    fn with_db_migrates_legacy_sidecar_once_and_preserves_order_floor_and_tombstones() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let db_path = std::env::temp_dir().join(format!("opencode-space-migrate-{}-{nanos}.db", std::process::id()));
+        let sidecar = sidecar_path_for_db(&db_path).expect("db path has a file name");
+        let legacy_epoch = "legacy-epoch-0000";
+        let doc = json!({
+            "version": 1,
+            "epoch": legacy_epoch,
+            "spaces": {
+                "s": {
+                    "head": 3,
+                    "live": {"b": {"value": "2", "revision": 2}},
+                    "dead": {"a": 3},
+                    "order": ["b", "a"],
+                    "floor": 1
+                },
+                "order-only": {
+                    "head": 0,
+                    "live": {},
+                    "dead": {},
+                    "order": ["missing"],
+                    "floor": 0
+                }
+            }
+        });
+        std::fs::write(&sidecar, doc.to_string()).expect("seed legacy sidecar");
+
+        let db = Arc::new(crate::storage::Db::open(&db_path).expect("open shared db"));
+        let store = SpaceStore::with_db(db.clone());
+        assert_eq!(store.epoch(), legacy_epoch);
+        assert_eq!(store.head("s"), 3);
+        assert_eq!(store.head("order-only"), 0);
+        assert!(!sidecar.exists(), "sidecar removed after successful import");
+        let snap = store.sync("s", None, 10).expect("snapshot ok");
+        assert_eq!(entry_keys(&snap), ["b"]);
+        let delta = store.sync("s", Some(format!("{legacy_epoch}.1")), 10).expect("delta ok");
+        assert_eq!(delta["type"], "delta");
+        assert_eq!(delta["deleted"], json!(["a"]));
+        {
+            let inner = store.lock_inner();
+            let st = inner.spaces.get("s").expect("space s");
+            assert_eq!(st.floor, 1);
+            assert_eq!(st.order, ["b", "a"]);
+            assert_eq!(inner.spaces.get("order-only").expect("order-only").order, ["missing"]);
+        }
+        let resp = store.write("s", vec![set("c", "4")]).expect("write after migration");
+        assert_eq!(resp["spaces"][0]["revision"], 4);
+        drop(store);
+
+        // Reopen: SQLite is the source of truth; no sidecar is re-created.
+        let db = Arc::new(crate::storage::Db::open(&db_path).expect("reopen db"));
+        let store = SpaceStore::with_db(db);
+        assert_eq!(store.epoch(), legacy_epoch);
+        assert_eq!(store.head("s"), 4);
+        let inner = store.lock_inner();
+        let st = inner.spaces.get("s").expect("space s after restart");
+        assert_eq!((st.head, st.floor), (4, 1));
+        assert_eq!(st.order, ["b", "a", "c"]);
+        assert_eq!(st.live.get("b"), Some(&("2".to_string(), 2)));
+        assert_eq!(st.live.get("c"), Some(&("4".to_string(), 4)));
+        assert_eq!(st.dead.get("a"), Some(&3));
+        let order_only = inner.spaces.get("order-only").expect("order-only survives");
+        assert_eq!(
+            (order_only.head, order_only.order.as_slice()),
+            (0, ["missing".to_string()].as_slice())
+        );
+        drop(inner);
+        drop(store);
+        assert!(!sidecar.exists());
+        cleanup_sqlite(&db_path);
+    }
+
+    #[test]
+    fn sqlite_transaction_rolls_back_failed_write_and_keeps_memory_and_events_intact() {
+        let db = Arc::new(crate::storage::Db::in_memory().expect("in-memory db"));
+        let store = SpaceStore::with_db(db.clone());
+        let epoch = store.epoch();
+        store.write("s", vec![set("a", "1"), set("b", "2")]).expect("seed write");
+        let (stream_id, mut rx) = store.attach();
+        store
+            .subscribe(
+                &stream_id,
+                &[SubscribeRequest {
+                    space: "s".into(),
+                    cursor: format!("{epoch}.2"),
+                }],
+            )
+            .expect("subscribe ok");
+        assert!(drain(&mut rx).is_empty());
+
+        // Abort mid-transaction after earlier inserts in the same rewrite.
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute_batch(
+                "CREATE TRIGGER fail_space_write BEFORE INSERT ON space \
+                 WHEN NEW.space = 's' AND NEW.key = 'zzz-boom' \
+                 BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            )
+            .expect("seed abort trigger");
+        }
+        let err = store
+            .write_batch(&[
+                WriteChange::new("s", "c", Some("3".into())),
+                WriteChange::new("s", "zzz-boom", Some("4".into())),
+            ])
+            .expect_err("trigger abort must fail the write");
+        assert!(err.contains("simulated failure"), "persistence error surfaces: {err}");
+
+        // Durable transaction rolled back and memory/streams are unchanged.
+        let (stored_epoch, stored) = db.space_load().expect("load rolled-back state");
+        assert_eq!(stored_epoch.as_deref(), Some(epoch.as_str()));
+        let stored_s = stored.iter().find(|s| s.name == "s").expect("stored s");
+        assert_eq!(stored_s.head, 2);
+        assert_eq!(stored_s.live.len(), 2);
+        assert_eq!(store.head("s"), 2);
+        let snap = store.sync("s", None, 10).expect("sync ok");
+        assert_eq!(entry_keys(&snap), ["a", "b"]);
+        let delta = store.sync("s", Some(format!("{epoch}.2")), 10).expect("delta ok");
+        assert!(delta["entries"].as_array().unwrap().is_empty());
+        assert!(delta["deleted"].as_array().unwrap().is_empty());
+        assert!(drain(&mut rx).is_empty(), "failed write delivers no live frames");
+
+        // Removing the fault lets the next revision commit normally.
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute_batch("DROP TRIGGER fail_space_write;").unwrap();
+        }
+        let resp = store.write("s", vec![set("c", "3")]).expect("write after recovery");
+        assert_eq!(resp["spaces"][0]["revision"], 3);
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["data"]["key"], "c");
+        assert_eq!(frames[0]["data"]["revision"], 3);
+    }
+
+    #[test]
+    fn sqlite_write_failure_returns_error_without_mutating_memory_or_epoch() {
+        let db = Arc::new(crate::storage::Db::in_memory().expect("in-memory db"));
+        let store = SpaceStore::with_db(db.clone());
+        let bus = crate::events::SpaceBus::new();
+        let mut bus_rx = bus.subscribe_space();
+        store.set_bus(bus);
+        store.write("s", vec![set("a", "1")]).expect("seed write");
+        while bus_rx.try_recv().is_ok() {}
+        let epoch = store.epoch();
+
+        // Simulate a permanent SQLite write failure on the shared connection.
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute_batch("PRAGMA query_only = ON;").expect("set query_only");
+        }
+        let err = store.write("s", vec![set("b", "2")]).expect_err("read-only DB must reject write");
+        assert!(err.contains("space persistence failed"), "error identifies persistence: {err}");
+        assert_eq!(store.head("s"), 1, "failed write leaves head unchanged");
+        let snap = store.sync("s", None, 10).expect("sync ok");
+        assert_eq!(entry_keys(&snap), ["a"]);
+        assert!(bus_rx.try_recv().is_err(), "failed write publishes no bus frame");
+
+        let after_failed_reset = store.reset();
+        assert_eq!(after_failed_reset, epoch, "failed reset keeps current epoch");
+        assert_eq!(store.epoch(), epoch);
+        assert!(bus_rx.try_recv().is_err(), "failed reset publishes no resync frame");
+
+        // DB is writable again: memory was not corrupted and revisions continue.
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute_batch("PRAGMA query_only = OFF;").expect("clear query_only");
+        }
+        let resp = store.write("s", vec![set("b", "2")]).expect("write succeeds again");
+        assert_eq!(resp["spaces"][0]["revision"], 2);
+        let new_epoch = store.reset();
+        assert_ne!(new_epoch, epoch);
+        assert_eq!(store.epoch(), new_epoch);
+    }
+
+    #[test]
+    fn sqlite_persists_floor_and_order_across_shared_db_restart() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let db_path = std::env::temp_dir().join(format!("opencode-space-floor-order-{}-{nanos}.db", std::process::id()));
+        let epoch = {
+            let db = Arc::new(crate::storage::Db::open(&db_path).expect("open db"));
+            let store = SpaceStore::with_db(db);
+            store
+                .write("s", vec![set("b", "1"), set("a", "2"), set("c", "3")])
+                .expect("seed write");
+            // Stage a purge outcome inside the store, then persist it via a
+            // public write (full touched-space rewrite persists floor/order/dead).
+            {
+                let mut inner = store.lock_inner();
+                let st = inner.spaces.get_mut("s").expect("space s");
+                st.dead.insert("old".to_string(), 4);
+                st.head = 4;
+                st.floor = 2;
+                st.order.push("old".to_string());
+            }
+            let resp = store.write("s", vec![set("d", "4")]).expect("persist write");
+            assert_eq!(resp["spaces"][0]["revision"], 5);
+            let epoch = store.epoch();
+            drop(store);
+            epoch
+        };
+        let db = Arc::new(crate::storage::Db::open(&db_path).expect("reopen db"));
+        let store = SpaceStore::with_db(db);
+        assert_eq!(store.epoch(), epoch);
+        let inner = store.lock_inner();
+        let st = inner.spaces.get("s").expect("space s");
+        assert_eq!((st.head, st.floor), (5, 2));
+        assert_eq!(st.order, ["b", "a", "c", "old", "d"]);
+        assert_eq!(st.live.get("b"), Some(&("1".to_string(), 1)));
+        assert_eq!(st.dead.get("old"), Some(&4));
+        drop(inner);
+        drop(store);
+        cleanup_sqlite(&db_path);
     }
 
     #[test]
@@ -1692,9 +2046,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        // Write failure: the sidecar's parent is a regular file, so
-        // `create_dir_all` and the tmp write both fail (ENOTDIR,
-        // regardless of privileges).
+        // DB open failure: the DB path's parent is a regular file, so
+        // `create_dir_all` and `Connection::open` fail (ENOTDIR,
+        // regardless of privileges) and the store falls back in-memory.
         let blocker = std::env::temp_dir().join(format!("opencode-space-blocker-{}-{nanos}", std::process::id()));
         std::fs::write(&blocker, b"not a directory").expect("seed blocker file");
         let db_path = blocker.join("opencode-rust.db");
@@ -1717,8 +2071,8 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_file(&blocker);
 
-        // Rename failure: the sidecar target itself is a directory,
-        // so the tmp write succeeds but the rename cannot land.
+        // A legacy sidecar path that happens to be a directory is
+        // ignored (not a file), while SQLite at db_path stays usable.
         let db_path = std::env::temp_dir().join(format!("opencode-space-renamefail-{}-{nanos}.db", std::process::id()));
         let sidecar = sidecar_path_for_db(&db_path).expect("db path has a file name");
         std::fs::create_dir_all(&sidecar).expect("seed sidecar directory");
