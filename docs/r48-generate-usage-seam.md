@@ -43,15 +43,21 @@ UsageLimits outcome once at build time, and POST the seam records.
 
 Black-box Rust coverage (`tests/official_events.rs`, seams enabled):
 `generate_override_seams_encoding_failure_and_config_model`,
-`usage_override_seams_limits_null_and_unavailable` — see
-`docs/r48-generate-usage-seam.md` verification below (filled after full runs).
+`usage_override_seams_limits_null_and_unavailable`.
 
-## Verification (targeted, pre-full)
+## Verification
 
 - `scripts/upstream-b.sh generate usage`: **generate 2/2, usage 3/3** PASS.
 - `scripts/upstream-c.sh schema-error`: **1/1** PASS.
 - `cargo test --test official_events generate_override_seams_encoding_failure_and_config_model`: PASS.
 - `cargo test --test official_events usage_override_seams_limits_null_and_unavailable`: PASS.
+- `cargo test --locked --tests`: **1788 passed / 0 failed / 9 ignored**
+  (`/tmp/opencode/r48d-cargo-tests.log`).
+- Full runners, exit 0 each: A **64/64** (23 files), B **42/42** (13),
+  C **36/36** (15) (`/tmp/opencode/r48d-a.log`, `r48d-b.log`, `r48d-c.log`).
+- `scripts/official-full.sh --check`: OK (69 embedded = 69 on disk).
+- Shim snapshot regenerated: `docs/r48-shim.diff` (2361 lines vs pristine;
+  no `latestModel`/usage/generate intercept remains).
 
 ## Still shim-assisted in this area
 
