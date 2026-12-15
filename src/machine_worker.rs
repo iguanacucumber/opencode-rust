@@ -9,9 +9,11 @@
 //!   `opencode-worker stdio`), including the 160 MiB `MAX_MESSAGE`
 //!   bound and zero-length refusal (`worker-client.ts:23-67`).
 //! - **worker runtime**: processes home→worker wire messages (`hello`,
-//!   `fs` 8 ops, `update`, and the 8 `peer-*` calls). File paths touch
-//!   the local filesystem; process spawning is intentionally outside
-//!   this slice.
+//!   process start/stdin/attach/kill/release, `fs` 8 ops, `update`, and
+//!   the 8 `peer-*` calls). Process spawning uses the host OS with
+//!   stdout/stderr capture (or streamed `outputFile` writes), stdin
+//!   piping, signal delivery, exit status/signal reporting, output
+//!   buffering with attach replay, and hello process listings.
 //! - **peer data plane**: direct worker↔worker Iroh connections (ALPN
 //!   `opencode-worker-peer/1`) for the `peer-accept`/`peer-connect`
 //!   rendezvous, atomic file receive (`peer-receive`/`peer-send`), and
@@ -21,9 +23,10 @@
 //! CLI: `opencode-rust worker stdio [--seed <hex|b64url>] [--home <dir>]
 //! [--loopback] [--production]`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -46,6 +49,11 @@ pub const STDIO_HEADER_LEN: usize = 4;
 
 /// Default worker-side `peer-accept` wait (`wire.ts:194`).
 pub const PEER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum stdin payload accepted in one `stdin` frame (`driver.ts:33`).
+const MAX_STDIN_CHUNK: usize = 64 * 1024;
+/// Pipe read chunk size for process output capture.
+const OUTPUT_READ_CHUNK: usize = 64 * 1024;
 
 const PEER_FRAME_JSON: u8 = 0;
 const PEER_FRAME_RAW: u8 = 1;
@@ -279,7 +287,7 @@ impl WorkerConfig {
             home,
             shell,
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            capabilities: Vec::new(),
+            capabilities: vec!["output-file".to_owned()],
             seed,
             instance: crate::events::stream_id(),
             accept_timeout: PEER_ACCEPT_TIMEOUT,
@@ -365,6 +373,81 @@ impl PeerState {
     }
 }
 
+/// How a worker process ended.
+#[derive(Debug, Clone)]
+struct ProcessEnd {
+    code: Option<i64>,
+    signal: Option<String>,
+    bytes: u64,
+    lines: Option<u64>,
+    output_error: Option<String>,
+}
+
+impl ProcessEnd {
+    fn to_exit_wire(&self, id: &str) -> Value {
+        let mut value = json!({
+            "type": "exit",
+            "id": id,
+            "bytes": self.bytes,
+        });
+        let Some(map) = value.as_object_mut() else {
+            return value;
+        };
+        match self.code {
+            Some(code) => {
+                map.insert("code".to_owned(), json!(code));
+            }
+            None => {
+                map.insert("code".to_owned(), Value::Null);
+                map.insert("signal".to_owned(), json!(self.signal.as_deref().unwrap_or("SIGTERM")));
+            }
+        }
+        if let Some(lines) = self.lines {
+            map.insert("lines".to_owned(), json!(lines));
+        }
+        if let Some(error) = &self.output_error {
+            map.insert("outputError".to_owned(), json!(error));
+        }
+        value
+    }
+}
+
+struct OutputChunk {
+    offset: u64,
+    stream: &'static str,
+    data: Vec<u8>,
+}
+
+struct ProcessInner {
+    released: bool,
+    ended: Option<ProcessEnd>,
+    chunks: Vec<OutputChunk>,
+    total_bytes: u64,
+    /// Next byte offset an attached home connection needs; `None` while
+    /// no connection attachment should receive live frames.
+    sent: Option<u64>,
+    lines: u64,
+    output_error: Option<String>,
+    /// When set, merged output appends here instead of producing frames.
+    output_file: Option<std::fs::File>,
+}
+
+/// One spawned child process owned by a worker runtime.
+struct WorkerProcess {
+    id: String,
+    pid: u64,
+    pid_raw: i32,
+    inner: Mutex<ProcessInner>,
+    stdin: Mutex<Option<ChildStdin>>,
+}
+
+impl WorkerProcess {
+    fn is_running(&self) -> bool {
+        let inner = lock(&self.inner);
+        !inner.released && inner.ended.is_none()
+    }
+}
+
 /// One worker runtime: wire handler + direct Iroh peer data plane.
 pub struct WorkerRuntime {
     config: WorkerConfig,
@@ -372,6 +455,7 @@ pub struct WorkerRuntime {
     net: Option<WorkerNet>,
     out_tx: mpsc::UnboundedSender<Value>,
     peer: Mutex<PeerState>,
+    processes: Mutex<BTreeMap<String, Arc<WorkerProcess>>>,
 }
 
 impl WorkerRuntime {
@@ -415,6 +499,7 @@ impl WorkerRuntime {
             net,
             out_tx,
             peer: Mutex::new(PeerState::default()),
+            processes: Mutex::new(BTreeMap::new()),
         });
         if let Some(endpoint) = endpoint {
             let rt = Arc::clone(&runtime);
@@ -454,11 +539,53 @@ impl WorkerRuntime {
         links
     }
 
+    /// The processes the worker still holds for hello listing (`wire.ts:91-97`).
+    #[must_use]
+    pub fn listed_processes(&self) -> Vec<Value> {
+        let processes = lock(&self.processes);
+        let mut out = Vec::new();
+        for process in processes.values() {
+            let inner = lock(&process.inner);
+            if inner.released {
+                continue;
+            }
+            let bytes = inner.ended.as_ref().map_or(inner.total_bytes, |end| end.bytes);
+            match &inner.ended {
+                None => out.push(json!({
+                    "id": process.id,
+                    "pid": process.pid,
+                    "bytes": bytes,
+                    "state": "running",
+                })),
+                Some(end) => match end.code {
+                    Some(code) => out.push(json!({
+                        "id": process.id,
+                        "pid": process.pid,
+                        "bytes": bytes,
+                        "state": "exited",
+                        "code": code,
+                    })),
+                    None => out.push(json!({
+                        "id": process.id,
+                        "pid": process.pid,
+                        "bytes": bytes,
+                        "state": "exited",
+                        "code": null,
+                        "signal": end.signal.as_deref().unwrap_or("SIGTERM"),
+                    })),
+                },
+            }
+        }
+        out
+    }
+
     /// The worker hello wire value (protocol 3; `links` reflects the
-    /// current peer links so reconnects list them).
+    /// current peer links so reconnects list them, `processes` lists
+    /// held processes running or exited-until-released).
     #[must_use]
     pub fn hello_value(&self) -> Value {
         let links = self.links();
+        let processes = self.listed_processes();
         let mut hello = json!({
             "type": "hello",
             "protocol": 3,
@@ -466,7 +593,7 @@ impl WorkerRuntime {
             "arch": self.config.arch,
             "home": self.config.home,
             "instance": self.config.instance,
-            "processes": [],
+            "processes": processes,
             "version": self.config.version,
         });
         if let Some(map) = hello.as_object_mut() {
@@ -483,8 +610,20 @@ impl WorkerRuntime {
         hello
     }
 
-    /// Close the peer endpoint (ends the accept loop).
+    /// Close the peer endpoint (ends the accept loop) and terminate any
+    /// children still running under this worker.
     pub async fn close(&self) {
+        let pids: Vec<i32> = {
+            let processes = lock(&self.processes);
+            processes
+                .values()
+                .filter(|process| process.is_running())
+                .map(|process| process.pid_raw)
+                .collect()
+        };
+        for pid in pids {
+            let _ = send_process_signal(pid, "SIGKILL");
+        }
         if let Some(endpoint) = &self.endpoint {
             endpoint.close().await;
         }
@@ -513,39 +652,444 @@ impl WorkerRuntime {
             "peer-accept" | "peer-connect" | "peer-receive" | "peer-send" | "peer-allow" | "peer-forward" | "peer-revoke"
             | "peer-close" => self.handle_peer_message(&value),
             "hello-refused" => {}
-            "start" => {
-                if let Some(id) = value.get("id").and_then(Value::as_str) {
-                    self.emit(json!({
-                        "type": "failed",
-                        "id": id,
-                        "request": "start",
-                        "message": "process spawning is not supported by the in-repo worker slice"
-                    }));
-                }
-            }
-            "attach" | "kill" => {
-                if let Some(id) = value.get("id").and_then(Value::as_str) {
-                    self.emit(json!({
-                        "type": "failed",
-                        "id": id,
-                        "request": msg_type,
-                        "message": "unknown process"
-                    }));
-                }
-            }
-            "stdin" => {
-                if let (Some(id), Some(req)) = (value.get("id").and_then(Value::as_str), value.get("req").and_then(Value::as_u64)) {
-                    self.emit(json!({
-                        "type": "stdin",
-                        "id": id,
-                        "req": req,
-                        "ok": false,
-                        "message": "unknown process"
-                    }));
-                }
-            }
-            "release" => {}
+            "start" => self.handle_start(&value),
+            "attach" => self.handle_attach(&value),
+            "kill" => self.handle_kill(&value),
+            "stdin" => self.handle_stdin(&value),
+            "release" => self.handle_release(&value),
             _ => {}
+        }
+    }
+
+    fn emit_failed(&self, id: &str, request: &str, message: impl Into<String>) {
+        self.emit(json!({
+            "type": "failed",
+            "id": id,
+            "request": request,
+            "message": message.into(),
+        }));
+    }
+
+    fn emit_stdin_reply(&self, id: &str, req: u64, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.emit(json!({"type": "stdin", "id": id, "req": req, "ok": true})),
+            Err(message) => self.emit(json!({
+                "type": "stdin",
+                "id": id,
+                "req": req,
+                "ok": false,
+                "message": message,
+            })),
+        }
+    }
+
+    fn process_lookup(&self, id: &str) -> Option<Arc<WorkerProcess>> {
+        lock(&self.processes).get(id).cloned()
+    }
+
+    fn handle_start(self: &Arc<Self>, value: &Value) {
+        let Some(id) = value.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(argv) = value
+            .get("argv")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .filter(|argv| !argv.is_empty())
+        else {
+            self.emit_failed(id, "start", "argv must be a non-empty array of strings");
+            return;
+        };
+        let Some(cwd) = value.get("cwd").and_then(Value::as_str) else {
+            self.emit_failed(id, "start", "cwd must be a string");
+            return;
+        };
+        let Some(env) = value.get("env").and_then(Value::as_object).and_then(|env| {
+            env.iter()
+                .map(|(key, val)| val.as_str().map(|val| (key.clone(), val.to_owned())))
+                .collect::<Option<BTreeMap<_, _>>>()
+        }) else {
+            self.emit_failed(id, "start", "env must be an object of strings");
+            return;
+        };
+        let Some(stdin) = value.get("stdin").and_then(Value::as_bool) else {
+            self.emit_failed(id, "start", "stdin must be a boolean");
+            return;
+        };
+        let output_file = match value.get("outputFile") {
+            None => None,
+            Some(Value::String(path)) => Some(path.clone()),
+            Some(_) => {
+                self.emit_failed(id, "start", "outputFile must be a string");
+                return;
+            }
+        };
+        if lock(&self.processes).contains_key(id) {
+            self.emit_failed(id, "start", "process already exists");
+            return;
+        }
+        let mut output_handle = None;
+        if let Some(path) = &output_file {
+            if path.is_empty() || !Path::new(path).is_absolute() {
+                self.emit_failed(id, "start", "outputFile must be absolute");
+                return;
+            }
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(file) => output_handle = Some(file),
+                Err(error) => {
+                    let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        "File exists".to_owned()
+                    } else {
+                        format!("could not create outputFile {path}: {error}")
+                    };
+                    self.emit_failed(id, "start", message);
+                    return;
+                }
+            }
+        }
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .current_dir(cwd)
+            .envs(&env)
+            .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some(path) = &output_file {
+                    let _ = std::fs::remove_file(path);
+                }
+                self.emit_failed(id, "start", format!("spawn failed: {error}"));
+                return;
+            }
+        };
+        let pid = child.id();
+        let Ok(pid_raw) = i32::try_from(pid) else {
+            let _ = child.kill();
+            if let Some(path) = &output_file {
+                let _ = std::fs::remove_file(path);
+            }
+            self.emit_failed(id, "start", "child pid out of range");
+            return;
+        };
+        let child_stdin = child.stdin.take();
+        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr.take();
+        let process = Arc::new(WorkerProcess {
+            id: id.to_owned(),
+            pid: u64::from(pid),
+            pid_raw,
+            inner: Mutex::new(ProcessInner {
+                released: false,
+                ended: None,
+                chunks: Vec::new(),
+                total_bytes: 0,
+                sent: Some(0),
+                lines: 0,
+                output_error: None,
+                output_file: output_handle,
+            }),
+            stdin: Mutex::new(child_stdin),
+        });
+        lock(&self.processes).insert(id.to_owned(), Arc::clone(&process));
+        self.emit(json!({"type": "started", "id": id, "pid": pid}));
+        self.spawn_process_io(process, child, child_stdout, child_stderr);
+    }
+
+    fn spawn_process_io(
+        self: &Arc<Self>,
+        process: Arc<WorkerProcess>,
+        mut child: Child,
+        stdout: Option<ChildStdout>,
+        stderr: Option<ChildStderr>,
+    ) {
+        let spawn_reader = |reader: Option<Box<dyn std::io::Read + Send>>, stream: &'static str| {
+            let runtime = Arc::clone(self);
+            let process = Arc::clone(&process);
+            std::thread::spawn(move || {
+                let Some(mut reader) = reader else {
+                    return;
+                };
+                let mut buf = vec![0u8; OUTPUT_READ_CHUNK];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => runtime.process_output(&process, stream, &buf[..n]),
+                    }
+                }
+            })
+        };
+        let stdout_reader = spawn_reader(stdout.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), "stdout");
+        let stderr_reader = spawn_reader(stderr.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), "stderr");
+        let runtime = Arc::clone(self);
+        std::thread::spawn(move || {
+            let status = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            runtime.finish_process(&process, status);
+        });
+    }
+
+    fn process_output(&self, process: &Arc<WorkerProcess>, stream: &'static str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut inner = lock(&process.inner);
+        if inner.released {
+            return;
+        }
+        if inner.output_file.is_some() {
+            if inner.output_error.is_some() {
+                return;
+            }
+            let result = inner.output_file.as_mut().expect("checked Some").write_all(bytes);
+            match result {
+                Ok(()) => {
+                    inner.total_bytes = inner.total_bytes.saturating_add(bytes.len() as u64);
+                    inner.lines = inner
+                        .lines
+                        .saturating_add(bytes.iter().filter(|byte| **byte == b'\n').count() as u64);
+                }
+                Err(error) => inner.output_error = Some(error.to_string()),
+            }
+            return;
+        }
+        let offset = inner.total_bytes;
+        let next_total = offset.saturating_add(bytes.len() as u64);
+        inner.chunks.push(OutputChunk {
+            offset,
+            stream,
+            data: bytes.to_vec(),
+        });
+        inner.total_bytes = next_total;
+        if let Some(sent) = inner.sent
+            && sent < next_total
+        {
+            let skip = sent.saturating_sub(offset) as usize;
+            if skip < bytes.len() {
+                let frame = json!({
+                    "type": "output",
+                    "id": process.id,
+                    "offset": offset + skip as u64,
+                    "stream": stream,
+                    "data": crate::pty_ws::base64_encode(&bytes[skip..]),
+                });
+                self.emit(frame);
+            }
+            inner.sent = Some(next_total);
+        }
+    }
+
+    fn finish_process(&self, process: &Arc<WorkerProcess>, status: std::io::Result<std::process::ExitStatus>) {
+        let (code, signal) = match status {
+            Ok(status) => {
+                if let Some(code) = status.code() {
+                    (Some(i64::from(code)), None)
+                } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt as _;
+                        let signal = status.signal().map(signal_name);
+                        (None, signal)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        (Some(-1), None)
+                    }
+                }
+            }
+            Err(_) => (Some(-1), None),
+        };
+        let mut inner = lock(&process.inner);
+        if inner.released || inner.ended.is_some() {
+            return;
+        }
+        let end = ProcessEnd {
+            code,
+            signal,
+            bytes: inner.total_bytes,
+            lines: inner.output_file.as_ref().map(|_| inner.lines),
+            output_error: inner.output_error.clone(),
+        };
+        inner.ended = Some(end.clone());
+        if inner.sent.is_some() {
+            inner.sent = None;
+            self.emit(end.to_exit_wire(&process.id));
+        }
+    }
+
+    fn handle_attach(&self, value: &Value) {
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(from) = value.get("from").and_then(Value::as_u64) else {
+            self.emit_failed(id, "attach", "from must be a non-negative integer");
+            return;
+        };
+        let Some(process) = self.process_lookup(id) else {
+            self.emit_failed(id, "attach", "unknown process");
+            return;
+        };
+        let mut inner = lock(&process.inner);
+        if inner.released {
+            drop(inner);
+            self.emit_failed(id, "attach", "unknown process");
+            return;
+        }
+        if inner.output_file.is_none() && from > inner.total_bytes {
+            drop(inner);
+            self.emit_failed(id, "attach", "from is past the process output");
+            return;
+        }
+        inner.sent = Some(from);
+        if inner.output_file.is_none() {
+            let mut replay = Vec::new();
+            for chunk in &inner.chunks {
+                let end = chunk.offset.saturating_add(chunk.data.len() as u64);
+                if end <= from {
+                    continue;
+                }
+                let skip = from.saturating_sub(chunk.offset) as usize;
+                if skip >= chunk.data.len() {
+                    continue;
+                }
+                replay.push(json!({
+                    "type": "output",
+                    "id": process.id,
+                    "offset": chunk.offset + skip as u64,
+                    "stream": chunk.stream,
+                    "data": crate::pty_ws::base64_encode(&chunk.data[skip..]),
+                }));
+            }
+            for frame in replay {
+                self.emit(frame);
+            }
+            inner.sent = Some(inner.total_bytes);
+        } else {
+            inner.sent = Some(inner.total_bytes);
+        }
+        if let Some(end) = inner.ended.clone() {
+            inner.sent = None;
+            self.emit(end.to_exit_wire(&process.id));
+        }
+    }
+
+    fn handle_kill(&self, value: &Value) {
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(signal) = value.get("signal").and_then(Value::as_str) else {
+            self.emit_failed(id, "kill", "signal must be a string");
+            return;
+        };
+        let Some(process) = self.process_lookup(id) else {
+            self.emit_failed(id, "kill", "unknown process");
+            return;
+        };
+        let running = {
+            let inner = lock(&process.inner);
+            if inner.released || inner.ended.is_some() { false } else { true }
+        };
+        if !running {
+            self.emit_failed(id, "kill", "already exited");
+            return;
+        }
+        if let Err(error) = send_process_signal(process.pid_raw, signal) {
+            let message = if error == "No such process" {
+                "already exited".to_owned()
+            } else {
+                error
+            };
+            self.emit_failed(id, "kill", message);
+        }
+    }
+
+    fn handle_stdin(&self, value: &Value) {
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(req) = value.get("req").and_then(Value::as_u64) else {
+            return;
+        };
+        let Some(process) = self.process_lookup(id) else {
+            self.emit_stdin_reply(id, req, Err("unknown process".to_owned()));
+            return;
+        };
+        let data = match value.get("data") {
+            Some(Value::Null) => None,
+            Some(Value::String(encoded)) => match crate::pty_ws::base64_decode(encoded) {
+                Some(bytes) if bytes.len() <= MAX_STDIN_CHUNK => Some(bytes),
+                Some(_) => {
+                    self.emit_stdin_reply(id, req, Err("stdin chunk exceeds 65536 bytes".to_owned()));
+                    return;
+                }
+                None => {
+                    self.emit_stdin_reply(id, req, Err("invalid base64 stdin data".to_owned()));
+                    return;
+                }
+            },
+            _ => {
+                self.emit_stdin_reply(id, req, Err("stdin data must be base64 or null".to_owned()));
+                return;
+            }
+        };
+        if !process.is_running() {
+            self.emit_stdin_reply(id, req, Err("Broken pipe".to_owned()));
+            return;
+        }
+        let mut stdin = lock(&process.stdin);
+        let Some(handle) = stdin.as_mut() else {
+            self.emit_stdin_reply(id, req, Err("Broken pipe".to_owned()));
+            return;
+        };
+        match data {
+            None => {
+                *stdin = None;
+                self.emit_stdin_reply(id, req, Ok(()));
+            }
+            Some(bytes) => match handle.write_all(&bytes).and_then(|()| handle.flush()) {
+                Ok(()) => self.emit_stdin_reply(id, req, Ok(())),
+                Err(error) => {
+                    let broken = error.kind() == std::io::ErrorKind::BrokenPipe;
+                    if broken {
+                        *stdin = None;
+                    }
+                    drop(stdin);
+                    let message = if broken { "Broken pipe".to_owned() } else { error.to_string() };
+                    self.emit_stdin_reply(id, req, Err(message));
+                }
+            },
+        }
+    }
+
+    fn handle_release(&self, value: &Value) {
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let mut processes = lock(&self.processes);
+        let Some(process) = processes.get(id).cloned() else {
+            return;
+        };
+        let was_running = {
+            let mut inner = lock(&process.inner);
+            inner.released = true;
+            inner.sent = None;
+            inner.chunks.clear();
+            inner.output_file.take();
+            inner.ended.is_none()
+        };
+        processes.remove(id);
+        drop(processes);
+        *lock(&process.stdin) = None;
+        if was_running {
+            let _ = send_process_signal(process.pid_raw, "SIGKILL");
         }
     }
 
@@ -557,11 +1101,15 @@ impl WorkerRuntime {
             "downloading"
         };
         let active_forwards = lock(&self.peer).forwards.len();
+        let running_processes = {
+            let processes = lock(&self.processes);
+            processes.values().filter(|process| process.is_running()).count()
+        };
         let mut reply = json!({
             "type": "update",
             "ok": true,
             "state": state,
-            "runningProcesses": 0,
+            "runningProcesses": running_processes,
             "activeForwards": active_forwards,
         });
         if let Some(req) = value.get("req").and_then(Value::as_u64)
@@ -947,6 +1495,47 @@ impl WorkerRuntime {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn signal_name(signal: i32) -> String {
+    match signal {
+        1 => "SIGHUP".to_owned(),
+        2 => "SIGINT".to_owned(),
+        3 => "SIGQUIT".to_owned(),
+        6 => "SIGABRT".to_owned(),
+        9 => "SIGKILL".to_owned(),
+        13 => "SIGPIPE".to_owned(),
+        14 => "SIGALRM".to_owned(),
+        15 => "SIGTERM".to_owned(),
+        other => format!("SIG{other}"),
+    }
+}
+
+fn send_process_signal(pid: i32, name: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+        let signal = match name {
+            "SIGTERM" => Signal::TERM,
+            "SIGKILL" => Signal::KILL,
+            "SIGINT" => Signal::INT,
+            other => return Err(format!("unknown signal: {other}")),
+        };
+        let Some(pid) = Pid::from_raw(pid) else {
+            return Err("invalid pid".to_owned());
+        };
+        match kill_process(pid, signal) {
+            Ok(()) => Ok(()),
+            Err(error) if error == rustix::io::Errno::SRCH => Err("No such process".to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Err(format!("signals are not supported on this platform: {name}"))
     }
 }
 
@@ -2101,6 +2690,330 @@ mod tests {
         a.close().await;
         b.close().await;
         echo_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn collect_until(rx: &mut mpsc::UnboundedReceiver<Value>, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut out = Vec::new();
+            while let Some(value) = rx.recv().await {
+                let done = pred(&value);
+                out.push(value);
+                if done {
+                    return out;
+                }
+            }
+            panic!("outbound channel closed before expected message");
+        })
+        .await
+        .expect("frames within deadline")
+    }
+
+    #[tokio::test]
+    async fn worker_process_streams_output_stdin_attach_exit_and_release() {
+        let mut config = WorkerConfig::for_process([81u8; 32], WorkerBind::Disabled);
+        config.home = std::env::temp_dir().display().to_string();
+        let (rt, mut rx) = WorkerRuntime::start(config).await.unwrap();
+        let hello = next_matching(&mut rx, |v| v["type"] == "hello").await;
+        assert_eq!(hello["protocol"], 3);
+        assert_eq!(hello["capabilities"], json!(["output-file"]));
+
+        rt.handle_message(json!({
+            "type": "start",
+            "id": "p-exit",
+            "argv": ["/bin/sh", "-c", "printf out; printf err >&2; exit 3"],
+            "cwd": rt.config.home,
+            "env": {},
+            "stdin": false,
+        }));
+        let frames = collect_until(&mut rx, |v| v["type"] == "exit").await;
+        let started = frames.iter().find(|frame| frame["type"] == "started").expect("started frame");
+        assert_eq!(started["id"], "p-exit");
+        assert!(started["pid"].as_u64().is_some_and(|pid| pid > 0));
+        let exit = frames.last().expect("exit frame");
+        assert_eq!(exit["id"], "p-exit");
+        assert_eq!(exit["bytes"], 6);
+        assert_eq!(exit["code"], 3);
+        assert!(exit.get("signal").is_none());
+        let outputs: Vec<Value> = frames.iter().filter(|frame| frame["type"] == "output").cloned().collect();
+        let mut by_stream: HashMap<&str, Vec<u8>> = HashMap::new();
+        let mut offset = 0u64;
+        for frame in &outputs {
+            assert_eq!(frame["offset"].as_u64(), Some(offset));
+            let data = crate::pty_ws::base64_decode(frame["data"].as_str().unwrap()).unwrap();
+            offset += data.len() as u64;
+            by_stream
+                .entry(frame["stream"].as_str().unwrap())
+                .or_default()
+                .extend_from_slice(&data);
+        }
+        assert_eq!(offset, 6);
+        assert_eq!(by_stream.get("stdout").map(Vec::as_slice), Some(b"out".as_slice()));
+        assert_eq!(by_stream.get("stderr").map(Vec::as_slice), Some(b"err".as_slice()));
+
+        let listing = rt.hello_value();
+        let processes = listing["processes"].as_array().expect("process list");
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0]["id"], "p-exit");
+        assert_eq!(processes[0]["state"], "exited");
+        assert_eq!(processes[0]["code"], 3);
+        assert_eq!(processes[0]["bytes"], 6);
+
+        // Reattach from byte 0 while the exited process is still held:
+        // replay all output chunks and then the exit frame.
+        rt.handle_message(json!({"type": "attach", "id": "p-exit", "from": 0}));
+        let replay = collect_until(&mut rx, |v| v["type"] == "exit").await;
+        let replay_outputs: Vec<Value> = replay.iter().filter(|frame| frame["type"] == "output").cloned().collect();
+        let mut replay_offset = 0u64;
+        let mut replay_merged = Vec::new();
+        for frame in &replay_outputs {
+            assert_eq!(frame["offset"].as_u64(), Some(replay_offset));
+            let data = crate::pty_ws::base64_decode(frame["data"].as_str().unwrap()).unwrap();
+            replay_offset += data.len() as u64;
+            replay_merged.extend_from_slice(&data);
+        }
+        assert_eq!(replay_offset, 6);
+        let mut sorted = replay_merged.clone();
+        sorted.sort_unstable();
+        let mut expected = b"outerr".to_vec();
+        expected.sort_unstable();
+        assert_eq!(sorted, expected);
+        assert_eq!(replay.last().unwrap()["bytes"], 6);
+
+        rt.handle_message(json!({"type": "release", "id": "p-exit"}));
+        assert!(rt.listed_processes().is_empty());
+        assert!(rt.hello_value()["processes"].as_array().unwrap().is_empty());
+
+        // Piped stdin + EOF reaches the process and its echoed stdout
+        // returns before exit; a write after exit is refused.
+        rt.handle_message(json!({
+            "type": "start",
+            "id": "p-cat",
+            "argv": ["/bin/sh", "-c", "cat"],
+            "cwd": rt.config.home,
+            "env": {},
+            "stdin": true,
+        }));
+        let started = next_matching(&mut rx, |v| v["type"] == "started").await;
+        assert_eq!(started["id"], "p-cat");
+        rt.handle_message(json!({
+            "type": "stdin",
+            "id": "p-cat",
+            "req": 1,
+            "data": b64(b"piped-data"),
+        }));
+        let reply = next_matching(&mut rx, |v| v["type"] == "stdin" && v["req"] == 1).await;
+        assert_eq!(reply["ok"], true, "stdin reply: {reply}");
+        rt.handle_message(json!({"type": "stdin", "id": "p-cat", "req": 2, "data": null}));
+        let reply = next_matching(&mut rx, |v| v["type"] == "stdin" && v["req"] == 2).await;
+        assert_eq!(reply["ok"], true, "stdin EOF reply: {reply}");
+        let frames = collect_until(&mut rx, |v| v["type"] == "exit" && v["id"] == "p-cat").await;
+        let output: Vec<u8> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "output" && frame["id"] == "p-cat")
+            .flat_map(|frame| crate::pty_ws::base64_decode(frame["data"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(output, b"piped-data");
+        let exit = frames.last().unwrap();
+        assert_eq!(exit["code"], 0);
+        assert_eq!(exit["bytes"], 10);
+        rt.handle_message(json!({"type": "stdin", "id": "p-cat", "req": 3, "data": b64(b"late")}));
+        let reply = next_matching(&mut rx, |v| v["type"] == "stdin" && v["req"] == 3).await;
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["message"], "Broken pipe");
+        rt.handle_message(json!({"type": "release", "id": "p-cat"}));
+        rt.close().await;
+    }
+
+    #[tokio::test]
+    async fn worker_process_output_file_and_signal_kill() {
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-worker-proc-{}-{}",
+            std::process::id(),
+            crate::events::stream_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = WorkerConfig::for_process([82u8; 32], WorkerBind::Disabled);
+        config.home = dir.display().to_string();
+        let (rt, mut rx) = WorkerRuntime::start(config).await.unwrap();
+        next_matching(&mut rx, |v| v["type"] == "hello").await;
+        let out_path = dir.join("run.out");
+        let out_path_text = out_path.display().to_string();
+
+        rt.handle_message(json!({
+            "type": "start",
+            "id": "p-file",
+            "argv": ["/bin/sh", "-c", "printf 'a\\nb\\n'"],
+            "cwd": dir.display().to_string(),
+            "env": {},
+            "stdin": false,
+            "outputFile": out_path_text,
+        }));
+        let frames = collect_until(&mut rx, |v| v["type"] == "exit" && v["id"] == "p-file").await;
+        assert!(frames.iter().all(|frame| frame["type"] != "output"));
+        let exit = frames.last().unwrap();
+        assert_eq!(exit["code"], 0);
+        assert_eq!(exit["bytes"], 4);
+        assert_eq!(exit["lines"], 2);
+        assert_eq!(std::fs::read(&out_path).unwrap(), b"a\nb\n");
+
+        // Existing target file refuses the start and is not truncated.
+        rt.handle_message(json!({
+            "type": "start",
+            "id": "p-file-2",
+            "argv": ["/bin/sh", "-c", "printf nope"],
+            "cwd": dir.display().to_string(),
+            "env": {},
+            "stdin": false,
+            "outputFile": out_path_text,
+        }));
+        let failed = next_matching(&mut rx, |v| v["type"] == "failed" && v["id"] == "p-file-2").await;
+        assert_eq!(failed["request"], "start");
+        assert_eq!(failed["message"], "File exists");
+        assert_eq!(std::fs::read(&out_path).unwrap(), b"a\nb\n");
+        rt.handle_message(json!({"type": "release", "id": "p-file"}));
+
+        // Signal kill reports signal termination, rejects a second kill,
+        // and update counts live processes.
+        rt.handle_message(json!({
+            "type": "start",
+            "id": "p-sleep",
+            "argv": ["sleep", "30"],
+            "cwd": dir.display().to_string(),
+            "env": {},
+            "stdin": false,
+        }));
+        let started = next_matching(&mut rx, |v| v["type"] == "started" && v["id"] == "p-sleep").await;
+        assert!(started["pid"].as_u64().is_some_and(|pid| pid > 0));
+        rt.handle_message(json!({"type": "update", "req": 99, "version": rt.config.version}));
+        let update = next_matching(&mut rx, |v| v["type"] == "update" && v["req"] == 99).await;
+        assert_eq!(update["runningProcesses"], 1);
+        rt.handle_message(json!({"type": "kill", "id": "p-sleep", "signal": "SIGTERM"}));
+        let frames = collect_until(&mut rx, |v| v["type"] == "exit" && v["id"] == "p-sleep").await;
+        let exit = frames.last().unwrap();
+        assert_eq!(exit["code"], Value::Null);
+        assert_eq!(exit["signal"], "SIGTERM");
+        assert_eq!(exit["bytes"], 0);
+        rt.handle_message(json!({"type": "kill", "id": "p-sleep", "signal": "SIGTERM"}));
+        let failed = next_matching(&mut rx, |v| v["type"] == "failed" && v["id"] == "p-sleep").await;
+        assert_eq!(failed["request"], "kill");
+        assert_eq!(failed["message"], "already exited");
+        rt.handle_message(json!({"type": "release", "id": "p-sleep"}));
+
+        rt.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn home_driver_spawns_processes_through_real_worker_runtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-worker-driver-{}-{}",
+            std::process::id(),
+            crate::events::stream_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = WorkerConfig::for_process([83u8; 32], WorkerBind::Disabled);
+        config.home = dir.display().to_string();
+        let (rt, mut runtime_rx) = WorkerRuntime::start(config).await.unwrap();
+        next_matching(&mut runtime_rx, |v| v["type"] == "hello").await;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("real-worker-{}-{seq}", std::process::id());
+        let socket_id = 80_000 + seq;
+        let (driver_out_tx, mut driver_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        crate::machine_driver::register_conn(&name, socket_id, "inst-real-worker", driver_out_tx);
+        let driver = crate::machine_driver::driver_for(&name);
+        driver.set_capabilities(vec!["output-file".to_owned()]);
+        let driver_for_bridge = Arc::clone(&driver);
+        let to_driver = tokio::spawn(async move {
+            while let Some(message) = runtime_rx.recv().await {
+                driver_for_bridge.deliver_value_from(Some(socket_id), &message);
+            }
+        });
+        let runtime_for_bridge = Arc::clone(&rt);
+        let to_runtime = tokio::spawn(async move {
+            while let Some(bytes) = driver_out_rx.recv().await {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    runtime_for_bridge.handle_message(value);
+                }
+            }
+        });
+
+        let spec = crate::machine_wire::SpawnSpec {
+            argv: vec!["/bin/sh".into(), "-c".into(), "cat".into()],
+            cwd: dir.display().to_string(),
+            env: BTreeMap::new(),
+            stdin: true,
+            output_file: None,
+        };
+        let handle = driver.spawn(spec).await.expect("spawn on real worker");
+        assert!(handle.pid().await.is_ok());
+        handle.write_stdin(b"driver-to-worker").await.expect("stdin write");
+        handle.write_eof().await.expect("stdin eof");
+        let exit = tokio::time::timeout(Duration::from_secs(10), handle.wait_exit())
+            .await
+            .expect("exit within deadline")
+            .expect("exit settled");
+        assert_eq!(
+            exit,
+            crate::machine_driver::ExitInfo {
+                bytes: 16,
+                outcome: crate::machine_driver::ExitOutcome::Exited(0),
+                lines: None,
+                output_error: None,
+            }
+        );
+        assert_eq!(
+            handle.output_so_far(crate::machine_driver::OutputView::All),
+            Ok(b"driver-to-worker".to_vec())
+        );
+        let released = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if rt.listed_processes().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "driver release reaches worker runtime");
+
+        let out_path = dir.join("driver-file.out").display().to_string();
+        let file_spec = crate::machine_wire::SpawnSpec {
+            argv: vec!["/bin/sh".into(), "-c".into(), "printf 'one\\ntwo\\n'".into()],
+            cwd: dir.display().to_string(),
+            env: BTreeMap::new(),
+            stdin: false,
+            output_file: None,
+        };
+        let file_handle = driver
+            .spawn_to_file(file_spec, &out_path)
+            .await
+            .expect("spawn_to_file on real worker");
+        let file_exit = tokio::time::timeout(Duration::from_secs(10), file_handle.wait_exit())
+            .await
+            .expect("file exit within deadline")
+            .expect("file exit settled");
+        assert_eq!(file_exit.bytes, 8);
+        assert_eq!(file_exit.lines, Some(2));
+        assert_eq!(file_exit.outcome, crate::machine_driver::ExitOutcome::Exited(0));
+        assert_eq!(std::fs::read(&out_path).unwrap(), b"one\ntwo\n");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if rt.listed_processes().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("file process released");
+
+        to_driver.abort();
+        to_runtime.abort();
+        crate::machine_driver::conn_lost(&name, socket_id);
+        rt.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
