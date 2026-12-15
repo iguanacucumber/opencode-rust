@@ -847,3 +847,22 @@ flip), plus a manual probe against a fixture server diffing bodies against
   (normalizer whitelist pain, §5.1) vs a top-level field upstream would
   strip — either is invented; `experimental` chosen here for least
   collision with upstream `Config.Info` evolution.
+
+## 11. Post-slice implementation note: RPC events
+
+`registration.events.emit` in `src/plugin_rpc.rs` validates declared events
+and schemas, publishes to same-location `ctx.rpc.client(...).events`
+subscribers (`subscribe`/`on`, bounded local JS subscriber queues, oldest
+dropped on overflow, `on` unsubscribes on handler throw), and queues a
+bounded host-side `PluginEvent` list (max 1024, oldest dropped with a
+warning). `routes_misc::rpc_plugin_dispatch` drains the queue after every
+plugin dispatch outcome (including setup-time events during first load,
+unknown id/method, invalid input, defects, and join errors) and publishes
+onto the host `EventBus` as ephemeral `rpc.{id}.{name}` V2 events matching
+upstream `core/src/rpc.ts:90-104,188-200,286` and `core/src/bus.ts:520-541`:
+top-level `{id, created, type, location: {directory}, data}`, no
+`sessionID` or metadata. SSE `GET /api/event?types=rpc.{id}.{name}` and
+unfiltered streams deliver these via the existing `rpc.*` public event gate
+and exact-type filter. No poll thread or `main.rs` wiring is needed;
+cross-location event subscriptions and durable event logs remain out of
+scope.

@@ -66,16 +66,227 @@ macro_rules! stub_get {
 /// Internal generations carry no `features`, so `slotInfo`
 /// defaults them to `{server:true}` (`core/src/plugin.ts:306-313`),
 /// and the source is `{type:"builtin"}` (`internal.ts:305-319`).
-async fn list_plugins(State(s): State<crate::AppState>) -> Json<Value> {
-    Json(located(
-        &s.directory,
-        json!([{
-            "id": "opencode.browser",
-            "source": {"type": "builtin"},
-            "features": {"server": true},
+/// Active local Promise plugins loaded into `plugin_rpc` follow the
+/// builtin entry in deterministic id order; never-loaded locations only
+/// report the builtin (lazy loading is preserved).
+fn plugin_inventory(location: &str) -> Vec<Value> {
+    let mut inventory = vec![json!({
+        "id": "opencode.browser",
+        "source": {"type": "builtin"},
+        "features": {"server": true},
+        "state": {"status": "active"},
+    })];
+    for plugin in crate::plugin_rpc::loaded_plugins(location) {
+        let mut features = serde_json::Map::new();
+        features.insert("server".to_string(), json!(true));
+        features.insert("rpc".to_string(), json!(true));
+        if plugin.gui_path.is_some() {
+            features.insert("gui".to_string(), json!(true));
+        }
+        inventory.push(json!({
+            "id": plugin.id,
+            "source": {"type": "local", "path": plugin.source_path.display().to_string()},
+            "features": Value::Object(features),
             "state": {"status": "active"},
-        }]),
-    ))
+        }));
+    }
+    inventory
+}
+
+fn plugin_package_targets(inventory: &[Value]) -> Vec<String> {
+    inventory
+        .iter()
+        .filter_map(|plugin| {
+            let source = plugin.get("source")?;
+            if source.get("type").and_then(Value::as_str) != Some("package") {
+                return None;
+            }
+            source.get("target").and_then(Value::as_str).map(str::to_owned)
+        })
+        .collect()
+}
+
+fn plugin_payload_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, axum::response::Response> {
+    if body.is_empty() {
+        return Err(payload_error("request body is required and must be a JSON object").into_response());
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(payload_error("request body must be a JSON object").into_response()),
+        Err(_) => Err(payload_error("request body must be valid JSON").into_response()),
+    }
+}
+
+fn plugin_location(s: &crate::AppState, pairs: &[(String, String)], headers: &HeaderMap) -> Result<String, axum::response::Response> {
+    let directory = crate::request_dir(s, pairs, headers);
+    if let Some(gate) = crate::loc_gate(&directory) {
+        return Err(gate);
+    }
+    Ok(directory)
+}
+
+async fn list_plugins(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let directory = match plugin_location(&s, &pairs, &headers) {
+        Ok(directory) => directory,
+        Err(response) => return response,
+    };
+    Json(located(&directory, Value::Array(plugin_inventory(&directory)))).into_response()
+}
+
+/// Upstream `plugin.gui`: read an active plugin's prebuilt CommonJS
+/// `./gui-experimental` bundle (protocol groups/plugin.ts:23-41,
+/// handlers/plugin.ts:16-27). Missing/empty `id` fails request validation
+/// (400 InvalidRequestError); unknown id or no bundle is 404
+/// `PluginNotFoundError`; a bundle that exists but cannot be read is a
+/// server-side read defect (500 UnknownError).
+async fn plugin_gui(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let directory = match plugin_location(&s, &pairs, &headers) {
+        Ok(directory) => directory,
+        Err(response) => return response,
+    };
+    let Some(id) = crate::query_one(&pairs, "id").filter(|id| !id.is_empty()) else {
+        return payload_error("id is required and must be a non-empty string").into_response();
+    };
+    match crate::plugin_rpc::gui_bundle(&directory, &id) {
+        crate::plugin_rpc::GuiBundleLookup::Found { code, revision, options } => {
+            Json(located(&directory, json!({"code": code, "revision": revision, "options": options}))).into_response()
+        }
+        crate::plugin_rpc::GuiBundleLookup::NotFound => err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "PluginNotFoundError",
+                &format!("No active plugin with a ./gui-experimental bundle: {id}"),
+                vec![("pluginID", json!(id))],
+            ),
+        ),
+        crate::plugin_rpc::GuiBundleLookup::ReadFailed(error) => {
+            tracing::warn!(target: "plugin_rpc", plugin = %id, error = %error, "plugin gui bundle read failed");
+            err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("UnknownError", &format!("Failed to read plugin GUI bundle: {id}"), Vec::new()),
+            )
+        }
+    }
+}
+
+/// Upstream `plugin.check`: validate optional `target` against package-source
+/// plugins in the current inventory (protocol groups/plugin.ts:42-57,
+/// handlers/plugin.ts:28-66) and return the located `Plugin.Info[]` inventory.
+/// No package manager is installed in this slice, so package entries are
+/// never marked `outdated`.
+async fn plugin_check(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let directory = match plugin_location(&s, &pairs, &headers) {
+        Ok(directory) => directory,
+        Err(response) => return response,
+    };
+    let object = match plugin_payload_object(&body) {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let target = match object.get("target") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return payload_error("target must be a string or null").into_response(),
+    };
+    let inventory = plugin_inventory(&directory);
+    if let Some(target) = target {
+        let targets = plugin_package_targets(&inventory);
+        if !targets.iter().any(|known| known == &target) {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    &format!("Plugin package is not in the current server inventory: {target}"),
+                    vec![("field", json!("target"))],
+                ),
+            );
+        }
+    }
+    Json(located(&directory, Value::Array(inventory))).into_response()
+}
+
+/// Upstream `plugin.update`: validate `targets` against package-source
+/// plugins (protocol groups/plugin.ts:58-74, handlers/plugin.ts:67-95).
+/// Empty targets succeed with 204 No Content; known package targets fail 503
+/// `ServiceUnavailableError {service:"plugin"}` because package updates are
+/// unsupported in this slice.
+async fn plugin_update(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let directory = match plugin_location(&s, &pairs, &headers) {
+        Ok(directory) => directory,
+        Err(response) => return response,
+    };
+    let object = match plugin_payload_object(&body) {
+        Ok(object) => object,
+        Err(response) => return response,
+    };
+    let Some(raw_targets) = object.get("targets") else {
+        return payload_error("targets is required and must be an array of strings").into_response();
+    };
+    let Some(array) = raw_targets.as_array() else {
+        return payload_error("targets is required and must be an array of strings").into_response();
+    };
+    let mut targets = Vec::with_capacity(array.len());
+    for value in array {
+        let Some(target) = value.as_str() else {
+            return payload_error("targets must be an array of strings").into_response();
+        };
+        targets.push(target.to_string());
+    }
+    let inventory = plugin_inventory(&directory);
+    let known = plugin_package_targets(&inventory);
+    let unknown: Vec<String> = targets
+        .iter()
+        .filter(|target| !known.iter().any(|known| known == *target))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!("Plugin packages are not in the current server inventory: {}", unknown.join(", ")),
+                vec![("field", json!("targets"))],
+            ),
+        );
+    }
+    if targets.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let failures = targets
+        .iter()
+        .map(|target| format!("{target}: plugin package manager is unavailable"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    err_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::types::err_body(
+            "ServiceUnavailableError",
+            &format!("Failed to update plugin packages: {failures}"),
+            vec![("service", json!("plugin"))],
+        ),
+    )
 }
 stub_get!(list_pty, json!([]));
 stub_get!(list_references, json!([]));
@@ -211,7 +422,6 @@ async fn debug_location_evict(
 
 // --- in-memory stores (no seeded secrets) ---
 
-static CREDENTIALS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static PERMISSION_REQUESTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static SAVED_PERMISSIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static FORM_REQUESTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
@@ -225,19 +435,6 @@ static MCP_SERVERS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static SHELL_RUNS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static HEAP_LOCK: Mutex<()> = Mutex::new(());
 
-struct BlobEntry {
-    info: Value,
-    bytes: Vec<u8>,
-    /// `crate::storage::sha256_hex(bytes)`; keys the durable byte row in
-    /// `Db` (`blobs` table). Not emitted in `info` (wire shape unchanged).
-    hash: String,
-}
-static BLOBS: Mutex<Vec<BlobEntry>> = Mutex::new(Vec::new());
-
-fn lock_blobs() -> MutexGuard<'static, Vec<BlobEntry>> {
-    BLOBS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 macro_rules! lock_store {
     ($name:ident, $store:ident) => {
         fn $name() -> MutexGuard<'static, Vec<Value>> {
@@ -245,7 +442,6 @@ macro_rules! lock_store {
         }
     };
 }
-lock_store!(lock_credentials, CREDENTIALS);
 lock_store!(lock_permission_requests, PERMISSION_REQUESTS);
 lock_store!(lock_saved_permissions, SAVED_PERMISSIONS);
 lock_store!(lock_forms, FORM_REQUESTS);
@@ -525,8 +721,31 @@ fn parse_time_ms(raw: &str, now: i64) -> Option<i64> {
 
 // --- credential ---
 
-async fn credential_list() -> Json<Value> {
-    let data = lock_credentials().clone();
+fn credential_entries(db: &crate::storage::Db) -> Vec<Value> {
+    db.list_credentials().unwrap_or_else(|error| {
+        tracing::warn!("credential list failed: {error}");
+        Vec::new()
+    })
+}
+
+fn refresh_active_credentials(s: &crate::AppState) {
+    let entries = credential_entries(&s.engine.db);
+    s.registry.apply_active_credentials(&entries);
+}
+
+fn publish_credential_event(s: &crate::AppState, event_type: &str, integration_id: &str, credential_id: Option<&str>) {
+    s.bus.publish(s.bus.envelope(
+        event_type,
+        None,
+        json!({
+            "integrationID": integration_id,
+            "credentialID": credential_id.map_or(Value::Null, |id| Value::String(id.to_owned())),
+        }),
+    ));
+}
+
+async fn credential_list(State(s): State<crate::AppState>) -> Json<Value> {
+    let data = credential_entries(&s.engine.db);
     Json(json!({"data": data}))
 }
 
@@ -689,6 +908,7 @@ async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Va
         .get("integrationID")
         .or_else(|| body.get("integrationId"))
         .and_then(|v| v.as_str())
+        .filter(|id| !id.is_empty())
         .map(|s| s.to_owned())
     else {
         return err_body(
@@ -704,124 +924,128 @@ async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Va
     let Some(value_raw) = body.get("value") else {
         return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", "value is required".to_string()).into_response();
     };
-    let value = match value_raw {
-        Value::String(s) => json!({"type": "key", "key": s}),
-        other => other.clone(),
+    let valid_value = match value_raw {
+        Value::String(key) if !key.is_empty() => true,
+        Value::Object(_) => true,
+        _ => false,
     };
-    let id = body
-        .get("id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_owned())
-        .unwrap_or_else(|| crate::types::gen_id("cred"));
-    let label = body.get("label").and_then(|v| v.as_str()).unwrap_or("default").to_owned();
-    let activate_flag = body.get("activate").and_then(|v| v.as_bool());
-    // Upstream Credential.create: the new credential becomes the integration's
-    // selection unless `activate: false` and that integration already has one.
-    let activate = {
-        let guard = lock_credentials();
-        if guard.iter().any(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+    if !valid_value {
+        return err_body(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequestError",
+            "value must be a credential value object or non-empty key string".to_string(),
+        )
+        .into_response();
+    }
+    let entry = match s.engine.db.create_credential(&body) {
+        Ok(entry) => entry,
+        Err(error) => {
+            if let Some(conflict) = error.downcast_ref::<crate::storage::CredentialConflict>() {
+                return err_status(
+                    StatusCode::CONFLICT,
+                    crate::types::err_body(
+                        "ConflictError",
+                        &format!("Credential already exists: {}", conflict.id),
+                        vec![("resource", json!(conflict.id))],
+                    ),
+                )
+                .into_response();
+            }
+            let message = error.to_string();
+            if message.contains("missing") || message.contains("must be") {
+                return err_body(StatusCode::BAD_REQUEST, "InvalidRequestError", message).into_response();
+            }
+            tracing::error!("credential create failed: {error}");
             return err_status(
-                StatusCode::CONFLICT,
-                crate::types::err_body(
-                    "ConflictError",
-                    &format!("Credential already exists: {id}"),
-                    vec![("resource", json!(id))],
-                ),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("UnknownError", "Failed to create credential", Vec::new()),
             )
             .into_response();
         }
-        let same = guard
-            .iter()
-            .any(|e| e.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()));
-        match activate_flag {
-            Some(false) => !same,
-            _ => true,
-        }
     };
-    let entry = json!({
-        "id": id,
-        "integrationID": integration_id,
-        "label": label,
-        "active": activate,
-        "value": value,
-    });
-    {
-        let mut guard = lock_credentials();
-        if activate {
-            for existing in guard.iter_mut() {
-                if existing.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()) {
-                    if let Some(obj) = existing.as_object_mut() {
-                        obj.insert("active".to_string(), Value::Bool(false));
-                    }
-                }
-            }
-        }
-        guard.push(entry.clone());
-    }
-    if activate {
-        let iid = entry.get("integrationID").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let cid = entry.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        s.bus.publish(
-            s.bus
-                .envelope("credential.switched", None, json!({"integrationID": iid, "credentialID": cid})),
-        );
+    refresh_active_credentials(&s);
+    let id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+    let iid = entry.get("integrationID").and_then(Value::as_str).unwrap_or("").to_owned();
+    let active = entry.get("active").and_then(Value::as_bool).unwrap_or(false);
+    publish_credential_event(&s, "credential.updated", &iid, Some(&id));
+    if active {
+        publish_credential_event(&s, "credential.switched", &iid, Some(&id));
     }
     Json(json!({"data": entry})).into_response()
 }
 
-async fn credential_delete(Path(id): Path<String>) -> StatusCode {
-    let mut guard = lock_credentials();
-    guard.retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+async fn credential_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> StatusCode {
+    let before = s.engine.db.get_credential(&id).ok().flatten();
+    match s.engine.db.delete_credential(&id) {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NO_CONTENT,
+        Err(error) => {
+            tracing::error!("credential delete failed: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    }
+    if let Some(entry) = before {
+        let iid = entry.get("integrationID").and_then(Value::as_str).unwrap_or("").to_owned();
+        let was_active = entry.get("active").and_then(Value::as_bool).unwrap_or(false);
+        publish_credential_event(&s, "credential.updated", &iid, Some(&id));
+        if was_active {
+            let replacement = s
+                .engine
+                .db
+                .active_credential(&iid)
+                .ok()
+                .flatten()
+                .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned));
+            publish_credential_event(&s, "credential.switched", &iid, replacement.as_deref());
+        }
+        refresh_active_credentials(&s);
+    }
     StatusCode::NO_CONTENT
 }
 
-async fn credential_patch(Path(id): Path<String>, body: axum::body::Bytes) -> StatusCode {
+async fn credential_patch(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
     let patch = body_json(&body);
-    if let Some(label) = patch.get("label").and_then(|v| v.as_str()) {
-        let mut guard = lock_credentials();
-        for entry in guard.iter_mut() {
-            if entry.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("label".to_string(), Value::String(label.to_owned()));
-                }
-            }
-        }
+    if !patch.is_object() {
+        return err_body(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequestError",
+            "credential patch must be a JSON object".to_string(),
+        )
+        .into_response();
     }
-    StatusCode::NO_CONTENT
+    let before = s.engine.db.get_credential(&id).ok().flatten();
+    if let Err(error) = s.engine.db.patch_credential(&id, &patch) {
+        tracing::error!("credential patch failed: {error}");
+        return err_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::types::err_body("UnknownError", "Failed to update credential", Vec::new()),
+        )
+        .into_response();
+    }
+    let after = s.engine.db.get_credential(&id).ok().flatten();
+    if before != after
+        && let Some(entry) = after
+    {
+        let iid = entry.get("integrationID").and_then(Value::as_str).unwrap_or("").to_owned();
+        publish_credential_event(&s, "credential.updated", &iid, Some(&id));
+        refresh_active_credentials(&s);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn credential_activate(State(s): State<crate::AppState>, Path(id): Path<String>) -> StatusCode {
     // Upstream Credential.activate: unknown id is a silent no-op; only the
     // target's own integration selection changes.
-    let mut switched: Option<String> = None;
-    {
-        let mut guard = lock_credentials();
-        let target = guard
-            .iter()
-            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-            .cloned();
-        if let Some(target) = target {
-            let iid = target.get("integrationID").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let already = target.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
-            for entry in guard.iter_mut() {
-                if entry.get("integrationID").and_then(|v| v.as_str()) == Some(iid.as_str()) {
-                    let is_target = entry.get("id").and_then(|v| v.as_str()) == Some(id.as_str());
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert("active".to_string(), Value::Bool(is_target));
-                    }
-                }
+    match s.engine.db.activate_credential(&id) {
+        Ok(true) => {
+            if let Some(entry) = s.engine.db.get_credential(&id).ok().flatten() {
+                let iid = entry.get("integrationID").and_then(Value::as_str).unwrap_or("").to_owned();
+                publish_credential_event(&s, "credential.switched", &iid, Some(&id));
             }
-            if !already {
-                switched = Some(iid);
-            }
+            refresh_active_credentials(&s);
         }
-    }
-    if let Some(iid) = switched {
-        s.bus.publish(
-            s.bus
-                .envelope("credential.switched", None, json!({"integrationID": iid, "credentialID": id})),
-        );
+        Ok(false) => {}
+        Err(error) => tracing::error!("credential activate failed: {error}"),
     }
     StatusCode::NO_CONTENT
 }
@@ -846,17 +1070,21 @@ async fn integration_connect_key(
         "active": true,
         "value": {"type": "key", "key": key},
     });
-    {
-        let mut guard = lock_credentials();
-        for existing in guard.iter_mut() {
-            if existing.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()) {
-                if let Some(obj) = existing.as_object_mut() {
-                    obj.insert("active".to_string(), Value::Bool(false));
-                }
-            }
+    let created = match s.engine.db.create_credential(&entry) {
+        Ok(created) => created,
+        Err(error) => {
+            tracing::error!("integration key credential failed: {error}");
+            return err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("UnknownError", "Failed to store credential", Vec::new()),
+            )
+            .into_response();
         }
-        guard.push(entry);
-    }
+    };
+    refresh_active_credentials(&s);
+    let cid = created.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+    publish_credential_event(&s, "credential.updated", &integration_id, Some(&cid));
+    publish_credential_event(&s, "credential.switched", &integration_id, Some(&cid));
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -2516,8 +2744,19 @@ fn env_secrets_enabled(directory: &str) -> bool {
 
 // --- automation (experimental) ---
 // Port of upstream core/automation.ts create/list/get/pause/resume/runNow/remove
-// validation + handlers/automation.ts error mapping. Due execution is lazy:
-// tick_automations runs on list/get/run (no background scheduler thread).
+// validation + handlers/automation.ts error mapping. A background scheduler
+// spawned at server startup ticks due automations; list/get/resume also run a
+// tick synchronously so the store is never stale for API callers.
+
+/// Ids of automations currently executing, so a background tick and a manual
+/// run (or two request ticks) never overlap on the same automation.
+static AUTOMATIONS_RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Serializes tick passes. Shared between the background scheduler and the
+/// lazy ticks in list/get/resume.
+static AUTOMATION_TICK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Background scheduler poll cadence. Short due `at` triggers (`in N millis`)
+/// must fire promptly; idle ticks only scan the in-memory store.
+const AUTOMATION_SCHEDULER_INTERVAL_MS: u64 = 150;
 
 fn automation_invalid(message: &str) -> axum::response::Response {
     err_status(
@@ -2849,6 +3088,8 @@ fn automation_advance(entry: &Value, now: i64, manual: bool, force_done: bool) -
                 _ => (Some("done".to_string()), None, false),
             }
         }
+        // `at` fires exactly once then finishes; `event` never reschedules on timer.
+        "at" | "event" => (Some("done".to_string()), None, false),
         _ => (Some("done".to_string()), None, false),
     }
 }
@@ -3105,6 +3346,29 @@ async fn execute_code_action(s: &crate::AppState, entry: &Value, code: &str) -> 
     }
 }
 
+/// RAII claim on one automation id; released on drop (including early
+/// returns and task cancellation).
+struct AutomationRunGuard {
+    id: String,
+}
+
+fn automation_claim(id: &str) -> Option<AutomationRunGuard> {
+    let mut guard = AUTOMATIONS_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.iter().any(|running| running == id) {
+        return None;
+    }
+    guard.push(id.to_owned());
+    Some(AutomationRunGuard { id: id.to_owned() })
+}
+
+impl Drop for AutomationRunGuard {
+    fn drop(&mut self) {
+        let mut guard = AUTOMATIONS_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|running| running != &self.id);
+    }
+}
+
+/// Caller must hold an [`AutomationRunGuard`] for `snapshot["id"]`.
 async fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool) {
     let id = snapshot.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     if id.is_empty() {
@@ -3299,19 +3563,47 @@ async fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool)
 }
 
 async fn tick_automations(s: &crate::AppState) {
+    // Single tick at a time: the background loop and lazy list/get/resume
+    // ticks share this async lock.
+    let _tick_guard = AUTOMATION_TICK_LOCK.lock().await;
     let now = crate::types::now_ms();
-    let due: Vec<Value> = lock_automations()
+    let due_ids: Vec<String> = lock_automations()
         .iter()
         .filter(|e| {
             e.get("status").and_then(|v| v.as_str()) == Some("active")
                 && e.get("nextDueAt").and_then(|v| v.as_i64()).is_some_and(|d| d <= now)
         })
-        .cloned()
+        .filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(str::to_owned))
         .collect();
-    for entry in due {
+    let mut changed = false;
+    for id in due_ids {
+        // Claim per automation; selection isn't admission because a manual
+        // run, pause or delete may race the tick.
+        let Some(_run_guard) = automation_claim(&id) else {
+            continue;
+        };
+        let entry = lock_automations()
+            .iter()
+            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+            .cloned();
+        let Some(entry) = entry else {
+            continue;
+        };
+        let now = crate::types::now_ms();
+        if entry.get("status").and_then(|v| v.as_str()) != Some("active") {
+            continue;
+        }
+        let Some(due_at) = entry.get("nextDueAt").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        if due_at > now {
+            continue;
+        }
+        // Event automations are driven by MCP watches, never by the timer.
+        if entry.pointer("/trigger/type").and_then(|v| v.as_str()) == Some("event") {
+            continue;
+        }
         let expires = entry.get("expires").and_then(|v| v.as_i64());
-        let due_at = entry.get("nextDueAt").and_then(|v| v.as_i64()).unwrap_or(now);
-        let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
         if expires.is_some_and(|e| now > e) && now - due_at >= 60_000 {
             automation_store_update(&id, move |obj| {
                 obj.insert("status".to_string(), json!("done"));
@@ -3322,18 +3614,119 @@ async fn tick_automations(s: &crate::AppState) {
                     json!({"created": entry.pointer("/time/created").cloned().unwrap_or_else(|| json!(now)), "updated": now}),
                 );
             });
+            changed = true;
             continue;
         }
         let directory = entry.get("directory").and_then(|v| v.as_str()).unwrap_or("").to_owned();
         if !directory.is_empty() && !automations_enabled(&directory) {
-            automation_store_update(&id, move |obj| {
-                obj.insert("lastOutcome".to_string(), json!("disabled"));
-            });
+            let already_disabled = entry.get("lastOutcome").and_then(|v| v.as_str()) == Some("disabled");
+            if !already_disabled {
+                automation_store_update(&id, move |obj| {
+                    obj.insert("lastOutcome".to_string(), json!("disabled"));
+                });
+                changed = true;
+            }
             continue;
         }
         execute_automation(s, &entry, false).await;
+        changed = true;
     }
-    persist_all_automations(&s.engine.db);
+    if changed {
+        persist_all_automations(&s.engine.db);
+    }
+}
+
+/// Spawns the background automation scheduler. Wakes on a bounded interval,
+/// runs `tick_automations`, and is aborted by the server on shutdown.
+pub fn spawn_automation_scheduler(state: crate::AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(AUTOMATION_SCHEDULER_INTERVAL_MS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            tick_automations(&state).await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod automation_trigger_tests {
+    use super::*;
+
+    #[test]
+    fn at_trigger_advances_to_done_once() {
+        let entry = json!({
+            "id": "aut_at",
+            "trigger": {"type": "at", "at": "in 1 second"},
+            "status": "active",
+            "nextDueAt": 10_000
+        });
+        assert_eq!(
+            automation_advance(&entry, 10_000, false, false),
+            (Some("done".to_string()), None, false)
+        );
+        // Manual run leaves the schedule untouched.
+        assert_eq!(automation_advance(&entry, 10_000, true, false), (None, Some(10_000), true));
+    }
+
+    #[test]
+    fn every_trigger_skips_missed_slots_and_honors_expires() {
+        let entry = json!({
+            "id": "aut_every",
+            "trigger": {"type": "every", "every": "1 minute"},
+            "status": "active",
+            "nextDueAt": 60_000
+        });
+        assert_eq!(automation_advance(&entry, 60_000, false, false), (None, Some(120_000), true));
+        let missed = json!({
+            "id": "aut_every",
+            "trigger": {"type": "every", "every": "1 minute"},
+            "status": "active",
+            "nextDueAt": 1_000,
+            "expires": 130_000
+        });
+        assert_eq!(automation_advance(&missed, 120_000, false, false), (None, Some(121_000), true));
+        let expiring = json!({
+            "id": "aut_every",
+            "trigger": {"type": "every", "every": "1 minute"},
+            "status": "active",
+            "nextDueAt": 1_000,
+            "expires": 100_000
+        });
+        assert_eq!(
+            automation_advance(&expiring, 130_000, false, false),
+            (Some("done".to_string()), None, false)
+        );
+    }
+
+    #[test]
+    fn cron_trigger_advances_to_next_slot() {
+        // 2026-01-01T00:01:01Z -> next minute boundary 00:02:00Z.
+        let now = 1_767_225_600_000 + 61_000;
+        let entry = json!({
+            "id": "aut_cron",
+            "trigger": {"type": "cron", "cron": "* * * * *"},
+            "status": "active",
+            "nextDueAt": now
+        });
+        assert_eq!(
+            automation_advance(&entry, now, false, false),
+            (None, Some(1_767_225_600_000 + 120_000), true)
+        );
+    }
+
+    #[test]
+    fn event_trigger_never_fires_from_timer_advance() {
+        let entry = json!({
+            "id": "aut_event",
+            "trigger": {"type": "event", "server": "ci", "event": "build.changed"},
+            "status": "active"
+        });
+        assert_eq!(
+            automation_advance(&entry, 10_000, false, false),
+            (Some("done".to_string()), None, false)
+        );
+    }
 }
 
 async fn automation_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
@@ -3831,13 +4224,25 @@ async fn automation_run(State(s): State<crate::AppState>, Path(id): Path<String>
             if entry.pointer("/trigger/type").and_then(|v| v.as_str()) == Some("event") {
                 return automation_invalid("An event automation runs only when its event arrives").into_response();
             }
-            execute_automation(&s, &entry, true).await;
+            let Some(_run_guard) = automation_claim(&id) else {
+                return automation_invalid("Automation is already running").into_response();
+            };
+            // Re-read after claiming so a scheduler run that just finished is reflected.
+            let fresh = lock_automations()
+                .iter()
+                .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                .cloned()
+                .unwrap_or(entry);
+            if fresh.get("status").and_then(|v| v.as_str()) != Some("active") {
+                return automation_invalid("Resume the automation before running it").into_response();
+            }
+            execute_automation(&s, &fresh, true).await;
             persist_automation_by_id(&s.engine.db, &id);
             let updated = lock_automations()
                 .iter()
                 .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
                 .cloned()
-                .unwrap_or(entry);
+                .unwrap_or(fresh);
             Json(json!({"data": automation_info(&updated)})).into_response()
         }
     }
@@ -4369,9 +4774,9 @@ async fn heap_dump(headers: HeaderMap, Query(q): Query<HashMap<String, String>>)
 
 // --- experimental MCP routes ---
 // Port of protocol/groups/mcp.ts routes + handlers/mcp.ts error mapping.
-// No live MCP runtime in the Rust server: the runtime set is the in-memory
-// store below (PUT add / DELETE remove / connect / disconnect), seeded also
-// from directory config `mcp.servers` for connect/disconnect lookups.
+// Configured/runtime-added local stdio servers are backed by
+// `mcp_runtime` (spawn + handshake + tools/list cache); the in-memory store
+// below remains for MCP Apps bookkeeping and legacy fixtures.
 
 fn mcp_not_found(server: &str) -> axum::response::Response {
     err_status(
@@ -4381,10 +4786,7 @@ fn mcp_not_found(server: &str) -> axum::response::Response {
 }
 
 fn mcp_configured(state_dir: &str, server: &str) -> bool {
-    dir_config_raw(state_dir)
-        .pointer("/mcp/servers")
-        .and_then(|s| s.get(server))
-        .is_some()
+    crate::mcp_runtime::server_configured(state_dir, server)
 }
 
 fn mcp_apps_enabled(state_dir: &str) -> bool {
@@ -4395,17 +4797,13 @@ fn mcp_apps_enabled(state_dir: &str) -> bool {
 }
 
 async fn mcp_list(State(s): State<crate::AppState>) -> Json<Value> {
-    let raw = dir_config_raw(&s.directory);
-    let mut out: Vec<Value> = Vec::new();
-    if let Some(servers) = raw.pointer("/mcp/servers").and_then(|v| v.as_object()) {
-        for (name, cfg) in servers {
-            let disabled = cfg.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
-            out.push(json!({"name": name, "status": {"status": if disabled { "disabled" } else { "pending" }}}));
-        }
-    }
+    let mut out = crate::mcp_runtime::server_statuses(&s.directory);
     let guard = lock_mcp_servers();
     for entry in guard.iter() {
         let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() || out.iter().any(|e| e.get("name").and_then(Value::as_str) == Some(name)) {
+            continue;
+        }
         let connected = entry.get("_connected").and_then(|v| v.as_bool()).unwrap_or(false);
         let disabled = entry.pointer("/config/disabled").and_then(|v| v.as_bool()).unwrap_or(false);
         let status = if disabled && !connected {
@@ -4415,20 +4813,13 @@ async fn mcp_list(State(s): State<crate::AppState>) -> Json<Value> {
         } else {
             json!({"status": "pending"})
         };
-        let existing_idx = out.iter().position(|e| e.get("name").and_then(|v| v.as_str()) == Some(name));
-        match existing_idx {
-            Some(idx) => {
-                if let Some(obj) = out[idx].as_object_mut() {
-                    obj.insert("status".to_string(), status);
-                }
-            }
-            None => out.push(json!({"name": name, "status": status})),
-        }
+        out.push(json!({"name": name, "status": status}));
     }
+    out.sort_by(|a, b| a.get("name").and_then(Value::as_str).cmp(&b.get("name").and_then(Value::as_str)));
     Json(located(&s.directory, json!(out)))
 }
 
-async fn mcp_add(State(_s): State<crate::AppState>, Path(server): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn mcp_add(State(s): State<crate::AppState>, Path(server): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let Some(config) = parsed.get("config") else {
         return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("config is required")).into_response();
@@ -4461,6 +4852,15 @@ async fn mcp_add(State(_s): State<crate::AppState>, Path(server): Path<String>, 
             .into_response();
         }
     }
+    // Register with the local runtime first so malformed local configs are
+    // rejected with the upstream payload error shape before mutating state.
+    if let Err(error) = crate::mcp_runtime::add_server(&s.directory, &server, config) {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("Invalid MCP server config: {error}")),
+        )
+        .into_response();
+    }
     let disabled = config.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut guard = lock_mcp_servers();
     let entry = json!({"name": server, "config": config.clone(), "_connected": !disabled});
@@ -4475,51 +4875,85 @@ async fn mcp_add(State(_s): State<crate::AppState>, Path(server): Path<String>, 
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn mcp_remove(Path(server): Path<String>) -> impl IntoResponse {
-    let mut guard = lock_mcp_servers();
-    let before = guard.len();
-    guard.retain(|e| e.get("name").and_then(|v| v.as_str()) != Some(server.as_str()));
-    if guard.len() == before {
+async fn mcp_remove(State(s): State<crate::AppState>, Path(server): Path<String>) -> impl IntoResponse {
+    let store_removed = {
+        let mut guard = lock_mcp_servers();
+        let before = guard.len();
+        guard.retain(|e| e.get("name").and_then(|v| v.as_str()) != Some(server.as_str()));
+        guard.len() != before
+    };
+    let runtime_removed = crate::mcp_runtime::remove_server(&s.directory, &server).is_ok();
+    if !store_removed && !runtime_removed {
         return mcp_not_found(&server).into_response();
     }
     StatusCode::NO_CONTENT.into_response()
 }
 
 async fn mcp_connect(State(s): State<crate::AppState>, Path(server): Path<String>) -> impl IntoResponse {
-    {
-        let mut guard = lock_mcp_servers();
-        if let Some(entry) = guard
-            .iter_mut()
-            .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(server.as_str()))
-        {
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("_connected".to_string(), json!(true));
-            }
-            return StatusCode::NO_CONTENT.into_response();
-        }
-        if mcp_configured(&s.directory, &server) {
-            guard.push(json!({"name": server, "config": Value::Null, "_connected": true}));
-            return StatusCode::NO_CONTENT.into_response();
-        }
+    let in_store = lock_mcp_servers()
+        .iter()
+        .any(|e| e.get("name").and_then(|v| v.as_str()) == Some(server.as_str()));
+    if !in_store && !mcp_configured(&s.directory, &server) {
+        return mcp_not_found(&server).into_response();
     }
-    mcp_not_found(&server).into_response()
-}
-
-async fn mcp_disconnect(State(s): State<crate::AppState>, Path(server): Path<String>) -> impl IntoResponse {
+    let dir = s.directory.clone();
+    let name = server.clone();
+    let (dir_for_wait, name_for_wait) = (dir.clone(), name.clone());
+    let started = tokio::task::spawn_blocking(move || crate::mcp_runtime::connect_server(&dir, &name))
+        .await
+        .unwrap_or_else(|error| Err(format!("MCP connect task failed: {error}")));
+    if let Err(error) = started {
+        if error.contains("was not found") {
+            return mcp_not_found(&server).into_response();
+        }
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("Unable to connect MCP server {server}: {error}")),
+        )
+        .into_response();
+    }
+    let settled = tokio::task::spawn_blocking(move || {
+        crate::mcp_runtime::wait_server_settled(&dir_for_wait, &name_for_wait, std::time::Duration::from_secs(5))
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("MCP connect wait task failed: {error}")));
+    if let Err(error) = settled {
+        tracing::debug!(server = %server, %error, "mcp connect did not settle cleanly");
+    }
     let mut guard = lock_mcp_servers();
     if let Some(entry) = guard
         .iter_mut()
         .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(server.as_str()))
     {
         if let Some(obj) = entry.as_object_mut() {
-            obj.insert("_connected".to_string(), json!(false));
+            obj.insert("_connected".to_string(), json!(true));
         }
-        return StatusCode::NO_CONTENT.into_response();
+    } else if mcp_configured(&s.directory, &server) {
+        guard.push(json!({"name": server, "config": Value::Null, "_connected": true}));
     }
-    if mcp_configured(&s.directory, &server) {
-        return StatusCode::NO_CONTENT.into_response();
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn mcp_disconnect(State(s): State<crate::AppState>, Path(server): Path<String>) -> impl IntoResponse {
+    let stored = {
+        let mut guard = lock_mcp_servers();
+        if let Some(entry) = guard
+            .iter_mut()
+            .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(server.as_str()))
+        {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("_connected".to_string(), json!(false));
+            }
+            true
+        } else {
+            false
+        }
+    };
+    let runtime_existed = crate::mcp_runtime::disconnect_server(&s.directory, &server).is_ok();
+    if !stored && !runtime_existed && !mcp_configured(&s.directory, &server) {
+        return mcp_not_found(&server).into_response();
     }
-    mcp_not_found(&server).into_response()
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn mcp_app_forbidden(message: &str) -> axum::response::Response {
@@ -4982,32 +5416,12 @@ fn store_video_output(state: &crate::AppState, id: &str, bytes: &[u8], mime: &st
         return Err("video output exceeds 512 MiB".into());
     }
     let hash = crate::storage::sha256_hex(bytes);
-    if !matches!(state.engine.db.get_blob(&hash), Ok(Some(_))) {
-        state
-            .engine
-            .db
-            .put_blob(&hash, bytes, mime)
-            .map_err(|e| format!("blob storage unavailable: {e}"))?;
-    }
     let blob_id = make_blob_id();
     state
         .engine
         .db
-        .put_catalog2(&blob_id, &hash, mime, bytes.len() as i64, None, None, Some("video"), None)
-        .map_err(|e| format!("blob catalog unavailable: {e}"))?;
-    let now = crate::types::now_ms();
-    let info = json!({
-        "type": "video",
-        "id": blob_id,
-        "mime": mime,
-        "bytes": bytes.len(),
-        "time": {"created": now, "updated": now},
-    });
-    lock_blobs().push(BlobEntry {
-        info,
-        bytes: bytes.to_vec(),
-        hash,
-    });
+        .put_catalog2_with_blob(&blob_id, &hash, bytes, mime, None, None, Some("video"), None)
+        .map_err(|e| format!("blob storage unavailable: {e}"))?;
     let mut jobs = lock_video_jobs();
     if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
         job["status"] = json!("completed");
@@ -5221,8 +5635,32 @@ fn valid_blob_id(id: &str) -> bool {
         && rest[12..].chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// Maximum accepted raw blob upload body (aligned with `VIDEO_MAX_BYTES`).
+/// Applied as a route-level `DefaultBodyLimit` on `POST /api/experimental/blob`
+/// so large media blobs work while the rest of the API keeps axum's 2 MiB
+/// default limit.
+const BLOB_MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+const BLOB_LIST_DEFAULT_LIMIT: usize = 50;
+const BLOB_LIST_MAX_LIMIT: usize = 1000;
+
 fn make_blob_id() -> String {
-    let hex_part = format!("{:012x}", (crate::types::now_ms() as u64) & 0xffff_ffff_ffff);
+    // Upstream `Blob.ID.create` uses descending identifier time ordering so
+    // newest-first list tiebreaks (`created DESC, id ASC`) put newer blobs
+    // first even when two are created within the same millisecond.
+    static LAST: Mutex<(i64, u64)> = Mutex::new((0, 0));
+    let now = crate::types::now_ms();
+    let counter = {
+        let mut state = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 == now {
+            state.1 = state.1.wrapping_add(1).max(1);
+        } else {
+            state.0 = now;
+            state.1 = 1;
+        }
+        state.1
+    };
+    let current = ((now as u64).wrapping_shl(12)).wrapping_add(counter) & 0xffff_ffff_ffff;
+    let hex_part = format!("{:012x}", (!current) & 0xffff_ffff_ffff);
     let generated = crate::types::gen_id("b");
     let suffix = &generated[2..];
     let tail: String = suffix.chars().take(14).collect();
@@ -5240,24 +5678,33 @@ fn blob_malformed() -> axum::response::Response {
     err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid blob id"))
 }
 
+fn blob_internal_error(error: impl std::fmt::Display) -> axum::response::Response {
+    err_status(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        crate::types::err_body("UnknownError", &error.to_string(), Vec::new()),
+    )
+}
+
+fn blob_unavailable(error: impl std::fmt::Display) -> axum::response::Response {
+    err_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::types::err_body(
+            "ServiceUnavailableError",
+            &format!("Blob storage unavailable: {error}"),
+            vec![("service", json!("blob"))],
+        ),
+    )
+}
+
+/// Storage wire rows include the internal `hash` and legacy integer `size`
+/// fields; upstream `Blob.Info` does not permit either (`additionalProperties:
+/// false`, and `size` there is an optional `{width,height}` object).
 fn blob_wire_from_db(mut v: Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
         obj.remove("hash");
         obj.remove("size");
     }
     v
-}
-
-fn blob_info_of(entry: &BlobEntry) -> Value {
-    entry.info.clone()
-}
-
-fn blob_entry_hash(entry: &BlobEntry) -> String {
-    if entry.hash.is_empty() {
-        crate::storage::sha256_hex(&entry.bytes)
-    } else {
-        entry.hash.clone()
-    }
 }
 
 /// `Blob.Info.type` from the final mime prefix (docs/r8-media-notes.md §3.2).
@@ -5301,83 +5748,155 @@ fn detect_blob_type(bytes: &[u8], name: Option<&str>) -> (String, String) {
     }
 }
 
-async fn blob_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
-    let mut offset: usize = 0;
-    if let Some(cursor) = q.get("cursor") {
-        if let Some(rest) = cursor.strip_prefix("v1_") {
-            match rest.parse::<usize>() {
-                Ok(v) => offset = v,
-                Err(_) => {
-                    return err_status(
-                        StatusCode::BAD_REQUEST,
-                        crate::types::err_body("InvalidCursorError", "Invalid cursor", Vec::new()),
-                    )
-                    .into_response();
-                }
-            }
-        } else {
-            return err_status(
-                StatusCode::BAD_REQUEST,
-                crate::types::err_body("InvalidCursorError", "Invalid cursor", Vec::new()),
-            )
-            .into_response();
+/// Opaque list cursor: unpadded base64url of the upstream ListAnchor JSON
+/// `{sessionID?, mime?, time, id, direction}`. The anchor carries the filter
+/// of the page that produced it.
+fn blob_cursor_encode(session_id: Option<&str>, mime: Option<&str>, time: i64, id: &str, direction: &str) -> String {
+    let mut obj = serde_json::Map::new();
+    if let Some(session_id) = session_id {
+        obj.insert("sessionID".to_string(), json!(session_id));
+    }
+    if let Some(mime) = mime {
+        obj.insert("mime".to_string(), json!(mime));
+    }
+    obj.insert("time".to_string(), json!(time));
+    obj.insert("id".to_string(), json!(id));
+    obj.insert("direction".to_string(), json!(direction));
+    let payload = serde_json::to_vec(&Value::Object(obj)).unwrap_or_default();
+    base64url(&payload)
+}
+
+/// Strict base64url decode mirroring upstream `Base64Url.decode` (accepts
+/// padded or unpadded URL-safe alphabet, rejects invalid characters/framing).
+fn blob_base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let stripped: String = input.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    if stripped.is_empty() {
+        return None;
+    }
+    let len = stripped.len();
+    if stripped.ends_with('=') {
+        if len % 4 != 0 {
+            return None;
+        }
+    } else if len % 4 == 1 {
+        return None;
+    }
+    if !stripped
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
+    {
+        return None;
+    }
+    if let Some(eq) = stripped.find('=') {
+        if stripped.len() - eq > 2 || !stripped[eq..].bytes().all(|b| b == b'=') {
+            return None;
         }
     }
-    let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50).max(1);
-    let session_filter = q.get("sessionID").cloned();
-    let mime_filter = q.get("mime").cloned();
-    let guard = lock_blobs();
-    let filtered: Vec<Value> = guard
-        .iter()
-        .filter(|e| {
-            if let Some(sid) = &session_filter {
-                if e.info.get("sessionID").and_then(|v| v.as_str()) != Some(sid.as_str()) {
-                    return false;
-                }
-            }
-            if let Some(mime) = &mime_filter {
-                let m = e.info.get("mime").and_then(|v| v.as_str()).unwrap_or("");
-                if !m.starts_with(mime.as_str()) {
-                    return false;
-                }
-            }
-            true
-        })
-        .map(blob_info_of)
-        .collect();
-    let filtered = if filtered.is_empty() {
-        match s.engine.db.list_catalog_wire() {
-            Ok(rows) => rows
-                .into_iter()
-                .filter(|w| {
-                    if let Some(sid) = &session_filter {
-                        if w.get("sessionID").and_then(|v| v.as_str()) != Some(sid.as_str()) {
-                            return false;
-                        }
-                    }
-                    if let Some(mime) = &mime_filter {
-                        let m = w.get("mime").and_then(|v| v.as_str()).unwrap_or("");
-                        if !m.starts_with(mime.as_str()) {
-                            return false;
-                        }
-                    }
-                    true
-                })
-                .map(blob_wire_from_db)
-                .collect(),
-            Err(_) => filtered,
-        }
-    } else {
-        filtered
+    let mut sanitized = stripped.replace('-', "+").replace('_', "/");
+    match len % 4 {
+        2 => sanitized.push_str("=="),
+        3 => sanitized.push('='),
+        _ => {}
+    }
+    base64_decode(&sanitized)
+}
+
+fn blob_cursor_decode(input: &str) -> Option<crate::storage::BlobListAnchor> {
+    let bytes = blob_base64url_decode(input)?;
+    let text = String::from_utf8(bytes).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let obj = value.as_object()?;
+    let time = obj.get("time")?.as_i64()?;
+    let id = obj.get("id")?.as_str()?;
+    if !valid_blob_id(id) {
+        return None;
+    }
+    let previous = match obj.get("direction")?.as_str()? {
+        "previous" => true,
+        "next" => false,
+        _ => return None,
     };
-    let page: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
+    let session_id = match obj.get("sessionID") {
+        None => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return None,
+    };
+    let mime = match obj.get("mime") {
+        None => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return None,
+    };
+    Some(crate::storage::BlobListAnchor {
+        session_id,
+        mime,
+        time,
+        id: id.to_string(),
+        previous,
+    })
+}
+
+async fn blob_list(State(s): State<crate::AppState>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let anchor = match q.get("cursor") {
+        Some(cursor) => match blob_cursor_decode(cursor) {
+            Some(anchor) => Some(anchor),
+            None => {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::err_body("InvalidCursorError", "Invalid cursor", Vec::new()),
+                )
+                .into_response();
+            }
+        },
+        None => None,
+    };
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(BLOB_LIST_DEFAULT_LIMIT)
+        .clamp(1, BLOB_LIST_MAX_LIMIT);
+    // A cursor carries its page's filter and overrides query sessionID/mime
+    // (upstream blob-store.ts:119-120).
+    let (session_filter, mime_filter) = match &anchor {
+        Some(anchor) => (anchor.session_id.clone(), anchor.mime.clone()),
+        None => (q.get("sessionID").cloned(), q.get("mime").cloned()),
+    };
+    let rows = match s
+        .engine
+        .db
+        .list_catalog_wire_page(session_filter.as_deref(), mime_filter.as_deref(), limit, anchor.as_ref())
+    {
+        Ok(rows) => rows,
+        Err(e) => return blob_internal_error(e).into_response(),
+    };
+    let page: Vec<Value> = rows.into_iter().map(blob_wire_from_db).collect();
     let mut cursor_obj = serde_json::Map::new();
-    let next_offset = offset + page.len();
-    if !page.is_empty() {
-        cursor_obj.insert("next".to_string(), json!(format!("v1_{next_offset}")));
+    if let Some(first) = page.first() {
+        let time = first.pointer("/time/created").and_then(Value::as_i64).unwrap_or(0);
+        let id = first.get("id").and_then(Value::as_str).unwrap_or_default();
+        cursor_obj.insert(
+            "previous".to_string(),
+            json!(blob_cursor_encode(
+                session_filter.as_deref(),
+                mime_filter.as_deref(),
+                time,
+                id,
+                "previous"
+            )),
+        );
     }
-    if offset > 0 {
-        cursor_obj.insert("previous".to_string(), json!(format!("v1_{}", offset.saturating_sub(limit))));
+    if let Some(last) = page.last() {
+        let time = last.pointer("/time/created").and_then(Value::as_i64).unwrap_or(0);
+        let id = last.get("id").and_then(Value::as_str).unwrap_or_default();
+        cursor_obj.insert(
+            "next".to_string(),
+            json!(blob_cursor_encode(
+                session_filter.as_deref(),
+                mime_filter.as_deref(),
+                time,
+                id,
+                "next"
+            )),
+        );
     }
     Json(json!({"data": page, "cursor": Value::Object(cursor_obj)})).into_response()
 }
@@ -5401,9 +5920,9 @@ async fn blob_create(
             .into_response();
         }
     }
-    let bytes = body.to_vec();
     let name = q.get("name").cloned();
-    let (mut btype, mut mime) = detect_blob_type(&bytes, name.as_deref());
+    let bytes: &[u8] = &body;
+    let (_, mut mime) = detect_blob_type(bytes, name.as_deref());
     // Sniff/extension detection wins; only its octet-stream fallback defers
     // to the claimed Content-Type header (docs/r8-media-notes.md §4 create:
     // sniffed ?? header ?? octet-stream), preserving existing wire shapes.
@@ -5412,88 +5931,41 @@ async fn blob_create(
             let claimed = claimed.trim().to_owned();
             if !claimed.is_empty() {
                 mime = claimed;
-                btype = blob_type_for_mime(&mime);
             }
         }
     }
-    // Bytes go to the durable content-addressed store so
-    // `GET /api/experimental/media/{hash}` works, and a catalog row mirrors
-    // id/hash/mime/size via `Db::put_catalog`. The catalog row shape
-    // (`{id,hash,mime,size,time.created,metadata?}`) cannot carry
-    // name/sessionID/type/updated, so the in-memory entry below remains
-    // the wire source for the unchanged `Blob.Info` shape. `put_blob` is
-    // INSERT OR REPLACE — skip when present to keep the first row's
-    // mime/created (upstream media `save()` is do-nothing-on-conflict).
-    let hash = crate::storage::sha256_hex(&bytes);
-    if !matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) {
-        if let Err(e) = s.engine.db.put_blob(&hash, &bytes, &mime) {
-            return err_status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                crate::types::err_body(
-                    "ServiceUnavailableError",
-                    &format!("Blob storage unavailable: {e}"),
-                    vec![("service", json!("blob"))],
-                ),
-            )
-            .into_response();
-        }
-    }
+    let blob_type = blob_type_for_mime(&mime);
+    let hash = crate::storage::sha256_hex(bytes);
     let blob_id = make_blob_id();
-    if let Err(e) = s.engine.db.put_catalog2(
+    // Bytes and catalog row persist atomically in SQLite; no in-memory blob
+    // cache retains uploaded content.
+    if let Err(e) = s.engine.db.put_catalog2_with_blob(
         &blob_id,
         &hash,
+        bytes,
         &mime,
-        bytes.len() as i64,
         name.as_deref(),
-        q.get("sessionID").map(|x| x.as_str()),
-        Some(&btype),
+        q.get("sessionID").map(String::as_str),
+        Some(&blob_type),
         None,
     ) {
-        return err_status(
-            StatusCode::SERVICE_UNAVAILABLE,
-            crate::types::err_body(
-                "ServiceUnavailableError",
-                &format!("Blob storage unavailable: {e}"),
-                vec![("service", json!("blob"))],
-            ),
-        )
-        .into_response();
+        return blob_unavailable(e).into_response();
     }
-    let now = crate::types::now_ms();
-    let mut info = json!({
-        "type": btype,
-        "id": blob_id,
-        "mime": mime,
-        "bytes": bytes.len(),
-        "time": {"created": now, "updated": now},
-    });
-    if let Some(obj) = info.as_object_mut() {
-        if let Some(sid) = q.get("sessionID") {
-            obj.insert("sessionID".to_string(), json!(sid));
-        }
-        if let Some(n) = &name {
-            obj.insert("name".to_string(), json!(n));
-        }
+    match s.engine.db.get_catalog_wire(&blob_id) {
+        Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
+        Ok(None) => blob_unavailable("stored blob row disappeared").into_response(),
+        Err(e) => blob_unavailable(e).into_response(),
     }
-    let data = info.clone();
-    lock_blobs().push(BlobEntry { info, bytes, hash });
-    Json(json!({"data": data})).into_response()
 }
 
 async fn blob_get(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
-    let guard = lock_blobs();
-    let found = guard
-        .iter()
-        .find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
-    match found {
-        Some(entry) => Json(json!({"data": blob_info_of(entry)})).into_response(),
-        None => match s.engine.db.get_catalog_wire(&id) {
-            Ok(Some(w)) => Json(json!({"data": blob_wire_from_db(w)})).into_response(),
-            _ => blob_not_found(&id).into_response(),
-        },
+    match s.engine.db.get_catalog_wire(&id) {
+        Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
+        Ok(None) => blob_not_found(&id).into_response(),
+        Err(e) => blob_internal_error(e).into_response(),
     }
 }
 
@@ -5518,161 +5990,126 @@ async fn blob_patch(State(s): State<crate::AppState>, Path(id): Path<String>, bo
             }
         }
     }
-    let mut guard = lock_blobs();
-    let Some(entry) = guard
-        .iter_mut()
-        .find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-    else {
-        return blob_not_found(&id).into_response();
+    let name_patch: Option<Option<String>> = match parsed.get("name") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(name)) => Some(Some(name.clone())),
+        Some(_) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    "name must be a string or null",
+                    vec![("field", json!("name"))],
+                ),
+            )
+            .into_response();
+        }
     };
-    let created = entry
-        .info
-        .pointer("/time/created")
-        .cloned()
-        .unwrap_or_else(|| json!(crate::types::now_ms()));
-    if let Some(obj) = entry.info.as_object_mut() {
-        if let Some(name_patch) = parsed.get("name") {
-            if name_patch.is_null() {
-                obj.remove("name");
-            } else {
-                obj.insert("name".to_string(), name_patch.clone());
-            }
+    let metadata_patch: Option<Option<Value>> = match parsed.get("metadata") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Object(metadata)) => Some(Some(Value::Object(metadata.clone()))),
+        Some(_) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    "metadata must be an object or null",
+                    vec![("field", json!("metadata"))],
+                ),
+            )
+            .into_response();
         }
-        if let Some(meta_patch) = parsed.get("metadata") {
-            if meta_patch.is_null() {
-                obj.remove("metadata");
-            } else {
-                obj.insert("metadata".to_string(), meta_patch.clone());
-            }
-        }
-        obj.insert("time".to_string(), json!({"created": created, "updated": crate::types::now_ms()}));
+    };
+    let patched = s.engine.db.patch_catalog_full(
+        &id,
+        name_patch.as_ref().map(|name| name.as_deref()),
+        metadata_patch.as_ref().map(|metadata| metadata.as_ref()),
+        crate::types::now_ms(),
+    );
+    match patched {
+        Ok(false) => return blob_not_found(&id).into_response(),
+        Ok(true) => {}
+        Err(e) => return blob_internal_error(e).into_response(),
     }
-    let info = blob_info_of(entry);
-    drop(guard);
-    if let Some(meta_patch) = parsed.get("metadata") {
-        let _ = s.engine.db.patch_catalog(&id, Some(meta_patch));
+    match s.engine.db.get_catalog_wire(&id) {
+        Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
+        Ok(None) => blob_not_found(&id).into_response(),
+        Err(e) => blob_internal_error(e).into_response(),
     }
-    Json(json!({"data": info})).into_response()
 }
 
 async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
-    // Remove the in-memory wire-catalog entry; when absent there (e.g.
-    // created before a restart), fall back to the durable catalog row for
-    // existence/hash. Both missing -> 404 as before.
-    let (hash, in_memory_remaining) = {
-        let mut guard = lock_blobs();
-        match guard
-            .iter()
-            .position(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-        {
-            Some(pos) => {
-                let removed = guard.remove(pos);
-                let hash = blob_entry_hash(&removed);
-                let remaining = guard.iter().any(|e| blob_entry_hash(e) == hash);
-                (Some(hash), remaining)
-            }
-            None => (None, false),
-        }
-    };
-    let hash = match hash {
-        Some(hash) => hash,
-        None => match s.engine.db.get_catalog(&id) {
-            Ok(Some(row)) => row.get("hash").and_then(|v| v.as_str()).map(str::to_owned).unwrap_or_default(),
-            _ => return blob_not_found(&id).into_response(),
-        },
-    };
-    // `Db::delete_catalog` (one tx) deletes refs keyed by this catalog id
-    // plus the catalog row. Afterwards the content-addressed bytes are
-    // dropped iff nothing still names them, checked against post-delete
-    // state under either ref keying (`Db::blob_referenced`: bare-hash refs
-    // or refs via a surviving catalog id sharing the hash), no surviving
-    // catalog row, and no surviving in-memory entry. Two failure modes
-    // this avoids (docs/r20-storage.md G7): gating on the pre-delete
-    // refcount leaked the `blobs` row forever when refs existed (they are
-    // already gone by the time `Some` returns), and the old `None` arm
-    // deleted bytes still referenced by bare-hash media refs when no
-    // catalog row named the hash. `Ok(None)` also covers a missing Db row
-    // (in-memory-only entry); the post-delete `refcount(&id)` guard keeps
-    // bytes alive if refs keyed by this id somehow remain in that case.
+    match s.engine.db.get_catalog(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return blob_not_found(&id).into_response(),
+        Err(e) => return blob_internal_error(e).into_response(),
+    }
+    // `Db::delete_catalog` (one transaction) removes refs keyed by this
+    // catalog id plus the catalog row, and returns `Some(hash)` only when no
+    // other catalog row and no ref (bare-hash or catalog-id keyed) still
+    // names the bytes. Dropping the shared `blobs` row only in that case
+    // preserves upstream's shared-file semantics.
     match s.engine.db.delete_catalog(&id) {
-        Ok(deleted_hash) => {
-            let hash = deleted_hash.unwrap_or(hash);
-            let db_still_named = s
-                .engine
-                .db
-                .list_catalog()
-                .is_ok_and(|rows| rows.iter().any(|r| r.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str())));
-            if !in_memory_remaining && !db_still_named && !s.engine.db.blob_referenced(&hash) && s.engine.db.refcount(&id).unwrap_or(0) == 0
-            {
-                let _ = s.engine.db.delete_blob(&hash);
-            }
+        Ok(Some(hash)) => {
+            let _ = s.engine.db.delete_blob(&hash);
         }
-        Err(_) => {}
+        Ok(None) => {}
+        Err(e) => return blob_internal_error(e).into_response(),
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Upstream `ContentHeaders.download` content-type rule: html/js/xml-ish
+/// types are downgraded to inert text/plain so a browser never renders them
+/// as an active document on the server's origin.
+fn blob_content_type(mime: &str) -> String {
+    let lower = mime.to_ascii_lowercase();
+    let is_word = |b: Option<&u8>| b.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+    let prefix_match = ["text/html", "text/javascript", "application/javascript", "application/x-javascript"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix) && !is_word(lower.as_bytes().get(prefix.len())));
+    let markup_match = ["/xml", "+xml"].iter().any(|needle| {
+        lower
+            .match_indices(needle)
+            .any(|(idx, _)| !is_word(lower.as_bytes().get(idx + needle.len())))
+    });
+    if prefix_match || markup_match {
+        "text/plain; charset=utf-8".to_string()
+    } else {
+        mime.to_string()
+    }
 }
 
 async fn blob_content(State(s): State<crate::AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
-    let (info, bytes) = {
-        let guard = lock_blobs();
-        match guard
-            .iter()
-            .find(|e| e.info.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-        {
-            Some(entry) => (entry.info.clone(), entry.bytes.clone()),
-            None => {
-                drop(guard);
-                match s.engine.db.get_catalog_wire(&id) {
-                    Ok(Some(w)) => {
-                        let info = blob_wire_from_db(w);
-                        let hash = s
-                            .engine
-                            .db
-                            .get_catalog(&id)
-                            .ok()
-                            .flatten()
-                            .and_then(|c| c.get("hash").and_then(|v| v.as_str()).map(|x| x.to_string()));
-                        match hash.and_then(|h| s.engine.db.get_blob(&h).ok().flatten()) {
-                            Some((bytes, _mime)) => (info, bytes),
-                            None => return blob_not_found(&id).into_response(),
-                        }
-                    }
-                    _ => return blob_not_found(&id).into_response(),
-                }
-            }
-        }
+    let (wire, bytes) = match s.engine.db.get_catalog_content_wire(&id) {
+        Ok(Some(found)) => found,
+        Ok(None) => return blob_not_found(&id).into_response(),
+        Err(e) => return blob_internal_error(e).into_response(),
     };
+    let info = blob_wire_from_db(wire);
     let etag = format!("\"{id}\"");
-    let mime = info
-        .get("mime")
-        .and_then(|v| v.as_str())
-        .unwrap_or("application/octet-stream")
-        .to_owned();
+    let mime = info.get("mime").and_then(|v| v.as_str()).unwrap_or("application/octet-stream");
     let mut hs: Vec<(String, String)> = vec![
-        ("content-type".to_string(), mime),
+        ("content-type".to_string(), blob_content_type(mime)),
+        ("content-disposition".to_string(), "attachment".to_string()),
+        (
+            "content-security-policy".to_string(),
+            "default-src 'none'; img-src 'self'; media-src 'self'; sandbox".to_string(),
+        ),
+        ("referrer-policy".to_string(), "no-referrer".to_string()),
+        ("x-content-type-options".to_string(), "nosniff".to_string()),
         ("etag".to_string(), etag.clone()),
         ("accept-ranges".to_string(), "bytes".to_string()),
         ("cache-control".to_string(), "private, max-age=31536000, immutable".to_string()),
     ];
-    match info.get("name").and_then(|v| v.as_str()) {
-        Some(name) if !name.is_empty() => {
-            hs.push((
-                "content-disposition".to_string(),
-                format!(
-                    "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-                    name.replace('"', "_"),
-                    percent_encode_component(name)
-                ),
-            ));
-        }
-        _ => hs.push(("content-disposition".to_string(), "attachment".to_string())),
-    }
     if let Some(inm) = header_str(&headers, "if-none-match") {
         if inm.split(',').any(|tag| tag.trim() == "*" || strip_weak(tag) == strip_weak(&etag)) {
             return bytes_response(StatusCode::NOT_MODIFIED, hs, Vec::new());
@@ -5680,9 +6117,11 @@ async fn blob_content(State(s): State<crate::AppState>, headers: HeaderMap, Path
     }
     let size = bytes.len() as u64;
     if let Some(range_header) = header_str(&headers, "range") {
+        // If-Range takes only a strong exact match; anything else serves the
+        // whole body (RFC 9110 13.1.5).
         let if_range_ok = match header_str(&headers, "if-range") {
             None => true,
-            Some(v) => strip_weak(&v) == strip_weak(&etag),
+            Some(value) => value.trim() == etag,
         };
         if if_range_ok {
             match parse_byte_range(&range_header, size) {
@@ -5693,15 +6132,9 @@ async fn blob_content(State(s): State<crate::AppState>, headers: HeaderMap, Path
                     return bytes_response(StatusCode::PARTIAL_CONTENT, hs, slice);
                 }
                 ByteRange::Unsatisfiable => {
-                    return bytes_response(
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        vec![
-                            ("accept-ranges".to_string(), "bytes".to_string()),
-                            ("cache-control".to_string(), "private, no-store".to_string()),
-                            ("content-range".to_string(), format!("bytes */{size}")),
-                        ],
-                        Vec::new(),
-                    );
+                    let mut headers_416 = hs;
+                    headers_416.push(("content-range".to_string(), format!("bytes */{size}")));
+                    return bytes_response(StatusCode::RANGE_NOT_SATISFIABLE, headers_416, Vec::new());
                 }
                 ByteRange::Undefined => {}
             }
@@ -8042,9 +8475,9 @@ fn is_mcp_integration(directory: &str, id: &str) -> bool {
     id.starts_with("mcp_") && mcp_integrations_for(directory).iter().any(|(mid, _)| mid == id)
 }
 
-fn integration_info(directory: &str, id: &str) -> Option<Value> {
-    let connections: Vec<Value> = lock_credentials()
-        .iter()
+fn integration_info(db: &crate::storage::Db, directory: &str, id: &str) -> Option<Value> {
+    let connections: Vec<Value> = credential_entries(db)
+        .into_iter()
         .filter(|e| e.get("integrationID").and_then(|v| v.as_str()) == Some(id))
         .map(|e| {
             let method = match e.pointer("/value/type").and_then(|v| v.as_str()) {
@@ -8139,10 +8572,10 @@ async fn integration_list(
     let mut data: Vec<Value> = ["openrouter", "opencode", "openai"]
         .iter()
         .filter(|id| policy_match_effect(&dir, "integration.connect", id).as_deref() != Some("deny"))
-        .filter_map(|id| integration_info(&dir, id))
+        .filter_map(|id| integration_info(&s.engine.db, &dir, id))
         .collect();
     for (mid, _) in mcp_integrations_for(&dir) {
-        if let Some(info) = integration_info(&dir, &mid) {
+        if let Some(info) = integration_info(&s.engine.db, &dir, &mid) {
             data.push(info);
         }
     }
@@ -8160,7 +8593,7 @@ async fn integration_get(
     if let Some(g) = crate::loc_gate(&dir) {
         return g;
     }
-    match integration_info(&dir, &id) {
+    match integration_info(&s.engine.db, &dir, &id) {
         Some(info) => Json(located(&dir, info)).into_response(),
         None => integration_not_found(&id),
     }
@@ -8192,7 +8625,7 @@ async fn integration_connect_external(
     if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
         return resp;
     }
-    if integration_info(&s.directory, &integration_id).is_none() {
+    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let parsed = body_json(&body);
@@ -8208,17 +8641,21 @@ async fn integration_connect_external(
         "active": true,
         "value": {"type": "external", "methodID": method_id},
     });
-    {
-        let mut guard = lock_credentials();
-        for existing in guard.iter_mut() {
-            if existing.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()) {
-                if let Some(obj) = existing.as_object_mut() {
-                    obj.insert("active".to_string(), Value::Bool(false));
-                }
-            }
+    let created = match s.engine.db.create_credential(&entry) {
+        Ok(created) => created,
+        Err(error) => {
+            tracing::error!("integration external credential failed: {error}");
+            return err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("UnknownError", "Failed to store credential", Vec::new()),
+            )
+            .into_response();
         }
-        guard.push(entry);
-    }
+    };
+    refresh_active_credentials(&s);
+    let cid = created.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+    publish_credential_event(&s, "credential.updated", &integration_id, Some(&cid));
+    publish_credential_event(&s, "credential.switched", &integration_id, Some(&cid));
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -8230,7 +8667,7 @@ async fn integration_oauth_begin(
     if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
         return resp;
     }
-    if integration_info(&s.directory, &integration_id).is_none() {
+    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let parsed = body_json(&body);
@@ -8253,7 +8690,7 @@ async fn integration_oauth_status(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if integration_info(&s.directory, &integration_id).is_none() {
+    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let guard = lock_integration_attempts();
@@ -8276,7 +8713,7 @@ async fn integration_oauth_complete(
     Path((integration_id, attempt_id)): Path<(String, String)>,
     _body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    if integration_info(&s.directory, &integration_id).is_none() {
+    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let mut guard = lock_integration_attempts();
@@ -8299,17 +8736,21 @@ async fn integration_oauth_complete(
         "active": true,
         "value": {"type": "oauth"},
     });
-    {
-        let mut creds = lock_credentials();
-        for existing in creds.iter_mut() {
-            if existing.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str()) {
-                if let Some(obj) = existing.as_object_mut() {
-                    obj.insert("active".to_string(), Value::Bool(false));
-                }
-            }
+    let created = match s.engine.db.create_credential(&entry) {
+        Ok(created) => created,
+        Err(error) => {
+            tracing::error!("oauth credential store failed: {error}");
+            return err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("UnknownError", "Failed to store credential", Vec::new()),
+            )
+            .into_response();
         }
-        creds.push(entry);
-    }
+    };
+    refresh_active_credentials(&s);
+    let cid = created.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+    publish_credential_event(&s, "credential.updated", &integration_id, Some(&cid));
+    publish_credential_event(&s, "credential.switched", &integration_id, Some(&cid));
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -8317,7 +8758,7 @@ async fn integration_oauth_cancel(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if integration_info(&s.directory, &integration_id).is_none() {
+    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let mut guard = lock_integration_attempts();
@@ -8341,7 +8782,7 @@ async fn integration_command_begin(
     if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
         return resp;
     }
-    if integration_info(&s.directory, &integration_id).is_none() {
+    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let parsed = body_json(&body);
@@ -8361,7 +8802,7 @@ async fn integration_command_status(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if integration_info(&s.directory, &integration_id).is_none() {
+    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let guard = lock_integration_attempts();
@@ -8383,7 +8824,7 @@ async fn integration_command_cancel(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if integration_info(&s.directory, &integration_id).is_none() {
+    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
     let mut guard = lock_integration_attempts();
@@ -10652,9 +11093,6 @@ async fn config_shell(_s: State<crate::AppState>) -> Json<Value> {
     Json(json!(out))
 }
 
-async fn accept_empty(State(s): State<crate::AppState>) -> Json<Value> {
-    Json(located(&s.directory, json!({})))
-}
 async fn accept_list(State(s): State<crate::AppState>) -> Json<Value> {
     Json(located(&s.directory, json!([])))
 }
@@ -10800,19 +11238,48 @@ fn rpc_declared_error(error_type: String, message: String, data: Option<Value>) 
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
+/// Drain queued plugin RPC events for `location` and publish each onto the
+/// host event bus. Upstream `rpc.ts:90-104` publishes ephemeral
+/// `rpc.{id}.{name}` events through `Bus.publish` with
+/// `{location: ref}` (`core/src/rpc.ts:286`, `bus.ts:520-541`); V2Event.rpc
+/// requires top-level `location: Location.PublicRef` (`{directory}` only),
+/// which `EventBus::envelope` has no parameter for, so insert it after
+/// building the envelope (same pattern as `browser_control_envelope`).
+fn drain_and_publish_plugin_rpc_events(bus: &crate::events::EventBus, location: &str) {
+    for crate::plugin_rpc::PluginEvent {
+        event_type,
+        location: event_location,
+        data,
+        ..
+    } in crate::plugin_rpc::drain_events(location)
+    {
+        let mut envelope = bus.envelope(&event_type, None, data);
+        if let Some(object) = envelope.as_object_mut() {
+            object.insert("location".to_string(), json!({"directory": event_location}));
+        }
+        bus.publish(envelope);
+    }
+}
+
 /// Non-browser dispatch: the per-location plugin registry
 /// (`crate::plugin_rpc`, docs/r47-rpc-slice.md §6) owns lookup,
 /// body parse, and execution on its JS thread; this layer only maps
 /// the outcome to the §2.1 wire shapes above. Runs on
 /// `spawn_blocking` because the channel wait blocks.
+/// Queued `registration.events.emit` events are drained and published
+/// after every dispatch outcome (including setup-time events during
+/// first load, unknown id/method, invalid input, and join errors).
 async fn rpc_plugin_dispatch(
+    bus: &crate::events::EventBus,
     location_directory: String,
     rpc_id: String,
     method: String,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    let (loc, id, meth) = (location_directory, rpc_id.clone(), method.clone());
+    let loc = location_directory.clone();
+    let (id, meth) = (rpc_id.clone(), method.clone());
     let joined = tokio::task::spawn_blocking(move || crate::plugin_rpc::dispatch(&loc, &id, &meth, &body)).await;
+    drain_and_publish_plugin_rpc_events(bus, &location_directory);
     let dispatch = match joined {
         Ok(dispatch) => dispatch,
         Err(error) => {
@@ -11074,7 +11541,7 @@ async fn rpc_call(
         // registry (`crate::plugin_rpc`), which repeats the same
         // id-then-method lookup against its meta mirror before any
         // body parse (docs/r47-rpc-slice.md §2/§6.2).
-        RpcLookup::UnknownId => return rpc_plugin_dispatch(location_directory, rpc_id, method, body).await,
+        RpcLookup::UnknownId => return rpc_plugin_dispatch(&s.bus, location_directory, rpc_id, method, body).await,
         RpcLookup::UnknownMethod => return rpc_method_not_found(&rpc_id, &method),
         RpcLookup::Known(_) => {}
     }
@@ -13062,31 +13529,13 @@ fn xai_websocket_url(base: &str, model: &str) -> String {
     format!("{ws_base}/realtime?model={}", voice_percent_encode(model))
 }
 
-/// xAI voice API key: `XAI_API_KEY` env first, else the active stored
-/// `xai` credential of type `key` (read-only via `lock_credentials`).
-/// Upstream consults both (`packages/core/src/voice.ts:67-73`
-/// `findConnection`, resolved at `:133-137` and required to be a key
-/// credential for non-OpenCode providers at `:179-182`; stored
-/// credentials are listed for the `xai` integration by
-/// `packages/core/src/plugin/provider/xai.ts:82,97`). The key is
-/// cloned out and never logged or put in errors.
+/// xAI voice API key: active stored `xai` credential first, else
+/// `XAI_API_KEY`. Stored credentials are loaded from SQLite at startup and
+/// after every credential mutation into the provider credential map. The key
+/// is cloned out and never logged or put in errors.
 fn xai_voice_api_key() -> Option<String> {
-    // Upstream precedence (core voice findConnection): active stored key
-    // first, then newer stored credentials, then env vars.
-    let guard = lock_credentials();
-    let stored = guard
-        .iter()
-        .rev()
-        .find(|e| {
-            e.get("integrationID").and_then(|v| v.as_str()) == Some("xai")
-                && e.get("active").and_then(|v| v.as_bool()) == Some(true)
-                && e.pointer("/value/type").and_then(|v| v.as_str()) == Some("key")
-        })
-        .and_then(|e| e.pointer("/value/key").and_then(|v| v.as_str()))
-        .filter(|k| !k.is_empty())
-        .map(|k| k.to_owned());
-    if stored.is_some() {
-        return stored;
+    if let Some(stored) = crate::providers::integration_credential_key("xai") {
+        return Some(stored);
     }
     std::env::var("XAI_API_KEY").ok().filter(|k| !k.is_empty())
 }
@@ -17367,9 +17816,9 @@ pub fn router() -> Router<crate::AppState> {
     Router::new()
         .route("/api/codemode/fetch", post(codemode_fetch))
         .route("/api/plugin", get(list_plugins))
-        .route("/api/plugin/gui", get(accept_empty))
-        .route("/api/plugin/check", post(accept_empty))
-        .route("/api/plugin/update", post(accept_empty))
+        .route("/api/plugin/gui", get(plugin_gui))
+        .route("/api/plugin/check", post(plugin_check))
+        .route("/api/plugin/update", post(plugin_update))
         .route("/api/mcp", get(mcp_list))
         .route("/api/experimental/mcp/{server}", put(mcp_add).delete(mcp_remove))
         .route("/api/experimental/mcp/{server}/connect", post(mcp_connect))
@@ -17458,7 +17907,12 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/generate/video/{id}", get(generate_video_get))
         .route("/api/experimental/generate/decisions", post(generate_decisions_handler))
         .route("/api/experimental/config", patch(config_patch))
-        .route("/api/experimental/blob", get(blob_list).post(blob_create))
+        .route(
+            "/api/experimental/blob",
+            get(blob_list)
+                .post(blob_create)
+                .layer(axum::extract::DefaultBodyLimit::max(BLOB_MAX_UPLOAD_BYTES)),
+        )
         .route(
             "/api/experimental/blob/{blobID}",
             get(blob_get).patch(blob_patch).delete(blob_delete),

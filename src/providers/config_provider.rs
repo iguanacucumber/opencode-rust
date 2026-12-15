@@ -36,9 +36,22 @@
 //! Azure URLs (`useDeploymentBasedUrls`) are not implemented; configure the
 //! `/openai/v1` resource base instead.
 //!
-//! Every other qualifying package keeps chat completions. AWS Bedrock
-//! (`amazon-bedrock`) is not claimed: its `SigV4` signing and binary event
-//! stream need transports this module does not implement.
+//! A package containing `bedrock` (or a provider id `amazon-bedrock` /
+//! `bedrock` with no package) selects [`Transport::Bedrock`]: the request goes
+//! to `{baseURL}/model/{encoded model}/converse-stream` (baseURL defaults to
+//! `https://bedrock-runtime.{region}.amazonaws.com`) with a Bedrock Converse
+//! body (`modelId`, `messages`, `system`, `inferenceConfig`, `toolConfig`).
+//! Authentication is either `Authorization: Bearer ...` when `apiKey` (or
+//! `AWS_BEARER_TOKEN_BEDROCK`) is configured, or AWS SigV4 (`AWS4-HMAC-SHA256`,
+//! service `bedrock`) using `settings.credentials` or the environment's
+//! `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` in the
+//! configured `region` (falling back to `AWS_REGION`, `AWS_DEFAULT_REGION`,
+//! then `us-east-1`). Replies are parsed from the AWS binary event stream
+//! (`application/vnd.amazon.eventstream`). Bedrock entries are skipped by
+//! `GET {baseURL}/models` discovery; their configured models are listed from
+//! config definitions.
+//!
+//! Every other qualifying package keeps chat completions.
 //!
 //! Request settings are honoured on top of the provider entry:
 //!
@@ -94,11 +107,13 @@
 
 use crate::types::{BoxStream, ChatMessage, ModelInfo, Provider, StreamEvent, ToolDef};
 use anyhow::Context;
+use hmac::{Hmac, Mac};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// Chat-completions path appended to the configured `baseURL`.
@@ -126,6 +141,19 @@ pub const GOOGLE_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis
 /// `settings.apiVersion` (matches the upstream Azure provider default).
 pub const AZURE_DEFAULT_API_VERSION: &str = "v1";
 
+/// Default AWS region when neither settings nor the environment names one.
+pub const BEDROCK_DEFAULT_REGION: &str = "us-east-1";
+
+/// AWS SigV4 service name used for Bedrock Runtime requests.
+const BEDROCK_SIGV4_SERVICE: &str = "bedrock";
+
+/// Upper bound for one AWS event-stream frame; a malformed length field must
+/// not make the parser buffer unbounded bytes.
+const MAX_BEDROCK_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Minimum AWS event-stream frame: 12-byte prelude + 4-byte message CRC.
+const BEDROCK_MIN_FRAME_BYTES: usize = 16;
+
 /// Wire format a config provider speaks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Transport {
@@ -139,6 +167,10 @@ pub enum Transport {
     GoogleGenerateContent,
     /// Azure `OpenAI` chat completions (`api-key` + `api-version`).
     AzureChatCompletions,
+    /// AWS Bedrock Converse streaming (`POST
+    /// {baseURL}/model/{model}/converse-stream`, SigV4 or bearer auth, AWS
+    /// event-stream binary reply).
+    Bedrock,
 }
 
 impl Transport {
@@ -153,6 +185,8 @@ impl Transport {
         let package = package.to_ascii_lowercase();
         if package.contains("anthropic") {
             Some(Self::AnthropicMessages)
+        } else if package.contains("bedrock") {
+            Some(Self::Bedrock)
         } else if package.contains("google") && !package.contains("vertex") {
             Some(Self::GoogleGenerateContent)
         } else if package.contains("azure") {
@@ -170,6 +204,29 @@ impl Transport {
             _ => None,
         }
     }
+}
+
+fn is_bedrock_package(package: &str) -> bool {
+    package.to_ascii_lowercase().contains("bedrock")
+}
+
+fn is_bedrock_provider_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case("amazon-bedrock") || id.eq_ignore_ascii_case("bedrock")
+}
+
+/// Static AWS credentials parsed from provider settings. Environment
+/// credentials are resolved per request when this is absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BedrockCredentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BedrockAuth {
+    Bearer(String),
+    SigV4(BedrockCredentials),
 }
 
 /// Parsed `settings.timeout`: absent means the client/provider default,
@@ -211,6 +268,10 @@ const RESERVED_BODY_KEYS: &[&str] = &[
     "generationConfig",
     "systemInstruction",
     "contents",
+    "region",
+    "credentials",
+    "auth",
+    "profile",
 ];
 
 /// Body keys owned by [`build_anthropic_body`]; values for these in
@@ -251,10 +312,35 @@ const PROVIDER_SETTING_KEYS: &[&str] = &[
     "generationConfig",
     "systemInstruction",
     "contents",
+    "region",
+    "credentials",
+    "auth",
+    "profile",
+];
+
+/// Bedrock Converse body keys managed by [`build_bedrock_body`]; values for
+/// these in `model.settings` never leak into `inferenceConfig`.
+const BEDROCK_MANAGED_BODY_KEYS: &[&str] = &[
+    "modelId",
+    "model",
+    "messages",
+    "system",
+    "stream",
+    "stream_options",
+    "tools",
+    "toolConfig",
+    "inferenceConfig",
+    "additionalModelRequestFields",
+    "serviceTier",
+    "guardrailConfig",
+    "outputConfig",
+    "requestMetadata",
+    "toolChoice",
+    "tool_choice",
 ];
 
 /// A config-defined provider speaking chat completions, Anthropic Messages,
-/// Google Gemini, or Azure chat completions.
+/// Google Gemini, Azure chat completions, or Bedrock Converse.
 #[derive(Clone)]
 pub struct ConfigProvider {
     pub id: String,
@@ -263,11 +349,27 @@ pub struct ConfigProvider {
     pub base_url: String,
     pub headers: BTreeMap<String, String>,
     pub transport: Transport,
+    /// Explicit `integrationID` from config; when absent the provider id is
+    /// the integration id (upstream `provider.integrationID ?? provider.id`).
+    pub integration_id: Option<String>,
     /// `settings.timeout`, in milliseconds (see [`TimeoutSetting`]).
     pub timeout: Option<Duration>,
     /// Azure `api-version` query value; unused by other transports.
     pub api_version: Option<String>,
+    /// AWS region for Bedrock host/SigV4 scope; unused by other transports.
+    pub region: String,
+    /// Static AWS credentials from Bedrock settings; env credentials are used
+    /// when absent.
+    pub bedrock_credentials: Option<BedrockCredentials>,
     pub retry: crate::providers::RetryPolicy,
+    /// Instance-local override set by
+    /// [`ConfigProvider::set_integration_credential`].
+    integration_credential: Arc<RwLock<Option<String>>>,
+    /// Whether this provider consults the process-wide active credential map
+    /// populated by `Registry::apply_active_credentials`. On for
+    /// `from_config`/registry paths; off for direct test `new` constructors
+    /// unless they opt in.
+    registry_credentials: bool,
 }
 
 impl ConfigProvider {
@@ -282,10 +384,62 @@ impl ConfigProvider {
             base_url: base_url.into(),
             headers,
             transport: Transport::ChatCompletions,
+            integration_id: None,
             timeout: None,
             api_version: None,
+            region: bedrock_region_from_env(),
+            bedrock_credentials: None,
             retry: crate::providers::RetryPolicy::from_env(),
+            integration_credential: Arc::new(RwLock::new(None)),
+            registry_credentials: false,
         }
+    }
+
+    /// Opt this provider into process-wide DB-derived active credentials.
+    /// The integration id is explicit `integrationID` when configured, else
+    /// this provider's `id`.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn with_registry_credentials(mut self) -> Self {
+        self.registry_credentials = true;
+        self
+    }
+
+    /// Set or clear an instance-local credential override. `None` clears the
+    /// override so the provider falls back to registry credentials / its
+    /// configured `apiKey`.
+    #[allow(dead_code)]
+    pub fn set_integration_credential(&self, key: Option<String>) {
+        let mut guard = self.integration_credential.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = key.filter(|key| !key.is_empty());
+    }
+
+    /// Effective integration id: configured `integrationID` when present,
+    /// otherwise the provider id.
+    #[must_use]
+    pub fn integration_id(&self) -> &str {
+        self.integration_id.as_deref().filter(|id| !id.is_empty()).unwrap_or(&self.id)
+    }
+
+    /// Request-time API key: instance override, then active credential for
+    /// the provider's integration, then configured/env `apiKey`.
+    #[must_use]
+    pub fn resolved_api_key(&self) -> Option<String> {
+        if let Some(key) = self
+            .integration_credential
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .filter(|key| !key.is_empty())
+        {
+            return Some(key);
+        }
+        if self.registry_credentials {
+            if let Some(key) = crate::providers::integration_credential_key(self.integration_id()) {
+                return Some(key);
+            }
+        }
+        self.api_key.as_deref().filter(|key| !key.is_empty()).map(ToOwned::to_owned)
     }
 
     /// Select the wire format for this provider (builder form).
@@ -304,12 +458,48 @@ impl ConfigProvider {
         self
     }
 
+    /// Resolve Bedrock auth at request time: configured `apiKey` (or
+    /// `AWS_BEARER_TOKEN_BEDROCK`) wins as bearer auth; otherwise static
+    /// credentials from settings or the AWS environment are used for SigV4.
+    fn resolve_bedrock_auth(&self) -> anyhow::Result<BedrockAuth> {
+        let resolved_key = self.resolved_api_key();
+        let bearer = resolved_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| env_nonempty("AWS_BEARER_TOKEN_BEDROCK"));
+        if let Some(token) = bearer {
+            return Ok(BedrockAuth::Bearer(token));
+        }
+        let credentials = if let Some(credentials) = &self.bedrock_credentials {
+            credentials.clone()
+        } else {
+            let access_key_id = env_nonempty("AWS_ACCESS_KEY_ID").ok_or_else(|| {
+                anyhow::anyhow!(
+                    "config bedrock: AWS credentials missing: set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, configure settings.apiKey for bearer auth, or configure settings.credentials"
+                )
+            })?;
+            let secret_access_key =
+                env_nonempty("AWS_SECRET_ACCESS_KEY").ok_or_else(|| anyhow::anyhow!("config bedrock: AWS_SECRET_ACCESS_KEY is not set"))?;
+            let session_token = env_nonempty("AWS_SESSION_TOKEN");
+            BedrockCredentials {
+                access_key_id,
+                secret_access_key,
+                session_token,
+            }
+        };
+        Ok(BedrockAuth::SigV4(credentials))
+    }
+
     /// Build a provider from one `providers.<id>` (or legacy
     /// `provider.<id>`) entry. Returns `None` when the entry does not
-    /// qualify for generic dispatch: it has an unsupported package (Bedrock
-    /// and Google Vertex among them), or it has no usable `baseURL` and no
-    /// transport default (Google). Packages containing `anthropic` select
-    /// [`Transport::AnthropicMessages`], non-Vertex `google` selects
+    /// qualify for generic dispatch: it has an unsupported package (Google
+    /// Vertex among them), or it has no usable `baseURL` and no transport
+    /// default (Google). Packages containing `anthropic` select
+    /// [`Transport::AnthropicMessages`], packages containing `bedrock` (or a
+    /// package-less id `amazon-bedrock`/`bedrock`) select
+    /// [`Transport::Bedrock`], non-Vertex `google` selects
     /// [`Transport::GoogleGenerateContent`], `azure` selects
     /// [`Transport::AzureChatCompletions`], and `openai-compatible` (or no
     /// package) keeps chat completions.
@@ -320,8 +510,20 @@ impl ConfigProvider {
         }
         let settings = entry_settings(raw);
         let package = configured_package(raw, &settings);
-        let mut transport = Transport::from_package(package.as_deref())?;
-        let base_url = configured_base_url(raw, &settings).or_else(|| transport.default_base_url().map(ToOwned::to_owned))?;
+        let mut transport = match package.as_deref() {
+            Some(package) => Transport::from_package(Some(package))?,
+            None if is_bedrock_provider_id(id) => Transport::Bedrock,
+            None => Transport::ChatCompletions,
+        };
+        let is_bedrock = transport == Transport::Bedrock;
+        let region = if is_bedrock {
+            configured_bedrock_region(raw, &settings)
+        } else {
+            String::new()
+        };
+        let base_url = configured_base_url(raw, &settings)
+            .or_else(|| transport.default_base_url().map(ToOwned::to_owned))
+            .or_else(|| is_bedrock.then(|| bedrock_default_base_url(&region)))?;
         // Legacy Azure entries migrated to `@ai-sdk/openai-compatible` keep
         // their `azure` id and resource URL; infer the Azure wire shape from
         // the id, the Azure host, or a pre-existing `api-version` query.
@@ -336,10 +538,32 @@ impl ConfigProvider {
         }
         let timeout = configured_timeout(&settings);
         let api_version = (transport == Transport::AzureChatCompletions).then(|| configured_api_version(raw, &settings));
-        let mut provider =
-            Self::new(id, base_url, configured_api_key(raw, &settings), configured_headers(raw, &settings)).with_transport(transport);
+        let api_key = if is_bedrock {
+            configured_bedrock_api_key(raw, &settings)
+        } else {
+            configured_api_key(raw, &settings)
+        };
+        let mut provider = Self::new(id, base_url, api_key, configured_headers(raw, &settings)).with_transport(transport);
+        provider.integration_id = raw
+            .get("integrationID")
+            .or_else(|| raw.get("integrationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                setting_str(&settings, &["integrationID", "integrationId"])
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        provider.registry_credentials = true;
         provider.timeout = timeout;
         provider.api_version = api_version;
+        if is_bedrock {
+            provider.region = region;
+            provider.bedrock_credentials = configured_bedrock_credentials(raw, &settings);
+        }
         Some(provider)
     }
 }
@@ -371,6 +595,7 @@ pub fn collect_config_providers(cfg: &Value) -> Vec<ConfigProvider> {
 /// One config provider eligible for `GET {baseURL}/models` discovery.
 struct DiscoveryTarget {
     id: String,
+    integration_id: Option<String>,
     base_url: String,
     api_key: Option<String>,
     headers: BTreeMap<String, String>,
@@ -455,13 +680,32 @@ fn discovery_target(id: &str, raw: &Value) -> Option<DiscoveryTarget> {
         return None;
     }
     let package = configured_package(raw, &settings);
+    // Bedrock has no `GET /models` endpoint on the runtime host; configured
+    // models are catalogued from config definitions instead.
+    if package.as_deref().is_some_and(is_bedrock_package) || (package.is_none() && is_bedrock_provider_id(id)) {
+        return None;
+    }
     let base_url = configured_base_url(raw, &settings).or_else(|| {
         Transport::from_package(package.as_deref())
             .and_then(Transport::default_base_url)
             .map(ToOwned::to_owned)
     })?;
+    let integration_id = raw
+        .get("integrationID")
+        .or_else(|| raw.get("integrationId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            setting_str(&settings, &["integrationID", "integrationId"])
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(ToOwned::to_owned)
+        });
     Some(DiscoveryTarget {
         id: id.to_owned(),
+        integration_id,
         base_url,
         api_key: configured_api_key(raw, &settings).filter(|key| !key.is_empty()),
         headers: configured_headers(raw, &settings),
@@ -549,10 +793,76 @@ fn configured_api_version(raw: &Value, settings: &Map<String, Value>) -> String 
         .map_or_else(|| AZURE_DEFAULT_API_VERSION.to_owned(), ToOwned::to_owned)
 }
 
+fn configured_bedrock_region(raw: &Value, settings: &Map<String, Value>) -> String {
+    let configured = setting_str(settings, &["region"]).or_else(|| raw.get("region").and_then(Value::as_str));
+    if let Some(region) = configured {
+        let region = expand_env_templates(region.trim());
+        let region = region.trim();
+        if !region.is_empty() && !region.contains("{env:") && !region.contains("${") {
+            return region.to_owned();
+        }
+    }
+    bedrock_region_from_env()
+}
+
+fn bedrock_region_from_env() -> String {
+    for name in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+        if let Some(region) = env_nonempty(name) {
+            return region;
+        }
+    }
+    BEDROCK_DEFAULT_REGION.to_owned()
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn configured_bedrock_credentials(raw: &Value, settings: &Map<String, Value>) -> Option<BedrockCredentials> {
+    let source = setting_json(settings, &["credentials"])
+        .or_else(|| raw.get("credentials"))
+        .and_then(Value::as_object);
+    let lookup = |keys: &[&str]| -> Option<String> {
+        let from_object = source.and_then(|object| keys.iter().find_map(|key| object.get(*key)).and_then(Value::as_str));
+        let from_settings = setting_str(settings, keys);
+        let from_raw = keys.iter().find_map(|key| raw.get(*key).and_then(Value::as_str));
+        from_object.or(from_settings).or(from_raw).and_then(secret_value)
+    };
+    let access_key_id = lookup(&["accessKeyId", "access_key_id", "accessKeyID", "aws_access_key_id"])?;
+    let secret_access_key = lookup(&["secretAccessKey", "secret_access_key", "aws_secret_access_key"])?;
+    let session_token = lookup(&["sessionToken", "session_token", "aws_session_token"]);
+    Some(BedrockCredentials {
+        access_key_id,
+        secret_access_key,
+        session_token,
+    })
+}
+
+fn bedrock_default_base_url(region: &str) -> String {
+    format!("https://bedrock-runtime.{region}.amazonaws.com")
+}
+
+/// AWS Converse streaming URL for `base_url` and one model id. The model id
+/// is a single path segment (inference-profile prefixes like `us.`/`global.`
+/// and `:` version suffixes stay in the id) and is percent-encoded to match
+/// the upstream `/model/{encodeURIComponent(modelId)}/converse-stream` route.
+fn bedrock_converse_url(base_url: &str, model_id: &str) -> String {
+    join_base_path(
+        base_url,
+        &format!("/model/{}/converse-stream", percent_encode_path_segment(model_id)),
+    )
+}
+
 async fn discover_provider_models(client: &reqwest::Client, target: &DiscoveryTarget) -> Vec<ModelInfo> {
     let url = join_base_path(&target.base_url, MODELS_PATH);
     let mut headers: Vec<(String, String)> = target.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
-    if let Some(key) = target.api_key.as_deref().filter(|key| !key.is_empty()) {
+    let integration_id = target.integration_id.as_deref().filter(|id| !id.is_empty()).unwrap_or(&target.id);
+    let effective_key =
+        crate::providers::integration_credential_key(integration_id).or_else(|| target.api_key.clone().filter(|key| !key.is_empty()));
+    if let Some(key) = effective_key.as_deref().filter(|key| !key.is_empty()) {
         if target.package.as_deref().is_some_and(is_google_package) {
             push_header(&mut headers, "x-goog-api-key", key);
         } else if target.package.as_deref().is_some_and(is_azure_package) {
@@ -739,6 +1049,42 @@ fn configured_api_key(raw: &Value, settings: &Map<String, Value>) -> Option<Stri
         }
     }
     for name in provider_env_names(raw) {
+        if let Ok(value) = std::env::var(&name) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_aws_credential_env(name: &str) -> bool {
+    matches!(
+        name,
+        "AWS_ACCESS_KEY_ID"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+            | "AWS_REGION"
+            | "AWS_DEFAULT_REGION"
+            | "AWS_PROFILE"
+            | "AWS_BEARER_TOKEN_BEDROCK"
+    )
+}
+
+/// Bedrock bearer key resolution mirrors [`configured_api_key`] but never
+/// mistakes an `env` entry naming an AWS signing variable for a bearer token.
+fn configured_bedrock_api_key(raw: &Value, settings: &Map<String, Value>) -> Option<String> {
+    for key in ["apiKey", "api_key"] {
+        let value = setting_str(settings, &[key]).or_else(|| raw.get(key).and_then(Value::as_str));
+        if let Some(value) = value.and_then(secret_value) {
+            return Some(value);
+        }
+    }
+    for name in provider_env_names(raw) {
+        if is_aws_credential_env(&name) {
+            continue;
+        }
         if let Ok(value) = std::env::var(&name) {
             let value = value.trim();
             if !value.is_empty() {
@@ -1330,6 +1676,268 @@ pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
     Ok(Value::Object(body))
 }
 
+/// Bedrock text content blocks from a shared message's `content` value:
+/// strings and array parts with a `text` field become `{"text": ...}`;
+/// images and other non-text parts are dropped, matching the text-only
+/// lowering used by the Anthropic and Google transports here.
+fn bedrock_text_blocks(content: Option<&Value>) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    match content {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            if !text.is_empty() {
+                blocks.push(json!({ "text": text }));
+            }
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                let text = match part {
+                    Value::String(text) => Some(text.as_str()),
+                    other => other.get("text").and_then(Value::as_str),
+                };
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    blocks.push(json!({ "text": text }));
+                }
+            }
+        }
+        Some(other) => {
+            let text = other.to_string();
+            if !text.is_empty() {
+                blocks.push(json!({ "text": text }));
+            }
+        }
+    }
+    blocks
+}
+
+/// Converse expects consecutive user-role turns (for example parallel tool
+/// results) merged into one user message's content blocks.
+fn push_bedrock_user_message(messages: &mut Vec<Value>, blocks: Vec<Value>) {
+    if let Some(previous) = messages.last_mut() {
+        if previous.get("role").and_then(Value::as_str) == Some("user") {
+            if let Some(content) = previous.get_mut("content").and_then(Value::as_array_mut) {
+                content.extend(blocks);
+                return;
+            }
+        }
+    }
+    messages.push(json!({ "role": "user", "content": blocks }));
+}
+
+fn bedrock_setting_is_provider_or_managed(key: &str) -> bool {
+    is_provider_setting_key(key)
+        || RESERVED_BODY_KEYS.iter().any(|reserved| reserved.eq_ignore_ascii_case(key))
+        || BEDROCK_MANAGED_BODY_KEYS.iter().any(|managed| managed.eq_ignore_ascii_case(key))
+}
+
+/// Map `model.settings` into Bedrock's `inferenceConfig`. A literal
+/// `inferenceConfig` object is the base, then recognised model settings
+/// override it; provider configuration keys never leak.
+fn bedrock_inference_config(model: &ModelInfo) -> Option<Value> {
+    let mut config = Map::new();
+    if let Some(existing) = setting_value(model, "inferenceConfig").and_then(Value::as_object) {
+        config.extend(existing.clone());
+    }
+    if let Some(settings) = model.settings.as_object() {
+        for (key, value) in settings {
+            if value.is_null() || bedrock_setting_is_provider_or_managed(key) {
+                continue;
+            }
+            let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+            match normalized.as_str() {
+                "temperature" => {
+                    config.insert("temperature".into(), value.clone());
+                }
+                "maxtokens" | "maxoutputtokens" | "maxcompletiontokens" => {
+                    config.insert("maxTokens".into(), value.clone());
+                }
+                "topp" => {
+                    config.insert("topP".into(), value.clone());
+                }
+                "stop" | "stopsequences" => {
+                    let sequences = match value {
+                        Value::String(text) => json!([text]),
+                        other => other.clone(),
+                    };
+                    config.insert("stopSequences".into(), sequences);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !config.contains_key("maxTokens") {
+        if let Some(output) = model
+            .limit
+            .as_ref()
+            .and_then(|limit| limit.get("output"))
+            .filter(|value| !value.is_null())
+        {
+            config.insert("maxTokens".into(), output.clone());
+        }
+    }
+    (!config.is_empty()).then_some(Value::Object(config))
+}
+
+/// Bedrock model-specific fields, including `top_k` from settings. A literal
+/// `additionalModelRequestFields` object is merged first.
+fn bedrock_additional_model_fields(model: &ModelInfo) -> Option<Value> {
+    let mut fields = Map::new();
+    if let Some(existing) = setting_value(model, "additionalModelRequestFields").and_then(Value::as_object) {
+        fields.extend(existing.clone());
+    }
+    if let Some(settings) = model.settings.as_object() {
+        for (key, value) in settings {
+            if value.is_null() || bedrock_setting_is_provider_or_managed(key) {
+                continue;
+            }
+            let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+            if normalized == "topk" {
+                fields.insert("top_k".into(), value.clone());
+            }
+        }
+    }
+    (!fields.is_empty()).then_some(Value::Object(fields))
+}
+
+fn bedrock_tool_choice(model: &ModelInfo) -> Option<Value> {
+    let value = setting_value(model, "toolChoice").or_else(|| setting_value(model, "tool_choice"))?;
+    match value {
+        Value::String(choice) => match choice.to_ascii_lowercase().as_str() {
+            "auto" => Some(json!({ "auto": {} })),
+            "required" | "any" => Some(json!({ "any": {} })),
+            "none" => None,
+            _ if !choice.trim().is_empty() => Some(json!({ "tool": { "name": choice } })),
+            _ => None,
+        },
+        Value::Object(map) => {
+            if map.contains_key("auto") || map.contains_key("any") || map.contains_key("tool") {
+                Some(Value::Object(map.clone()))
+            } else if let Some(name) = value.pointer("/function/name").and_then(Value::as_str) {
+                Some(json!({ "tool": { "name": name } }))
+            } else {
+                map.get("name")
+                    .and_then(Value::as_str)
+                    .map(|name| json!({ "tool": { "name": name } }))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Pure: build the Bedrock Converse request body used by [`Transport::Bedrock`].
+///
+/// `system`/`developer` messages become the top-level `system` text-block
+/// array; `tool`/`function` messages become user `toolResult` blocks (merged
+/// with adjacent user-role blocks); assistant tool calls become `toolUse`
+/// blocks; every other message maps to a user/assistant content-block
+/// message. Tools become `toolConfig.tools[].toolSpec` with the JSON schema
+/// under `inputSchema.json`. Recognised sampling settings map into
+/// `inferenceConfig`, and provider configuration keys never reach the body.
+///
+/// # Errors
+/// Returns an error for a `tool` message without `tool_call_id`, an
+/// unsupported `tool_calls` shape, a tool call without id/name, or tool-call
+/// arguments that are not valid JSON.
+pub fn build_bedrock_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let mut translated: Vec<Value> = Vec::new();
+    for message in messages {
+        if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
+            let text = content_text(message.content.as_ref());
+            if !text.is_empty() {
+                system_blocks.push(json!({ "text": text }));
+            }
+            continue;
+        }
+        if message.role.eq_ignore_ascii_case("tool") || message.role.eq_ignore_ascii_case("function") {
+            let tool_use_id = message
+                .tool_call_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("config bedrock: tool message missing tool_call_id"))?;
+            let tool_result = json!({
+                "toolResult": {
+                    "toolUseId": tool_use_id,
+                    "content": [{ "text": content_text(message.content.as_ref()) }],
+                    "status": "success",
+                }
+            });
+            push_bedrock_user_message(&mut translated, vec![tool_result]);
+            continue;
+        }
+        if message.role.eq_ignore_ascii_case("assistant") {
+            let mut blocks = bedrock_text_blocks(message.content.as_ref());
+            if let Some(tool_calls) = &message.tool_calls {
+                for call in tool_call_values(tool_calls)? {
+                    let (id, name, input) = tool_call_parts(&call)?;
+                    blocks.push(json!({
+                        "toolUse": {
+                            "toolUseId": id,
+                            "name": name,
+                            "input": input,
+                        }
+                    }));
+                }
+            }
+            if !blocks.is_empty() {
+                translated.push(json!({ "role": "assistant", "content": blocks }));
+            }
+            continue;
+        }
+        let mut blocks = bedrock_text_blocks(message.content.as_ref());
+        if blocks.is_empty() {
+            blocks.push(json!({ "text": content_text(message.content.as_ref()) }));
+        }
+        push_bedrock_user_message(&mut translated, blocks);
+    }
+
+    let mut body = Map::new();
+    body.insert("modelId".into(), Value::String(model.model_id.clone()));
+    if !system_blocks.is_empty() {
+        body.insert("system".into(), Value::Array(system_blocks));
+    }
+    body.insert("messages".into(), Value::Array(translated));
+    if let Some(inference_config) = bedrock_inference_config(model) {
+        body.insert("inferenceConfig".into(), inference_config);
+    }
+    if !tools.is_empty() {
+        let specs: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                let mut spec = Map::new();
+                spec.insert("name".into(), Value::String(tool.name.clone()));
+                if !tool.description.trim().is_empty() {
+                    spec.insert("description".into(), Value::String(tool.description.clone()));
+                }
+                spec.insert("inputSchema".into(), json!({ "json": tool.parameters }));
+                json!({ "toolSpec": spec })
+            })
+            .collect();
+        let mut tool_config = Map::new();
+        tool_config.insert("tools".into(), Value::Array(specs));
+        if let Some(choice) = bedrock_tool_choice(model) {
+            tool_config.insert("toolChoice".into(), choice);
+        }
+        body.insert("toolConfig".into(), Value::Object(tool_config));
+    }
+    if let Some(fields) = bedrock_additional_model_fields(model) {
+        body.insert("additionalModelRequestFields".into(), fields);
+    }
+    if let Some(tier) = setting_value(model, "serviceTier").filter(|value| !value.is_null()) {
+        let value = match tier {
+            Value::String(name) => json!({ "type": name }),
+            other => other.clone(),
+        };
+        body.insert("serviceTier".into(), value);
+    }
+    for key in ["guardrailConfig", "outputConfig", "requestMetadata"] {
+        if let Some(value) = setting_value(model, key).filter(|value| value.is_object()) {
+            body.insert(key.into(), value.clone());
+        }
+    }
+    Ok(Value::Object(body))
+}
+
 /// Join a path onto `base_url`, preserving any query string the base
 /// carries (Azure-style `…?api-version=…`) and merging a path query.
 fn join_base_path(base_url: &str, path: &str) -> String {
@@ -1398,6 +2006,267 @@ fn azure_chat_url(base_url: &str, api_version: &str) -> String {
         "/v1/chat/completions"
     };
     append_query_param(join_base_path(base_url, path), "api-version", api_version)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Percent-encode one model id path segment (RFC 3986 unreserved bytes kept,
+/// everything else as uppercase `%XX`; `:` becomes `%3A`, matching
+/// `encodeURIComponent` in the upstream Converse route).
+fn percent_encode_path_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for &byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], payload: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(payload);
+    mac.finalize().into_bytes().into()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_lower(&Sha256::digest(bytes))
+}
+
+fn sigv4_uri_encode(input: &str, allow_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') || (allow_slash && byte == b'/') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// AWS SigV4 canonical URI for a non-S3 service: collapse duplicate slashes
+/// and URI-encode the path string (an already percent-encoded path segment
+/// is encoded again, matching `aws4fetch`'s default double-encoding).
+fn sigv4_canonical_path(path: &str) -> String {
+    let mut normalized = String::with_capacity(path.len().max(1));
+    let mut previous_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if previous_slash {
+                continue;
+            }
+            previous_slash = true;
+        } else {
+            previous_slash = false;
+        }
+        normalized.push(ch);
+    }
+    if normalized.is_empty() {
+        normalized.push('/');
+    } else if !normalized.starts_with('/') {
+        normalized.insert(0, '/');
+    }
+    sigv4_uri_encode(&normalized, true)
+}
+
+fn sigv4_canonical_query(url: &reqwest::Url) -> String {
+    let mut pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(key, value)| (sigv4_uri_encode(&key, false), sigv4_uri_encode(&value, false)))
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn is_unsignable_sigv4_header(name: &str) -> bool {
+    matches!(
+        name,
+        "authorization" | "content-length" | "user-agent" | "connection" | "expect" | "transfer-encoding" | "accept-encoding"
+    )
+}
+
+fn collapse_header_whitespace(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_space = false;
+    for ch in value.trim().chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sigv4_canonical_headers(headers: &[(String, String)]) -> (String, String) {
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, value) in headers {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty() || is_unsignable_sigv4_header(&lower) {
+            continue;
+        }
+        grouped.entry(lower).or_default().push(collapse_header_whitespace(value));
+    }
+    let mut canonical = String::new();
+    let mut names = Vec::new();
+    for (name, values) in &grouped {
+        canonical.push_str(name);
+        canonical.push(':');
+        canonical.push_str(&values.join(","));
+        canonical.push('\n');
+        names.push(name.as_str());
+    }
+    (canonical, names.join(";"))
+}
+
+fn format_amz_datetime(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let seconds_of_day = epoch_secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil_from_days (epoch 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
+fn current_amz_datetime() -> String {
+    let epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    format_amz_datetime(epoch_secs)
+}
+
+#[allow(dead_code)]
+struct SigV4Signed {
+    headers: Vec<(String, String)>,
+    canonical_request: String,
+    string_to_sign: String,
+    signature: String,
+}
+
+/// Sign one AWS request with SigV4. `headers` are the request headers that
+/// will be sent; the returned list adds `host`, `x-amz-date`,
+/// `x-amz-security-token` (when set), and `Authorization`. Header names are
+/// lowercased for canonicalization and sorted; the payload hash is computed
+/// over the exact bytes passed in.
+fn sign_aws_sigv4(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    credentials: &BedrockCredentials,
+    region: &str,
+    service: &str,
+    datetime: &str,
+) -> anyhow::Result<SigV4Signed> {
+    if datetime.len() < 8 || !datetime.as_bytes()[..8].iter().all(u8::is_ascii_digit) {
+        anyhow::bail!("invalid AWS SigV4 timestamp {datetime:?}");
+    }
+    let date = &datetime[..8];
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid Bedrock URL {url:?}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("unsupported Bedrock URL scheme {:?}", parsed.scheme());
+    }
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Bedrock URL {url:?} has no host"))?;
+    let host = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+
+    let mut final_headers: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("x-amz-date")
+            || name.eq_ignore_ascii_case("x-amz-security-token")
+        {
+            continue;
+        }
+        push_header(&mut final_headers, name, value);
+    }
+    push_header(&mut final_headers, "host", &host);
+    push_header(&mut final_headers, "x-amz-date", datetime);
+    if let Some(token) = credentials.session_token.as_deref().filter(|token| !token.is_empty()) {
+        push_header(&mut final_headers, "x-amz-security-token", token);
+    }
+
+    let canonical_uri = sigv4_canonical_path(parsed.path());
+    let canonical_query = sigv4_canonical_query(&parsed);
+    let (canonical_headers, signed_headers) = sigv4_canonical_headers(&final_headers);
+    let payload_hash = sha256_hex(body);
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        method.to_ascii_uppercase(),
+        canonical_uri,
+        canonical_query,
+        canonical_headers,
+        signed_headers,
+        payload_hash
+    );
+    let credential_scope = format!("{date}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{datetime}\n{credential_scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let k_date = hmac_sha256(format!("AWS4{}", credentials.secret_access_key).as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        credentials.access_key_id, credential_scope, signed_headers, signature
+    );
+    push_header(&mut final_headers, "Authorization", &authorization);
+    Ok(SigV4Signed {
+        headers: final_headers,
+        canonical_request,
+        string_to_sign,
+        signature,
+    })
 }
 
 /// Normalise an Anthropic `stop_reason` to the chat-completions
@@ -1645,6 +2514,493 @@ fn google_non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
     google_events(&value, &mut tool_index, &mut has_tool_calls)
 }
 
+/// IEEE CRC-32 (polynomial `0xEDB88320`), used by the AWS event-stream
+/// prelude and message checksums.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BedrockHeaderValue {
+    Bool(bool),
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    ByteArray(Vec<u8>),
+    String(String),
+    Timestamp(i64),
+    Uuid([u8; 16]),
+}
+
+impl BedrockHeaderValue {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BedrockFrame {
+    headers: BTreeMap<String, BedrockHeaderValue>,
+    payload: Vec<u8>,
+}
+
+impl BedrockFrame {
+    fn header_str(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(BedrockHeaderValue::as_str)
+    }
+}
+
+fn take_bedrock_bytes<'a>(data: &'a [u8], offset: usize, len: usize) -> anyhow::Result<&'a [u8]> {
+    let end = offset
+        .checked_add(len)
+        .filter(|end| *end <= data.len())
+        .ok_or_else(|| anyhow::anyhow!("truncated Bedrock event-stream header"))?;
+    Ok(&data[offset..end])
+}
+
+fn u32_be_at(data: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = data.get(offset..end)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn parse_bedrock_headers(data: &[u8]) -> anyhow::Result<BTreeMap<String, BedrockHeaderValue>> {
+    let mut headers = BTreeMap::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let name_len = data[pos] as usize;
+        pos += 1;
+        let name_bytes = take_bedrock_bytes(data, pos, name_len)?;
+        let name = std::str::from_utf8(name_bytes)
+            .context("Bedrock event-stream header name is not UTF-8")?
+            .to_owned();
+        pos += name_len;
+        let value_type = *data
+            .get(pos)
+            .ok_or_else(|| anyhow::anyhow!("truncated Bedrock event-stream header value type"))?;
+        pos += 1;
+        let (value, consumed) = match value_type {
+            0 => (BedrockHeaderValue::Bool(true), 0),
+            1 => (BedrockHeaderValue::Bool(false), 0),
+            2 => {
+                let bytes = take_bedrock_bytes(data, pos, 1)?;
+                (BedrockHeaderValue::Byte(bytes[0] as i8), 1)
+            }
+            3 => {
+                let bytes = take_bedrock_bytes(data, pos, 2)?;
+                (BedrockHeaderValue::Short(i16::from_be_bytes([bytes[0], bytes[1]])), 2)
+            }
+            4 => {
+                let bytes = take_bedrock_bytes(data, pos, 4)?;
+                (
+                    BedrockHeaderValue::Int(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                    4,
+                )
+            }
+            5 => {
+                let bytes = take_bedrock_bytes(data, pos, 8)?;
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(bytes);
+                (BedrockHeaderValue::Long(i64::from_be_bytes(raw)), 8)
+            }
+            6 => {
+                let len_bytes = take_bedrock_bytes(data, pos, 2)?;
+                let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+                let bytes = take_bedrock_bytes(data, pos + 2, len)?;
+                (BedrockHeaderValue::ByteArray(bytes.to_vec()), 2 + len)
+            }
+            7 => {
+                let len_bytes = take_bedrock_bytes(data, pos, 2)?;
+                let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+                let bytes = take_bedrock_bytes(data, pos + 2, len)?;
+                let text = std::str::from_utf8(bytes).context("Bedrock event-stream header value is not UTF-8")?;
+                (BedrockHeaderValue::String(text.to_owned()), 2 + len)
+            }
+            8 => {
+                let bytes = take_bedrock_bytes(data, pos, 8)?;
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(bytes);
+                (BedrockHeaderValue::Timestamp(i64::from_be_bytes(raw)), 8)
+            }
+            9 => {
+                let bytes = take_bedrock_bytes(data, pos, 16)?;
+                let mut uuid = [0u8; 16];
+                uuid.copy_from_slice(bytes);
+                (BedrockHeaderValue::Uuid(uuid), 16)
+            }
+            other => anyhow::bail!("unknown Bedrock event-stream header value type {other}"),
+        };
+        pos = pos
+            .checked_add(consumed)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| anyhow::anyhow!("truncated Bedrock event-stream header value"))?;
+        headers.insert(name, value);
+    }
+    Ok(headers)
+}
+
+/// Parse one complete AWS event-stream frame: total length, headers length,
+/// prelude CRC, typed headers, payload, and message CRC.
+fn parse_bedrock_frame(frame: &[u8]) -> anyhow::Result<BedrockFrame> {
+    if frame.len() < BEDROCK_MIN_FRAME_BYTES {
+        anyhow::bail!("invalid Bedrock event-stream frame: {} bytes", frame.len());
+    }
+    let total_len = u32_be_at(frame, 0).ok_or_else(|| anyhow::anyhow!("truncated Bedrock event-stream prelude"))? as usize;
+    if total_len != frame.len() {
+        anyhow::bail!(
+            "Bedrock event-stream frame length mismatch: declared {total_len}, received {}",
+            frame.len()
+        );
+    }
+    let headers_len = u32_be_at(frame, 4).ok_or_else(|| anyhow::anyhow!("truncated Bedrock event-stream prelude"))? as usize;
+    let prelude_crc = u32_be_at(frame, 8).ok_or_else(|| anyhow::anyhow!("truncated Bedrock event-stream prelude"))?;
+    if crc32(&frame[..8]) != prelude_crc {
+        anyhow::bail!("invalid Bedrock event-stream prelude CRC");
+    }
+    let max_headers = total_len - BEDROCK_MIN_FRAME_BYTES;
+    if headers_len > max_headers {
+        anyhow::bail!("invalid Bedrock event-stream headers length {headers_len} for frame length {total_len}");
+    }
+    let message_crc_offset = total_len - 4;
+    let message_crc = u32_be_at(frame, message_crc_offset).ok_or_else(|| anyhow::anyhow!("truncated Bedrock event-stream message CRC"))?;
+    if crc32(&frame[..message_crc_offset]) != message_crc {
+        anyhow::bail!("invalid Bedrock event-stream message CRC");
+    }
+    let headers_end = 12usize
+        .checked_add(headers_len)
+        .filter(|end| *end <= message_crc_offset)
+        .ok_or_else(|| anyhow::anyhow!("invalid Bedrock event-stream headers length {headers_len} for frame length {total_len}"))?;
+    let headers = parse_bedrock_headers(&frame[12..headers_end])?;
+    let payload = frame[headers_end..message_crc_offset].to_vec();
+    Ok(BedrockFrame { headers, payload })
+}
+
+/// Incremental AWS event-stream frame parser. Bytes accumulate until one or
+/// more complete frames are available; frame length and CRC checks reject
+/// malformed/oversized frames defensively.
+#[derive(Default)]
+struct BedrockEventStreamParser {
+    buffer: Vec<u8>,
+}
+
+impl BedrockEventStreamParser {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> anyhow::Result<Vec<BedrockFrame>> {
+        self.buffer.extend_from_slice(chunk);
+        self.drain_frames()
+    }
+
+    fn finish(&self) -> anyhow::Result<()> {
+        if self.buffer.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "incomplete Bedrock event-stream frame: {} bytes remain at end of stream",
+                self.buffer.len()
+            )
+        }
+    }
+
+    fn drain_frames(&mut self) -> anyhow::Result<Vec<BedrockFrame>> {
+        let mut frames = Vec::new();
+        let mut offset = 0usize;
+        let mut error = None;
+        loop {
+            let remaining = &self.buffer[offset..];
+            if remaining.len() < 4 {
+                break;
+            }
+            let total_len = u32::from_be_bytes([remaining[0], remaining[1], remaining[2], remaining[3]]) as usize;
+            if total_len < BEDROCK_MIN_FRAME_BYTES {
+                error = Some(anyhow::anyhow!("invalid Bedrock event-stream frame length {total_len}"));
+                break;
+            }
+            if total_len > MAX_BEDROCK_FRAME_BYTES {
+                error = Some(anyhow::anyhow!(
+                    "Bedrock event-stream frame too large: {total_len} bytes (maximum {MAX_BEDROCK_FRAME_BYTES})"
+                ));
+                break;
+            }
+            if remaining.len() < total_len {
+                break;
+            }
+            match parse_bedrock_frame(&remaining[..total_len]) {
+                Ok(frame) => {
+                    frames.push(frame);
+                    offset += total_len;
+                }
+                Err(parse_error) => {
+                    error = Some(parse_error);
+                    break;
+                }
+            }
+        }
+        if offset > 0 {
+            self.buffer.drain(..offset);
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        Ok(frames)
+    }
+}
+
+fn bedrock_finish_reason(reason: &str) -> String {
+    match reason {
+        "end_turn" | "stop_sequence" => "stop".to_owned(),
+        "max_tokens" | "model_context_window_exceeded" => "length".to_owned(),
+        "tool_use" => "tool_calls".to_owned(),
+        "content_filtered" | "guardrail_intervened" => "content_filter".to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn bedrock_frame_events(frame: &BedrockFrame) -> Vec<anyhow::Result<StreamEvent>> {
+    let mut events = Vec::new();
+    let message_type = frame.header_str(":message-type");
+    if message_type == Some("error") {
+        let code = frame.header_str(":error-code").unwrap_or_default();
+        let message = frame.header_str(":error-message").unwrap_or_default();
+        let text = match (code.is_empty(), message.is_empty()) {
+            (true, true) => "Bedrock event-stream error".to_owned(),
+            (true, false) => message.to_owned(),
+            (false, true) => code.to_owned(),
+            (false, false) => format!("{code}: {message}"),
+        };
+        events.push(Err(anyhow::anyhow!("bedrock stream error: {text}")));
+        return events;
+    }
+    if message_type == Some("exception") {
+        let exception_type = frame.header_str(":exception-type").unwrap_or("exception");
+        let details = serde_json::from_slice::<Value>(&frame.payload).ok();
+        let detail_message = details
+            .as_ref()
+            .and_then(|value| value.get("message").or_else(|| value.get("originalMessage")))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let payload_text = String::from_utf8_lossy(&frame.payload);
+        let payload_text = payload_text.trim();
+        let text = if let Some(message) = detail_message {
+            format!("{exception_type}: {message}")
+        } else if payload_text.is_empty() {
+            exception_type.to_owned()
+        } else {
+            format!("{exception_type}: {payload_text}")
+        };
+        events.push(Err(anyhow::anyhow!("bedrock stream error: {text}")));
+        return events;
+    }
+    let event_type = match message_type {
+        Some("event") | None => frame.header_str(":event-type"),
+        _ => None,
+    };
+    let Some(event_type) = event_type else {
+        return events;
+    };
+    if frame.payload.is_empty() {
+        return events;
+    }
+    let parsed = match serde_json::from_slice::<Value>(&frame.payload) {
+        Ok(value) => value,
+        Err(error) => {
+            events.push(Err(anyhow::anyhow!("bedrock stream payload is not valid JSON: {error}")));
+            return events;
+        }
+    };
+    if !parsed.is_object() {
+        events.push(Err(anyhow::anyhow!("bedrock stream payload is not a JSON object")));
+        return events;
+    }
+    match event_type {
+        "contentBlockStart" => {
+            if let Some(tool) = parsed.pointer("/start/toolUse") {
+                let index = parsed
+                    .get("contentBlockIndex")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .unwrap_or(0);
+                events.push(Ok(StreamEvent::ToolCallDelta {
+                    index,
+                    id: tool.get("toolUseId").and_then(Value::as_str).map(ToOwned::to_owned),
+                    name: tool.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+                    args_delta: String::new(),
+                }));
+            }
+        }
+        "contentBlockDelta" => {
+            let index = parsed
+                .get("contentBlockIndex")
+                .and_then(Value::as_u64)
+                .and_then(|index| usize::try_from(index).ok())
+                .unwrap_or(0);
+            if let Some(delta) = parsed.get("delta") {
+                if let Some(text) = delta.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                    events.push(Ok(StreamEvent::TextDelta(text.to_owned())));
+                }
+                if let Some(text) = delta
+                    .get("reasoningContent")
+                    .and_then(|reasoning| reasoning.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    events.push(Ok(StreamEvent::ReasoningDelta(text.to_owned())));
+                }
+                if let Some(tool) = delta.get("toolUse") {
+                    let input = match tool.get("input") {
+                        Some(Value::String(input)) => input.clone(),
+                        Some(Value::Null) | None => String::new(),
+                        Some(other) => other.to_string(),
+                    };
+                    if !input.is_empty() {
+                        events.push(Ok(StreamEvent::ToolCallDelta {
+                            index,
+                            id: None,
+                            name: None,
+                            args_delta: input,
+                        }));
+                    }
+                }
+            }
+        }
+        "messageStop" => {
+            if let Some(reason) = parsed.get("stopReason").and_then(Value::as_str) {
+                if matches!(reason, "malformed_model_output" | "malformed_tool_use") {
+                    events.push(Err(anyhow::anyhow!("bedrock stream stopped with {reason}")));
+                } else {
+                    events.push(Ok(StreamEvent::Done {
+                        finish_reason: Some(bedrock_finish_reason(reason)),
+                    }));
+                }
+            } else {
+                events.push(Ok(StreamEvent::Done { finish_reason: None }));
+            }
+        }
+        "metadata" => {
+            if let Some(usage) = parsed.get("usage").filter(|usage| !usage.is_null()) {
+                events.push(Ok(StreamEvent::Usage(usage.clone())));
+            }
+        }
+        _ => {}
+    }
+    events
+}
+
+/// Convert a buffered JSON Converse reply into normalized events. Fallback
+/// for proxies/servers that return a JSON response instead of the binary
+/// event stream.
+fn bedrock_non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| error.to_string(), ToOwned::to_owned);
+        let message: String = message.chars().take(512).collect();
+        events.push(Err(anyhow::anyhow!("bedrock stream error: {message}")));
+        return events;
+    }
+    if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+        events.push(Ok(StreamEvent::Usage(usage.clone())));
+    }
+    if let Some(content) = value.pointer("/output/message/content").and_then(Value::as_array) {
+        for (index, block) in content.iter().enumerate() {
+            if let Some(text) = block.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                events.push(Ok(StreamEvent::TextDelta(text.to_owned())));
+            }
+            if let Some(text) = block
+                .pointer("/reasoningContent/reasoningText/text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                events.push(Ok(StreamEvent::ReasoningDelta(text.to_owned())));
+            }
+            if let Some(tool) = block.get("toolUse") {
+                let input = match tool.get("input") {
+                    Some(Value::String(input)) => input.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_owned(),
+                };
+                events.push(Ok(StreamEvent::ToolCallDelta {
+                    index,
+                    id: tool.get("toolUseId").and_then(Value::as_str).map(ToOwned::to_owned),
+                    name: tool.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+                    args_delta: input,
+                }));
+            }
+        }
+    }
+    if let Some(reason) = value.get("stopReason").and_then(Value::as_str) {
+        events.push(Ok(StreamEvent::Done {
+            finish_reason: Some(bedrock_finish_reason(reason)),
+        }));
+    }
+    events
+}
+
+/// Buffered binary stream for Bedrock Converse: AWS event-stream frames are
+/// decoded incrementally across arbitrary network chunk boundaries.
+pub(crate) fn bedrock_event_stream<S>(stream: S) -> BoxStream
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let init = (stream.boxed(), BedrockEventStreamParser::new(), VecDeque::new(), false);
+    Box::pin(futures_util::stream::unfold(
+        init,
+        |(mut stream, mut parser, mut pending, mut done)| async move {
+            loop {
+                if let Some(event) = pending.pop_front() {
+                    return Some((event, (stream, parser, pending, done)));
+                }
+                if done {
+                    return None;
+                }
+                match stream.next().await {
+                    Some(Ok(chunk)) => match parser.push(&chunk) {
+                        Ok(frames) => {
+                            for frame in &frames {
+                                pending.extend(bedrock_frame_events(frame));
+                            }
+                        }
+                        Err(error) => {
+                            done = true;
+                            return Some((Err(error), (stream, parser, pending, done)));
+                        }
+                    },
+                    Some(Err(error)) => return Some((Err(error.into()), (stream, parser, pending, done))),
+                    None => match parser.finish() {
+                        Ok(()) => {
+                            done = true;
+                        }
+                        Err(error) => {
+                            done = true;
+                            return Some((Err(error), (stream, parser, pending, done)));
+                        }
+                    },
+                }
+            }
+        },
+    ))
+}
+
 /// Buffered SSE stream for Gemini, using [`parse_google_sse_text`] over
 /// complete chunks.
 pub(crate) fn sse_google_stream<S>(stream: S) -> BoxStream
@@ -1880,11 +3236,25 @@ fn assemble_tool_calls(stream: BoxStream) -> BoxStream {
 /// run through [`assemble_tool_calls`], which streams tool-call fragments
 /// through incrementally and validates the assembled arguments at EOF.
 async fn response_stream(response: reqwest::Response, transport: Transport) -> BoxStream {
-    let is_sse = response
+    let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if transport == Transport::Bedrock {
+        if content_type.contains("application/json") && !content_type.contains("eventstream") {
+            return match response.text().await {
+                Ok(text) => {
+                    let events = bedrock_non_stream_events(&text);
+                    assemble_tool_calls(Box::pin(futures_util::stream::iter(events)))
+                }
+                Err(error) => Box::pin(futures_util::stream::iter(vec![Err(error.into())])),
+            };
+        }
+        return assemble_tool_calls(bedrock_event_stream(response.bytes_stream()));
+    }
+    let is_sse = content_type.contains("text/event-stream");
     if is_sse {
         return match transport {
             Transport::ChatCompletions | Transport::AzureChatCompletions => {
@@ -1892,6 +3262,7 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
             }
             Transport::AnthropicMessages => assemble_tool_calls(sse_anthropic_stream(response.bytes_stream())),
             Transport::GoogleGenerateContent => sse_google_stream(response.bytes_stream()),
+            Transport::Bedrock => unreachable!("bedrock handled above"),
         };
     }
     match response.text().await {
@@ -1901,18 +3272,21 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
                     Transport::ChatCompletions | Transport::AzureChatCompletions => crate::providers::parse_sse_text(&text),
                     Transport::AnthropicMessages => super::go::parse_anthropic_sse_line(&text),
                     Transport::GoogleGenerateContent => parse_google_sse_text(&text),
+                    Transport::Bedrock => unreachable!("bedrock handled above"),
                 }
             } else {
                 match transport {
                     Transport::ChatCompletions | Transport::AzureChatCompletions => non_stream_events(&text),
                     Transport::AnthropicMessages => anthropic_non_stream_events(&text),
                     Transport::GoogleGenerateContent => google_non_stream_events(&text),
+                    Transport::Bedrock => unreachable!("bedrock handled above"),
                 }
             };
             let stream = Box::pin(futures_util::stream::iter(events));
             match transport {
                 Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::AnthropicMessages => assemble_tool_calls(stream),
                 Transport::GoogleGenerateContent => stream,
+                Transport::Bedrock => unreachable!("bedrock handled above"),
             }
         }
         Err(error) => Box::pin(futures_util::stream::iter(vec![Err(error.into())])),
@@ -1966,6 +3340,7 @@ impl Provider for ConfigProvider {
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
+            let mut request_body_bytes: Option<Vec<u8>> = None;
             let (body, url) = match self.transport {
                 Transport::ChatCompletions => (
                     build_body(model, messages, tools)
@@ -1987,6 +3362,13 @@ impl Provider for ConfigProvider {
                         .with_context(|| format!("build config azure request body for model {}", model.model_id))?,
                     azure_chat_url(&self.base_url, self.api_version.as_deref().unwrap_or(AZURE_DEFAULT_API_VERSION)),
                 ),
+                Transport::Bedrock => {
+                    let body = build_bedrock_body(model, messages, tools)
+                        .with_context(|| format!("build config bedrock request body for model {}", model.model_id))?;
+                    let bytes = serde_json::to_vec(&body).context("serialize config bedrock request body")?;
+                    request_body_bytes = Some(bytes);
+                    (body, bedrock_converse_url(&self.base_url, &model.model_id))
+                }
             };
             let mut headers: Vec<(String, String)> = self.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
             // Config model headers repeat the provider headers in the
@@ -2007,31 +3389,6 @@ impl Provider for ConfigProvider {
                     }
                 }
             }
-            match self.transport {
-                Transport::ChatCompletions => {
-                    if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
-                        push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
-                    }
-                }
-                Transport::AnthropicMessages => {
-                    if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
-                        push_header(&mut headers, "x-api-key", key);
-                    }
-                    if !has_header(&headers, "anthropic-version") {
-                        push_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
-                    }
-                }
-                Transport::GoogleGenerateContent => {
-                    if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
-                        push_header(&mut headers, "x-goog-api-key", key);
-                    }
-                }
-                Transport::AzureChatCompletions => {
-                    if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
-                        push_header(&mut headers, "api-key", key);
-                    }
-                }
-            }
             if !has_header(&headers, "x-opencode-session") {
                 push_header(&mut headers, "x-opencode-session", session_id);
             }
@@ -2042,7 +3399,70 @@ impl Provider for ConfigProvider {
                     push_header(&mut headers, name, value);
                 }
             }
-            let send = crate::providers::with_retry(&self.retry, || apply_headers(self.client.post(&url), &headers).json(&body).send());
+            let api_key = self.resolved_api_key();
+            match self.transport {
+                Transport::ChatCompletions => {
+                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty()) {
+                        push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+                    }
+                }
+                Transport::AnthropicMessages => {
+                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty()) {
+                        push_header(&mut headers, "x-api-key", key);
+                    }
+                    if !has_header(&headers, "anthropic-version") {
+                        push_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
+                    }
+                }
+                Transport::GoogleGenerateContent => {
+                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty()) {
+                        push_header(&mut headers, "x-goog-api-key", key);
+                    }
+                }
+                Transport::AzureChatCompletions => {
+                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty()) {
+                        push_header(&mut headers, "api-key", key);
+                    }
+                }
+                Transport::Bedrock => {
+                    push_header(&mut headers, "content-type", "application/json");
+                    match self.resolve_bedrock_auth()? {
+                        BedrockAuth::Bearer(token) => {
+                            push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                        }
+                        BedrockAuth::SigV4(credentials) => {
+                            let region = if self.region.trim().is_empty() {
+                                bedrock_region_from_env()
+                            } else {
+                                self.region.clone()
+                            };
+                            let datetime = current_amz_datetime();
+                            let bytes = request_body_bytes.as_deref().unwrap_or_default();
+                            let signed = sign_aws_sigv4(
+                                "POST",
+                                &url,
+                                &headers,
+                                bytes,
+                                &credentials,
+                                &region,
+                                BEDROCK_SIGV4_SERVICE,
+                                &datetime,
+                            )
+                            .with_context(|| format!("sign config bedrock request for model {}", model.model_id))?;
+                            headers = signed.headers;
+                        }
+                    }
+                }
+            }
+            let send = crate::providers::with_retry(&self.retry, || {
+                let request = apply_headers(self.client.post(&url), &headers);
+                let request = if let Some(bytes) = &request_body_bytes {
+                    request.body(bytes.clone())
+                } else {
+                    request.json(&body)
+                };
+                request.send()
+            });
             let timeout = timeout_for(model, self.timeout);
             let response = match timeout {
                 Some(timeout) => match tokio::time::timeout(timeout, send).await {
@@ -2211,12 +3631,48 @@ mod tests {
         .expect("legacy azure config provider");
         assert_eq!(legacy_azure.transport, Transport::AzureChatCompletions);
 
-        // Bedrock needs SigV4 + binary event-stream transport, so it is not
-        // claimed.
+        // Bedrock packages (case-insensitively) select the Converse
+        // transport; a package-less `amazon-bedrock`/`bedrock` id does too,
+        // and defaults its regional endpoint from settings.region.
+        let bedrock = ConfigProvider::from_config(
+            "bedrock",
+            &json!({"package": "aisdk:@ai-sdk/amazon-bedrock", "settings": {"baseURL": "http://127.0.0.1:9/v1"}}),
+        )
+        .expect("bedrock config provider");
+        assert_eq!(bedrock.transport, Transport::Bedrock);
+        assert_eq!(bedrock.base_url, "http://127.0.0.1:9/v1");
+        let opencode_bedrock = ConfigProvider::from_config(
+            "bedrock-opencode",
+            &json!({"package": "@opencode/ai/providers/Amazon-Bedrock", "settings": {"region": "eu-west-1"}}),
+        )
+        .expect("opencode bedrock config provider");
+        assert_eq!(opencode_bedrock.transport, Transport::Bedrock);
+        assert_eq!(opencode_bedrock.base_url, "https://bedrock-runtime.eu-west-1.amazonaws.com");
+        assert_eq!(opencode_bedrock.region, "eu-west-1");
+        let by_id = ConfigProvider::from_config(
+            "amazon-bedrock",
+            &json!({"settings": {"region": "us-west-2", "credentials": {"accessKeyId": "AKID", "secretAccessKey": "SECRET"}}}),
+        )
+        .expect("bedrock by id config provider");
+        assert_eq!(by_id.transport, Transport::Bedrock);
+        assert_eq!(by_id.base_url, "https://bedrock-runtime.us-west-2.amazonaws.com");
+        assert_eq!(
+            by_id
+                .bedrock_credentials
+                .as_ref()
+                .map(|credentials| credentials.access_key_id.as_str()),
+            Some("AKID")
+        );
+        let short_id = ConfigProvider::from_config("Bedrock", &json!({"settings": {"region": "ap-southeast-2"}}))
+            .expect("bedrock short id config provider");
+        assert_eq!(short_id.transport, Transport::Bedrock);
+        assert_eq!(short_id.base_url, "https://bedrock-runtime.ap-southeast-2.amazonaws.com");
+
+        // Unknown packages remain unclaimed.
         assert!(
             ConfigProvider::from_config(
-                "bedrock",
-                &json!({"package": "aisdk:@ai-sdk/amazon-bedrock", "settings": {"baseURL": "http://127.0.0.1:9/v1"}})
+                "unknown",
+                &json!({"package": "aisdk:@ai-sdk/unknown", "settings": {"baseURL": "http://127.0.0.1:9/v1"}})
             )
             .is_none()
         );
@@ -2836,7 +4292,11 @@ mod tests {
     }
 
     fn spawn_fake_server(status: u16, reason: &str, content_type: &str, body: String) -> FakeServer {
-        spawn_fake_server_sequence(vec![(status, reason.to_owned(), content_type.to_owned(), Vec::new(), body)])
+        spawn_binary_fake_server(status, reason, content_type, body.into_bytes())
+    }
+
+    fn spawn_binary_fake_server(status: u16, reason: &str, content_type: &str, body: Vec<u8>) -> FakeServer {
+        spawn_fake_server_bytes_sequence(vec![(status, reason.to_owned(), content_type.to_owned(), Vec::new(), body)])
     }
 
     /// One fake response: status, reason, content type, extra headers, body.
@@ -2845,6 +4305,14 @@ mod tests {
     /// Fake server answering consecutive connections with `responses`, so a
     /// retry test can return 429 first and 200 on the retried request.
     fn spawn_fake_server_sequence(responses: Vec<FakeResponse>) -> FakeServer {
+        let responses = responses
+            .into_iter()
+            .map(|(status, reason, content_type, extra_headers, body)| (status, reason, content_type, extra_headers, body.into_bytes()))
+            .collect();
+        spawn_fake_server_bytes_sequence(responses)
+    }
+
+    fn spawn_fake_server_bytes_sequence(responses: Vec<(u16, String, String, Vec<(String, String)>, Vec<u8>)>) -> FakeServer {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
         let port = listener.local_addr().expect("fake server addr").port();
         let captured_request = Arc::new(Mutex::new(String::new()));
@@ -2882,13 +4350,14 @@ mod tests {
                 let mut response = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
                     body.len()
-                );
+                )
+                .into_bytes();
                 for (name, value) in extra_headers {
-                    response.push_str(&format!("{name}: {value}\r\n"));
+                    response.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
                 }
-                response.push_str("\r\n");
-                response.push_str(&body);
-                let _ = stream.write_all(response.as_bytes());
+                response.extend_from_slice(b"\r\n");
+                response.extend_from_slice(&body);
+                let _ = stream.write_all(&response);
                 let _ = stream.flush();
             }
         });
@@ -4006,5 +5475,890 @@ mod tests {
         assert_eq!(server.captured_header("api-key").as_deref(), Some("azure-key"));
         assert_eq!(server.captured_header("Authorization"), None);
         assert_eq!(server.captured_body()["model"], json!("mock-1"));
+    }
+
+    fn push_test_header(out: &mut Vec<u8>, name: &str, value_type: u8, value: &[u8]) {
+        out.push(name.len() as u8);
+        out.extend_from_slice(name.as_bytes());
+        out.push(value_type);
+        match value_type {
+            0 | 1 => {}
+            6 | 7 => {
+                out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+                out.extend_from_slice(value);
+            }
+            _ => out.extend_from_slice(value),
+        }
+    }
+
+    fn encode_bedrock_frame_raw(headers: &[u8], payload: &[u8]) -> Vec<u8> {
+        let total_len = 12 + headers.len() + payload.len() + 4;
+        let mut frame = Vec::with_capacity(total_len);
+        frame.extend_from_slice(&(total_len as u32).to_be_bytes());
+        frame.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        let prelude_crc = crc32(&frame[..8]);
+        frame.extend_from_slice(&prelude_crc.to_be_bytes());
+        frame.extend_from_slice(headers);
+        frame.extend_from_slice(payload);
+        let message_crc = crc32(&frame);
+        frame.extend_from_slice(&message_crc.to_be_bytes());
+        frame
+    }
+
+    fn encode_bedrock_event_frame(event_type: &str, payload: Value) -> Vec<u8> {
+        let mut headers = Vec::new();
+        push_test_header(&mut headers, ":event-type", 7, event_type.as_bytes());
+        push_test_header(&mut headers, ":content-type", 7, b"application/json");
+        push_test_header(&mut headers, ":message-type", 7, b"event");
+        encode_bedrock_frame_raw(&headers, payload.to_string().as_bytes())
+    }
+
+    fn bedrock_wire_event_body() -> Vec<u8> {
+        let frames = [
+            encode_bedrock_event_frame("messageStart", json!({"role": "assistant"})),
+            encode_bedrock_event_frame("contentBlockDelta", json!({"contentBlockIndex": 0, "delta": {"text": "Hel"}})),
+            encode_bedrock_event_frame("contentBlockDelta", json!({"contentBlockIndex": 0, "delta": {"text": "lo"}})),
+            encode_bedrock_event_frame("contentBlockStop", json!({"contentBlockIndex": 0})),
+            encode_bedrock_event_frame("messageStop", json!({"stopReason": "end_turn"})),
+            encode_bedrock_event_frame(
+                "metadata",
+                json!({"usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}}),
+            ),
+        ];
+        frames.concat()
+    }
+
+    #[test]
+    fn bedrock_converse_url_encodes_model_and_preserves_base_override() {
+        assert_eq!(
+            bedrock_converse_url("https://bedrock-runtime.us-east-1.amazonaws.com", "us.amazon.nova-micro-v1:0"),
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.amazon.nova-micro-v1%3A0/converse-stream"
+        );
+        assert_eq!(
+            bedrock_converse_url("https://proxy.test/bedrock?x=1", "global.anthropic.claude-opus-4-1-20250805-v1:0"),
+            "https://proxy.test/bedrock/model/global.anthropic.claude-opus-4-1-20250805-v1%3A0/converse-stream?x=1"
+        );
+        assert_eq!(
+            percent_encode_path_segment("arn:aws:bedrock:us-east-1:123:application-inference-profile/abc"),
+            "arn%3Aaws%3Abedrock%3Aus-east-1%3A123%3Aapplication-inference-profile%2Fabc"
+        );
+    }
+
+    #[test]
+    fn sigv4_matches_aws_documented_get_example() {
+        let credentials = BedrockCredentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
+        };
+        let empty_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let headers = vec![
+            ("range".to_string(), "bytes=0-9".to_string()),
+            ("x-amz-content-sha256".to_string(), empty_hash.to_string()),
+            ("x-amz-date".to_string(), "20130524T000000Z".to_string()),
+        ];
+        let signed = sign_aws_sigv4(
+            "GET",
+            "https://examplebucket.s3.amazonaws.com/test.txt",
+            &headers,
+            b"",
+            &credentials,
+            "us-east-1",
+            "s3",
+            "20130524T000000Z",
+        )
+        .expect("sigv4 GET example");
+
+        let expected_canonical = format!(
+            "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:{empty_hash}\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\n{empty_hash}"
+        );
+        assert_eq!(signed.canonical_request, expected_canonical);
+        assert_eq!(signed.signature, "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41");
+        let authorization = signed
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Authorization"))
+            .map(|(_, value)| value.as_str())
+            .expect("authorization header");
+        assert_eq!(
+            authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
+    }
+
+    #[test]
+    fn sigv4_bedrock_post_sorts_headers_double_encodes_path_and_uses_session_token() {
+        let credentials = BedrockCredentials {
+            access_key_id: "AKIDEXAMPLE".into(),
+            secret_access_key: "SECRETKEYEXAMPLE".into(),
+            session_token: Some("SESSIONTOKEN".into()),
+        };
+        let headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-opencode-session".to_string(), "session-1".to_string()),
+        ];
+        let signed = sign_aws_sigv4(
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.amazon.nova-micro-v1%3A0/converse-stream",
+            &headers,
+            br#"{"hello":"world"}"#,
+            &credentials,
+            "us-east-1",
+            "bedrock",
+            "20240102T030405Z",
+        )
+        .expect("sigv4 Bedrock post");
+
+        let expected_canonical = "POST\n/model/us.amazon.nova-micro-v1%253A0/converse-stream\n\ncontent-type:application/json\nhost:bedrock-runtime.us-east-1.amazonaws.com\nx-amz-date:20240102T030405Z\nx-amz-security-token:SESSIONTOKEN\nx-opencode-session:session-1\n\ncontent-type;host;x-amz-date;x-amz-security-token;x-opencode-session\n93a23971a914e5eacbf0a8d25154cda309c3c1c72fbb9914d47c60f3cb681588";
+        assert_eq!(signed.canonical_request, expected_canonical);
+        assert_eq!(
+            signed.string_to_sign,
+            "AWS4-HMAC-SHA256\n20240102T030405Z\n20240102/us-east-1/bedrock/aws4_request\n9fe3b53d25ab7d80b7b972e8dccf900349f32d76a3500e59cf32d5f061033ab0"
+        );
+        assert_eq!(signed.signature, "421128f59ceb9328792158688b15c38d7f3efb1dc6956faa20b9a57bb1c0a876");
+        assert_eq!(
+            signed
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("Authorization"))
+                .map(|(_, value)| value.as_str()),
+            Some(
+                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20240102/us-east-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-opencode-session, Signature=421128f59ceb9328792158688b15c38d7f3efb1dc6956faa20b9a57bb1c0a876"
+            )
+        );
+        assert_eq!(
+            signed
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .count(),
+            1
+        );
+        assert!(
+            signed
+                .headers
+                .iter()
+                .any(|(name, value)| name == "host" && value == "bedrock-runtime.us-east-1.amazonaws.com")
+        );
+        assert!(
+            signed
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-amz-date" && value == "20240102T030405Z")
+        );
+        assert!(
+            signed
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-amz-security-token" && value == "SESSIONTOKEN")
+        );
+    }
+
+    #[test]
+    fn format_amz_datetime_and_crc32_match_known_vectors() {
+        assert_eq!(format_amz_datetime(0), "19700101T000000Z");
+        assert_eq!(format_amz_datetime(1_704_164_645), "20240102T030405Z");
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn bedrock_event_stream_parser_parses_header_types_and_frames() {
+        let mut headers = Vec::new();
+        push_test_header(&mut headers, "str", 7, b"hello");
+        push_test_header(&mut headers, "bool-true", 0, &[]);
+        push_test_header(&mut headers, "bool-false", 1, &[]);
+        push_test_header(&mut headers, "byte", 2, &[0xfe]);
+        push_test_header(&mut headers, "short", 3, &(-2i16).to_be_bytes());
+        push_test_header(&mut headers, "int", 4, &0x0102_0304i32.to_be_bytes());
+        push_test_header(&mut headers, "long", 5, &(-5i64).to_be_bytes());
+        push_test_header(&mut headers, "bytes", 6, &[1, 2, 3]);
+        push_test_header(&mut headers, "timestamp", 8, &1_704_164_645i64.to_be_bytes());
+        let uuid = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        push_test_header(&mut headers, "uuid", 9, &uuid);
+        let frame = encode_bedrock_frame_raw(&headers, b"payload");
+        let mut parser = BedrockEventStreamParser::new();
+        let frames = parser.push(&frame).expect("parse frame");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"payload".to_vec());
+        assert_eq!(frames[0].headers.get("str"), Some(&BedrockHeaderValue::String("hello".into())));
+        assert_eq!(frames[0].headers.get("bool-true"), Some(&BedrockHeaderValue::Bool(true)));
+        assert_eq!(frames[0].headers.get("bool-false"), Some(&BedrockHeaderValue::Bool(false)));
+        assert_eq!(frames[0].headers.get("byte"), Some(&BedrockHeaderValue::Byte(-2)));
+        assert_eq!(frames[0].headers.get("short"), Some(&BedrockHeaderValue::Short(-2)));
+        assert_eq!(frames[0].headers.get("int"), Some(&BedrockHeaderValue::Int(0x0102_0304)));
+        assert_eq!(frames[0].headers.get("long"), Some(&BedrockHeaderValue::Long(-5)));
+        assert_eq!(frames[0].headers.get("bytes"), Some(&BedrockHeaderValue::ByteArray(vec![1, 2, 3])));
+        assert_eq!(
+            frames[0].headers.get("timestamp"),
+            Some(&BedrockHeaderValue::Timestamp(1_704_164_645))
+        );
+        assert_eq!(frames[0].headers.get("uuid"), Some(&BedrockHeaderValue::Uuid(uuid)));
+        assert!(parser.finish().is_ok());
+    }
+
+    #[test]
+    fn bedrock_event_stream_parser_handles_split_and_multiple_frames() {
+        let first = encode_bedrock_event_frame("contentBlockDelta", json!({"contentBlockIndex": 0, "delta": {"text": "Hel"}}));
+        let second = encode_bedrock_event_frame("contentBlockDelta", json!({"contentBlockIndex": 0, "delta": {"text": "lo"}}));
+        let mut combined = first.clone();
+        combined.extend_from_slice(&second);
+
+        let mut parser = BedrockEventStreamParser::new();
+        assert!(parser.push(&combined[..5]).expect("partial prelude").is_empty());
+        assert!(parser.push(&combined[5..first.len() - 3]).expect("split frame").is_empty());
+        let frames = parser.push(&combined[first.len() - 3..]).expect("remaining frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].header_str(":event-type"), Some("contentBlockDelta"));
+        assert!(parser.finish().is_ok());
+
+        let mut split_parser = BedrockEventStreamParser::new();
+        let frames = split_parser.push(&combined).expect("all frames in one chunk");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].header_str(":event-type"), Some("contentBlockDelta"));
+    }
+
+    #[test]
+    fn bedrock_event_stream_maps_text_reasoning_tools_usage_and_done() {
+        let frames = [
+            encode_bedrock_event_frame("messageStart", json!({"role": "assistant"})),
+            encode_bedrock_event_frame("contentBlockDelta", json!({"contentBlockIndex": 0, "delta": {"text": "Hel"}})),
+            encode_bedrock_event_frame(
+                "contentBlockDelta",
+                json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "think"}}}),
+            ),
+            encode_bedrock_event_frame(
+                "contentBlockStart",
+                json!({"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "toolu_1", "name": "lookup"}}}),
+            ),
+            encode_bedrock_event_frame(
+                "contentBlockDelta",
+                json!({"contentBlockIndex": 1, "delta": {"toolUse": {"input": "{\"q\":"}}}),
+            ),
+            encode_bedrock_event_frame(
+                "contentBlockDelta",
+                json!({"contentBlockIndex": 1, "delta": {"toolUse": {"input": "\"x\"}"}}}),
+            ),
+            encode_bedrock_event_frame("contentBlockStop", json!({"contentBlockIndex": 1})),
+            encode_bedrock_event_frame("messageStop", json!({"stopReason": "tool_use"})),
+            encode_bedrock_event_frame(
+                "metadata",
+                json!({"usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}}),
+            ),
+        ];
+        let mut parser = BedrockEventStreamParser::new();
+        let frames = parser.push(&frames.concat()).expect("parse event frames");
+        let events: Vec<StreamEvent> = frames
+            .iter()
+            .flat_map(bedrock_frame_events)
+            .map(|event| event.expect("bedrock event"))
+            .collect();
+        assert!(matches!(&events[0], StreamEvent::TextDelta(text) if text == "Hel"));
+        assert!(matches!(&events[1], StreamEvent::ReasoningDelta(text) if text == "think"));
+        assert!(matches!(
+            &events[2],
+            StreamEvent::ToolCallDelta { index: 1, id: Some(id), name: Some(name), args_delta }
+                if id == "toolu_1" && name == "lookup" && args_delta.is_empty()
+        ));
+        assert!(matches!(
+            &events[3],
+            StreamEvent::ToolCallDelta { index: 1, id: None, name: None, args_delta } if args_delta == "{\"q\":"
+        ));
+        assert!(matches!(
+            &events[4],
+            StreamEvent::ToolCallDelta { index: 1, id: None, name: None, args_delta } if args_delta == "\"x\"}"
+        ));
+        assert!(matches!(&events[5], StreamEvent::Done { finish_reason: Some(reason) } if reason == "tool_calls"));
+        assert!(matches!(
+            &events[6],
+            StreamEvent::Usage(usage)
+                if usage["inputTokens"] == json!(3)
+                    && usage["outputTokens"] == json!(2)
+                    && usage["totalTokens"] == json!(5)
+        ));
+    }
+
+    #[test]
+    fn bedrock_event_stream_reports_error_and_exception_frames() {
+        let mut error_headers = Vec::new();
+        push_test_header(&mut error_headers, ":message-type", 7, b"error");
+        push_test_header(&mut error_headers, ":error-code", 7, b"AccessDeniedException");
+        push_test_header(&mut error_headers, ":error-message", 7, b"nope");
+        let error_frame = BedrockFrame {
+            headers: parse_bedrock_headers(&error_headers).expect("parse error headers"),
+            payload: Vec::new(),
+        };
+        let error_events = bedrock_frame_events(&error_frame);
+        assert_eq!(error_events.len(), 1);
+        let message = error_events[0].as_ref().expect_err("error frame").to_string();
+        assert!(message.contains("AccessDeniedException"), "{message}");
+        assert!(message.contains("nope"), "{message}");
+
+        let mut exception_headers = Vec::new();
+        push_test_header(&mut exception_headers, ":message-type", 7, b"exception");
+        push_test_header(&mut exception_headers, ":exception-type", 7, b"throttlingException");
+        let exception_frame = BedrockFrame {
+            headers: parse_bedrock_headers(&exception_headers).expect("parse exception headers"),
+            payload: br#"{"message":"slow down"}"#.to_vec(),
+        };
+        let exception_events = bedrock_frame_events(&exception_frame);
+        assert_eq!(exception_events.len(), 1);
+        let message = exception_events[0].as_ref().expect_err("exception frame").to_string();
+        assert!(message.contains("throttlingException"), "{message}");
+        assert!(message.contains("slow down"), "{message}");
+    }
+
+    #[test]
+    fn bedrock_event_stream_rejects_malformed_and_oversized_frames() {
+        let mut tiny = BedrockEventStreamParser::new();
+        let error = tiny.push(&8u32.to_be_bytes()).expect_err("tiny frame length");
+        assert!(error.to_string().contains("invalid Bedrock event-stream frame length"), "{error}");
+
+        let mut oversized = BedrockEventStreamParser::new();
+        let error = oversized
+            .push(&((MAX_BEDROCK_FRAME_BYTES + 1) as u32).to_be_bytes())
+            .expect_err("oversized frame");
+        assert!(error.to_string().contains("frame too large"), "{error}");
+
+        let valid_frame = encode_bedrock_event_frame("messageStart", json!({"role": "assistant"}));
+
+        let mut bad_prelude = valid_frame.clone();
+        bad_prelude[8] ^= 0xff;
+        let error = BedrockEventStreamParser::new().push(&bad_prelude).expect_err("bad prelude crc");
+        assert!(error.to_string().contains("prelude CRC"), "{error}");
+
+        let mut bad_message = valid_frame.clone();
+        let last = bad_message.len() - 1;
+        bad_message[last] ^= 0xff;
+        let error = BedrockEventStreamParser::new().push(&bad_message).expect_err("bad message crc");
+        assert!(error.to_string().contains("message CRC"), "{error}");
+
+        let mut bad_headers_len = valid_frame.clone();
+        let total_len = u32::from_be_bytes([bad_headers_len[0], bad_headers_len[1], bad_headers_len[2], bad_headers_len[3]]);
+        bad_headers_len[4..8].copy_from_slice(&total_len.to_be_bytes());
+        let prelude_crc = crc32(&bad_headers_len[..8]);
+        bad_headers_len[8..12].copy_from_slice(&prelude_crc.to_be_bytes());
+        let error = BedrockEventStreamParser::new()
+            .push(&bad_headers_len)
+            .expect_err("bad headers length");
+        assert!(error.to_string().contains("headers length"), "{error}");
+
+        let mut unknown_header = Vec::new();
+        push_test_header(&mut unknown_header, "bad", 99, &[]);
+        let unknown_frame = encode_bedrock_frame_raw(&unknown_header, b"{}");
+        let error = BedrockEventStreamParser::new()
+            .push(&unknown_frame)
+            .expect_err("unknown header type");
+        assert!(error.to_string().contains("header value type 99"), "{error}");
+
+        let truncated_header_frame = encode_bedrock_frame_raw(&[5, b'a', b'b'], b"");
+        let error = BedrockEventStreamParser::new()
+            .push(&truncated_header_frame)
+            .expect_err("truncated header");
+        assert!(error.to_string().contains("truncated"), "{error}");
+
+        let mut incomplete = BedrockEventStreamParser::new();
+        assert!(
+            incomplete
+                .push(&valid_frame[..valid_frame.len() - 1])
+                .expect("partial frame buffered")
+                .is_empty()
+        );
+        let error = incomplete.finish().expect_err("incomplete stream");
+        assert!(error.to_string().contains("incomplete Bedrock event-stream frame"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bedrock_event_stream_handles_split_chunks_and_incomplete_tail() {
+        let body = bedrock_wire_event_body();
+        let chunks = vec![
+            body[..7].to_vec(),
+            body[7..body.len() - 3].to_vec(),
+            body[body.len() - 3..].to_vec(),
+        ];
+        let stream = futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<bytes::Bytes, reqwest::Error>(bytes::Bytes::from(chunk))),
+        );
+        let events = collect(bedrock_event_stream(stream)).await;
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Done { finish_reason: Some(reason) } if reason == "stop"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Usage(usage) if usage["inputTokens"] == json!(3)
+        )));
+
+        let partial_frame = encode_bedrock_event_frame("messageStop", json!({"stopReason": "end_turn"}));
+        let truncated = partial_frame[..partial_frame.len() - 2].to_vec();
+        let stream = futures_util::stream::iter(vec![Ok::<bytes::Bytes, reqwest::Error>(bytes::Bytes::from(truncated))]);
+        let results = collect_results(bedrock_event_stream(stream)).await;
+        assert_eq!(results.len(), 1);
+        let message = results[0].as_ref().expect_err("incomplete tail").to_string();
+        assert!(message.contains("incomplete Bedrock event-stream frame"), "{message}");
+    }
+
+    #[test]
+    fn build_bedrock_body_maps_system_messages_tools_and_inference_config() {
+        let mut model = test_model(json!({
+            "baseURL": "http://evil.test/v1",
+            "apiKey": "secret",
+            "headers": {"x": "y"},
+            "timeout": 5000,
+            "region": "us-west-2",
+            "temperature": 0.2,
+            "max_tokens": 128,
+            "top_p": 0.9,
+            "stop": ["END"],
+            "top_k": 40,
+            "model": "evil/model",
+            "stream": false,
+            "stream_options": {"include_usage": true}
+        }));
+        model.model_id = "us.amazon.nova-micro-v1:0".into();
+        let assistant = ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!("thinking")),
+            tool_calls: Some(json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}
+            }])),
+            tool_call_id: None,
+            name: None,
+        };
+        let tool_result = ChatMessage {
+            role: "tool".into(),
+            content: Some(json!("found")),
+            tool_calls: None,
+            tool_call_id: Some("call_1".into()),
+            name: None,
+        };
+        let second_tool_result = ChatMessage {
+            role: "function".into(),
+            content: Some(json!("also")),
+            tool_calls: None,
+            tool_call_id: Some("call_2".into()),
+            name: None,
+        };
+        let messages = [
+            ChatMessage::text("system", "be terse"),
+            ChatMessage::text("developer", "and kind"),
+            ChatMessage::text("user", "hello"),
+            assistant,
+            tool_result,
+            second_tool_result,
+        ];
+        let tool = ToolDef {
+            name: "lookup".into(),
+            description: "Look things up".into(),
+            parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+        };
+        let body = build_bedrock_body(&model, &messages, &[tool]).expect("bedrock body");
+
+        assert_eq!(body["modelId"], json!("us.amazon.nova-micro-v1:0"));
+        assert_eq!(body["system"], json!([{"text": "be terse"}, {"text": "and kind"}]));
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [{"text": "hello"}]},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"text": "thinking"},
+                        {"toolUse": {"toolUseId": "call_1", "name": "lookup", "input": {"q": "x"}}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "toolResult": {
+                                "toolUseId": "call_1",
+                                "content": [{"text": "found"}],
+                                "status": "success"
+                            }
+                        },
+                        {
+                            "toolResult": {
+                                "toolUseId": "call_2",
+                                "content": [{"text": "also"}],
+                                "status": "success"
+                            }
+                        }
+                    ]
+                }
+            ])
+        );
+        assert_eq!(
+            body["inferenceConfig"],
+            json!({
+                "temperature": 0.2,
+                "maxTokens": 128,
+                "topP": 0.9,
+                "stopSequences": ["END"]
+            })
+        );
+        assert_eq!(body["additionalModelRequestFields"], json!({"top_k": 40}));
+        assert_eq!(
+            body["toolConfig"],
+            json!({
+                "tools": [{
+                    "toolSpec": {
+                        "name": "lookup",
+                        "description": "Look things up",
+                        "inputSchema": {"json": {"type": "object", "properties": {"q": {"type": "string"}}}}
+                    }
+                }]
+            })
+        );
+        for dropped in [
+            "baseURL",
+            "apiKey",
+            "headers",
+            "timeout",
+            "region",
+            "model",
+            "stream",
+            "stream_options",
+            "temperature",
+            "max_tokens",
+            "top_p",
+            "stop",
+            "top_k",
+            "tools",
+        ] {
+            assert!(body.get(dropped).is_none(), "{dropped} leaked into the Bedrock body");
+        }
+    }
+
+    #[test]
+    fn build_bedrock_body_defaults_max_tokens_and_validates_tool_results() {
+        let mut model = test_model(json!({"toolChoice": "required"}));
+        model.limit = Some(json!({"output": 2048}).into());
+        let tool = ToolDef {
+            name: "lookup".into(),
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+        };
+        let body = build_bedrock_body(&model, &[ChatMessage::text("user", "hi")], &[tool]).expect("bedrock body");
+        assert_eq!(body["inferenceConfig"], json!({"maxTokens": 2048}));
+        assert!(body.get("system").is_none());
+        assert_eq!(body["toolConfig"]["toolChoice"], json!({"any": {}}));
+        assert!(body["toolConfig"]["tools"][0]["toolSpec"].get("description").is_none());
+
+        let plain = build_bedrock_body(&model, &[ChatMessage::text("user", "hi")], &[]).expect("plain bedrock body");
+        assert!(plain.get("toolConfig").is_none());
+        assert!(plain.get("additionalModelRequestFields").is_none());
+
+        let missing_id = ChatMessage {
+            role: "tool".into(),
+            content: Some(json!("found")),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        };
+        let error = build_bedrock_body(&model, &[missing_id], &[]).expect_err("missing tool_call_id");
+        assert!(error.to_string().contains("tool message missing tool_call_id"), "{error}");
+    }
+
+    #[test]
+    fn bedrock_is_not_a_model_discovery_target() {
+        let cfg = json!({
+            "providers": {
+                "amazon-bedrock": {
+                    "package": "aisdk:@ai-sdk/amazon-bedrock",
+                    "settings": {"baseURL": "http://127.0.0.1:9/v1"}
+                },
+                "bedrock-by-id": {
+                    "settings": {"baseURL": "http://127.0.0.1:9/v1"}
+                },
+                "bedrock": {
+                    "settings": {"baseURL": "http://127.0.0.1:9/v1"}
+                }
+            }
+        });
+        let targets = discovery_targets(&cfg);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "bedrock-by-id");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_bedrock_signs_sigv4_and_parses_event_stream() {
+        let server = spawn_binary_fake_server(200, "OK", "application/vnd.amazon.eventstream", bedrock_wire_event_body());
+        let provider = ConfigProvider::from_config(
+            "amazon-bedrock",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {
+                    "baseURL": server.base_url.clone(),
+                    "region": "eu-west-1",
+                    "credentials": {
+                        "accessKeyId": "AKIDTEST",
+                        "secretAccessKey": "SECRETTEST",
+                        "sessionToken": "TOKENTEST"
+                    },
+                    "temperature": 0.1
+                }
+            }),
+        )
+        .expect("bedrock config provider")
+        .with_retry_policy(no_retry());
+        let mut model = test_model(json!({"temperature": 0.1}));
+        model.model_id = "us.amazon.nova-micro-v1:0".into();
+        let messages = [ChatMessage::text("system", "be terse"), ChatMessage::text("user", "hello")];
+
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(&model, &messages, &[], "session-bedrock", &[]),
+        )
+        .await
+        .expect("stream_chat timed out")
+        .expect("stream_chat succeeds");
+        let events = collect(stream).await;
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Done { finish_reason: Some(reason) } if reason == "stop"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Usage(usage) if usage["inputTokens"] == json!(3)
+        )));
+
+        let captured = server.captured();
+        assert!(
+            captured.starts_with("POST /v1/model/us.amazon.nova-micro-v1%3A0/converse-stream"),
+            "request: {captured}"
+        );
+        assert_eq!(server.captured_header("content-type").as_deref(), Some("application/json"));
+        let authorization = server.captured_header("Authorization").expect("sigv4 Authorization header");
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDTEST/"),
+            "{authorization}"
+        );
+        assert!(authorization.contains("/eu-west-1/bedrock/aws4_request"), "{authorization}");
+        assert!(authorization.contains("SignedHeaders="), "{authorization}");
+        assert!(authorization.contains("Signature="), "{authorization}");
+        let date = server.captured_header("x-amz-date").expect("x-amz-date header");
+        assert_eq!(date.len(), 16);
+        assert!(date.ends_with('Z'), "{date}");
+        assert_eq!(server.captured_header("x-amz-security-token").as_deref(), Some("TOKENTEST"));
+        assert_eq!(server.captured_header("x-opencode-session").as_deref(), Some("session-bedrock"));
+        let host = server.captured_header("host").expect("host header");
+        assert!(host.starts_with("127.0.0.1:"), "{host}");
+        let body = server.captured_body();
+        assert_eq!(body["modelId"], json!("us.amazon.nova-micro-v1:0"));
+        assert_eq!(body["system"], json!([{"text": "be terse"}]));
+        assert_eq!(body["messages"], json!([{"role": "user", "content": [{"text": "hello"}]}]));
+        assert_eq!(body["inferenceConfig"], json!({"temperature": 0.1}));
+        assert!(body.get("stream").is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_chat_bedrock_bearer_uses_authorization_bearer() {
+        let server = spawn_binary_fake_server(200, "OK", "application/vnd.amazon.eventstream", bedrock_wire_event_body());
+        let provider = ConfigProvider::from_config(
+            "bedrock-bearer",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {
+                    "baseURL": server.base_url.clone(),
+                    "apiKey": "bedrock-api-key",
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("bedrock bearer provider")
+        .with_retry_policy(no_retry());
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "hello")];
+
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-bearer", &[])
+            .await
+            .expect("bedrock bearer request succeeds");
+        let events = collect(stream).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    StreamEvent::TextDelta(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>(),
+            "Hello"
+        );
+
+        let captured = server.captured();
+        assert!(captured.starts_with("POST /v1/model/mock-1/converse-stream"), "request: {captured}");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer bedrock-api-key"));
+        assert_eq!(server.captured_header("x-amz-date"), None);
+        assert_eq!(server.captured_header("x-amz-security-token"), None);
+        assert_eq!(server.captured_header("content-type").as_deref(), Some("application/json"));
+        assert_eq!(server.captured_body()["modelId"], json!("mock-1"));
+    }
+
+    #[tokio::test]
+    async fn active_integration_credential_overrides_config_and_updates_immediately() {
+        use futures_util::StreamExt as _;
+        let _guard = crate::providers::lock_credential_tests();
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "hello")];
+        let sse = sse_body();
+
+        let provider = ConfigProvider::from_config(
+            "cred-config-test",
+            &json!({
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "config-key", "fetchModels": false}
+            }),
+        )
+        .expect("config provider")
+        .with_retry_policy(no_retry());
+
+        // 1. Active key credential for provider id integration overrides apiKey.
+        let server1 = spawn_fake_server(200, "OK", "text/event-stream", sse.clone());
+        let mut provider = provider;
+        provider.base_url = server1.base_url.clone();
+        crate::providers::apply_active_credentials(&[json!({
+            "id": "cred_cfg_1",
+            "integrationID": "cred-config-test",
+            "label": "one",
+            "active": true,
+            "value": {"type": "key", "key": "active-config-key-1"}
+        })]);
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "ses_cfg_cred_1", &[])
+            .await
+            .expect("credential config request 1");
+        let _ = stream.collect::<Vec<_>>().await;
+        assert_eq!(
+            server1.captured_header("Authorization").as_deref(),
+            Some("Bearer active-config-key-1")
+        );
+
+        // 2. Switching active credential updates next request.
+        let server2 = spawn_fake_server(200, "OK", "text/event-stream", sse.clone());
+        provider.base_url = server2.base_url.clone();
+        crate::providers::apply_active_credentials(&[json!({
+            "id": "cred_cfg_2",
+            "integrationID": "cred-config-test",
+            "label": "two",
+            "active": true,
+            "value": {"type": "key", "key": "active-config-key-2"}
+        })]);
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "ses_cfg_cred_2", &[])
+            .await
+            .expect("credential config request 2");
+        let _ = stream.collect::<Vec<_>>().await;
+        assert_eq!(
+            server2.captured_header("Authorization").as_deref(),
+            Some("Bearer active-config-key-2")
+        );
+
+        // 3. Clearing/deleting active falls back to configured apiKey.
+        let server3 = spawn_fake_server(200, "OK", "text/event-stream", sse.clone());
+        provider.base_url = server3.base_url.clone();
+        crate::providers::apply_active_credentials(&[]);
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "ses_cfg_cred_3", &[])
+            .await
+            .expect("config fallback request");
+        let _ = stream.collect::<Vec<_>>().await;
+        assert_eq!(server3.captured_header("Authorization").as_deref(), Some("Bearer config-key"));
+
+        // 4. Explicit integrationID selects that integration instead of id.
+        let explicit = ConfigProvider::from_config(
+            "cred-config-explicit",
+            &json!({
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "integrationID": "custom-integration",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "config-key", "fetchModels": false}
+            }),
+        )
+        .expect("explicit integration config provider")
+        .with_retry_policy(no_retry());
+        assert_eq!(explicit.integration_id(), "custom-integration");
+        crate::providers::apply_active_credentials(&[json!({
+            "id": "cred_cfg_wrong",
+            "integrationID": "cred-config-explicit",
+            "active": true,
+            "value": {"type": "key", "key": "wrong-integration-key"}
+        })]);
+        assert_eq!(explicit.resolved_api_key().as_deref(), Some("config-key"));
+        crate::providers::apply_active_credentials(&[json!({
+            "id": "cred_cfg_right",
+            "integrationID": "custom-integration",
+            "active": true,
+            "value": {"type": "key", "key": "explicit-integration-key"}
+        })]);
+        assert_eq!(explicit.resolved_api_key().as_deref(), Some("explicit-integration-key"));
+
+        // 5. Anthropic transport also uses the resolved key as x-api-key.
+        let anthropic_server = spawn_fake_server(200, "OK", "text/event-stream", anthropic_sse_body());
+        let anthropic = ConfigProvider::new(
+            "custom-integration",
+            anthropic_server.base_url.clone(),
+            Some("config-key".into()),
+            BTreeMap::new(),
+        )
+        .with_transport(Transport::AnthropicMessages)
+        .with_registry_credentials()
+        .with_retry_policy(no_retry());
+        let stream = anthropic
+            .stream_chat(&model, &messages, &[], "ses_cfg_cred_4", &[])
+            .await
+            .expect("anthropic credential request");
+        let _ = stream.collect::<Vec<_>>().await;
+        assert_eq!(
+            anthropic_server.captured_header("x-api-key").as_deref(),
+            Some("explicit-integration-key")
+        );
+        assert_eq!(anthropic_server.captured_header("Authorization"), None);
+
+        // 6. Instance-local override works without the global map and clearing
+        // restores configured apiKey.
+        let local = ConfigProvider::new(
+            "local-cred-test",
+            "http://127.0.0.1:9/v1",
+            Some("config-key".into()),
+            BTreeMap::new(),
+        );
+        local.set_integration_credential(Some("instance-config-key".into()));
+        assert_eq!(local.resolved_api_key().as_deref(), Some("instance-config-key"));
+        local.set_integration_credential(None);
+        assert_eq!(local.resolved_api_key().as_deref(), Some("config-key"));
+
+        // 7. No credential and no configured key keeps the existing no-auth
+        // behavior (chat-completions sends no Authorization header).
+        crate::providers::apply_active_credentials(&[]);
+        let server7 = spawn_fake_server(200, "OK", "text/event-stream", sse);
+        let no_auth = ConfigProvider::new("no-auth-test", server7.base_url.clone(), None, BTreeMap::new())
+            .with_registry_credentials()
+            .with_retry_policy(no_retry());
+        let stream = no_auth
+            .stream_chat(&model, &messages, &[], "ses_cfg_cred_5", &[])
+            .await
+            .expect("no-auth request");
+        let _ = stream.collect::<Vec<_>>().await;
+        assert_eq!(server7.captured_header("Authorization"), None);
     }
 }

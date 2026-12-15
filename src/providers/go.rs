@@ -3,6 +3,7 @@ use anyhow::Context;
 use serde_json::{Map, Value, json};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
 /// OpenCode Go: <https://opencode.ai/inference/go>
 /// Wire: `OpenAI`-compatible chat completions (translated by the Go console)
@@ -775,6 +776,13 @@ pub struct GoProvider {
     pub base_url: String,
     pub org_id: Option<String>,
     pub retry: crate::providers::RetryPolicy,
+    /// Instance-local override set by [`GoProvider::set_integration_credential`].
+    integration_credential: Arc<RwLock<Option<String>>>,
+    /// Whether this provider consults the process-wide active credential map
+    /// populated by `Registry::apply_active_credentials`. On for production
+    /// construction (`from_env`), off for direct test `new` constructors so
+    /// tests with explicit keys stay isolated unless they opt in.
+    registry_credentials: bool,
 }
 
 #[allow(dead_code)]
@@ -789,6 +797,8 @@ impl GoProvider {
             base_url: std::env::var("OPENCODE_GO_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into()),
             org_id: std::env::var("OPENCODE_ORG_ID").ok(),
             retry: crate::providers::RetryPolicy::from_env(),
+            integration_credential: Arc::new(RwLock::new(None)),
+            registry_credentials: true,
         }
     }
 
@@ -799,7 +809,50 @@ impl GoProvider {
             base_url: base_url.into(),
             org_id: None,
             retry: crate::providers::RetryPolicy::from_env(),
+            integration_credential: Arc::new(RwLock::new(None)),
+            registry_credentials: false,
         }
+    }
+
+    /// Opt this provider into process-wide DB-derived active credentials
+    /// (integration `opencode`, with `opencode-go` accepted as an alias).
+    #[must_use]
+    pub fn with_registry_credentials(mut self) -> Self {
+        self.registry_credentials = true;
+        self
+    }
+
+    /// Set or clear an instance-local credential override (active stored key
+    /// for the Go integration). `None` clears the override so the provider
+    /// falls back to registry credentials / configured key.
+    pub fn set_integration_credential(&self, key: Option<String>) {
+        let mut guard = self.integration_credential.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = key.filter(|key| !key.is_empty());
+    }
+
+    /// Request-time API key: instance override, then active `opencode`
+    /// credential (upstream integration id), then the `opencode-go` alias,
+    /// then configured/env key (`OPENCODE_API_KEY` / `OPENCODE_GO_API_KEY`).
+    #[must_use]
+    pub fn resolved_api_key(&self) -> Option<String> {
+        if let Some(key) = self
+            .integration_credential
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .filter(|key| !key.is_empty())
+        {
+            return Some(key);
+        }
+        if self.registry_credentials {
+            if let Some(key) = crate::providers::integration_credential_key("opencode") {
+                return Some(key);
+            }
+            if let Some(key) = crate::providers::integration_credential_key("opencode-go") {
+                return Some(key);
+            }
+        }
+        self.api_key.as_deref().filter(|key| !key.is_empty()).map(ToOwned::to_owned)
     }
 
     /// Replace the provider's retry budget (builder form; used by tests to
@@ -822,7 +875,7 @@ impl GoProvider {
     #[must_use]
     pub fn build_headers(&self, model: &ModelInfo, session_id: &str, trace_headers: &[(String, String)]) -> Vec<(String, String)> {
         let mut headers = Vec::new();
-        if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
+        if let Some(key) = self.resolved_api_key() {
             push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
         }
         for (name, value) in crate::providers::go::build_headers(model, session_id) {
@@ -855,7 +908,7 @@ impl GoProvider {
     /// Credential headers shared by the non-chat GET requests.
     fn request_headers(&self) -> Vec<(String, String)> {
         let mut headers = Vec::new();
-        if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
+        if let Some(key) = self.resolved_api_key() {
             push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
         }
         push_header(&mut headers, "User-Agent", &user_agent());
@@ -889,7 +942,7 @@ impl GoProvider {
 
     async fn fetch_json(&self, segment: &str, operation: &str) -> anyhow::Result<Value> {
         // Only the env-var *name* appears in errors, never the key.
-        if self.api_key.as_deref().filter(|key| !key.is_empty()).is_none() {
+        if self.resolved_api_key().is_none() {
             anyhow::bail!("OPENCODE_API_KEY not set");
         }
         let url = format!("{}/v1/{segment}", inference_root(&self.base_url));
@@ -912,7 +965,7 @@ impl GoProvider {
 
     fn ensure_api_key(&self) -> anyhow::Result<()> {
         // Only the env-var *name* appears in errors, never the key.
-        if self.api_key.as_deref().filter(|key| !key.is_empty()).is_none() {
+        if self.resolved_api_key().is_none() {
             anyhow::bail!("OPENCODE_API_KEY not set");
         }
         Ok(())
@@ -1107,7 +1160,7 @@ impl Provider for GoProvider {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
             // Only the env-var *name* appears in errors, never the key.
-            if self.api_key.as_deref().filter(|key| !key.is_empty()).is_none() {
+            if self.resolved_api_key().is_none() {
                 anyhow::bail!("OPENCODE_API_KEY not set");
             }
             // Dispatch on the model's native hint (the same resolution
@@ -3136,6 +3189,69 @@ mod tests {
         let err = no_key.voice_session("v=0").await.expect_err("missing key must fail");
         assert_eq!(format!("{err:#}"), "OPENCODE_API_KEY not set");
     }
+
+    #[tokio::test]
+    async fn active_integration_credential_overrides_config_and_updates_immediately() {
+        let _guard = crate::providers::lock_credential_tests();
+        let model = model_with(Value::Null, BTreeMap::new());
+        let messages = [ChatMessage::text("user", "hi")];
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n";
+
+        let mut provider = GoProvider::from_env().with_registry_credentials();
+        provider.api_key = Some("config-go-key".into());
+        provider.org_id = None;
+        provider.retry = no_retry();
+
+        // 1. Active key credential for integration `opencode` overrides the
+        // configured/env key.
+        let server1 = spawn_fake_server(200, "OK", sse.to_owned());
+        provider.base_url = server1.base_url.clone();
+        crate::providers::apply_active_credentials(&[json!({
+            "id": "cred_go_1",
+            "integrationID": "opencode",
+            "label": "one",
+            "active": true,
+            "value": {"type": "key", "key": "active-go-key-1"}
+        })]);
+        let events = collect_go_stream(&provider, &model, &messages, &[], "ses_go_cred_1", &[]).await;
+        assert_eq!(stream_text(&events), "hi");
+        assert_eq!(server1.captured_header("Authorization").as_deref(), Some("Bearer active-go-key-1"));
+
+        // 2. Switching credentials updates the next request; the
+        // `opencode-go` integration alias also maps to this provider.
+        let server2 = spawn_fake_server(200, "OK", sse.to_owned());
+        provider.base_url = server2.base_url.clone();
+        crate::providers::apply_active_credentials(&[json!({
+            "id": "cred_go_2",
+            "integrationID": "opencode-go",
+            "label": "two",
+            "active": true,
+            "value": {"type": "key", "key": "active-go-key-2"}
+        })]);
+        let _ = collect_go_stream(&provider, &model, &messages, &[], "ses_go_cred_2", &[]).await;
+        assert_eq!(server2.captured_header("Authorization").as_deref(), Some("Bearer active-go-key-2"));
+
+        // 3. Deleting/clearing the active credential falls back to config.
+        let server3 = spawn_fake_server(200, "OK", sse.to_owned());
+        provider.base_url = server3.base_url.clone();
+        crate::providers::apply_active_credentials(&[]);
+        let _ = collect_go_stream(&provider, &model, &messages, &[], "ses_go_cred_3", &[]).await;
+        assert_eq!(server3.captured_header("Authorization").as_deref(), Some("Bearer config-go-key"));
+
+        // 4. No key anywhere keeps the existing error.
+        let no_key = GoProvider::new(None, "http://127.0.0.1:9/openai/v1");
+        let err = match no_key.stream_chat(&model, &messages, &[], "ses_go_cred_none", &[]).await {
+            Ok(_) => panic!("missing key must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("OPENCODE_API_KEY not set"), "{err}");
+
+        // 5. Instance-local override works without the global map.
+        provider.set_integration_credential(Some("instance-go-key".into()));
+        assert_eq!(provider.resolved_api_key().as_deref(), Some("instance-go-key"));
+        provider.set_integration_credential(None);
+        assert_eq!(provider.resolved_api_key().as_deref(), Some("config-go-key"));
+    }
 }
 
 impl GoProvider {
@@ -3658,7 +3774,7 @@ impl GoProvider {
         if workspace.is_empty() {
             return Err(usage_limits_unavailable("missing workspace"));
         }
-        let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) else {
+        let Some(key) = self.resolved_api_key() else {
             return Err(usage_limits_unavailable("OPENCODE_API_KEY not set"));
         };
         let url = console_budgets_url(&self.base_url);

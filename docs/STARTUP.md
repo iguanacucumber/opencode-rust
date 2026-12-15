@@ -1,8 +1,21 @@
 # Startup: blocking catalog refresh before bind
 
-Status: **proposal (docs only)**. No `src/` change in this document; code
-sketches in §5 are the intended diff, with `src/providers/mod.rs`
-`Registry.models` type change called out as the required spec change.
+Status: **IMPLEMENTED — historical design record.** §§1–8 are the
+original pre-implementation proposal (their line refs describe the tree
+at proposal time, not current HEAD); §§9–11 are dated verification
+records that supersede it in order. The bind-first background refresh
+has landed: `catalog::refresh_loop` (`src/catalog.rs:1637`) is spawned
+from `src/main.rs:3059-3061` before the listener binds
+(`src/main.rs:3132`); `Registry.models` is `RwLock<Vec<ModelInfo>>`
+(`src/providers/mod.rs:248`, `models_snapshot` `:811`,
+`replace_models` `:814`); `models_json` is `Arc<RwLock<String>>`
+(`src/main.rs:63`, prebuilt `:3032`, replaced on install in
+`src/catalog.rs:1688-1691`); the disk cache loads at startup
+(`catalog::load_cached_models`, `src/catalog.rs:1778`, called at
+`src/main.rs:2992`). Remaining gap (§10.4, §11): the `try_refresh`
+split is still absent (`catalog::refresh`, `src/catalog.rs:1001`,
+conflates live success with fallback-on-error; the length guard at
+`src/catalog.rs:1665` substitutes).
 
 Scope: `src/main.rs` `main()` (`src/main.rs:731-817`), `src/catalog.rs`
 `refresh`/`fetch_live_models` (`src/catalog.rs:446-469`), the

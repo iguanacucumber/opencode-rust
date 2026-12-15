@@ -255,7 +255,8 @@ async fn location(
     .into_response()
 }
 
-async fn location_reload(State(_s): State<AppState>) -> impl IntoResponse {
+async fn location_reload(State(s): State<AppState>) -> impl IntoResponse {
+    crate::mcp_runtime::shutdown_for_directory(&s.directory);
     crate::pty_ws::close_all_client_mcp(crate::pty_ws::CLIENT_MCP_CLOSE_SERVICE_RESTART);
     crate::pty_ws::close_all_pty_sockets(1012);
     StatusCode::NO_CONTENT
@@ -1076,21 +1077,46 @@ async fn session_prompt(
     Json(json!({"data": wire})).into_response()
 }
 
-fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> anyhow::Result<()> {
+/// Side effects recorded by [`externalize_import_messages`] so the import
+/// handler can roll them back when `import_session_at` rejects the payload.
+#[derive(Debug, Default)]
+struct ImportExternalization {
+    session_id: String,
+    /// Blob hashes whose rows were newly inserted by this call (absent before
+    /// `put_blob`); pre-existing blobs are never deleted by rollback.
+    stored_blobs: Vec<String>,
+    /// `(hash, message_id)` refs newly inserted by this call; pre-existing
+    /// triples are not tracked and therefore left intact.
+    added_refs: Vec<(String, String)>,
+}
+
+impl ImportExternalization {
+    fn rollback(&self, s: &AppState) {
+        if self.stored_blobs.is_empty() && self.added_refs.is_empty() {
+            return;
+        }
+        s.engine.sweep_import_blobs(&self.session_id, &self.stored_blobs, &self.added_refs);
+    }
+}
+
+fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> anyhow::Result<ImportExternalization> {
     use anyhow::Context;
     if !crate::config::experimental_media_blob(dir) {
-        return Ok(());
+        return Ok(ImportExternalization::default());
     }
     let Some(info_id) = body.pointer("/info/id").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
-        return Ok(());
+        return Ok(ImportExternalization::default());
     };
     let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
-        return Ok(());
+        return Ok(ImportExternalization::default());
     };
-    // r32-4: hashes stored + refs inserted by this call, for the
-    // late-failure orphan sweep on the `put_blob` error returns.
-    let mut stored_blobs: Vec<String> = Vec::new();
-    let mut added_refs: Vec<(String, String)> = Vec::new();
+    // r32-4: newly stored blobs + refs inserted by this call, for the
+    // late-failure orphan sweep on the `put_blob` error returns and the
+    // storage-rejection rollback in `session_import`.
+    let mut track = ImportExternalization {
+        session_id: info_id.clone(),
+        ..Default::default()
+    };
     for msg in messages.iter_mut() {
         let mid = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if let Some(files) = msg.get_mut("files").and_then(|v| v.as_array_mut()) {
@@ -1107,22 +1133,25 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> any
                     .unwrap_or("application/octet-stream")
                     .to_string();
                 let hash = crate::storage::sha256_hex(&bytes);
+                // Track whether this call inserted the blob row so rollback
+                // never deletes a pre-existing blob (even an unreferenced one).
+                let stored_here = matches!(s.engine.db.get_blob(&hash), Ok(None));
                 // Upstream import externalize propagates a blob-save
                 // failure (`save` orDie); mirror externalize_attachments.
                 if let Err(e) = s.engine.db.put_blob(&hash, &bytes, &mime) {
                     tracing::error!("failed to store blob {hash} (mime {mime}) for session {info_id} message {mid}: {e}");
-                    s.engine.sweep_import_blobs(&info_id, &stored_blobs, &added_refs);
+                    track.rollback(s);
                     return Err(e).context(format!("store blob {hash} for session {info_id} message {mid}"));
                 }
-                if !stored_blobs.contains(&hash) {
-                    stored_blobs.push(hash.clone());
+                if stored_here && !track.stored_blobs.contains(&hash) {
+                    track.stored_blobs.push(hash.clone());
                 }
                 // r32-4: record the ref via the shared helper — logs
                 // with hash/session/message context and cleans an
                 // unreferenced just-stored blob on failure, never
                 // aborts (two-step put+ref divergence documented there).
-                if s.engine.record_import_blob_ref(&hash, &info_id, &mid) {
-                    added_refs.push((hash.clone(), mid.clone()));
+                if s.engine.record_import_blob_ref(&hash, &info_id, &mid, stored_here) {
+                    track.added_refs.push((hash.clone(), mid.clone()));
                 }
                 if let Some(obj) = file.as_object_mut() {
                     obj.remove("data");
@@ -1181,16 +1210,17 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> any
                             .unwrap_or("application/octet-stream")
                             .to_string();
                         let hash = crate::storage::sha256_hex(&bytes);
+                        let stored_here = matches!(s.engine.db.get_blob(&hash), Ok(None));
                         if let Err(e) = s.engine.db.put_blob(&hash, &bytes, &mime) {
                             tracing::error!("failed to store blob {hash} (mime {mime}) for session {info_id} message {mid}: {e}");
-                            s.engine.sweep_import_blobs(&info_id, &stored_blobs, &added_refs);
+                            track.rollback(s);
                             return Err(e).context(format!("store blob {hash} for session {info_id} message {mid}"));
                         }
-                        if !stored_blobs.contains(&hash) {
-                            stored_blobs.push(hash.clone());
+                        if stored_here && !track.stored_blobs.contains(&hash) {
+                            track.stored_blobs.push(hash.clone());
                         }
-                        if s.engine.record_import_blob_ref(&hash, &info_id, &mid) {
-                            added_refs.push((hash.clone(), mid.clone()));
+                        if s.engine.record_import_blob_ref(&hash, &info_id, &mid, stored_here) {
+                            track.added_refs.push((hash.clone(), mid.clone()));
                         }
                         if let Some(obj) = item.as_object_mut() {
                             obj.insert("uri".to_string(), json!(format!("media:{hash}")));
@@ -1200,7 +1230,7 @@ fn externalize_import_messages(s: &AppState, body: &mut Value, dir: &str) -> any
             }
         }
     }
-    Ok(())
+    Ok(track)
 }
 
 async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -1214,7 +1244,7 @@ async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> i
         }
     };
     let location = location.clone();
-    {
+    let externalized = {
         let dir = location
             .get("directory")
             .and_then(|v| v.as_str())
@@ -1223,71 +1253,83 @@ async fn session_import(State(s): State<AppState>, Json(body): Json<Value>) -> i
         // Blob-store failure defects the import (500 via db_error_body,
         // SQLITE_FULL -> "Storage is full") instead of importing the
         // message with its inline data silently kept.
-        if let Err(e) = externalize_import_messages(&s, &mut body, &dir) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(crate::types::db_error_body(&format!("{e:#}"))),
-            )
-                .into_response();
-        }
-    }
-    match s.engine.db.import_session_at(&body, Some(&location)) {
-        Ok(id) => match s.engine.db.get_session(&id) {
-            Ok(Some(info)) => {
-                let messages = s.engine.db.list_messages(&id).unwrap_or_default();
-                crate::session::lock_unpoisoned(&s.engine.sessions).insert(
-                    id.clone(),
-                    session::SessionState {
-                        info: info.clone(),
-                        messages,
-                    },
-                );
-                Json(json!({"data": info})).into_response()
+        match externalize_import_messages(&s, &mut body, &dir) {
+            Ok(track) => track,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(crate::types::db_error_body(&format!("{e:#}"))),
+                )
+                    .into_response();
             }
-            _ => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(crate::types::err_body("UnknownError", "imported session not readable", vec![])),
-            )
-                .into_response(),
-        },
-        Err(storage::ImportError::Conflict { session_id }) => (
-            StatusCode::CONFLICT,
-            Json(crate::types::err_body(
-                "ConflictError",
-                &format!("Session already exists: {session_id}"),
-                vec![("resource", json!(session_id))],
-            )),
-        )
-            .into_response(),
-        Err(storage::ImportError::MessageConflict { session_id }) => (
-            StatusCode::CONFLICT,
-            Json(crate::types::err_body(
-                "ConflictError",
-                &format!("Session messages already exist: {session_id}"),
-                vec![("resource", json!(session_id))],
-            )),
-        )
-            .into_response(),
-        Err(storage::ImportError::ParentNotFound { parent_id }) => (
-            StatusCode::NOT_FOUND,
-            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &parent_id)),
-        )
-            .into_response(),
-        Err(storage::ImportError::Invalid { message }) => (
-            StatusCode::BAD_REQUEST,
-            Json(crate::types::err_body(
-                "InvalidRequestError",
-                &message,
-                vec![("kind", json!("Payload"))],
-            )),
-        )
-            .into_response(),
-        // Typed code preserved by storage (r43) wins over the text
-        // fallback in `db_error_body_for_code`; `code: None` keeps
-        // the legacy text mapping.
-        Err(storage::ImportError::Storage { message, code }) => (
+        }
+    };
+    let id = match s.engine.db.import_session_at(&body, Some(&location)) {
+        Ok(id) => id,
+        Err(err) => {
+            // Externalization stored blobs/refs before import validation;
+            // roll back only this call's newly created side effects when
+            // storage rejects the payload (invalid/conflict/parent).
+            externalized.rollback(&s);
+            return match err {
+                storage::ImportError::Conflict { session_id } => (
+                    StatusCode::CONFLICT,
+                    Json(crate::types::err_body(
+                        "ConflictError",
+                        &format!("Session already exists: {session_id}"),
+                        vec![("resource", json!(session_id))],
+                    )),
+                )
+                    .into_response(),
+                storage::ImportError::MessageConflict { session_id } => (
+                    StatusCode::CONFLICT,
+                    Json(crate::types::err_body(
+                        "ConflictError",
+                        &format!("Session messages already exist: {session_id}"),
+                        vec![("resource", json!(session_id))],
+                    )),
+                )
+                    .into_response(),
+                storage::ImportError::ParentNotFound { parent_id } => (
+                    StatusCode::NOT_FOUND,
+                    Json(crate::types::not_found("SessionNotFoundError", "sessionID", &parent_id)),
+                )
+                    .into_response(),
+                storage::ImportError::Invalid { message } => (
+                    StatusCode::BAD_REQUEST,
+                    Json(crate::types::err_body(
+                        "InvalidRequestError",
+                        &message,
+                        vec![("kind", json!("Payload"))],
+                    )),
+                )
+                    .into_response(),
+                // Typed code preserved by storage (r43) wins over the text
+                // fallback in `db_error_body_for_code`; `code: None` keeps
+                // the legacy text mapping.
+                storage::ImportError::Storage { message, code } => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(crate::types::db_error_body_for_code(&message, code)),
+                )
+                    .into_response(),
+            };
+        }
+    };
+    match s.engine.db.get_session(&id) {
+        Ok(Some(info)) => {
+            let messages = s.engine.db.list_messages(&id).unwrap_or_default();
+            crate::session::lock_unpoisoned(&s.engine.sessions).insert(
+                id.clone(),
+                session::SessionState {
+                    info: info.clone(),
+                    messages,
+                },
+            );
+            Json(json!({"data": info})).into_response()
+        }
+        _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(crate::types::db_error_body_for_code(&message, code)),
+            Json(crate::types::err_body("UnknownError", "imported session not readable", vec![])),
         )
             .into_response(),
     }
@@ -3026,6 +3068,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let registry = Arc::new(registry);
+    if let Ok(credentials) = db.list_credentials() {
+        registry.apply_active_credentials(&credentials);
+    }
     let bus = EventBus::new();
     let engine = Arc::new(session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
     routes_misc::load_automations(&engine.db);
@@ -3041,7 +3086,7 @@ async fn main() -> anyhow::Result<()> {
         pty_hub: Arc::new(pty_ws::PtyHub::default()),
         pty_tickets: Arc::new(pty_ws::TicketStore::default()),
         pty_persistent: Arc::new(pty_ws::PersistentPtyHub::default()),
-        space_store: Arc::new(space::SpaceStore::new()),
+        space_store: Arc::new(space::SpaceStore::with_db_path(&db_path)),
         password: ["OPENCODE_RUST_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"]
             .iter()
             .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty())),
@@ -3060,6 +3105,10 @@ async fn main() -> anyhow::Result<()> {
             catalog::refresh_loop(&reg, &cache, dir.clone(), dir).await;
         });
     }
+
+    // Background automation scheduler: fires due timer automations without
+    // waiting for an API request. Aborted when the server task exits.
+    let automation_scheduler = routes_misc::spawn_automation_scheduler(state.clone());
 
     // Iroh machine-link serve loop: same machines gate as the WS
     // link route (`routes_misc::machines_enabled` on the server
@@ -3133,7 +3182,7 @@ async fn main() -> anyhow::Result<()> {
     crate::tunnel_ws::add_reserved_local_port(port);
     tracing::info!("opencode-rust listening on http://{host}:{port} db={}", db_path.display());
     service_status.ready();
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+    let serve_result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             shutdown_signal().await;
             // Upstream routes-scope release on stop: every live
@@ -3153,7 +3202,10 @@ async fn main() -> anyhow::Result<()> {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         })
-        .await?;
+        .await;
+    automation_scheduler.abort();
+    crate::mcp_runtime::shutdown_all();
+    serve_result?;
     Ok(())
 }
 

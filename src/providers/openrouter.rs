@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// Request fields owned by [`build_body`]; settings must never override them.
 const MANAGED_BODY_KEYS: &[&str] = &["model", "messages", "stream", "stream_options", "tools"];
@@ -62,6 +62,13 @@ pub struct OpenRouterProvider {
     pub api_key: Option<String>,
     pub base_url: String,
     pub retry: crate::providers::RetryPolicy,
+    /// Instance-local override set by [`OpenRouterProvider::set_integration_credential`].
+    integration_credential: Arc<RwLock<Option<String>>>,
+    /// Whether this provider consults the process-wide active credential map
+    /// populated by `Registry::apply_active_credentials`. On for production
+    /// construction (`from_env`), off for direct test `new` constructors so
+    /// tests with explicit keys stay isolated unless they opt in.
+    registry_credentials: bool,
 }
 
 impl OpenRouterProvider {
@@ -74,6 +81,8 @@ impl OpenRouterProvider {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "https://openrouter.ai/api/v1".into()),
             retry: crate::providers::RetryPolicy::from_env(),
+            integration_credential: Arc::new(RwLock::new(None)),
+            registry_credentials: true,
         }
     }
     // Test-only constructor: used by unit tests here and in `routes_misc`;
@@ -85,7 +94,48 @@ impl OpenRouterProvider {
             api_key,
             base_url: base_url.into(),
             retry: crate::providers::RetryPolicy::from_env(),
+            integration_credential: Arc::new(RwLock::new(None)),
+            registry_credentials: false,
         }
+    }
+
+    /// Opt this provider into process-wide DB-derived active credentials
+    /// (integration `openrouter`).
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn with_registry_credentials(mut self) -> Self {
+        self.registry_credentials = true;
+        self
+    }
+
+    /// Set or clear an instance-local credential override (active stored key
+    /// for integration `openrouter`). `None` clears the override so the
+    /// provider falls back to registry credentials / configured key.
+    #[allow(dead_code)]
+    pub fn set_integration_credential(&self, key: Option<String>) {
+        let mut guard = self.integration_credential.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = key.filter(|key| !key.is_empty());
+    }
+
+    /// Request-time API key: instance override, then active `openrouter`
+    /// credential applied through the registry, then configured/env key.
+    #[must_use]
+    pub fn resolved_api_key(&self) -> Option<String> {
+        if let Some(key) = self
+            .integration_credential
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .filter(|key| !key.is_empty())
+        {
+            return Some(key);
+        }
+        if self.registry_credentials {
+            if let Some(key) = crate::providers::integration_credential_key("openrouter") {
+                return Some(key);
+            }
+        }
+        self.api_key.as_deref().filter(|key| !key.is_empty()).map(ToOwned::to_owned)
     }
 
     /// Replace the provider's retry budget (builder form; used by tests to
@@ -598,12 +648,7 @@ impl Provider for OpenRouterProvider {
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
-            let key_ref = self
-                .api_key
-                .as_deref()
-                .filter(|key| !key.is_empty())
-                .context("OPENROUTER_API_KEY not set")?;
-            let key = key_ref.to_owned();
+            let key = self.resolved_api_key().context("OPENROUTER_API_KEY not set")?;
             let use_responses = responses_supported(model);
             let base = self.base_url.trim_end_matches('/');
             let (mut body, url) = if use_responses {
@@ -1433,6 +1478,93 @@ mod tests {
         assert_eq!(server.captured_header("tracestate").as_deref(), Some("vendor=value"));
         let captured = server.captured();
         assert!(!captured.contains("injected-value"), "invalid trace header leaked: {captured}");
+    }
+
+    #[tokio::test]
+    async fn active_integration_credential_overrides_config_and_updates_immediately() {
+        use futures_util::StreamExt as _;
+        let _guard = crate::providers::lock_credential_tests();
+        let model = test_model(Value::Null);
+        let messages = [ChatMessage::text("user", "hello")];
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_owned();
+
+        // Production-shaped constructor honors active credentials; configured
+        // fallback key is what used to be captured at startup.
+        let mut provider = OpenRouterProvider::from_env().with_registry_credentials();
+        provider.api_key = Some("config-key".into());
+        provider.retry = crate::providers::RetryPolicy {
+            max_retries: 0,
+            base_delay_ms: 0,
+        };
+
+        // 1. Active key credential overrides the configured key.
+        let server1 = spawn_fake_server("text/event-stream", sse.clone());
+        provider.base_url = server1.base_url.clone();
+        crate::providers::apply_active_credentials(&[json!({
+            "id": "cred_or_1",
+            "integrationID": "openrouter",
+            "label": "one",
+            "active": true,
+            "value": {"type": "key", "key": "active-or-key-1"}
+        })]);
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "ses_or_cred_1", &[])
+            .await
+            .expect("credential request 1");
+        let _ = stream.collect::<Vec<_>>().await;
+        assert_eq!(server1.captured_header("Authorization").as_deref(), Some("Bearer active-or-key-1"));
+
+        // 2. Switching the active credential changes the very next request.
+        let server2 = spawn_fake_server("text/event-stream", sse.clone());
+        provider.base_url = server2.base_url.clone();
+        crate::providers::apply_active_credentials(&[
+            json!({
+                "id": "cred_or_1",
+                "integrationID": "openrouter",
+                "label": "one",
+                "active": false,
+                "value": {"type": "key", "key": "active-or-key-1"}
+            }),
+            json!({
+                "id": "cred_or_2",
+                "integrationID": "openrouter",
+                "label": "two",
+                "active": true,
+                "value": {"type": "key", "key": "active-or-key-2"}
+            }),
+        ]);
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "ses_or_cred_2", &[])
+            .await
+            .expect("credential request 2");
+        let _ = stream.collect::<Vec<_>>().await;
+        assert_eq!(server2.captured_header("Authorization").as_deref(), Some("Bearer active-or-key-2"));
+
+        // 3. No active credential (e.g. deleted) falls back to configured key.
+        let server3 = spawn_fake_server("text/event-stream", sse.clone());
+        provider.base_url = server3.base_url.clone();
+        crate::providers::apply_active_credentials(&[]);
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "ses_or_cred_3", &[])
+            .await
+            .expect("fallback request");
+        let _ = stream.collect::<Vec<_>>().await;
+        assert_eq!(server3.captured_header("Authorization").as_deref(), Some("Bearer config-key"));
+
+        // 4. No credential and no configured/env key keeps the existing error.
+        crate::providers::apply_active_credentials(&[]);
+        let no_key = OpenRouterProvider::new(None, "http://127.0.0.1:9");
+        let err = match no_key.stream_chat(&model, &messages, &[], "ses_or_cred_none", &[]).await {
+            Ok(_) => panic!("missing key must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("OPENROUTER_API_KEY not set"), "{err}");
+
+        // 5. Instance-local override works without the global map.
+        provider.set_integration_credential(Some("instance-key".into()));
+        assert_eq!(provider.resolved_api_key().as_deref(), Some("instance-key"));
+        provider.set_integration_credential(None);
+        assert_eq!(provider.resolved_api_key().as_deref(), Some("config-key"));
     }
 }
 
@@ -3121,17 +3253,13 @@ impl OpenRouterProvider {
     /// Submit a video generation job to `POST {base_url}/videos`.
     /// Returns the decoded provider response (`id`, `polling_url`, `status`).
     pub async fn video_start(&self, model: &str, prompt: &str) -> anyhow::Result<Value> {
-        let key = self
-            .api_key
-            .as_deref()
-            .filter(|key| !key.is_empty())
-            .context("OPENROUTER_API_KEY not set")?;
+        let key = self.resolved_api_key().context("OPENROUTER_API_KEY not set")?;
         let url = format!("{}/videos", self.base_url.trim_end_matches('/'));
         let body = serde_json::json!({"model": model, "prompt": prompt});
         let resp = self
             .client
             .post(url.as_str())
-            .bearer_auth(key)
+            .bearer_auth(key.as_str())
             .header("content-type", "application/json")
             .json(&body)
             .send()
@@ -3142,12 +3270,8 @@ impl OpenRouterProvider {
 
     /// Poll an absolute `polling_url` returned by [`Self::video_start`].
     pub async fn video_status(&self, polling_url: &str) -> anyhow::Result<Value> {
-        let key = self
-            .api_key
-            .as_deref()
-            .filter(|key| !key.is_empty())
-            .context("OPENROUTER_API_KEY not set")?;
-        let resp = crate::providers::with_retry(&self.retry, || self.client.get(polling_url).bearer_auth(key).send())
+        let key = self.resolved_api_key().context("OPENROUTER_API_KEY not set")?;
+        let resp = crate::providers::with_retry(&self.retry, || self.client.get(polling_url).bearer_auth(key.as_str()).send())
             .await
             .with_context(|| format!("send openrouter video status to {polling_url}"))?;
         video_response_json(resp, "status").await

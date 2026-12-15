@@ -14,7 +14,20 @@
 //! default/`setup` export, `Plugin.define` / `Rpc.define` identity
 //! stubs for `@opencode/plugin` and `@opencode/schema/rpc`, relative
 //! imports contained in the plugin target tree, hostile fakes for all
-//! other `ctx` domains, `ctx.rpc.register`, `ctx.rpc.client` stub.
+//! other `ctx` domains, `ctx.rpc.register`, and a real in-process
+//! `ctx.rpc.client` (calls the top-of-stack registration for the
+//! definition id on the location's JS thread; system/declared failures
+//! reject with `Error` carrying `.type`/`.message`/`.data`).
+//!
+//! `registration.events.emit(name, data)` validates the declared event
+//! and schema, publishes to same-location `ctx.rpc.client(...).events`
+//! subscribers (basic `subscribe`/`on` over an in-JS queue; no
+//! cross-location subscriptions yet), and queues a [`PluginEvent`] in the
+//! location's host-side pending queue (bounded: oldest dropped on
+//! overflow). The route layer drains the queue with [`drain_events`]
+//! after every plugin dispatch and publishes each event onto the host
+//! `EventBus` as `rpc.{id}.{name}`; no poll thread or `main.rs` wiring is
+//! needed.
 //! Effect-flavour plugins (an `effect` import or an `{id, effect}`
 //! module) are refused at load and skipped; no Effect emulation.
 //!
@@ -29,7 +42,7 @@ use rquickjs::{
 };
 use serde_json::{Value as JsonValue, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, mpsc},
 };
@@ -69,6 +82,25 @@ pub(crate) enum PluginDispatch {
     Outcome(PluginOutcome),
 }
 
+/// One RPC event queued by `registration.events.emit(name, data)` on a
+/// location's JS thread, drained by [`drain_events`].
+///
+/// `event_type` is the upstream bus type `rpc.{rpc_id}.{name}`
+/// (`core/src/rpc.ts` `eventType`). `data` is the schema-encoded payload
+/// serialised across the JS/Rust boundary as JSON. `location` is the
+/// location directory seen by the plugin (`ctx.location.directory`),
+/// included as the V2 event's top-level `location: {directory}`. The
+/// route layer drains after each dispatch and publishes onto the host
+/// bus; there is no poll thread.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PluginEvent {
+    pub(crate) event_type: String,
+    pub(crate) rpc_id: String,
+    pub(crate) name: String,
+    pub(crate) location: String,
+    pub(crate) data: JsonValue,
+}
+
 /// One local plugin file to load on a location's JS thread.
 #[derive(Clone, Debug)]
 pub(crate) struct PluginTarget {
@@ -78,6 +110,34 @@ pub(crate) struct PluginTarget {
     pub(crate) root: PathBuf,
     /// `options` from a `{package, options}` config entry (`Null` otherwise).
     pub(crate) options: JsonValue,
+    /// True when config/auto-discovery resolved a directory target, so
+    /// `root` is the plugin directory and its `package.json` exports apply.
+    pub(crate) is_directory: bool,
+}
+
+/// Safe inventory snapshot of one active local Promise plugin. Exposed for
+/// `GET /api/plugin` without spawning a JS thread or re-reading config.
+#[derive(Clone, Debug)]
+pub(crate) struct LoadedPlugin {
+    pub(crate) id: String,
+    /// Absolute local target path: plugin directory for directory targets,
+    /// entrypoint file for standalone file targets (upstream `Source.local.path`).
+    pub(crate) source_path: PathBuf,
+    pub(crate) options: JsonValue,
+    /// Resolved prebuilt CommonJS `./gui-experimental` bundle, when present.
+    pub(crate) gui_path: Option<PathBuf>,
+}
+
+/// Result of reading an active plugin's GUI bundle (upstream `Plugin.gui`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum GuiBundleLookup {
+    Found {
+        code: String,
+        revision: String,
+        options: JsonValue,
+    },
+    NotFound,
+    ReadFailed(String),
 }
 
 enum Request {
@@ -98,6 +158,13 @@ struct LocationHandle {
     /// `__opencode_rpc_meta` host callback: rpcID -> top-of-stack
     /// method names. Read by `dispatch` without entering JS.
     meta: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    /// Pending `registration.events.emit` payloads in emission order
+    /// (bounded, oldest dropped on overflow), drained by [`drain_events`].
+    events: Arc<Mutex<VecDeque<PluginEvent>>>,
+    /// Active local Promise plugins loaded on this location, in discovery
+    /// order. Written by the JS thread during initial load and read by the
+    /// plugin inventory/GUI routes.
+    plugins: Arc<Mutex<Vec<LoadedPlugin>>>,
 }
 
 fn locations() -> &'static Mutex<HashMap<String, Arc<LocationHandle>>> {
@@ -138,29 +205,40 @@ fn ensure_loaded(location: &str) -> Arc<LocationHandle> {
 }
 
 /// Test seam: load an explicit target list for `location` (bypassing
-/// config discovery). Same joining semantics as [`ensure_loaded`].
+/// config discovery). Same joining semantics as [`ensure_loaded`] and the
+/// same canonicalised registry key as [`dispatch`].
 fn ensure_loaded_with_targets(location: &str, targets: Vec<PluginTarget>) -> Arc<LocationHandle> {
+    let key = location_key(location);
     let mut map = locations().lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(handle) = map.get(location) {
+    if let Some(handle) = map.get(&key) {
         return Arc::clone(handle);
     }
     let handle = spawn_location(location, targets);
-    map.insert(location.to_string(), Arc::clone(&handle));
+    map.insert(key, Arc::clone(&handle));
     handle
 }
 
 fn spawn_location(location: &str, targets: Vec<PluginTarget>) -> Arc<LocationHandle> {
     let meta = Arc::new(Mutex::new(HashMap::new()));
+    let events = Arc::new(Mutex::new(VecDeque::new()));
+    let plugins = Arc::new(Mutex::new(Vec::new()));
     if targets.is_empty() {
-        return Arc::new(LocationHandle { tx: None, meta });
+        return Arc::new(LocationHandle {
+            tx: None,
+            meta,
+            events,
+            plugins,
+        });
     }
     let (tx, rx) = mpsc::channel::<Request>();
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
     let thread_meta = Arc::clone(&meta);
+    let thread_events = Arc::clone(&events);
+    let thread_plugins = Arc::clone(&plugins);
     let thread_location = location.to_string();
     let spawned = std::thread::Builder::new()
         .name("plugin-rpc".to_string())
-        .spawn(move || thread_main(rx, targets, thread_meta, thread_location, ready_tx));
+        .spawn(move || thread_main(rx, targets, thread_meta, thread_events, thread_plugins, thread_location, ready_tx));
     match spawned {
         Ok(_) => {
             // Load-to-settlement before any lookup proceeds (§6.2).
@@ -168,13 +246,85 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>) -> Arc<LocationHan
             Arc::new(LocationHandle {
                 tx: Some(Mutex::new(tx)),
                 meta,
+                events,
+                plugins,
             })
         }
         Err(error) => {
             tracing::error!(target: "plugin_rpc", location, error = %error, "failed to spawn plugin rpc thread");
-            Arc::new(LocationHandle { tx: None, meta })
+            Arc::new(LocationHandle {
+                tx: None,
+                meta,
+                events,
+                plugins,
+            })
         }
     }
+}
+
+/// Drain queued `registration.events.emit` events for `location` in
+/// emission order, clearing the per-location queue. Does not spawn or
+/// load a location: an unknown/unloaded location yields an empty vector.
+/// Called by `routes_misc::rpc_plugin_dispatch` after every plugin
+/// dispatch (including setup-time events and non-success outcomes) to
+/// publish onto the host bus (`PluginEvent::event_type` is
+/// `rpc.{id}.{name}`); there is no poll thread.
+pub(crate) fn drain_events(location: &str) -> Vec<PluginEvent> {
+    let handle = {
+        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
+        let key = location_key(location);
+        map.get(&key).or_else(|| map.get(location)).cloned()
+    };
+    let Some(handle) = handle else {
+        return Vec::new();
+    };
+    let mut queued = handle.events.lock().unwrap_or_else(|err| err.into_inner());
+    std::mem::take(&mut *queued).into_iter().collect()
+}
+
+/// Active local Promise plugins loaded for `location`, without spawning a JS
+/// thread or triggering discovery. Never-loaded locations yield an empty
+/// list; the route layer adds the built-in browser plugin.
+pub(crate) fn loaded_plugins(location: &str) -> Vec<LoadedPlugin> {
+    let handle = {
+        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
+        let key = location_key(location);
+        map.get(&key).or_else(|| map.get(location)).cloned()
+    };
+    let Some(handle) = handle else {
+        return Vec::new();
+    };
+    let mut plugins = handle.plugins.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    plugins.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.source_path.cmp(&b.source_path)));
+    plugins
+}
+
+/// Resolve and read an active plugin's prebuilt CommonJS `./gui-experimental`
+/// bundle for `location`. Only loaded plugins are considered; an unknown id
+/// or a plugin without a resolvable bundle is [`GuiBundleLookup::NotFound`].
+pub(crate) fn gui_bundle(location: &str, plugin_id: &str) -> GuiBundleLookup {
+    let Some(plugin) = loaded_plugins(location).into_iter().find(|plugin| plugin.id == plugin_id) else {
+        return GuiBundleLookup::NotFound;
+    };
+    let Some(path) = plugin.gui_path.clone() else {
+        return GuiBundleLookup::NotFound;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(code) => {
+            let options = match &plugin.options {
+                JsonValue::Object(_) => plugin.options.clone(),
+                _ => json!({}),
+            };
+            let revision = gui_revision(&plugin, &options, &code);
+            GuiBundleLookup::Found { code, revision, options }
+        }
+        Err(error) => GuiBundleLookup::ReadFailed(error.to_string()),
+    }
+}
+
+fn gui_revision(plugin: &LoadedPlugin, options: &JsonValue, code: &str) -> String {
+    let material = json!([plugin.id, plugin.source_path.display().to_string(), options, code,]);
+    crate::storage::sha256_hex(serde_json::to_string(&material).unwrap_or_default().as_bytes())
 }
 
 /// Full dispatch for one non-browser RPC call: lookup (id, then method)
@@ -230,6 +380,8 @@ fn thread_main(
     rx: mpsc::Receiver<Request>,
     targets: Vec<PluginTarget>,
     meta: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    events: Arc<Mutex<VecDeque<PluginEvent>>>,
+    plugins: Arc<Mutex<Vec<LoadedPlugin>>>,
     location: String,
     ready: mpsc::Sender<()>,
 ) {
@@ -252,7 +404,7 @@ fn thread_main(
         }
     };
     context.with(|ctx| {
-        install_host_fns(&ctx, &meta);
+        install_host_fns(&ctx, &meta, &events, &location);
         if let Err(error) = ctx.eval::<(), _>(PRELUDE) {
             tracing::error!(target: "plugin_rpc", location, error = %err_message(&ctx, &error), "plugin rpc prelude failed");
             let _ = ready.send(());
@@ -260,7 +412,7 @@ fn thread_main(
         }
         let mut seen_plugin_ids: HashSet<String> = HashSet::new();
         for (index, target) in targets.iter().enumerate() {
-            load_plugin(&ctx, target, index, &location, &mut seen_plugin_ids);
+            load_plugin(&ctx, target, index, &location, &mut seen_plugin_ids, &plugins);
         }
         let _ = ready.send(());
         while let Ok(request) = rx.recv() {
@@ -272,6 +424,28 @@ fn thread_main(
     });
 }
 
+/// Bound per-location pending RPC events so a plugin emitting without
+/// host drains cannot grow memory without limit. Oldest events are
+/// dropped first (newest events are kept), with a warning logged.
+const MAX_PENDING_EVENTS: usize = 1024;
+
+fn enqueue_event(events: &Arc<Mutex<VecDeque<PluginEvent>>>, event: PluginEvent) {
+    let mut queued = events.lock().unwrap_or_else(|err| err.into_inner());
+    if queued.len() >= MAX_PENDING_EVENTS {
+        let overflow = queued.len() + 1 - MAX_PENDING_EVENTS;
+        queued.drain(..overflow);
+        tracing::warn!(
+            target: "plugin_rpc",
+            location = %event.location,
+            event = %event.event_type,
+            capacity = MAX_PENDING_EVENTS,
+            dropped = overflow,
+            "plugin rpc: pending event queue full, dropped oldest events"
+        );
+    }
+    queued.push_back(event);
+}
+
 fn rpc_host_log(level: String, message: String) {
     match level.as_str() {
         "error" => tracing::error!(target: "plugin_rpc", "{message}"),
@@ -280,7 +454,12 @@ fn rpc_host_log(level: String, message: String) {
     }
 }
 
-fn install_host_fns(ctx: &Ctx<'_>, meta: &Arc<Mutex<HashMap<String, HashSet<String>>>>) {
+fn install_host_fns(
+    ctx: &Ctx<'_>,
+    meta: &Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    events: &Arc<Mutex<VecDeque<PluginEvent>>>,
+    location: &str,
+) {
     if let Ok(log_fn) = Function::new(ctx.clone(), rpc_host_log) {
         let _ = ctx.globals().set("__opencode_log", log_fn);
     }
@@ -295,6 +474,35 @@ fn install_host_fns(ctx: &Ctx<'_>, meta: &Arc<Mutex<HashMap<String, HashSet<Stri
     });
     if let Ok(meta_fn) = meta_fn {
         let _ = ctx.globals().set("__opencode_rpc_meta", meta_fn);
+    }
+    let events_for_cb = Arc::clone(events);
+    let location_for_cb = location.to_string();
+    let event_fn = Function::new(ctx.clone(), move |rpc_id: String, name: String, data_json: String| -> bool {
+        match serde_json::from_str::<JsonValue>(&data_json) {
+            Ok(data) => {
+                let event = PluginEvent {
+                    event_type: format!("rpc.{rpc_id}.{name}"),
+                    rpc_id,
+                    name,
+                    location: location_for_cb.clone(),
+                    data,
+                };
+                enqueue_event(&events_for_cb, event);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "plugin_rpc",
+                    location = %location_for_cb,
+                    error = %error,
+                    "plugin rpc: event payload encode failed"
+                );
+                false
+            }
+        }
+    });
+    if let Ok(event_fn) = event_fn {
+        let _ = ctx.globals().set("__opencode_rpc_event", event_fn);
     }
 }
 
@@ -368,7 +576,14 @@ fn source_refuses_effect(source: &str) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn load_plugin(ctx: &Ctx<'_>, target: &PluginTarget, index: usize, location: &str, seen_plugin_ids: &mut HashSet<String>) {
+fn load_plugin(
+    ctx: &Ctx<'_>,
+    target: &PluginTarget,
+    index: usize,
+    location: &str,
+    seen_plugin_ids: &mut HashSet<String>,
+    plugins: &Arc<Mutex<Vec<LoadedPlugin>>>,
+) {
     let entrypoint = target.entrypoint.display().to_string();
     set_current_plugin(ctx, index as i64);
     let source = match std::fs::read_to_string(&target.entrypoint) {
@@ -501,6 +716,8 @@ fn load_plugin(ctx: &Ctx<'_>, target: &PluginTarget, index: usize, location: &st
     match setup_fn.call((plugin_ctx,)) {
         Ok(result) => match settle_value(ctx, result) {
             Ok(_) => {
+                let loaded = loaded_plugin_info(target, &plugin_id);
+                plugins.lock().unwrap_or_else(|err| err.into_inner()).push(loaded);
                 seen_plugin_ids.insert(plugin_id);
             }
             Err(message) => {
@@ -514,6 +731,81 @@ fn load_plugin(ctx: &Ctx<'_>, target: &PluginTarget, index: usize, location: &st
         }
     }
     set_current_plugin(ctx, -1);
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    }
+}
+
+fn loaded_plugin_info(target: &PluginTarget, plugin_id: &str) -> LoadedPlugin {
+    let root = normalize_lexical(&absolutize_path(&target.root));
+    let source_path = if target.is_directory {
+        root.clone()
+    } else {
+        normalize_lexical(&absolutize_path(&target.entrypoint))
+    };
+    let gui_path = if target.is_directory { resolve_gui_bundle(&root) } else { None };
+    LoadedPlugin {
+        id: plugin_id.to_string(),
+        source_path,
+        options: target.options.clone(),
+        gui_path,
+    }
+}
+
+/// Resolve the prebuilt CommonJS GUI entrypoint for a local directory target,
+/// mirroring upstream `Host.resolve` (`plugin/src/host.ts:25-65`): a named
+/// package.json with `exports` resolves `./gui-experimental` through those
+/// exports (and never falls back to root files); otherwise conventional
+/// `gui-experimental.cjs` / `gui-experimental.js` root files are used. Only
+/// `.js`/`.cjs` files inside the target tree qualify.
+fn resolve_gui_bundle(root: &Path) -> Option<PathBuf> {
+    let manifest = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<JsonValue>(&text).ok());
+    let named_with_exports = manifest.as_ref().is_some_and(|manifest| {
+        manifest
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|name| !name.is_empty())
+            && manifest.get("exports").is_some()
+    });
+    if named_with_exports {
+        let exports = manifest.as_ref()?.get("exports")?;
+        let candidate = resolve_export_target(exports.get("./gui-experimental")?)?;
+        let joined = normalize_lexical(&root.join(candidate));
+        return (joined.starts_with(root) && is_commonjs_gui_file(&joined)).then_some(joined);
+    }
+    for name in ["gui-experimental.cjs", "gui-experimental.js"] {
+        let candidate = root.join(name);
+        if is_commonjs_gui_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_export_target(value: &JsonValue) -> Option<&str> {
+    match value {
+        JsonValue::String(target) => Some(target.as_str()),
+        JsonValue::Object(conditions) => ["import", "node", "default", "require", "browser"]
+            .iter()
+            .find_map(|key| conditions.get(*key).and_then(resolve_export_target)),
+        JsonValue::Array(options) => options.iter().find_map(resolve_export_target),
+        _ => None,
+    }
+}
+
+fn is_commonjs_gui_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|ext| ext == "js" || ext == "cjs")
 }
 
 fn execute_call(ctx: &Ctx<'_>, id: &str, method: &str, input: &JsonValue) -> PluginOutcome {
@@ -812,7 +1104,10 @@ if (typeof globalThis.__opencode_log === "function") {
 }
 
 const __rpcRegistry = new Map();
+const __rpcEventSubscribers = new Map();
+const __MAX_LOCAL_EVENT_QUEUE = 1024;
 let __currentPlugin = -1;
+let __locationDirectory = ".";
 
 class __ReturnedRpcError extends Error {
   constructor(type, message, data) {
@@ -831,6 +1126,9 @@ class __IssuesError extends Error {
 }
 function __isReturned(value) {
   return !!value && (value instanceof __ReturnedRpcError || value.__isReturnedRpcError === true);
+}
+function __hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
 }
 function __errMsg(error) {
   if (error && typeof error === "object" && "message" in error) return String(error.message);
@@ -868,10 +1166,11 @@ function __normalizeRegister(arg0, arg1) {
         throw new Error("rpc method invalid: " + name);
       }
     }
-    return { id: arg0, defMethods, handlers };
+    return { id: arg0, defMethods, handlers, events: {} };
   }
   if (!arg0 || typeof arg0 !== "object") throw new Error("rpc register: definition required");
   const defs = arg0.methods || {};
+  const eventDefs = arg0.events && typeof arg0.events === "object" ? arg0.events : {};
   const handlerSrc = arg1 && typeof arg1 === "object" ? arg1 : null;
   const defMethods = {};
   const handlers = {};
@@ -888,7 +1187,7 @@ function __normalizeRegister(arg0, arg1) {
     defMethods[name] = def;
     if (typeof handler === "function") handlers[name] = handler;
   }
-  return { id: arg0.id, defMethods, handlers };
+  return { id: arg0.id, defMethods, handlers, events: eventDefs };
 }
 async function __rpcRegister(arg0, arg1) {
   const normalized = __normalizeRegister(arg0, arg1);
@@ -905,6 +1204,7 @@ async function __rpcRegister(arg0, arg1) {
     id,
     defMethods: normalized.defMethods,
     handlers: normalized.handlers,
+    events: normalized.events || {},
     handlersInDef: Object.keys(normalized.defMethods).filter((name) => typeof normalized.handlers[name] === "function"),
     plugin: __currentPlugin,
   };
@@ -926,10 +1226,37 @@ async function __rpcRegister(arg0, arg1) {
       __publishMeta(id);
     },
     events: {
-      emit: async () => {
-        if (globalThis.console && globalThis.console.warn) {
-          globalThis.console.warn("rpc events.emit unsupported in rpc slice");
+      emit: async (name, data) => {
+        const declared = entry.events || {};
+        if (typeof name !== "string" || !__hasOwn(declared, name)) {
+          throw new Error("Unknown RPC event: " + id + "." + String(name));
         }
+        const eventDef = declared[name];
+        const schema = eventDef && typeof eventDef === "object" && __hasOwn(eventDef, "schema") ? eventDef.schema : eventDef;
+        let encoded;
+        try {
+          encoded = await __applySchema(schema, data);
+        } catch (error) {
+          if (error instanceof Error) throw error;
+          throw new Error(__errMsg(error));
+        }
+        let text;
+        try {
+          text = JSON.stringify(encoded);
+        } catch (error) {
+          throw new Error("Invalid RPC event data: " + __errMsg(error));
+        }
+        if (text === undefined) text = "null";
+        if (typeof globalThis.__opencode_rpc_event === "function") {
+          const queued = globalThis.__opencode_rpc_event(String(id), name, text);
+          if (queued === false) throw new Error("failed to queue RPC event: " + id + "." + name);
+        }
+        const localEvent = {
+          type: "rpc." + id + "." + name,
+          data: encoded,
+          location: { directory: __locationDirectory },
+        };
+        __publishLocalEvent(localEvent);
       },
     },
   };
@@ -939,6 +1266,134 @@ function __hostile(domain) {
   return new Proxy({}, {
     get: (_target, prop) => (prop === Symbol.toPrimitive ? undefined : reject),
   });
+}
+function __publishLocalEvent(event) {
+  const subscribers = __rpcEventSubscribers.get(event.type);
+  if (!subscribers) return;
+  for (const subscriber of Array.from(subscribers)) {
+    try {
+      subscriber(event);
+    } catch (error) {
+      if (globalThis.console && globalThis.console.error) globalThis.console.error(error);
+    }
+  }
+}
+function __subscribeLocalEvent(type, listener) {
+  let subscribers = __rpcEventSubscribers.get(type);
+  if (!subscribers) {
+    subscribers = new Set();
+    __rpcEventSubscribers.set(type, subscribers);
+  }
+  subscribers.add(listener);
+  return () => {
+    const current = __rpcEventSubscribers.get(type);
+    if (!current) return;
+    current.delete(listener);
+    if (!current.size) __rpcEventSubscribers.delete(type);
+  };
+}
+// Internal count used by plugin_rpc unit tests; not part of the plugin ctx.
+globalThis.__opencode_rpc_event_subscriber_count = (type) => {
+  const subscribers = __rpcEventSubscribers.get(type);
+  return subscribers ? subscribers.size : 0;
+};
+function __makeEventStream(type) {
+  const queue = [];
+  const waiters = [];
+  let done = false;
+  const remove = __subscribeLocalEvent(type, (event) => {
+    if (done) return;
+    if (waiters.length) {
+      const resolve = waiters.shift();
+      resolve({ value: event, done: false });
+      return;
+    }
+    if (queue.length >= __MAX_LOCAL_EVENT_QUEUE) {
+      const dropped = queue.length + 1 - __MAX_LOCAL_EVENT_QUEUE;
+      queue.splice(0, dropped);
+      if (globalThis.console && globalThis.console.warn) {
+        globalThis.console.warn(
+          "RPC event subscriber queue full for " + type + "; dropped " + dropped + " oldest event(s)",
+        );
+      }
+    }
+    queue.push(event);
+  });
+  const finish = () => {
+    if (done) return;
+    done = true;
+    remove();
+    queue.length = 0;
+    while (waiters.length) {
+      const resolve = waiters.shift();
+      resolve({ value: undefined, done: true });
+    }
+  };
+  const iterator = {
+    next() {
+      if (done) return Promise.resolve({ value: undefined, done: true });
+      if (queue.length) return Promise.resolve({ value: queue.shift(), done: false });
+      return new Promise((resolve) => { waiters.push(resolve); });
+    },
+    return() {
+      finish();
+      return Promise.resolve({ value: undefined, done: true });
+    },
+    [Symbol.asyncIterator]() { return this; },
+  };
+  return {
+    [Symbol.asyncIterator]() { return iterator; },
+  };
+}
+function __makeClientEvents(definitionId, declaredEvents) {
+  const check = (name) => {
+    if (typeof name !== "string" || !__hasOwn(declaredEvents, name)) {
+      throw new Error("Unknown RPC event: " + definitionId + "." + String(name));
+    }
+  };
+  const subscribe = (name) => {
+    check(name);
+    return __makeEventStream("rpc." + definitionId + "." + name);
+  };
+  const on = (name, handler) => {
+    check(name);
+    if (typeof handler !== "function") throw new Error("RPC event handler must be a function");
+    const iterator = __makeEventStream("rpc." + definitionId + "." + name)[Symbol.asyncIterator]();
+    let stopped = false;
+    (async () => {
+      try {
+        while (!stopped) {
+          const item = await iterator.next();
+          if (item.done || stopped) break;
+          await handler(item.value);
+        }
+      } catch (error) {
+        if (globalThis.console && globalThis.console.error) globalThis.console.error(error);
+      } finally {
+        stopped = true;
+        try {
+          await iterator.return();
+        } catch (_) {}
+      }
+    })();
+    return () => {
+      stopped = true;
+      iterator.return();
+    };
+  };
+  return { subscribe, on };
+}
+function __makeRpcClient(definition) {
+  const def = definition && typeof definition === "object" ? definition : {};
+  const id = def.id;
+  const methods = def.methods && typeof def.methods === "object" ? def.methods : {};
+  const events = def.events && typeof def.events === "object" ? def.events : {};
+  const client = {};
+  for (const name of Object.keys(methods)) {
+    client[name] = (input) => __rpcClientCall(id, name, input);
+  }
+  client.events = __makeClientEvents(id, events);
+  return client;
 }
 globalThis.__opencode_set_current_plugin = (index) => { __currentPlugin = Number(index); };
 globalThis.__opencode_rollback_plugin = (index) => {
@@ -952,16 +1407,12 @@ globalThis.__opencode_rollback_plugin = (index) => {
   }
 };
 globalThis.__opencode_make_ctx = (options, locationDirectory, version) => {
-  const rpcFn = function () {
-    return Promise.reject(new Error("rpc.client unsupported in rpc slice"));
+  __locationDirectory = locationDirectory || ".";
+  const rpcFn = function (definition) {
+    return __makeRpcClient(definition);
   };
   rpcFn.register = __rpcRegister;
-  rpcFn.client = () => new Proxy({}, {
-    get: (_target, prop) => {
-      if (typeof prop !== "string") return undefined;
-      return () => Promise.reject(new Error("rpc.client unsupported in rpc slice"));
-    },
-  });
+  rpcFn.client = __makeRpcClient;
   return {
     rpc: rpcFn,
     location: { directory: locationDirectory },
@@ -1078,17 +1529,31 @@ async function __applySchema(schema, value) {
   }
   return value;
 }
-globalThis.__opencode_rpc_call = async (id, method, input) => {
+function __rpcMethodExists(entry, method) {
+  return __hasOwn(entry.defMethods, method)
+    && __hasOwn(entry.handlers, method)
+    && typeof entry.handlers[method] === "function";
+}
+function __schemaErrorMessage(error, fallback) {
+  if (error && error.__isIssues) {
+    const text = error.message === undefined || error.message === null ? "" : String(error.message);
+    return text.length ? text : fallback;
+  }
+  return fallback;
+}
+async function __invokeRpc(id, method, input) {
   const entry = __top(id);
-  if (!entry) return { kind: "defect", detail: "unknown rpc id: " + id };
+  if (!entry) return { kind: "unavailable", message: "RPC is unavailable: " + id };
+  if (!__rpcMethodExists(entry, method)) {
+    return { kind: "method_not_found", message: "Unknown RPC method: " + id + "." + method };
+  }
   const def = entry.defMethods[method] || {};
   const handler = entry.handlers[method];
-  if (typeof handler !== "function") return { kind: "defect", detail: "missing rpc handler: " + id + "." + method };
   let parsed;
   try {
     parsed = await __applySchema(def.input, input);
   } catch (error) {
-    if (error && error.__isIssues) return { kind: "invalid_input", message: String(error.message) };
+    if (error && error.__isIssues) return { kind: "invalid_input", message: __schemaErrorMessage(error, "Invalid RPC input") };
     return { kind: "defect", detail: __truncate(__errMsg(error)) };
   }
   const callCtx = {
@@ -1104,7 +1569,7 @@ globalThis.__opencode_rpc_call = async (id, method, input) => {
   }
   if (__isReturned(result)) {
     const errors = def.errors || {};
-    if (!Object.prototype.hasOwnProperty.call(errors, result.type)) {
+    if (!__hasOwn(errors, result.type)) {
       return { kind: "defect", detail: "undeclared rpc error: " + result.type };
     }
     let data;
@@ -1125,7 +1590,7 @@ globalThis.__opencode_rpc_call = async (id, method, input) => {
   try {
     encoded = await __applySchema(def.output, result);
   } catch (error) {
-    if (error && error.__isIssues) return { kind: "invalid_output", message: String(error.message) };
+    if (error && error.__isIssues) return { kind: "invalid_output", message: __schemaErrorMessage(error, "Invalid RPC output") };
     return { kind: "defect", detail: __truncate(__errMsg(error)) };
   }
   if (encoded === undefined) return { kind: "ok" };
@@ -1133,6 +1598,40 @@ globalThis.__opencode_rpc_call = async (id, method, input) => {
     return { kind: "invalid_output", message: "Invalid RPC output" };
   }
   return { kind: "ok", output: encoded };
+}
+class __RpcCallError extends Error {
+  constructor(type, message, data) {
+    super(message === undefined ? String(type) : String(message));
+    this.name = "RpcCallError";
+    this.type = String(type);
+    if (data !== undefined) this.data = data;
+  }
+}
+async function __rpcClientCall(definitionId, methodName, input) {
+  const outcome = await __invokeRpc(definitionId, methodName, input);
+  switch (outcome.kind) {
+    case "ok":
+      return outcome.output;
+    case "declared_error":
+      throw new __RpcCallError(outcome.type, outcome.message, outcome.data);
+    case "invalid_input":
+      throw new __RpcCallError("rpc.invalid_input", outcome.message || "Invalid RPC input");
+    case "invalid_output":
+      throw new __RpcCallError("rpc.invalid_output", outcome.message || "Invalid RPC output");
+    case "unavailable":
+      throw new __RpcCallError("rpc.unavailable", outcome.message || ("RPC is unavailable: " + definitionId));
+    case "method_not_found":
+      throw new __RpcCallError("rpc.method_not_found", outcome.message || ("Unknown RPC method: " + definitionId + "." + methodName));
+    default:
+      throw new __RpcCallError("rpc.internal", "RPC call failed");
+  }
+}
+globalThis.__opencode_rpc_call = async (id, method, input) => {
+  const outcome = await __invokeRpc(id, method, input);
+  if (outcome.kind === "unavailable" || outcome.kind === "method_not_found") {
+    return { kind: "defect", detail: outcome.message };
+  }
+  return outcome;
 };
 "#;
 
@@ -1309,7 +1808,7 @@ fn discover(location: &str) -> Vec<PluginTarget> {
             tracing::warn!(target: "plugin_rpc", plugin_target = %target_display, "plugin rpc: plugin.use policy deny, plugin skipped");
             continue;
         }
-        let resolved: Option<(PathBuf, PathBuf)> = if fold.path.is_file() {
+        let resolved: Option<(PathBuf, PathBuf, bool)> = if fold.path.is_file() {
             let extension_ok = fold
                 .path
                 .extension()
@@ -1317,14 +1816,14 @@ fn discover(location: &str) -> Vec<PluginTarget> {
                 .is_some_and(|ext| ext == "js" || ext == "mjs");
             if extension_ok {
                 let root = fold.path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-                Some((fold.path.clone(), root))
+                Some((fold.path.clone(), root, false))
             } else {
                 tracing::warn!(target: "plugin_rpc", plugin_target = %target_display, "plugin rpc: unsupported plugin file type, skipped");
                 None
             }
         } else if fold.path.is_dir() {
             match directory_entrypoint(&fold.path) {
-                Some(entrypoint) => Some((entrypoint, fold.path.clone())),
+                Some(entrypoint) => Some((entrypoint, fold.path.clone(), true)),
                 None => {
                     tracing::warn!(target: "plugin_rpc", plugin_target = %target_display, "plugin rpc: no server entrypoint, plugin skipped");
                     None
@@ -1334,7 +1833,7 @@ fn discover(location: &str) -> Vec<PluginTarget> {
             tracing::warn!(target: "plugin_rpc", plugin_target = %target_display, configured = fold.configured, "plugin rpc: plugin target missing, skipped");
             None
         };
-        if let Some((entrypoint, root)) = resolved {
+        if let Some((entrypoint, root, is_directory)) = resolved {
             if !seen_entrypoints.insert(entrypoint.clone()) {
                 continue;
             }
@@ -1342,6 +1841,7 @@ fn discover(location: &str) -> Vec<PluginTarget> {
                 entrypoint,
                 root,
                 options: fold.options,
+                is_directory,
             });
         }
     }
@@ -1385,6 +1885,7 @@ mod tests {
             entrypoint,
             root: root_dir,
             options: JsonValue::Null,
+            is_directory: false,
         }
     }
 
@@ -1398,6 +1899,13 @@ mod tests {
         let key = unique_key(label);
         ensure_loaded_with_targets(&key, vec![target]);
         (key, root)
+    }
+
+    fn probe_value(key: &str, method: &str) -> JsonValue {
+        match dispatch(key, "probe", method, &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected probe {method} ok, got {other:?}"),
+        }
     }
 
     const ECHO_PLUGIN: &str = r#"
@@ -1642,6 +2150,7 @@ export default {
                 entrypoint: root.join("does-not-exist.js"),
                 root: root.clone(),
                 options: JsonValue::Null,
+                is_directory: false,
             }],
         );
         assert_eq!(dispatch(&key, "anything", "m", &body(json!("hello"))), PluginDispatch::UnknownId);
@@ -1707,6 +2216,531 @@ export default Plugin.define({
         ensure_loaded_with_targets(&key, vec![target]);
         let outcome = dispatch(&key, "shimmed", "say", &body(json!("there")));
         assert_eq!(outcome, PluginDispatch::Outcome(PluginOutcome::Ok(Some(json!("hi:there")))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const CLIENT_PROVIDER_PLUGIN: &str = r#"
+const def = {
+  id: "a",
+  methods: {
+    add: {
+      input: {
+        type: "object",
+        properties: { left: { type: "number" }, right: { type: "number" } },
+        required: ["left", "right"],
+      },
+      output: { type: "number" },
+    },
+    slow: { input: { type: "number" }, output: { type: "number" } },
+    fail: {
+      input: { type: "string" },
+      output: { type: "string" },
+      errors: { oops: { type: "string" }, bare: { type: "string" } },
+    },
+    failThrow: {
+      input: { type: "string" },
+      output: { type: "string" },
+      errors: { oops: { type: "string" } },
+    },
+    failBare: {
+      input: { type: "string" },
+      output: { type: "string" },
+      errors: { bare: {} },
+    },
+    boom: { input: { type: "string" }, output: { type: "string" } },
+    schemaBoom: {
+      input: {
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          validate: () => { throw new Error("private schema detail"); },
+        },
+      },
+      output: { type: "string" },
+    },
+    multiIssue: {
+      input: {
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          validate: () => ({ issues: [{ message: "first issue" }, { message: "second issue" }] }),
+        },
+      },
+      output: { type: "string" },
+    },
+    emptyIssue: {
+      input: {
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          validate: () => ({ issues: [{ message: "" }] }),
+        },
+      },
+      output: { type: "string" },
+    },
+    badOutput: { input: { type: "number" }, output: { type: "string" } },
+  },
+  events: {},
+};
+export default {
+  id: "provider-plugin",
+  setup: async (ctx) => {
+    await ctx.rpc.register(def, {
+      add: async (input) => input.left + input.right,
+      slow: async (value) => {
+        await Promise.resolve();
+        await new Promise((resolve) => Promise.resolve().then(() => Promise.resolve().then(() => resolve())));
+        return value * 2;
+      },
+      fail: async (value, callCtx) => callCtx.error("oops", "nope", value),
+      failThrow: async (value, callCtx) => { throw callCtx.error("oops", "thrown", value); },
+      failBare: async (_value, callCtx) => callCtx.error("bare", "no data"),
+      boom: async () => { throw new Error("private handler detail"); },
+      schemaBoom: async (value) => value,
+      multiIssue: async (value) => value,
+      emptyIssue: async (value) => value,
+      badOutput: async () => 42,
+    });
+  },
+};
+"#;
+
+    const CLIENT_CONSUMER_PLUGIN: &str = r#"
+const def = {
+  id: "a",
+  methods: {
+    add: {},
+    slow: {},
+    fail: {},
+    failThrow: {},
+    failBare: {},
+    boom: {},
+    schemaBoom: {},
+    multiIssue: {},
+    emptyIssue: {},
+    badOutput: {},
+  },
+  events: {},
+};
+const describe = (error) => {
+  const out = {
+    isError: error instanceof Error,
+    type: error && error.type !== undefined ? String(error.type) : null,
+    message: error && error.message !== undefined ? String(error.message) : String(error),
+    hasData: !!(error && Object.prototype.hasOwnProperty.call(error, "data")),
+  };
+  if (error && error.data !== undefined) out.data = error.data;
+  return out;
+};
+const capture = async (fn) => {
+  try {
+    const value = await fn();
+    return { ok: true, value };
+  } catch (error) {
+    return { ok: false, error: describe(error) };
+  }
+};
+export default {
+  id: "consumer-plugin",
+  setup: async (ctx) => {
+    const client = ctx.rpc.client(def);
+    const initial = await client.slow(21);
+    await ctx.rpc.register("probe", {
+      success: async () => capture(() => client.add({ left: 2, right: 3 })),
+      successFromSetup: async () => ({ ok: true, value: initial }),
+      invalidInput: async () => capture(() => client.add({ left: "two", right: 3 })),
+      multiIssue: async () => capture(() => client.multiIssue("x")),
+      emptyIssue: async () => capture(() => client.emptyIssue("x")),
+      declared: async () => capture(() => client.fail("detail-value")),
+      declaredThrow: async () => capture(() => client.failThrow("thrown-value")),
+      declaredBare: async () => capture(() => client.failBare("ignored")),
+      defect: async () => capture(() => client.boom("x")),
+      schemaDefect: async () => capture(() => client.schemaBoom("x")),
+      badOutput: async () => capture(() => client.badOutput(1)),
+      unknownId: async () => capture(() => {
+        const missing = ctx.rpc.client({ id: "missing", methods: { nope: {} }, events: {} });
+        return missing.nope("x");
+      }),
+      unknownMethod: async () => capture(() => {
+        const wrong = ctx.rpc.client({ id: "a", methods: { nope: {} }, events: {} });
+        return wrong.nope("x");
+      }),
+      asyncResult: async () => capture(() => client.slow(5)),
+    });
+  },
+};
+"#;
+
+    #[test]
+    fn rpc_client_cross_plugin_calls_and_error_shapes() {
+        let root = temp_root("client");
+        let provider = write_plugin(&root, "provider/index.js", CLIENT_PROVIDER_PLUGIN);
+        let consumer = write_plugin(&root, "consumer/index.js", CLIENT_CONSUMER_PLUGIN);
+        let key = unique_key("client");
+        ensure_loaded_with_targets(&key, vec![provider, consumer]);
+
+        assert_eq!(probe_value(&key, "success"), json!({ "ok": true, "value": 5 }));
+        // Setup itself awaited a nested async client call (rquickjs pumping).
+        assert_eq!(probe_value(&key, "successFromSetup"), json!({ "ok": true, "value": 42 }));
+        assert_eq!(probe_value(&key, "asyncResult"), json!({ "ok": true, "value": 10 }));
+
+        let invalid = probe_value(&key, "invalidInput");
+        assert_eq!(invalid.pointer("/error/type"), Some(&json!("rpc.invalid_input")), "{invalid}");
+        assert_eq!(invalid.pointer("/error/isError"), Some(&json!(true)), "{invalid}");
+        assert!(
+            invalid
+                .pointer("/error/message")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|message| message.contains("expected type number")),
+            "{invalid}"
+        );
+
+        let multi = probe_value(&key, "multiIssue");
+        assert_eq!(
+            multi.pointer("/error/message"),
+            Some(&json!("first issue\nsecond issue")),
+            "{multi}"
+        );
+        let empty = probe_value(&key, "emptyIssue");
+        assert_eq!(empty.pointer("/error/message"), Some(&json!("Invalid RPC input")), "{empty}");
+
+        let declared = probe_value(&key, "declared");
+        assert_eq!(declared.pointer("/error/type"), Some(&json!("oops")), "{declared}");
+        assert_eq!(declared.pointer("/error/message"), Some(&json!("nope")), "{declared}");
+        assert_eq!(declared.pointer("/error/data"), Some(&json!("detail-value")), "{declared}");
+        assert_eq!(declared.pointer("/error/hasData"), Some(&json!(true)), "{declared}");
+
+        let declared_throw = probe_value(&key, "declaredThrow");
+        assert_eq!(declared_throw.pointer("/error/type"), Some(&json!("oops")), "{declared_throw}");
+        assert_eq!(declared_throw.pointer("/error/message"), Some(&json!("thrown")), "{declared_throw}");
+        assert_eq!(
+            declared_throw.pointer("/error/data"),
+            Some(&json!("thrown-value")),
+            "{declared_throw}"
+        );
+
+        let bare = probe_value(&key, "declaredBare");
+        assert_eq!(bare.pointer("/error/type"), Some(&json!("bare")), "{bare}");
+        assert_eq!(bare.pointer("/error/message"), Some(&json!("no data")), "{bare}");
+        assert_eq!(bare.pointer("/error/hasData"), Some(&json!(false)), "{bare}");
+
+        let defect = probe_value(&key, "defect");
+        assert_eq!(defect.pointer("/error/type"), Some(&json!("rpc.internal")), "{defect}");
+        assert_eq!(defect.pointer("/error/message"), Some(&json!("RPC call failed")), "{defect}");
+        assert!(!defect.to_string().contains("private handler detail"), "{defect}");
+
+        let schema_defect = probe_value(&key, "schemaDefect");
+        assert_eq!(
+            schema_defect.pointer("/error/type"),
+            Some(&json!("rpc.internal")),
+            "{schema_defect}"
+        );
+        assert_eq!(
+            schema_defect.pointer("/error/message"),
+            Some(&json!("RPC call failed")),
+            "{schema_defect}"
+        );
+        assert!(!schema_defect.to_string().contains("private schema detail"), "{schema_defect}");
+
+        let bad_output = probe_value(&key, "badOutput");
+        assert_eq!(
+            bad_output.pointer("/error/type"),
+            Some(&json!("rpc.invalid_output")),
+            "{bad_output}"
+        );
+        assert!(
+            bad_output
+                .pointer("/error/message")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|message| message.contains("expected type string")),
+            "{bad_output}"
+        );
+
+        let unknown_id = probe_value(&key, "unknownId");
+        assert_eq!(unknown_id.pointer("/error/type"), Some(&json!("rpc.unavailable")), "{unknown_id}");
+        assert_eq!(
+            unknown_id.pointer("/error/message"),
+            Some(&json!("RPC is unavailable: missing")),
+            "{unknown_id}"
+        );
+
+        let unknown_method = probe_value(&key, "unknownMethod");
+        assert_eq!(
+            unknown_method.pointer("/error/type"),
+            Some(&json!("rpc.method_not_found")),
+            "{unknown_method}"
+        );
+        assert_eq!(
+            unknown_method.pointer("/error/message"),
+            Some(&json!("Unknown RPC method: a.nope")),
+            "{unknown_method}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const EVENTS_PLUGIN: &str = r#"
+const def = {
+  id: "events-rpc",
+  methods: {
+    noop: { input: { type: "string" }, output: { type: "string" } },
+  },
+  events: {
+    ping: {
+      schema: {
+        type: "object",
+        properties: { value: { type: "number" } },
+        required: ["value"],
+      },
+    },
+  },
+};
+export default {
+  id: "events-plugin",
+  setup: async (ctx) => {
+    const reg = await ctx.rpc.register(def, { noop: async (value) => value });
+    await ctx.rpc.register("events-probe", {
+      emitPing: async () => {
+        await reg.events.emit("ping", { value: 7 });
+        return "emitted";
+      },
+      emitUnknown: async () => {
+        try {
+          await reg.events.emit("nope", { value: 1 });
+          return { rejected: false };
+        } catch (error) {
+          return {
+            rejected: true,
+            isError: error instanceof Error,
+            message: String(error.message),
+          };
+        }
+      },
+      emitBadData: async () => {
+        try {
+          await reg.events.emit("ping", { value: "not-a-number" });
+          return { rejected: false };
+        } catch (error) {
+          return {
+            rejected: true,
+            isError: error instanceof Error,
+            message: String(error.message),
+          };
+        }
+      },
+      emitAndSubscribe: async () => {
+        const client = ctx.rpc.client(def);
+        const iterator = client.events.subscribe("ping")[Symbol.asyncIterator]();
+        const pending = iterator.next();
+        await reg.events.emit("ping", { value: 9 });
+        const item = await pending;
+        await iterator.return();
+        return { type: item.value.type, value: item.value.data.value };
+      },
+      subscribeUnknown: async () => {
+        const client = ctx.rpc.client(def);
+        try {
+          client.events.subscribe("nope");
+          return { rejected: false };
+        } catch (error) {
+          return { rejected: true, message: String(error.message) };
+        }
+      },
+      queueCap: async () => {
+        const client = ctx.rpc.client(def);
+        const iterator = client.events.subscribe("ping")[Symbol.asyncIterator]();
+        for (let n = 0; n < 1025; n++) {
+          await reg.events.emit("ping", { value: n });
+        }
+        const first = await iterator.next();
+        const second = await iterator.next();
+        await iterator.return();
+        return { first: first.value.data.value, second: second.value.data.value };
+      },
+      concurrentNext: async () => {
+        const client = ctx.rpc.client(def);
+        const iterator = client.events.subscribe("ping")[Symbol.asyncIterator]();
+        const first = iterator.next();
+        const second = iterator.next();
+        await reg.events.emit("ping", { value: 10 });
+        await reg.events.emit("ping", { value: 11 });
+        const a = await first;
+        const b = await second;
+        await iterator.return();
+        return { first: a.value.data.value, second: b.value.data.value };
+      },
+      onThrowCleanup: async () => {
+        const client = ctx.rpc.client(def);
+        let calls = 0;
+        const off = client.events.on("ping", () => {
+          calls += 1;
+          throw new Error("handler boom");
+        });
+        const subscribed = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        await reg.events.emit("ping", { value: 1 });
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+        const afterThrow = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        await reg.events.emit("ping", { value: 2 });
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+        const afterSecond = globalThis.__opencode_rpc_event_subscriber_count("rpc.events-rpc.ping");
+        off();
+        return { calls, subscribed, afterThrow, afterSecond };
+      },
+    });
+  },
+};
+"#;
+
+    #[test]
+    fn events_emit_queues_declared_payload_and_rejects_unknown() {
+        let root = temp_root("events");
+        let target = write_plugin(&root, "index.js", EVENTS_PLUGIN);
+        let key = unique_key("events");
+        ensure_loaded_with_targets(&key, vec![target]);
+
+        let emitted = dispatch(&key, "events-probe", "emitPing", &body(JsonValue::Null));
+        assert_eq!(emitted, PluginDispatch::Outcome(PluginOutcome::Ok(Some(json!("emitted")))));
+        let drained = drain_events(&key);
+        assert_eq!(
+            drained,
+            vec![PluginEvent {
+                event_type: "rpc.events-rpc.ping".to_string(),
+                rpc_id: "events-rpc".to_string(),
+                name: "ping".to_string(),
+                location: key.clone(),
+                data: json!({ "value": 7 }),
+            }]
+        );
+        assert!(drain_events(&key).is_empty(), "drain clears the queue");
+
+        let unknown = match dispatch(&key, "events-probe", "emitUnknown", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected probe outcome, got {other:?}"),
+        };
+        assert_eq!(
+            unknown,
+            json!({
+                "rejected": true,
+                "isError": true,
+                "message": "Unknown RPC event: events-rpc.nope",
+            })
+        );
+        assert!(drain_events(&key).is_empty());
+
+        let bad_data = match dispatch(&key, "events-probe", "emitBadData", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected probe outcome, got {other:?}"),
+        };
+        assert_eq!(bad_data.get("rejected"), Some(&json!(true)), "{bad_data}");
+        assert!(
+            bad_data
+                .get("message")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|message| message.contains("expected type number")),
+            "{bad_data}"
+        );
+        assert!(drain_events(&key).is_empty());
+
+        let subscribed = match dispatch(&key, "events-probe", "emitAndSubscribe", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected probe outcome, got {other:?}"),
+        };
+        assert_eq!(subscribed, json!({ "type": "rpc.events-rpc.ping", "value": 9 }));
+        let drained = drain_events(&key);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].data, json!({ "value": 9 }));
+
+        let subscribe_unknown = match dispatch(&key, "events-probe", "subscribeUnknown", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected probe outcome, got {other:?}"),
+        };
+        assert_eq!(
+            subscribe_unknown,
+            json!({
+                "rejected": true,
+                "message": "Unknown RPC event: events-rpc.nope",
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_event_streams_are_bounded_support_concurrent_next_and_clean_on_throw() {
+        let root = temp_root("events-bounded");
+        let target = write_plugin(&root, "index.js", EVENTS_PLUGIN);
+        let key = unique_key("events-bounded");
+        ensure_loaded_with_targets(&key, vec![target]);
+
+        let queued = match dispatch(&key, "events-probe", "queueCap", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected queueCap outcome, got {other:?}"),
+        };
+        assert_eq!(queued, json!({ "first": 1, "second": 2 }));
+        let drained = drain_events(&key);
+        assert_eq!(drained.len(), MAX_PENDING_EVENTS);
+        assert_eq!(drained[0].data, json!({ "value": 1 }));
+        assert_eq!(drained[MAX_PENDING_EVENTS - 1].data, json!({ "value": MAX_PENDING_EVENTS }));
+        assert!(drain_events(&key).is_empty());
+
+        let concurrent = match dispatch(&key, "events-probe", "concurrentNext", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected concurrentNext outcome, got {other:?}"),
+        };
+        assert_eq!(concurrent, json!({ "first": 10, "second": 11 }));
+        assert_eq!(drain_events(&key).len(), 2);
+
+        let cleanup = match dispatch(&key, "events-probe", "onThrowCleanup", &body(JsonValue::Null)) {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected onThrowCleanup outcome, got {other:?}"),
+        };
+        assert_eq!(cleanup, json!({ "calls": 1, "subscribed": 1, "afterThrow": 0, "afterSecond": 0 }));
+        assert_eq!(drain_events(&key).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_events_queue_drops_oldest_when_full() {
+        let events: Arc<Mutex<VecDeque<PluginEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+        for index in 0..MAX_PENDING_EVENTS + 3 {
+            enqueue_event(
+                &events,
+                PluginEvent {
+                    event_type: "rpc.bounded.ping".to_string(),
+                    rpc_id: "bounded".to_string(),
+                    name: "ping".to_string(),
+                    location: "loc".to_string(),
+                    data: json!({ "n": index }),
+                },
+            );
+        }
+        let queued = events.lock().unwrap_or_else(|err| err.into_inner());
+        assert_eq!(queued.len(), MAX_PENDING_EVENTS);
+        assert_eq!(queued.front().map(|event| event.data.clone()), Some(json!({ "n": 3 })));
+        assert_eq!(
+            queued.back().map(|event| event.data.clone()),
+            Some(json!({ "n": MAX_PENDING_EVENTS + 2 }))
+        );
+    }
+
+    #[test]
+    fn drain_events_matches_canonical_location_key() {
+        let root = temp_root("canonical");
+        std::fs::create_dir_all(root.join("sub")).expect("create subdir");
+        let target = write_plugin(&root, "index.js", EVENTS_PLUGIN);
+        let noncanonical = root.join("sub").join("..").display().to_string();
+        ensure_loaded_with_targets(&noncanonical, vec![target]);
+        let canonical = std::fs::canonicalize(&root).expect("canonicalize root").display().to_string();
+
+        let emitted = dispatch(&canonical, "events-probe", "emitPing", &body(JsonValue::Null));
+        assert_eq!(emitted, PluginDispatch::Outcome(PluginOutcome::Ok(Some(json!("emitted")))));
+        let drained = drain_events(&canonical);
+        assert_eq!(drained.len(), 1, "drained: {drained:?}");
+        assert_eq!(drained[0].event_type, "rpc.events-rpc.ping");
+        assert_eq!(drained[0].data, json!({ "value": 7 }));
+        assert!(drain_events(&noncanonical).is_empty());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

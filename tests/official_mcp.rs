@@ -548,58 +548,51 @@ fn plugin_list_contains_browser_builtin() {
     );
 }
 
-// ---- Active: plugin stub pinning vs spec (docs/spec/openapi.json plugin.*) ----
+// ---- Active: plugin routes vs spec (docs/spec/openapi.json plugin.*) ----
 //
-// Spec (`plugin.list|gui|check|update`):
-// * `plugin.list` GET /api/plugin -> 200 located
-//   `{location:{directory}, data:Plugin.Info[]}`. Already pinned above
-//   (`plugin_list_contains_browser_builtin`): the builtin entry
-//   (r37) replaces the former empty-list stub case.
-// * `plugin.gui` GET /api/plugin/gui -> 200 located
-//   `{location, data:Plugin.GuiBundle}`, where GuiBundle requires
-//   `code`/`revision`/`options`; query `id` (Plugin.ID) is required and
-//   404 may be PluginNotFoundError.
-// * `plugin.check` POST /api/plugin/check -> 200 located
-//   `{location, data:Plugin.Info[]}` (results array); request body is
-//   required, `{target: string|null}` optional field.
-// * `plugin.update` POST /api/plugin/update -> spec success is 204
-//   (no body); request body requires `{targets: string[]}`.
-//
-// Divergence today (src/routes_misc.rs:8364-8367,6044-6046): gui/check/
-// update all route to `accept_empty`, i.e. 200 located `{data:{}}`
-// regardless of query/body (gui succeeds even without `id`; check
-// `data` is `{}` not the results array; update is 200/`{}` not 204).
-// The three tests below therefore pin only status 200 + located
-// `data` key presence, tolerating the current `{}` inner shape and a
-// future spec shape; they pass against the stubs today and should be
-// tightened (GuiBundle fields, check `[]` array, update 204) when the
-// routes owner implements the spec handlers.
+// Spec (`plugin.list|gui|check|update`, protocol/src/groups/plugin.ts):
+// * `plugin.list` GET /api/plugin -> 200 located `Plugin.Info[]`
+//   (builtin browser first; active local plugins follow).
+// * `plugin.gui` GET /api/plugin/gui?id=... -> 200 located `Plugin.GuiBundle`
+//   `{code, revision, options}`; missing/empty id -> 400 InvalidRequestError;
+//   unknown id or no `./gui-experimental` bundle -> 404 PluginNotFoundError.
+// * `plugin.check` POST /api/plugin/check -> 200 located `Plugin.Info[]`;
+//   body `{target?}` required; unknown target -> 400 InvalidRequestError
+//   `{message, field:"target"}`.
+// * `plugin.update` POST /api/plugin/update -> 204 for empty targets;
+//   body `{targets:string[]}` required; unknown target(s) -> 400
+//   InvalidRequestError `{message, field:"targets"}`.
 
-/// plugin.gui stub: GET /api/plugin/gui -> 200 located, `data` present
-/// (currently `{}` via `accept_empty`, not spec GuiBundle — see above).
+/// plugin.gui requires query `id` (400 InvalidRequestError) and returns
+/// 404 `PluginNotFoundError` when no active plugin exports the bundle.
 #[test]
-fn plugin_gui_returns_200_located_data_present() {
+fn plugin_gui_requires_id_and_returns_not_found_for_browser() {
     let server = start_server();
     let (status, body) = http_get(server.port, "/api/plugin/gui");
-    assert_eq!(status, 200, "GET /api/plugin/gui body: {body}");
-    assert_contains(&body, "\"location\"", "plugin.gui located wrapper");
+    assert_eq!(status, 400, "GET /api/plugin/gui without id body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "plugin.gui missing id tag");
+    assert_contains(&body, "\"kind\":\"Payload\"", "plugin.gui missing id payload kind");
+
+    let (status, body) = http_get(server.port, "/api/plugin/gui?id=");
+    assert_eq!(status, 400, "GET /api/plugin/gui empty id body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "plugin.gui empty id tag");
+
+    let (status, body) = http_get(server.port, "/api/plugin/gui?id=opencode.browser");
+    assert_eq!(status, 404, "GET /api/plugin/gui browser id body: {body}");
+    assert_contains(&body, "\"_tag\":\"PluginNotFoundError\"", "plugin.gui not found tag");
+    assert_contains(&body, "\"pluginID\":\"opencode.browser\"", "plugin.gui not found pluginID");
     assert_contains(
         &body,
-        &server.directory.display().to_string(),
-        "plugin.gui location.directory value",
-    );
-    assert_contains(
-        &body,
-        "\"data\":",
-        "plugin.gui located data key present (tolerant of stub {{}} vs GuiBundle)",
+        "No active plugin with a ./gui-experimental bundle: opencode.browser",
+        "plugin.gui not found message",
     );
 }
 
-/// plugin.check stub: POST /api/plugin/check -> 200 located, `data`
-/// present (currently `{}` via `accept_empty`, not the spec
-/// `Plugin.Info[]` results array — see above).
+/// plugin.check returns the located inventory array (not `{}`), rejects an
+/// unknown target with the upstream InvalidRequestError shape, and rejects
+/// malformed payloads.
 #[test]
-fn plugin_check_returns_200_located_data_present() {
+fn plugin_check_returns_inventory_and_validates_target() {
     let server = start_server();
     let (status, body) = http_post(server.port, "/api/plugin/check", "{}");
     assert_eq!(status, 200, "POST /api/plugin/check body: {body}");
@@ -609,31 +602,144 @@ fn plugin_check_returns_200_located_data_present() {
         &server.directory.display().to_string(),
         "plugin.check location.directory value",
     );
+    assert_contains(&body, "\"data\":[{", "plugin.check data is Plugin.Info[]");
+    assert_contains(&body, "\"id\":\"opencode.browser\"", "plugin.check includes browser inventory");
+
+    let (status, body) = http_post(server.port, "/api/plugin/check", r#"{"target":"missing-package"}"#);
+    assert_eq!(status, 400, "POST /api/plugin/check unknown target body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "plugin.check unknown target tag");
+    assert_contains(&body, "\"field\":\"target\"", "plugin.check unknown target field");
     assert_contains(
         &body,
-        "\"data\":",
-        "plugin.check located data key present (tolerant of stub {{}} vs results array)",
+        "Plugin package is not in the current server inventory: missing-package",
+        "plugin.check unknown target message",
     );
+
+    let (status, body) = http_post(server.port, "/api/plugin/check", "not json");
+    assert_eq!(status, 400, "POST /api/plugin/check malformed body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "plugin.check malformed tag");
 }
 
-/// plugin.update stub: POST /api/plugin/update -> 200 located, `data`
-/// present (currently `{}` via `accept_empty`; spec success is 204 —
-/// see above). Body is the spec-required `{targets:[...]}` shape.
+/// plugin.update succeeds with 204 No Content for an empty targets array,
+/// rejects unknown targets with the upstream error shape, and rejects
+/// missing/wrong-typed payload fields.
 #[test]
-fn plugin_update_returns_200_located_data_present() {
+fn plugin_update_returns_204_or_validates_targets() {
     let server = start_server();
     let (status, body) = http_post(server.port, "/api/plugin/update", r#"{"targets":[]}"#);
-    assert_eq!(status, 200, "POST /api/plugin/update body: {body}");
-    assert_contains(&body, "\"location\"", "plugin.update located wrapper");
+    assert_eq!(status, 204, "POST /api/plugin/update empty targets body: {body}");
+    assert!(body.is_empty(), "plugin.update 204 must have no body: {body}");
+
+    let (status, body) = http_post(server.port, "/api/plugin/update", r#"{"targets":["missing-a","missing-b"]}"#);
+    assert_eq!(status, 400, "POST /api/plugin/update unknown targets body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "plugin.update unknown targets tag");
+    assert_contains(&body, "\"field\":\"targets\"", "plugin.update unknown targets field");
     assert_contains(
         &body,
-        &server.directory.display().to_string(),
-        "plugin.update location.directory value",
+        "Plugin packages are not in the current server inventory: missing-a, missing-b",
+        "plugin.update unknown targets message",
     );
+
+    let (status, body) = http_post(server.port, "/api/plugin/update", "{}");
+    assert_eq!(status, 400, "POST /api/plugin/update missing targets body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "plugin.update missing targets tag");
+
+    let (status, body) = http_post(server.port, "/api/plugin/update", r#"{"targets":"nope"}"#);
+    assert_eq!(status, 400, "POST /api/plugin/update wrong targets type body: {body}");
+    assert_contains(&body, "\"_tag\":\"InvalidRequestError\"", "plugin.update wrong targets tag");
+}
+
+const GUI_PLUGIN_JS: &str = r#"export default {
+  id: "fixture.gui",
+  setup: async (ctx) => {
+    await ctx.rpc.register(
+      { id: "fixture-rpc", methods: { ping: {} }, events: {} },
+      { ping: async (input) => input },
+    );
+  },
+};
+"#;
+
+const GUI_PLUGIN_BUNDLE: &str = "module.exports = { default: function setup() {}, main: function main() {} }";
+
+/// Loaded local Promise plugins appear in `GET /api/plugin` (builtin first,
+/// local sorted) with upstream `Plugin.Info` shape, and their prebuilt
+/// CommonJS `./gui-experimental` bundle is served by `GET /api/plugin/gui`.
+/// Loading stays lazy until the location's plugin registry is used via RPC.
+#[test]
+fn plugin_local_inventory_and_gui_bundle() {
+    let server = start_server_with_files_pw_v(
+        Some(r#"{"plugins":[{"package":"./gui-plugin","options":{"token":"secret"}}]}"#),
+        None,
+        None,
+        &[
+            (
+                "gui-plugin/package.json",
+                r#"{"name":"@fixture/gui-plugin","exports":{".":"./index.js","./gui-experimental":"./dist/gui-experimental.cjs"}}"#,
+            ),
+            ("gui-plugin/index.js", GUI_PLUGIN_JS),
+            ("gui-plugin/dist/gui-experimental.cjs", GUI_PLUGIN_BUNDLE),
+        ],
+    );
+
+    // Lazy: before the location's RPC registry is used only the builtin lists.
+    let (status, body) = http_get(server.port, "/api/plugin");
+    assert_eq!(status, 200, "GET /api/plugin before load body: {body}");
+    assert_not_contains(&body, "fixture.gui", "plugin.list lazy before RPC load");
+
+    let (status, body) = http_post(server.port, "/api/rpc/fixture-rpc/ping", r#"{"input":"hello"}"#);
+    assert_eq!(status, 200, "POST /api/rpc/fixture-rpc/ping body: {body}");
+    assert_contains(&body, "\"output\":\"hello\"", "fixture plugin RPC output");
+
+    let (status, body) = http_get(server.port, "/api/plugin");
+    assert_eq!(status, 200, "GET /api/plugin after load body: {body}");
+    let browser = body
+        .find("\"id\":\"opencode.browser\"")
+        .unwrap_or_else(|| panic!("builtin browser missing: {body}"));
+    let local = body
+        .find("\"id\":\"fixture.gui\"")
+        .unwrap_or_else(|| panic!("loaded local plugin missing: {body}"));
+    assert!(browser < local, "plugin.list order must be builtin first then local: {body}");
+    assert_contains(&body, "\"type\":\"local\"", "local plugin source type");
     assert_contains(
         &body,
-        "\"data\":",
-        "plugin.update located data key present (tolerant of stub {{}} vs spec 204)",
+        &format!("\"path\":\"{}\"", server.directory.join("gui-plugin").display()),
+        "local plugin source path",
+    );
+    assert_contains(&body, "\"server\":true", "local plugin server feature");
+    assert_contains(&body, "\"rpc\":true", "local plugin rpc feature");
+    assert_contains(&body, "\"gui\":true", "local plugin gui feature");
+    assert_contains(&body, "\"status\":\"active\"", "local plugin active state");
+
+    let (status, body) = http_get(server.port, "/api/plugin/gui?id=fixture.gui");
+    assert_eq!(status, 200, "GET /api/plugin/gui fixture body: {body}");
+    assert_contains(&body, "\"location\"", "plugin.gui located wrapper");
+    assert_contains(&body, GUI_PLUGIN_BUNDLE, "plugin.gui bundle code");
+    assert_contains(&body, "\"options\":{\"token\":\"secret\"}", "plugin.gui options");
+    let revision = extract_string_field(&body, "revision");
+    assert_eq!(revision.len(), 64, "plugin.gui revision is sha256 hex: {body}");
+    assert!(
+        revision.chars().all(|ch| ch.is_ascii_hexdigit()),
+        "plugin.gui revision hex: {revision}"
+    );
+
+    // Revision is stable for unchanged inputs and changes when the bundle changes.
+    let (status, same_body) = http_get(server.port, "/api/plugin/gui?id=fixture.gui");
+    assert_eq!(status, 200, "GET /api/plugin/gui fixture repeat body: {same_body}");
+    assert_eq!(extract_string_field(&same_body, "revision"), revision, "revision stable");
+
+    std::fs::write(
+        server.directory.join("gui-plugin/dist/gui-experimental.cjs"),
+        format!("{GUI_PLUGIN_BUNDLE}\n// edited"),
+    )
+    .expect("edit fixture GUI bundle");
+    let (status, edited_body) = http_get(server.port, "/api/plugin/gui?id=fixture.gui");
+    assert_eq!(status, 200, "GET /api/plugin/gui fixture edited body: {edited_body}");
+    assert_contains(&edited_body, "// edited", "plugin.gui edited code");
+    assert_ne!(
+        extract_string_field(&edited_body, "revision"),
+        revision,
+        "revision changes when bundle changes"
     );
 }
 
