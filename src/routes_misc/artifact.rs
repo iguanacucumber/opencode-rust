@@ -1061,6 +1061,45 @@ pub(crate) async fn shim_vcs_override(body: axum::body::Bytes) -> impl IntoRespo
     }
 }
 
+/// Test-only seam for in-memory SdkPlugins RPC registrations captured by
+/// the shim (`rpc-handler-errors.test.ts`): per `POST /api/rpc/{id}/{method}`
+/// the shim executes the captured handler (decode -> handler -> encode,
+/// defect classification mirroring core `rpc.ts`) and reports the outcome;
+/// Rust owns the wire mapping in `rpc_plugin_dispatch`. Detail text for
+/// defects is accepted for logging only and never echoed.
+pub(crate) async fn shim_rpc_override(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |message: &str| {
+        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
+    };
+    match parsed.get("mode").and_then(Value::as_str) {
+        Some("outcome") => {
+            let rpc_id_ok = parsed.get("rpcID").and_then(Value::as_str).is_some_and(|v| !v.is_empty());
+            let method_ok = parsed.get("method").and_then(Value::as_str).is_some_and(|v| !v.is_empty());
+            let kind = parsed.pointer("/outcome/kind").and_then(Value::as_str).unwrap_or("");
+            if !rpc_id_ok || !method_ok || !matches!(kind, "ok" | "defect" | "invalid_input" | "invalid_output" | "declared_error") {
+                return invalid("outcome override requires rpcID, method, and outcome.kind");
+            }
+            if kind == "declared_error"
+                && parsed.pointer("/outcome/type").and_then(Value::as_str).is_none_or(|v| v.is_empty())
+            {
+                return invalid("declared_error outcome requires type");
+            }
+            crate::routes_misc::set_rpc_override(Some(parsed));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("none") | None => {
+            crate::routes_misc::set_rpc_override(None);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown rpc override mode: {other}")),
+        )
+        .into_response(),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1072,6 +1111,7 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/job_override", post(shim_job_override))
         .route("/__rust_shim/session_diff_execution", post(shim_session_diff_execution))
         .route("/__rust_shim/vcs_override", post(shim_vcs_override))
+        .route("/__rust_shim/rpc_override", post(shim_rpc_override))
 }
 
 pub(crate) async fn artifact_list(

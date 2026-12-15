@@ -19,6 +19,7 @@
 # r48 moved voice (boot probe) and job (per-request snapshot) behind Rust seams;
 # r48 moved session-diff fake-execution turns behind a Rust per-prompt seam; session-shell reclassified (env translation only);
 # r48 moved vcs SdkPlugins provider outcomes behind a Rust per-request seam;
+# r48 forwards zero-override createEmbeddedRoutes (rpc-handler-errors) to Rust + RPC outcome seam;
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -118,7 +119,7 @@ ROWS=(
 	"remote-access.test.ts|C|upstream-c|Shim createRoutes forwards remoteAddress/host via test-only headers; native HMAC session cookies + remote-access policy (r46 3/3)"
 	"request-site.test.ts|C|upstream-b|Test 1 black-box via startServer; test 2 direct RequestSite.rejected unit vacuous (r10 Partial)"
 	"request-tracing.test.ts|C|NOT-RUN|Custom Tracer.make span parentage assertions; direct withoutParentSpan (r10 No)"
-	"rpc-handler-errors.test.ts|C|upstream-c|Shim fake SdkPlugins rpc.register capture + executor defect mapping; unregistered forwards to Rust (r23 2/2)"
+	"rpc-handler-errors.test.ts|C|upstream-c|r48 Rust rpc_override seam: zero-override embedded forwards to Rust; shim captures ctx.rpc.register and reports per-request outcomes; Rust 500 rpc.internal mapping (2/2)"
 	"schema-error.test.ts|C|upstream-c|r48 Rust encoding-failure seam: Rust 500 UnknownError + ref, Rust 400 Payload decode (1/1)"
 	"service-status.test.ts|C|NOT-RUN|Direct Status.make state-machine unit; no HTTP (r10 No)"
 	"session-admit-location.test.ts|C|upstream-c|r48 createEmbeddedRoutes Rust forwarder: Rust synthetic/compact/inbox routes + Session create/inbox HTTP proxies; Location keys read Rust /api/debug/location (1/1)"

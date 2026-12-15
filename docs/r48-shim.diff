@@ -1370,16 +1370,19 @@
  import { PermissionSaved } from "@opencode/core/permission/saved"
  import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
  import { PtyTicket } from "@opencode/core/pty/ticket"
-@@ -53,7 +56,7 @@
+@@ -53,9 +56,9 @@
  import { WorkspaceConnector } from "@opencode/core/environment/workspace-connector"
  import { Watcher } from "@opencode/core/filesystem/watcher"
  import { FileWatch } from "@opencode/core/filesystem/file-watch"
 -import { HttpEffect, HttpRouter, UrlParams } from "effect/http"
 +import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse, UrlParams } from "effect/http"
  import { HttpApiBuilder } from "effect/http-api"
- import { Context, Effect, Layer, Option } from "effect"
+-import { Context, Effect, Layer, Option } from "effect"
++import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
  import { Base64 } from "effect/encoding"
-@@ -135,11 +138,317 @@
+ import { Api } from "./api"
+ import { ServerAuth } from "./auth"
+@@ -135,11 +138,435 @@
  ] as const
  const applicationServices = LayerNode.group(applicationServiceNodes)
  
@@ -1426,7 +1429,7 @@
 +}
 +
 +const embeddedRoutesRustTranslatable = (overrides: readonly unknown[]): boolean => {
-+  if (overrides.length === 0) return false
++  if (overrides.length === 0) return true
 +  const allowed = new Set([
 +    "@opencode/Global",
 +    "@opencode/storage/Database",
@@ -1533,7 +1536,113 @@
 +      const base = dedicated?.base ?? server.rustTestURL()
 +      const authorization = options.password ? `Basic ${Base64.encode(`opencode:${options.password}`)}` : undefined
 +      const forwardToRust = (request: Request) => server.rustForwardTo(base, request)
-+      const forward = async (request: Request): Promise<Response> => forwardToRust(request)
++      // In-memory SdkPlugins RPC registrations (`ctx.rpc.register`) captured
++      // from plugin activation; per `POST /api/rpc/{id}/{method}` the shim
++      // executes the captured handler and reports the outcome to Rust
++      // (`rpc-handler-errors.test.ts`), mirroring core rpc.ts classification.
++      const capturedRpcs = new Map<string, { definition: any; handlers: any }>()
++      const defectDetail = (value: unknown): string =>
++        String(value instanceof Error ? value.message : value).slice(0, 500)
++      const exitOutcome = (exit: any): { tag: "ok"; value: any } | { tag: "die"; detail: string } | { tag: "fail"; error: any } => {
++        if (Exit.isSuccess(exit)) return { tag: "ok", value: exit.value }
++        const cause = exit.cause
++        const reasons: any[] = Array.isArray(cause?.reasons) ? cause.reasons : []
++        const die = reasons.find((reason) => Cause.isDieReason(reason))
++        if (die) return { tag: "die", detail: defectDetail(die.defect) }
++        const fail = reasons.find((reason) => Cause.isFailReason(reason))
++        if (fail) return { tag: "fail", error: fail.error }
++        return { tag: "die", detail: defectDetail(Cause.pretty(cause)) }
++      }
++      const decodeWith = async (schema: any, value: unknown) => {
++        if (schema && Schema.isSchema(schema))
++          return exitOutcome(await Effect.runPromiseExit(Schema.decodeUnknownEffect(schema)(value)))
++        if (schema && typeof schema === "object" && "~standard" in schema) {
++          try {
++            const parsed = await schema["~standard"].validate(value)
++            if (parsed?.issues)
++              return { tag: "fail" as const, error: new Error(parsed.issues.map((issue: any) => issue.message).join("\n")) }
++            return { tag: "ok" as const, value: parsed?.value }
++          } catch (error) {
++            return { tag: "fail" as const, error }
++          }
++        }
++        return { tag: "ok" as const, value }
++      }
++      const encodeWith = async (schema: any, value: unknown) => {
++        if (schema && Schema.isSchema(schema))
++          return exitOutcome(await Effect.runPromiseExit(Schema.encodeUnknownEffect(schema)(value)))
++        return decodeWith(schema, value)
++      }
++      const executeCapturedRpc = async (rpcID: string, method: string, input: unknown) => {
++        const entry = capturedRpcs.get(rpcID)
++        const def = entry?.definition?.methods?.[method]
++        const handler = entry?.handlers?.[method]
++        if (!def || handler === undefined) return undefined
++        const parsed = await decodeWith(def.input, input)
++        if (parsed.tag === "die") return { kind: "defect", detail: parsed.detail }
++        if (parsed.tag === "fail") return { kind: "invalid_input", message: defectDetail(parsed.error) }
++        const callContext = {
++          error: (type: string, message: string, data?: unknown) =>
++            Object.assign(new Error(message), { _declaredRpcType: type, type, data }),
++        }
++        let produced: any
++        try {
++          produced = typeof handler === "function" ? handler(parsed.value, callContext) : handler
++          if (produced && typeof produced.then === "function") produced = await produced
++        } catch (error) {
++          return { kind: "defect", detail: defectDetail(error) }
++        }
++        const result =
++          produced && typeof produced === "object" && typeof produced.pipe === "function"
++            ? exitOutcome(await Effect.runPromiseExit(produced))
++            : { tag: "ok" as const, value: produced }
++        if (result.tag === "die") return { kind: "defect", detail: result.detail }
++        if (result.tag === "fail") {
++          const failure: any = result.error
++          const declaredType = failure?._declaredRpcType
++          if (typeof declaredType === "string") {
++            if (!def.errors || !Object.hasOwn(def.errors, declaredType))
++              return { kind: "defect", detail: `Undeclared RPC error: ${declaredType}` }
++            const encoded = await encodeWith(def.errors[declaredType], failure.data)
++            if (encoded.tag !== "ok") return { kind: "defect", detail: encoded.tag === "die" ? encoded.detail : defectDetail(encoded.error) }
++            return { kind: "declared_error", type: declaredType, message: defectDetail(failure), data: encoded.value }
++          }
++          return { kind: "defect", detail: defectDetail(failure) }
++        }
++        const encoded = await encodeWith(def.output, result.value)
++        if (encoded.tag === "die") return { kind: "defect", detail: encoded.detail }
++        if (encoded.tag === "fail") return { kind: "invalid_output", message: defectDetail(encoded.error) }
++        return encoded.value === undefined ? { kind: "ok" } : { kind: "ok", output: encoded.value }
++      }
++      const reportRpcOutcome = async (request: Request, rpcID: string, method: string) => {
++        try {
++          const url = new URL(request.url)
++          const requestDirectory = url.searchParams.get("location[directory]") ?? directory
++          for (let i = 0; i < 200 && !capturedRpcs.has(rpcID); i++)
++            await new Promise((resolve) => setTimeout(resolve, 10))
++          if (!capturedRpcs.has(rpcID)) return
++          const body: any = await request.clone().json().catch(() => undefined)
++          const outcome = await executeCapturedRpc(rpcID, method, body?.input)
++          if (!outcome) return
++          const seamUrl = new URL("/__rust_shim/rpc_override", "http://opencode.local")
++          seamUrl.searchParams.set("location[directory]", requestDirectory)
++          const headers = new Headers({ "content-type": "application/json" })
++          if (authorization) headers.set("authorization", authorization)
++          await forwardToRust(
++            new Request(seamUrl, {
++              method: "POST",
++              headers,
++              body: JSON.stringify({ mode: "outcome", rpcID, method, directory: requestDirectory, outcome }),
++            }),
++          )
++        } catch {}
++      }
++      const forward = async (request: Request): Promise<Response> => {
++        const match = /^\/api\/rpc\/([^/]+)\/([^/]+)$/.exec(new URL(request.url).pathname)
++        if (match && request.method.toUpperCase() === "POST")
++          await reportRpcOutcome(request, decodeURIComponent(match[1]), decodeURIComponent(match[2]))
++        return forwardToRust(request)
++      }
 +      const forwardAuthorized = (request: Request) => {
 +        if (!authorization) return forward(request)
 +        const headers = new Headers(request.headers)
@@ -1615,6 +1724,18 @@
 +        app: { name: "opencode", version: options.app?.version ?? "unknown", channel: options.app?.channel },
 +        location: { directory, project: { id: directory, directory, canonical: directory } },
 +        options: {},
++        rpc: {
++          register: (definition: any, handlers: any) =>
++            Effect.sync(() => {
++              capturedRpcs.set(definition.id, { definition, handlers })
++              return {
++                dispose: Effect.sync(() => {
++                  if (capturedRpcs.get(definition.id)?.definition === definition) capturedRpcs.delete(definition.id)
++                }),
++                events: { emit: () => Effect.void },
++              }
++            }),
++        },
 +      }
 +      const sessionService = Session.Service.of({
 +        create: (input: any) =>
@@ -1697,7 +1818,7 @@
    return makeRoutes(options.password ? Option.some(options.password) : Option.none(), options, serviceURLs, overrides)
  }
  
-@@ -155,12 +464,17 @@
+@@ -155,12 +582,17 @@
    /** @deprecated Pass `Instance.node.replace(instances)` first in `overrides`. Removed in the next minor. */
    instances?: InstanceNode,
  ) {

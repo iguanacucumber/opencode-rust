@@ -2030,6 +2030,59 @@ fn session_diff_execution_seam_records_turn() {
     assert_contains(&malformed.body, "InvalidRequestError", "seam malformed tag");
 }
 
+/// Round 48: Rust-owned RPC error mapping through the env-gated
+/// `rpc_override` seam (`rpc-handler-errors.test.ts`): defect outcomes ->
+/// exact 500 `RpcInternalError/rpc.internal` with no detail leak,
+/// consume-once (next call falls to native `rpc.unavailable`), ok and
+/// invalid-input outcome mappings, malformed seam -> 400.
+#[test]
+fn rpc_override_seam_defect_maps_to_internal_without_leak() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let dir = server.directory.display().to_string();
+    let path = format!("/api/rpc/broken/handler?location[directory]={dir}");
+
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/rpc_override",
+        r#"{"mode":"outcome","rpcID":"broken","method":"handler","outcome":{"kind":"defect","detail":"private handler detail"}}"#,
+    );
+    assert_eq!(seam.status, 204, "rpc defect seam body: {}", seam.body);
+    let defect = post_json(server.port, &path, r#"{"input":"hello"}"#);
+    assert_eq!(defect.status, 500, "rpc defect status body: {}", defect.body);
+    assert_contains(&defect.body, "\"_tag\":\"RpcInternalError\"", "defect tag");
+    assert_contains(&defect.body, "\"type\":\"rpc.internal\"", "defect type");
+    assert_contains(&defect.body, "\"message\":\"RPC call failed\"", "defect message");
+    assert!(!defect.body.contains("private"), "defect detail must not leak: {}", defect.body);
+
+    // Consumed once: native dispatch now answers rpc.unavailable.
+    let next = post_json(server.port, &path, r#"{"input":"hello"}"#);
+    assert_eq!(next.status, 400, "rpc consumed status body: {}", next.body);
+    assert_contains(&next.body, "rpc.unavailable", "unavailable type after consume");
+
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/rpc_override",
+        r#"{"mode":"outcome","rpcID":"broken","method":"handler","outcome":{"kind":"ok","output":"done"}}"#,
+    );
+    assert_eq!(seam.status, 204, "rpc ok seam body: {}", seam.body);
+    let ok = post_json(server.port, &path, r#"{"input":"hello"}"#);
+    assert_eq!(ok.status, 200, "rpc ok status body: {}", ok.body);
+    assert_contains(&ok.body, "\"output\":\"done\"", "ok output envelope");
+
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/rpc_override",
+        r#"{"mode":"outcome","rpcID":"broken","method":"handler","outcome":{"kind":"invalid_input","message":"bad input"}}"#,
+    );
+    assert_eq!(seam.status, 204, "rpc invalid seam body: {}", seam.body);
+    let invalid = post_json(server.port, &path, r#"{"input":1}"#);
+    assert_eq!(invalid.status, 400, "rpc invalid status body: {}", invalid.body);
+    assert_contains(&invalid.body, "rpc.invalid_input", "invalid input type");
+
+    let malformed = post_json(server.port, "/__rust_shim/rpc_override", r#"{"mode":"outcome","rpcID":"broken"}"#);
+    assert_eq!(malformed.status, 400, "rpc malformed seam body: {}", malformed.body);
+}
+
 /// ACTIVE Round 13. Real-server `session.log` wire slice (upstream
 /// `handlers/session.ts:671-678`): unknown session -> 404
 /// `SessionNotFoundError` JSON pre-stream; created session -> 200

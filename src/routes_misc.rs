@@ -689,6 +689,23 @@ pub(crate) fn take_vcs_override() -> Option<Value> {
     VCS_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// Per-request RPC handler outcome reported by the shim for in-memory
+/// SdkPlugins `ctx.rpc.register` captures (`rpc-handler-errors.test.ts`):
+/// peeked by the next matching `rpc_plugin_dispatch`, consumed on match.
+static RPC_OVERRIDE: Mutex<Option<Value>> = Mutex::new(None);
+
+pub(crate) fn set_rpc_override(value: Option<Value>) {
+    *RPC_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+pub(crate) fn rpc_override() -> Option<Value> {
+    RPC_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn clear_rpc_override() {
+    *RPC_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub(crate) fn set_usage_override(value: Option<Value>) {
     *USAGE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }
