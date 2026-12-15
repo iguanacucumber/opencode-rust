@@ -1184,15 +1184,17 @@ fn remote_mcp_routes_lifecycle_and_error_statuses() {
     assert_eq!(status, 204);
     assert!(status_row(server.port, "dynamic").is_none(), "removed remote gone from statuses");
 
-    // Invalid remote configs surface as failed status rows, never panics.
-    let (status, _) = http_post(server.port, "/api/experimental/mcp/bad/connect", "");
-    assert_eq!(status, 204);
+    // Invalid configured remote reports a failed status row; connect refuses
+    // it with a validation error before mutating runtime state.
+    let (status, body) = http_post(server.port, "/api/experimental/mcp/bad/connect", "");
+    assert_eq!(status, 400, "bad connect body: {body}");
     let bad = wait_status(server.port, "bad", "failed");
     assert!(
         bad["status"]["error"].as_str().unwrap_or("").contains("Invalid MCP server URL"),
         "bad={bad}"
     );
 
+    // Runtime add validates before mutating overrides/tombstones/handles.
     let bad_headers = json!({
         "config": {
             "type": "remote",
@@ -1201,10 +1203,13 @@ fn remote_mcp_routes_lifecycle_and_error_statuses() {
         }
     })
     .to_string();
-    let (status, _) = http_put(server.port, "/api/experimental/mcp/badheaders", &bad_headers);
-    assert_eq!(status, 204);
-    let row = wait_status(server.port, "badheaders", "failed");
-    assert!(row["status"]["error"].as_str().unwrap_or("").contains("header"), "row={row}");
+    let (status, body) = http_put(server.port, "/api/experimental/mcp/badheaders", &bad_headers);
+    assert_eq!(status, 400, "badheaders body: {body}");
+    assert!(body.contains("header"), "badheaders body: {body}");
+    assert!(
+        status_row(server.port, "badheaders").is_none(),
+        "invalid add must not mutate runtime state"
+    );
 
     // Startup timeout and auth failure (without leaking configured secret).
     let (status, _) = http_post(server.port, "/api/experimental/mcp/slow/connect", "");
