@@ -18,6 +18,7 @@ mod pairing;
 mod plugin_rpc;
 mod providers;
 mod pty_ws;
+mod reference;
 mod routes_misc;
 mod service_status;
 mod session;

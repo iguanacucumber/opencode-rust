@@ -291,7 +291,18 @@ async fn plugin_update(
         ),
     )
 }
-stub_get!(list_references, json!([]));
+async fn list_references(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    Json(located(&dir, json!(crate::reference::list(&dir)))).into_response()
+}
 async fn list_flags_out(
     State(s): State<crate::AppState>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
