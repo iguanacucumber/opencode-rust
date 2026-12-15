@@ -24,8 +24,10 @@
 //! defaults to [`GOOGLE_DEFAULT_BASE_URL`]) with `x-goog-api-key`, a
 //! `{contents, systemInstruction?, tools?, generationConfig?}` body, and the
 //! reply is parsed from Gemini `candidates[].content.parts[]` /
-//! `usageMetadata` SSE events. `google-vertex` is not claimed (it needs
-//! Vertex publisher paths and Google service-account auth).
+//! `usageMetadata` SSE events. A `google-vertex` package/id uses Vertex
+//! publisher URLs with ADC/service-account/authorized-user/metadata token
+//! exchange and caching; Bedrock Mantle packages/ids use an OpenAI-compatible
+//! endpoint with bearer or SigV4 auth.
 //!
 //! An `azure` package selects [`Transport::AzureChatCompletions`]: chat
 //! completions under `{baseURL}/v1/chat/completions` (the `/v1` is not
@@ -47,9 +49,10 @@
 //! `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` in the
 //! configured `region` (falling back to `AWS_REGION`, `AWS_DEFAULT_REGION`,
 //! then `us-east-1`). Replies are parsed from the AWS binary event stream
-//! (`application/vnd.amazon.eventstream`). Bedrock entries are skipped by
-//! `GET {baseURL}/models` discovery; their configured models are listed from
-//! config definitions.
+//! (`application/vnd.amazon.eventstream`). Bedrock Mantle selects the
+//! OpenAI-compatible transport with bearer or SigV4 authentication. Bedrock
+//! entries are skipped by `GET {baseURL}/models` discovery; their configured
+//! models are listed from config definitions.
 //!
 //! Every other qualifying package keeps chat completions.
 //!

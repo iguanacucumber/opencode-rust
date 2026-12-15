@@ -6,9 +6,10 @@
 //! `packages/server/src/workerd.ts` and
 //! `packages/server/src/workerd-machine-link.ts`. It intentionally does not
 //! embed a JavaScript isolate or workerd runtime: the storage/alarm semantics,
-//! service replacement graph, pair socket semantics and a real Noise link over
-//! a pair are implemented and tested, while the standalone binary's SQLite
-//! session database still lives in its regular file DB.
+//! Durable-Object SQLite snapshot adapter (`storage::Db::open_workerd` when the
+//! profile is selected), service replacement graph, pair socket semantics and
+//! a real Noise link over a pair are implemented and tested. The default
+//! profile continues to use the regular file-backed SQLite DB.
 
 #![allow(dead_code)]
 
