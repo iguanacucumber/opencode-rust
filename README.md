@@ -25,7 +25,7 @@ Config env (defaults): `OPENCODE_RUST_PORT=4096` (env wins over `--port`), `OPEN
 <!-- BENCH:START -->
 ### CI release benchmark (auto-updated)
 
-_Awaiting first CI run — the `bench` job in `.github/workflows/official-tests.yml` re-runs `scripts/bench-release.sh` on every push to `main` and commits the fresh numbers here. Runner hardware varies; treat as a trend signal, not comparable to the local measurements above._
+_Awaiting first CI run — the `bench` workflow (`.github/workflows/bench.yml`) re-runs `scripts/bench-release.sh` on every push to `main` and commits the fresh numbers here. Runner hardware varies; treat as a trend signal, not comparable to the local measurements above._
 <!-- BENCH:END -->
 
 <!-- OFFICIAL-TESTS:START -->
