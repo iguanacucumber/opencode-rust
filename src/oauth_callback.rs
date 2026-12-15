@@ -361,6 +361,15 @@ pub fn authorize_url(base: &str, client_id: &str, redirect_uri: &str, state: &st
     )
 }
 
+/// Build an authorize URL from an explicit ordered parameter list using
+/// the same RFC 3986 encoding and base-query handling as
+/// [`authorize_url`].
+#[must_use]
+#[allow(dead_code)]
+pub fn authorize_url_with_params(base: &str, params: &[(&str, &str)]) -> String {
+    build_query_url(base, params)
+}
+
 /// Build the upstream OpenAI (`chatgpt-browser`) authorize URL
 /// (`openai.ts:413-426`, `authorizeURL`): parameters in upstream
 /// insertion order — `response_type=code`, `client_id`, `redirect_uri`,
@@ -389,6 +398,88 @@ pub fn openai_authorize_url(redirect_uri: &str, code_challenge: &str, state: &st
             ("originator", "opencode"),
         ],
     )
+}
+
+/// Spawn a loopback callback listener that keeps listening until a `GET`
+/// reaches `expected_path` with a matching `state` and a non-empty
+/// `code`. Requests to other paths get `404` and are ignored (matching
+/// upstream `openai.ts:73-104`); a provider `error`, state mismatch, or
+/// missing code gets `400` and resolves with `Err(message)`. A valid
+/// callback gets `200` + [`SUCCESS_HTML`] and resolves with the parsed
+/// [`CallbackQuery`]. Dropping the receiver (or aborting the returned
+/// handle) closes the listener and frees the port.
+#[must_use]
+#[allow(dead_code)]
+pub fn start_validated_callback_server_on(
+    listener: TcpListener,
+    expected_path: String,
+    expected_state: String,
+) -> (oneshot::Receiver<Result<CallbackQuery, String>>, JoinHandle<()>) {
+    let (mut tx, rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = tx.closed() => {}
+            result = serve_until_valid_callback(listener, &expected_path, &expected_state) => {
+                let _ = tx.send(result);
+            }
+        }
+    });
+    (rx, handle)
+}
+
+#[allow(dead_code)]
+async fn serve_until_valid_callback(listener: TcpListener, expected_path: &str, expected_state: &str) -> Result<CallbackQuery, String> {
+    loop {
+        let (mut stream, _peer_addr) = listener
+            .accept()
+            .await
+            .map_err(|error| format!("OAuth callback listener failed: {error}"))?;
+        let head = match tokio::time::timeout(Duration::from_secs(5), read_request_head(&mut stream)).await {
+            Ok(Ok(head)) => head,
+            _ => {
+                write_callback_response(&mut stream, 400, "text/plain; charset=utf-8", "Bad Request").await;
+                continue;
+            }
+        };
+        let query = parse_request_head(&head);
+        if query.path != expected_path {
+            write_callback_response(&mut stream, 404, "text/plain; charset=utf-8", "Not Found").await;
+            continue;
+        }
+        if let Some(error) = query.error.as_deref().filter(|error| !error.is_empty()) {
+            let message = format!("OAuth callback error: {error}");
+            write_callback_response(&mut stream, 400, "text/html; charset=utf-8", "Authentication failed").await;
+            return Err(message);
+        }
+        if query.state.as_deref() != Some(expected_state) {
+            write_callback_response(&mut stream, 400, "text/html; charset=utf-8", "Authentication failed").await;
+            return Err("Invalid OAuth state".to_owned());
+        }
+        if query.code.as_deref().filter(|code| !code.is_empty()).is_none() {
+            write_callback_response(&mut stream, 400, "text/html; charset=utf-8", "Authentication failed").await;
+            return Err("Missing authorization code".to_owned());
+        }
+        write_callback_response(&mut stream, 200, "text/html; charset=utf-8", SUCCESS_HTML).await;
+        return Ok(query);
+    }
+}
+
+#[allow(dead_code)]
+async fn write_callback_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
 }
 
 /// Bind `127.0.0.1:port`, wait up to `timeout` for the single

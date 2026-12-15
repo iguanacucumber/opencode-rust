@@ -15,6 +15,7 @@ mod machine_worker;
 mod machine_workspace;
 mod mcp_runtime;
 mod oauth_callback;
+mod oauth_flow;
 mod options;
 mod pairing;
 mod plugin_rpc;

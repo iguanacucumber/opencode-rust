@@ -8861,7 +8861,7 @@ fn known_integration(id: &str) -> Option<(&'static str, Value)> {
         )),
         "openai" => Some((
             "OpenAI",
-            json!([{"id": "chatgpt-browser", "type": "oauth", "label": "Sign in with ChatGPT"}, {"type": "key"}]),
+            json!([{"id": "chatgpt-browser", "type": "oauth", "label": "Codex browser (legacy)"}, {"type": "key"}]),
         )),
         "exa" => Some(("Exa", json!([{"type": "key"}, {"type": "env", "names": ["EXA_API_KEY"]}]))),
         "firecrawl" => Some((
@@ -9129,51 +9129,660 @@ async fn integration_connect_external(
     StatusCode::NO_CONTENT.into_response()
 }
 
+// --- OAuth attempts (bounded lifecycle, real PKCE exchange) ---
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OAuthAttemptState {
+    Pending,
+    Processing,
+    Complete,
+    Failed,
+    Expired,
+}
+
+struct OAuthAttempt {
+    integration_id: String,
+    attempt_id: String,
+    method_id: String,
+    label: String,
+    created: i64,
+    expires: i64,
+    state: OAuthAttemptState,
+    message: Option<String>,
+    provider: crate::oauth_flow::OAuthProviderConfig,
+    oauth_state: String,
+    verifier: String,
+    redirect_uri: String,
+    callback_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+static OAUTH_ATTEMPTS: Mutex<Vec<OAuthAttempt>> = Mutex::new(Vec::new());
+
+const OAUTH_ATTEMPT_RETENTION_MS: i64 = 300_000;
+const OAUTH_MAX_ATTEMPTS: usize = 128;
+
+fn lock_oauth_attempts() -> MutexGuard<'static, Vec<OAuthAttempt>> {
+    OAUTH_ATTEMPTS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+enum OAuthCompleteError {
+    NotFound,
+    InvalidState(String),
+    Exchange(String),
+    Storage,
+}
+
+fn integration_method_not_found(integration_id: &str, method_id: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "IntegrationMethodNotFoundError",
+            &format!("Integration method not found: {method_id}"),
+            vec![("integrationID", json!(integration_id)), ("methodID", json!(method_id))],
+        ),
+    )
+}
+
+fn oauth_method_from_info(info: &Value, method_id: &str) -> Option<Value> {
+    info.get("methods")?.as_array()?.iter().find_map(|method| {
+        (method.get("id").and_then(Value::as_str) == Some(method_id) && method.get("type").and_then(Value::as_str) == Some("oauth"))
+            .then(|| method.clone())
+    })
+}
+
+fn expire_oauth_attempt_locked(attempt: &mut OAuthAttempt) -> Option<tokio::task::JoinHandle<()>> {
+    if !matches!(attempt.state, OAuthAttemptState::Pending | OAuthAttemptState::Processing) {
+        return None;
+    }
+    attempt.state = OAuthAttemptState::Expired;
+    attempt.message = None;
+    attempt.oauth_state.clear();
+    attempt.verifier.clear();
+    attempt.callback_task.take()
+}
+
+fn expire_oauth_attempt_by_id(attempt_id: &str) {
+    let handle = {
+        let mut guard = lock_oauth_attempts();
+        guard
+            .iter_mut()
+            .find(|attempt| attempt.attempt_id == attempt_id)
+            .and_then(expire_oauth_attempt_locked)
+    };
+    if let Some(handle) = handle {
+        handle.abort();
+    }
+}
+
+async fn abort_oauth_task(handle: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = handle {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+fn prune_oauth_attempts() {
+    let now = crate::types::now_ms();
+    let mut handles = Vec::new();
+    {
+        let mut guard = lock_oauth_attempts();
+        for attempt in guard.iter_mut() {
+            if matches!(attempt.state, OAuthAttemptState::Pending | OAuthAttemptState::Processing) && now >= attempt.expires {
+                if let Some(handle) = expire_oauth_attempt_locked(attempt) {
+                    handles.push(handle);
+                }
+            }
+        }
+        guard.retain(|attempt| {
+            matches!(attempt.state, OAuthAttemptState::Pending | OAuthAttemptState::Processing)
+                || now <= attempt.expires.saturating_add(OAUTH_ATTEMPT_RETENTION_MS)
+        });
+    }
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+fn oauth_attempt_status_value(attempt: &OAuthAttempt) -> Value {
+    let time = json!({"created": attempt.created, "expires": attempt.expires});
+    match attempt.state {
+        OAuthAttemptState::Pending | OAuthAttemptState::Processing => json!({"status": "pending", "time": time}),
+        OAuthAttemptState::Complete => json!({"status": "complete", "time": time}),
+        OAuthAttemptState::Failed => json!({
+            "status": "failed",
+            "message": attempt.message.clone().unwrap_or_else(|| "OAuth attempt failed".to_owned()),
+            "time": time,
+        }),
+        OAuthAttemptState::Expired => json!({"status": "expired", "time": time}),
+    }
+}
+
+enum OAuthCallbackPrepareError {
+    BothBusy(Vec<u16>),
+    Io(String),
+}
+
+struct PreparedOAuthCallback {
+    redirect_uri: String,
+    receiver: Option<tokio::sync::oneshot::Receiver<Result<crate::oauth_callback::CallbackQuery, String>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+async fn oauth_bind_with_retry(port: u16, attempts: usize, delay: std::time::Duration) -> std::io::Result<tokio::net::TcpListener> {
+    let attempts = attempts.max(1);
+    let mut last_error = None;
+    for index in 0..attempts {
+        match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                last_error = Some(error);
+                if index + 1 < attempts {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "port is in use")))
+}
+
+async fn cancel_stale_oauth_listener(port: u16) {
+    if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)).build() {
+        let _ = client.get(format!("http://localhost:{port}/cancel")).send().await;
+    }
+}
+
+fn start_validated_callback(
+    listener: tokio::net::TcpListener,
+    path: String,
+    state: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<Result<crate::oauth_callback::CallbackQuery, String>>,
+    tokio::task::JoinHandle<()>,
+) {
+    crate::oauth_callback::start_validated_callback_server_on(listener, path, state.to_owned())
+}
+
+async fn prepare_oauth_callback(
+    provider: &crate::oauth_flow::OAuthProviderConfig,
+    oauth_state: &str,
+) -> Result<PreparedOAuthCallback, OAuthCallbackPrepareError> {
+    use crate::oauth_flow::OAuthCallbackPlan;
+    match provider.callback.clone() {
+        OAuthCallbackPlan::None => Ok(PreparedOAuthCallback {
+            redirect_uri: provider
+                .redirect_uri
+                .clone()
+                .unwrap_or_else(|| "http://127.0.0.1:4096/callback".to_owned()),
+            receiver: None,
+            task: None,
+        }),
+        OAuthCallbackPlan::Ephemeral { path } => {
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .map_err(|error| OAuthCallbackPrepareError::Io(error.to_string()))?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| OAuthCallbackPrepareError::Io(error.to_string()))?
+                .port();
+            let (receiver, task) = start_validated_callback(listener, path.clone(), oauth_state);
+            Ok(PreparedOAuthCallback {
+                redirect_uri: crate::oauth_callback::callback_url(port, &path),
+                receiver: Some(receiver),
+                task: Some(task),
+            })
+        }
+        OAuthCallbackPlan::Fixed { path, port } => {
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .map_err(|error| OAuthCallbackPrepareError::Io(error.to_string()))?;
+            let redirect_uri = provider
+                .redirect_uri
+                .clone()
+                .unwrap_or_else(|| crate::oauth_callback::callback_url(port, &path));
+            let (receiver, task) = start_validated_callback(listener, path, oauth_state);
+            Ok(PreparedOAuthCallback {
+                redirect_uri,
+                receiver: Some(receiver),
+                task: Some(task),
+            })
+        }
+        OAuthCallbackPlan::OpenAi { path, ports } => {
+            let delay = crate::oauth_flow::bind_retry_delay();
+            let ports = if ports.is_empty() {
+                crate::oauth_callback::OPENAI_CALLBACK_PORTS.to_vec()
+            } else {
+                ports
+            };
+            for (index, port) in ports.iter().copied().enumerate() {
+                let bound = if index == 0 {
+                    match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+                        Ok(listener) => Ok(listener),
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                            cancel_stale_oauth_listener(port).await;
+                            tokio::time::sleep(delay).await;
+                            oauth_bind_with_retry(port, 9, delay).await
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    oauth_bind_with_retry(port, 10, delay).await
+                };
+                match bound {
+                    Ok(listener) => {
+                        let redirect_uri = format!("http://localhost:{port}{path}");
+                        let (receiver, task) = start_validated_callback(listener, path, oauth_state);
+                        return Ok(PreparedOAuthCallback {
+                            redirect_uri,
+                            receiver: Some(receiver),
+                            task: Some(task),
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                    Err(error) => return Err(OAuthCallbackPrepareError::Io(error.to_string())),
+                }
+            }
+            Err(OAuthCallbackPrepareError::BothBusy(ports))
+        }
+    }
+}
+
+fn openai_oauth_both_busy_message(ports: &[u16]) -> String {
+    if ports == [1455, 1457] {
+        "OpenAI browser login needs local port 1455 or 1457, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again.".to_owned()
+    } else if let [first, second] = ports {
+        format!(
+            "OpenAI browser login needs local port {first} or {second}, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again."
+        )
+    } else if let [first] = ports {
+        format!(
+            "OpenAI browser login needs local port {first}, but it is already in use. Stop the process using that port or choose Codex device code (legacy), then try again."
+        )
+    } else {
+        "OpenAI browser login needs a local callback port, but the configured ports are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again.".to_owned()
+    }
+}
+
+fn fail_oauth_attempt_by_id(attempt_id: &str, message: String) {
+    let handle = {
+        let mut guard = lock_oauth_attempts();
+        if let Some(attempt) = guard.iter_mut().find(|attempt| attempt.attempt_id == attempt_id) {
+            if matches!(attempt.state, OAuthAttemptState::Pending | OAuthAttemptState::Processing) {
+                attempt.state = OAuthAttemptState::Failed;
+                attempt.message = Some(message);
+                attempt.oauth_state.clear();
+                attempt.verifier.clear();
+                attempt.callback_task.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(handle) = handle {
+        handle.abort();
+    }
+}
+
+fn spawn_oauth_callback_monitor(
+    s: crate::AppState,
+    integration_id: String,
+    attempt_id: String,
+    rx: tokio::sync::oneshot::Receiver<Result<crate::oauth_callback::CallbackQuery, String>>,
+    ttl_ms: i64,
+) {
+    let wait_ms = u64::try_from(ttl_ms.max(1)).unwrap_or(600_000);
+    tokio::spawn(async move {
+        match tokio::time::timeout(std::time::Duration::from_millis(wait_ms), rx).await {
+            Err(_) => expire_oauth_attempt_by_id(&attempt_id),
+            Ok(Err(_)) => {}
+            Ok(Ok(Err(message))) => fail_oauth_attempt_by_id(&attempt_id, message),
+            Ok(Ok(Ok(query))) => {
+                let Some(code) = query.code.filter(|code| !code.is_empty()) else {
+                    fail_oauth_attempt_by_id(&attempt_id, "Missing authorization code".to_owned());
+                    return;
+                };
+                let _ = complete_oauth_attempt_exchange(s, integration_id, attempt_id, code, true).await;
+            }
+        }
+    });
+}
+
+fn spawn_oauth_expiry_task(attempt_id: String, ttl_ms: i64) {
+    let wait_ms = u64::try_from(ttl_ms.max(1)).unwrap_or(600_000);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        expire_oauth_attempt_by_id(&attempt_id);
+    });
+}
+
+async fn complete_oauth_attempt_exchange(
+    s: crate::AppState,
+    integration_id: String,
+    attempt_id: String,
+    code: String,
+    from_callback: bool,
+) -> Result<(), OAuthCompleteError> {
+    prune_oauth_attempts();
+    let now = crate::types::now_ms();
+    let (provider, verifier, redirect_uri, label, method_id, handle_to_abort) = {
+        let mut guard = lock_oauth_attempts();
+        let Some(attempt) = guard
+            .iter_mut()
+            .find(|attempt| attempt.integration_id == integration_id && attempt.attempt_id == attempt_id)
+        else {
+            return Err(OAuthCompleteError::NotFound);
+        };
+        if matches!(attempt.state, OAuthAttemptState::Pending | OAuthAttemptState::Processing) && now >= attempt.expires {
+            if let Some(handle) = expire_oauth_attempt_locked(attempt) {
+                handle.abort();
+            }
+            return Err(OAuthCompleteError::InvalidState("OAuth attempt expired".to_owned()));
+        }
+        match attempt.state {
+            OAuthAttemptState::Pending => {
+                attempt.state = OAuthAttemptState::Processing;
+                let handle = attempt.callback_task.take();
+                (
+                    attempt.provider.clone(),
+                    attempt.verifier.clone(),
+                    attempt.redirect_uri.clone(),
+                    attempt.label.clone(),
+                    attempt.method_id.clone(),
+                    handle,
+                )
+            }
+            OAuthAttemptState::Processing => {
+                return Err(OAuthCompleteError::InvalidState(
+                    "OAuth attempt is already being completed".to_owned(),
+                ));
+            }
+            OAuthAttemptState::Complete => {
+                return Err(OAuthCompleteError::InvalidState("OAuth attempt is already complete".to_owned()));
+            }
+            OAuthAttemptState::Failed => {
+                let message = attempt
+                    .message
+                    .clone()
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or_else(|| "OAuth attempt failed".to_owned());
+                return Err(OAuthCompleteError::InvalidState(message));
+            }
+            OAuthAttemptState::Expired => {
+                return Err(OAuthCompleteError::InvalidState("OAuth attempt expired".to_owned()));
+            }
+        }
+    };
+    if from_callback {
+        drop(handle_to_abort);
+    } else {
+        abort_oauth_task(handle_to_abort).await;
+    }
+    match crate::oauth_flow::exchange_code_default(&provider, &code, &verifier, &redirect_uri).await {
+        Ok(tokens) => {
+            let entry = json!({
+                "id": crate::types::gen_id("cred"),
+                "integrationID": integration_id.clone(),
+                "label": label,
+                "active": true,
+                "value": tokens.credential_value(&method_id),
+            });
+            let stored = {
+                let mut guard = lock_oauth_attempts();
+                let Some(attempt) = guard
+                    .iter_mut()
+                    .find(|attempt| attempt.integration_id == integration_id && attempt.attempt_id == attempt_id)
+                else {
+                    return Err(OAuthCompleteError::NotFound);
+                };
+                if attempt.state != OAuthAttemptState::Processing {
+                    return Err(OAuthCompleteError::InvalidState("OAuth attempt is no longer active".to_owned()));
+                }
+                match s.engine.db.create_credential(&entry) {
+                    Ok(created) => {
+                        attempt.state = OAuthAttemptState::Complete;
+                        attempt.message = None;
+                        attempt.oauth_state.clear();
+                        attempt.verifier.clear();
+                        (Ok(created), attempt.callback_task.take())
+                    }
+                    Err(_error) => {
+                        tracing::error!("oauth credential store failed");
+                        attempt.state = OAuthAttemptState::Failed;
+                        attempt.message = Some("Failed to store credential".to_owned());
+                        attempt.oauth_state.clear();
+                        attempt.verifier.clear();
+                        (Err(OAuthCompleteError::Storage), attempt.callback_task.take())
+                    }
+                }
+            };
+            abort_oauth_task(stored.1).await;
+            match stored.0 {
+                Ok(created) => {
+                    refresh_active_credentials(&s);
+                    let credential_id = created.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                    publish_credential_event(&s, "credential.updated", &integration_id, Some(&credential_id));
+                    publish_credential_event(&s, "credential.switched", &integration_id, Some(&credential_id));
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(detail) => {
+            let message = format!("OAuth token exchange failed: {detail}");
+            tracing::warn!("OAuth token exchange failed for {integration_id}/{method_id}");
+            let handle = {
+                let mut guard = lock_oauth_attempts();
+                if let Some(attempt) = guard
+                    .iter_mut()
+                    .find(|attempt| attempt.integration_id == integration_id && attempt.attempt_id == attempt_id)
+                {
+                    if attempt.state == OAuthAttemptState::Processing {
+                        attempt.state = OAuthAttemptState::Failed;
+                        attempt.message = Some(message.clone());
+                        attempt.oauth_state.clear();
+                        attempt.verifier.clear();
+                        attempt.callback_task.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            abort_oauth_task(handle).await;
+            Err(OAuthCompleteError::Exchange(message))
+        }
+    }
+}
+
 async fn integration_oauth_begin(
     State(s): State<crate::AppState>,
     Path(integration_id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    if let Some(resp) = integration_policy_denied(&s.directory, &integration_id) {
+    use crate::oauth_flow::OAuthProviderConfig;
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    if let Some(resp) = integration_policy_denied(&dir, &integration_id) {
         return resp;
     }
-    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
+    let Some(info) = integration_info(&s.engine.db, &dir, &integration_id) else {
         return integration_not_found(&integration_id);
-    }
-    let parsed = body_json(&body);
-    let Some(method_id) = parsed.get("methodID").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) else {
+    };
+    let parsed = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => value,
+            Err(_) => return bad_request("request body must be valid JSON").into_response(),
+        }
+    };
+    let Some(method_id) = parsed.get("methodID").and_then(Value::as_str).filter(|method| !method.is_empty()) else {
         return bad_request("methodID is required and must be a non-empty string").into_response();
     };
-    let label = parsed.get("label").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-    let entry = new_attempt(&integration_id, "oauth", method_id, &label);
-    let data = json!({
-        "attemptID": entry.get("attemptID").cloned().unwrap_or(Value::Null),
-        "url": "",
-        "instructions": "Complete sign-in, then poll status or call complete.",
-        "mode": "auto",
-        "time": attempt_times(&entry),
+    let Some(method) = oauth_method_from_info(&info, method_id) else {
+        return integration_method_not_found(&integration_id, method_id);
+    };
+    if let Some(answer) = parsed.get("answer").filter(|value| !value.is_null()) {
+        if !answer.is_object() {
+            return bad_request("answer must be an object").into_response();
+        }
+        if let Some(fields) = method.get("form").and_then(Value::as_array) {
+            if let Some(message) = form_validate_answer(fields, answer) {
+                return bad_request(&message).into_response();
+            }
+        }
+    }
+    let label = match parsed.get("label") {
+        None | Some(Value::Null) => method.get("label").and_then(Value::as_str).unwrap_or("").to_owned(),
+        Some(Value::String(label)) => label.clone(),
+        Some(_) => return bad_request("label must be a string").into_response(),
+    };
+    let mcp_name = if integration_id.starts_with("mcp_") {
+        mcp_integrations_for(&dir)
+            .into_iter()
+            .find(|(id, _)| id == &integration_id)
+            .map(|(_, name)| name)
+    } else {
+        None
+    };
+    let provider = match OAuthProviderConfig::for_method(&integration_id, method_id, &dir, mcp_name.as_deref()) {
+        Ok(provider) => provider,
+        Err(message) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body("InvalidRequestError", &message, vec![("kind", json!("integration_authorization"))]),
+            )
+            .into_response();
+        }
+    };
+    let (verifier, challenge) = crate::oauth_flow::pkce_pair();
+    let oauth_state = crate::oauth_flow::random_state();
+    let now = crate::types::now_ms();
+    let ttl = crate::oauth_flow::attempt_ttl_ms();
+    let expires = now.saturating_add(ttl);
+    let prepared = match prepare_oauth_callback(&provider, &oauth_state).await {
+        Ok(prepared) => prepared,
+        Err(OAuthCallbackPrepareError::BothBusy(ports)) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    &openai_oauth_both_busy_message(&ports),
+                    vec![("kind", json!("integration_authorization"))],
+                ),
+            )
+            .into_response();
+        }
+        Err(OAuthCallbackPrepareError::Io(error)) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    &format!("OAuth callback listener failed: {error}"),
+                    vec![("kind", json!("integration_authorization"))],
+                ),
+            )
+            .into_response();
+        }
+    };
+    let url = crate::oauth_flow::build_authorize_url(&provider, &prepared.redirect_uri, &challenge, &oauth_state);
+    let instructions = provider.instructions.clone();
+    let mode = provider.mode;
+    let paste = provider.paste;
+    let attempt_id = crate::types::gen_id("attempt");
+    prune_oauth_attempts();
+    let attempt = OAuthAttempt {
+        integration_id: integration_id.clone(),
+        attempt_id: attempt_id.clone(),
+        method_id: method_id.to_owned(),
+        label,
+        created: now,
+        expires,
+        state: OAuthAttemptState::Pending,
+        message: None,
+        provider,
+        oauth_state,
+        verifier,
+        redirect_uri: prepared.redirect_uri,
+        callback_task: prepared.task,
+    };
+    {
+        let mut guard = lock_oauth_attempts();
+        if guard.len() >= OAUTH_MAX_ATTEMPTS {
+            let index = guard
+                .iter()
+                .position(|attempt| !matches!(attempt.state, OAuthAttemptState::Pending | OAuthAttemptState::Processing))
+                .unwrap_or(0);
+            let removed = guard.remove(index);
+            if let Some(handle) = removed.callback_task {
+                handle.abort();
+            }
+        }
+        guard.push(attempt);
+    }
+    let mut data = json!({
+        "attemptID": attempt_id,
+        "url": url,
+        "instructions": instructions,
+        "mode": mode,
+        "time": {"created": now, "expires": expires},
     });
-    Json(located(&s.directory, data)).into_response()
+    if paste {
+        data["paste"] = json!(true);
+    }
+    match prepared.receiver {
+        Some(receiver) => spawn_oauth_callback_monitor(s.clone(), integration_id.clone(), attempt_id.clone(), receiver, ttl),
+        None => spawn_oauth_expiry_task(attempt_id.clone(), ttl),
+    }
+    Json(located(&dir, data)).into_response()
 }
 
 async fn integration_oauth_status(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    if integration_info(&s.engine.db, &dir, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
-    let guard = lock_integration_attempts();
-    match find_attempt(&guard, &integration_id, &attempt_id, "oauth") {
-        Some(entry) => {
-            let status = entry.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
-            let data = if status == "complete" {
-                json!({"status": "complete", "time": attempt_times(entry)})
-            } else {
-                json!({"status": "pending", "time": attempt_times(entry)})
-            };
-            Json(located(&s.directory, data)).into_response()
+    prune_oauth_attempts();
+    let now = crate::types::now_ms();
+    let mut handles = Vec::new();
+    let data = {
+        let mut guard = lock_oauth_attempts();
+        if let Some(attempt) = guard
+            .iter_mut()
+            .find(|attempt| attempt.integration_id == integration_id && attempt.attempt_id == attempt_id)
+        {
+            if matches!(attempt.state, OAuthAttemptState::Pending | OAuthAttemptState::Processing) && now >= attempt.expires {
+                if let Some(handle) = expire_oauth_attempt_locked(attempt) {
+                    handles.push(handle);
+                }
+            }
+            Some(oauth_attempt_status_value(attempt))
+        } else {
+            None
         }
+    };
+    for handle in handles {
+        handle.abort();
+    }
+    match data {
+        Some(data) => Json(located(&dir, data)).into_response(),
         None => integration_attempt_not_found(&integration_id, &attempt_id),
     }
 }
@@ -9181,66 +9790,125 @@ async fn integration_oauth_status(
 async fn integration_oauth_complete(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
-    _body: axum::body::Bytes,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    if integration_info(&s.engine.db, &dir, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
-    let mut guard = lock_integration_attempts();
-    let Some(index) = guard.iter().position(|e| {
-        e.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str())
-            && e.get("attemptID").and_then(|v| v.as_str()) == Some(attempt_id.as_str())
-            && e.get("kind").and_then(|v| v.as_str()) == Some("oauth")
-    }) else {
-        return integration_attempt_not_found(&integration_id, &attempt_id);
-    };
-    if let Some(obj) = guard[index].as_object_mut() {
-        obj.insert("status".to_string(), json!("complete"));
-    }
-    let label = guard[index].get("label").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-    drop(guard);
-    let entry = json!({
-        "id": crate::types::gen_id("cred"),
-        "integrationID": integration_id.clone(),
-        "label": label,
-        "active": true,
-        "value": {"type": "oauth"},
-    });
-    let created = match s.engine.db.create_credential(&entry) {
-        Ok(created) => created,
-        Err(error) => {
-            tracing::error!("oauth credential store failed: {error}");
-            return err_status(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                crate::types::err_body("UnknownError", "Failed to store credential", Vec::new()),
-            )
-            .into_response();
+    let parsed = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => value,
+            Err(_) => return bad_request("request body must be valid JSON").into_response(),
         }
     };
-    refresh_active_credentials(&s);
-    let cid = created.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
-    publish_credential_event(&s, "credential.updated", &integration_id, Some(&cid));
-    publish_credential_event(&s, "credential.switched", &integration_id, Some(&cid));
-    StatusCode::NO_CONTENT.into_response()
+    let code_field = match parsed.get("code") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(code)) if code.trim().is_empty() => {
+            return bad_request("code must be a non-empty string").into_response();
+        }
+        Some(Value::String(code)) => Some(code.clone()),
+        Some(_) => return bad_request("code must be a string or null").into_response(),
+    };
+    prune_oauth_attempts();
+    let now = crate::types::now_ms();
+    let code = {
+        let mut guard = lock_oauth_attempts();
+        let Some(attempt) = guard
+            .iter_mut()
+            .find(|attempt| attempt.integration_id == integration_id && attempt.attempt_id == attempt_id)
+        else {
+            return integration_attempt_not_found(&integration_id, &attempt_id);
+        };
+        if matches!(attempt.state, OAuthAttemptState::Pending | OAuthAttemptState::Processing) && now >= attempt.expires {
+            if let Some(handle) = expire_oauth_attempt_locked(attempt) {
+                handle.abort();
+            }
+            return bad_request("OAuth attempt expired").into_response();
+        }
+        match attempt.state {
+            OAuthAttemptState::Pending => {
+                let Some(raw_code) = code_field else {
+                    return bad_request("OAuth authorization code is required").into_response();
+                };
+                let parsed_code = match crate::oauth_flow::parse_code_input(&raw_code) {
+                    Ok(parsed) => parsed,
+                    Err(message) => return bad_request(&message).into_response(),
+                };
+                if let Some(state) = parsed_code.state.as_deref() {
+                    if state != attempt.oauth_state {
+                        return bad_request("Invalid OAuth state").into_response();
+                    }
+                }
+                parsed_code.code
+            }
+            OAuthAttemptState::Processing => {
+                return bad_request("OAuth attempt is already being completed").into_response();
+            }
+            OAuthAttemptState::Complete => {
+                return bad_request("OAuth attempt is already complete").into_response();
+            }
+            OAuthAttemptState::Failed => {
+                let message = attempt
+                    .message
+                    .clone()
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or_else(|| "OAuth attempt failed".to_owned());
+                return bad_request(&message).into_response();
+            }
+            OAuthAttemptState::Expired => {
+                return bad_request("OAuth attempt expired").into_response();
+            }
+        }
+    };
+    match complete_oauth_attempt_exchange(s.clone(), integration_id.clone(), attempt_id.clone(), code, false).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(OAuthCompleteError::NotFound) => integration_attempt_not_found(&integration_id, &attempt_id),
+        Err(OAuthCompleteError::InvalidState(message)) | Err(OAuthCompleteError::Exchange(message)) => {
+            bad_request(&message).into_response()
+        }
+        Err(OAuthCompleteError::Storage) => err_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::types::err_body("UnknownError", "Failed to store credential", Vec::new()),
+        )
+        .into_response(),
+    }
 }
 
 async fn integration_oauth_cancel(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(g) = crate::loc_gate(&dir) {
+        return g;
+    }
+    if integration_info(&s.engine.db, &dir, &integration_id).is_none() {
         return integration_not_found(&integration_id);
     }
-    let mut guard = lock_integration_attempts();
-    let before = guard.len();
-    guard.retain(|e| {
-        !(e.get("integrationID").and_then(|v| v.as_str()) == Some(integration_id.as_str())
-            && e.get("attemptID").and_then(|v| v.as_str()) == Some(attempt_id.as_str())
-            && e.get("kind").and_then(|v| v.as_str()) == Some("oauth"))
-    });
-    if guard.len() == before {
+    prune_oauth_attempts();
+    let removed = {
+        let mut guard = lock_oauth_attempts();
+        guard
+            .iter()
+            .position(|attempt| attempt.integration_id == integration_id && attempt.attempt_id == attempt_id)
+            .map(|index| guard.remove(index))
+    };
+    let Some(attempt) = removed else {
         return integration_attempt_not_found(&integration_id, &attempt_id);
-    }
+    };
+    abort_oauth_task(attempt.callback_task).await;
     StatusCode::NO_CONTENT.into_response()
 }
 
