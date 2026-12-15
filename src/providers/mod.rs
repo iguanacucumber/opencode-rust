@@ -256,9 +256,23 @@ where
 // out and can use `set_integration_credential` instead).
 
 static ACTIVE_CREDENTIAL_KEYS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+static ACTIVE_CREDENTIAL_ENTRIES: OnceLock<RwLock<HashMap<String, Value>>> = OnceLock::new();
 
 fn active_credential_keys() -> &'static RwLock<HashMap<String, String>> {
     ACTIVE_CREDENTIAL_KEYS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn active_credential_entries() -> &'static RwLock<HashMap<String, Value>> {
+    ACTIVE_CREDENTIAL_ENTRIES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Active stored credential entry (full wire value) for an integration.
+/// Used by consumers that need account metadata or non-key credential
+/// types in addition to the resolved secret.
+#[must_use]
+pub fn active_credential_entry(integration_id: &str) -> Option<Value> {
+    let guard = active_credential_entries().read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(integration_id).cloned()
 }
 
 /// Active API key/access token currently resolved for `integration_id`.
@@ -312,6 +326,7 @@ pub fn credential_entry_secret(entry: &Value) -> Option<String> {
 /// / environment credentials. Pass an empty slice to clear all overrides.
 pub fn apply_active_credentials(creds: &[Value]) {
     let mut next: HashMap<String, String> = HashMap::new();
+    let mut next_entries: HashMap<String, Value> = HashMap::new();
     for entry in creds {
         if entry.get("active").and_then(Value::as_bool) == Some(false) {
             continue;
@@ -330,6 +345,7 @@ pub fn apply_active_credentials(creds: &[Value]) {
         if !entry.is_object() || !entry.as_object().is_some_and(|obj| obj.contains_key("value")) {
             continue;
         }
+        next_entries.insert(integration_id.to_owned(), entry.clone());
         match credential_entry_secret(entry) {
             Some(secret) => {
                 next.insert(integration_id.to_owned(), secret);
@@ -344,6 +360,8 @@ pub fn apply_active_credentials(creds: &[Value]) {
     }
     let mut guard = active_credential_keys().write().unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = next;
+    let mut entries_guard = active_credential_entries().write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *entries_guard = next_entries;
 }
 
 /// Clear all process-wide active credential overrides (providers fall back
@@ -352,6 +370,8 @@ pub fn apply_active_credentials(creds: &[Value]) {
 pub fn clear_active_credentials() {
     let mut guard = active_credential_keys().write().unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.clear();
+    let mut entries_guard = active_credential_entries().write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries_guard.clear();
 }
 
 /// Convenience coordinator hook mirroring [`Registry::apply_active_credentials`].
