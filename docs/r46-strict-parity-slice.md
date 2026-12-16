@@ -14,9 +14,9 @@ pristine v2.5.1 at `docs/r46-shim.diff`.
 | `cargo test --locked --tests` | **1783 passed / 0 failed** | 29 test targets |
 
 `scripts/official-full.sh --check`: 69 embedded = 69 on disk. Computed
-table now **51 runnable-unique, 18 NOT-RUN** (r49: flag-channel joined
-upstream-c; was 50/19 at r46); runner mentions
-A 23 / B 13 / C 16 / NOT-RUN 18 = 70 (`model` counted in A and B).
+table now **52 runnable-unique, 17 NOT-RUN** (r49: flag-channel +
+session-instances joined upstream-c; was 50/19 at r46); runner mentions
+A 23 / B 13 / C 17 / NOT-RUN 17 = 70 (`model` counted in A and B).
 
 ## Rust fixes
 
@@ -132,9 +132,11 @@ graph (unchanged from the prior baseline).
   `tests/official_events.rs` (4 TS-internal EventFeed/SSE injection forms +
   live-xAI entitlement), 2 in `tests/official_experimental.rs`
   (Iroh-fixture placeholder, workerd WebSocketPair).
-- **Still shim/intercept-assisted C/B legs:**
-  session-instances (NOT-RUN). flag-channel is Rust-served via exact-shape
-  embedded gate + stored_state seam (`docs/r49-flag-channel-seam.md`).
+- **Still shim/intercept-assisted C/B legs:** none remaining in B/C
+  runners. flag-channel is Rust-served via exact-shape
+  embedded gate + stored_state seam (`docs/r49-flag-channel-seam.md`);
+  session-instances is Rust-served via Instance-selector transport +
+  outcome seams (`docs/r49-session-instances-seam.md`).
   `session-admit-location` routes now reach Rust through the r48
   `createEmbeddedRoutes` forwarder (Session create/inbox remain shim
   HTTP proxies); `artifact` is Rust-served end to end through the r48

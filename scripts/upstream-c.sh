@@ -111,6 +111,7 @@ FILES=(
 	rpc-handler-errors
 	schema-error
 	session-admit-location
+	session-instances
 	session-shell
 	vcs
 	video-generate

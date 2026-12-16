@@ -1201,6 +1201,208 @@ pub(crate) async fn shim_stored_state(State(s): State<crate::AppState>, body: ax
     Json(json!({"blobs": blobs, "messages": messages})).into_response()
 }
 
+/// Test-only seam for per-session Instance plugin execution reported by
+/// the shim (`session-instances.test.ts`): TS instance plugins execute in
+/// the shim process (hooks/tools/commands/TestLLM are in-process closures);
+/// Rust owns all HTTP-visible state — pending permissions (exact stored
+/// shape), recorded turns, and command inbox items.
+pub(crate) async fn shim_session_instance_override(
+    State(s): State<crate::AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |field: &str| {
+        err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", &format!("{field} is required"), vec![("field", json!(field))]),
+        )
+        .into_response()
+    };
+    let not_found = |id: &str| {
+        err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body("SessionNotFoundError", &format!("Session not found: {id}"), vec![("sessionID", json!(id))]),
+        )
+        .into_response()
+    };
+    match parsed.get("mode").and_then(Value::as_str) {
+        Some("permission_lookup") | Some("form_lookup") => {
+            let is_permission = parsed.get("mode").and_then(Value::as_str) == Some("permission_lookup");
+            let Some(id) = parsed.get("id").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("id");
+            };
+            let Some(instance_id) = parsed.get("instanceID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("instanceID");
+            };
+            let found = if is_permission {
+                crate::routes_misc::lock_permission_requests()
+                    .iter()
+                    .find(|e| {
+                        e.get("id").and_then(Value::as_str) == Some(id)
+                            && e.get("__instance").and_then(Value::as_str).unwrap_or_else(|| e.get("sessionID").and_then(Value::as_str).unwrap_or("")) == instance_id
+                    })
+                    .cloned()
+            } else {
+                crate::routes_misc::lock_forms()
+                    .iter()
+                    .find(|e| {
+                        e.get("id").and_then(Value::as_str) == Some(id)
+                            && e.get("__instance").and_then(Value::as_str).unwrap_or_else(|| e.get("sessionID").and_then(Value::as_str).unwrap_or("")) == instance_id
+                    })
+                    .cloned()
+            };
+            match found {
+                Some(mut entry) => {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.remove("__instance");
+                    }
+                    Json(json!({"data": entry})).into_response()
+                }
+                None => err_status(
+                    StatusCode::NOT_FOUND,
+                    json!({"message": format!("not found: {id}")}),
+                )
+                .into_response(),
+            }
+        }
+        Some("permission") => {
+            let perm = parsed.get("permission").cloned().unwrap_or(Value::Null);
+            let Some(id) = perm.get("id").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("permission.id");
+            };
+            let Some(session_id) = perm.get("sessionID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("permission.sessionID");
+            };
+            let Some(action) = perm.get("action").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("permission.action");
+            };
+            let Some(resources) = perm.get("resources").and_then(Value::as_array).cloned() else {
+                return invalid("permission.resources");
+            };
+            if !s.engine.exists(session_id) {
+                return not_found(session_id);
+            }
+            let mut entry = json!({
+                "id": id,
+                "sessionID": session_id,
+                "action": action,
+                "resources": resources,
+            });
+            if let Some(message) = perm.get("message").and_then(Value::as_str) {
+                entry.as_object_mut().expect("permission entry object").insert("message".to_string(), json!(message));
+            }
+            let instance_id = parsed
+                .get("instanceID")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .or_else(|| perm.get("__instance").and_then(Value::as_str).filter(|v| !v.is_empty()));
+            if let Some(instance_id) = instance_id {
+                entry
+                    .as_object_mut()
+                    .expect("permission entry object")
+                    .insert("__instance".to_string(), json!(instance_id));
+            }
+            let mut guard = crate::routes_misc::lock_permission_requests();
+            if guard.iter().any(|e| {
+                e.get("id").and_then(Value::as_str) == Some(id)
+                    && e.get("sessionID").and_then(Value::as_str) == Some(session_id)
+            }) {
+                return err_status(
+                    StatusCode::CONFLICT,
+                    crate::types::err_body("ConflictError", &format!("Permission request already pending: {id}"), vec![("resource", json!(id))]),
+                )
+                .into_response();
+            }
+            guard.push(entry);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some("execution") | Some("generate") => {
+            let Some(session_id) = parsed.get("sessionID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("sessionID");
+            };
+            let user = parsed.get("user").cloned().unwrap_or(Value::Null);
+            let user_id = user.get("id").and_then(Value::as_str).unwrap_or("");
+            let user_text = user.get("text").and_then(Value::as_str).unwrap_or("");
+            let assistant = parsed.get("assistant").cloned().unwrap_or(Value::Null);
+            let assistant_id = assistant.get("id").and_then(Value::as_str).unwrap_or("");
+            let assistant_text = assistant.get("text").and_then(Value::as_str).unwrap_or("");
+            let tool = assistant.pointer("/tool/name").and_then(Value::as_str).map(|tool_name| {
+                (
+                    tool_name.to_owned(),
+                    assistant.pointer("/tool/output").and_then(Value::as_str).unwrap_or("").to_owned(),
+                )
+            });
+            let agent = parsed.get("agent").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or("build");
+            let provider_id = parsed
+                .pointer("/model/providerID")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("provider");
+            let model_id = parsed
+                .pointer("/model/id")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("model");
+            // Consume the forwarded prompt inbox item this execution
+            // corresponds to (shim forwards admitted prompts to Rust with
+            // resume:false; TS resume drains them upstream-side).
+            let consumed_user = user_id.to_owned();
+            let consumed_text = user_text.to_owned();
+            let record_result = s.engine.record_instance_turn(
+                session_id,
+                user_id,
+                user_text,
+                assistant_id,
+                assistant_text,
+                tool.as_ref().map(|(n, o)| (n.as_str(), o.as_str())),
+                agent,
+                provider_id,
+                model_id,
+            );
+            if record_result.is_ok() && !consumed_text.is_empty() {
+                for item in s.engine.list_inbox(session_id) {
+                    let item_id = item.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let item_text = item.pointer("/payload/text").and_then(Value::as_str).unwrap_or("");
+                    if !item_id.is_empty()
+                        && (item_id == consumed_user || item_text == consumed_text)
+                    {
+                        s.engine.cancel_inbox(session_id, &item_id);
+                    }
+                }
+            }
+            match record_result {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(crate::session::SessionError::NotFound(id)) => not_found(&id),
+                Err(crate::session::SessionError::Storage(message)) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&message))).into_response()
+                }
+                Err(error) => err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&error.to_string())).into_response(),
+            }
+        }
+        Some("command") => {
+            let Some(session_id) = parsed.get("sessionID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("sessionID");
+            };
+            if !s.engine.exists(session_id) {
+                return not_found(session_id);
+            }
+            let text = parsed.get("text").and_then(Value::as_str).unwrap_or("");
+            s.engine.enqueue(session_id, "user", json!({"text": text}), "steer");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown session instance override mode: {other}")),
+        )
+        .into_response(),
+        None => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("session instance override requires mode"),
+        )
+        .into_response(),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1217,6 +1419,7 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/client_mcp_call", post(shim_client_mcp_call))
         .route("/__rust_shim/remote_access_denied", post(shim_remote_access_denied))
         .route("/__rust_shim/stored_state", post(shim_stored_state))
+        .route("/__rust_shim/session_instance_override", post(shim_session_instance_override))
 }
 
 pub(crate) async fn artifact_list(
