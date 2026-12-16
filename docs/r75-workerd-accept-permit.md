@@ -27,11 +27,10 @@ Noise handshake + hello/ping echo, and releases the claim at
 link end. CR-labelled (pair emulation, cfg(test) fault
 injection; binary pair path unwired per r66).
 
-Remaining workerd-machine-link legs without mirrors: ML6/ML15
-(throwing send/serialize JS-object faults — structural), ML8
-scope-closed 503 in scope/Pair-class form (wire 404 half is
-BB-covered), ML9 cold-boot resume (crypto-structural). ML3
-(r74) and ML16 (this slice) are closed. ML8 pair-level gate
+Remaining workerd-machine-link legs without mirrors: ML9
+cold-boot resume (crypto-structural; ML6/ML15 throwing-socket
+faults closed in r78, `docs/r78-workerd-socket-faults.md`).
+ML3 (r74) and ML16 (this slice) are closed. ML8 pair-level gate
 closed in r76 (`docs/r76-workerd-maker-gate.md`).
 
 ## Verification
