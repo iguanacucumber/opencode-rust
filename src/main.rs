@@ -3529,6 +3529,8 @@ async fn main() -> anyhow::Result<()> {
     }
     let bus = EventBus::new();
     let engine = Arc::new(session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
+    let jobs = Arc::new(job::JobStore::new());
+    engine.attach_runtime(&engine, jobs.clone());
     routes_misc::load_automations(&engine.db);
     routes_misc::shell_cleanup_expired();
     let models_json_body = match registry.models.read() {
@@ -3554,7 +3556,7 @@ async fn main() -> anyhow::Result<()> {
         pairing: Arc::new(pairing::PairingStore::default()),
         service_status: service_status::SharedServiceStatus::new(),
         workerd: workerd_profile,
-        jobs: Arc::new(job::JobStore::new()),
+        jobs,
         machine_store: machine::global(),
     };
 

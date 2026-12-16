@@ -520,16 +520,28 @@ pub fn start_subagent(
         .filter(|value| !value.is_empty())
         .unwrap_or("Subagent")
         .to_owned();
+    Some(start_subagent_job(engine, jobs, bus, parent_id, &child_id, &agent, &description))
+}
+
+pub fn start_subagent_job(
+    engine: &std::sync::Arc<crate::session::Engine>,
+    jobs: &JobStore,
+    bus: &crate::events::EventBus,
+    parent_id: &str,
+    child_id: &str,
+    agent: &str,
+    description: &str,
+) -> JobInfo {
     let cancel_engine = engine.clone();
-    let cancel_child = child_id.clone();
+    let cancel_child = child_id.to_string();
     let info = jobs.start(JobStart {
-        id: child_id.clone(),
+        id: child_id.to_string(),
         session_id: parent_id.to_owned(),
-        title: Some(description.clone()),
+        title: Some(description.to_owned()),
         spec: JobSpec::Subagent {
-            child_session_id: child_id,
-            agent,
-            description,
+            child_session_id: child_id.to_string(),
+            agent: agent.to_owned(),
+            description: description.to_owned(),
         },
         background: true,
         cancel: Some(Box::new(move || {
@@ -537,7 +549,36 @@ pub fn start_subagent(
         })),
     });
     publish_updated(bus, &info);
-    Some(info)
+    info
+}
+
+/// Run a subagent child to idle on a detached task, draining any steered
+/// follow-up user inbox items, then settle its job and deliver the
+/// `<background-result kind="subagent">` notice to the parent.
+pub fn spawn_subagent_runner(engine: std::sync::Arc<crate::session::Engine>, jobs: std::sync::Arc<JobStore>, child_id: String) {
+    tokio::spawn(async move {
+        let mut last_error: Option<String> = None;
+        loop {
+            if crate::session::lock_unpoisoned(&engine.cancelled).contains(&child_id) {
+                finish_subagent_result(&engine, &jobs, &engine.bus, &child_id, true, last_error.as_deref());
+                break;
+            }
+            let result = engine.run_prompt_supervised(&child_id, String::new(), Vec::new(), Vec::new()).await;
+            match &result {
+                Ok(_) => last_error = None,
+                Err(error) => {
+                    let message = error.to_string();
+                    last_error = Some(message.clone());
+                    engine.emit_session_event(&child_id, "session.execution.failed", json!({"error": message}));
+                }
+            }
+            if engine.has_pending_user_inbox(&child_id) {
+                continue;
+            }
+            finish_subagent_result(&engine, &jobs, &engine.bus, &child_id, result.is_ok(), last_error.as_deref());
+            break;
+        }
+    });
 }
 
 /// Settle a child session's subagent job when its prompt run ends.
@@ -548,6 +589,17 @@ pub fn finish_subagent(
     child_id: &str,
     ok: bool,
 ) -> Option<JobInfo> {
+    finish_subagent_result(engine, jobs, bus, child_id, ok, None)
+}
+
+pub fn finish_subagent_result(
+    engine: &std::sync::Arc<crate::session::Engine>,
+    jobs: &JobStore,
+    bus: &crate::events::EventBus,
+    child_id: &str,
+    ok: bool,
+    error_detail: Option<&str>,
+) -> Option<JobInfo> {
     let status = if !ok {
         JobStatus::Error
     } else if crate::session::lock_unpoisoned(&engine.cancelled).contains(child_id) {
@@ -557,6 +609,30 @@ pub fn finish_subagent(
     };
     let info = jobs.finish_kind(child_id, JobKind::Subagent, status)?;
     publish_updated(bus, &info);
+    let state = status.as_str();
+    if let Some((parent_id, parent_revert)) = engine.deliver_subagent_result(child_id, state, error_detail) {
+        if !parent_revert {
+            let engine_wake = engine.clone();
+            tokio::spawn(async move {
+                // A parent mid-turn cannot be woken concurrently; wait for its
+                // current execution to settle, then consume the notice.
+                while engine_wake.is_running(&parent_id) {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                if !engine_wake.exists(&parent_id)
+                    || !engine_wake
+                        .list_inbox(&parent_id)
+                        .iter()
+                        .any(|item| item.get("type").and_then(Value::as_str) == Some("synthetic"))
+                {
+                    return;
+                }
+                if let Err(error) = engine_wake.run_prompt_wake_supervised(&parent_id).await {
+                    engine_wake.emit_session_event(&parent_id, "session.execution.failed", json!({"error": error.to_string()}));
+                }
+            });
+        }
+    }
     Some(info)
 }
 
