@@ -841,3 +841,16 @@ sha `fa6d7107…` vs pre-R78 `2fb653e4…`): startup 57.014 ms (was
 **0.213 ms** p95 0.290 (was 0.278/0.460), `/api/info` avg **0.111 ms**
 p95 0.145 (was 0.200/0.320). `cargo test --locked --tests`: 1842
 passed, 0 failed, 5 ignored.
+
+## R81-R84 cumulative addendum (2026-12-16)
+
+Post-R84 release binary (sha `1bba7bb1…`, 29,194,032 B; built with
+`CARGO_BUILD_JOBS=1 nice`): `scripts/bench-release.sh --skip-build`
+startup **56.379 ms**, idle pre-refresh 30,248 KiB, `/api/model` avg
+**0.180 ms** p95 0.294, `/api/info` avg **0.114 ms** p95 0.162 —
+versus pre-R80 57.254 ms / 29,864 KiB / 0.278/0.460 / 0.200/0.320
+(see `docs/r84-verification.md`). R81-R84 also added config
+substitution, client-MCP attach stack, VT query reply forwarding,
+modern MCP listen auto-relist, workerd workspace idle alarm wiring,
+shared urandom handle and pointer-cached interning. Full parity
+evidence: `cargo test` 1856 pass, upstream A 64/64, B 42/42, C 82/82.
