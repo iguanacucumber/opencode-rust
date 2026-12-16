@@ -2044,7 +2044,45 @@ impl ServerHandle {
             "capabilities": capabilities,
             "clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
         });
-        let (init, modern, discovered) = match self.request("initialize", &init_params, self.timeouts().startup) {
+        // Fetch-bridge mode mirrors the upstream stateless client: try
+        // `server/discover` first, fall back to `initialize` below.
+        let discovered_first = if self.is_remote() && crate::fetch_bridge::enabled() {
+            let discover_params = json!({
+                "_meta": {
+                    "io.modelcontextprotocol/clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
+                    "io.modelcontextprotocol/clientCapabilities": {"extensions": {EVENTS_EXTENSION: {}}},
+                }
+            });
+            self.request("server/discover", &discover_params, self.timeouts().startup)
+                .ok()
+                .filter(|result| result.is_object())
+                .and_then(|discovered| {
+                    let supports_modern = discovered
+                        .get("supportedVersions")
+                        .and_then(Value::as_array)
+                        .is_some_and(|versions| {
+                            versions.iter().any(|version| version.as_str() == Some(MODERN_PROTOCOL_VERSION))
+                        });
+                    supports_modern.then(|| {
+                        if let Some(remote) = &self.remote {
+                            *lock(&remote.protocol_version) = Some(MODERN_PROTOCOL_VERSION.to_string());
+                        }
+                        let mut normalized = json!({
+                            "protocolVersion": MODERN_PROTOCOL_VERSION,
+                            "capabilities": discovered.get("capabilities").cloned().unwrap_or_else(|| json!({})),
+                        });
+                        if let Some(meta) = discovered.get("_meta") {
+                            normalized["_meta"] = meta.clone();
+                        }
+                        normalized
+                    })
+                })
+        } else {
+            None
+        };
+        let (init, modern, discovered) = match discovered_first {
+            Some(normalized) => (normalized, true, true),
+            None => match self.request("initialize", &init_params, self.timeouts().startup) {
             Ok(result) => {
                 if !result.is_object() {
                     self.fail_startup("initialize failed: result was not an object".to_string());
@@ -2106,6 +2144,7 @@ impl ServerHandle {
                 }
                 (normalized, true, true)
             }
+            },
         };
         let _ = discovered;
         let capabilities = match parse_server_capabilities(&init) {
@@ -3100,6 +3139,25 @@ async fn parse_sse_response_async(response: &mut reqwest::Response, expected_id:
     acc
 }
 
+/// Buffered-body SSE parse for bridged exchanges: same accumulator and
+/// event feeding as the streaming path, over one complete body.
+fn parse_sse_response_bytes(bytes: &[u8], expected_id: u64, method: &str) -> SseAccumulator {
+    let mut acc = SseAccumulator::default();
+    if bytes.len() > MAX_FRAME_BYTES {
+        acc.failure = Some(RemoteFailure {
+            message: format!("MCP SSE response for {method} exceeded {MAX_FRAME_BYTES} bytes"),
+            dead: true,
+        });
+        return acc;
+    }
+    let mut line = Vec::new();
+    feed_sse_bytes(&mut acc, &mut line, bytes, expected_id, method);
+    if acc.response.is_none() && acc.failure.is_none() {
+        finish_sse_parser(&mut acc, &mut line, expected_id, method);
+    }
+    acc
+}
+
 async fn read_bounded_body_async(response: &mut reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
@@ -3193,28 +3251,67 @@ async fn remote_http_exchange(
         };
         headers.insert(reqwest::header::HeaderName::from_static("mcp-session-id"), value);
     }
-    let response = match client.post(&config.url).headers(headers).timeout(timeout).json(body).send().await {
-        Ok(response) => response,
-        Err(error) => {
-            let timed_out = error.is_timeout();
-            let message = if timed_out {
-                format!("MCP request {method} to '{server_name}' timed out after {} ms", timeout.as_millis())
-            } else if error.is_connect() {
-                format!("MCP server '{server_name}' connection failed while sending {method}")
-            } else {
-                let detail = sanitize_error_text(&error.without_url().to_string());
-                format!("MCP request {method} to '{server_name}' failed: {detail}")
-            };
-            return fail(message, !timed_out, false);
+    // Fetch-bridge branch (env-gated test seam): outbound delegation to
+    // the embedder fetch in the shim process; downstream parsing shared.
+    enum ExchangeIo {
+        Live(reqwest::Response),
+        Bridged(u16, reqwest::header::HeaderMap, Vec<u8>),
+    }
+    let mut io = if crate::fetch_bridge::enabled() {
+        let header_pairs: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str().to_string(), value.to_str().unwrap_or("").to_string()))
+            .collect();
+        let body_bytes = serde_json::to_vec(body).unwrap_or_default();
+        match crate::fetch_bridge::outbound_fetch("POST", &config.url, &header_pairs, &body_bytes, timeout).await {
+            Some(Ok((status, pairs, bytes))) => {
+                let mut map = reqwest::header::HeaderMap::new();
+                for (name, value) in pairs {
+                    if let (Ok(name), Ok(value)) = (
+                        reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                        reqwest::header::HeaderValue::from_str(&value),
+                    ) {
+                        map.insert(name, value);
+                    }
+                }
+                ExchangeIo::Bridged(status, map, bytes)
+            }
+            Some(Err(error)) => {
+                return fail(format!("MCP request {method} to '{server_name}' failed: {error}"), true, false);
+            }
+            None => {
+                return fail(format!("MCP request {method} to '{server_name}' failed: fetch bridge unavailable"), true, false);
+            }
+        }
+    } else {
+        match client.post(&config.url).headers(headers).timeout(timeout).json(body).send().await {
+            Ok(response) => ExchangeIo::Live(response),
+            Err(error) => {
+                let timed_out = error.is_timeout();
+                let message = if timed_out {
+                    format!("MCP request {method} to '{server_name}' timed out after {} ms", timeout.as_millis())
+                } else if error.is_connect() {
+                    format!("MCP server '{server_name}' connection failed while sending {method}")
+                } else {
+                    let detail = sanitize_error_text(&error.without_url().to_string());
+                    format!("MCP request {method} to '{server_name}' failed: {detail}")
+                };
+                return fail(message, !timed_out, false);
+            }
         }
     };
-    let mut response = response;
-    let session_header = response
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let header_str = |io: &ExchangeIo, name: &str| -> Option<String> {
+        let value = match io {
+            ExchangeIo::Live(response) => response.headers().get(name),
+            ExchangeIo::Bridged(_, headers, _) => headers.get(name),
+        };
+        value.and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(str::to_string)
+    };
+    let io_status = match &io {
+        ExchangeIo::Live(response) => response.status().as_u16(),
+        ExchangeIo::Bridged(status, _, _) => *status,
+    };
+    let session_header = header_str(&io, "mcp-session-id");
     let mut outcome = RemoteExchange {
         result: Ok(Value::Null),
         session_id: session_header,
@@ -3224,9 +3321,12 @@ async fn remote_http_exchange(
         prompts_changed: false,
         resource_updates: Vec::new(),
     };
-    let status = response.status();
+    let status = reqwest::StatusCode::from_u16(io_status).unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR);
     if !status.is_success() {
-        let body_bytes = read_bounded_body_async(&mut response, MAX_FRAME_BYTES).await.unwrap_or_default();
+        let body_bytes = match &mut io {
+            ExchangeIo::Live(response) => read_bounded_body_async(response, MAX_FRAME_BYTES).await.unwrap_or_default(),
+            ExchangeIo::Bridged(_, _, bytes) => bytes.clone(),
+        };
         let had_session = session_id.is_some_and(|session| !session.is_empty());
         if had_session && session_expired_status(status.as_u16(), &body_bytes) {
             outcome.clear_session = true;
@@ -3267,27 +3367,28 @@ async fn remote_http_exchange(
         });
         return outcome;
     }
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
+    let content_type_owned = header_str(&io, "content-type")
+        .unwrap_or_default()
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let content_type = content_type_owned.as_str();
     if expected_id.is_none() {
         if content_type == "application/json" || content_type.ends_with("+json") {
-            let body_bytes = match read_bounded_body_async(&mut response, MAX_FRAME_BYTES).await {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    outcome.result = Err(RemoteFailure {
-                        message: format!("MCP notification {method} response read failed: {error}"),
-                        dead: true,
-                    });
-                    return outcome;
-                }
+            let body_bytes = match &mut io {
+                ExchangeIo::Live(response) => match read_bounded_body_async(response, MAX_FRAME_BYTES).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        outcome.result = Err(RemoteFailure {
+                            message: format!("MCP notification {method} response read failed: {error}"),
+                            dead: true,
+                        });
+                        return outcome;
+                    }
+                },
+                ExchangeIo::Bridged(_, _, bytes) => bytes.clone(),
             };
             if let Some(error) = parse_rpc_error_from_body(&body_bytes) {
                 outcome.result = Err(RemoteFailure {
@@ -3301,15 +3402,18 @@ async fn remote_http_exchange(
     }
     let expected_id = expected_id.unwrap_or_default();
     if content_type == "application/json" || content_type.ends_with("+json") {
-        let body_bytes = match read_bounded_body_async(&mut response, MAX_FRAME_BYTES).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                outcome.result = Err(RemoteFailure {
-                    message: sanitize_error_text(&error),
-                    dead: true,
-                });
-                return outcome;
-            }
+        let body_bytes = match &mut io {
+            ExchangeIo::Live(response) => match read_bounded_body_async(response, MAX_FRAME_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    outcome.result = Err(RemoteFailure {
+                        message: sanitize_error_text(&error),
+                        dead: true,
+                    });
+                    return outcome;
+                }
+            },
+            ExchangeIo::Bridged(_, _, bytes) => bytes.clone(),
         };
         let value: Value = match serde_json::from_slice(&body_bytes) {
             Ok(value) => value,
@@ -3337,7 +3441,10 @@ async fn remote_http_exchange(
         return outcome;
     }
     if content_type == "text/event-stream" {
-        let parsed = parse_sse_response_async(&mut response, expected_id, method).await;
+        let parsed = match &mut io {
+            ExchangeIo::Live(response) => parse_sse_response_async(response, expected_id, method).await,
+            ExchangeIo::Bridged(_, _, bytes) => parse_sse_response_bytes(bytes, expected_id, method),
+        };
         outcome.tools_changed = parsed.tools_changed;
         outcome.resources_changed = parsed.resources_changed;
         outcome.prompts_changed = parsed.prompts_changed;

@@ -2429,6 +2429,38 @@ fn cm_pm_has_stop_assistant(messages: &Value) -> bool {
         .is_some_and(|arr| arr.iter().any(|m| m["type"] == "assistant" && m["finish"] == "stop"))
 }
 
+fn spawn_with_fetch_bridge(bridge_url: &str, bridge_token: &str) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for official-mcp server");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-mcp-{suffix}.db"));
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("OPENCODE_RUST_PASSWORD", "")
+        .env("OPENCODE_RUST_FETCH_BRIDGE_URL", bridge_url)
+        .env("OPENCODE_RUST_FETCH_BRIDGE_TOKEN", bridge_token)
+        .env_remove("OPENCODE_RUST_CHANNEL")
+        .env_remove("RUST_SHIM_CHANNEL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust binary");
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
 fn spawn_with_test_seams() -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
@@ -2548,6 +2580,88 @@ fn client_mcp_seam_tools_and_call_relay_to_attached_host() {
     host_stop.store(true, Ordering::SeqCst);
     ws_send_close_cm(&mut stream);
     let _ = host_thread.join();
+}
+
+/// Round 52: outbound fetch delegation through the env-gated fetch
+/// bridge (`fetch-option.test.ts`): credential creation probes the
+/// console config endpoint via the bridge with the Bearer key; the stub
+/// bridge records the exact delegated request.
+#[test]
+fn fetch_bridge_credential_probes_console_config() {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind bridge stub");
+    let bridge_port = listener.local_addr().expect("bridge addr").port();
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded_thread = recorded.clone();
+    let stub = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_length = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                            content_length = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= pos + 4 + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let body = String::from_utf8_lossy(&buf[pos + 4..]).into_owned();
+            recorded_thread.lock().unwrap_or_else(|err| err.into_inner()).push(body);
+            let reply = r#"{"status":200,"statusText":"OK","headers":[["content-type","application/json"]],"bodyBase64":"e30="}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let bridge_url = format!("http://127.0.0.1:{bridge_port}/__embedder_fetch");
+    let server = spawn_with_fetch_bridge(&bridge_url, "test-token");
+    let (status, body) = http_post(
+        server.port,
+        "/api/credential",
+        r#"{"integrationID":"opencode","value":{"type":"key","key":"secret","metadata":{"server":"https://console.invalid"}}}"#,
+    );
+    assert_eq!(status, 200, "credential create body: {body}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let calls = recorded.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        if calls.iter().any(|call| {
+            call.contains("\"method\":\"GET\"")
+                && call.contains("https://console.invalid/api/v2/config")
+                && call.contains("\"authorization\"")
+                && call.contains("Bearer secret")
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "bridge never recorded console config probe: {calls:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(stub);
 }
 
 /// Round26-4: a fake WS host attached as `echohost` (a configured local
