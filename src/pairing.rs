@@ -178,6 +178,18 @@ pub fn password_required(password: Option<&str>) -> bool {
 /// `""` counts as no password, `:31`). This helper's `String` return has
 /// no `Option`, so the empty string is the sentinel for "no token" and
 /// [`verify_session`] rejects it under every password, empty included.
+/// Pure upstream `ServerAuth.authorized` (`auth.ts:44-50`): configured
+/// username + password equality (timing-safe via [`tokens_match`]) or a
+/// valid session token as the presented password. No pairing-store leg
+/// (that stays in the HTTP `credential_authorized`).
+#[must_use]
+pub fn authorized(username: &str, presented: &str, config_username: &str, expected_password: &str) -> bool {
+    if expected_password.is_empty() || username != config_username {
+        return false;
+    }
+    tokens_match(presented, expected_password) || verify_session(presented, expected_password)
+}
+
 pub fn issue_session(password: &str, now_ms: i64) -> String {
     if password.is_empty() {
         return String::new();
