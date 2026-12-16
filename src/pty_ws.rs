@@ -97,7 +97,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Shell spawned when the caller passes an empty `cmd`.
 pub const DEFAULT_SHELL: &str = "/bin/bash";
@@ -1873,6 +1873,131 @@ fn unregister_pty_socket(id: u64) {
     lock(&*PTY_SOCKETS).remove(&id);
 }
 
+/// Terminal outcome of one side of a PTY websocket pump. Upstream
+/// `runPtySocket` races its drain and read fibers (`raceFirst`):
+/// whichever settles first wins and the loser is interrupted —
+/// including a drain blocked inside `write`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpOutcome {
+    /// Client sent a websocket Close frame.
+    ClientClose,
+    /// Client stream ended (EOF / receive error).
+    ReadEnded,
+    /// Input channel to the writer thread closed.
+    InputClosed,
+    /// Output source ended (`read_range` returned `None`).
+    OutputEnded,
+    /// Terminal process exited; normal close already sent.
+    ProcessExited,
+    /// Sink send failed.
+    WriteFailed,
+    /// Registry reload signalled a close with this code.
+    RegistryClose(u16),
+    /// Registry signalling channel closed.
+    RegistryGone,
+}
+
+/// First-terminal-wins outcome cell shared by the two pump tasks
+/// and the supervisor of one PTY websocket (r57 two-task pump).
+struct PumpTerminal {
+    tx: watch::Sender<Option<PumpOutcome>>,
+}
+
+impl PumpTerminal {
+    fn new() -> Self {
+        Self {
+            tx: watch::channel(None).0,
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Option<PumpOutcome>> {
+        self.tx.subscribe()
+    }
+
+    /// Record `outcome` if no terminal outcome exists yet; returns
+    /// whether this call won the race.
+    fn trigger(&self, outcome: PumpOutcome) -> bool {
+        self.tx.send_if_modified(|current| {
+            if current.is_none() {
+                *current = Some(outcome);
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+/// Current terminal outcome as seen by a pump side, defaulting to
+/// `fallback` when the cell is still empty (lost race with a
+/// `changed()` wakeup).
+fn stopped_outcome(rx: &watch::Receiver<Option<PumpOutcome>>, fallback: PumpOutcome) -> PumpOutcome {
+    (*rx.borrow()).unwrap_or(fallback)
+}
+
+/// Result of a pump send raced against the terminal cell.
+enum PumpSend {
+    Sent,
+    WriteFailed,
+    Stopped,
+}
+
+/// Send one frame unless a terminal outcome has been recorded.
+/// A blocked send loses to the terminal cell (upstream interrupts
+/// the blocked drain); the in-flight frame is dropped, matching
+/// `raceFirst` cancellation.
+async fn send_unless_stopped<S>(sink: &mut S, message: Message, stopped: &mut watch::Receiver<Option<PumpOutcome>>) -> PumpSend
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    if stopped.borrow().is_some() {
+        return PumpSend::Stopped;
+    }
+    tokio::select! {
+        biased;
+        _ = stopped.changed() => PumpSend::Stopped,
+        result = sink.send(message) => {
+            if result.is_ok() { PumpSend::Sent } else { PumpSend::WriteFailed }
+        }
+    }
+}
+
+/// Forward one input chunk to the writer-thread channel unless a
+/// terminal outcome has been recorded (same race as
+/// [`send_unless_stopped`]).
+async fn send_input_unless_stopped(
+    tx: &mpsc::Sender<Vec<u8>>,
+    bytes: Vec<u8>,
+    stopped: &mut watch::Receiver<Option<PumpOutcome>>,
+) -> PumpSend {
+    if stopped.borrow().is_some() {
+        return PumpSend::Stopped;
+    }
+    tokio::select! {
+        biased;
+        _ = stopped.changed() => PumpSend::Stopped,
+        result = tx.send(bytes) => {
+            if result.is_ok() { PumpSend::Sent } else { PumpSend::WriteFailed }
+        }
+    }
+}
+
+/// Run `f` at most once across pump-teardown paths (detach is
+/// already idempotent underneath; this pins the single call site).
+struct DetachOnce(std::sync::atomic::AtomicBool);
+
+impl DetachOnce {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn run(&self, f: impl FnOnce()) {
+        if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            f();
+        }
+    }
+}
+
 /// Number of live ordinary PTY sockets currently registered (one per
 /// running [`ws_handler`]).
 #[must_use]
@@ -2670,87 +2795,174 @@ pub async fn ws_handler_ordinary(mut ws: WebSocket, handle: PtyHandle, cursor: O
         }
     });
 
-    let mut sent_close_frame = false;
-    let mut client_close_received = false;
-    'outer: loop {
-        tokio::select! {
-            biased;
-            close_code = close_rx.recv() => {
-                if let Some(code) = close_code {
-                    let _ = ws.send(pty_close_frame(code)).await;
-                    sent_close_frame = true;
-                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                        while let Some(Ok(message)) = ws.next().await {
-                            if matches!(message, Message::Close(_)) {
-                                break;
-                            }
-                        }
-                    })
-                    .await;
-                }
-                break 'outer;
+    // Two-task pump (r57): upstream `runPtySocket` races drain vs
+    // read (`raceFirst`); the former single-task `select!` let a
+    // blocked `ws.send()` starve close/read noticing. The output
+    // task owns the sink half (sequential sends, frame order by
+    // construction); the input task owns the stream half (serial
+    // delivery). First terminal outcome wins via `PumpTerminal`.
+    // The pre-loop handshake above stays single-task.
+    let (mut write_half, read_half) = ws.split();
+    let terminal = Arc::new(PumpTerminal::new());
+
+    let out_terminal = Arc::clone(&terminal);
+    let out_handle = handle.clone();
+    let mut out_task = tokio::spawn(async move {
+        let mut stopped = out_terminal.subscribe();
+        let outcome = loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if stopped.borrow().is_some() {
+                break stopped_outcome(&stopped, PumpOutcome::OutputEnded);
             }
-            message = ws.next() => {
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        let text = text.to_string();
-                        if let Some(size) = parse_resize(&text) {
-                            handle.set_size(size);
-                            continue;
-                        }
-                        if input_tx.send(text.into_bytes()).await.is_err() {
-                            break 'outer;
-                        }
-                    }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let bytes = bytes.to_vec();
-                        // `PtyProtocol.decodeInput` decodes binary frames
-                        // as fatal UTF-8 and drops invalid input.
-                        if std::str::from_utf8(&bytes).is_ok() && input_tx.send(bytes).await.is_err() {
-                            break 'outer;
-                        }
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) => {
-                        client_close_received = true;
-                        break 'outer;
-                    }
-                    None => break 'outer,
-                    Some(Err(err)) => {
-                        tracing::debug!("pty_ws: ordinary websocket receive ended: {err}");
-                        break 'outer;
+            let Some(range) = out_handle.read_range(last_offset) else {
+                out_terminal.trigger(PumpOutcome::OutputEnded);
+                break PumpOutcome::OutputEnded;
+            };
+            if !range.bytes.is_empty() {
+                last_offset = range.end_offset;
+                match send_unless_stopped(&mut write_half, output_frame(&range.bytes), &mut stopped).await {
+                    PumpSend::Sent => {}
+                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
+                    PumpSend::WriteFailed => {
+                        out_terminal.trigger(PumpOutcome::WriteFailed);
+                        break PumpOutcome::WriteFailed;
                     }
                 }
             }
-            _tick = tokio::time::sleep(Duration::from_millis(10)) => {
-                let Some(range) = handle.read_range(last_offset) else {
-                    break 'outer;
-                };
-                if !range.bytes.is_empty() {
-                    last_offset = range.end_offset;
-                    if ws.send(output_frame(&range.bytes)).await.is_err() {
-                        break 'outer;
-                    }
-                }
-                if !handle.is_alive() && handle.output_complete() && last_offset >= handle.output_tail() {
-                    let _ = ws.send(normal_close_frame()).await;
-                    sent_close_frame = true;
-                    break 'outer;
-                }
+            if !out_handle.is_alive() && out_handle.output_complete() && last_offset >= out_handle.output_tail() {
+                let _ = write_half.send(normal_close_frame()).await;
+                out_terminal.trigger(PumpOutcome::ProcessExited);
+                break PumpOutcome::ProcessExited;
+            }
+        };
+        // Tail sends (verbatim former post-loop close behavior).
+        match outcome {
+            PumpOutcome::RegistryClose(code) => {
+                let _ = write_half.send(pty_close_frame(code)).await;
+            }
+            PumpOutcome::ClientClose => {
+                let _ = tokio::time::timeout(Duration::from_millis(500), write_half.flush()).await;
+            }
+            PumpOutcome::ProcessExited => {}
+            PumpOutcome::OutputEnded
+            | PumpOutcome::ReadEnded
+            | PumpOutcome::InputClosed
+            | PumpOutcome::WriteFailed
+            | PumpOutcome::RegistryGone => {
+                let _ = write_half.send(Message::Close(None)).await;
             }
         }
-    }
+        outcome
+    });
 
-    handle.detach_subscriber(&attachment_id);
-    unregister_pty_socket(socket_id);
-    if sent_close_frame {
-        // Close frame already sent (normal exit or location reload).
-    } else if client_close_received {
-        // Drive tungstenite's queued close echo onto the wire.
-        let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
-    } else {
-        let _ = ws.send(Message::Close(None)).await;
+    let in_terminal = Arc::clone(&terminal);
+    let in_handle = handle.clone();
+    let in_tx = input_tx.clone();
+    let mut in_task = tokio::spawn(async move {
+        let mut read_half = read_half;
+        let mut stopped = in_terminal.subscribe();
+        let outcome = loop {
+            if let Some(done) = *stopped.borrow() {
+                break done;
+            }
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {
+                    break stopped_outcome(&stopped, PumpOutcome::ReadEnded);
+                }
+                message = read_half.next() => {
+                    match message {
+                        Some(Ok(Message::Text(text))) => {
+                            let text = text.to_string();
+                            if let Some(size) = parse_resize(&text) {
+                                in_handle.set_size(size);
+                                continue;
+                            }
+                            match send_input_unless_stopped(&in_tx, text.into_bytes(), &mut stopped).await {
+                                PumpSend::Sent => {}
+                                PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                PumpSend::WriteFailed => {
+                                    in_terminal.trigger(PumpOutcome::InputClosed);
+                                    break PumpOutcome::InputClosed;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Binary(bytes))) => {
+                            let bytes = bytes.to_vec();
+                            // `PtyProtocol.decodeInput` decodes binary frames
+                            // as fatal UTF-8 and drops invalid input.
+                            if std::str::from_utf8(&bytes).is_ok() {
+                                match send_input_unless_stopped(&in_tx, bytes, &mut stopped).await {
+                                    PumpSend::Sent => {}
+                                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                    PumpSend::WriteFailed => {
+                                        in_terminal.trigger(PumpOutcome::InputClosed);
+                                        break PumpOutcome::InputClosed;
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) => {
+                            in_terminal.trigger(PumpOutcome::ClientClose);
+                            break PumpOutcome::ClientClose;
+                        }
+                        None => {
+                            in_terminal.trigger(PumpOutcome::ReadEnded);
+                            break PumpOutcome::ReadEnded;
+                        }
+                        Some(Err(err)) => {
+                            tracing::debug!("pty_ws: ordinary websocket receive ended: {err}");
+                            in_terminal.trigger(PumpOutcome::ReadEnded);
+                            break PumpOutcome::ReadEnded;
+                        }
+                    }
+                }
+            }
+        };
+        if let PumpOutcome::RegistryClose(_) = outcome {
+            // Former close-arm peer drain: let the client's close
+            // echo arrive (up to 500ms) before the output tail runs.
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                while let Some(Ok(message)) = read_half.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        outcome
+    });
+
+    tokio::select! {
+        biased;
+        close_code = close_rx.recv() => {
+            terminal.trigger(match close_code {
+                Some(code) => PumpOutcome::RegistryClose(code),
+                None => PumpOutcome::RegistryGone,
+            });
+        }
+        _ = &mut out_task => {}
+        _ = &mut in_task => {}
     }
+    // First terminal wins: give both pumps a bounded grace to run
+    // their tails, then abort as backstop.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(out_task.is_finished() && in_task.is_finished()) {
+        if Instant::now() >= deadline {
+            out_task.abort();
+            in_task.abort();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = out_task.await;
+    let _ = in_task.await;
+
+    let detach_once = DetachOnce::new();
+    detach_once.run(|| handle.detach_subscriber(&attachment_id));
+    unregister_pty_socket(socket_id);
     drop(input_tx);
 }
 
