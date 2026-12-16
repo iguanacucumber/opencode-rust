@@ -161,6 +161,14 @@ pub(crate) fn substitute_config_text(text: &str, config_dir: &Path) -> String {
     substitute_config_text_with(text, config_dir, &|name| std::env::var(name).ok())
 }
 
+/// Parse one config text with `{env:}`/`{file:}` substitution (relative
+/// file references resolve against `config_dir`) and JSONC comments
+/// stripped; malformed text yields an empty object.
+pub(crate) fn parse_config_text(text: &str, config_dir: &Path) -> Value {
+    let substituted = substitute_config_text(text, config_dir);
+    serde_json::from_str::<Value>(&strip_jsonc(&substituted)).unwrap_or_else(|_| json!({}))
+}
+
 pub fn load(directory: &str) -> LoadedConfig {
     let mut merged = serde_json::json!({});
     // root -> cwd: direct files first, then .opencode files (they override)

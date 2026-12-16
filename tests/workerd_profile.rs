@@ -28,6 +28,7 @@ struct Server {
     password: Option<String>,
     profile: bool,
     version: Option<String>,
+    envs: Vec<(String, String)>,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -64,6 +65,7 @@ impl Server {
             self.password.as_deref(),
             self.profile,
             self.version.as_deref(),
+            &self.envs,
         )
     }
 
@@ -95,6 +97,7 @@ fn spawn_process(
     password: Option<&str>,
     profile: bool,
     version: Option<&str>,
+    envs: &[(String, String)],
 ) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
     command
@@ -137,6 +140,9 @@ fn spawn_process(
             command.env_remove("OPENCODE_RUST_WORKERD_STATE");
         }
     }
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     command.spawn().expect("spawn opencode-rust binary")
 }
 
@@ -165,6 +171,17 @@ fn start_server_with_setup(
     state: bool,
     setup: impl FnOnce(&std::path::Path),
 ) -> Server {
+    start_server_with_env(profile, password, version, state, &[], setup)
+}
+
+fn start_server_with_env(
+    profile: bool,
+    password: Option<&str>,
+    version: Option<&str>,
+    state: bool,
+    envs: &[(&str, &str)],
+    setup: impl FnOnce(&std::path::Path),
+) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-workerd-profile-{suffix}"));
@@ -172,7 +189,8 @@ fn start_server_with_setup(
     setup(&directory);
     let db_path = std::env::temp_dir().join(format!("opencode-rust-workerd-profile-{suffix}.db"));
     let state_path = state.then(|| std::env::temp_dir().join(format!("opencode-rust-workerd-profile-{suffix}.do.json")));
-    let child = spawn_process(&directory, &db_path, state_path.as_deref(), password, profile, version);
+    let owned_envs: Vec<(String, String)> = envs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+    let child = spawn_process(&directory, &db_path, state_path.as_deref(), password, profile, version, &owned_envs);
     let mut server = Server {
         child,
         directory,
@@ -181,6 +199,7 @@ fn start_server_with_setup(
         password: password.map(str::to_owned),
         profile,
         version: version.map(str::to_owned),
+        envs: owned_envs,
         _serial: serial,
     };
     server.wait_until_ready();
@@ -544,6 +563,39 @@ fn workerd_profile_no_idle_timers_and_plugin_update_npm_error() {
     assert_eq!(value["message"], "Npm.add is not supported in this runtime");
 
     drop(server);
+}
+
+/// R85 (workerd.test.ts:449/531 W14 inline env leg, BB-PROF
+/// labelled): `{env:NAME}` in the directory config is substituted
+/// before `experimental.machines` is resolved, so the same profile
+/// config toggles the machines gate with the child env value.
+#[test]
+fn workerd_profile_machines_flag_substitutes_env_in_config() {
+    for (value, expect_status) in [("true", 200_u16), ("false", 403_u16)] {
+        let server = start_server_with_env(
+            true,
+            Some("secret"),
+            Some("workerd-test"),
+            false,
+            &[("OPENCODE_WORKERD_MACHINES_TEST", value)],
+            |directory| {
+                std::fs::write(
+                    directory.join("opencode.json"),
+                    r#"{"experimental":{"machines":{env:OPENCODE_WORKERD_MACHINES_TEST}}}"#,
+                )
+                .expect("write config");
+            },
+        );
+        let (status, body) = request("GET", "/api/experimental/machine", None, Some(AUTH));
+        assert_eq!(
+            status, expect_status,
+            "machines flag via {{env:}}={value} body: {body}"
+        );
+        if expect_status == 403 {
+            assert!(body.contains("ForbiddenError"), "disabled machines error body: {body}");
+        }
+        drop(server);
+    }
 }
 
 /// R84 (workerd.test.ts:164 W7, BB-PROF labelled): creating a
