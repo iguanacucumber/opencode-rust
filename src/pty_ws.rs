@@ -6342,6 +6342,52 @@ fn process_info_to_ws_info(process: &serde_json::Value) -> serde_json::Value {
 /// the attach-time size (upstream core `pty.input`). Disconnect
 /// detaches only — the daemon child and ring survive. A daemon
 /// refusal before `attached` closes 4404 `terminal unavailable`.
+/// Outcome of one pre-phase daemon-bridge send raced against client close,
+/// registry close, and the blocking socket send (r86).
+enum DaemonPreSend {
+    Sent,
+    WriteFailed,
+    ClientClosed,
+    RegistryClosed(Option<u16>),
+}
+
+async fn daemon_pre_send<S, T, E>(
+    sink: &mut S,
+    stream: &mut T,
+    close_rx: &mut mpsc::UnboundedReceiver<u16>,
+    queued: &mut Vec<Message>,
+    message: Message,
+) -> DaemonPreSend
+where
+    S: futures_util::Sink<Message, Error = E> + Unpin,
+    T: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+{
+    let send = sink.send(message);
+    tokio::pin!(send);
+    loop {
+        tokio::select! {
+            biased;
+            code = close_rx.recv() => return DaemonPreSend::RegistryClosed(code),
+            message = stream.next() => match message {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return DaemonPreSend::ClientClosed,
+                Some(Ok(other)) => {
+                    // Preserve post-attach input frames read while a
+                    // pre-phase send was pending; bound the queue.
+                    if queued.len() < 64 {
+                        queued.push(other);
+                    }
+                }
+            },
+            result = &mut send => {
+                return match result {
+                    Ok(()) => DaemonPreSend::Sent,
+                    Err(_) => DaemonPreSend::WriteFailed,
+                };
+            }
+        }
+    }
+}
+
 pub async fn ws_handler_daemon(
     mut ws: WebSocket,
     registration: PersistentDaemonRegistration,
@@ -6522,25 +6568,30 @@ pub async fn ws_handler_daemon(
         let mut sent_close_frame = false;
         let mut exited_sent = false;
         let mut client_close_received = false;
+        // Split before the pre-phase so handshake/replay/pending sends can
+        // watch the read half for a client Close and race registry closes
+        // (r86: closes the r59 documented pre-phase blocked-send residual).
+        let (mut pre_sink, mut pre_stream) = ws.split();
+        let mut pre_queued: Vec<Message> = Vec::new();
 
-        // Pre-phase (supervisor, unsplit socket; r59): collect
-        // output/events arriving before the daemon `attached`
-        // frame, mirroring the former single-loop pending handling.
-        // Input arriving now is dropped (upstream drops pre-attach
-        // input). Every exit path falls into the shared cleanup
-        // below with the former flags.
+        // Pre-phase (supervisor, split socket): collect output/events
+        // arriving before the daemon `attached` frame, mirroring the
+        // former single-loop pending handling. Input arriving before
+        // the attach is dropped (upstream drops pre-attach input).
+        // Every exit path falls into the shared cleanup below with the
+        // former flags.
         let mut proceed = false;
         'pre: loop {
             tokio::select! {
                 biased;
                 close_code = close_rx.recv() => {
                     if let Some(code) = close_code {
-                        let _ = ws.send(pty_close_frame(code)).await;
+                        let _ = tokio::time::timeout(Duration::from_millis(500), pre_sink.send(pty_close_frame(code))).await;
                         sent_close_frame = true;
                     }
                     break 'pre;
                 }
-                message = ws.next() => {
+                message = pre_stream.next() => {
                     match message {
                         Some(Ok(Message::Close(_))) => {
                             client_close_received = true;
@@ -6553,7 +6604,7 @@ pub async fn ws_handler_daemon(
                 bridge = bridge_rx.recv() => {
                     match bridge {
                         None | Some(BridgeMsg::Failed) => {
-                            let _ = ws.send(terminal_unavailable_close()).await;
+                            let _ = tokio::time::timeout(Duration::from_millis(500), pre_sink.send(terminal_unavailable_close())).await;
                             sent_close_frame = true;
                             break 'pre;
                         }
@@ -6590,7 +6641,7 @@ pub async fn ws_handler_daemon(
                             // consumes only frames already buffered.
                             let mut drain_closed = false;
                             loop {
-                                match tokio::time::timeout(Duration::ZERO, ws.next()).await {
+                                match tokio::time::timeout(Duration::ZERO, pre_stream.next()).await {
                                     Ok(Some(Ok(Message::Close(_)))) => {
                                         drain_closed = true;
                                         break;
@@ -6607,21 +6658,53 @@ pub async fn ws_handler_daemon(
                                 client_close_received = true;
                                 break 'pre;
                             }
-                            if ws.send(ws_text_json(&frame)).await.is_err() { break 'pre; }
-                            if !replay.is_empty() && ws.send(Message::Binary(replay.into())).await.is_err() { break 'pre; }
-                            let complete = serde_json::json!({"type": "replay_complete", "endOffset": end});
-                            if ws.send(ws_text_json(&complete)).await.is_err() { break 'pre; }
-                            for bytes in pending_outputs.drain(..) {
-                                if ws.send(Message::Binary(bytes.into())).await.is_err() { break 'pre; }
+                            let mut outbound: Vec<(Message, bool)> = Vec::new();
+                            outbound.push((ws_text_json(&frame), false));
+                            if !replay.is_empty() {
+                                outbound.push((Message::Binary(replay.into()), false));
                             }
-                            let queued_events: Vec<serde_json::Value> = pending_events.drain(..).collect();
-                            for event in queued_events {
+                            let complete = serde_json::json!({"type": "replay_complete", "endOffset": end});
+                            outbound.push((ws_text_json(&complete), false));
+                            for bytes in pending_outputs.drain(..) {
+                                outbound.push((Message::Binary(bytes.into()), false));
+                            }
+                            for event in pending_events.drain(..) {
                                 let is_exited = event.get("type").and_then(|v| v.as_str()) == Some("exited");
-                                if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() { break 'pre; }
-                                if is_exited {
-                                    exited_sent = true;
-                                    break 'pre;
+                                outbound.push((ws_text_json(&daemon_event_to_ws(&event)), is_exited));
+                            }
+                            let mut stop = false;
+                            for (message, is_exited) in outbound {
+                                match daemon_pre_send(&mut pre_sink, &mut pre_stream, &mut close_rx, &mut pre_queued, message).await {
+                                    DaemonPreSend::Sent => {
+                                        if is_exited {
+                                            exited_sent = true;
+                                            stop = true;
+                                            break;
+                                        }
+                                    }
+                                    DaemonPreSend::WriteFailed => {
+                                        stop = true;
+                                        break;
+                                    }
+                                    DaemonPreSend::ClientClosed => {
+                                        client_close_received = true;
+                                        stop = true;
+                                        break;
+                                    }
+                                    DaemonPreSend::RegistryClosed(Some(code)) => {
+                                        let _ = tokio::time::timeout(Duration::from_millis(500), pre_sink.send(pty_close_frame(code))).await;
+                                        sent_close_frame = true;
+                                        stop = true;
+                                        break;
+                                    }
+                                    DaemonPreSend::RegistryClosed(None) => {
+                                        stop = true;
+                                        break;
+                                    }
                                 }
+                            }
+                            if stop {
+                                break 'pre;
                             }
                             proceed = true;
                             break 'pre;
@@ -6635,15 +6718,15 @@ pub async fn ws_handler_daemon(
             if exited_sent {
                 // Normal closure after the `exited` frame (upstream
                 // queues `CloseEvent(1000)` on end).
-                let _ = ws.send(normal_close_frame()).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), pre_sink.send(normal_close_frame())).await;
             } else if client_close_received {
                 // Drive tungstenite's queued close echo (exact peer
                 // payload) onto the wire; a `send(Close)` here would
                 // be refused as send-after-closing. See
                 // `ws_handler_attached`.
-                let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), pre_sink.flush()).await;
             } else if !sent_close_frame {
-                let _ = ws.send(Message::Close(None)).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), pre_sink.send(Message::Close(None))).await;
             }
             drop(input_tx);
             return;
@@ -6654,10 +6737,9 @@ pub async fn ws_handler_daemon(
         // receiver (sequential sends); the input task owns the
         // stream half and forwards converted ops serially. The
         // fallback size is now immutable, so no shared watch is
-        // needed. Residual (documented): a blocked handshake send
-        // above can still delay close-notice for its few frames,
-        // same as the former loop; the live flood gets `raceFirst`.
-        let (mut write_half, read_half) = ws.split();
+        // needed.
+        let mut write_half = pre_sink;
+        let read_half = futures_util::stream::iter(pre_queued.into_iter().map(Ok::<Message, axum::Error>)).chain(pre_stream);
         let terminal = Arc::new(PumpTerminal::new());
 
         let out_terminal = Arc::clone(&terminal);
@@ -6876,6 +6958,130 @@ mod daemon_layout_tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    struct TestSink {
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        block_flush: bool,
+    }
+
+    impl futures_util::Sink<Message> for TestSink {
+        type Error = &'static str;
+        fn poll_ready(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            if let Some(tx) = self.get_mut().started.take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            if self.block_flush {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        fn poll_close(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct TestStream {
+        rx: tokio::sync::mpsc::UnboundedReceiver<Result<Message, &'static str>>,
+    }
+
+    impl futures_util::Stream for TestStream {
+        type Item = Result<Message, &'static str>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.rx.poll_recv(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_pre_send_interrupts_blocked_send_on_client_close() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut sink = TestSink {
+            started: Some(started_tx),
+            block_flush: true,
+        };
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stream = TestStream { rx: stream_rx };
+        let (_close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut queued = Vec::new();
+        let (outcome, ()) = tokio::join!(
+            daemon_pre_send(
+                &mut sink,
+                &mut stream,
+                &mut close_rx,
+                &mut queued,
+                Message::Binary(vec![1u8; 1024].into())
+            ),
+            async {
+                let _ = started_rx.await;
+                stream_tx.send(Ok(Message::Close(None))).expect("deliver close");
+            }
+        );
+        assert!(matches!(outcome, DaemonPreSend::ClientClosed), "blocked send interrupted by client close");
+    }
+
+    #[tokio::test]
+    async fn daemon_pre_send_interrupts_blocked_send_on_registry_close() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut sink = TestSink {
+            started: Some(started_tx),
+            block_flush: true,
+        };
+        let (_stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stream = TestStream { rx: stream_rx };
+        let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut queued = Vec::new();
+        let (outcome, ()) = tokio::join!(
+            daemon_pre_send(
+                &mut sink,
+                &mut stream,
+                &mut close_rx,
+                &mut queued,
+                Message::Binary(vec![2u8; 1024].into())
+            ),
+            async {
+                let _ = started_rx.await;
+                close_tx.send(1012).expect("deliver registry close");
+            }
+        );
+        assert!(
+            matches!(outcome, DaemonPreSend::RegistryClosed(Some(1012))),
+            "blocked send interrupted by registry close"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_pre_send_preserves_input_frames_read_while_sending() {
+        let mut sink = TestSink {
+            started: None,
+            block_flush: false,
+        };
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        stream_tx
+            .send(Ok(Message::Text("pre-attach-input".into())))
+            .expect("queue input");
+        let mut stream = TestStream { rx: stream_rx };
+        let (_close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut queued = Vec::new();
+        let outcome = daemon_pre_send(
+            &mut sink,
+            &mut stream,
+            &mut close_rx,
+            &mut queued,
+            Message::Text("attached".into()),
+        )
+        .await;
+        assert!(matches!(outcome, DaemonPreSend::Sent));
+        assert_eq!(queued.len(), 1, "input frame read during send is preserved for live phase");
     }
 
     #[test]

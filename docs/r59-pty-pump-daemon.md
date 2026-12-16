@@ -33,6 +33,9 @@ subscribe bridge) ported to the same two-task split as r57/r58:
 Documented residual, unchanged from the former loop: a blocked
 handshake/pending send in the pre-phase can still delay close
 noticing for its few frames; the live flood gets full `raceFirst`.
+(R86 update: closed — pre-phase now splits the socket and races each
+send against client/registry close; see
+`docs/r86-pty-daemon-prephase-split.md`.)
 
 **Acceptance leg** `daemon_blocked_drain_controller_close_detaches_despite_unread_flood`
 (`tests/official_pty_socket.rs`, daemon-root server): `yes` flood
