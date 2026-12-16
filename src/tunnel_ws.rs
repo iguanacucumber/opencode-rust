@@ -3773,15 +3773,14 @@ pub struct MachineLinkResponder {
 
 /// Library-level resumable snapshot of an open protocol-3 link:
 /// the upstream `Link.Resumable` shape (`link.ts:77–88`) minus the
-/// transport keys snow cannot export (see
-/// [`crate::machine_noise::Transport::snapshot`]) and minus the
 /// protocol-4 `mux` state. Produced only at a Frames message
 /// boundary — upstream `persist` likewise reports `undefined`
 /// while a message is half across in either direction
 /// (`link.ts:98`, `open`'s `save` at `link.ts:292–308`), because
-/// resuming then would splice its pieces. The live `Transport`
-/// is moved into the resumed session (single live copy).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// resuming then would splice its pieces. Carries both cipher keys,
+/// nonces and counters so [`MachineLinkResponder::resume`] can
+/// rebuild the transport in a new process (cold boot).
+#[derive(Clone, PartialEq, Eq)]
 pub struct LinkResumeSnapshot {
     /// Machine the handshake proved.
     pub machine: String,
@@ -3789,6 +3788,10 @@ pub struct LinkResumeSnapshot {
     pub hello: LinkHello,
     /// Worker Ed25519 public key the handshake proved.
     pub worker_key: Option<[u8; 32]>,
+    /// Outgoing transport CipherState key at snapshot time.
+    pub send_key: [u8; 32],
+    /// Incoming transport CipherState key at snapshot time.
+    pub receive_key: [u8; 32],
     /// Send nonce of the live transport at snapshot time.
     pub send_nonce: u64,
     /// Receive nonce of the live transport at snapshot time.
@@ -3797,10 +3800,127 @@ pub struct LinkResumeSnapshot {
     pub sent_messages: u64,
     /// Successful decrypts at snapshot time (== `receive_nonce`).
     pub received_messages: u64,
-    /// Per-direction rekey interval the link was served with;
-    /// resume must use the same one (upstream `Link.resume`
-    /// requires `fixed.rekeyInterval` to match, `link.ts:398`).
+    /// Per-direction rekey interval the link was served with.
     pub rekey_interval: u64,
+}
+
+impl std::fmt::Debug for LinkResumeSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkResumeSnapshot")
+            .field("machine", &self.machine)
+            .field("hello", &self.hello)
+            .field("worker_key", &self.worker_key)
+            .field("send_nonce", &self.send_nonce)
+            .field("receive_nonce", &self.receive_nonce)
+            .field("sent_messages", &self.sent_messages)
+            .field("received_messages", &self.received_messages)
+            .field("rekey_interval", &self.rekey_interval)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LinkResumeSnapshot {
+    /// Build the upstream `Link.Resumable` attachment JSON (the
+    /// `Attachment` schema at `workerd-machine-link.ts:100`: `v: 1`
+    /// plus the Resumable fields): hello with processes emptied and
+    /// links omitted, optional `key` (worker key base64url), and
+    /// `transport.send`/`receive` each carrying its key base64url plus
+    /// a decimal nonce string (`CipherStateSnapshot`,
+    /// `workerd-machine-link.ts:71–84`). Keys are never logged.
+    #[must_use]
+    pub fn to_attachment(&self) -> Value {
+        let hello = &self.hello;
+        let mut hello_json = json!({
+            "type": "hello",
+            "protocol": hello.protocol,
+            "os": hello.os,
+            "arch": hello.arch,
+            "home": hello.home,
+            "instance": hello.instance,
+            "processes": [],
+        });
+        if let Some(shell) = &hello.shell {
+            hello_json["shell"] = json!(shell);
+        }
+        if let Some(version) = &hello.version {
+            hello_json["version"] = json!(version);
+        }
+        if !hello.capabilities.is_empty() {
+            hello_json["capabilities"] = json!(hello.capabilities);
+        }
+        let mut attachment = json!({
+            "v": 1,
+            "machine": self.machine,
+            "hello": hello_json,
+            "transport": {
+                "send": {
+                    "key": crate::machine_noise::base64url_encode(&self.send_key),
+                    "nonce": self.send_nonce.to_string(),
+                },
+                "receive": {
+                    "key": crate::machine_noise::base64url_encode(&self.receive_key),
+                    "nonce": self.receive_nonce.to_string(),
+                },
+            },
+        });
+        if let Some(key) = self.worker_key {
+            attachment["key"] = json!(crate::machine_noise::base64url_encode(&key));
+        }
+        attachment
+    }
+
+    /// Decode a `Link.Resumable` attachment at `v: 1`; `None` for any
+    /// malformed/foreign shape (wake closes that socket with 1008 and
+    /// clears it). Nonce/restorability validation follows in
+    /// [`MachineLinkResponder::resume`].
+    #[must_use]
+    pub fn from_attachment(value: &Value) -> Option<Self> {
+        Self::from_attachment_with_rekey_interval(value, crate::machine_noise::REKEY_INTERVAL)
+    }
+
+    /// [`LinkResumeSnapshot::from_attachment`] with the server's configured
+    /// rekey interval (upstream `Link.resume` caller's `fixed.rekeyInterval`).
+    #[must_use]
+    pub fn from_attachment_with_rekey_interval(value: &Value, rekey_interval: u64) -> Option<Self> {
+        if value.get("v").and_then(Value::as_u64) != Some(1) {
+            return None;
+        }
+        let machine = value
+            .get("machine")
+            .and_then(Value::as_str)
+            .filter(|machine| !machine.is_empty())?
+            .to_owned();
+        let hello_value = value.get("hello")?;
+        let hello = match parse_link_hello(&serde_json::to_vec(hello_value).ok()?) {
+            LinkHelloParse::Accepted(hello) => hello,
+            _ => return None,
+        };
+        let worker_key = match value.get("key") {
+            None => None,
+            Some(Value::String(key)) => Some(decode_link_secret_b64url(key)?),
+            Some(_) => return None,
+        };
+        let direction = |field: &str| -> Option<([u8; 32], u64)> {
+            let state = value.get("transport")?.get(field)?;
+            let key = decode_link_secret_b64url(state.get("key")?.as_str()?)?;
+            let nonce = state.get("nonce")?.as_str()?.parse::<u64>().ok()?;
+            Some((key, nonce))
+        };
+        let (send_key, send_nonce) = direction("send")?;
+        let (receive_key, receive_nonce) = direction("receive")?;
+        Some(Self {
+            machine,
+            hello,
+            worker_key,
+            send_key,
+            receive_key,
+            send_nonce,
+            receive_nonce,
+            sent_messages: send_nonce,
+            received_messages: receive_nonce,
+            rekey_interval,
+        })
+    }
 }
 
 #[allow(dead_code)] // accessors are for tests / the future driver wiring
@@ -3959,9 +4079,9 @@ impl MachineLinkResponder {
     /// receive direction (this slice encrypts whole messages
     /// synchronously, so no send half exists), and neither cipher
     /// failed — the same conditions under which upstream `save`
-    /// persists instead of clearing (`link.ts:292–308`). Keys are
-    /// not carried (snow blocker); resume with the live transport
-    /// via [`MachineLinkResponder::resume`].
+    /// persists instead of clearing (`link.ts:292–308`). Carries
+    /// both cipher keys and nonces; [`MachineLinkResponder::resume`]
+    /// restores from it without the live transport.
     #[must_use]
     pub fn resume_snapshot(&self) -> Option<LinkResumeSnapshot> {
         if self.phase != LINK_PHASE_OPEN || !self.reassembly.is_empty() {
@@ -3974,6 +4094,8 @@ impl MachineLinkResponder {
             machine,
             hello,
             worker_key: self.worker_key,
+            send_key: snap.send_key,
+            receive_key: snap.receive_key,
             send_nonce: snap.send_nonce,
             receive_nonce: snap.receive_nonce,
             sent_messages: snap.sent_messages,
@@ -3982,38 +4104,39 @@ impl MachineLinkResponder {
         })
     }
 
-    /// Carry on an open link from a [`LinkResumeSnapshot`] over
-    /// its live transport: no handshake, no hello (upstream
-    /// `Link.resume`, `link.ts:400–430`). The caller must have
-    /// stopped the copy the snapshot was taken from — one live
-    /// copy of each nonce. The snapshot's interval, nonces and
-    /// counters must match the transport's exactly (upstream
-    /// derives its rekey counters from `nonce % interval` at this
-    /// point, `link.ts:411–414`; here the counters travel with
-    /// the moved transport and are checked against the snapshot).
+    /// Carry on an open link from a [`LinkResumeSnapshot`] with no
+    /// handshake, no hello and no live transport (upstream `Link.resume`,
+    /// `link.ts:400–430`): [`crate::machine_noise::Transport::restore`]
+    /// rebuilds both AES-GCM cipher states from the carried keys and
+    /// nonces, so a cold-booted process can resume from its attachment.
+    /// The caller must have stopped the copy the snapshot was taken from —
+    /// one live copy of each nonce. Rekey counters seed from the restored
+    /// nonces (`nonce % interval`), matching upstream `Frames.rekeying`
+    /// (`link.ts:411–414`).
     ///
     /// # Errors
-    /// [`MachineLinkRefused`] on any mismatch, a failed cipher,
+    /// [`MachineLinkRefused`] on a spent/reserved nonce, a zero rekey
+    /// interval, mismatched derived counters, a failed-cipher snapshot,
     /// or a protocol-4 snapshot (mux state is not carried here,
-    /// mirroring upstream refusing resume without it,
-    /// `link.ts:415`).
-    pub fn resume(
-        config: MachineLinkConfig,
-        snapshot: LinkResumeSnapshot,
-        transport: crate::machine_noise::Transport,
-    ) -> Result<Self, MachineLinkRefused> {
-        if snapshot.hello.protocol != 3 {
-            return Err(MachineLinkRefused);
-        }
-        let live = transport.snapshot().map_err(|_| MachineLinkRefused)?;
-        if live.rekey_interval != snapshot.rekey_interval
-            || live.send_nonce != snapshot.send_nonce
-            || live.receive_nonce != snapshot.receive_nonce
-            || live.sent_messages != snapshot.sent_messages
-            || live.received_messages != snapshot.received_messages
+    /// mirroring upstream refusing resume without it, `link.ts:415`).
+    pub fn resume(config: MachineLinkConfig, snapshot: LinkResumeSnapshot) -> Result<Self, MachineLinkRefused> {
+        if snapshot.hello.protocol != 3
+            || snapshot.rekey_interval == 0
+            || snapshot.sent_messages != snapshot.send_nonce
+            || snapshot.received_messages != snapshot.receive_nonce
         {
             return Err(MachineLinkRefused);
         }
+        let transport = crate::machine_noise::Transport::restore(crate::machine_noise::TransportSnapshot {
+            send_key: snapshot.send_key,
+            receive_key: snapshot.receive_key,
+            send_nonce: snapshot.send_nonce,
+            receive_nonce: snapshot.receive_nonce,
+            sent_messages: snapshot.sent_messages,
+            received_messages: snapshot.received_messages,
+            rekey_interval: snapshot.rekey_interval,
+        })
+        .map_err(|_| MachineLinkRefused)?;
         Ok(Self {
             config,
             now_ms: 0,
@@ -7152,7 +7275,7 @@ mod tests {
     }
 
     #[test]
-    fn link_resume_snapshot_boundary_and_live_transport_resume() {
+    fn link_resume_snapshot_boundary_and_key_carry_resume() {
         let (mut responder, mut transport) = link_admitted(link_test_config(), Some([42u8; 32]));
         assert!(responder.resume_snapshot().is_none(), "no hello yet: nothing resumable");
         let sealed = frames_encrypt(&mut transport, &link_hello_json(3));
@@ -7169,9 +7292,10 @@ mod tests {
         assert_eq!((snapshot.sent_messages, snapshot.received_messages), (2, 2));
         assert_eq!((snapshot.send_nonce, snapshot.receive_nonce), (2, 2));
 
-        // The live transport moved into resume matches the snapshot.
-        let live = responder.transport.take().expect("transport");
-        let mut resumed = MachineLinkResponder::resume(link_test_config(), snapshot, live).unwrap();
+        // Drop the live transport entirely: resume restores both cipher
+        // states from the carried keys/nonces.
+        drop(responder);
+        let mut resumed = MachineLinkResponder::resume(link_test_config(), snapshot).unwrap();
         assert!(resumed.is_open());
         assert_eq!(resumed.machine(), Some("ws1"));
         assert_eq!(resumed.hello().map(|h| h.protocol), Some(3));
@@ -7181,15 +7305,15 @@ mod tests {
         let after = resumed.resume_snapshot().unwrap();
         assert_eq!((after.sent_messages, after.received_messages), (3, 3));
 
-        // Tamper check on a fresh admitted pair.
+        // Tamper check on a fresh admitted pair: a spent/reserved nonce
+        // cannot be restored (`BadNonce` upstream) and refuses resume.
         let (mut responder2, mut transport2) = link_admitted(link_test_config(), Some([42u8; 32]));
         let sealed = frames_encrypt(&mut transport2, &link_hello_json(3));
         responder2.handle_carrier_message(&sealed).unwrap();
         let mut bad = responder2.resume_snapshot().unwrap();
-        bad.rekey_interval = 7;
-        let live2 = responder2.transport.take().expect("transport");
+        bad.send_nonce = u64::MAX;
         assert_eq!(
-            MachineLinkResponder::resume(link_test_config(), bad, live2).map(|_| ()),
+            MachineLinkResponder::resume(link_test_config(), bad).map(|_| ()),
             Err(MachineLinkRefused)
         );
     }

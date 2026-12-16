@@ -24,8 +24,8 @@ The 3 remaining `#[ignore]` ported tests are structural:
 - `tests/official_experimental.rs:3319`
   (`workerd-machine-link.test.ts:36-42,133-150`) — in-memory JS
   `WebSocketPair` SUT; Rust pair emulation CR mirrors live in
-  `src/workerd.rs`, cold-boot resume ML9 blocked on `snow` key
-  export.
+  `src/workerd.rs`, and ML9 key-carry cold-boot resume is closed in
+  R87 (`docs/r87-workerd-cold-boot-resume.md`).
 
 The 7 NOT-RUN files are permanent file-level waivers for direct
 JS/Effect service-graph, TestClock, injected encoder or raw SQL
@@ -70,7 +70,7 @@ services), r73 PTY socket adapter: TS closures/test services cannot
 serialize. Log emission stays TS-side (r50/r51); fetch-option uses
 a buffered bridge (r52); auth/defect sync curl seams and
 request-tracing span tree; TestClock legs; VT byte-exact checkpoint
-(libghostty/Zig/MSRV blockers); workerd V8/DO hibernation/ML9;
+(libghostty/Zig/MSRV blockers); workerd V8/DO hibernation (binary profile still lacks DO socket hibernation; ML9 pair cold-boot resume closed in R87);
 external `opencode-worker` data plane.
 
 Real residuals: machine-link send-stall progress across

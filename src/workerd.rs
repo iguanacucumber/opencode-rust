@@ -1834,15 +1834,19 @@ fn start_pair_keepalive(
     Ok(())
 }
 
-/// A link parked across a simulated Durable Object hibernation: the live
-/// Noise transport is kept in-process (snow cannot export live keys), while
-/// the resumable snapshot lives in the socket attachment.
+/// A link parked across a simulated Durable Object hibernation: only the
+/// socket (with its attachment), outcome and machine-store binding are kept,
+/// like a cold-booted Durable Object; the cipher keys and nonces live in the
+/// attachment and [`MachineLinkParked::resume`] restores them.
 pub struct MachineLinkParked {
     endpoint: WebSocketEndpoint,
-    responder: MachineLinkResponder,
     outcome: PairServeOutcome,
     store: PairStoreBinding,
     keepalive_interval: Option<Duration>,
+    /// Server configuration (`Link.resume`'s `fixed.rekeyInterval`), not
+    /// cipher state: survives cold boot while keys/nonces live in the socket
+    /// attachment.
+    rekey_interval: u64,
     claims: Arc<PairClaims>,
 }
 
@@ -1891,32 +1895,25 @@ impl MachineLinkParked {
     }
 
     /// Carry the parked session on across a wake with no handshake and no
-    /// wire output, requiring the saved attachment to match. Invalid resume
-    /// closes the socket with 1008 and clears the attachment.
+    /// wire output, restoring both transport ciphers from the attachment
+    /// (cold-boot `Link.Resume` semantics). Invalid/missing attachment or a
+    /// refused cipher state clears the attachment and closes with 1008.
     pub fn resume(self, config: MachineLinkConfig) -> Result<PairMachineLinkServer, MachineLinkRefused> {
-        let snapshot = match self.responder.resume_snapshot() {
-            Some(snapshot) => snapshot,
-            None => {
-                self.endpoint.clear_attachment();
-                self.endpoint.close(LINK_CLOSE_CODE);
-                return Err(MachineLinkRefused);
-            }
-        };
-        let attachment = self.endpoint.deserialize_attachment();
-        if self.endpoint.ready_state() != WS_OPEN
-            || attachment.get("v").and_then(Value::as_u64) != Some(1)
-            || attachment.get("machine").and_then(Value::as_str) != Some(snapshot.machine.as_str())
-        {
+        if self.endpoint.ready_state() != WS_OPEN {
             self.endpoint.clear_attachment();
             self.endpoint.close(LINK_CLOSE_CODE);
             return Err(MachineLinkRefused);
         }
-        let Some(transport) = self.responder.into_transport() else {
+        let attachment = self.endpoint.deserialize_attachment();
+        let Some(snapshot) = crate::tunnel_ws::LinkResumeSnapshot::from_attachment_with_rekey_interval(
+            &attachment,
+            self.rekey_interval,
+        ) else {
             self.endpoint.clear_attachment();
             self.endpoint.close(LINK_CLOSE_CODE);
             return Err(MachineLinkRefused);
         };
-        let responder = match MachineLinkResponder::resume(config, snapshot, transport) {
+        let responder = match MachineLinkResponder::resume(config, snapshot) {
             Ok(responder) => responder,
             Err(err) => {
                 self.endpoint.clear_attachment();
@@ -2153,12 +2150,16 @@ async fn run_pair_link_loop(
                         outcome.close_code = Some(LINK_CLOSE_CODE);
                         return PairRunEnd::Finished(outcome);
                     };
+                    // Drop the live responder/transport: cold boot keeps only
+                    // the socket attachment (keys/nonces), storage and claims.
+                    let rekey_interval = responder.rekey_interval();
+                    drop(responder);
                     return PairRunEnd::Suspended(MachineLinkParked {
                         endpoint,
-                        responder,
                         outcome,
                         store: binding,
                         keepalive_interval,
+                        rekey_interval,
                         claims: Arc::clone(&claims),
                     });
                 }
@@ -2337,6 +2338,15 @@ pub fn prepare_machine_link_pair_claimed(
     server: WebSocketEndpoint,
     claims: Arc<PairClaims>,
 ) -> Result<PairMachineLinkServer, MachineLinkRefused> {
+    prepare_machine_link_pair_with_rekey_interval(config, server, claims, crate::machine_noise::REKEY_INTERVAL)
+}
+
+fn prepare_machine_link_pair_with_rekey_interval(
+    config: MachineLinkConfig,
+    server: WebSocketEndpoint,
+    claims: Arc<PairClaims>,
+    rekey_interval: u64,
+) -> Result<PairMachineLinkServer, MachineLinkRefused> {
     server.set_binary_type("arraybuffer");
     server.accept();
     if !server.is_accepted() {
@@ -2344,7 +2354,7 @@ pub fn prepare_machine_link_pair_claimed(
         // released without ever being taken — no claim, no leak.
         return Err(MachineLinkRefused);
     }
-    let responder = MachineLinkResponder::new(config.clone(), now_ms())?;
+    let responder = MachineLinkResponder::with_rekey_interval(config.clone(), now_ms(), rekey_interval)?;
     let socket_id = next_pair_socket_id();
     let _claimed = claims.claim(&server, socket_id);
     Ok(PairMachineLinkServer {
@@ -2730,10 +2740,9 @@ impl AttachmentKeeper {
         self.write_out(endpoint);
     }
 
-    /// Build the bounded resumable attachment for `Link.Resumable`:
-    /// machine, hello without processes/links, and transport
-    /// counters (snow live keys are not exportable; the live
-    /// transport stays in-process for resume).
+    /// Serialize the bounded resumable attachment for `Link.Resumable`:
+    /// machine, hello without processes/links, optional key, and both
+    /// transport cipher keys/nonces (`LinkResumeSnapshot::to_attachment`).
     fn write_out(&mut self, endpoint: &WebSocketEndpoint) {
         if self.busy {
             self.clear(endpoint);
@@ -2743,36 +2752,7 @@ impl AttachmentKeeper {
             self.clear(endpoint);
             return;
         };
-        let hello = &snapshot.hello;
-        let mut hello_json = json!({
-            "type": "hello",
-            "protocol": hello.protocol,
-            "os": hello.os,
-            "arch": hello.arch,
-            "home": hello.home,
-            "instance": hello.instance,
-            "processes": [],
-        });
-        if let Some(shell) = &hello.shell {
-            hello_json["shell"] = json!(shell);
-        }
-        if let Some(version) = &hello.version {
-            hello_json["version"] = json!(version);
-        }
-        let mut attachment = json!({
-            "v": 1,
-            "machine": snapshot.machine.clone(),
-            "hello": hello_json,
-            "send_nonce": snapshot.send_nonce,
-            "receive_nonce": snapshot.receive_nonce,
-            "sent_messages": snapshot.sent_messages,
-            "received_messages": snapshot.received_messages,
-            "rekey_interval": snapshot.rekey_interval,
-        });
-        if let Some(key) = snapshot.worker_key {
-            attachment["worker_key"] = json!(crate::machine_noise::base64url_encode(&key));
-        }
-        if endpoint.serialize_attachment(attachment).is_ok() {
+        if endpoint.serialize_attachment(snapshot.to_attachment()).is_ok() {
             self.cleared = false;
         } else {
             self.clear(endpoint);
@@ -3442,6 +3422,14 @@ mod tests {
         pair: &WebSocketPair,
         config: &MachineLinkConfig,
     ) -> (crate::machine_noise::Transport, crate::machine_noise::X25519KeyPair) {
+        dial_pair_with_interval(pair, config, crate::machine_noise::REKEY_INTERVAL).await
+    }
+
+    async fn dial_pair_with_interval(
+        pair: &WebSocketPair,
+        config: &MachineLinkConfig,
+        rekey_interval: u64,
+    ) -> (crate::machine_noise::Transport, crate::machine_noise::X25519KeyPair) {
         let home_pub = config.home_public_key();
         let worker_static = generate_key_pair().unwrap();
         let identity = Identity::from_seed_array([7u8; 32]);
@@ -3471,9 +3459,7 @@ mod tests {
         let third = initiator.write_message(&third_payload).unwrap();
         pair.client.send_bytes(&third).unwrap();
         let welcome = recv_bytes(&pair.client).await;
-        let mut transport = initiator
-            .into_transport_with_rekey_interval(crate::machine_noise::REKEY_INTERVAL)
-            .unwrap();
+        let mut transport = initiator.into_transport_with_rekey_interval(rekey_interval).unwrap();
         assert_eq!(transport.decrypt(&welcome).unwrap(), b"gpu");
         (transport, worker_static)
     }
@@ -4316,6 +4302,109 @@ mod tests {
             .expect("resumed task timed out")
             .unwrap();
         assert_eq!(outcome.machine.as_deref(), Some("gpu"));
+    }
+
+    /// R87 mirror (workerd-machine-link.test.ts:531-563 ML9): a link
+    /// carries on across two cold-boot wakes with no reconnect and no
+    /// wire output; both cipher keys and nonces live only in the socket
+    /// attachment and are restored across rekeys (rekey interval 3).
+    /// The parked value drops the live responder/transport, so each wake
+    /// rebuilds both CipherStates from the attachment.
+    #[tokio::test]
+    async fn pair_link_cold_boot_resumes_across_two_wakes_and_rekeys() {
+        let config = link_test_config();
+        let pair = WebSocketPair::new();
+        let claims = Arc::new(PairClaims::new());
+        let server = prepare_machine_link_pair_with_rekey_interval(config.clone(), pair.server.clone(), Arc::clone(&claims), 3).unwrap();
+        let (suspend_tx, suspend_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(server.run_until_suspended(async move {
+            let _ = suspend_rx.await;
+        }));
+        let (mut transport, _) = dial_pair_with_interval(&pair, &config, 3).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+        pair.client
+            .send_bytes(&encrypt_frame(&mut transport, br#"{"type":"ping"}"#))
+            .unwrap();
+        let echo = recv_bytes(&pair.client).await;
+        assert_eq!(decrypt_frame(&mut transport, &echo), br#"{"type":"ping"}"#);
+
+        // Attachment matches upstream Link.Resumable: keys + decimal nonces.
+        let saved = pair.server.deserialize_attachment();
+        assert_eq!(saved["v"], 1, "attachment version: {saved}");
+        assert_eq!(saved["machine"], "gpu");
+        assert_eq!(saved["hello"]["type"], "hello");
+        assert_eq!(saved["hello"]["processes"], json!([]));
+        assert!(saved["hello"].get("links").is_none());
+        assert_eq!(saved["transport"]["send"]["key"].as_str().unwrap().len(), 43);
+        assert_eq!(saved["transport"]["receive"]["key"].as_str().unwrap().len(), 43);
+        assert_eq!(saved["transport"]["send"]["nonce"], "2");
+        assert_eq!(saved["transport"]["receive"]["nonce"], "2");
+        assert!(saved.get("key").and_then(Value::as_str).is_some(), "worker key carried: {saved}");
+        assert!(saved.to_string().len() < MAX_ATTACHMENT_BYTES);
+
+        // Wake 1: restore from attachment (live responder already dropped at park).
+        let _ = suspend_tx.send(());
+        let parked = match tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("park timed out")
+            .unwrap()
+        {
+            PairRunEnd::Suspended(parked) => parked,
+            PairRunEnd::Finished(outcome) => panic!("expected suspend, got {outcome:?}"),
+        };
+        let (suspend2_tx, suspend2_rx) = tokio::sync::oneshot::channel::<()>();
+        let resumed = resume_machine_link_pair(parked, config.clone()).unwrap();
+        let resumed_task = tokio::spawn(resumed.run_until_suspended(async move {
+            let _ = suspend2_rx.await;
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), pair.client.next_event())
+                .await
+                .is_err(),
+            "first wake must send no frame on the wire"
+        );
+        // Nonce 2 -> 4: message 3 hits the rekey interval in both directions.
+        for round in 0..2 {
+            let ping = format!(r#"{{"type":"ping","wake":1,"round":{round}}}"#);
+            pair.client.send_bytes(&encrypt_frame(&mut transport, ping.as_bytes())).unwrap();
+            let echo = recv_bytes(&pair.client).await;
+            assert_eq!(decrypt_frame(&mut transport, &echo), ping.as_bytes(), "wake1 frame {round}");
+        }
+
+        // Wake 2: attachment advanced across the rekey, restore again.
+        let _ = suspend2_tx.send(());
+        let parked2 = match tokio::time::timeout(Duration::from_secs(2), resumed_task)
+            .await
+            .expect("second park timed out")
+            .unwrap()
+        {
+            PairRunEnd::Suspended(parked) => parked,
+            PairRunEnd::Finished(outcome) => panic!("expected second suspend, got {outcome:?}"),
+        };
+        let saved2 = parked2.endpoint().deserialize_attachment();
+        assert_eq!(saved2["transport"]["send"]["nonce"], "4");
+        assert_eq!(saved2["transport"]["receive"]["nonce"], "4");
+        let resumed2 = resume_machine_link_pair(parked2, config).unwrap();
+        let resumed2_task = tokio::spawn(resumed2.run());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), pair.client.next_event())
+                .await
+                .is_err(),
+            "second wake must send no frame on the wire"
+        );
+        for round in 0..4 {
+            let ping = format!(r#"{{"type":"ping","wake":2,"round":{round}}}"#);
+            pair.client.send_bytes(&encrypt_frame(&mut transport, ping.as_bytes())).unwrap();
+            let echo = recv_bytes(&pair.client).await;
+            assert_eq!(decrypt_frame(&mut transport, &echo), ping.as_bytes(), "wake2 frame {round}");
+        }
+        pair.client.hang_up();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), resumed2_task)
+            .await
+            .expect("resumed task timed out")
+            .unwrap();
+        assert_eq!(outcome.machine.as_deref(), Some("gpu"));
+        assert_eq!(lock(&claims.entries).len(), 0, "claim released at link end");
     }
 
     #[test]

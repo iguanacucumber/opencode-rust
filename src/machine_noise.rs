@@ -66,24 +66,18 @@
 //! exposes the §4.2/§5.1 default rekey as `rekey_outgoing` /
 //! `rekey_incoming` (nonce kept, `ENCRYPT(k, 2^64−1, "", zeros[32])`
 //! first 32 bytes), which is byte-identical to upstream
-//! `noise.ts` cipherstate `rekey`. What snow 0.10.0 cannot do is
-//! upstream's key snapshot: `TransportState` has no key getter
-//! and no constructor from keys (`transportstate.rs` in the
-//! 0.10.0 registry source exposes only nonce getters,
-//! `set_receiving_nonce`, and rekey set/rotate), and the raw
-//! split (`dangerously_get_raw_split`) is feature-gated behind
-//! `risky-raw-split` and yields only the initial split keys, not
-//! post-rekey keys. So [`Transport::snapshot`] carries
-//! nonces+counters (enough to seed rekey counting exactly as
-//! upstream `Link.resume` does from `nonce % interval`,
-//! `link.ts:409–414`), and a resumable link moves the live
-//! `Transport` itself (see `tunnel_ws::MachineLinkResponder::resume`);
-//! full upstream `Resumable` key carry (`link.ts:77–88`,
-//! `Noise.restoreTransport`) remains blocked on a snow
-//! key-export/`set_sending_nonce` API. The
+//! `noise.ts` cipherstate `rekey`. Snow 0.10.0's `TransportState`
+//! has no key getter/constructor, so after finishing the handshake
+//! [`Handshake::into_transport_with_rekey_interval`] takes the two
+//! initial split keys from snow's `risky-raw-split` raw split and
+//! owns the AES-GCM CipherStates itself. [`Transport::snapshot`]
+//! therefore carries both keys and nonces, and [`Transport::restore`]
+//! rebuilds the cipher states byte-for-byte (`Noise.restoreTransport`,
+//! `noise.ts:206–221`; `link.ts:77–88`) — including across rekeys and
+//! cold boots (`tunnel_ws::MachineLinkResponder::resume`). The
 //! intermediate [`Handshake::handshake_hash`] and
 //! [`Handshake::remote_static`] accessors are exposed precisely so
-//! the future link layer can sign/verify `h1`/`h2` at the same steps
+//! the link layer can sign/verify `h1`/`h2` at the same steps
 //! upstream does.
 //!
 //! One deliberate divergence: upstream `Identity.verify`
@@ -95,6 +89,8 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::fmt;
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
 
 /// Noise protocol name: XX pattern, X25519 DH, AES-256-GCM cipher,
 /// SHA-256 hash (`noise.ts:13`).
@@ -215,6 +211,12 @@ pub enum MachineNoiseError {
         /// The rejected interval.
         interval: u64,
     },
+    /// A transport snapshot carried the reserved nonce `2^64 - 1`
+    /// (upstream `restoreTransport` `BadNonce`, `noise.ts:211–220`).
+    InvalidNonce {
+        /// The rejected nonce.
+        nonce: u64,
+    },
 }
 
 impl fmt::Display for MachineNoiseError {
@@ -227,6 +229,7 @@ impl fmt::Display for MachineNoiseError {
             Self::WrongStep => write!(f, "noise operation called out of step or after a failure"),
             Self::Snow(err) => write!(f, "noise operation failed: {err}"),
             Self::InvalidRekeyInterval { interval } => write!(f, "rekey interval must be positive, got {interval}"),
+            Self::InvalidNonce { nonce } => write!(f, "transport nonce is spent or reserved: {nonce}"),
         }
     }
 }
@@ -235,7 +238,11 @@ impl std::error::Error for MachineNoiseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Snow(err) => Some(err),
-            Self::MessageTooLong { .. } | Self::InvalidKeyLength { .. } | Self::WrongStep | Self::InvalidRekeyInterval { .. } => None,
+            Self::MessageTooLong { .. }
+            | Self::InvalidKeyLength { .. }
+            | Self::WrongStep
+            | Self::InvalidRekeyInterval { .. }
+            | Self::InvalidNonce { .. } => None,
         }
     }
 }
@@ -441,6 +448,7 @@ fn build_handshake(
 #[allow(dead_code)]
 pub struct Handshake {
     state: snow::HandshakeState,
+    initiator: bool,
     failed: bool,
 }
 
@@ -481,6 +489,7 @@ impl Handshake {
     pub fn initiator_with_prologue(static_private: &[u8], prologue: &[u8]) -> Result<Self, MachineNoiseError> {
         Ok(Self {
             state: build_handshake(true, static_private, prologue, None)?,
+            initiator: true,
             failed: false,
         })
     }
@@ -493,6 +502,7 @@ impl Handshake {
     pub fn responder_with_prologue(static_private: &[u8], prologue: &[u8]) -> Result<Self, MachineNoiseError> {
         Ok(Self {
             state: build_handshake(false, static_private, prologue, None)?,
+            initiator: false,
             failed: false,
         })
     }
@@ -597,22 +607,66 @@ impl Handshake {
     /// [`MachineNoiseError::InvalidRekeyInterval`] for interval
     /// 0; [`MachineNoiseError::Snow`] unless the handshake is
     /// finished.
-    pub fn into_transport_with_rekey_interval(self, interval: u64) -> Result<Transport, MachineNoiseError> {
+    pub fn into_transport_with_rekey_interval(mut self, interval: u64) -> Result<Transport, MachineNoiseError> {
         if interval == 0 {
             return Err(MachineNoiseError::InvalidRekeyInterval { interval });
         }
         if self.failed {
             return Err(MachineNoiseError::WrongStep);
         }
-        Ok(Transport {
-            state: self.state.into_transport_mode().map_err(MachineNoiseError::Snow)?,
-            send_failed: false,
-            receive_failed: false,
-            sent_messages: 0,
-            received_messages: 0,
-            rekey_interval: interval,
-        })
+        // Snow's raw split exposes the two initial CipherState keys (the
+        // `risky-raw-split` API; upstream's `Noise.split` hands out both).
+        // Validate completion through snow's own transition so an unfinished
+        // handshake reports the same error as before, then keep our own
+        // AES-GCM cipher states so snapshots can carry keys across a cold
+        // boot (`Noise.restoreTransport`, `noise.ts:206–221`).
+        let (initiator_to_responder, responder_to_initiator) = self.state.dangerously_get_raw_split();
+        self.state.into_transport_mode().map_err(MachineNoiseError::Snow)?;
+        let (send_key, receive_key) = if self.initiator {
+            (initiator_to_responder, responder_to_initiator)
+        } else {
+            (responder_to_initiator, initiator_to_responder)
+        };
+        Ok(Transport::new(send_key, receive_key, interval, 0, 0))
     }
+}
+
+/// AES-GCM for one Noise transport message (§12.3): 32 zero bits then the
+/// 64-bit big-endian nonce, empty associated data, tag appended (matches
+/// snow's `CipherAesGcm` resolver and upstream `noise.ts` `encrypt`).
+fn aes_gcm_encrypt(key: &[u8; KEY_LEN], nonce: u64, plaintext: &[u8]) -> Result<Vec<u8>, ()> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| ())?;
+    let mut nonce_bytes = [0_u8; 12];
+    nonce_bytes[4..].copy_from_slice(&nonce.to_be_bytes());
+    let mut out = vec![0_u8; plaintext.len() + TAG_LEN];
+    out[..plaintext.len()].copy_from_slice(plaintext);
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &[], &mut out[..plaintext.len()])
+        .map_err(|_| ())?;
+    out[plaintext.len()..].copy_from_slice(&tag);
+    Ok(out)
+}
+
+fn aes_gcm_decrypt(key: &[u8; KEY_LEN], nonce: u64, ciphertext: &[u8]) -> Result<Vec<u8>, ()> {
+    if ciphertext.len() < TAG_LEN {
+        return Err(());
+    }
+    let (body, tag) = ciphertext.split_at(ciphertext.len() - TAG_LEN);
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| ())?;
+    let mut nonce_bytes = [0_u8; 12];
+    nonce_bytes[4..].copy_from_slice(&nonce.to_be_bytes());
+    let mut out = body.to_vec();
+    cipher
+        .decrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &[], &mut out, aes_gcm::Tag::from_slice(tag))
+        .map_err(|_| ())?;
+    Ok(out)
+}
+
+/// §4.2 default REKEY: k = first 32 bytes of ENCRYPT(k, maxnonce, zerolen,
+/// zeros[32]); nonce kept (`noise.ts:296–299`, snow `Cipher::rekey`).
+fn aes_gcm_rekey(key: &mut [u8; KEY_LEN]) {
+    let ciphertext = aes_gcm_encrypt(key, RESERVED_NONCE, &[0_u8; KEY_LEN]).expect("rekey encrypts zeros");
+    key.copy_from_slice(&ciphertext[..KEY_LEN]);
 }
 
 /// The two transport `CipherStates` after a finished handshake
@@ -625,56 +679,64 @@ impl Handshake {
 /// message a side encrypts/decrypts counts), and after the
 /// `interval`-th, 2·`interval`-th, … message that direction
 /// rekeys (sender once it has encrypted that message, receiver
-/// once it has decrypted it). Snow's `rekey_outgoing` /
-/// `rekey_incoming` perform the §4.2 default rekey — new key =
-/// first 32 bytes of `ENCRYPT(k, 2^64−1, "", zeros[32])`, nonce
-/// kept — identical to upstream's cipherstate `rekey`
-/// (`noise.ts` §5.1 `Rekey()`). Both sides count the same
-/// messages, so nothing on the wire says when.
-///
-/// Snapshot/resume: [`Transport::snapshot`] reports both nonces
-/// and both counters. Upstream's `Noise.Transport.snapshot`
-/// also carries both cipher keys so `restoreTransport` can
-/// rebuild the transport in a new process (`link.ts:77–88`); snow
-/// 0.10.0 exports no key material from a live `TransportState`
-/// and has no constructor from keys (see the module-level note),
-/// so key-carrying restore is not mirrored — resume moves the
-/// live `Transport` instead (counters travel with it, and equal
-/// the nonces, since each steps once per message).
+/// once it has decrypted it). The AES-GCM cipher state is owned
+/// here (initial split keys from snow's raw split), so
+/// [`Transport::snapshot`] carries both keys and nonces and
+/// [`Transport::restore`] rebuilds it byte-for-byte in a new
+/// process (upstream `Noise.restoreTransport`, `noise.ts:206–221`,
+/// `link.ts:77–88`).
 #[allow(dead_code)]
 pub struct Transport {
-    state: snow::TransportState,
+    send_key: [u8; KEY_LEN],
+    receive_key: [u8; KEY_LEN],
+    send_nonce: u64,
+    receive_nonce: u64,
     // Per-direction failure latches, like upstream's separate
     // CipherStates (`noise.ts:238–241,249–252`): a failed decrypt
     // ends only the receiving cipher, a failed encrypt only the
-    // sending one. Snow keeps no such latch.
+    // sending one.
     send_failed: bool,
     receive_failed: bool,
-    /// Successful encrypts so far in this direction (== send nonce).
+    /// Successful encrypts so far in this direction (== `send_nonce`).
     sent_messages: u64,
-    /// Successful decrypts so far in this direction (== receive nonce).
+    /// Successful decrypts so far in this direction (== `receive_nonce`).
     received_messages: u64,
     /// Per-direction rekey interval (`link.ts:59` default).
     rekey_interval: u64,
 }
 
-/// One transport direction's resumable position: the nonce of its
-/// next message. Keys are deliberately absent — snow cannot
-/// export them (see [`Transport`] docs); upstream's
-/// `CipherStateSnapshot { key, nonce }` (`noise.ts:56–59`) is
-/// therefore only half mirrored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Both transport directions' resumable state: each key and next nonce, plus
+/// the engine's derived counters for wire snapshots/tests. Mirrors upstream
+/// `Noise.TransportSnapshot` (`noise.ts:48–68`) with our counter bookkeeping
+/// kept alongside. Keys are intentionally not rendered by `Debug`.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TransportSnapshot {
+    /// Outgoing CipherState key (32 bytes).
+    pub send_key: [u8; KEY_LEN],
+    /// Incoming CipherState key (32 bytes).
+    pub receive_key: [u8; KEY_LEN],
     /// Nonce the next outgoing message will use.
     pub send_nonce: u64,
     /// Nonce the next incoming message must use.
     pub receive_nonce: u64,
-    /// Successful encrypts so far (always == `send_nonce` here).
+    /// Successful encrypts so far at snapshot time (== `send_nonce`).
     pub sent_messages: u64,
-    /// Successful decrypts so far (always == `receive_nonce` here).
+    /// Successful decrypts so far at snapshot time (== `receive_nonce`).
     pub received_messages: u64,
     /// Per-direction rekey interval this transport was built with.
     pub rekey_interval: u64,
+}
+
+impl fmt::Debug for TransportSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransportSnapshot")
+            .field("send_nonce", &self.send_nonce)
+            .field("receive_nonce", &self.receive_nonce)
+            .field("sent_messages", &self.sent_messages)
+            .field("received_messages", &self.received_messages)
+            .field("rekey_interval", &self.rekey_interval)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for Transport {
@@ -685,6 +747,58 @@ impl fmt::Debug for Transport {
 
 #[allow(dead_code)]
 impl Transport {
+    fn new(
+        send_key: [u8; KEY_LEN],
+        receive_key: [u8; KEY_LEN],
+        rekey_interval: u64,
+        send_nonce: u64,
+        receive_nonce: u64,
+    ) -> Self {
+        Self {
+            send_key,
+            receive_key,
+            send_nonce,
+            receive_nonce,
+            send_failed: false,
+            receive_failed: false,
+            sent_messages: send_nonce,
+            received_messages: receive_nonce,
+            rekey_interval,
+        }
+    }
+
+    /// Rebuild a transport from a snapshot, byte-for-byte
+    /// (upstream `Noise.restoreTransport`, `noise.ts:211–221`):
+    /// refuses a spent/reserved nonce (`BadNonce`), a zero rekey
+    /// interval, or mismatched derived counters.
+    ///
+    /// # Errors
+    /// [`MachineNoiseError::InvalidNonce`] for the reserved nonce
+    /// `2^64 - 1`; [`MachineNoiseError::InvalidRekeyInterval`] for
+    /// interval 0; [`MachineNoiseError::WrongStep`] when the
+    /// snapshot's counters disagree with its nonces.
+    pub fn restore(snapshot: TransportSnapshot) -> Result<Self, MachineNoiseError> {
+        if snapshot.rekey_interval == 0 {
+            return Err(MachineNoiseError::InvalidRekeyInterval { interval: 0 });
+        }
+        if snapshot.send_nonce >= RESERVED_NONCE {
+            return Err(MachineNoiseError::InvalidNonce { nonce: snapshot.send_nonce });
+        }
+        if snapshot.receive_nonce >= RESERVED_NONCE {
+            return Err(MachineNoiseError::InvalidNonce { nonce: snapshot.receive_nonce });
+        }
+        if snapshot.sent_messages != snapshot.send_nonce || snapshot.received_messages != snapshot.receive_nonce {
+            return Err(MachineNoiseError::WrongStep);
+        }
+        Ok(Self::new(
+            snapshot.send_key,
+            snapshot.receive_key,
+            snapshot.rekey_interval,
+            snapshot.send_nonce,
+            snapshot.receive_nonce,
+        ))
+    }
+
     /// Encrypt one transport message (§5.1 `CipherState` with empty
     /// AD, as upstream transport encryption `noise.ts:249–252`).
     /// On success the send counter advances and, when it reaches
@@ -703,18 +817,21 @@ impl Transport {
         if plaintext.len() > MAX_MESSAGE_LEN - TAG_LEN {
             return Err(MachineNoiseError::MessageTooLong { len: plaintext.len() });
         }
-        let mut out = vec![0u8; plaintext.len() + TAG_LEN];
-        let len = match self.state.write_message(plaintext, &mut out) {
-            Ok(len) => len,
-            Err(err) => {
+        if self.send_nonce >= RESERVED_NONCE {
+            self.send_failed = true;
+            return Err(MachineNoiseError::WrongStep);
+        }
+        let out = match aes_gcm_encrypt(&self.send_key, self.send_nonce, plaintext) {
+            Ok(out) => out,
+            Err(()) => {
                 self.send_failed = true;
-                return Err(MachineNoiseError::Snow(err));
+                return Err(MachineNoiseError::Snow(snow::Error::Decrypt));
             }
         };
-        out.truncate(len);
+        self.send_nonce = self.send_nonce.wrapping_add(1);
         self.sent_messages = self.sent_messages.wrapping_add(1);
         if self.sent_messages % self.rekey_interval == 0 {
-            self.state.rekey_outgoing();
+            aes_gcm_rekey(&mut self.send_key);
         }
         Ok(out)
     }
@@ -733,18 +850,25 @@ impl Transport {
         if self.receive_failed {
             return Err(MachineNoiseError::WrongStep);
         }
-        let mut out = vec![0u8; ciphertext.len()];
-        let len = match self.state.read_message(ciphertext, &mut out) {
-            Ok(len) => len,
-            Err(err) => {
+        if ciphertext.len() > MAX_MESSAGE_LEN {
+            self.receive_failed = true;
+            return Err(MachineNoiseError::Snow(snow::Error::Input));
+        }
+        if self.receive_nonce >= RESERVED_NONCE {
+            self.receive_failed = true;
+            return Err(MachineNoiseError::WrongStep);
+        }
+        let out = match aes_gcm_decrypt(&self.receive_key, self.receive_nonce, ciphertext) {
+            Ok(out) => out,
+            Err(()) => {
                 self.receive_failed = true;
-                return Err(MachineNoiseError::Snow(err));
+                return Err(MachineNoiseError::Snow(snow::Error::Decrypt));
             }
         };
-        out.truncate(len);
+        self.receive_nonce = self.receive_nonce.wrapping_add(1);
         self.received_messages = self.received_messages.wrapping_add(1);
         if self.received_messages % self.rekey_interval == 0 {
-            self.state.rekey_incoming();
+            aes_gcm_rekey(&mut self.receive_key);
         }
         Ok(out)
     }
@@ -774,29 +898,36 @@ impl Transport {
     /// calling this manually desynchronises the peer unless it
     /// rekeys the matching direction after the same message.
     pub fn rekey_outgoing(&mut self) {
-        self.state.rekey_outgoing();
+        aes_gcm_rekey(&mut self.send_key);
     }
 
     /// Rekey the receiving cipher now; see [`Transport::rekey_outgoing`].
     pub fn rekey_incoming(&mut self) {
-        self.state.rekey_incoming();
+        aes_gcm_rekey(&mut self.receive_key);
     }
 
-    /// Both directions' nonces and counters as they stand, for
-    /// resume bookkeeping — [`TransportSnapshot`]. Keys are not
-    /// included (snow blocker, see [`Transport`] docs).
+    /// Both directions' keys, nonces and counters as they stand.
+    /// Upstream `Noise.Transport.snapshot` (`noise.ts:48–52`)
+    /// fails `WrongStep` once either direction failed or a nonce
+    /// reached the reserved maximum, so a restored transport never
+    /// receives `BadNonce` (`machine-noise.test.ts:491`).
     ///
     /// # Errors
     /// [`MachineNoiseError::WrongStep`] once either direction has
-    /// failed (upstream `snapshot` is `WrongStep` then,
-    /// `noise.ts:48–52`).
+    /// failed or its nonce is spent.
     pub fn snapshot(&self) -> Result<TransportSnapshot, MachineNoiseError> {
-        if self.send_failed || self.receive_failed {
+        if self.send_failed
+            || self.receive_failed
+            || self.send_nonce >= RESERVED_NONCE
+            || self.receive_nonce >= RESERVED_NONCE
+        {
             return Err(MachineNoiseError::WrongStep);
         }
         Ok(TransportSnapshot {
-            send_nonce: self.state.sending_nonce(),
-            receive_nonce: self.state.receiving_nonce(),
+            send_key: self.send_key,
+            receive_key: self.receive_key,
+            send_nonce: self.send_nonce,
+            receive_nonce: self.receive_nonce,
             sent_messages: self.sent_messages,
             received_messages: self.received_messages,
             rekey_interval: self.rekey_interval,
@@ -827,6 +958,7 @@ mod tests {
     fn fixed_handshake(initiator: bool, static_private: &[u8], prologue: &[u8], ephemeral: &[u8]) -> Handshake {
         Handshake {
             state: build_handshake(initiator, static_private, prologue, Some(ephemeral)).unwrap(),
+            initiator,
             failed: false,
         }
     }
@@ -1273,6 +1405,70 @@ mod tests {
             assert_eq!(fast_recv.decrypt(&fast).unwrap(), payload.as_bytes());
             assert_eq!(slow_recv.decrypt(&slow).unwrap(), payload.as_bytes());
         }
+    }
+
+    #[test]
+    fn restored_transport_carries_on_byte_for_byte_before_and_after_rekey() {
+        // Upstream machine-noise.test.ts:429-467: a restored copy
+        // agrees byte-for-byte at the same nonce, across the automatic
+        // rekey and across a manual rekey (new key, nonce kept).
+        let (mut initiator, mut responder) = transport_pair(3);
+        let mut restored = Transport::restore(initiator.snapshot().unwrap()).unwrap();
+        for index in 0..4 {
+            let payload = format!("m{index}");
+            let up = initiator.encrypt(payload.as_bytes()).unwrap();
+            assert_eq!(
+                restored.encrypt(payload.as_bytes()).unwrap(),
+                up,
+                "same key/nonce wire bytes at message {index}"
+            );
+            assert_eq!(responder.decrypt(&up).unwrap(), payload.as_bytes());
+            let down = responder.encrypt(payload.as_bytes()).unwrap();
+            assert_eq!(initiator.decrypt(&down).unwrap(), payload.as_bytes());
+            assert_eq!(restored.decrypt(&down).unwrap(), payload.as_bytes());
+            assert_eq!(initiator.snapshot().unwrap(), restored.snapshot().unwrap());
+        }
+        initiator.rekey_outgoing();
+        responder.rekey_incoming();
+        let after = initiator.snapshot().unwrap();
+        let mut again = Transport::restore(after).unwrap();
+        let sealed = again.encrypt(b"after rekey").unwrap();
+        assert_eq!(responder.decrypt(&sealed).unwrap(), b"after rekey");
+        assert_eq!(again.snapshot().unwrap().send_key, initiator.snapshot().unwrap().send_key);
+    }
+
+    #[test]
+    fn restore_refuses_spent_nonce_and_spent_snapshot_is_wrong_step() {
+        // Upstream machine-noise.test.ts:469-491: a snapshot carrying
+        // the reserved nonce is BadNonce; a transport that reaches the
+        // nonce refuses to snapshot rather than emit one.
+        let (mut initiator, _) = transport_pair(1_000_000);
+        let mut snap = initiator.snapshot().unwrap();
+        snap.send_nonce = RESERVED_NONCE;
+        assert!(matches!(
+            Transport::restore(snap),
+            Err(MachineNoiseError::InvalidNonce { nonce }) if nonce == RESERVED_NONCE
+        ));
+        let mut snap = initiator.snapshot().unwrap();
+        snap.receive_nonce = RESERVED_NONCE;
+        assert!(matches!(
+            Transport::restore(snap),
+            Err(MachineNoiseError::InvalidNonce { nonce }) if nonce == RESERVED_NONCE
+        ));
+        let mut snap = initiator.snapshot().unwrap();
+        snap.send_nonce = RESERVED_NONCE - 1;
+        snap.sent_messages = RESERVED_NONCE - 1;
+        let mut near = Transport::restore(snap).unwrap();
+        assert!(near.encrypt(b"last").is_ok());
+        assert!(matches!(near.snapshot(), Err(MachineNoiseError::WrongStep)));
+        assert!(matches!(near.encrypt(b"over"), Err(MachineNoiseError::WrongStep)));
+
+        let (mut sender, mut receiver) = transport_pair(1_000_000);
+        let sealed = sender.encrypt(b"x").unwrap();
+        let mut forged = sealed.clone();
+        forged[0] ^= 1;
+        assert!(receiver.decrypt(&forged).is_err());
+        assert!(matches!(receiver.snapshot(), Err(MachineNoiseError::WrongStep)));
     }
 
     #[test]
