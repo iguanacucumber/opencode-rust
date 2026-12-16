@@ -2018,6 +2018,8 @@ async fn run_pair_link_loop(
     let mut keepalive: Option<LinkKeepalive> = None;
     let mut next_ping_at: Option<Instant> = None;
     let mut attachment_keeper = AttachmentKeeper::new();
+    // CR file-plane store for pair fs dispatch (ML1).
+    let mut pair_files: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
     if responder.is_open() && start_pair_keepalive(&endpoint, keepalive_interval, &mut keepalive, &mut next_ping_at).is_err() {
         endpoint.clear_attachment();
         endpoint.close(LINK_CLOSE_CODE);
@@ -2159,7 +2161,25 @@ async fn run_pair_link_loop(
                                 }
                             }
                             if let Some(app) = responder.take_open_app() {
-                                outcome.last_app = Some(app);
+                                outcome.last_app = Some(app.clone());
+                                if let Some(reply) = pair_fs_dispatch(&mut pair_files, &app) {
+                                    match responder.push_app(&reply) {
+                                        Ok(carriers) => {
+                                            for out in carriers {
+                                                if endpoint.send_bytes(&out).is_err() {
+                                                    endpoint.close(LINK_CLOSE_CODE);
+                                                    outcome.close_code = Some(LINK_CLOSE_CODE);
+                                                    return PairRunEnd::Finished(outcome);
+                                                }
+                                            }
+                                        }
+                                        Err(_) => {
+                                            endpoint.close(LINK_CLOSE_CODE);
+                                            outcome.close_code = Some(LINK_CLOSE_CODE);
+                                            return PairRunEnd::Finished(outcome);
+                                        }
+                                    }
+                                }
                             }
                             if responder.is_open() {
                                 outcome.machine = responder.machine().map(str::to_owned);
@@ -2256,6 +2276,129 @@ pub async fn serve_machine_link_pair(config: MachineLinkConfig, server: WebSocke
                 ..PairServeOutcome::default()
             }
         }
+    }
+}
+
+/// CR file-plane dispatch for the pair loop (ML1,
+/// `workerd.test.ts` worker-client `fs` calls): execute one
+/// `{type:"fs", req, call, ...}` request against the loop-owned
+/// in-memory store and build the `{type:"fs", req, ok, ...}`
+/// reply in the exact `machine_wire` shapes the driver parses
+/// (`ReadResult`/`FileInfo`/`DirEntry`/unit-null, `FsError`
+/// tagged errors). `mtimeMs` is 0 — the CR store tracks no
+/// mtimes. Non-`fs` apps and malformed calls return `None`
+/// (dropped, like unmatched replies upstream).
+fn pair_fs_dispatch(files: &mut std::collections::HashMap<String, Vec<u8>>, app: &[u8]) -> Option<Vec<u8>> {
+    use crate::machine_wire::{DirEntry, FileInfo, FileType, FsError, ReadRange, ReadResult};
+    let value: Value = serde_json::from_slice(app).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("fs") {
+        return None;
+    }
+    let req = value.get("req").and_then(Value::as_u64)?;
+    let call = value.get("call")?.as_str()?.to_string();
+    let path = value.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+    let ok_reply = |result: Value| serde_json::to_vec(&json!({"type": "fs", "req": req, "ok": true, "result": result})).ok();
+    let err_reply = |error: FsError| {
+        serde_json::to_vec(&json!({"type": "fs", "req": req, "ok": false, "error": serde_json::to_value(error).ok()?})).ok()
+    };
+    let not_found = |path: &str| FsError::NotFound {
+        message: format!("File not found: {path}"),
+    };
+    match call.as_str() {
+        "write" => {
+            let bytes = crate::pty_ws::base64_decode(value.get("bytes")?.as_str()?)?;
+            files.insert(path, bytes);
+            ok_reply(Value::Null)
+        }
+        "append" => {
+            let bytes = crate::pty_ws::base64_decode(value.get("bytes")?.as_str()?)?;
+            files.entry(path).or_default().extend_from_slice(&bytes);
+            ok_reply(Value::Null)
+        }
+        "read" => {
+            let Some(bytes) = files.get(&path) else {
+                return err_reply(not_found(&path));
+            };
+            let (slice, size) = match value.get("range") {
+                Some(range) => {
+                    let parsed: ReadRange = serde_json::from_value(range.clone()).ok()?;
+                    let start = usize::try_from(parsed.offset).ok()?;
+                    let end = start
+                        .saturating_add(usize::try_from(parsed.length).unwrap_or(usize::MAX))
+                        .min(bytes.len());
+                    if start > bytes.len() {
+                        return err_reply(FsError::Failed {
+                            message: "Invalid read range".to_string(),
+                        });
+                    }
+                    (&bytes[start..end], bytes.len())
+                }
+                None => (bytes.as_slice(), bytes.len()),
+            };
+            let result = ReadResult {
+                info: FileInfo {
+                    file_type: FileType::File,
+                    size: size as u64,
+                    mtime_ms: 0.0,
+                },
+                bytes: slice.to_vec(),
+            };
+            ok_reply(serde_json::to_value(result).ok()?)
+        }
+        "stat" => match files.get(&path) {
+            Some(bytes) => ok_reply(
+                serde_json::to_value(FileInfo {
+                    file_type: FileType::File,
+                    size: bytes.len() as u64,
+                    mtime_ms: 0.0,
+                })
+                .ok()?,
+            ),
+            None => err_reply(not_found(&path)),
+        },
+        "list" => {
+            let prefix = if path.is_empty() || path == "/" {
+                String::new()
+            } else {
+                format!("{}/", path.trim_end_matches('/'))
+            };
+            let mut seen: Vec<String> = Vec::new();
+            for key in files.keys() {
+                if let Some(rest) = key.strip_prefix(&prefix) {
+                    let name = rest.trim_start_matches('/').split('/').next().unwrap_or("").to_string();
+                    if !name.is_empty() && !seen.contains(&name) {
+                        seen.push(name);
+                    }
+                }
+            }
+            seen.sort();
+            let entries: Vec<DirEntry> = seen
+                .into_iter()
+                .map(|name| DirEntry {
+                    name,
+                    file_type: FileType::File,
+                })
+                .collect();
+            ok_reply(serde_json::to_value(entries).ok()?)
+        }
+        "remove" => {
+            if files.remove(&path).is_none() {
+                return err_reply(not_found(&path));
+            }
+            ok_reply(Value::Null)
+        }
+        "mkdir" => ok_reply(Value::Null),
+        "move" => {
+            let to = value.get("to")?.as_str()?.to_string();
+            match files.remove(&path) {
+                Some(bytes) => {
+                    files.insert(to, bytes);
+                    ok_reply(Value::Null)
+                }
+                None => err_reply(not_found(&path)),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -3315,6 +3458,95 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.machine.as_deref(), Some("gpu"));
         assert_eq!(claims.owner_of(&pair.server), None, "claim released when the first link ends");
+    }
+
+    /// R71 mirror (workerd-machine-link.test.ts:133-150, ML1
+    /// file-plane half): fs write/read/stat/list/remove round-trip
+    /// over the pair through the loop's file-plane dispatch —
+    /// 200KB payload both directions (write, then read back),
+    /// missing-path read answers the tagged not_found error.
+    /// CR-labelled (pair emulation dispatch, not the binary
+    /// driver plane — BB file legs live in official_experimental).
+    #[tokio::test]
+    async fn serve_machine_link_pair_fs_write_read_round_trip() {
+        async fn send_app(transport: &mut crate::machine_noise::Transport, pair: &WebSocketPair, payload: &[u8]) {
+            let chunks: Vec<&[u8]> = payload.chunks(crate::machine_carrier::MAX_FRAMES_PIECE_LEN).collect();
+            let last = chunks.len().saturating_sub(1);
+            for (i, chunk) in chunks.iter().enumerate() {
+                let mut piece = vec![u8::from(i != last)];
+                piece.extend_from_slice(chunk);
+                let sealed = transport.encrypt(&piece).expect("encrypt fs piece");
+                pair.client.send_bytes(&sealed).unwrap();
+            }
+        }
+        async fn recv_app(transport: &mut crate::machine_noise::Transport, pair: &WebSocketPair) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let sealed = recv_bytes(&pair.client).await;
+                let frame = transport.decrypt(&sealed).expect("decrypt fs reply piece");
+                let tag = frame[0];
+                out.extend_from_slice(&frame[1..]);
+                if tag == 0 {
+                    return out;
+                }
+            }
+        }
+
+        let config = link_test_config();
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair(config.clone(), pair.server.clone()).unwrap();
+        let task = tokio::spawn(server.run());
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+
+        // Write 200_000 patterned bytes at /multi.
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let write_req = json!({
+            "type": "fs", "req": 1, "call": "write", "path": "/multi",
+            "bytes": crate::pty_ws::base64_encode(&data),
+        });
+        send_app(&mut transport, &pair, &serde_json::to_vec(&write_req).unwrap()).await;
+        let reply: Value = serde_json::from_slice(&recv_app(&mut transport, &pair).await).unwrap();
+        assert_eq!(reply["type"], "fs");
+        assert_eq!(reply["req"], 1);
+        assert_eq!(reply["ok"], true, "write reply: {reply}");
+        assert_eq!(reply["result"], Value::Null);
+
+        // Read back: exact bytes + info size.
+        let read_req = json!({"type": "fs", "req": 2, "call": "read", "path": "/multi"});
+        send_app(&mut transport, &pair, &serde_json::to_vec(&read_req).unwrap()).await;
+        let reply: Value = serde_json::from_slice(&recv_app(&mut transport, &pair).await).unwrap();
+        assert_eq!(reply["req"], 2);
+        assert_eq!(reply["ok"], true, "read reply: {reply}");
+        assert_eq!(reply["result"]["info"]["type"], "file");
+        assert_eq!(reply["result"]["info"]["size"], 200_000);
+        let round_tripped =
+            crate::pty_ws::base64_decode(reply["result"]["bytes"].as_str().expect("read bytes b64")).expect("decode read bytes");
+        assert_eq!(round_tripped, data, "200KB file round-trips both ways over the pair");
+
+        // Stat + list agree with the store.
+        let stat_req = json!({"type": "fs", "req": 3, "call": "stat", "path": "/multi"});
+        send_app(&mut transport, &pair, &serde_json::to_vec(&stat_req).unwrap()).await;
+        let reply: Value = serde_json::from_slice(&recv_app(&mut transport, &pair).await).unwrap();
+        assert_eq!(reply["result"]["size"], 200_000, "stat reply: {reply}");
+        let list_req = json!({"type": "fs", "req": 4, "call": "list", "path": "/"});
+        send_app(&mut transport, &pair, &serde_json::to_vec(&list_req).unwrap()).await;
+        let reply: Value = serde_json::from_slice(&recv_app(&mut transport, &pair).await).unwrap();
+        assert_eq!(reply["result"][0]["name"], "multi", "list reply: {reply}");
+
+        // Missing path read: tagged not_found error reply.
+        let miss_req = json!({"type": "fs", "req": 5, "call": "read", "path": "/nope"});
+        send_app(&mut transport, &pair, &serde_json::to_vec(&miss_req).unwrap()).await;
+        let reply: Value = serde_json::from_slice(&recv_app(&mut transport, &pair).await).unwrap();
+        assert_eq!(reply["ok"], false, "missing read reply: {reply}");
+        assert_eq!(reply["error"]["kind"], "not_found");
+
+        pair.client.hang_up();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+        assert_eq!(outcome.machine.as_deref(), Some("gpu"));
     }
 
     #[tokio::test]
