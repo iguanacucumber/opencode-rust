@@ -345,6 +345,59 @@ fn voice_connection(provider: &str, env_vars: &[&str], allow_oauth: bool) -> boo
     voice_stored_connection(provider, allow_oauth) || voice_env_connection(env_vars)
 }
 
+struct VoiceEngineSpec {
+    id: &'static str,
+    provider: &'static str,
+    api: &'static str,
+    transports: &'static [&'static str],
+}
+
+/// Upstream `Realtime.engines` order (`packages/ai/src/experimental/realtime.ts`):
+/// one entry list per engine, filtered to voices speaking its API.
+const VOICE_ENGINES: [VoiceEngineSpec; 4] = [
+    VoiceEngineSpec {
+        id: "openai-live",
+        provider: "openai",
+        api: "live",
+        transports: &["webrtc"],
+    },
+    VoiceEngineSpec {
+        id: "openai-realtime",
+        provider: "openai",
+        api: "realtime",
+        transports: &["webrtc", "websocket"],
+    },
+    VoiceEngineSpec {
+        id: "xai-realtime",
+        provider: "xai",
+        api: "realtime",
+        transports: &["websocket"],
+    },
+    VoiceEngineSpec {
+        id: "gemini-live",
+        provider: "google",
+        api: "bidi-generate-content",
+        transports: &["websocket"],
+    },
+];
+
+fn voice_entry(
+    model: &str,
+    name: &str,
+    engine: &VoiceEngineSpec,
+    provider: &str,
+    available: bool,
+) -> Value {
+    json!({
+        "model": model,
+        "name": name,
+        "engine": engine.id,
+        "provider": provider,
+        "transports": engine.transports,
+        "available": available,
+    })
+}
+
 async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
     // Fake-service seam (`voice.test.ts`): protocol success for this route
     // is bare `{data}` with no location sibling (exact-body assertion
@@ -360,15 +413,18 @@ async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
             return Json(json!({"data": models})).into_response();
         }
     }
-    // Availability is credential-derived exactly as upstream core
-    // `voice.ts` `source()`/`offered()`: an engine is available when its
-    // provider has a connection (active stored credential first, then a
-    // non-empty env var); `openai-live` additionally falls back to the
-    // hosted OpenCode Console connection (key or OAuth sign-in), which
-    // also becomes the entry's provider. `default` is the first available
-    // model, omitted when none is. Entries remain the four supported
-    // engines from the OpenAPI `VoiceModel` fields; deriving the entry
-    // list itself from the models.dev snapshot voices stays residual.
+    // Upstream core `voice.ts` `source()`/`offered()`/`models()`:
+    // each engine's voices come from the models.dev snapshot, filtered to
+    // the API that engine speaks (`live`, `realtime`,
+    // `bidi-generate-content`). Without a provider connection they list
+    // unavailable sorted by `releaseDate` newest first; with a connection
+    // they list the enabled realtime models the model service offers,
+    // newest first (config models override snapshot entries). An engine
+    // is available when its provider has a connection (active stored
+    // credential first, then a non-empty env var); `openai-live`
+    // additionally falls back to the hosted OpenCode Console connection
+    // (key or OAuth sign-in), which also becomes the entry's provider.
+    // `default` is the first available model, omitted when none is.
     let openai_conn = voice_connection("openai", &["OPENAI_API_KEY"], false);
     let hosted_conn = voice_connection("opencode", &["OPENCODE_API_KEY"], true);
     let xai_conn = voice_connection("xai", &["XAI_API_KEY"], false);
@@ -377,56 +433,103 @@ async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
         &["GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
         false,
     );
-    let live_provider = if openai_conn || !hosted_conn { "openai" } else { "opencode" };
-    let entries: Vec<(&str, &str, &str, &str, Value, bool)> = vec![
-        (
-            "gpt-live-1",
-            "GPT-Live 1",
-            "openai-live",
-            live_provider,
-            json!(["webrtc"]),
-            openai_conn || hosted_conn,
-        ),
-        (
-            "gpt-realtime-2.1",
-            "GPT-Realtime-2.1",
-            "openai-realtime",
-            "openai",
-            json!(["webrtc", "websocket"]),
-            openai_conn,
-        ),
-        (
-            "grok-voice-3.0",
-            "Grok Voice 3.0",
-            "xai-realtime",
-            "xai",
-            json!(["websocket"]),
-            xai_conn,
-        ),
-        (
-            "gemini-3.8-live",
-            "Gemini 3.8 Live",
-            "gemini-live",
-            "google",
-            json!(["websocket"]),
-            google_conn,
-        ),
-    ];
-    let default = entries.iter().find(|entry| entry.5).map(|entry| entry.0);
-    let models: Vec<Value> = entries
-        .into_iter()
-        .map(|(model, name, engine, provider, transports, available)| {
-            json!({
-                "model": model,
-                "name": name,
-                "engine": engine,
-                "provider": provider,
-                "transports": transports,
-                "available": available,
+    let catalog = crate::catalog::voices_snapshot();
+    let registry_guard = s.registry.models.read().ok();
+    let registry_models: &[crate::types::ModelInfo] = registry_guard
+        .as_deref()
+        .map_or(&[], |models| models.as_slice());
+
+    struct VoiceOffer {
+        voice_id: String,
+        model: String,
+        name: String,
+        release_date: String,
+        enabled: bool,
+    }
+
+    let mut entries: Vec<Value> = Vec::new();
+    for engine in &VOICE_ENGINES {
+        let (found, provider) = match engine.id {
+            "openai-live" => {
+                if openai_conn {
+                    (true, "openai")
+                } else if hosted_conn {
+                    (true, "opencode")
+                } else {
+                    (false, "openai")
+                }
+            }
+            "openai-realtime" => (openai_conn, "openai"),
+            "xai-realtime" => (xai_conn, "xai"),
+            "gemini-live" => (google_conn, "google"),
+            _ => (false, engine.provider),
+        };
+        let voices: Vec<&crate::catalog::VoiceInfo> = catalog
+            .get(provider)
+            .map(|list| list.iter().filter(|voice| voice.api == engine.api).collect())
+            .unwrap_or_default();
+        if !found {
+            let mut sorted = voices;
+            sorted.sort_by(|left, right| right.release_date.cmp(&left.release_date));
+            for voice in sorted {
+                entries.push(voice_entry(&voice.id, &voice.name, engine, provider, false));
+            }
+            continue;
+        }
+        let mut offers: Vec<VoiceOffer> = voices
+            .iter()
+            .map(|voice| VoiceOffer {
+                voice_id: voice.id.clone(),
+                model: voice.id.clone(),
+                name: voice.name.clone(),
+                release_date: voice.release_date.clone(),
+                enabled: true,
             })
-        })
-        .collect();
-    let mut data = json!({"models": models});
+            .collect();
+        // Config models merged into the registry override snapshot
+        // entries (including enabled:false hiding a voice while connected),
+        // but only models whose modelID is a models.dev voice qualify.
+        for model in registry_models {
+            if model.provider_id != provider || model.model_type != "realtime" {
+                continue;
+            }
+            let Some(voice) = voices.iter().find(|voice| voice.id == model.model_id) else {
+                continue;
+            };
+            if let Some(offer) = offers.iter_mut().find(|offer| offer.voice_id == voice.id) {
+                offer.model = model.id.clone();
+                offer.name = model.name.clone();
+                offer.enabled = model.enabled;
+            } else {
+                offers.push(VoiceOffer {
+                    voice_id: voice.id.clone(),
+                    model: model.id.clone(),
+                    name: model.name.clone(),
+                    release_date: voice.release_date.clone(),
+                    enabled: model.enabled,
+                });
+            }
+        }
+        offers.retain(|offer| {
+            offer.enabled && voices.iter().any(|voice| voice.id == offer.voice_id)
+        });
+        offers.sort_by(|left, right| right.release_date.cmp(&left.release_date));
+        for offer in offers {
+            entries.push(voice_entry(
+                &offer.model,
+                &offer.name,
+                engine,
+                provider,
+                true,
+            ));
+        }
+    }
+    let default = entries
+        .iter()
+        .find(|entry| entry.get("available").and_then(Value::as_bool) == Some(true))
+        .and_then(|entry| entry.get("model").and_then(Value::as_str))
+        .map(str::to_owned);
+    let mut data = json!({"models": entries});
     if let Some(default) = default
         && let Some(object) = data.as_object_mut()
     {

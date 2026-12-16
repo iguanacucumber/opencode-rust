@@ -3488,6 +3488,7 @@ async fn main() -> anyhow::Result<()> {
         if !cached.is_empty() {
             registry.replace_models(cached);
         }
+        catalog::initialize_voices_from_cache();
     }
     {
         let cfg = config::load(&directory);
