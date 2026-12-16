@@ -52,9 +52,7 @@ pub(crate) fn spawn_session_run(
         running_clear(&id);
         crate::job::finish_subagent(&engine, &jobs, &engine.bus, &id, result.is_ok());
         if let Err(e) = result {
-            engine
-                .bus
-                .session_event("session.execution.failed", &id, json!({"error": e.to_string()}));
+            engine.emit_session_event(&id, "session.execution.failed", json!({"error": e.to_string()}));
         }
     });
 }
@@ -948,8 +946,7 @@ pub(crate) async fn session_skill_activate(
     }
     s.engine.db.insert_message(&id, &msg).ok();
     let event_data = json!({"id": skill_id, "name": skill_name, "text": text});
-    s.engine.bus.session_event("session.skill.activated", &id, event_data.clone());
-    s.engine.db.insert_event(Some(&id), "session.skill.activated", &event_data).ok();
+    s.engine.emit_session_event(&id, "session.skill.activated", event_data.clone());
     let resume = parsed.get("resume").and_then(Value::as_bool).unwrap_or(true);
     if resume {
         spawn_session_run(s.engine.clone(), s.jobs.clone(), id, String::new());

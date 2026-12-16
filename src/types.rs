@@ -1184,17 +1184,108 @@ pub fn log_entry_wire(seq: i64, ty: &str, data: Value, created: i64) -> Value {
         };
         return serde_json::json!({"type": "log.synced", "aggregateID": aggregate_id, "seq": seq});
     }
-    let version = match ty {
-        "session.tool.success" | "session.tool.failed" | "session.instructions.updated" | "session.forked" | "session.deleted" => 2,
-        _ => 1,
-    };
+    let version = durable_event_version(ty).unwrap_or(1);
+    let aggregate = durable_aggregate_id(ty, None, &data);
     serde_json::json!({
         "id": gen_id("evt"),
         "created": created,
         "type": ty,
-        "durable": {"aggregateID": aggregate_id("sessionID"), "seq": seq, "version": version},
+        "durable": {"aggregateID": aggregate, "seq": seq, "version": version},
         "data": data,
     })
+}
+
+/// The 48 `V2Event` members whose schema requires a `durable`
+/// `{aggregateID, seq, version}` object (verified against
+/// `docs/spec/openapi.json`; transient deltas/progress/status/idle are
+/// intentionally absent).
+pub const DURABLE_EVENT_TYPES: &[&str] = &[
+    "session.created",
+    "session.agent.selected",
+    "session.model.selected",
+    "session.moved",
+    "session.renamed",
+    "session.metadata.updated",
+    "session.permissions",
+    "session.viewed",
+    "session.archived",
+    "session.unarchived",
+    "session.deleted",
+    "session.forked",
+    "session.inbox.delivered",
+    "session.inbox.enqueued",
+    "session.inbox.cancelled",
+    "session.inbox.delivery.changed",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
+    "session.instructions.updated",
+    "session.synthetic",
+    "session.skill.activated",
+    "session.shell.started",
+    "session.shell.ended",
+    "session.step.started",
+    "session.step.first-token",
+    "session.step.streamed",
+    "session.step.ended",
+    "session.step.failed",
+    "session.text.started",
+    "session.text.ended",
+    "session.reasoning.started",
+    "session.reasoning.ended",
+    "session.tool.input.started",
+    "session.tool.input.ended",
+    "session.tool.called",
+    "session.tool.durable",
+    "session.tool.success",
+    "session.tool.failed",
+    "session.retry.scheduled",
+    "session.compaction.started",
+    "session.compaction.ended",
+    "session.compaction.failed",
+    "session.revert.staged",
+    "session.revert.cleared",
+    "session.revert.committed",
+    "worktree.resolved",
+];
+
+/// Durable-event version for `ty`: `Some(2)` for the five v2 session
+/// variants (`session.deleted`, `session.forked`,
+/// `session.instructions.updated`, `session.tool.success`,
+/// `session.tool.failed`), `Some(1)` for the other durable members, and
+/// `None` for transient/non-durable types.
+#[must_use]
+pub fn durable_event_version(ty: &str) -> Option<u32> {
+    if !DURABLE_EVENT_TYPES.contains(&ty) {
+        return None;
+    }
+    Some(match ty {
+        "session.tool.success" | "session.tool.failed" | "session.instructions.updated" | "session.forked" | "session.deleted" => 2,
+        _ => 1,
+    })
+}
+
+/// Aggregate id for a durable event envelope: the session aggregate for
+/// session events, `projectID` for `worktree.resolved`, falling back to
+/// `data.aggregateID` / `data.sessionID` / empty string. An explicit
+/// envelope `session_id` argument wins for session-scoped variants.
+#[must_use]
+pub fn durable_aggregate_id(ty: &str, session_id: Option<&str>, data: &Value) -> String {
+    if ty == "worktree.resolved" {
+        if let Some(project) = data.get("projectID").and_then(Value::as_str) {
+            return project.to_string();
+        }
+    }
+    if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
+        return session_id.to_string();
+    }
+    for key in ["sessionID", "projectID", "aggregateID"] {
+        if let Some(value) = data.get(key).and_then(Value::as_str).filter(|value| !value.is_empty()) {
+            return value.to_string();
+        }
+    }
+    String::new()
 }
 
 /// `Machine.Invite` (`additionalProperties: false`): exactly `name`, `join`,

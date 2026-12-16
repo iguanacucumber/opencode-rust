@@ -1400,9 +1400,7 @@ async fn session_prompt(
             let result = engine.run_prompt_supervised(&sid, run_text, Vec::new(), trace).await;
             crate::job::finish_subagent(&engine, &jobs, &engine.bus, &sid, result.is_ok());
             if let Err(e) = result {
-                engine
-                    .bus
-                    .session_event("session.execution.failed", &sid, json!({"error": e.to_string()}));
+                engine.emit_session_event(&sid, "session.execution.failed", json!({"error": e.to_string()}));
             }
         });
     }
