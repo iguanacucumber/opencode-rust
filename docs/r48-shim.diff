@@ -1254,7 +1254,7 @@
    options: ServerOptions,
    lifecycle?: Lifecycle<E, R>,
    transform?: Transform,
-@@ -304,3 +306,103 @@
+@@ -304,3 +306,122 @@
  const installRestartContinuity = Effect.fnUntraced(function* (restart: SessionRestart.Interface) {
    yield* Effect.forkScoped(restart.resumeSuspendedSessions)
  })
@@ -1318,6 +1318,7 @@
 +      options.app?.version,
 +      {
 +        registerCwd,
++        testSeams: true,
 +        flagsProvided,
 +        appChannel: options.app?.channel,
 +        ptyRoot: options.pty?.root,
@@ -1337,6 +1338,24 @@
 +  if (!dedicated) {
 +    return yield* startRealServerBoot(startUpstream(options, lifecycle, transform, remoteURLs))
 +  }
++  // Report `remoteAccessDenied` from Rust policy (test seam) instead of
++  // synthesizing `undefined`; probe failure falls back to the real boot.
++  const deniedProbe = yield* Effect.promise(async () => {
++    try {
++      const headers: Record<string, string> = {}
++      if (password) headers.authorization = `Basic ${btoa(`opencode:${password}`)}`
++      const response = await fetch(`${dedicated.base}/__rust_shim/remote_access_denied`, { method: "POST", headers })
++      if (!response.ok) return { ok: false as const }
++      const payload: any = await response.json().catch(() => undefined)
++      return { ok: true as const, denied: typeof payload?.denied === "string" ? payload.denied : undefined }
++    } catch {
++      return { ok: false as const }
++    }
++  })
++  if (!deniedProbe.ok) {
++    yield* Effect.promise(() => dedicated.stop())
++    return yield* startRealServerBoot(startUpstream(options, lifecycle, transform, remoteURLs))
++  }
 +  const url = new URL(dedicated.base)
 +  const port = Number(url.port)
 +  const address = NetAddress.inetAddressFromStringUnsafe(`127.0.0.1:${port}`) as NetAddress.SocketAddress
@@ -1353,7 +1372,7 @@
 +  return {
 +    address,
 +    shutdown: shutdown.await,
-+    remoteAccessDenied: Effect.succeed(undefined),
++    remoteAccessDenied: Effect.succeed(deniedProbe.denied),
 +    updateAvailable: (_version: string) => Effect.void,
 +    updated: (_version: string) => Effect.void,
 +  }

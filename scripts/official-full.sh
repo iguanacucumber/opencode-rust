@@ -21,6 +21,7 @@
 # r48 moved vcs SdkPlugins provider outcomes behind a Rust per-request seam;
 # r48 forwards zero-override createEmbeddedRoutes (rpc-handler-errors) to Rust + RPC outcome seam;
 # r48 serves client-mcp from Rust via shim WS bridge + client_mcp_tools/call seams (no TS graph);
+# r48 owns remoteAccessDenied (ServerProcess leg) via Rust denied-message seam probe;
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -117,7 +118,7 @@ ROWS=(
 	"pty-socket.test.ts|C|NOT-RUN|Direct runPtySocket handler with in-memory fake Socket + Queue (r10 No)"
 	"pty-transport.test.ts|B|upstream-b|Black-box PTY create/token HTTP + real WebSocket connect replay/resize (official B; r10 notes ServerProcess.start path vacuous)"
 	"push-routes.test.ts|A|upstream-a|Real HTTP fetch to ServerProcess.start; ECDH client-side key minting only"
-	"remote-access.test.ts|C|upstream-c|Shim createRoutes forwards remoteAddress/host via test-only headers; native HMAC session cookies + remote-access policy (r46 3/3)"
+	"remote-access.test.ts|C|upstream-c|Rust-served: createRoutes trust-peer headers (legs 1-2) + remote_access_denied seam probe for ServerProcess leg 3, RUST_SHIM_PROCESS=1 per-file (3/3)"
 	"request-site.test.ts|C|upstream-b|Test 1 black-box via startServer; test 2 direct RequestSite.rejected unit vacuous (r10 Partial)"
 	"request-tracing.test.ts|C|NOT-RUN|Custom Tracer.make span parentage assertions; direct withoutParentSpan (r10 No)"
 	"rpc-handler-errors.test.ts|C|upstream-c|r48 Rust rpc_override seam: zero-override embedded forwards to Rust; shim captures ctx.rpc.register and reports per-request outcomes; Rust 500 rpc.internal mapping (2/2)"

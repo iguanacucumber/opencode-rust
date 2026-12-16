@@ -89,14 +89,20 @@ fn start_server_with_env(password: &str) -> Server {
 /// so anything logged handling a request is in the file by the time
 /// that request's response is received.
 fn start_server_with_log_capture() -> Server {
-    start_server_inner_opts(None, true)
+    start_server_inner_opts(None, true, false)
+}
+
+/// Spawn variant with env-gated test seams enabled
+/// (`OPENCODE_RUST_TEST_SEAMS=1`).
+fn start_server_with_test_seams() -> Server {
+    start_server_inner_opts(None, false, true)
 }
 
 fn start_server_inner(password: Option<&str>) -> Server {
-    start_server_inner_opts(password, false)
+    start_server_inner_opts(password, false, false)
 }
 
-fn start_server_inner_opts(password: Option<&str>, capture_log: bool) -> Server {
+fn start_server_inner_opts(password: Option<&str>, capture_log: bool, test_seams: bool) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-security-{suffix}"));
@@ -112,6 +118,9 @@ fn start_server_inner_opts(password: Option<&str>, capture_log: bool) -> Server 
         .env("OPENCODE_RUST_DIRECTORY", &directory)
         .env_remove("OPENCODE_RUST_MAX_PAGE_COUNT")
         .stdin(Stdio::null());
+    if test_seams {
+        command.env("OPENCODE_RUST_TEST_SEAMS", "1");
+    }
     if let Some(path) = &log_path {
         let file = std::fs::File::create(path).expect("create server log capture file");
         let cloned = file.try_clone().expect("clone server log capture file");
@@ -1093,6 +1102,38 @@ fn remote_access_pair_policy_deny_403() {
         &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")],
     );
     assert_eq!(local.status, 200, "local password wins body: {}", local.body);
+}
+
+/// Round 48: Rust-owned `remoteAccessDenied` report through the env-gated
+/// seam (`remote-access.test.ts` leg 3, `ServerProcess.start`): deny policy
+/// -> exact upstream message, no policy -> null, seams-off server -> 404.
+#[test]
+fn remote_access_denied_seam_reports_policy() {
+    let server = start_server_with_test_seams();
+    let plain = request(server.port, "POST", "/__rust_shim/remote_access_denied", Some("{}"), &[]);
+    assert_eq!(plain.status, 200, "denied seam (allow) body: {}", plain.body);
+    assert_contains(&plain.body, "\"denied\":null", "denied seam allow null");
+
+    std::fs::write(
+        server.directory.join("opencode.json"),
+        r#"{"policies":[{"action":"experimental.server.pair","resource":"*","effect":"deny"}]}"#,
+    )
+    .expect("write pair policy config");
+    let denied = request(server.port, "POST", "/__rust_shim/remote_access_denied", Some("{}"), &[]);
+    assert_eq!(denied.status, 200, "denied seam (deny) body: {}", denied.body);
+    assert_contains(
+        &denied.body,
+        "Blocked by configuration policy: remote access is turned off",
+        "denied seam deny message",
+    );
+
+    // Drop the seams server first: Server holds the suite SERIAL guard for
+    // its lifetime, so a second spawn while it lives would deadlock.
+    drop(server);
+    let gated = start_server();
+    let off = request(gated.port, "POST", "/__rust_shim/remote_access_denied", Some("{}"), &[]);
+    // Non-API fallback: POST to an unmounted seam path is 405.
+    assert_eq!(off.status, 405, "denied seam seams-off body: {}", off.body);
 }
 
 /// Upstream `defect-response.test.ts:67-80` + `schema-error.test.ts:42-48`:

@@ -932,6 +932,18 @@ pub fn pair_allowed_by_policy(config: &Value) -> bool {
     pair_policy_deciding_effect(config).is_none_or(|effect| effect != PAIR_POLICY_EFFECT_DENY)
 }
 
+/// The `remoteAccessDenied` value `ServerProcess.start` reports (upstream
+/// `RemoteAccess.make`): the denied message string when policy denies
+/// pairing, else `None`. Exposed to the shim over the test seam.
+#[must_use]
+pub fn remote_access_denied_message(config: &Value) -> Option<&'static str> {
+    if pair_allowed_by_policy(config) {
+        None
+    } else {
+        Some(REMOTE_ACCESS_DENIED_MESSAGE)
+    }
+}
+
 /// Upstream denial body for a denied pair request: exactly
 /// `{"_tag":"ForbiddenError","message":REMOTE_ACCESS_DENIED_MESSAGE}`,
 /// served with [`REMOTE_ACCESS_DENIED_STATUS`] (403).
