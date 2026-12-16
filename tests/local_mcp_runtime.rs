@@ -786,7 +786,15 @@ fn local_mcp_tools_work_end_to_end_in_prompt_loop() {
                 .iter()
                 .filter(|p| p["name"] == "devserver_echo" && p["state"]["status"] == "completed")
                 .count();
-            echo_results >= 2 && has_stop_assistant(&current)
+            // The first prompt already left one stop assistant; wait for the
+            // second stop so the reconnected step's provider request body has
+            // been delivered before asserting on the mock bodies below.
+            let stop_assistants = current["data"].as_array().map_or(0, |arr| {
+                arr.iter()
+                    .filter(|m| m["type"] == "assistant" && m["finish"] == "stop")
+                    .count()
+            });
+            echo_results >= 2 && has_stop_assistant(&current) && stop_assistants >= 2
         },
         "reconnected local MCP tool result",
     );
