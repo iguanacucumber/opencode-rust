@@ -45,7 +45,8 @@ pub(crate) fn known_integration(id: &str) -> Option<(&'static str, Value)> {
 pub(crate) fn mcp_integrations_for(directory: &str) -> Vec<(String, String)> {
     let raw = dir_config_raw(directory);
     let mut out: Vec<(String, String)> = Vec::new();
-    let consider = |name: &str, cfg: &Value, out: &mut Vec<(String, String)>| {
+    let mut policy_docs: Option<Vec<Value>> = None;
+    let mut consider = |name: &str, cfg: &Value, out: &mut Vec<(String, String)>| {
         if cfg.get("type").and_then(|v| v.as_str()) != Some("remote") {
             return;
         }
@@ -63,7 +64,8 @@ pub(crate) fn mcp_integrations_for(directory: &str) -> Vec<(String, String)> {
         let Some(url) = cfg.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) else {
             return;
         };
-        if policy_match_effect(directory, "mcp.use", name).as_deref() == Some("deny") {
+        let docs = policy_docs.get_or_insert_with(|| crate::config::policy_documents(directory));
+        if policy_match_effect_in_documents(docs, "mcp.use", name).as_deref() == Some("deny") {
             return;
         }
         let hash = crate::storage::sha256_hex(format!("{name}\u{0}{url}").as_bytes());
@@ -190,6 +192,7 @@ pub(crate) async fn integration_list(
     // `integration.connect` decides listing (last matching rule); MCP
     // integrations are listed outside that policy (upstream handlers/
     // integration.ts `integration.list` filter).
+    let policy_docs = crate::config::policy_documents(&dir);
     let mut data: Vec<Value> = [
         "openrouter",
         "opencode",
@@ -201,7 +204,7 @@ pub(crate) async fn integration_list(
         "tinyfish",
     ]
     .iter()
-    .filter(|id| policy_match_effect(&dir, "integration.connect", id).as_deref() != Some("deny"))
+    .filter(|id| policy_match_effect_in_documents(&policy_docs, "integration.connect", id).as_deref() != Some("deny"))
     .filter_map(|id| integration_info(&s.engine.db, &dir, id))
     .collect();
     for (mid, _) in mcp_integrations_for(&dir) {

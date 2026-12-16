@@ -42,15 +42,18 @@ Semantics they cover are active in the wire/unit suites.
   on promotion, ignore list_changed for non-top. Test with two fake
   hosts. **Closed in r81** (`docs/r81-config-and-client-mcp.md`).
 - **VT emulator query replies** (`src/pty_ws.rs` `VtFeed`): uses
-  `Term<VoidListener>` so DA/DSR replies from the parser are
-  discarded instead of forwarded to child stdin. Needs custom
-  `EventListener` collecting `Event::PtyWrite` and plumbing to
-  child stdin outside the output lock.
+  `Term<VoidListener>` so DA/DSR replies from the parser were
+  discarded instead of forwarded to child stdin. **Closed in r82**
+  (`docs/r82-vt-replies-mcp-listen.md`): custom `EventListener`
+  collects `Event::PtyWrite`, forwarded to child stdin outside the
+  output lock with a bounded queue.
 - **Modern MCP `subscriptions/listen` auto-relist**
   (`src/mcp_runtime.rs`): modern handshake does `server/discover`
   and initial lists but never opens the listen stream, so
   `list_changed` notifications from modern stdio/HTTP servers do
-  not trigger relist. Larger (~200-300 LOC + fake server tests).
+  not trigger relist. **Closed in r82**
+  (`docs/r82-vt-replies-mcp-listen.md`): local + remote SSE listen
+  stream, ack relist, changed relist, bounded backoff, cancellation.
 - **Test-only stale exclusions**: `push_device_crud`
   (`tests/official_experimental.rs:1735-1744`) omitted
   assertions that Rust now implements (non-https callback, bad
