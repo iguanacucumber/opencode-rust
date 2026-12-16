@@ -113,6 +113,18 @@ pub(crate) fn profile_service_unavailable_message(s: &AppState, service: &str, m
 
 /// Workerd profile bare-location refusal: replaces the upstream
 /// `EnvironmentHost.unavailableLayer` execution plane for FS/PTY/shell routes.
+/// Workerd-profile FileSystem gate (W8, `workerd.test.ts:201`):
+/// a bare location (no attached workspace) reports the typed
+/// unavailable error; a location whose directory is a registered
+/// workspace root is attached and routes through to the disk
+/// driver, mirroring upstream's driver-backed FileSystem.
+pub(crate) fn profile_fs_unavailable(s: &AppState, dir: &str) -> Option<axum::response::Response> {
+    if s.workerd.is_some() && !crate::machine_workspace::global().is_registered_root(dir) {
+        return profile_service_unavailable(s, "filesystem");
+    }
+    None
+}
+
 pub(crate) fn profile_service_unavailable(s: &AppState, service: &str) -> Option<axum::response::Response> {
     profile_service_unavailable_message(
         s,
