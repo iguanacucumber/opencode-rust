@@ -1403,6 +1403,113 @@ pub(crate) async fn shim_session_instance_override(
     }
 }
 
+/// Test-only seam for `Status.make()` state machines
+/// (`service-status.test.ts`): the env-gated shim wrapper in
+/// `service-status.ts` reports each op here; Rust owns the transitions
+/// (the exact `SharedServiceStatus` port). Seam instances are independent
+/// of the server-lifecycle status in `/api/info`.
+pub(crate) async fn shim_service_status(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |message: &str| {
+        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
+    };
+    let Some(id) = parsed.get("id").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return invalid("id is required");
+    };
+    let Some(op) = parsed.get("op").and_then(Value::as_str) else {
+        return invalid("op is required");
+    };
+    let state_of = |handle: &crate::service_status::SharedServiceStatus| {
+        Json(json!({"type": handle.state().as_str()})).into_response()
+    };
+    match op {
+        "make" => {
+            let state = match parsed.get("initial").and_then(Value::as_str) {
+                None | Some("starting") => crate::service_status::ServiceState::Starting,
+                Some("ready") => crate::service_status::ServiceState::Ready,
+                Some("failed") => crate::service_status::ServiceState::Failed,
+                Some("stopping") => crate::service_status::ServiceState::Stopping,
+                Some(other) => return invalid(&format!("unknown initial state: {other}")),
+            };
+            let handle = crate::service_status::SharedServiceStatus::with_state(state);
+            crate::routes_misc::SERVICE_STATUS_INSTANCES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string(), handle.clone());
+            state_of(&handle)
+        }
+        "current" | "ready" | "fail" | "begin_stopping" => {
+            let handle = crate::routes_misc::SERVICE_STATUS_INSTANCES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned();
+            let Some(handle) = handle else {
+                return err_status(
+                    StatusCode::NOT_FOUND,
+                    json!({"message": format!("unknown service status instance: {id}")}),
+                )
+                .into_response();
+            };
+            match op {
+                "ready" => {
+                    handle.ready();
+                }
+                "fail" => {
+                    handle.fail();
+                }
+                "begin_stopping" => {
+                    handle.begin_stopping();
+                }
+                _ => {}
+            }
+            state_of(&handle)
+        }
+        other => invalid(&format!("unknown service status op: {other}")),
+    }
+}
+
+/// Test-only seam for handler error-shape helpers
+/// (`handler-policy.test.ts`): Rust owns the exact wire bodies/refs
+/// (`SessionNotFoundError` via `types::not_found`, message-decode
+/// `UnknownError` via `message_decode_error_body` + `error_ref`); the
+/// env-gated shim in `handlers/session-error.ts` reports and re-emits.
+pub(crate) async fn shim_handler_policy(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |field: &str| {
+        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&format!("{field} is required"))).into_response()
+    };
+    match parsed.get("mode").and_then(Value::as_str) {
+        Some("missing_session") => {
+            let Some(session_id) = parsed.get("sessionID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("sessionID");
+            };
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", session_id)).into_response()
+        }
+        Some("message_decode") => {
+            let Some(session_id) = parsed.get("sessionID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("sessionID");
+            };
+            let Some(message_id) = parsed.get("messageID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+                return invalid("messageID");
+            };
+            let reference = crate::types::error_ref();
+            let body = crate::types::message_decode_error_body(&reference, session_id, message_id);
+            Json(json!({"ref": reference, "body": body})).into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown handler policy mode: {other}")),
+        )
+        .into_response(),
+        None => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("handler policy requires mode"),
+        )
+        .into_response(),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1420,6 +1527,8 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/remote_access_denied", post(shim_remote_access_denied))
         .route("/__rust_shim/stored_state", post(shim_stored_state))
         .route("/__rust_shim/session_instance_override", post(shim_session_instance_override))
+        .route("/__rust_shim/service_status", post(shim_service_status))
+        .route("/__rust_shim/handler_policy", post(shim_handler_policy))
 }
 
 pub(crate) async fn artifact_list(

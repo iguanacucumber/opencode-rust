@@ -104,12 +104,14 @@ FILES=(
 	client-mcp
 	codemode-api
 	flag-channel
+	handler-policy
 	job
 	machine-workspace-routes
 	provider
 	remote-access
 	rpc-handler-errors
 	schema-error
+	service-status
 	session-admit-location
 	session-instances
 	session-shell
@@ -557,6 +559,11 @@ for f in "${FILES[@]}"; do
 	kill_server
 	rm -f "$TMP/opencode-rust.db" "$TMP/opencode-rust.db-wal" "$TMP/opencode-rust.db-shm"
 	sleep 0.3
+	if [ "$f" = "service-status" ] || [ "$f" = "handler-policy" ]; then
+		export OPENCODE_RUST_TEST_SEAMS=1
+	else
+		unset OPENCODE_RUST_TEST_SEAMS
+	fi
 	start_server
 
 	log="$LOGDIR/$f.log"
@@ -568,6 +575,12 @@ for f in "${FILES[@]}"; do
 	if [ "$f" = "client-mcp" ] || [ "$f" = "remote-access" ]; then
 		run_rc=0
 		nice -n 10 env RUST_SHIM_PROCESS=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
+	elif [ "$f" = "service-status" ]; then
+		run_rc=0
+		nice -n 10 env RUST_SHIM_SERVICE_STATUS=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
+	elif [ "$f" = "handler-policy" ]; then
+		run_rc=0
+		nice -n 10 env RUST_SHIM_HANDLER_POLICY=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
 	else
 		run_rc=0
 		nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?

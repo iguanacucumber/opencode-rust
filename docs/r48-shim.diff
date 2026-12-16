@@ -2,7 +2,7 @@
 +++ b/packages/server/src/fetch.ts
 @@ -1,9 +1,22 @@
  export * as ServerFetch from "./fetch"
- 
+
 -import { Context, Effect, flow, Layer } from "effect"
 +import { Context, Effect, flow, Layer, Option, Result, Scope, Stream } from "effect"
  import { HttpEffect, HttpMiddleware, HttpRouter, HttpServer } from "effect/http"
@@ -28,7 +28,7 @@
 @@ -18,14 +31,1207 @@
    readonly overrides?: LayerNode.Replacements
  }
- 
+
 -/** `make`, also returning the built service context, for callers (such as tests) that read services from it. */
 +
 +// ---- Rust shim v16 (test-only, upstream checkout) ----
@@ -1235,7 +1235,7 @@
 +
 +  return { handler, context: Context.empty(), stop, base, dbPath: acquired.dbPath }
  })
- 
+
  /** What a served handler runs in front of the routes: cross-site browser requests get 403, then CORS. */
 --- a/packages/server/src/process.ts
 +++ b/packages/server/src/process.ts
@@ -1251,7 +1251,7 @@
 @@ -53,7 +55,7 @@
    ),
  )
- 
+
 -export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
 +const startUpstream = Effect.fn("ServerProcess.startUpstream")(function* <E, R>(
    options: ServerOptions,
@@ -1421,7 +1421,7 @@
 @@ -135,11 +145,1075 @@
  ] as const
  const applicationServices = LayerNode.group(applicationServiceNodes)
- 
+
 +// ---- Rust shim v17 (test-only, upstream checkout) ----
 +// Tests that build `createRoutes` directly read `HttpRouter.HttpRouter` back from
 +// the context and serve requests through it. Under bun test forward that router
@@ -2493,7 +2493,7 @@
 +) {
    return makeRoutes(options.password ? Option.some(options.password) : Option.none(), options, serviceURLs, overrides)
  }
- 
+
 @@ -155,12 +1229,26 @@
    /** @deprecated Pass `Instance.node.replace(instances)` first in `overrides`. Removed in the next minor. */
    instances?: InstanceNode,
@@ -2525,8 +2525,104 @@
 +  }
 +  return makeRoutes(Option.none(), options, () => [], replacements)
  }
- 
+
  function makeRoutes(
+--- a/packages/server/src/service-status.ts
++++ b/packages/server/src/service-status.ts
+@@ -15,7 +15,7 @@
+   readonly beginStopping: Effect.Effect<void>
+ }
+
+-export const make = Effect.fnUntraced(function* (options: { readonly initial?: State } = {}) {
++const makeLocal = Effect.fnUntraced(function* (options: { readonly initial?: State } = {}) {
+   const current = yield* Ref.make(options.initial ?? ({ type: "starting" } satisfies State))
+   const beginStopping = Ref.update(current, (status) =>
+     status.type === "stopping" ? status : ({ type: "stopping" } satisfies State),
+@@ -28,3 +28,35 @@
+     beginStopping,
+   } satisfies Interface
+ })
++
++// ---- Rust shim (test-only, env-gated): report ops to Rust seam ----
++const seamEnabled = () => process.env.RUST_SHIM_SERVICE_STATUS === "1" && process.env.RUST_SHIM !== "0"
++
++const seamCall = async (body: Record<string, unknown>): Promise<{ type: string }> => {
++  const base = (process.env.RUST_TEST_URL ?? "http://127.0.0.1:14301").replace(/\/+$/, "")
++  const response = await fetch(`${base}/__rust_shim/service_status`, {
++    method: "POST",
++    headers: { "content-type": "application/json" },
++    body: JSON.stringify(body),
++  })
++  if (!response.ok) throw new Error(`service_status seam failed: ${response.status}`)
++  const payload: any = await response.json()
++  if (typeof payload?.type !== "string") throw new Error("service_status seam malformed response")
++  return payload
++}
++
++export const make = Effect.fnUntraced(function* (options: { readonly initial?: State } = {}) {
++  if (!seamEnabled()) return yield* makeLocal(options)
++  const id = crypto.randomUUID()
++  yield* Effect.promise(() => seamCall({ id, op: "make", ...(options.initial ? { initial: options.initial.type } : {}) }))
++  const run = (op: string) =>
++    Effect.promise(async () => {
++      await seamCall({ id, op })
++    })
++  return {
++    current: Effect.promise(async () => seamCall({ id, op: "current" })),
++    ready: run("ready"),
++    fail: run("fail"),
++    beginStopping: run("begin_stopping"),
++  } satisfies Interface
++})
+--- a/packages/server/src/handlers/session-error.ts
++++ b/packages/server/src/handlers/session-error.ts
+@@ -4,7 +4,27 @@
+ import { MessageNotFoundError, SessionNotFoundError, SkillLoadError, UnknownError } from "@opencode/protocol/errors"
+ import { Effect } from "effect"
+
++// ---- Rust shim (test-only, env-gated): Rust owns error bodies/refs ----
++const shimEnabled = () => process.env.RUST_SHIM_HANDLER_POLICY === "1" && process.env.RUST_SHIM !== "0"
++
++const seamCall = async (body: Record<string, unknown>): Promise<any> => {
++  const base = (process.env.RUST_TEST_URL ?? "http://127.0.0.1:14301").replace(/\/+$/, "")
++  const response = await fetch(`${base}/__rust_shim/handler_policy`, {
++    method: "POST",
++    headers: { "content-type": "application/json" },
++    body: JSON.stringify(body),
++  })
++  if (!response.ok) throw new Error(`handler_policy seam failed: ${response.status}`)
++  return response.json()
++}
++
+ export function missingSession(error: Session.NotFoundError) {
++  if (shimEnabled()) {
++    return Effect.promise(async () => {
++      const payload: any = await seamCall({ mode: "missing_session", sessionID: error.sessionID })
++      return new SessionNotFoundError({ sessionID: payload.sessionID, message: payload.message })
++    }).pipe(Effect.flatMap((mapped) => Effect.fail(mapped)))
++  }
+   return new SessionNotFoundError({
+     sessionID: error.sessionID,
+     message: `Session not found: ${error.sessionID}`,
+@@ -24,6 +44,18 @@
+ }
+
+ export function failedMessageDecode(error: Session.MessageDecodeError) {
++  if (shimEnabled()) {
++    return Effect.gen(function* () {
++      const payload: any = yield* Effect.promise(() =>
++        seamCall({ mode: "message_decode", sessionID: error.sessionID, messageID: error.messageID }),
++      )
++      const ref = payload.ref as string
++      yield* Effect.logError("failed to decode session message").pipe(
++        Effect.annotateLogs({ ref, sessionID: error.sessionID, messageID: error.messageID }),
++      )
++      return yield* Effect.fail(new UnknownError({ message: payload.body.message, ref: payload.body.ref }))
++    })
++  }
+   const ref = `err_${crypto.randomUUID().slice(0, 8)}`
+   return Effect.logError("failed to decode session message").pipe(
+     Effect.annotateLogs({ ref, sessionID: error.sessionID, messageID: error.messageID }),
 --- a/packages/server/test/fixture/routes.ts
 +++ b/packages/server/test/fixture/routes.ts
 @@ -1,37 +1,222 @@
@@ -2553,7 +2649,7 @@
 +} from "../../src/fetch"
  import type { ServerOptions } from "../../src/options"
 -import { createRoutes } from "../../src/routes"
- 
+
  // The server never waits for a Location's plugins to load. A test that sets up a Location does, so it can
 -// exercise plugin-provided entries without polling.
 -export const pluginsLoaded = (context: Context.Context<LocationServiceMap.Service>, directory: string) =>
@@ -2675,7 +2771,7 @@
 +  if (workspace) ctx = Context.add(ctx, Workspace.Service, workspace.service) as Context.Context<any>
 +  return ctx
 +}
- 
+
 -// Serves the routes in this process so the test can reach the Location's plugins.
 +// Serves the routes by forwarding to Rust: a dedicated process when the test boots its own config directory
 +// (and has a Scope to own that process), the shared RUST_TEST_URL server otherwise.
@@ -2788,7 +2884,7 @@
 +import { resolve, sep } from "node:path"
 +import { Effect, Option, Scope } from "effect"
 +import { rustTestURL, spawnDedicatedRust, type RustDedicatedServer } from "../../src/fetch"
- 
+
 -export const startServer = Effect.fnUntraced(function* (directory: string) {
 -  const server = yield* ServerProcess.start<never, never>({
 -    hostname: "127.0.0.1",

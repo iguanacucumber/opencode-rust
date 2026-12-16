@@ -706,6 +706,12 @@ pub(crate) fn clear_rpc_override() {
     *RPC_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Seam-only `Status.make()` instances (service-status.test.ts): each id
+/// maps to an independent Rust `SharedServiceStatus` state machine.
+pub(crate) static SERVICE_STATUS_INSTANCES: std::sync::LazyLock<
+    Mutex<HashMap<String, crate::service_status::SharedServiceStatus>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub(crate) fn set_usage_override(value: Option<Value>) {
     *USAGE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }

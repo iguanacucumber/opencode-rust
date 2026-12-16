@@ -2201,6 +2201,97 @@ fn session_instance_override_seam_permission_execution_command() {
     assert_eq!(malformed.status, 400, "malformed seam body: {}", malformed.body);
 }
 
+/// Round 50: Rust-owned `Status.make()` state machines through the
+/// env-gated `service_status` seam (`service-status.test.ts` cases):
+/// starting->ready, fail stickiness from starting only, begin_stopping
+/// idempotent; unknown id 404, bad initial/missing id 400.
+#[test]
+fn service_status_seam_state_machine_cases() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let call = |body: &str| post_json(server.port, "/__rust_shim/service_status", body);
+
+    let made = call(r#"{"id":"ss_case_1","op":"make"}"#);
+    assert_eq!(made.status, 200, "make body: {}", made.body);
+    assert_contains(&made.body, "\"type\":\"starting\"", "initial starting");
+    let ready = call(r#"{"id":"ss_case_1","op":"ready"}"#);
+    assert_contains(&ready.body, "\"type\":\"ready\"", "starting->ready");
+    let fail_after_ready = call(r#"{"id":"ss_case_1","op":"fail"}"#);
+    assert_contains(&fail_after_ready.body, "\"type\":\"ready\"", "fail is noop after ready");
+
+    let made = call(r#"{"id":"ss_case_2","op":"make","initial":"starting"}"#);
+    assert_contains(&made.body, "\"type\":\"starting\"", "case2 starting");
+    let failed = call(r#"{"id":"ss_case_2","op":"fail"}"#);
+    assert_contains(&failed.body, "\"type\":\"failed\"", "starting->failed");
+    let ready_noop = call(r#"{"id":"ss_case_2","op":"ready"}"#);
+    assert_contains(&ready_noop.body, "\"type\":\"failed\"", "ready noop after fail");
+    let fail_noop = call(r#"{"id":"ss_case_2","op":"fail"}"#);
+    assert_contains(&fail_noop.body, "\"type\":\"failed\"", "fail noop after fail");
+
+    let made = call(r#"{"id":"ss_case_3","op":"make"}"#);
+    assert_contains(&made.body, "\"type\":\"starting\"", "case3 starting");
+    let stopping = call(r#"{"id":"ss_case_3","op":"begin_stopping"}"#);
+    assert_contains(&stopping.body, "\"type\":\"stopping\"", "begin_stopping");
+    let stopping_again = call(r#"{"id":"ss_case_3","op":"begin_stopping"}"#);
+    assert_contains(&stopping_again.body, "\"type\":\"stopping\"", "begin_stopping idempotent");
+    let current = call(r#"{"id":"ss_case_3","op":"current"}"#);
+    assert_contains(&current.body, "\"type\":\"stopping\"", "current stopping");
+
+    let unknown = call(r#"{"id":"ss_missing","op":"current"}"#);
+    assert_eq!(unknown.status, 404, "unknown id body: {}", unknown.body);
+    let bad_initial = call(r#"{"id":"ss_case_4","op":"make","initial":"stopped"}"#);
+    assert_eq!(bad_initial.status, 400, "bad initial body: {}", bad_initial.body);
+    let missing_id = call(r#"{"op":"make"}"#);
+    assert_eq!(missing_id.status, 400, "missing id body: {}", missing_id.body);
+    let bad_op = call(r#"{"id":"ss_case_1","op":"explode"}"#);
+    assert_eq!(bad_op.status, 400, "bad op body: {}", bad_op.body);
+}
+
+/// Round 50: Rust-owned handler error shapes through the env-gated
+/// `handler_policy` seam (`handler-policy.test.ts`): missing-session body
+/// exact; message-decode ref minted by Rust, identical in the outer field
+/// and the UnknownError body, message exact.
+#[test]
+fn handler_policy_seam_error_shapes() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+
+    let missing = post_json(
+        server.port,
+        "/__rust_shim/handler_policy",
+        r#"{"mode":"missing_session","sessionID":"ses_missing_1"}"#,
+    );
+    assert_eq!(missing.status, 200, "missing session seam body: {}", missing.body);
+    assert_contains(&missing.body, "\"_tag\":\"SessionNotFoundError\"", "missing session tag");
+    assert_contains(&missing.body, "\"sessionID\":\"ses_missing_1\"", "missing session id");
+    assert_contains(&missing.body, "Session not found: ses_missing_1", "missing session message");
+
+    let decode = post_json(
+        server.port,
+        "/__rust_shim/handler_policy",
+        r#"{"mode":"message_decode","sessionID":"ses_1","messageID":"msg_1"}"#,
+    );
+    assert_eq!(decode.status, 200, "message decode seam body: {}", decode.body);
+    assert_contains(&decode.body, "\"_tag\":\"UnknownError\"", "decode tag");
+    assert_contains(
+        &decode.body,
+        "Unexpected server error. Check server logs for details.",
+        "decode message",
+    );
+    let reference = field_str(&decode.body, "\"ref\":\"");
+    assert!(reference.starts_with("err_"), "decode ref prefix: {reference}");
+    let hex = &reference["err_".len()..];
+    assert_eq!(hex.len(), 8, "decode ref hex length: {reference}");
+    assert!(hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "decode ref lowercase hex: {reference}");
+    assert_eq!(
+        decode.body.matches(&format!("\"ref\":\"{reference}\"")).count(),
+        2,
+        "outer ref and body ref identical: {}",
+        decode.body
+    );
+
+    let malformed = post_json(server.port, "/__rust_shim/handler_policy", r#"{"mode":"message_decode","sessionID":"ses_1"}"#);
+    assert_eq!(malformed.status, 400, "malformed seam body: {}", malformed.body);
+}
+
 /// ACTIVE Round 13. Real-server `session.log` wire slice (upstream
 /// `handlers/session.ts:671-678`): unknown session -> 404
 /// `SessionNotFoundError` JSON pre-stream; created session -> 200
