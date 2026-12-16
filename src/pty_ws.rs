@@ -10306,9 +10306,8 @@ mod client_mcp_lifecycle_tests {
 
     #[test]
     fn registry_close_all_signals_registered_sockets_and_count_tracks() {
-        let _serial = lock(&crate::pty_ws::PTY_REGISTRY_TEST_SERIAL);
-        // Serialized against the classic-handler socket test, so
-        // exact counts hold against the global registry baseline.
+        // Single registry-touching test in this module, so exact
+        // counts hold against the global registry baseline.
         let before = client_mcp_socket_count();
 
         let (tx1, mut rx1) = mpsc::unbounded_channel::<u16>();
@@ -10345,8 +10344,9 @@ mod pty_socket_registry_tests {
 
     #[test]
     fn registry_close_all_signals_registered_sockets_and_count_tracks() {
-        // Single registry-touching test in this module, so exact
-        // counts hold against the global registry baseline.
+        let _serial = lock(&PTY_REGISTRY_TEST_SERIAL);
+        // Serialized against the classic-handler socket test, so
+        // exact counts hold against the global registry baseline.
         let before = pty_socket_count();
 
         let (tx1, mut rx1) = mpsc::unbounded_channel::<u16>();

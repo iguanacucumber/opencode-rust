@@ -3305,6 +3305,13 @@ pub const LINK_PING_INTERVAL_SECS: u64 = 30;
 /// socket (`transport.terminate()`).
 pub const LINK_STALL_SECS: u64 = 60;
 
+/// Upstream close grace (`handlers/machine.ts` `CLOSING = "5
+/// seconds"`): after the home sends its close on an *admitted*
+/// link it waits this long for the peer's close reply before
+/// terminating the socket. Refused (stranger) closes are
+/// immediate.
+pub const LINK_CLOSE_GRACE_SECS: u64 = 5;
+
 /// One keepalive tick verdict: send a protocol ping, or drop the
 /// socket without a close frame (upstream `transport.terminate()`,
 /// which the peer observes as an abnormal closure, code 1006).
@@ -4301,6 +4308,26 @@ async fn link_ws_send(ws: &mut WebSocket, message: Message, stall: Duration) -> 
     }
 }
 
+/// Close with grace (r64): send the bare 1008 close, then wait
+/// up to `grace` for the peer's close reply (or EOF) before the
+/// caller drops the socket — upstream's release path
+/// (`socket.close(CLOSE)`, wait `CLOSING`, then `terminate()`).
+/// Zero grace is the former immediate close (stranger refusals).
+async fn close_machine_link_grace(ws: &mut WebSocket, grace: Duration) {
+    close_machine_link(ws).await;
+    if grace.is_zero() {
+        return;
+    }
+    let _ = tokio::time::timeout(grace, async {
+        while let Some(Ok(message)) = ws.next().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 async fn close_machine_link(ws: &mut WebSocket) {
     // Bounded (upstream `terminate()` is immediate): a peer that
     // is not reading must not wedge refusal paths forever.
@@ -4362,10 +4389,48 @@ pub async fn machine_link_ws_with_ping_and_stall(
     ping_interval: Duration,
     stall_timeout: Duration,
 ) {
+    machine_link_ws_with_timeouts(
+        ws,
+        config,
+        permit,
+        ping_interval,
+        stall_timeout,
+        Duration::from_secs(LINK_HANDSHAKE_TIMEOUT_SECS),
+        Duration::from_secs(LINK_CLOSE_GRACE_SECS),
+    )
+    .await;
+}
+
+/// [`machine_link_ws_with_ping_and_stall`] with explicit total
+/// handshake deadline and close grace (production:
+/// [`LINK_HANDSHAKE_TIMEOUT_SECS`] / [`LINK_CLOSE_GRACE_SECS`];
+/// wire tests shorten both exactly as upstream's TestClock legs
+/// shorten 10s/5s).
+pub async fn machine_link_ws_with_timeouts(
+    ws: WebSocket,
+    config: MachineLinkConfig,
+    permit: Option<LinkHandshakePermit>,
+    ping_interval: Duration,
+    stall_timeout: Duration,
+    handshake_timeout: Duration,
+    close_grace_timeout: Duration,
+) {
     let (close_tx, close_rx) = mpsc::unbounded_channel::<u16>();
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let socket_id = register_link_socket(close_tx, out_tx);
-    machine_link_ws_run(ws, config, permit, close_rx, out_rx, socket_id, ping_interval, stall_timeout).await;
+    machine_link_ws_run(
+        ws,
+        config,
+        permit,
+        close_rx,
+        out_rx,
+        socket_id,
+        ping_interval,
+        stall_timeout,
+        handshake_timeout,
+        close_grace_timeout,
+    )
+    .await;
     let claimed = link_socket_machine(socket_id);
     unregister_link_socket(socket_id);
     if let Some(machine) = claimed {
@@ -4384,6 +4449,8 @@ async fn machine_link_ws_run(
     socket_id: u64,
     ping_interval: Duration,
     stall_timeout: Duration,
+    handshake_timeout: Duration,
+    close_grace_timeout: Duration,
 ) {
     let mut ws = ws;
     let shutdown_code = Arc::new(AtomicU64::new(u64::MAX));
@@ -4418,6 +4485,20 @@ async fn machine_link_ws_run(
     } else {
         stall_timeout
     };
+    let handshake_timeout = if handshake_timeout.is_zero() {
+        Duration::from_secs(LINK_HANDSHAKE_TIMEOUT_SECS)
+    } else {
+        handshake_timeout
+    };
+    let close_grace_timeout = if close_grace_timeout.is_zero() {
+        Duration::from_secs(LINK_CLOSE_GRACE_SECS)
+    } else {
+        close_grace_timeout
+    };
+    // Total handshake deadline (upstream `Effect.timeout` around
+    // handshake + first Frames read): measured from serve start,
+    // not reset by trickling partial progress.
+    let handshake_deadline = tokio::time::Instant::now() + handshake_timeout;
     let mut keepalive: Option<LinkKeepalive> = None;
     let mut next_ping_at: Option<tokio::time::Instant> = None;
     enum Waited {
@@ -4459,7 +4540,7 @@ async fn machine_link_ws_run(
                 }
             } else {
                 let signalled = shutdown_code.clone();
-                match tokio::time::timeout(std::time::Duration::from_secs(LINK_HANDSHAKE_TIMEOUT_SECS), async {
+                match tokio::time::timeout_at(handshake_deadline, async {
                     tokio::select! {
                         biased;
                         code = close_rx.recv() => {
@@ -4536,12 +4617,12 @@ async fn machine_link_ws_run(
                             }
                         }
                         if failed {
-                            close_machine_link(&mut ws).await;
+                            close_machine_link_grace(&mut ws, close_grace_timeout).await;
                             return;
                         }
                     }
                     Err(_) => {
-                        close_machine_link(&mut ws).await;
+                        close_machine_link_grace(&mut ws, close_grace_timeout).await;
                         return;
                     }
                 }
@@ -4558,10 +4639,17 @@ async fn machine_link_ws_run(
                             reason: String::new().into(),
                         })))
                         .await;
-                    // Brief drain for the peer's close reply so the
+                    // Drain for the peer's close reply so the
                     // eventual drop is a FIN after our frame, not a
-                    // reset racing it (client_mcp pattern).
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                    // reset racing it (client_mcp pattern). Admitted
+                    // links get the full upstream close grace;
+                    // pre-admission keeps the former brief drain.
+                    let drain_window = if session.is_open() {
+                        close_grace_timeout
+                    } else {
+                        std::time::Duration::from_millis(500)
+                    };
+                    let _ = tokio::time::timeout(drain_window, async {
                         while let Some(Ok(message)) = ws.next().await {
                             if matches!(message, Message::Close(_)) {
                                 break;
@@ -4588,7 +4676,8 @@ async fn machine_link_ws_run(
                         match decoder.push(&bytes) {
                             Ok(messages) => queue.extend(messages),
                             Err(_) => {
-                                close_machine_link(&mut ws).await;
+                                let grace = if session.is_open() { close_grace_timeout } else { Duration::ZERO };
+                                close_machine_link_grace(&mut ws, grace).await;
                                 return;
                             }
                         }
@@ -4600,7 +4689,8 @@ async fn machine_link_ws_run(
                         match decoder.push(&bytes) {
                             Ok(messages) => queue.extend(messages),
                             Err(_) => {
-                                close_machine_link(&mut ws).await;
+                                let grace = if session.is_open() { close_grace_timeout } else { Duration::ZERO };
+                                close_machine_link_grace(&mut ws, grace).await;
                                 return;
                             }
                         }
@@ -4609,7 +4699,8 @@ async fn machine_link_ws_run(
                 // A text message ends the carrier before anything
                 // is decrypted (upstream WS `carrier`).
                 Message::Text(_) => {
-                    close_machine_link(&mut ws).await;
+                    let grace = if session.is_open() { close_grace_timeout } else { Duration::ZERO };
+                    close_machine_link_grace(&mut ws, grace).await;
                     return;
                 }
                 Message::Ping(payload) => {
@@ -7886,20 +7977,40 @@ mod tests {
     }
 
     async fn spawn_link_harness_with_stall(config: MachineLinkConfig, ping_interval: Duration, stall_timeout: Duration) -> u16 {
+        spawn_link_harness_with_timeouts(config, ping_interval, stall_timeout, Duration::ZERO, Duration::ZERO).await
+    }
+
+    async fn spawn_link_harness_with_timeouts(
+        config: MachineLinkConfig,
+        ping_interval: Duration,
+        stall_timeout: Duration,
+        handshake_timeout: Duration,
+        close_grace_timeout: Duration,
+    ) -> u16 {
         use axum::response::IntoResponse;
         async fn handler(
-            axum::extract::State(state): axum::extract::State<(MachineLinkConfig, Duration, Duration)>,
+            axum::extract::State(state): axum::extract::State<(MachineLinkConfig, Duration, Duration, Duration, Duration)>,
             ws: axum::extract::ws::WebSocketUpgrade,
         ) -> impl axum::response::IntoResponse {
-            let (config, ping_interval, stall_timeout) = state;
-            ws.on_upgrade(move |socket| machine_link_ws_with_ping_and_stall(socket, config, None, ping_interval, stall_timeout))
-                .into_response()
+            let (config, ping_interval, stall_timeout, handshake_timeout, close_grace_timeout) = state;
+            ws.on_upgrade(move |socket| {
+                machine_link_ws_with_timeouts(
+                    socket,
+                    config,
+                    None,
+                    ping_interval,
+                    stall_timeout,
+                    handshake_timeout,
+                    close_grace_timeout,
+                )
+            })
+            .into_response()
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("link harness bind");
         let port = listener.local_addr().expect("link harness addr").port();
         let app = axum::Router::new()
             .route("/api/experimental/machine/link", axum::routing::get(handler))
-            .with_state((config, ping_interval, stall_timeout));
+            .with_state((config, ping_interval, stall_timeout, handshake_timeout, close_grace_timeout));
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -8136,6 +8247,152 @@ mod tests {
             (drained as u64) < flooded,
             "stall terminated before echoes caught up: drained {drained} of {flooded} flooded bytes"
         );
+        wait_link_sockets_drained(sockets_before).await;
+    }
+
+    /// R64 mirror (machine-link.test.ts:671 total-deadline leg,
+    /// wire half): the handshake deadline is TOTAL from serve
+    /// start (upstream `Effect.timeout(DEADLINE)` around handshake
+    /// + first read), not per-read. Two sub-deadline gaps
+    /// (350ms + 350ms against a 600ms total) must still refuse —
+    /// a per-read timer would admit the trickled handshake.
+    #[tokio::test]
+    async fn link_total_handshake_deadline_refuses_trickled_peer_on_wire() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let sockets_before = machine_link_socket_count();
+        let worker_pub = Identity::from_seed_array([7u8; 32]).public_key();
+        let mut config = link_test_config();
+        config.paired = vec![(worker_pub, "ws1".to_owned())];
+        config.invites.clear();
+        let port = spawn_link_harness_with_timeouts(
+            config.clone(),
+            Duration::from_secs(30),
+            Duration::ZERO,
+            Duration::from_millis(600),
+            Duration::ZERO,
+        )
+        .await;
+        let identity = Identity::from_seed_array([7u8; 32]);
+        let home_pub = config.home_public_key();
+        let worker_static = crate::machine_noise::generate_key_pair().unwrap();
+        let mut initiator = Handshake::new_initiator(&worker_static.private_key).unwrap();
+        let mut ws = raw_ws_handshake_at(port, "/api/experimental/machine/link", &[])
+            .await
+            .unwrap_or_else(|status| panic!("link upgrade must succeed, got {status}"));
+        async fn next_binary(ws: &mut RawWsClient) -> Vec<u8> {
+            loop {
+                let (opcode, payload) = tokio::time::timeout(Duration::from_secs(5), ws.recv_frame())
+                    .await
+                    .expect("link binary timed out")
+                    .expect("ws closed awaiting binary");
+                match opcode {
+                    2 => return payload,
+                    9 => ws.send_frame(10, &payload).await,
+                    other => panic!("unexpected ws opcode {other} awaiting binary: {payload:?}"),
+                }
+            }
+        }
+        // Gap 1: delay before message 1 (each gap < the 600ms total).
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let first = initiator.write_message(b"").unwrap();
+        ws.send_frame(2, &first).await;
+        let second = next_binary(&mut ws).await;
+        assert_eq!(second.len(), crate::machine_noise::LINK_SECOND_LEN);
+        let h1 = initiator.handshake_hash();
+        let payload = initiator.read_message(&second).unwrap();
+        assert_eq!(payload[..32], home_pub);
+        let mut signed = Vec::new();
+        signed.extend_from_slice(crate::machine_noise::HOME_PREFIX);
+        signed.extend_from_slice(&initiator.remote_static().unwrap());
+        signed.extend_from_slice(&h1);
+        assert!(Identity::verify(&home_pub, &signed, &payload[32..]), "home proof must verify");
+        let mut third_payload = identity.public_key().to_vec();
+        signed.clear();
+        signed.extend_from_slice(crate::machine_noise::MACHINE_PREFIX);
+        signed.extend_from_slice(&worker_static.public_key);
+        signed.extend_from_slice(&initiator.handshake_hash());
+        third_payload.extend_from_slice(&identity.sign(&signed));
+        third_payload.push(0);
+        third_payload.extend_from_slice(&[0u8; 32]);
+        let third = initiator.write_message(&third_payload).unwrap();
+        // Gap 2: total elapsed now exceeds the 600ms deadline even
+        // though each individual gap was under it.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        ws.send_frame(2, &third).await;
+        // Refused at the deadline: bare close 1008, no welcome.
+        let (opcode, payload) = tokio::time::timeout(Duration::from_secs(3), ws.recv_frame())
+            .await
+            .expect("close frame timed out")
+            .expect("deadline close must arrive as a frame");
+        assert_eq!(opcode, 8, "deadline refusal is a close frame, got opcode {opcode}");
+        assert_eq!(
+            u16::from_be_bytes([payload[0], payload[1]]),
+            LINK_CLOSE_CODE,
+            "total-deadline refusal closes 1008"
+        );
+        wait_link_sockets_drained(sockets_before).await;
+    }
+
+    /// R64 mirror (machine-link.test.ts:826 close-grace legs, wire
+    /// half): on an admitted link the home's close waits out the
+    /// grace window for the peer's close reply before dropping
+    /// (upstream `CLOSING` 5s; 1.5s here, past the former fixed
+    /// 500ms drain). Withholding the reply past 800ms must find
+    /// the socket still open; replying completes it promptly.
+    #[tokio::test]
+    async fn link_close_grace_waits_for_peer_close_reply_on_wire() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let sockets_before = machine_link_socket_count();
+        let worker_pub = Identity::from_seed_array([7u8; 32]).public_key();
+        let mut config = link_test_config();
+        config.paired = vec![(worker_pub, "ws1".to_owned())];
+        config.invites.clear();
+        let port = spawn_link_harness_with_timeouts(
+            config.clone(),
+            Duration::from_secs(30),
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(1500),
+        )
+        .await;
+        let identity = Identity::from_seed_array([7u8; 32]);
+        let mut first = link_raw_open(port, &config, &identity, 0, [0u8; 32]).await;
+        // Second connection supersedes the first: the home signals
+        // its socket closed (1008) and drains for the reply.
+        let mut second = link_raw_open(port, &config, &identity, 0, [0u8; 32]).await;
+
+        // The first-ping queued at open may precede the close;
+        // skip pings (answering them) until the close arrives.
+        let payload = loop {
+            let (opcode, frame) = first.next_frame().await.expect("supersede close frame from home");
+            match opcode {
+                8 => break frame,
+                9 => first.ws.send_frame(10, &frame).await,
+                2 => {}
+                other => panic!("unexpected opcode {other} awaiting supersede close"),
+            }
+        };
+        assert_eq!(
+            u16::from_be_bytes([payload[0], payload[1]]),
+            LINK_CLOSE_CODE,
+            "supersede close code 1008"
+        );
+        // Withhold the close reply past the former 500ms drain:
+        // the socket must still be open inside the grace window.
+        match tokio::time::timeout(Duration::from_millis(800), first.ws.recv_frame()).await {
+            Err(_) => {}
+            Ok(Some((8, _))) => panic!("duplicate close frame during grace window"),
+            Ok(Some((other, _))) => panic!("unexpected opcode {other} during grace window"),
+            Ok(None) => panic!("socket dropped before the close grace elapsed"),
+        }
+        // Replying completes the close promptly: EOF follows.
+        first.ws.send_frame(8, &LINK_CLOSE_CODE.to_be_bytes()).await;
+        match tokio::time::timeout(Duration::from_secs(2), first.ws.recv_frame()).await {
+            Ok(None) => {}
+            Ok(Some((other, payload))) => panic!("expected EOF after close reply, got opcode {other} ({payload:?})"),
+            Err(_) => panic!("socket did not end promptly after close reply inside grace"),
+        }
+        drop(second);
         wait_link_sockets_drained(sockets_before).await;
     }
 
