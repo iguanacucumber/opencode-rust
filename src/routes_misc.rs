@@ -724,6 +724,24 @@ pub(crate) fn set_defect_shadow_sessions(value: bool) {
     *DEFECT_SHADOW_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }
 
+/// One-shot armed session-log mid-stream failure (test seam): the next
+/// `session_log` read for this session emits the reserved SSE failure
+/// event instead of `log.synced`, then disarms.
+pub(crate) static SESSION_LOG_FAILURE: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+pub(crate) fn arm_session_log_failure(session_id: &str, message: &str) {
+    *SESSION_LOG_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((session_id.to_string(), message.to_string()));
+}
+
+pub(crate) fn take_session_log_failure(session_id: &str) -> Option<String> {
+    let mut guard = SESSION_LOG_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some((armed_id, _)) if armed_id == session_id => guard.take().map(|(_, message)| message),
+        _ => None,
+    }
+}
+
 pub(crate) fn set_usage_override(value: Option<Value>) {
     *USAGE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }

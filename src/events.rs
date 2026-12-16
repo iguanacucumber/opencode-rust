@@ -563,6 +563,11 @@ struct FilteredEntry {
 struct FilteredRegistry {
     subs: Mutex<HashMap<u64, FilteredEntry>>,
     next_id: AtomicU64,
+    /// Lazy encodes performed (one per publish with >=1 matching sub).
+    encode_count: AtomicU64,
+    /// One-shot encoding-failure arm (test seam): the next matching
+    /// publish fails every current filtered subscriber, upstream-style.
+    fail_next_encoding: AtomicBool,
 }
 
 impl FilteredRegistry {
@@ -570,6 +575,8 @@ impl FilteredRegistry {
         Self {
             subs: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
+            encode_count: AtomicU64::new(0),
+            fail_next_encoding: AtomicBool::new(false),
         }
     }
 
@@ -777,6 +784,24 @@ impl EventBus {
 
     /// Fan `event` out to filtered subscribers whose captured filter
     /// (and the public gate) it passes. Non-blocking (`try_send`):
+    /// Number of lazy encodes performed by filtered fanout (test seam
+    /// observability for upstream encode-once semantics).
+    pub fn encode_count(&self) -> u64 {
+        self.filtered.encode_count.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_encode_stats(&self) {
+        self.filtered.encode_count.store(0, Ordering::Relaxed);
+    }
+
+    /// Arm a one-shot encoding failure on the next matching publish
+    /// (test seam): all current filtered subscribers are failed and the
+    /// event is dropped, mirroring upstream `fail()`; later subscribers
+    /// recover.
+    pub fn arm_encoding_failure(&self) {
+        self.filtered.fail_next_encoding.store(true, Ordering::SeqCst);
+    }
+
     /// a full queue lag-closes only that subscriber and unregisters
     /// it; a closed receiver is likewise unregistered. Returns
     /// whether any matching live subscriber was offered the event.
@@ -797,6 +822,19 @@ impl EventBus {
             return false;
         }
         let ty = event.get("type").and_then(Value::as_str);
+        if self.filtered.fail_next_encoding.swap(false, Ordering::SeqCst) {
+            let any_match = snapshot.iter().any(|(_, types, _, _)| {
+                types.as_ref().is_none_or(|set| ty.is_some_and(|t| set.contains(t)))
+            });
+            if any_match {
+                self.filtered.encode_count.fetch_add(1, Ordering::Relaxed);
+                for (_, _, _, lagged) in &snapshot {
+                    lagged.store(true, Ordering::SeqCst);
+                }
+                self.filtered.lock().clear();
+                return false;
+            }
+        }
         let mut encoded: Option<Arc<str>> = None;
         let mut offered = false;
         let mut dead: Vec<u64> = Vec::new();
@@ -806,7 +844,10 @@ impl EventBus {
                     continue;
                 }
             }
-            let frame = encoded.get_or_insert_with(|| Arc::from(encode_event(event)));
+            let frame = encoded.get_or_insert_with(|| {
+                self.filtered.encode_count.fetch_add(1, Ordering::Relaxed);
+                Arc::from(encode_event(event))
+            });
             match tx.try_send(Arc::clone(frame)) {
                 Ok(()) => offered = true,
                 Err(mpsc::error::TrySendError::Full(_)) => {

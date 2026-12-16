@@ -59,7 +59,7 @@ worktree plugin engine into the Rust plugin host (`ctx.worktree`,
 `ctx.storage`, plugin strategy create/remove/list, delegate setup creates)
 with the Bun-side shim worktree proxy removed; Rust test suites
 **1806 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
-NOT-RUN / 7 pending entries are unchanged; see
+NOT-RUN / 4 pending entries (r53); see
 `docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
 `docs/r48-artifact-transform.md`, `docs/r48-provider-pending.md`,
 `docs/r48-worktree-plugin-engine.md`, and `docs/r48-shim.diff`. The Round-42 paragraph below is kept as the
@@ -120,7 +120,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `cors.test.ts` | C | 2 pass / 0 fail — PASS (B-run r7-end) | `official_security.rs` (ignored-only) | PASS · ignored-only port |
 | `defect-response.test.ts` | C | 3 pass / 0 fail — PASS (C-run r51 Rust seam) | `official_security.rs` (`defect_seam_shadow_and_page_cap`) | PASS |
 | `env-secret.test.ts` | A | 0 pass / 1 fail — FAIL (r3) | `official_experimental.rs` (active stub + ignored) | FAIL |
-| `event-feed.test.ts` | C | Not run | `official_events.rs` (active + ignored) | Not run |
+| `event-feed.test.ts` | C | Not run (upstream file, permanent waiver) | `official_events.rs` (active wire legs; encode-once + encoding-failure flipped r53) | Not run · wire legs active |
 | `fetch-option.test.ts` | C | 1 pass / 0 fail — PASS (C-run r52 Rust bridge) | `official_mcp.rs` (`fetch_bridge_credential_probes_console_config`) | PASS |
 | `fetch.test.ts` | C | 5 pass / 9 fail — FAIL (B-run r7-end; supersedes r4 spot-check 3/11) | `official_pty.rs` (ignored-only; PTY ticket checks) | FAIL (partial) |
 | `flag-channel.test.ts` | C | 2 pass / 0 fail — PASS (C-run r49 Rust seam) | `official_config.rs` (flag defaults) + `official_events.rs` (`stored_state_seam_*`) | PASS |
@@ -171,7 +171,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `skill.test.ts` | A | 1 pass / 0 fail — PASS (r4 shim v2; r3 was 0/1) | `official_config.rs` (active) | PASS · (+1 pass in r4) |
 | `space-store.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `space.test.ts` | B | 1 pass / 1 fail — FAIL (B-run r7-end) | `official_experimental.rs` (ignored-only) | FAIL · ignored-only port |
-| `sse-failure.test.ts` | C (+SSE) | Not run | `official_events.rs` (ignored-only) | Not run · ignored-only port |
+| `sse-failure.test.ts` | C (+SSE) | Not run (upstream file, permanent waiver) | `official_events.rs` (success slice active; reserved-failure flipped r53; client-propagation pending) | Not run · 1 leg pending |
 | `usage.test.ts` | C | 3 pass / 0 fail — PASS (B-run r48 Rust seam) | `official_providers.rs` (shape) + `official_events.rs` (`usage_override_seams_*`) | PASS |
 | `vcs.test.ts` | C | 6 pass / 1 skip / 0 fail — PASS (C-run r48 Rust seam) | `official_pty.rs` (active + `vcs_override_seam_*`) | PASS · 6 cases (hg test adds 1) |
 | `video-generate.test.ts` | C | 2 pass / 0 fail — PASS (C-run r19) | `official_events.rs` (active + ignored) | PASS |

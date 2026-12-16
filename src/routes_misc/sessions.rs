@@ -846,8 +846,18 @@ pub(crate) async fn session_log(
         let wire = crate::types::log_entry_wire(seq, &ty, data, created);
         text.push_str(&format!("id: {seq}\nevent: {ty}\ndata: {}\n\n", wire.to_string()));
     }
-    let synced = crate::types::log_entry_wire(last_seq, "log.synced", json!({"sessionID": id}), 0);
-    text.push_str(&format!("event: log.synced\ndata: {}\n\n", synced.to_string()));
+    if let Some(message) = crate::routes_misc::take_session_log_failure(&id) {
+        // Seam-armed mid-stream failure: reserved SSE failure event with
+        // the exact Effect Cause-JSON payload shape (captured from the
+        // upstream fake-app probe, r53), replacing `log.synced`.
+        let message_json = serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".to_string());
+        text.push_str(&format!(
+            "event: effect/http-api/stream/failure\ndata: [{{\"_tag\":\"Die\",\"defect\":{{\"name\":\"Error\",\"message\":{message_json}}}}}]\n\n"
+        ));
+    } else {
+        let synced = crate::types::log_entry_wire(last_seq, "log.synced", json!({"sessionID": id}), 0);
+        text.push_str(&format!("event: log.synced\ndata: {}\n\n", synced.to_string()));
+    }
     bytes_response(
         StatusCode::OK,
         vec![("content-type".to_string(), "text/event-stream".to_string())],
