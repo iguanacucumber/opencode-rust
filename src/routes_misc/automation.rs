@@ -152,6 +152,26 @@ pub(crate) fn permission_effect_for_session(info: Option<&Value>, dir: &str, act
 }
 
 /// Validate that a prompt target may start `subagent` from `owner`:
+/// Agent + session permission policy used by automation authorization checks
+/// (upstream `Permission.configured` rules from resolved agent and session).
+pub(crate) fn automation_session_policy(owner: Option<&Value>, directory: &str) -> crate::permission_policy::Policy {
+    let agent_id = owner
+        .and_then(|info| info.get("agent").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .unwrap_or("build");
+    let agents = crate::config::discover_agents(directory);
+    let mut rules = agents
+        .iter()
+        .find(|info| info.get("id").and_then(Value::as_str) == Some(agent_id))
+        .map(|info| crate::permission_policy::parse_ruleset(info.get("permissions")))
+        .unwrap_or_else(|| vec![crate::permission_policy::Rule::new("*", "*", "deny")]);
+    if let Some(owner) = owner {
+        rules.extend(crate::permission_policy::parse_ruleset(owner.get("permissions")));
+    }
+    crate::permission_policy::from_rules(rules)
+}
+
+/// Validate that a prompt target may start `subagent` from `owner`:
 /// known agent visibility/mode (when our agent catalog knows the id; the
 /// legacy HTTP fixture's `general` stays accepted), subagent permission
 /// layer (session rules win over directory config), and model shape.
@@ -182,11 +202,32 @@ fn validate_subagent_target(directory: &str, owner: Option<&Value>, subagent: &s
             return Err("action.to.model must be \"providerID/modelID[#variant]\"".to_string());
         }
     }
-    let effect = permission_effect_for_session(Some(owner), &owner_dir, "subagent", subagent);
-    if matches!(effect.as_deref(), Some("ask") | Some("deny")) {
-        return Err(format!("Cannot start subagent {subagent}: Permission denied: subagent"));
+    let effect = permission_effect_for_session(Some(owner), &owner_dir, "subagent", subagent)
+        .unwrap_or_else(|| "allow".to_string());
+    // Upstream automation subagent authorization runs `permission.assert`
+    // with `Unattended = [{action:"subagent", resource:"*", effect:"deny"}]`:
+    // configured denies stay "Permission denied: subagent", while an otherwise
+    // asking call fails with the unattended-approval message instead of
+    // silently borrowing an ambient allow.
+    let unattended = [crate::permission_policy::Rule::new("subagent", "*", "deny")];
+    let outcome = crate::permission_policy::evaluate_unattended(
+        "subagent",
+        &[subagent.to_string()],
+        &crate::permission_policy::from_rules(Vec::new()),
+        &effect,
+        &effect,
+        false,
+        Some(&unattended),
+    );
+    match outcome {
+        crate::permission_policy::UnattendedDecision::Allow => Ok(()),
+        crate::permission_policy::UnattendedDecision::Deny { message } => {
+            Err(format!("Cannot start subagent {subagent}: {message}"))
+        }
+        crate::permission_policy::UnattendedDecision::Ask { .. } => {
+            Err(format!("Cannot start subagent {subagent}: Permission denied: subagent"))
+        }
     }
-    Ok(())
 }
 
 pub(crate) fn automation_id_invalid(id: &str) -> Option<axum::response::Response> {
@@ -1286,12 +1327,32 @@ fn event_watch_authorization_error(state: &crate::AppState, entry: &Value, serve
     if expected_agent.is_empty() || owner_agent != expected_agent {
         return Some("The session agent that authorized this watch changed".to_string());
     }
-    if permission_effect_for_session(Some(&owner), directory, "opencode_watch_mcp_event", server)
-        .is_some_and(|effect| matches!(effect.as_str(), "deny" | "ask"))
-    {
-        return Some("Permission denied: opencode_watch_mcp_event".to_string());
+    let effect = permission_effect_for_session(Some(&owner), directory, "opencode_watch_mcp_event", server)
+        .unwrap_or_else(|| "allow".to_string());
+    // Upstream event-watch authorization settles an asking rule through
+    // `Unattended = [{action, resource: server, effect: "allow"}]`; configured
+    // denies still block.
+    let unattended = [crate::permission_policy::Rule::new(
+        "opencode_watch_mcp_event",
+        server,
+        "allow",
+    )];
+    let outcome = crate::permission_policy::evaluate_unattended(
+        "opencode_watch_mcp_event",
+        &[server.to_string()],
+        &crate::permission_policy::from_rules(Vec::new()),
+        &effect,
+        &effect,
+        false,
+        Some(&unattended),
+    );
+    match outcome {
+        crate::permission_policy::UnattendedDecision::Deny { message } => Some(message),
+        crate::permission_policy::UnattendedDecision::Allow => None,
+        crate::permission_policy::UnattendedDecision::Ask { .. } => {
+            Some("Permission denied: opencode_watch_mcp_event".to_string())
+        }
     }
-    None
 }
 
 fn event_watch_fresh_state(state: &crate::AppState, id: &str, server: &str, directory: &str) -> Result<Value, &'static str> {
@@ -2229,14 +2290,50 @@ pub(crate) async fn create_automation_internal(
             json!({"type": "prompt", "prompt": prompt_text, "to": to})
         }
         "shell" => {
-            if owner_info.is_none() {
+            let Some(owner) = owner_info.as_ref() else {
                 return Err(AutomationCreateError::Invalid("A shell action needs a session".to_string()));
-            }
-            if matches!(
-                permission_effect_for_session(owner_info.as_ref(), &directory, "shell", "*").as_deref(),
-                Some("ask") | Some("deny")
+            };
+            let command = action_json.get("command").and_then(Value::as_str).unwrap_or("");
+            let owner_dir = session_directory(owner).unwrap_or_else(|| directory.clone());
+            let program = crate::routes_misc::default_ordinary_shell();
+            let target = crate::shell_parse::resolve_shell_cwd(&owner_dir, None);
+            let project_root = crate::routes_misc::git_toplevel(&owner_dir);
+            let base_policy = automation_session_policy(Some(owner), &owner_dir);
+            let check_request = |action: &str, resources: &[String]| -> Result<(), AutomationCreateError> {
+                if resources.is_empty() {
+                    return Ok(());
+                }
+                let base_effect = crate::permission_policy::evaluate_all(&base_policy, action, resources);
+                let legacy = permission_effect_for_session(Some(owner), &owner_dir, action, &resources[0]);
+                let denied = matches!(base_effect.as_str(), "deny" | "ask")
+                    || matches!(legacy.as_deref(), Some("deny" | "ask"));
+                if denied {
+                    return Err(AutomationCreateError::Forbidden(format!("Permission denied: {action}")));
+                }
+                Ok(())
+            };
+            match crate::shell_parse::permission_requests(
+                command,
+                &program,
+                &target,
+                &owner_dir,
+                project_root.as_deref(),
+                true,
             ) {
-                return Err(AutomationCreateError::Forbidden("Permission denied for shell".to_string()));
+                crate::shell_parse::ShellPermissionOutcome::Opaque { reason } => {
+                    if crate::permission_policy::has_deny(&base_policy, "shell") {
+                        return Err(AutomationCreateError::Forbidden(
+                            crate::shell_parse::unverifiable_message(&reason),
+                        ));
+                    }
+                    check_request("external_directory", &["*".to_string()])?;
+                    check_request("shell", &[command.to_string()])?;
+                }
+                crate::shell_parse::ShellPermissionOutcome::Requests(requests) => {
+                    for request in requests {
+                        check_request(&request.action, &request.resources)?;
+                    }
+                }
             }
             json!({"type": "shell", "command": action_json.get("command").cloned().unwrap_or(Value::Null)})
         }

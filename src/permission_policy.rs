@@ -385,6 +385,62 @@ pub fn default_agent_rules() -> Vec<Rule> {
     ]
 }
 
+
+/// Outcome of upstream `Permission.evaluateInput` once hooks and the
+/// optional `Unattended` ruleset are applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnattendedDecision {
+    Allow,
+    /// Ask the user. `required` is true for a managed `experimental.tool.auto`
+    /// denial (which also strips save candidates).
+    Ask { required: bool },
+    Deny { message: String },
+}
+
+/// Apply registry `Unattended` semantics (upstream `Permission.evaluateInput`):
+/// a request would otherwise ask (or a managed `tool.auto` deny forces an
+/// ask); without an unattended ruleset it asks (required for managed
+/// auto-deny), otherwise unattended rules must explicitly allow it or the
+/// call is denied with the unattended-approval message. Configured denies and
+/// hook denies still win before this point.
+pub fn evaluate_unattended(
+    action: &str,
+    resources: &[String],
+    effective: &Policy,
+    pre_hook_effect: &str,
+    hook_effect: &str,
+    policy_ask: bool,
+    unattended: Option<&[Rule]>,
+) -> UnattendedDecision {
+    let unattended_message = format!("Permission {action} needs approval, and nobody is present to give it");
+    if hook_effect != "deny" && policy_ask {
+        return match unattended {
+            None => UnattendedDecision::Ask { required: true },
+            Some(_) => UnattendedDecision::Deny { message: unattended_message },
+        };
+    }
+    if hook_effect != "ask" || unattended.is_none() {
+        return match hook_effect {
+            "allow" => UnattendedDecision::Allow,
+            "ask" => UnattendedDecision::Ask { required: false },
+            _ => UnattendedDecision::Deny { message: format!("Permission denied: {action}") },
+        };
+    }
+    let rules = unattended.unwrap().to_vec();
+    let settled = if pre_hook_effect == "ask" {
+        override_policy(effective.clone(), rules)
+    } else {
+        from_rules(rules)
+    };
+    if (pre_hook_effect == "ask" || !resources.is_empty())
+        && evaluate_all(&settled, action, resources) == "allow"
+    {
+        UnattendedDecision::Allow
+    } else {
+        UnattendedDecision::Deny { message: unattended_message }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,4 +618,91 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn unattended_rules_settle_asks_without_bypassing_denies_or_required_asks() {
+        let resources = vec!["git push origin main".to_string()];
+        let allow_all = vec![rule("*", "*", "allow")];
+        let base_ask = from_rules(vec![rule("shell", "*", "ask")]);
+
+        // An ask without unattended rules asks normally.
+        assert_eq!(
+            evaluate_unattended("shell", &resources, &base_ask, "ask", "ask", false, None),
+            UnattendedDecision::Ask { required: false }
+        );
+        // Unattended rules must explicitly allow the request or it denies.
+        assert_eq!(
+            evaluate_unattended("shell", &resources, &base_ask, "ask", "ask", false, Some(&[])),
+            UnattendedDecision::Deny {
+                message: "Permission shell needs approval, and nobody is present to give it".to_string()
+            }
+        );
+        assert_eq!(
+            evaluate_unattended("shell", &resources, &base_ask, "ask", "ask", false, Some(&allow_all)),
+            UnattendedDecision::Allow
+        );
+        assert_eq!(
+            evaluate_unattended(
+                "shell",
+                &resources,
+                &base_ask,
+                "ask",
+                "ask",
+                false,
+                Some(&[rule("shell", "rm *", "allow")])
+            ),
+            UnattendedDecision::Deny {
+                message: "Permission shell needs approval, and nobody is present to give it".to_string()
+            }
+        );
+
+        // Configured allow is not touched by unattended denies.
+        let base_allow = from_rules(vec![rule("shell", "*", "allow")]);
+        assert_eq!(
+            evaluate_unattended(
+                "shell",
+                &resources,
+                &base_allow,
+                "allow",
+                "allow",
+                false,
+                Some(&[rule("*", "*", "deny")])
+            ),
+            UnattendedDecision::Allow
+        );
+
+        // A hook downgrading allow -> ask must be explicitly allowed by
+        // unattended rules; it cannot inherit the pre-hook allow.
+        assert_eq!(
+            evaluate_unattended("shell", &resources, &base_allow, "allow", "ask", false, Some(&allow_all)),
+            UnattendedDecision::Allow
+        );
+        assert_eq!(
+            evaluate_unattended("shell", &resources, &base_allow, "allow", "ask", false, Some(&[])),
+            UnattendedDecision::Deny {
+                message: "Permission shell needs approval, and nobody is present to give it".to_string()
+            }
+        );
+        // With no resources, evaluateAll trivially allows an empty policy, but
+        // upstream still denies because resources.length > 0 is required.
+        assert_eq!(
+            evaluate_unattended("shell", &[], &base_allow, "allow", "ask", false, Some(&allow_all)),
+            UnattendedDecision::Deny {
+                message: "Permission shell needs approval, and nobody is present to give it".to_string()
+            }
+        );
+
+        // Managed tool.auto-denies force a required ask without Unattended,
+        // and deny even when Unattended allows the resource.
+        assert_eq!(
+            evaluate_unattended("shell", &resources, &base_allow, "allow", "allow", true, None),
+            UnattendedDecision::Ask { required: true }
+        );
+        assert_eq!(
+            evaluate_unattended("shell", &resources, &base_allow, "allow", "allow", true, Some(&allow_all)),
+            UnattendedDecision::Deny {
+                message: "Permission shell needs approval, and nobody is present to give it".to_string()
+            }
+        );
+    }
+
 }

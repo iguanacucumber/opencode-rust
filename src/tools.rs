@@ -1931,6 +1931,9 @@ pub struct ToolPermissionRequest {
     pub action: String,
     pub resources: Vec<String>,
     pub save: Vec<String>,
+    /// Upstream permission request metadata (`{}` by default; scanner
+    /// `reason` for an unanalyzable shell command).
+    pub metadata: Value,
 }
 
 /// Permission action a Rust tool name asserts under. Upstream renames two
@@ -2004,6 +2007,46 @@ fn permission_site(url: &str) -> Vec<String> {
 /// empty derives no resources, so managed policy cannot match it — the
 /// tool itself then reports the missing argument, exactly as before.
 pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPermissionRequest {
+    if name == "bash" || name == "shell" {
+        let Some(command) = shell_command_string(args) else {
+            return ToolPermissionRequest {
+                metadata: serde_json::json!({}),
+                action: "shell".to_string(),
+                resources: Vec::new(),
+                save: Vec::new(),
+            };
+        };
+        let cwd_text = cwd.to_string_lossy().to_string();
+        let target = crate::shell_parse::resolve_shell_cwd(&cwd_text, shell_workdir_string(args).as_deref());
+        return match crate::shell_parse::permission_requests(&command, "bash", &target, &cwd_text, None, false) {
+            crate::shell_parse::ShellPermissionOutcome::Opaque { reason } => ToolPermissionRequest {
+                metadata: serde_json::json!({"reason": reason}),
+                action: "shell".to_string(),
+                resources: vec![command],
+                save: Vec::new(),
+            },
+            crate::shell_parse::ShellPermissionOutcome::Requests(requests) => {
+                if let Some(shell) = requests.into_iter().find(|request| request.action == "shell") {
+                    ToolPermissionRequest {
+                        metadata: shell
+                            .reason
+                            .map(|reason| serde_json::json!({"reason": reason}))
+                            .unwrap_or_else(|| serde_json::json!({})),
+                        action: shell.action,
+                        resources: shell.resources,
+                        save: shell.save.unwrap_or_default(),
+                    }
+                } else {
+                    ToolPermissionRequest {
+                        metadata: serde_json::json!({}),
+                        action: "shell".to_string(),
+                        resources: Vec::new(),
+                        save: Vec::new(),
+                    }
+                }
+            }
+        };
+    }
     // Machine tools (round46 P3): the single-request form returns the
     // primary leaf assert — `read` on the source for copy/move,
     // `machine_forward` for forward, none for list/unforward (upstream
@@ -2015,21 +2058,21 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
     // the tool's own validation error.
     if name == "opencode_list_mcp_events" {
         let server = non_empty_str_arg(args, "server").unwrap_or("").to_string();
-        return ToolPermissionRequest {
+        return ToolPermissionRequest { metadata: serde_json::json!({}),
             action: "opencode_list_mcp_events".to_string(),
             resources: if server.is_empty() { Vec::new() } else { vec![server.clone()] },
             save: if server.is_empty() { Vec::new() } else { vec![server] },
         };
     }
     if let Some(canonical) = canonical_machine_tool_name(name) {
-        let empty = |action: &str| ToolPermissionRequest {
+        let empty = |action: &str| ToolPermissionRequest { metadata: serde_json::json!({}),
             action: action.to_string(),
             resources: Vec::new(),
             save: Vec::new(),
         };
         return match canonical {
             "machine_copy" | "machine_move" => match machine_transfer_pair(args, cwd) {
-                Some((source, _)) => ToolPermissionRequest {
+                Some((source, _)) => ToolPermissionRequest { metadata: serde_json::json!({}),
                     action: "read".to_string(),
                     resources: vec![source.resource.clone()],
                     save: vec![machine_always_resource(&source)],
@@ -2042,7 +2085,7 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
                         "{}:{} {}:{}",
                         forward.from_machine, forward.from_port, forward.to_machine, forward.to_port
                     );
-                    ToolPermissionRequest {
+                    ToolPermissionRequest { metadata: serde_json::json!({}),
                         action: "machine_forward".to_string(),
                         resources: vec![resource.clone()],
                         save: vec![resource],
@@ -2068,10 +2111,6 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
                 let resource = file_resource(given);
                 (vec![resource.clone()], vec![resource])
             }
-            None => (Vec::new(), Vec::new()),
-        },
-        "bash" | "shell" => match shell_command_string(args) {
-            Some(command) => (vec![command.clone()], vec![command]),
             None => (Vec::new(), Vec::new()),
         },
         "list" => {
@@ -2113,21 +2152,21 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
         },
         "patch" => {
             let Some(patch_text) = non_empty_str_arg(args, "patchText") else {
-                return ToolPermissionRequest {
+                return ToolPermissionRequest { metadata: serde_json::json!({}),
                     action,
                     resources: Vec::new(),
                     save: Vec::new(),
                 };
             };
             let Ok(hunks) = crate::patch_tool::parse(patch_text) else {
-                return ToolPermissionRequest {
+                return ToolPermissionRequest { metadata: serde_json::json!({}),
                     action,
                     resources: Vec::new(),
                     save: Vec::new(),
                 };
             };
             if hunks.is_empty() {
-                return ToolPermissionRequest {
+                return ToolPermissionRequest { metadata: serde_json::json!({}),
                     action,
                     resources: Vec::new(),
                     save: Vec::new(),
@@ -2152,11 +2191,11 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
                 }
             }
             let save = if resources.is_empty() { Vec::new() } else { vec!["*".to_string()] };
-            return ToolPermissionRequest { action, resources, save };
+            return ToolPermissionRequest { metadata: serde_json::json!({}), action, resources, save };
         }
         _ => (Vec::new(), Vec::new()),
     };
-    ToolPermissionRequest { action, resources, save }
+    ToolPermissionRequest { metadata: serde_json::json!({}), action, resources, save }
 }
 
 /// Outcome of managed-policy evaluation for one tool call, mirroring
@@ -2230,9 +2269,90 @@ pub fn decide_tool_policy_with<F: Fn(&str, &str) -> Option<String>>(
 /// `directory` (earliest-loaded document wins, last matching rule inside
 /// it), via `crate::routes_misc::policy_match_effect`.
 pub fn decide_tool_policy(directory: &str, request: &ToolPermissionRequest) -> ToolPolicyDecision {
-    decide_tool_policy_with(request, |action, resource| {
+    let decision = decide_tool_policy_with(request, |action, resource| {
         crate::routes_misc::policy_match_effect(directory, action, resource)
-    })
+    });
+    // Upstream `toolPolicy` opaque-shell arm: an unanalyzable shell command
+    // requires approval when a broad shell `tool.use` or
+    // `experimental.tool.auto` deny exists (a later broad allow can lift it).
+    if matches!(decision, ToolPolicyDecision::Allow { .. })
+        && request.action == "shell"
+        && request.metadata.get("reason").is_some_and(Value::is_string)
+        && (crate::routes_misc::opaque_shell_denied(directory, "tool.use")
+            || crate::routes_misc::opaque_shell_denied(directory, "experimental.tool.auto"))
+    {
+        return ToolPolicyDecision::Ask { save_denied: decision.save_denied() };
+    }
+    decision
+}
+
+/// Derive the full permission request sequence for a tool call in the
+/// prompt loop. Shell calls mirror upstream `ShellPermissions.requests`
+/// (directory resolution, external-directory boundary, scanner resources
+/// and saves, opaque scanning with base-policy deny check); all other tools
+/// keep the single-request shape. An `Err` carries the opaque
+/// `UnverifiableError` message when a shell deny rule could be bypassed.
+pub fn shell_tool_permission_requests(
+    name: &str,
+    args: &Value,
+    cwd: &Path,
+    base_policy: &crate::permission_policy::Policy,
+) -> Result<Vec<ToolPermissionRequest>, String> {
+    if name != "bash" && name != "shell" {
+        return Ok(vec![tool_permission_request(name, args, cwd)]);
+    }
+    let Some(command) = shell_command_string(args) else {
+        return Ok(vec![ToolPermissionRequest {
+            metadata: serde_json::json!({}),
+            action: "shell".to_string(),
+            resources: Vec::new(),
+            save: Vec::new(),
+        }]);
+    };
+    let cwd_text = cwd.to_string_lossy().to_string();
+    let target = crate::shell_parse::resolve_shell_cwd(&cwd_text, shell_workdir_string(args).as_deref());
+    let project_root = crate::routes_misc::git_toplevel(&cwd_text);
+    match crate::shell_parse::permission_requests(
+        &command,
+        "bash",
+        &target,
+        &cwd_text,
+        project_root.as_deref(),
+        false,
+    ) {
+        crate::shell_parse::ShellPermissionOutcome::Opaque { reason } => {
+            if crate::permission_policy::has_deny(base_policy, "shell") {
+                Err(crate::shell_parse::unverifiable_message(&reason))
+            } else {
+                Ok(vec![
+                    ToolPermissionRequest {
+                        metadata: serde_json::json!({}),
+                        action: "external_directory".to_string(),
+                        resources: vec!["*".to_string()],
+                        save: Vec::new(),
+                    },
+                    ToolPermissionRequest {
+                        metadata: serde_json::json!({"reason": reason}),
+                        action: "shell".to_string(),
+                        resources: vec![command],
+                        save: Vec::new(),
+                    },
+                ])
+            }
+        }
+        crate::shell_parse::ShellPermissionOutcome::Requests(requests) => Ok(requests
+            .into_iter()
+            .map(|request| ToolPermissionRequest {
+                metadata: request
+                    .reason
+                    .map(|reason| serde_json::json!({"reason": reason}))
+                    .unwrap_or_else(|| serde_json::json!({})),
+                action: request.action,
+                resources: request.resources,
+                save: request.save.unwrap_or_default(),
+            })
+            .collect()),
+    }
 }
 
 /// Drop tools whose permission action is whole-action denied by
@@ -2251,7 +2371,7 @@ pub fn decide_tool_policy(directory: &str, request: &ToolPermissionRequest) -> T
 pub fn filter_denied_tool_defs_with<F: Fn(&str, &str) -> Option<String>>(defs: Vec<ToolDef>, match_effect: F) -> Vec<ToolDef> {
     defs.into_iter()
         .filter(|def| {
-            let request = ToolPermissionRequest {
+            let request = ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: tool_permission_action(&def.name).to_string(),
                 resources: vec!["*".to_string()],
                 save: Vec::new(),
@@ -2692,24 +2812,24 @@ pub fn machine_tool_permission_requests(name: &str, args: &Value, cwd: &Path) ->
                     }
                     seen
                 };
-                requests.push(ToolPermissionRequest {
+                requests.push(ToolPermissionRequest { metadata: serde_json::json!({}),
                     action: "external_directory".to_string(),
                     resources: externals.clone(),
                     save: externals,
                 });
             }
-            requests.push(ToolPermissionRequest {
+            requests.push(ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: "read".to_string(),
                 resources: vec![source.resource.clone()],
                 save: vec![machine_always_resource(&source)],
             });
-            requests.push(ToolPermissionRequest {
+            requests.push(ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: "edit".to_string(),
                 resources: vec![target.resource.clone()],
                 save: vec![machine_always_resource(&target)],
             });
             if canonical == "machine_move" {
-                requests.push(ToolPermissionRequest {
+                requests.push(ToolPermissionRequest { metadata: serde_json::json!({}),
                     action: "edit".to_string(),
                     resources: vec![source.resource.clone()],
                     save: vec![machine_always_resource(&source)],
@@ -2723,7 +2843,7 @@ pub fn machine_tool_permission_requests(name: &str, args: &Value, cwd: &Path) ->
                     "{}:{} {}:{}",
                     forward.from_machine, forward.from_port, forward.to_machine, forward.to_port
                 );
-                vec![ToolPermissionRequest {
+                vec![ToolPermissionRequest { metadata: serde_json::json!({}),
                     action: "machine_forward".to_string(),
                     resources: vec![resource.clone()],
                     save: vec![resource],
@@ -4055,7 +4175,7 @@ mod tests {
         let req = |name: &str, args: Value| tool_permission_request(name, &args, &dir);
         assert_eq!(
             req("read", json!({"filePath": "a.txt"})),
-            ToolPermissionRequest {
+            ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: "read".into(),
                 resources: vec!["a.txt".into()],
                 save: vec!["*".into()]
@@ -4063,7 +4183,7 @@ mod tests {
         );
         assert_eq!(
             req("write", json!({"path": "src/b.txt", "content": "x"})),
-            ToolPermissionRequest {
+            ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: "edit".into(),
                 resources: vec!["src/b.txt".into()],
                 save: vec!["src/b.txt".into()]
@@ -4075,7 +4195,7 @@ mod tests {
                 "patch",
                 json!({"patchText": "*** Begin Patch\n*** Add File: nested/new.txt\n+created\n*** Update File: update.txt\n@@\n-before\n+after\n*** Delete File: remove.txt\n*** End Patch"})
             ),
-            ToolPermissionRequest {
+            ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: "edit".into(),
                 resources: vec!["nested/new.txt".into(), "update.txt".into(), "remove.txt".into()],
                 save: vec!["*".into()]
@@ -4083,16 +4203,16 @@ mod tests {
         );
         assert_eq!(
             req("bash", json!({"command": "rm -rf build"})),
-            ToolPermissionRequest {
+            ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: "shell".into(),
                 resources: vec!["rm -rf build".into()],
-                save: vec!["rm -rf build".into()]
+                save: vec!["rm *".into()]
             }
         );
         assert_eq!(req("shell", json!({"command": "ls"})).action, "shell");
         assert_eq!(
             req("list", json!({"path": "src"})),
-            ToolPermissionRequest {
+            ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: "read".into(),
                 resources: vec!["src".into()],
                 save: vec!["*".into()]
@@ -4101,7 +4221,7 @@ mod tests {
         assert_eq!(req("list", json!({})).resources, vec![".".to_string()]);
         assert_eq!(
             req("grep", json!({"pattern": "foo.*"})),
-            ToolPermissionRequest {
+            ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: "grep".into(),
                 resources: vec!["foo.*".into()],
                 save: vec!["*".into()]
@@ -4110,7 +4230,7 @@ mod tests {
         assert_eq!(req("glob", json!({"pattern": "**/*.rs"})).resources, vec!["**/*.rs".to_string()]);
         assert_eq!(
             req("skill", json!({"id": "local-skill"})),
-            ToolPermissionRequest {
+            ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: "skill".into(),
                 resources: vec!["local-skill".into()],
                 save: vec!["local-skill".into()]
@@ -4143,7 +4263,7 @@ mod tests {
 
     #[test]
     fn tool_policy_decision_tool_use_deny_outranks_auto_deny_and_allow() {
-        let request = ToolPermissionRequest {
+        let request = ToolPermissionRequest { metadata: serde_json::json!({}),
             action: "shell".into(),
             resources: vec!["rm -rf build".into()],
             save: vec!["rm -rf build".into()],
@@ -4182,7 +4302,7 @@ mod tests {
 
     #[test]
     fn tool_policy_decision_save_denied_via_resource_or_save_candidate() {
-        let request = ToolPermissionRequest {
+        let request = ToolPermissionRequest { metadata: serde_json::json!({}),
             action: "read".into(),
             resources: vec!["a.txt".into()],
             save: vec!["*".into()],
@@ -4236,6 +4356,136 @@ mod tests {
         assert_eq!(
             decide_tool_policy(&dir.display().to_string(), &read),
             ToolPolicyDecision::Allow { save_denied: true }
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn shell_permission_requests_use_scanner_resources_saves_and_external_dirs() {
+        let dir = temp_root("shell-perm-requests");
+        let outside = temp_root("shell-perm-outside");
+        let base = crate::permission_policy::from_rules(vec![crate::permission_policy::Rule::new("*", "*", "allow")]);
+
+        let requests = shell_tool_permission_requests(
+            "bash",
+            &json!({"command": "printf ok && git status > output"}),
+            &dir,
+            &base,
+        )
+        .expect("parsed shell request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].action, "shell");
+        assert_eq!(requests[0].resources, vec!["printf ok", "git status > output"]);
+        assert_eq!(requests[0].save, vec!["printf *", "git status *"]);
+        assert_eq!(requests[0].metadata, json!({}));
+
+        let command = format!("cd '{}' && pwd", outside.display());
+        let requests = shell_tool_permission_requests("bash", &json!({"command": command}), &dir, &base)
+            .expect("external directory request");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0].action, "external_directory");
+        assert_eq!(requests[0].resources, vec![format!("{}/*", outside.display())]);
+        assert_eq!(requests[1].action, "shell");
+        assert_eq!(requests[1].resources, vec!["pwd"]);
+        assert_eq!(requests[1].save, vec!["pwd *"]);
+
+        // An external workdir carries its own external_directory target.
+        let workdir_requests = shell_tool_permission_requests(
+            "bash",
+            &json!({"command": "pwd", "workdir": outside.display().to_string()}),
+            &dir,
+            &base,
+        )
+        .expect("external workdir");
+        assert_eq!(workdir_requests[0].action, "external_directory");
+        assert_eq!(workdir_requests[0].resources, vec![format!("{}/*", outside.display())]);
+        assert_eq!(workdir_requests[1].resources, vec!["pwd"]);
+
+        // Opaque command: external_directory "*" then exact shell command
+        // with metadata.reason and no save candidate.
+        let opaque_command = "alias p=true; printf hello > marker";
+        let opaque = shell_tool_permission_requests("bash", &json!({"command": opaque_command}), &dir, &base)
+            .expect("opaque requests");
+        assert_eq!(opaque.len(), 2);
+        assert_eq!(opaque[0].action, "external_directory");
+        assert_eq!(opaque[0].resources, vec!["*"]);
+        assert!(opaque[0].save.is_empty());
+        assert_eq!(opaque[1].action, "shell");
+        assert_eq!(opaque[1].resources, vec![opaque_command]);
+        assert!(opaque[1].save.is_empty());
+        assert_eq!(opaque[1].metadata, json!({"reason": "dynamic-execution"}));
+
+        // A shell deny in the base policy makes an opaque command
+        // unverifiable instead of asking.
+        let deny = crate::permission_policy::from_rules(vec![
+            crate::permission_policy::Rule::new("*", "*", "allow"),
+            crate::permission_policy::Rule::new("shell", "rm *", "deny"),
+        ]);
+        let error = shell_tool_permission_requests("bash", &json!({"command": opaque_command}), &dir, &deny)
+            .expect_err("unverifiable");
+        assert!(error.contains("Portable shell scanner cannot analyze command: dynamic-execution"), "{error}");
+        assert!(error.contains("A shell deny rule is configured"), "{error}");
+        cleanup(&dir);
+        cleanup(&outside);
+    }
+
+    #[test]
+    fn opaque_shell_policy_broad_denies_require_fresh_approval() {
+        let dir = temp_root("shell-opaque-policy");
+        let request = ToolPermissionRequest {
+            metadata: json!({"reason": "dynamic-execution"}),
+            action: "shell".into(),
+            resources: vec!["eval $CMD".into()],
+            save: Vec::new(),
+        };
+        let write_config = |policies: &str| {
+            write_fixture(&dir, "opencode.json", &format!(r#"{{"policies":[{policies}]}}"#));
+        };
+
+        write_config(r#"{"action":"tool.use","resource":"shell:rm -rf *","effect":"deny"}"#);
+        assert_eq!(
+            decide_tool_policy(&dir.display().to_string(), &request),
+            ToolPolicyDecision::Ask { save_denied: false }
+        );
+
+        // A later broad allow lifts an earlier shell deny for opaque commands.
+        write_config(
+            r#"{"action":"tool.use","resource":"shell:rm -rf *","effect":"deny"},
+               {"action":"tool.use","resource":"shell:*","effect":"allow"}"#,
+        );
+        assert_eq!(
+            decide_tool_policy(&dir.display().to_string(), &request),
+            ToolPolicyDecision::Allow { save_denied: false }
+        );
+
+        // A broad experimental.tool.auto deny also forces an ask.
+        write_config(r#"{"action":"experimental.tool.auto","resource":"shell:rm *","effect":"deny"}"#);
+        assert_eq!(
+            decide_tool_policy(&dir.display().to_string(), &request),
+            ToolPolicyDecision::Ask { save_denied: false }
+        );
+
+        // Specific allows do not lift a broad deny for opaque analysis.
+        write_config(
+            r#"{"action":"tool.use","resource":"shell:rm -rf *","effect":"deny"},
+               {"action":"tool.use","resource":"shell:eval $CMD","effect":"allow"}"#,
+        );
+        assert_eq!(
+            decide_tool_policy(&dir.display().to_string(), &request),
+            ToolPolicyDecision::Ask { save_denied: false }
+        );
+
+        // Non-opaque shell requests are unaffected by the opaque arm.
+        let normal = ToolPermissionRequest {
+            metadata: json!({}),
+            action: "shell".into(),
+            resources: vec!["echo hi".into()],
+            save: vec!["echo *".into()],
+        };
+        write_config(r#"{"action":"tool.use","resource":"shell:rm -rf *","effect":"deny"}"#);
+        assert_eq!(
+            decide_tool_policy(&dir.display().to_string(), &normal),
+            ToolPolicyDecision::Allow { save_denied: false }
         );
         cleanup(&dir);
     }

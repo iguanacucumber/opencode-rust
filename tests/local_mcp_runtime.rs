@@ -1449,7 +1449,11 @@ fn local_mcp_skill_permission_approval_uses_versioned_resource_and_save() {
         .expect("id@sha256:digest resource");
     assert_eq!(version.len(), 64, "sha256 hex digest: {version}");
     assert!(version.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-    assert_eq!(request["save"], json!([versioned]), "save exact version only");
+    // A managed `experimental.tool.auto` deny forces a required ask, which
+    // carries no save candidates (upstream `Permission.evaluateInput` returns
+    // before forwarding `save`, and required asks cannot be persisted).
+    assert_eq!(request["save"], json!([]), "required ask strips save candidates");
+    assert_eq!(request["metadata"]["required"], json!(true), "required ask metadata");
 
     let request_id = request["id"].as_str().expect("request id");
     let reply = json!({"decision": "always"}).to_string();
@@ -1487,9 +1491,7 @@ fn local_mcp_skill_permission_approval_uses_versioned_resource_and_save() {
     assert_eq!(status, 200, "saved permissions body: {body}");
     let saved: Value = serde_json::from_str(&body).expect("saved permissions JSON");
     assert!(
-        saved["data"].as_array().is_some_and(|items| items.iter().any(|item| {
-            item["action"] == "skill" && item["resource"] == versioned
-        })),
-        "always approval saved exact versioned resource: {saved}"
+        saved["data"].as_array().is_some_and(|items| items.is_empty()),
+        "required skill ask must not persist approvals: {saved}"
     );
 }
