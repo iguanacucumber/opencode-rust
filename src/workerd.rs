@@ -1544,8 +1544,13 @@ pub fn sendable_close_code(code: u16) -> Option<u16> {
 }
 
 /// Answer a peer's close with its code when sendable, else 1000.
+/// Only a socket already in CLOSING is answered (upstream
+/// `webSocketClose(..., true)` semantics, workerd-machine-link
+/// :682-694): an OPEN socket is left alone.
 pub fn answer_peer_close(socket: &WebSocketEndpoint, code: u16) {
-    socket.close(sendable_close_code(code).unwrap_or(1000));
+    if socket.ready_state() == WS_CLOSING {
+        socket.close(sendable_close_code(code).unwrap_or(1000));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -2738,6 +2743,31 @@ mod tests {
         assert_eq!(disabled.server.deserialize_attachment(), Value::Null);
     }
 
+    /// R66 mirror (workerd.test.ts:164 idle-alarm leg, CR half):
+    /// touching a workspace arms the DO alarm at +20m; the sweep
+    /// before the deadline suspends nothing and keeps the alarm;
+    /// at the deadline the workspace is suspended and the alarm
+    /// clears. Explicit `now_ms` — no virtual clock needed.
+    #[test]
+    fn workspace_idle_touch_arms_alarm_and_suspends_at_deadline() {
+        let profile = WorkerdProfile::boot(WorkerdBootOptions::default()).unwrap();
+        let deadline = profile.touch_workspace_idle("ws-1", 1_000).unwrap();
+        assert_eq!(deadline, 1_000 + WORKSPACE_IDLE_THRESHOLD_MS);
+        assert_eq!(profile.storage().get_alarm().unwrap(), Some(deadline));
+        assert_eq!(
+            profile.suspend_idle_workspaces(deadline - 1).unwrap(),
+            Vec::<String>::new(),
+            "not due before the deadline"
+        );
+        assert_eq!(profile.storage().get_alarm().unwrap(), Some(deadline));
+        assert_eq!(
+            profile.suspend_idle_workspaces(deadline).unwrap(),
+            vec!["ws-1".to_owned()],
+            "suspended at the deadline"
+        );
+        assert_eq!(profile.storage().get_alarm().unwrap(), None, "alarm cleared after sweep");
+    }
+
     #[tokio::test]
     async fn alarm_loop_fires_due_alarm_and_clears_it() {
         let profile = WorkerdProfile::boot(WorkerdBootOptions::default()).unwrap();
@@ -2834,6 +2864,62 @@ mod tests {
 
     const HELLO: &[u8] =
         br#"{"type":"hello","protocol":3,"os":"linux","arch":"x64","home":"/home/worker","instance":"inst-1","processes":[]}"#;
+
+    /// R66 mirror (workerd-machine-link.test.ts:682-694): the
+    /// peer-close answer table — sendable codes are answered with
+    /// themselves, every other code with 1000 — and only a socket
+    /// already in CLOSING is answered at all.
+    #[tokio::test]
+    async fn answer_peer_close_table_and_closing_guard() {
+        let codes = [1000, 1001, 1004, 1005, 1006, 1011, 1014, 1015, 2000, 3000, 4999, 5000];
+        let expected = [1000, 1001, 1000, 1000, 1000, 1011, 1014, 1000, 1000, 3000, 4999, 1000];
+        for (code, want) in codes.iter().zip(expected.iter()) {
+            let pair = WebSocketPair::new();
+            pair.server.mark_closing();
+            answer_peer_close(&pair.server, *code);
+            assert_eq!(pair.server.closed_code(), Some(*want), "answered code for peer close {code}");
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), pair.client.wait_closed())
+                    .await
+                    .unwrap(),
+                *want,
+                "peer observes answered code for {code}"
+            );
+        }
+        // OPEN socket: no answer is sent.
+        let pair = WebSocketPair::new();
+        answer_peer_close(&pair.server, 1001);
+        assert_eq!(pair.server.closed_code(), None, "OPEN socket is not answered");
+        assert_eq!(pair.server.ready_state(), WS_OPEN);
+    }
+
+    /// R66 mirror (workerd-machine-link.test.ts:232): a
+    /// protocol-2 hello over the pair gets the exact
+    /// hello-refused hint, then the bare 1008 close.
+    #[tokio::test]
+    async fn serve_machine_link_pair_protocol2_hello_gets_hint_then_close() {
+        let config = link_test_config();
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair(config.clone(), pair.server.clone()).unwrap();
+        let task = tokio::spawn(server.run());
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        let bad_hello =
+            br#"{"type":"hello","protocol":2,"os":"linux","arch":"x64","home":"/home/worker","instance":"inst-1","processes":[]}"#;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, bad_hello)).unwrap();
+        let hint_frame = recv_bytes(&pair.client).await;
+        let hint = decrypt_frame(&mut transport, &hint_frame);
+        let value: serde_json::Value = serde_json::from_slice(&hint).expect("hint is JSON");
+        assert_eq!(value["type"], "hello-refused");
+        assert_eq!(value["reason"], "protocol-mismatch");
+        assert_eq!(value["minProtocol"], 3);
+        assert_eq!(value["maxProtocol"], 3);
+        assert_eq!(value["recommendedVersion"], "0.2.0");
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+        assert_eq!(outcome.close_code, Some(LINK_CLOSE_CODE));
+    }
 
     #[tokio::test]
     async fn serve_machine_link_pair_sets_binary_type_and_echoes_frames() {

@@ -1,0 +1,57 @@
+# R66 — Workerd cluster re-assessment: substrate exists, mirrors added
+
+Date: 2026-12-16. Base commit `2c6af94`.
+
+Fresh leg-by-leg assessment of `workerd.test.ts` (14 legs) and
+`workerd-machine-link.test.ts` (17 legs). The r47 premise ("no DO
+storage, no WebSocketPair") is **stale**: `src/workerd.rs` now has a
+bounded pair emulation (binaryType, accept/hibernation, attachment,
+Noise link over pair), DO KV storage with alarms/DO-SQL, a
+replacement-graph registry, and the binary boots a workerd profile
+(`OPENCODE_RUST_PROFILE=workerd`: DO identity, DO-SQL DB, idle-alarm
+loop, FS/PTY/shell/vcs/worktree/npm gates → 503). The pair
+serve/hibernation path is **not wired into the binary's HTTP
+machine-link route** (real WS `tunnel_ws` serves it), and cold-boot
+resume is crypto-structural (snow transport keys are not
+exportable into attachments; parked-object resume is simulation).
+
+File-level NOT-RUN stands for both files. Structural legs:
+JS-object fault injection (throwing send/serialize), scope/Pair-class
+forms, embedder callbacks, Effect `Clock.sleep` counting
+(zero-idle-timers), TestClock service-graph legs. This slice adds
+the cheap honest mirrors (labels mandatory):
+
+**CR-labelled** (`src/workerd.rs` tests — Rust pair emulation, not
+binary-served): ML2 garbage codes, ML5 8MiB overflow count, ML12/13
+wake reconciliation (pre-existing); new ML14 peer-close answer
+table (12 codes) with the **CLOSING guard fix** in
+`answer_peer_close` (previously answered OPEN sockets too; no
+production callers), ML4 pair protocol-2 hello hint, and W7
+workspace idle touch→alarm→suspend→cleared via explicit `now_ms`.
+
+**BB-labelled** (`tests/official_experimental.rs`): the old
+`workerd_profile_ignored` anchor (which spawned the *default*
+profile and asserted only 401/200) now spawns the real workerd
+profile and asserts version echo, `persistentPty:false`, and the
+bare-FS typed 503 (`workerd_profile_boot_wire_leg`). ML1/ML4/ML8-404
+wire halves were already covered by default-profile BB legs
+(r62 mirrors + interop).
+
+Deferred engineering mirrors (recorded, not done): ML10 busy
+keeper, ML11 claims/routing, ML17 attachment dedup, ML1 pair
+file-plane dispatch, W8 attached-workspace FS routing, W9
+degrade-shape alignment. Cold-boot resume: no-go without a
+key-export design.
+
+Ledger rows in `scripts/official-full.sh` updated from "no
+substrate" to the substrate-exists/unwired reason. Official attrs
+unchanged (408 total / 405 active / 3 pending); cargo +3 CR tests.
+
+## Verification
+
+- Targeted: 3 new CR tests + `workerd_profile_boot_wire_leg` pass.
+- `cargo test --locked --tests`: **1826 passed / 0 failed / 5 ignored**
+  (`/tmp/opencode/r66a-cargo-tests.log`).
+- Full runners, exit 0 each: A **64/64**, B **42/42**, C **77/77**
+  (`/tmp/opencode/r66a-a.log`, `r66a-b.log`, `r66a-c.log`).
+- `scripts/official-full.sh --check`: OK (69 = 69).

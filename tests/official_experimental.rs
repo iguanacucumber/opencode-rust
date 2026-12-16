@@ -63,6 +63,10 @@ fn unique_suffix() -> String {
 }
 
 fn spawn_server_child(directory: &std::path::Path, db_path: &std::path::Path, password: Option<&str>) -> Child {
+    spawn_server_child_env(directory, db_path, password, &[])
+}
+
+fn spawn_server_child_env(directory: &std::path::Path, db_path: &std::path::Path, password: Option<&str>, extra_envs: &[(&str, &str)]) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
     command
         .env("OPENCODE_RUST_PORT", PORT.to_string())
@@ -80,6 +84,9 @@ fn spawn_server_child(directory: &std::path::Path, db_path: &std::path::Path, pa
             command.env_remove("OPENCODE_RUST_PASSWORD");
         }
     }
+    for (key, value) in extra_envs {
+        command.env(key, value);
+    }
     command.spawn().expect("spawn opencode-rust binary")
 }
 
@@ -94,14 +101,31 @@ fn start_server_with_password(password: &str) -> Server {
     start_server_inner(Some(password))
 }
 
+/// R66: workerd-profile spawn (`OPENCODE_RUST_PROFILE=workerd`
+/// with the upstream test version string), mirroring the spawn
+/// env in `tests/workerd_profile.rs`.
+fn start_server_workerd_profile() -> Server {
+    start_server_inner_env(
+        Some("secret"),
+        &[
+            ("OPENCODE_RUST_PROFILE", "workerd"),
+            ("OPENCODE_RUST_VERSION", "workerd-test"),
+        ],
+    )
+}
+
 fn start_server_inner(password: Option<&str>) -> Server {
+    start_server_inner_env(password, &[])
+}
+
+fn start_server_inner_env(password: Option<&str>, extra_envs: &[(&str, &str)]) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-experimental-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory for official-experimental server");
     let db_path = std::env::temp_dir().join(format!("opencode-rust-official-experimental-{suffix}.db"));
 
-    let child = spawn_server_child(&directory, &db_path, password);
+    let child = spawn_server_child_env(&directory, &db_path, password, extra_envs);
 
     let mut server = Server {
         child,
@@ -3245,28 +3269,19 @@ fn space_sync_several_spaces_one_request_leg() {
     assert!(beta_at < alpha_at, "space multi: reversed request reverses page order: {body}");
 }
 
-/// C: workerd profile — `workerd.test.ts:42-69`
-/// (`ServerWorkerd.create` over the Durable Object storage fixture,
-/// `app.version` injection, and a no-op `alarm()`).
-/// Wire-equivalent port, verified vs the existing binary: the profile's
-/// request-level password gate is already the binary's shared
-/// Basic-auth middleware (`cors_and_site_middleware` in `src/main.rs`),
-/// so a `OPENCODE_RUST_PASSWORD=secret` spawn answers unauthenticated
-/// `GET /api/info` 401 `UnauthorizedError` and the authenticated
-/// request 200 (`workerd.test.ts:51-61`).
-/// Deliberately excluded (no standalone-binary surface): the injected
-/// `version:"workerd-test"` body echo (`:63-64`; the binary reports its
-/// own build version), the Durable Object storage boot and `alarm()`
-/// no-op (`:44-49,67`; no workerd module/DO storage exists), and the
-/// bare-workerd-location 503 `ServiceUnavailableError` legs
-/// (`:71-112`; the standalone fs/pty routes serve the real host —
-/// verified `GET /api/fs/list?location[directory]=/` and
-/// `POST /api/pty` answer 200 instead). Fix for those: a workerd
-/// profile entry point (new module) with replacement-graph
-/// execution-plane gating.
+/// R66 wire-equivalent port of `workerd.test.ts:42-69`
+/// (profile boot): spawned with `OPENCODE_RUST_PROFILE=workerd`
+/// (the binary profile boot in `src/main.rs`, DO identity seed +
+/// DO-SQL storage; see `tests/workerd_profile.rs` for the fuller
+/// profile suite). The injected `version:"workerd-test"` body
+/// echo (:63-64) is served from the spawn env; bare-workerd
+/// locations degrade FS/PTY to typed 503s (:71-112, spot-checked
+/// on fs/list). Excluded (structural, no binary surface): the
+/// in-process `ServerWorkerd.create` graph, `alarm()` no-op on the
+/// JS fixture, and the TestClock service legs (`:114+`).
 #[test]
-fn workerd_profile_ignored() {
-    let server = start_server_with_password("secret");
+fn workerd_profile_boot_wire_leg() {
+    let server = start_server_workerd_profile();
     let (status, body) = http_request("GET", server.port, "/api/info", None);
     assert_eq!(
         status, 401,
@@ -3278,6 +3293,13 @@ fn workerd_profile_ignored() {
         status, 200,
         "workerd profile authenticated /api/info must be 200 (workerd.test.ts:54-61), got {status} with body {body}"
     );
+    assert_contains(&body, "\"version\":\"workerd-test\"", "workerd profile version echo (:63-64)");
+    assert_contains(&body, "\"persistentPty\":false", "workerd profile persistentPty capability off");
+    // Bare-workerd location: fs degrades to a typed 503 (:71-112).
+    let (status, body) = http_request_auth("GET", server.port, "/api/fs/list?location[directory]=/", None, Some(AUTH));
+    assert_eq!(status, 503, "workerd profile bare fs/list must be 503: {body}");
+    assert_contains(&body, "\"ServiceUnavailableError\"", "workerd profile fs 503 tag");
+    assert_contains(&body, "\"filesystem\"", "workerd profile fs 503 service");
 }
 
 /// C (+WS): `workerd-machine-link.test.ts:36-42` —
@@ -3286,16 +3308,20 @@ fn workerd_profile_ignored() {
 /// First unreachable assertion: `pair.socket.binaryType` is
 /// `"arraybuffer"` after `WorkerdMachineLink.serve` accepts the
 /// in-memory pair and a fake worker joins over it
-/// (`workerd-machine-link.test.ts:133-150`). No workerd runtime or
-/// `WebSocketPair` exists in Rust, and the HTTP machine link is
-/// itself the `accept_empty` stub (see `machine_link_ignored`).
-/// Fix: workerd profile (above) + WS machine-link handler.
+/// (`workerd-machine-link.test.ts:133-150`). A Rust pair
+/// emulation exists (`src/workerd.rs`, CR-labelled legs there)
+/// but is NOT wired into the binary's machine-link path (real WS
+/// `tunnel_ws` serves HTTP), and cold-boot resume is
+/// crypto-structural (snow keys are not exportable into
+/// attachments). File stays NOT-RUN; see
+/// `docs/r66-workerd-mirrors.md`.
 #[test]
 #[ignore = "C+B: WorkerdMachineLink WebSocketPair; first unreachable assertion: socket.binaryType arraybuffer after serve/join (workerd-machine-link.test.ts:133-150)"]
 fn workerd_machine_link_ignored() {
     panic!(
-        "port pending: no workerd runtime/WebSocketPair in Rust and machine link is accept_empty stub \
-         (src/routes_misc.rs:9271); first assertion workerd-machine-link.test.ts:133-150 unreachable"
+        "port pending: Rust WebSocketPair emulation exists (src/workerd.rs CR tests) but is unwired in \
+         the binary link path and cold-boot resume needs exportable Noise keys; first assertion \
+         workerd-machine-link.test.ts:133-150 unreachable over HTTP"
     );
 }
 
