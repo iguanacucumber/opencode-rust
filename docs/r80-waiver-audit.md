@@ -73,11 +73,12 @@ request-tracing span tree; TestClock legs; VT byte-exact checkpoint
 (libghostty/Zig/MSRV blockers); workerd V8/DO hibernation/ML9;
 external `opencode-worker` data plane.
 
-Real non-bounded residuals: machine-link send-stall progress across
+Real residuals: machine-link send-stall progress across
 buffered-amount windows (`docs/r63-link-stall-watchdog.md`), voice
 native static catalog vs credential-derived availability, revert
-staging boundary/diffs-from-tool-inputs, daemon PTY pre-phase
-blocked-send residual (`docs/r59-pty-pump-daemon.md`).
+staging boundary/diffs-from-tool-inputs. Daemon PTY pre-phase
+blocked-send residual **closed in R86**
+(`docs/r86-pty-daemon-prephase-split.md`).
 
 Stale narrative sections remain in `docs/PORTING.md` (old B-class
 residual list, old 19 NOT-RUN/7 pending prose, old workerd/space/
