@@ -48,7 +48,8 @@ Deferred, recorded as product gaps (not mirrors): send-stall 60s
 termination (upstream carrier bufferedAmount watchdog; Rust
 `ws.send().await` unbounded — L, needs a split-pump progress
 watchdog), 5s close-grace drain on Link close, per-read vs total
-handshake deadline boundary.
+handshake deadline boundary. (r63 update: send-stall watchdog
+implemented — `docs/r63-link-stall-watchdog.md`.)
 
 Also fixed en route (r61, same session): `find_shim_global_dir`
 selection was walk-order dependent on mtime ties (CI flake) —
