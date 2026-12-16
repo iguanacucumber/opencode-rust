@@ -719,11 +719,7 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
     };
     // Upstream CreateInput.id is honored (session-instances.test.ts seeds
     // deterministic ids); absent/empty keeps generated ids.
-    let explicit_id = b
-        .get("id")
-        .and_then(|v| v.as_str())
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
+    let explicit_id = b.get("id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_owned);
     match s.engine.create_session_with_id(explicit_id, input) {
         Ok(info) => {
             if let Some(parent_id) = info.get("parentID").and_then(|v| v.as_str()).map(str::to_owned) {
@@ -3410,7 +3406,11 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let mut registry = providers::build_registry();
-    {
+    // Workerd profile serves the bundled models.dev snapshot with no host
+    // cache and no network (`workerd.test.ts:114`): skip the disk cache and
+    // config-provider `/models` discovery, keeping only explicit config
+    // models merged below.
+    if workerd_profile.is_none() {
         let cached = catalog::load_cached_models();
         if !cached.is_empty() {
             registry.replace_models(cached);
@@ -3422,9 +3422,11 @@ async fn main() -> anyhow::Result<()> {
         // Config providers with a `settings.baseURL` (and no
         // `settings.fetchModels: false`) discover their model list, so
         // `/api/model` lists models that are not repeated in the config.
-        let discovered = providers::config_provider::refresh_config_models(&registry, &cfg.raw).await;
-        if !discovered.is_empty() {
-            tracing::debug!(models = discovered.len(), "discovered config provider models");
+        if workerd_profile.is_none() {
+            let discovered = providers::config_provider::refresh_config_models(&registry, &cfg.raw).await;
+            if !discovered.is_empty() {
+                tracing::debug!(models = discovered.len(), "discovered config provider models");
+            }
         }
         // Policy gate: `provider.use` deny rules remove providers (and their
         // models) entirely (upstream integration-policy semantics).
@@ -3495,7 +3497,13 @@ async fn main() -> anyhow::Result<()> {
 
     // Background automation scheduler: fires due timer automations without
     // waiting for an API request. Aborted when the server task exits.
-    let automation_scheduler = routes_misc::spawn_automation_scheduler(state.clone());
+    // The workerd profile runs no idle timers (`workerd.test.ts:401`), so
+    // its 150 ms poll loop is not spawned there.
+    let automation_scheduler = if state.workerd.is_none() {
+        Some(routes_misc::spawn_automation_scheduler(state.clone()))
+    } else {
+        None
+    };
 
     // Iroh machine-link serve loop: same machines gate as the WS
     // link route (`routes_misc::machines_enabled` on the server
@@ -3572,14 +3580,16 @@ async fn main() -> anyhow::Result<()> {
     crate::tunnel_ws::add_reserved_local_port(bound_port);
     tracing::info!("opencode-rust listening on http://{host}:{bound_port} db={}", db_path.display());
     service_status.ready();
-    let scheduler_abort = automation_scheduler.abort_handle();
+    let scheduler_abort = automation_scheduler.as_ref().map(tokio::task::JoinHandle::abort_handle);
     let serve_result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             // Stop background work and MCP children as soon as shutdown is
             // requested so an in-flight tool call is released instead of
             // holding graceful connection draining open until its timeout.
-            scheduler_abort.abort();
+            if let Some(abort) = scheduler_abort {
+                abort.abort();
+            }
             crate::mcp_runtime::shutdown_all();
             // Upstream routes-scope release on stop: every live
             // machine link is sent the bare 1008 close first, so a
@@ -3599,7 +3609,9 @@ async fn main() -> anyhow::Result<()> {
             }
         })
         .await;
-    automation_scheduler.abort();
+    if let Some(scheduler) = automation_scheduler {
+        scheduler.abort();
+    }
     crate::mcp_runtime::shutdown_all();
     serve_result?;
     Ok(())

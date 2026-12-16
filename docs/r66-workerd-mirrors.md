@@ -59,7 +59,10 @@ gate (404 off / 503 scope-closed) done —
 pair predicate done — `docs/r77-workerd-is-upgrade.md`. r78
 update: ML6/ML15 throwing-socket fault mirrors landed —
 `docs/r78-workerd-socket-faults.md`; only ML9 cold-boot resume
-remains structural.)
+remains structural. r79 update: workerd profile startup parity
+(bundled models snapshot ignores host cache/config discovery, no
+automation idle timer, PTY create message, plugin-update npm
+shapes) — `docs/r79-workerd-startup-parity.md`.)
 
 Ledger rows in `scripts/official-full.sh` updated from "no
 substrate" to the substrate-exists/unwired reason. Official attrs
