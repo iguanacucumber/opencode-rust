@@ -2083,6 +2083,54 @@ fn rpc_override_seam_defect_maps_to_internal_without_leak() {
     assert_eq!(malformed.status, 400, "rpc malformed seam body: {}", malformed.body);
 }
 
+/// Round 49: Rust-owned stored-state projection through the env-gated
+/// `stored_state` seam (`flag-channel.test.ts`): dev-channel media_blob
+/// admission stores the blob + upstream FileRef shape ({uri,mime,name,
+/// source} — no stored `bytes`), readable via the seam.
+#[test]
+fn stored_state_seam_reports_blob_and_stored_files() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let session_id = create_session(server.port);
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let png_hash = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
+    let prompt = post_json(
+        server.port,
+        &format!("/api/session/{session_id}/prompt"),
+        &format!(
+            r#"{{"text":"store image","files":[{{"data":"{png_b64}","mime":"image/png","name":"shot.png","source":{{"type":"inline"}}}}]}}"#
+        ),
+    );
+    assert_eq!(prompt.status, 200, "prompt body: {}", prompt.body);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut seam_body = String::new();
+    loop {
+        let seam = post_json(
+            server.port,
+            "/__rust_shim/stored_state",
+            &format!(r#"{{"sessionIDs":["{session_id}"]}}"#),
+        );
+        assert_eq!(seam.status, 200, "stored_state seam body: {}", seam.body);
+        seam_body = seam.body;
+        if seam_body.contains(png_hash) && seam_body.contains("shot.png") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "stored_state never reported blob+files: {seam_body}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_contains(&seam_body, &format!(r#""hash":"{png_hash}""#), "stored blob hash");
+    assert_contains(&seam_body, &format!(r#""uri":"media:{png_hash}""#), "stored file media ref");
+    assert_contains(&seam_body, "\"mime\":\"image/png\"", "stored file mime");
+    assert_contains(&seam_body, "\"name\":\"shot.png\"", "stored file name");
+    assert_contains(&seam_body, "\"source\":{\"type\":\"inline\"}", "stored file source");
+    // Exact stored FileRef shape (upstream): no `bytes` key in `files[]`.
+    assert_contains(
+        &seam_body,
+        &format!(r#""files":[{{"mime":"image/png","name":"shot.png","source":{{"type":"inline"}},"uri":"media:{png_hash}"}}]"#),
+        "stored files exact shape without bytes",
+    );
+}
+
 /// ACTIVE Round 13. Real-server `session.log` wire slice (upstream
 /// `handlers/session.ts:671-678`): unknown session -> 404
 /// `SessionNotFoundError` JSON pre-stream; created session -> 200

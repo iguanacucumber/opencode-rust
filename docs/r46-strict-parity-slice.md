@@ -14,8 +14,9 @@ pristine v2.5.1 at `docs/r46-shim.diff`.
 | `cargo test --locked --tests` | **1783 passed / 0 failed** | 29 test targets |
 
 `scripts/official-full.sh --check`: 69 embedded = 69 on disk. Computed
-table now **50 runnable-unique, 19 NOT-RUN** (was 49/20); runner mentions
-A 23 / B 13 / C 15 / NOT-RUN 19 = 70 (`model` counted in A and B).
+table now **51 runnable-unique, 18 NOT-RUN** (r49: flag-channel joined
+upstream-c; was 50/19 at r46); runner mentions
+A 23 / B 13 / C 16 / NOT-RUN 18 = 70 (`model` counted in A and B).
 
 ## Rust fixes
 
@@ -132,7 +133,8 @@ graph (unchanged from the prior baseline).
   live-xAI entitlement), 2 in `tests/official_experimental.rs`
   (Iroh-fixture placeholder, workerd WebSocketPair).
 - **Still shim/intercept-assisted C/B legs:**
-  session-instances and flag-channel (both NOT-RUN).
+  session-instances (NOT-RUN). flag-channel is Rust-served via exact-shape
+  embedded gate + stored_state seam (`docs/r49-flag-channel-seam.md`).
   `session-admit-location` routes now reach Rust through the r48
   `createEmbeddedRoutes` forwarder (Session create/inbox remain shim
   HTTP proxies); `artifact` is Rust-served end to end through the r48

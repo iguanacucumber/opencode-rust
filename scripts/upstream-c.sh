@@ -103,6 +103,7 @@ FILES=(
 	artifact
 	client-mcp
 	codemode-api
+	flag-channel
 	job
 	machine-workspace-routes
 	provider

@@ -1175,6 +1175,32 @@ pub(crate) async fn shim_remote_access_denied(State(s): State<crate::AppState>) 
     Json(json!({"denied": denied})).into_response()
 }
 
+/// Test-only seam backing the shim's fake `Database.Service`
+/// (`flag-channel.test.ts`): read-only projection of Rust blob hashes and
+/// stored messages for shim-tracked sessions. `{"blobs":[{"hash":…}],
+/// "messages":[{"id":…,"data":{…}}]}` — stored rows verbatim, no shaping.
+pub(crate) async fn shim_stored_state(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let blobs: Vec<Value> = s
+        .engine
+        .db
+        .list_blob_hashes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|hash| json!({"hash": hash}))
+        .collect();
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(ids) = parsed.get("sessionIDs").and_then(Value::as_array) {
+        for id in ids {
+            let Some(session_id) = id.as_str() else { continue };
+            for msg in s.engine.messages(session_id) {
+                messages.push(json!({"id": msg.get("id").cloned().unwrap_or(Value::Null), "data": msg}));
+            }
+        }
+    }
+    Json(json!({"blobs": blobs, "messages": messages})).into_response()
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1190,6 +1216,7 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/client_mcp_tools", post(shim_client_mcp_tools))
         .route("/__rust_shim/client_mcp_call", post(shim_client_mcp_call))
         .route("/__rust_shim/remote_access_denied", post(shim_remote_access_denied))
+        .route("/__rust_shim/stored_state", post(shim_stored_state))
 }
 
 pub(crate) async fn artifact_list(

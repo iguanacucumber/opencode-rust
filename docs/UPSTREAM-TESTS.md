@@ -41,12 +41,12 @@ the C rows carry the r19 C-run. See "Round 19 re-verification" at the end.
 **Round 46 current state (2026-12-15, base `6d8c057`; supersedes
 Round-42 runner counts for current work):** `scripts/official-full.sh`
 `--check` OK (69 embedded = 69 on disk), computed table **50
-runnable-unique, 19 NOT-RUN** (runner mentions A 23 / B 13 / C 15 /
-NOT-RUN 19 = 70 because `model` is in both A and B). Latest full runs,
+runnable-unique, 18 NOT-RUN** (runner mentions A 23 / B 13 / C 16 /
+NOT-RUN 18 = 70 because `model` is in both A and B). Latest full runs,
 exit 0 each: **A 64/64 (23 files)** with `machine-routes` 7/7 Rust-served
 via the process-shim dedicated spawn + real WS link; **B 42/42 (13
 files)** with `integration-policy` now Rust-forwarded via `src/routes.ts`;
-**C 36/36 (15 files)** with `codemode-api`/`provider`/`remote-access` HTTP
+**C 38/38 (16 files)** with `codemode-api`/`provider`/`remote-access` HTTP
 legs Rust-forwarded (`remote-access` third leg upstream TS boot;
 `client-mcp` forced onto upstream TS graph); r48 additionally owns the
 provider pending window in Rust (config providers omitted/404 while a
@@ -58,7 +58,7 @@ transform seam for provider removal, Rust PATCH 404), and moves the
 worktree plugin engine into the Rust plugin host (`ctx.worktree`,
 `ctx.storage`, plugin strategy create/remove/list, delegate setup creates)
 with the Bun-side shim worktree proxy removed; Rust test suites
-**1797 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
+**1798 passed, 0 failed**. Remaining shim-assisted C/B legs and the 19
 NOT-RUN / 7 pending entries are unchanged; see
 `docs/r46-strict-parity-slice.md`, `docs/r48-session-admit-forwarder.md`,
 `docs/r48-artifact-transform.md`, `docs/r48-provider-pending.md`,
@@ -76,7 +76,7 @@ by anchored grep over `tests/official_*.rs`: 352
 Upstream runners (recorded ledgers, not re-run this round): **A 57/57
 (22 files)** incl. `persistent-pty` 7 gated (r26), `process` 4 gated
 (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot) and
-`browser-tunnel` 2 gated (r42); **B 42/42 (13 files)**; **C 36/36
+`browser-tunnel` 2 gated (r42); **B 42/42 (13 files)**; **C 38/38
 (15 files)**. Method: `scripts/official-full.sh --check` OK (69 embedded
 = 69 on disk) and its computed table — **49 runnable-unique, 20 NOT-RUN**
 (runner mentions A 22 / B 13 / C 15 / NOT-RUN 20 = 70 because `model`
@@ -123,7 +123,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `event-feed.test.ts` | C | Not run | `official_events.rs` (active + ignored) | Not run |
 | `fetch-option.test.ts` | C | Not run | `official_pty.rs` (context only, no case ported) | Not run · no case ported |
 | `fetch.test.ts` | C | 5 pass / 9 fail — FAIL (B-run r7-end; supersedes r4 spot-check 3/11) | `official_pty.rs` (ignored-only; PTY ticket checks) | FAIL (partial) |
-| `flag-channel.test.ts` | C | Not run | `official_config.rs` (active Rust-native port: `flag_channel_endpoint_defaults_*`, `flag_channel_media_blob_*`) + `official_events.rs` (active media-flag leg) | Not run · active port (r36 class (c)) |
+| `flag-channel.test.ts` | C | 2 pass / 0 fail — PASS (C-run r49 Rust seam) | `official_config.rs` (flag defaults) + `official_events.rs` (`stored_state_seam_*`) | PASS |
 | `flag.test.ts` | C | 4 pass / 1 fail — FAIL (B-run r7-end) | `official_config.rs` (active, shape only) | FAIL |
 | `fs.test.ts` | C | 1 pass / 4 fail — FAIL (B-run r7-end) | `official_config.rs` (active + ignored) | FAIL |
 | `generate.test.ts` | C | 2 pass / 0 fail — PASS (B-run r48 Rust Generate seam) | `official_events.rs` (active error-shapes + `generate_override_seams_*`) | PASS |
@@ -179,7 +179,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `workerd-machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `workerd.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `worktree.test.ts` | C | 6 pass / 0 fail — PASS (C-run r48 Rust plugin-host engine) | `official_pty.rs` (active) + `plugin_host.rs` worktree roundtrip | PASS |
-| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r42): 57 pass / 0 fail (57 tests, 22 files); B: 42 pass / 0 fail (42 tests, 13 files); C: 36 pass / 0 fail (36 tests, 15 files); routes 212/212 registered** | Port tally superseded — see Round-42 summary above (`flag-channel` and `process` now have active ports; full recount not redone this round) | **A fully-pass 22/22; B fully-pass 13/13; C fully-pass 15/15 (upstream-c FILES)** |
+| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r42): 57 pass / 0 fail (57 tests, 22 files); B: 42 pass / 0 fail (42 tests, 13 files); C: 38 pass / 0 fail (38 tests, 16 files); routes 212/212 registered** | Port tally superseded — see Round-42 summary above (`flag-channel` and `process` now have active ports; full recount not redone this round) | **A fully-pass 22/22; B fully-pass 13/13; C fully-pass 16/16 (upstream-c FILES)** |
 
 ## Totals reconciliation (evidence vs brief)
 
