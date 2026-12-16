@@ -37,6 +37,11 @@ pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    /// Optional wire encoding of the tool's single required string field
+    /// (`{type: "lark", grammar}` / `text` / `regex`), matching upstream
+    /// `Tool.Freeform`. Execution and internal call inputs stay JSON objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeform: Option<Value>,
 }
 
 #[derive(Debug, Clone)]

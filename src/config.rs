@@ -1865,7 +1865,13 @@ fn normalize_native_model(raw: &Value) -> Option<Value> {
         let mut picked = JsonMap::new();
         for (key, value) in caps {
             let ok = match key.as_str() {
-                "tools" | "freeform" => value.is_boolean(),
+                "tools" => value.is_boolean(),
+                "freeform" => {
+                    value.is_boolean()
+                        || value
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(|item| matches!(item.as_str(), Some("text" | "regex" | "lark"))))
+                }
                 "input" | "output" => value.is_array(),
                 "temperature" => value.as_f64().is_some_and(|n| n.is_finite()),
                 "reasoning" => value.is_object(),
@@ -4201,6 +4207,22 @@ mod tests {
         let build = info["agents"]["build"].as_object().unwrap();
         assert!(!build.contains_key("color"));
         assert!(!build.contains_key("name"));
+    }
+
+    #[test]
+    fn normalize_native_model_preserves_freeform_capabilities() {
+        let info = normalized(json!({
+            "providers": {
+                "mock": {
+                    "package": "aisdk:@ai-sdk/openai-compatible",
+                    "models": {"chat": {"capabilities": {"tools": true, "freeform": ["lark", "text"], "bogus": 1}}}
+                }
+            }
+        }));
+        assert_eq!(
+            info["providers"]["mock"]["models"]["chat"]["capabilities"],
+            json!({"tools": true, "freeform": ["lark", "text"]})
+        );
     }
 
     #[test]

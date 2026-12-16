@@ -1,4 +1,5 @@
 pub mod config_provider;
+pub(crate) mod freeform;
 pub mod go;
 pub mod openrouter;
 
@@ -946,7 +947,18 @@ pub(crate) fn message_content_text(content: Option<&Value>) -> String {
 /// wire body of a chat-completions request.
 #[must_use]
 pub(crate) fn openai_compatible_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    messages
+    openai_compatible_messages_with_custom(messages, &freeform::CustomTools::new())
+}
+
+/// Chat-completions message lowering with the request's custom (freeform)
+/// tool map: assistant tool calls to currently custom tools replay as
+/// `{id, type: "custom", custom: {name, input}}` like upstream
+/// `lowerToolCall`; everything else keeps the JSON function shape.
+pub(crate) fn openai_compatible_messages_with_custom(
+    messages: &[ChatMessage],
+    customs: &freeform::CustomTools,
+) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = messages
         .iter()
         .map(|message| {
             if content_is_tool_error(message.content.as_ref()) {
@@ -957,87 +969,172 @@ pub(crate) fn openai_compatible_messages(messages: &[ChatMessage]) -> Vec<ChatMe
                 message.clone()
             }
         })
-        .collect()
+        .collect();
+    freeform::rewrite_chat_tool_calls(&mut out, customs);
+    out
 }
 
-/// Parse an OpenAI-style SSE byte stream into normalized StreamEvents.
-/// Handles `data: {...}` lines, `[DONE]`, text/reasoning/tool_call deltas, usage.
-pub(crate) fn parse_sse_text(text: &str) -> Vec<anyhow::Result<crate::types::StreamEvent>> {
-    let mut events: Vec<anyhow::Result<crate::types::StreamEvent>> = Vec::new();
-    for line in text.lines() {
-        let Some(data) = line.strip_prefix("data:") else { continue };
-        let data = data.trim();
-        if data == "[DONE]" {
-            events.push(Ok(crate::types::StreamEvent::Done { finish_reason: None }));
-            continue;
+/// Stateful OpenAI chat-completions SSE parser. It carries custom
+/// (freeform) tool-call state across chunks: custom calls stream raw text on
+/// the wire and are re-encoded as JSON argument fragments for the tool's
+/// string field (`{"patchText":"<raw>"}`), closing the JSON object when the
+/// call finishes.
+pub(crate) struct OpenAiChatSseParser {
+    custom_fields: HashMap<String, String>,
+    custom_open: BTreeMap<usize, String>,
+}
+
+impl OpenAiChatSseParser {
+    pub(crate) fn new(custom_fields: HashMap<String, String>) -> Self {
+        Self {
+            custom_fields,
+            custom_open: BTreeMap::new(),
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-            continue;
-        };
-        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-            let msg = err.to_string();
-            events.push(Err(anyhow::anyhow!("provider stream error: {}", &msg[..msg.len().min(512)])));
-            continue;
+    }
+
+    fn close_custom(&mut self, events: &mut Vec<anyhow::Result<StreamEvent>>) {
+        for (index, _) in std::mem::take(&mut self.custom_open) {
+            events.push(Ok(StreamEvent::ToolCallDelta {
+                index,
+                id: None,
+                name: None,
+                args_delta: freeform::stream_close().to_owned(),
+            }));
         }
-        if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
-            events.push(Ok(crate::types::StreamEvent::Usage(usage.clone())));
-        }
-        let Some(choices) = v.get("choices").and_then(|c| c.as_array()) else {
-            continue;
-        };
-        for ch in choices {
-            if let Some(fr) = ch.get("finish_reason").and_then(|f| f.as_str()) {
-                events.push(Ok(crate::types::StreamEvent::Done {
-                    finish_reason: Some(fr.into()),
-                }));
+    }
+
+    pub(crate) fn push_text(&mut self, text: &str) -> Vec<anyhow::Result<StreamEvent>> {
+        let mut events: Vec<anyhow::Result<StreamEvent>> = Vec::new();
+        for line in text.lines() {
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data == "[DONE]" {
+                self.close_custom(&mut events);
+                events.push(Ok(StreamEvent::Done { finish_reason: None }));
+                continue;
             }
-            let delta = ch.get("delta").cloned().unwrap_or(serde_json::Value::Null);
-            if let Some(t) = delta.get("content").and_then(|c| c.as_str()) {
-                if !t.is_empty() {
-                    events.push(Ok(crate::types::StreamEvent::TextDelta(t.into())));
-                }
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                let msg = err.to_string();
+                events.push(Err(anyhow::anyhow!("provider stream error: {}", &msg[..msg.len().min(512)])));
+                continue;
             }
-            for key in ["reasoning_content", "reasoning"] {
-                if let Some(t) = delta.get(key).and_then(|c| c.as_str()) {
+            if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
+                events.push(Ok(StreamEvent::Usage(usage.clone())));
+            }
+            let Some(choices) = v.get("choices").and_then(|c| c.as_array()) else {
+                continue;
+            };
+            for ch in choices {
+                let delta = ch.get("delta").cloned().unwrap_or(Value::Null);
+                if let Some(t) = delta.get("content").and_then(|c| c.as_str()) {
                     if !t.is_empty() {
-                        events.push(Ok(crate::types::StreamEvent::ReasoningDelta(t.into())));
+                        events.push(Ok(StreamEvent::TextDelta(t.into())));
                     }
                 }
-            }
-            if let Some(tcs) = delta.get("tool_calls").and_then(|c| c.as_array()) {
-                for (i, tc) in tcs.iter().enumerate() {
-                    let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(i as u64) as usize;
-                    let fnpart = tc.get("function");
-                    events.push(Ok(crate::types::StreamEvent::ToolCallDelta {
-                        index: idx,
-                        id: tc.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()),
-                        name: fnpart.and_then(|f| f.get("name")).and_then(|x| x.as_str()).map(|s| s.to_string()),
-                        args_delta: fnpart
-                            .and_then(|f| f.get("arguments"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_string(),
+                for key in ["reasoning_content", "reasoning"] {
+                    if let Some(t) = delta.get(key).and_then(|c| c.as_str()) {
+                        if !t.is_empty() {
+                            events.push(Ok(StreamEvent::ReasoningDelta(t.into())));
+                        }
+                    }
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|c| c.as_array()) {
+                    for (i, tc) in tcs.iter().enumerate() {
+                        let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(i as u64) as usize;
+                        let id = tc.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
+                        if let Some(custom) = tc.get("custom").filter(|custom| custom.is_object()) {
+                            let name = custom.get("name").and_then(Value::as_str).map(ToOwned::to_owned);
+                            let raw = custom.get("input").and_then(Value::as_str).unwrap_or("");
+                            let (args_delta, open_field) = if let Some(field) = self.custom_open.get(&idx) {
+                                (freeform::stream_escape(raw), field.clone())
+                            } else {
+                                let field = name
+                                    .as_deref()
+                                    .and_then(|name| self.custom_fields.get(name).cloned())
+                                    .unwrap_or_else(|| "input".to_owned());
+                                let mut opening = freeform::stream_open(&field);
+                                opening.push_str(&freeform::stream_escape(raw));
+                                self.custom_open.insert(idx, field.clone());
+                                (opening, field)
+                            };
+                            let _ = open_field;
+                            events.push(Ok(StreamEvent::ToolCallDelta {
+                                index: idx,
+                                id,
+                                name,
+                                args_delta,
+                            }));
+                            continue;
+                        }
+                        let fnpart = tc.get("function");
+                        events.push(Ok(StreamEvent::ToolCallDelta {
+                            index: idx,
+                            id,
+                            name: fnpart.and_then(|f| f.get("name")).and_then(|x| x.as_str()).map(ToOwned::to_owned),
+                            args_delta: fnpart
+                                .and_then(|f| f.get("arguments"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                        }));
+                    }
+                }
+                if let Some(fr) = ch.get("finish_reason").and_then(|f| f.as_str()) {
+                    self.close_custom(&mut events);
+                    events.push(Ok(StreamEvent::Done {
+                        finish_reason: Some(fr.into()),
                     }));
                 }
             }
         }
+        events
     }
+
+    pub(crate) fn finish(&mut self) -> Vec<anyhow::Result<StreamEvent>> {
+        let mut events = Vec::new();
+        self.close_custom(&mut events);
+        events
+    }
+}
+
+/// Parse an OpenAI-style SSE byte stream into normalized StreamEvents.
+/// Handles `data: {...}` lines, `[DONE]`, text/reasoning/tool_call deltas,
+/// usage, and custom (freeform) tool-call fragments with default field name.
+pub(crate) fn parse_sse_text(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    parse_sse_text_with_custom(text, HashMap::new())
+}
+
+pub(crate) fn parse_sse_text_with_custom(
+    text: &str,
+    custom_fields: HashMap<String, String>,
+) -> Vec<anyhow::Result<StreamEvent>> {
+    let mut parser = OpenAiChatSseParser::new(custom_fields);
+    let mut events = parser.push_text(text);
+    events.extend(parser.finish());
     events
 }
 
-pub fn sse_openai_stream<S>(stream: S) -> crate::types::BoxStream
+fn sse_openai_stream_inner<S>(stream: S, custom_fields: HashMap<String, String>) -> crate::types::BoxStream
 where
     S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
 {
     use futures_util::StreamExt;
     // Buffered unfold: holds partial line across chunk boundaries.
-    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new());
+    let init = (
+        stream.boxed(),
+        String::new(),
+        std::collections::VecDeque::new(),
+        OpenAiChatSseParser::new(custom_fields),
+    );
     Box::pin(futures_util::stream::unfold(
         init,
-        |(mut stream, mut buf, mut pending)| async move {
+        |(mut stream, mut buf, mut pending, mut parser)| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
-                    return Some((ev, (stream, buf, pending)));
+                    return Some((ev, (stream, buf, pending, parser)));
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
@@ -1048,21 +1145,23 @@ where
                             continue;
                         }
                         let complete: String = buf.drain(..cut).collect();
-                        for ev in parse_sse_text(&complete) {
+                        for ev in parser.push_text(&complete) {
                             pending.push_back(ev);
                         }
                     }
-                    Some(Err(e)) => return Some((Err(e.into()), (stream, buf, pending))),
+                    Some(Err(e)) => return Some((Err(e.into()), (stream, buf, pending, parser))),
                     None => {
-                        if buf.is_empty() {
-                            return None;
+                        if !buf.is_empty() {
+                            let rest = std::mem::take(&mut buf);
+                            for ev in parser.push_text(&rest) {
+                                pending.push_back(ev);
+                            }
                         }
-                        let rest = std::mem::take(&mut buf);
-                        for ev in parse_sse_text(&rest) {
+                        for ev in parser.finish() {
                             pending.push_back(ev);
                         }
                         if let Some(ev) = pending.pop_front() {
-                            return Some((ev, (stream, buf, pending)));
+                            return Some((ev, (stream, buf, pending, parser)));
                         }
                         return None;
                     }
@@ -1070,6 +1169,23 @@ where
             }
         },
     ))
+}
+
+pub fn sse_openai_stream<S>(stream: S) -> crate::types::BoxStream
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+{
+    sse_openai_stream_inner(stream, HashMap::new())
+}
+
+pub(crate) fn sse_openai_stream_with_custom<S>(
+    stream: S,
+    custom_fields: HashMap<String, String>,
+) -> crate::types::BoxStream
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+{
+    sse_openai_stream_inner(stream, custom_fields)
 }
 
 impl Registry {

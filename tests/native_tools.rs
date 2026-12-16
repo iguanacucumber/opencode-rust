@@ -45,6 +45,21 @@ fn unique_suffix() -> String {
     format!("{}-{nanos}-{counter}", std::process::id())
 }
 
+fn merge_json_value(base: &mut Value, extra: &Value) {
+    match (base, extra) {
+        (Value::Object(base_map), Value::Object(extra_map)) => {
+            for (key, value) in extra_map {
+                if let Some(existing) = base_map.get_mut(key) {
+                    merge_json_value(existing, value);
+                } else {
+                    base_map.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        (base, extra) => *base = extra.clone(),
+    }
+}
+
 fn start_server(mock_base_url: &str, extra_config: Value, setup: impl FnOnce(&std::path::Path)) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
@@ -65,11 +80,7 @@ fn start_server(mock_base_url: &str, extra_config: Value, setup: impl FnOnce(&st
             }
         }
     });
-    if let (Some(base), Some(extra)) = (config.as_object_mut(), extra_config.as_object()) {
-        for (key, value) in extra {
-            base.insert(key.clone(), value.clone());
-        }
-    }
+    merge_json_value(&mut config, &extra_config);
     std::fs::write(directory.join("opencode.json"), config.to_string()).expect("write opencode.json");
     let db_path = std::env::temp_dir().join(format!("opencode-rust-native-tools-{suffix}.db"));
     let empty_global = directory.join("no-global-config");
@@ -352,6 +363,26 @@ fn tool_call_response(id: &str, name: &str, arguments: Value) -> Vec<String> {
         sse(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})),
         "data: [DONE]\n\n".to_string(),
     ]
+}
+
+fn custom_tool_call_response(id: &str, name: &str, chunks: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let call = if index == 0 {
+            json!({
+                "index": 0,
+                "id": id,
+                "type": "custom",
+                "custom": {"name": name, "input": chunk}
+            })
+        } else {
+            json!({"index": 0, "custom": {"input": chunk}})
+        };
+        out.push(sse(json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}}]})));
+    }
+    out.push(sse(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})));
+    out.push("data: [DONE]\n\n".to_string());
+    out
 }
 
 fn stop_response(text: &str) -> Vec<String> {
@@ -1007,5 +1038,82 @@ fn patch_tool_applies_multi_file_edit_with_metadata() {
             .as_str()
             .unwrap()
             .contains("Success. Updated the following files")
+    );
+}
+
+#[test]
+fn patch_tool_freeform_lark_custom_stream_executes_and_replays_custom_call() {
+    let chunks = ["*** Begin Patch\n*** Add File: freeform.txt\n+hello\n", "*** End Patch"];
+    let mock = start_mock_provider(vec![
+        custom_tool_call_response("call_freeform_patch", "patch", &chunks),
+        stop_response("Patched"),
+    ]);
+    let server = start_server(
+        &mock.base_url,
+        json!({
+            "providers": {
+                "mock": {
+                    "models": {
+                        "mock-1": {
+                            "capabilities": {"tools": true, "freeform": ["lark"]}
+                        }
+                    }
+                }
+            }
+        }),
+        |_| {},
+    );
+    let session_id = create_session(&server);
+    let (status, _) = post_prompt(&server, &session_id, "apply custom patch");
+    assert_eq!(status, 200);
+    wait_until("freeform patch completed", || {
+        let msgs = messages(&server, &session_id);
+        assistant_messages(&msgs).iter().any(|m| m["finish"] == "stop")
+    });
+    assert_eq!(std::fs::read_to_string(server.directory.join("freeform.txt")).unwrap(), "hello\n");
+
+    let first = mock.request_body(0);
+    let patch_tool = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["custom"]["name"] == "patch")
+        .expect("patch offered as custom tool");
+    assert_eq!(patch_tool["type"], json!("custom"));
+    assert_eq!(patch_tool["custom"]["format"]["type"], json!("grammar"));
+    assert_eq!(patch_tool["custom"]["format"]["grammar"]["syntax"], json!("lark"));
+    assert!(
+        patch_tool["custom"]["format"]["grammar"]["definition"]
+            .as_str()
+            .unwrap()
+            .contains("*** Begin Patch")
+    );
+
+    let second = mock.request_body(1);
+    let assistant = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+        .expect("assistant tool call replayed");
+    assert_eq!(
+        assistant["tool_calls"][0],
+        json!({
+            "id": "call_freeform_patch",
+            "type": "custom",
+            "custom": {"name": "patch", "input": chunks.concat()}
+        })
+    );
+    let tool_message = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("patch tool result replayed");
+    assert!(
+        tool_message["content"]
+            .as_str()
+            .unwrap()
+            .contains("Success. Updated the following files:\nA freeform.txt")
     );
 }

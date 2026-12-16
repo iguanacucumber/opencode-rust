@@ -2429,10 +2429,11 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
             body.insert(key.clone(), value.clone());
         }
     }
+    let customs = crate::providers::freeform::custom_tools(model, tools);
     body.insert("model".into(), Value::String(model.model_id.clone()));
     body.insert(
         "messages".into(),
-        serde_json::to_value(crate::providers::openai_compatible_messages(messages))
+        serde_json::to_value(crate::providers::openai_compatible_messages_with_custom(messages, &customs))
             .context("serialize chat messages for config provider request")?,
     );
     body.insert("stream".into(), Value::Bool(true));
@@ -2442,16 +2443,7 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     } else {
         let tools: Vec<Value> = tools
             .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                    },
-                })
-            })
+            .map(|tool| crate::providers::freeform::chat_tool(tool, customs.get(&tool.name)))
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
@@ -3499,6 +3491,13 @@ fn anthropic_finish_reason(stop_reason: &str) -> String {
 /// compatible servers that ignore `stream: true` (the upstream mock
 /// provider used by the tracing test does exactly that).
 fn non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    non_stream_events_with_custom(text, &std::collections::HashMap::new())
+}
+
+fn non_stream_events_with_custom(
+    text: &str,
+    custom_fields: &std::collections::HashMap<String, String>,
+) -> Vec<anyhow::Result<StreamEvent>> {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -3530,13 +3529,29 @@ fn non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
         }
         if let Some(tool_calls) = message.and_then(|message| message.get("tool_calls")).and_then(Value::as_array) {
             for (index, call) in tool_calls.iter().enumerate() {
+                let call_index = call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .unwrap_or(index);
                 let function = call.get("function");
+                if let Some(custom) = call.get("custom").filter(|custom| custom.is_object()) {
+                    let name = custom.get("name").and_then(Value::as_str).map(ToOwned::to_owned);
+                    let raw = custom.get("input").and_then(Value::as_str).unwrap_or("");
+                    let field = name
+                        .as_deref()
+                        .and_then(|name| custom_fields.get(name).map(String::as_str))
+                        .unwrap_or("input");
+                    events.push(Ok(StreamEvent::ToolCallDelta {
+                        index: call_index,
+                        id: call.get("id").and_then(Value::as_str).map(ToOwned::to_owned),
+                        name,
+                        args_delta: super::freeform::full_arguments(field, raw),
+                    }));
+                    continue;
+                }
                 events.push(Ok(StreamEvent::ToolCallDelta {
-                    index: call
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .and_then(|index| usize::try_from(index).ok())
-                        .unwrap_or(index),
+                    index: call_index,
                     id: call.get("id").and_then(Value::as_str).map(ToOwned::to_owned),
                     name: function
                         .and_then(|function| function.get("name"))
@@ -4460,7 +4475,11 @@ fn assemble_tool_calls(stream: BoxStream) -> BoxStream {
 /// under a JSON content type). Chat-completions and Anthropic events are then
 /// run through [`assemble_tool_calls`], which streams tool-call fragments
 /// through incrementally and validates the assembled arguments at EOF.
-async fn response_stream(response: reqwest::Response, transport: Transport) -> BoxStream {
+async fn response_stream(
+    response: reqwest::Response,
+    transport: Transport,
+    custom_fields: std::collections::HashMap<String, String>,
+) -> BoxStream {
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -4482,9 +4501,9 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
     let is_sse = content_type.contains("text/event-stream");
     if is_sse {
         return match transport {
-            Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => {
-                assemble_tool_calls(crate::providers::sse_openai_stream(response.bytes_stream()))
-            }
+            Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => assemble_tool_calls(
+                crate::providers::sse_openai_stream_with_custom(response.bytes_stream(), custom_fields),
+            ),
             Transport::AnthropicMessages => assemble_tool_calls(sse_anthropic_stream(response.bytes_stream())),
             Transport::GoogleGenerateContent | Transport::GoogleVertex => sse_google_stream(response.bytes_stream()),
             Transport::Bedrock => unreachable!("bedrock handled above"),
@@ -4495,7 +4514,7 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
             let events: Vec<anyhow::Result<StreamEvent>> = if text.trim_start().starts_with("data:") {
                 match transport {
                     Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => {
-                        crate::providers::parse_sse_text(&text)
+                        crate::providers::parse_sse_text_with_custom(&text, custom_fields)
                     }
                     Transport::AnthropicMessages => super::go::parse_anthropic_sse_line(&text),
                     Transport::GoogleGenerateContent | Transport::GoogleVertex => parse_google_sse_text(&text),
@@ -4503,7 +4522,9 @@ async fn response_stream(response: reqwest::Response, transport: Transport) -> B
                 }
             } else {
                 match transport {
-                    Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => non_stream_events(&text),
+                    Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => {
+                        non_stream_events_with_custom(&text, &custom_fields)
+                    }
                     Transport::AnthropicMessages => anthropic_non_stream_events(&text),
                     Transport::GoogleGenerateContent | Transport::GoogleVertex => google_non_stream_events(&text),
                     Transport::Bedrock => unreachable!("bedrock handled above"),
@@ -4570,6 +4591,7 @@ impl Provider for ConfigProvider {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
             let mut request_body_bytes: Option<Vec<u8>> = None;
+            let custom_fields = crate::providers::freeform::custom_fields(model, tools);
             let (body, url) = match self.transport {
                 Transport::ChatCompletions => (
                     build_body(model, messages, tools)
@@ -4753,7 +4775,7 @@ impl Provider for ConfigProvider {
                 }
                 anyhow::bail!("config provider {} request failed with status {status}: {text}", self.id);
             }
-            Ok(response_stream(response, self.transport).await)
+            Ok(response_stream(response, self.transport, custom_fields).await)
         })
     }
 }
@@ -5232,6 +5254,7 @@ mod tests {
             name: "get_weather".into(),
             description: "Get the weather".into(),
             parameters: json!({"type": "object"}),
+            freeform: None,
         };
         let body = build_body(&model, &messages, &[tool]).expect("body");
         assert_eq!(
@@ -5245,6 +5268,54 @@ mod tests {
                 }
             }])
         );
+    }
+
+    #[test]
+    fn build_body_encodes_freeform_patch_custom_tool_and_replays_custom_calls() {
+        let mut model = test_model(json!({}));
+        model.capabilities = json!({"tools": true, "freeform": ["lark"]}).into();
+        let grammar = "start: begin_patch hunk+ end_patch\n";
+        let tool = ToolDef {
+            name: "patch".into(),
+            description: "Patch files".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"patchText": {"type": "string"}},
+                "required": ["patchText"]
+            }),
+            freeform: Some(json!({"type": "lark", "grammar": grammar})),
+        };
+        let body = build_body(&model, &[], std::slice::from_ref(&tool)).expect("custom tool body");
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "type": "custom",
+                "custom": {
+                    "name": "patch",
+                    "description": "Patch files",
+                    "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": grammar}}
+                }
+            }])
+        );
+        let replay = [ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!(null)),
+            tool_calls: Some(json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "patch", "arguments": "{\"patchText\":\"raw patch\"}"}
+            }])),
+            tool_call_id: None,
+            name: None,
+        }];
+        let body = build_body(&model, &replay, &[tool.clone()]).expect("replay body");
+        assert_eq!(
+            body["messages"][0]["tool_calls"],
+            json!([{"id": "call_1", "type": "custom", "custom": {"name": "patch", "input": "raw patch"}}])
+        );
+        let body = build_body(&test_model(json!({})), &[], &[tool]).expect("json tool body");
+        assert_eq!(body["tools"][0]["type"], json!("function"));
+        assert_eq!(body["tools"][0]["function"]["name"], json!("patch"));
     }
 
     #[test]
@@ -5280,6 +5351,7 @@ mod tests {
             name: "lookup".into(),
             description: "Look things up".into(),
             parameters: json!({"type": "object"}),
+            freeform: None,
         };
         let messages = [
             ChatMessage::text("system", "be terse"),
@@ -5350,6 +5422,7 @@ mod tests {
             name: "get_weather".into(),
             description: "Get the weather".into(),
             parameters: json!({"type": "object"}),
+            freeform: None,
         };
         let body = build_anthropic_body(&model, &messages, &[tool]).expect("anthropic body");
 
@@ -6707,6 +6780,7 @@ mod tests {
             name: "lookup".into(),
             description: "Look things up".into(),
             parameters: json!({"type": "object"}),
+            freeform: None,
         };
 
         let stream = provider
@@ -7281,6 +7355,7 @@ mod tests {
             name: "lookup".into(),
             description: "Look things up".into(),
             parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            freeform: None,
         };
         let body = build_bedrock_body(&model, &messages, &[tool]).expect("bedrock body");
 
@@ -7368,6 +7443,7 @@ mod tests {
             name: "lookup".into(),
             description: String::new(),
             parameters: json!({"type": "object"}),
+            freeform: None,
         };
         let body = build_bedrock_body(&model, &[ChatMessage::text("user", "hi")], &[tool]).expect("bedrock body");
         assert_eq!(body["inferenceConfig"], json!({"maxTokens": 2048}));
@@ -7914,6 +7990,7 @@ mod tests {
             name: "lookup".into(),
             description: "Lookup".into(),
             parameters: json!({"type": "object"}),
+            freeform: None,
         };
         let stream = provider
             .stream_chat(&model, &messages, &[tool], "session-pub", &[])
@@ -8331,6 +8408,7 @@ mod tests {
             name: "lookup".into(),
             description: "Lookup".into(),
             parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            freeform: None,
         };
         let stream = provider
             .stream_chat(&model, &messages, &[tool], "session-mantle", &[])
