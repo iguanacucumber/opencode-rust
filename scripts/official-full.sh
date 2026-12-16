@@ -24,6 +24,7 @@
 # r48 owns remoteAccessDenied (ServerProcess leg) via Rust denied-message seam probe;
 # r49 serves flag-channel from Rust via exact-shape embedded gate + stored_state seam;
 # r49 serves session-instances from Rust via Instance-selector transport + outcome seams;
+# r50 owns service-status + handler-policy via env-gated Rust seams (SUT-file shims, default-off);
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -35,16 +36,16 @@
 # Runner assignment (actual delegate FILES lists, not class alone):
 #   A files -> upstream-a        (18 A + persistent-pty/process/machine-routes (C files, r26/r41/r46); upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
-#   C-runner seventeen -> upstream-c (artifact, client-mcp, codemode-api, flag-channel, job, machine-workspace-routes, provider,
-#                                 remote-access, rpc-handler-errors, schema-error, session-admit-location, session-instances, session-shell, vcs,
+#   C-runner nineteen -> upstream-c (artifact, client-mcp, codemode-api, flag-channel, handler-policy, job, machine-workspace-routes, provider,
+#                                 remote-access, rpc-handler-errors, schema-error, service-status, session-admit-location, session-instances, session-shell, vcs,
 #                                 video-generate, voice, worktree)
 #   other runnable C in upstream-b.sh FILES -> upstream-b
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; integration-policy now forwards
 #      to Rust via createRoutes r46; cors remains vacuous TS evidence)
-#   remaining C -> NOT-RUN       (17 files, structural reason per row)
+#   remaining C -> NOT-RUN       (15 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 70 for 69 files (52 unique runnable + 17 NOT-RUN; 23+13+17+17).
+# runner mentions total 70 for 69 files (54 unique runnable + 15 NOT-RUN; 23+13+19+15).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -97,7 +98,7 @@ ROWS=(
 	"flag.test.ts|C|upstream-b|ServerFetch.make + Flag.Overrides string channel translated by shim v5 to OPENCODE_FLAGS (r10 Yes)"
 	"fs.test.ts|C|upstream-b|startServer HTTP tests black-box; MCP subprocess spawn-count and bun-process fd-count legs remain (r10 Partial)"
 	"generate.test.ts|C|upstream-b|r48 Rust Generate seam: fake Generate config-model outcome reported to Rust; Rust text handler + base-config model (2/2)"
-	"handler-policy.test.ts|C|NOT-RUN|Direct failedMessageDecode/missingSession unit from handlers/session-error (r10 No)"
+	"handler-policy.test.ts|C|upstream-c|r50 Rust-served: env-gated session-error shim reports to handler_policy seam; Rust owns error bodies/refs (2/2)"
 	"heap-dump.test.ts|A|upstream-a|POST /api/debug/heap-dump via ServerFetch.make; Global replace is tmp-root plumbing only"
 	"integration-policy.test.ts|C|upstream-b|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); Rust filters integrations/providers under policies"
 	"job.test.ts|C|upstream-c|r48 Rust job_override seam: per-request backgroundJobs snapshot reported by shim; Rust filter/session/error shapes (1/1)"
@@ -125,7 +126,7 @@ ROWS=(
 	"request-tracing.test.ts|C|NOT-RUN|Custom Tracer.make span parentage assertions; direct withoutParentSpan (r10 No)"
 	"rpc-handler-errors.test.ts|C|upstream-c|r48 Rust rpc_override seam: zero-override embedded forwards to Rust; shim captures ctx.rpc.register and reports per-request outcomes; Rust 500 rpc.internal mapping (2/2)"
 	"schema-error.test.ts|C|upstream-c|r48 Rust encoding-failure seam: Rust 500 UnknownError + ref, Rust 400 Payload decode (1/1)"
-	"service-status.test.ts|C|NOT-RUN|Direct Status.make state-machine unit; no HTTP (r10 No)"
+	"service-status.test.ts|C|upstream-c|r50 Rust-served: env-gated Status.make wrapper reports to service_status seam; Rust SharedServiceStatus transitions (3/3)"
 	"session-admit-location.test.ts|C|upstream-c|r48 createEmbeddedRoutes Rust forwarder: Rust synthetic/compact/inbox routes + Session create/inbox HTTP proxies; Location keys read Rust /api/debug/location (1/1)"
 	"session-create.test.ts|A|upstream-a|HTTP create/read via ServerFetch handler; schema decode assertion-side"
 	"session-delete-interactions.test.ts|A|upstream-a|HTTP via fixture/interactions polling helper; no service injection"
@@ -162,7 +163,7 @@ usage() {
 	printf '  --check        verify embedded list matches upstream test dir if present\n'
 	printf '  -h, --help     this help (exit 0; delegate --help via --run-a/--run-b/--run-c exits 2 per delegate convention)\n'
 	printf 'env: UPSTREAM_DIR (default /tmp/opencode/upstream) for --check; delegate env inherited unchanged\n'
-	printf 'mapping: A -> upstream-a, B -> upstream-b, C-runner seventeen (artifact, client-mcp, codemode-api, flag-channel, job, machine-workspace-routes,\n'
+	printf 'mapping: A -> upstream-a, B -> upstream-b, C-runner nineteen (artifact, client-mcp, codemode-api, flag-channel, handler-policy, job, machine-workspace-routes,\n'
 	printf '         provider, remote-access, rpc-handler-errors, schema-error, session-admit-location, session-shell, vcs, video-generate, voice, worktree) -> upstream-c,\n'
 	printf '         other runnable C in upstream-b.sh FILES -> upstream-b, remaining C -> NOT-RUN structural\n'
 	printf 'exit: 0 ok, 1 --check mismatch, 2 usage/setup; --run-* exit codes are the delegate'\''s (via exec)\n'
@@ -261,7 +262,7 @@ print_table() {
 	printf 'Runner mentions: upstream-a %s files, upstream-b %s files, upstream-c %s files, NOT-RUN %s files.\n' \
 		"$n_arun" "$n_brun" "$n_crun" "$n_notrun"
 	printf 'Note: model.test.ts is in both upstream-a.sh and upstream-b.sh FILES (counted in both mentions);\n'
-	printf '      C-runner seventeen artifact/client-mcp/codemode-api/flag-channel/job/machine-workspace-routes/provider/remote-access/rpc-handler-errors/schema-error/session-admit-location/session-instances/session-shell/vcs/\n'
+	printf '      C-runner nineteen artifact/client-mcp/codemode-api/flag-channel/handler-policy/job/machine-workspace-routes/provider/remote-access/rpc-handler-errors/schema-error/service-status/session-admit-location/session-instances/session-shell/vcs/\n'
 	printf '      video-generate/voice/worktree -> upstream-c; remaining C -> NOT-RUN.\n'
 	printf '\n'
 	printf '## Per-file classification (%s)\n' "$total"
