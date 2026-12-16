@@ -251,7 +251,13 @@ fn find_shim_global_dir() -> Option<PathBuf> {
 
 fn find_shim_global_dir_uncached(roots: &[PathBuf], real: &Path) -> Option<PathBuf> {
     let now = SystemTime::now();
-    let mut best: Option<(SystemTime, PathBuf)> = None;
+    // Config-bearing and empty global dirs are tracked separately:
+    // a configured global always wins over a merely fresh empty one
+    // (the empty case is only a fallback). Sharing one `best` made
+    // the pick depend on walk order when mtimes tied within the
+    // filesystem's timestamp granularity.
+    let mut best_config: Option<(SystemTime, PathBuf)> = None;
+    let mut best_empty: Option<(SystemTime, PathBuf)> = None;
     let mut budget = 20000usize;
     for root in roots {
         let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
@@ -272,21 +278,20 @@ fn find_shim_global_dir_uncached(roots: &[PathBuf], real: &Path) -> Option<PathB
                     if let Ok(meta) = std::fs::metadata(&candidate) {
                         if let Ok(modified) = meta.modified() {
                             if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600 {
-                                if best.as_ref().is_none_or(|(t, _)| modified > *t) {
-                                    best = Some((modified, dir.clone()));
+                                if best_config.as_ref().is_none_or(|(t, _)| modified > *t) {
+                                    best_config = Some((modified, dir.clone()));
                                 }
                             }
                         }
                     }
                 }
-                if best.is_none() {
-                    // Freshly-created empty global dir: still the shim global.
-                    if let Ok(meta) = std::fs::metadata(&dir) {
-                        if let Ok(modified) = meta.modified() {
-                            if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600 {
-                                if dir.join("opencode.jsonc").as_path() != real && best.as_ref().is_none_or(|(t, _)| modified > *t) {
-                                    best = Some((modified, dir.clone()));
-                                }
+                // Freshly-created empty global dir: still the shim
+                // global (fallback when no configured global exists).
+                if let Ok(meta) = std::fs::metadata(&dir) {
+                    if let Ok(modified) = meta.modified() {
+                        if now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(u64::MAX) < 600 {
+                            if dir.join("opencode.jsonc").as_path() != real && best_empty.as_ref().is_none_or(|(t, _)| modified > *t) {
+                                best_empty = Some((modified, dir.clone()));
                             }
                         }
                     }
@@ -312,7 +317,7 @@ fn find_shim_global_dir_uncached(roots: &[PathBuf], real: &Path) -> Option<PathB
             }
         }
     }
-    best.map(|(_, dir)| absolutize_path(&dir))
+    best_config.or(best_empty).map(|(_, dir)| absolutize_path(&dir))
 }
 
 #[cfg(test)]
