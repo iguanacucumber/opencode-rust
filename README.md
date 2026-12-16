@@ -25,15 +25,15 @@ Config env (defaults): `OPENCODE_RUST_PORT=4096` (env wins over `--port`), `OPEN
 <!-- BENCH:START -->
 ### CI release benchmark (auto-updated)
 
-_Auto-updated by CI (`bench` job, `scripts/bench-release.sh`) on 2026-12-16 — commit `63e461c`, binary sha256 `4864681534c6…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
+_Auto-updated by CI (`bench` job, `scripts/bench-release.sh`) on 2026-12-16 — commit `d1b71c2`, binary sha256 `e714c5f36928…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
 
 | Metric | CI release bench |
 |---|---:|
-| Cold startup → first `/api/info` (50 ms poll) | 27.8 ms |
-| Idle RSS (ready + 0.2 s, pre-refresh) | 32.0 MiB (32804 KiB) |
-| `/api/model` latency (n=100, sequential curl) | 0.631 ms avg (p95 0.688) |
-| `/api/info` latency (n=100, sequential curl) | 0.391 ms avg (p95 0.466) |
-| Binary size | 27.4 MiB (28,749,584 B) |
+| Cold startup → first `/api/info` (50 ms poll) | 79.8 ms |
+| Idle RSS (ready + 0.2 s, pre-refresh) | 30.1 MiB (30784 KiB) |
+| `/api/model` latency (n=100, sequential curl) | 0.500 ms avg (p95 0.549) |
+| `/api/info` latency (n=100, sequential curl) | 0.302 ms avg (p95 0.325) |
+| Binary size | 27.4 MiB (28,767,760 B) |
 <!-- BENCH:END -->
 
 <!-- OFFICIAL-TESTS:START -->
