@@ -109,6 +109,7 @@ FILES=(
 	flag-channel
 	handler-policy
 	job
+	machine-iroh
 	machine-workspace-routes
 	persistent-pty-handoff
 	provider
@@ -601,6 +602,9 @@ for f in "${FILES[@]}"; do
 	elif [ "$f" = "fetch-option" ]; then
 		run_rc=0
 		nice -n 10 env RUST_SHIM_FETCH_OPTION=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
+	elif [ "$f" = "machine-iroh" ]; then
+		run_rc=0
+		nice -n 10 env RUST_SHIM_IROH=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
 	else
 		run_rc=0
 		nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?

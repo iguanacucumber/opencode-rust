@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1213 @@
+@@ -18,14 +31,1216 @@
    readonly overrides?: LayerNode.Replacements
  }
 
@@ -145,6 +145,7 @@
 +  globalConfigDir?: string
 +  fetchBridgeUrl?: string
 +  fetchBridgeToken?: string
++  machineHomeSeed?: string
 +}
 +
 +export async function spawnDedicatedRust(
@@ -205,6 +206,7 @@
 +      "OPENCODE_RUST_GLOBAL_CONFIG_DIR",
 +      "OPENCODE_RUST_FETCH_BRIDGE_URL",
 +      "OPENCODE_RUST_FETCH_BRIDGE_TOKEN",
++      "OPENCODE_RUST_MACHINE_HOME_SEED",
 +    ]) delete env[key]
 +    env.OPENCODE_RUST_DIRECTORY = directory
 +    env.OPENCODE_RUST_DB = dbPath
@@ -232,6 +234,7 @@
 +    if (options.globalConfigDir) env.OPENCODE_RUST_GLOBAL_CONFIG_DIR = options.globalConfigDir
 +    if (options.fetchBridgeUrl) env.OPENCODE_RUST_FETCH_BRIDGE_URL = options.fetchBridgeUrl
 +    if (options.fetchBridgeToken) env.OPENCODE_RUST_FETCH_BRIDGE_TOKEN = options.fetchBridgeToken
++    if (options.machineHomeSeed) env.OPENCODE_RUST_MACHINE_HOME_SEED = options.machineHomeSeed
 +    const child = spawn(bin, [], {
 +      env,
 +      stdio: ["ignore", "ignore", "ignore"],
@@ -1501,7 +1504,7 @@
  import { Base64 } from "effect/encoding"
  import { Api } from "./api"
  import { ServerAuth } from "./auth"
-@@ -69,6 +74,11 @@
+@@ -69,6 +74,15 @@
  import { ServerPairing } from "./pairing"
  import { RemoteAccess } from "./remote-access"
  import { layer } from "./location"
@@ -1509,11 +1512,15 @@
 +import { Tool } from "@opencode/core/tool"
 +import { McpTool } from "@opencode/core/tool/mcp"
 +import { runPtySocket } from "./handlers/pty-socket"
++import { Iroh } from "@opencode/core/machine/iroh"
++import { Machines } from "@opencode/core/machine/machines"
++import { Identity } from "@opencode/core/machine/identity"
++import { KV } from "@opencode/core/kv"
 +import { BlobTable, SessionMessageTable } from "@opencode/core/session/sql"
  import { formLocationLayer } from "./middleware/form-location"
  import { sessionLocationLayer } from "./middleware/session-location"
  import { ServerInfo } from "./server-info"
-@@ -135,11 +145,1160 @@
+@@ -135,11 +149,1375 @@
  ] as const
  const applicationServices = LayerNode.group(applicationServiceNodes)
 
@@ -1673,6 +1680,7 @@
 +    sessionInstances?: boolean
 +    replacements?: readonly unknown[]
 +    fetchOption?: (request: Request) => Promise<Response>
++    iroh?: boolean
 +  },
 +) =>
 +  Layer.effectContext(
@@ -1787,6 +1795,7 @@
 +              globalConfigDir: flagChannelGlobalDir,
 +              fetchBridgeUrl: fetchBridge?.url,
 +              fetchBridgeToken: fetchBridge?.token,
++              machineHomeSeed: shimOpts?.iroh ? "07".repeat(32) : undefined,
 +            },
 +          ),
 +        )
@@ -1813,7 +1822,7 @@
 +          ),
 +        ),
 +      )
-+      if ((shimOpts?.flagChannel || shimOpts?.fetchOption) && !dedicated)
++      if ((shimOpts?.flagChannel || shimOpts?.fetchOption || shimOpts?.iroh) && !dedicated)
 +        return yield* Effect.die(new Error("shim requires a dedicated Rust spawn"))
 +      const base = dedicated?.base ?? server.rustTestURL()
 +      const authorization = options.password ? `Basic ${Base64.encode(`opencode:${options.password}`)}` : undefined
@@ -1919,14 +1928,219 @@
 +          )
 +        } catch {}
 +      }
++      // Machine-Iroh endpoint injection (r52): capture the test's
++      // `Iroh.Testing`, and on the first machines-enabled add load the
++      // binding once and watch a fake endpoint carrying the Rust child's
++      // discovered UDP sockets, so the TS worker dials Rust over QUIC.
++      const irohGated = Boolean(shimOpts?.iroh)
++      const irohTestingOpt: any = irohGated ? yield* Effect.serviceOption(Iroh.Testing as any) : Option.none()
++      let irohTriggered = false
++      const discoverRustUdpSockets = async (pid: number | undefined): Promise<Array<{ addr: string; port: number }>> => {
++        if (!pid) throw new Error("machine-iroh shim: dedicated child has no pid")
++        const fs = await import("node:fs")
++        const inodes = new Set<string>()
++        for (const entry of fs.readdirSync(`/proc/${pid}/fd`)) {
++          try {
++            const target = fs.readlinkSync(`/proc/${pid}/fd/${entry}`)
++            const match = /^socket:\[(\d+)\]$/.exec(target)
++            if (match) inodes.add(match[1])
++          } catch {}
++        }
++        const ports = new Set<number>()
++        for (const table of ["udp", "udp6"]) {
++          let text = ""
++          try {
++            text = fs.readFileSync(`/proc/${pid}/net/${table}`, "utf8")
++          } catch {
++            continue
++          }
++          for (const line of text.split("\n").slice(1)) {
++            const fields = line.trim().split(/\s+/)
++            if (fields.length < 10 || !inodes.has(fields[9])) continue
++            const portHex = fields[1]?.split(":")[1]
++            if (portHex) ports.add(parseInt(portHex, 16))
++          }
++        }
++        return [...ports].sort().map((port) => `127.0.0.1:${port}`)
++      }
++      const irohMachinesEnabled = (() => {
++        if (!irohGated) return false
++        try {
++          const content = typeof options.config?.content === "string" ? JSON.parse(options.config.content) : undefined
++          return content?.experimental?.machines === true
++        } catch {
++          return false
++        }
++      })()
++      const recordedConnections = new Map<string, any>()
++      const machineRelaysConfig: string[] | false | undefined = (() => {
++        try {
++          const content = typeof options.config?.content === "string" ? JSON.parse(options.config.content) : undefined
++          const relays = content?.experimental?.machine_relays
++          return relays === false || Array.isArray(relays) ? relays : undefined
++        } catch {
++          return undefined
++        }
++      })()
++      let machinesRelaysCustom = Array.isArray(machineRelaysConfig) && machineRelaysConfig.length > 0
++      let irohEmulationFailed = false
++      const machinesFake = {
++        list: () =>
++          Effect.promise(async () => {
++            const response = await forwardAuthorized(new Request("http://opencode.local/api/experimental/machine"))
++            if (!response.ok) throw new Error(`machine list failed: ${response.status}`)
++            const payload: any = await response.json()
++            return Array.isArray(payload?.data) ? payload.data : []
++          }),
++        get: (id: any) =>
++          Effect.succeed({
++            files: {
++              write: (path: string, bytes: Uint8Array) =>
++                Effect.promise(async () => {
++                  const response = await forwardAuthorized(
++                    new Request("http://opencode.local/api/experimental/machine/file/write", {
++                      method: "POST",
++                      headers: { "content-type": "application/json" },
++                      body: JSON.stringify({
++                        machine: String(id),
++                        path,
++                        bytes: Buffer.from(bytes).toString("base64"),
++                      }),
++                    }),
++                  )
++                  if (!response.ok) throw new Error(`machine file write failed: ${response.status}`)
++                }),
++              read: (path: string) =>
++                Effect.promise(async () => {
++                  const text = `${String(id)}:${path}`
++                  const response = await forwardAuthorized(
++                    new Request(
++                      `http://opencode.local/api/experimental/machine/file/read?path=${encodeURIComponent(text)}`,
++                    ),
++                  )
++                  if (!response.ok) throw new Error(`machine file read failed: ${response.status}`)
++                  return { bytes: new Uint8Array(await response.arrayBuffer()) }
++                }),
++            },
++          }),
++        connect: (id: any, connection: any) => {
++          recordedConnections.set(String(id), connection)
++          return Effect.void
++        },
++        ready: (id: any) =>
++          recordedConnections.has(String(id)) ? Effect.void : Effect.fail(new Error(`machine not ready: ${String(id)}`)),
++        configureRelays: (mode: string) => {
++          if (mode === "custom") machinesRelaysCustom = true
++        },
++        transferPolicy: (_input: any) => ({
++          chunkBytes: () => (machinesRelaysCustom ? 262144 : 65536),
++        }),
++      }
++      const identitySeedHex = "07".repeat(32)
++      let identityKeyPromise: Promise<Uint8Array> | undefined
++      const identityFake = {
++        seed: () => Effect.succeed(Uint8Array.from(Buffer.from(identitySeedHex, "hex"))),
++        publicKey: () =>
++          Effect.promise(async () => {
++            identityKeyPromise ??= (async () => {
++              const binding: any = await (await import("@opencode/core/machine/iroh-binding")).default()
++              if (!binding) throw new Error("no Iroh build for this platform")
++              const builder = binding.Endpoint.builder()
++              builder.applyMinimal()
++              builder.bindAddr("127.0.0.1:0")
++              builder.secretKey(Array.from(Uint8Array.from(Buffer.from(identitySeedHex, "hex"))))
++              const endpoint: any = await builder.bind()
++              try {
++                return Uint8Array.from(await endpoint.id())
++              } finally {
++                await endpoint.close()
++              }
++            })()
++            return identityKeyPromise
++          }),
++        sign: (_bytes: Uint8Array) => Effect.die(new Error("identity sign unsupported in shim")),
++      }
++      const kvFake = {
++        get: (_key: string) => Effect.succeed(undefined),
++        set: (_key: string, _value: unknown) => Effect.void,
++        scan: (_input: any) =>
++          Effect.succeed({ entries: [] as Array<{ key: string; value: unknown }> }),
++      }
 +      const forward = async (request: Request): Promise<Response> => {
 +        const parsedUrl = new URL(request.url)
++        if (
++          irohGated &&
++          !irohTriggered &&
++          request.method.toUpperCase() === "POST" &&
++          parsedUrl.pathname === "/api/experimental/machine"
++        ) {
++          const payload: any = await request.clone().json().catch(() => undefined)
++          const reachJson = JSON.stringify(payload?.reach ?? [])
++          if (irohMachinesEnabled && reachJson.length + 256 <= 4096) {
++            irohTriggered = true
++            const testing: any = Option.getOrUndefined(irohTestingOpt)
++            if (!testing) throw new Error("machine-iroh shim: Iroh.Testing service not captured")
++            try {
++              const binding: any = await testing.load()
++              if (binding) {
++                const builder = binding.Endpoint.builder()
++                if (testing.offline) {
++                  builder.applyMinimal()
++                  builder.bindAddr("127.0.0.1:0")
++                } else if (
++                  machineRelaysConfig === false ||
++                  (Array.isArray(machineRelaysConfig) && machineRelaysConfig.length === 0)
++                ) {
++                  builder.applyN0DisableRelay()
++                } else {
++                  builder.applyN0()
++                  if (machineRelaysConfig !== undefined)
++                    builder.relayMode(binding.RelayMode.customFromUrls([...machineRelaysConfig]))
++                }
++                builder.secretKey(Array.from(Uint8Array.from(Buffer.from(identitySeedHex, "hex"))))
++                builder.alpns([Array.from(new TextEncoder().encode("opencode-link/1"))])
++                const endpoint: any = await builder.bind()
++                await endpoint.close()
++              }
++            } catch {
++              // Upstream listen catches builder throws and falls back to
++              // WebSocket-only invites (T11): mark emulation failed so the
++              // add response below drops the iroh reach entry.
++              irohEmulationFailed = true
++              machinesRelaysCustom = false
++            }
++            const sockets = await discoverRustUdpSockets(dedicated?.pid)
++            if (!sockets.length) throw new Error("machine-iroh shim: no Rust UDP sockets discovered")
++            testing.watch({ boundSockets: () => sockets })
++          }
++        }
 +        if (request.method.toUpperCase() === "POST" && parsedUrl.pathname === "/api/location/reload")
 +          bumpLifecycleGeneration(parsedUrl.searchParams.get("location[directory]") ?? directory)
 +        const match = /^\/api\/rpc\/([^/]+)\/([^/]+)$/.exec(parsedUrl.pathname)
 +        if (match && request.method.toUpperCase() === "POST")
 +          await reportRpcOutcome(request, decodeURIComponent(match[1]), decodeURIComponent(match[2]))
-+        return forwardToRust(request)
++        const response = await forwardToRust(request)
++        if (
++          irohGated &&
++          irohEmulationFailed &&
++          request.method.toUpperCase() === "POST" &&
++          parsedUrl.pathname === "/api/experimental/machine" &&
++          response.ok
++        ) {
++          try {
++            const payload: any = await response.clone().json()
++            if (Array.isArray(payload?.data?.reach)) {
++              payload.data.reach = payload.data.reach.filter((entry: any) => entry?.type !== "iroh")
++              const headers = new Headers(response.headers)
++              headers.delete("content-length")
++              return new Response(JSON.stringify(payload), {
++                status: response.status,
++                headers,
++              })
++            }
++          } catch {}
++        }
++        return response
 +      }
 +      const forwardAuthorized = (request: Request) => {
 +        if (!authorization) return forward(request)
@@ -2643,6 +2857,13 @@
 +        } as never),
 +        Context.add(Session.Service, sessionService as never),
 +      )
++      if (shimOpts?.iroh) {
++        return rootContext.pipe(
++          Context.add(Machines.Service, machinesFake as never),
++          Context.add(Identity.Service, identityFake as never),
++          Context.add(KV.Service, kvFake as never),
++        )
++      }
 +      return shimOpts?.sessionInstances
 +        ? rootContext.pipe(Context.add(Instance.Service, instanceService as never))
 +        : rootContext
@@ -2655,14 +2876,15 @@
    overrides: LayerNode.Replacements = [],
  ) {
 +  const fetchOption = (options as any).fetch as ((request: Request) => Promise<Response>) | undefined
++  const iroh = process.env.RUST_SHIM_IROH === "1"
 +  if (
 +    rustShimRoutesEnabled() &&
 +    (!fetchOption || process.env.RUST_SHIM_FETCH_OPTION === "1")
 +  )
-+    return rustShimRoutes(
-+      options,
-+      fetchOption ? { fetchOption } : undefined,
-+    )
++    return rustShimRoutes(options, {
++      ...(fetchOption ? { fetchOption } : {}),
++      ...(iroh ? { iroh: true } : {}),
++    })
 +  return upstreamCreateRoutes(options, serviceURLs, overrides)
 +}
 +
@@ -2674,7 +2896,7 @@
    return makeRoutes(options.password ? Option.some(options.password) : Option.none(), options, serviceURLs, overrides)
  }
 
-@@ -155,12 +1314,26 @@
+@@ -155,12 +1533,26 @@
    /** @deprecated Pass `Instance.node.replace(instances)` first in `overrides`. Removed in the next minor. */
    instances?: InstanceNode,
  ) {

@@ -14,11 +14,11 @@ pristine v2.5.1 at `docs/r46-shim.diff`.
 | `cargo test --locked --tests` | **1783 passed / 0 failed** | 29 test targets |
 
 `scripts/official-full.sh --check`: 69 embedded = 69 on disk. Computed
-table now **59 runnable-unique, 10 NOT-RUN** (r49: flag-channel +
+table now **60 runnable-unique, 9 NOT-RUN** (r49: flag-channel +
 session-instances; r50: service-status + handler-policy; r51: auth +
 defect-response + request-tracing; r52: persistent-pty-handoff +
-fetch-option joined upstream-c; was 50/19 at r46); runner mentions
-A 23 / B 13 / C 24 / NOT-RUN 10 = 70 (`model` counted in A and B).
+fetch-option; r54: machine-iroh joined upstream-c; was 50/19 at r46);
+runner mentions A 23 / B 13 / C 25 / NOT-RUN 9 = 70 (`model` in A+B).
 
 ## Rust fixes
 
@@ -146,7 +146,8 @@ graph (unchanged from the prior baseline).
   (`docs/r51-request-tracing.md`); persistent-pty-handoff is Rust-owned
   via per-instance seam (`docs/r52-pty-handoff-seam.md`); fetch-option
   is Rust-served via reverse embedder-fetch bridge
-  (`docs/r52-fetch-option-seam.md`).
+  (`docs/r52-fetch-option-seam.md`); machine-iroh is Rust-served via
+  gated endpoint injection over real QUIC (`docs/r54-machine-iroh-seam.md`).
   `session-admit-location` routes now reach Rust through the r48
   `createEmbeddedRoutes` forwarder (Session create/inbox remain shim
   HTTP proxies); `artifact` is Rust-served end to end through the r48
