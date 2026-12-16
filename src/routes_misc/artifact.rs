@@ -1847,6 +1847,52 @@ pub(crate) async fn shim_pty_handoff(body: axum::body::Bytes) -> impl IntoRespon
     }
 }
 
+/// Test-only seam for EventFeed encode observability/failure
+/// (`event-feed.test.ts`): stats + one-shot encoding-failure arm over the
+/// filtered SSE registry. Production paths never arm (seam env-gated).
+pub(crate) async fn shim_event_feed(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    match parsed.get("op").and_then(Value::as_str) {
+        Some("arm_encoding_failure") => {
+            s.bus.arm_encoding_failure();
+            Json(json!({"ok": true})).into_response()
+        }
+        Some("encode_count") => Json(json!({"count": s.bus.encode_count()})).into_response(),
+        Some("reset_stats") => {
+            s.bus.reset_encode_stats();
+            Json(json!({"ok": true})).into_response()
+        }
+        Some(other) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("unknown event_feed op: {other}")),
+        )
+        .into_response(),
+        None => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request("event_feed op is required"),
+        )
+        .into_response(),
+    }
+}
+
+/// Test-only seam arming a one-shot mid-stream `session.log` failure
+/// (`sse-failure.test.ts`): the next log read for the session emits the
+/// reserved SSE failure event instead of `log.synced`.
+pub(crate) async fn shim_session_log_failure(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |field: &str| {
+        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&format!("{field} is required"))).into_response()
+    };
+    let Some(session_id) = parsed.get("sessionID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return invalid("sessionID");
+    };
+    let Some(message) = parsed.get("message").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return invalid("message");
+    };
+    crate::routes_misc::arm_session_log_failure(session_id, message);
+    Json(json!({"ok": true})).into_response()
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1870,6 +1916,8 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/defect", post(shim_defect))
         .route("/__rust_shim/request_tracing", post(shim_request_tracing))
         .route("/__rust_shim/pty_handoff", post(shim_pty_handoff))
+        .route("/__rust_shim/event_feed", post(shim_event_feed))
+        .route("/__rust_shim/session_log_failure", post(shim_session_log_failure))
 }
 
 pub(crate) async fn artifact_list(

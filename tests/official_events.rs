@@ -1305,25 +1305,36 @@ fn event_initial_server_connected_frame() {
     );
 }
 
-/// TS-internal. Upstream `event-feed.test.ts:47-69`: a counting
-/// `encode` injected via `EventFeed.make(source.observe, {encode})`
-/// (`:51-56`) asserts `encodes == 1` (`:68`) for two subscribers.
-/// Mechanism: `event-feed.ts:72-91` publish loop lazily encodes once
-/// (`encoded ??=`, `:77`) and offers the same string to each matching
-/// subscriber. Rust broadcasts `Value` (`src/events.rs` `EventBus`
-/// tx/rx) and each SSE connection encodes its own copy (`src/main.rs`
-/// `event_stream`: `json_data(v)` per recipient), so both subscribers
-/// receive byte-identical frames (`event_sse_delivers_to_multiple_subscribers`)
-/// whether encoding happened once or N times — the count is nowhere on
-/// the wire and no route/query/header injects an encoder or reads a
-/// counter. Missing trigger: the in-process
-/// `EventFeed.make(..., {encode})` injection (`event-feed.ts:47-56`)
-/// has no HTTP counterpart; a frame-equality flip would fake-pass a
-/// property Rust does not implement.
+/// Round 53: encode-once observability (`event-feed.test.ts:47-69`).
+/// Rust `fanout_filtered` lazily encodes once per publish and shares the
+/// `Arc<str>` frame; the env-gated `event_feed` seam exposes the count.
+/// Two subscribers must receive byte-identical frames from one encode.
 #[test]
-#[ignore = "pending: TS-internal — upstream injected encode counter encodes==1 (event-feed.test.ts:47-69; event-feed.ts:72-91 lazy once), no wire counter/hook; Rust encodes per connection"]
 fn event_encode_once_per_publish() {
-    todo!("pending: internal EventFeed encode-once semantics; upstream event-feed.test.ts")
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let mut first = connect_sse(server.port, "/api/event");
+    let mut second = connect_sse(server.port, "/api/event");
+    let _ = first.read_frame(Duration::from_secs(3));
+    let _ = second.read_frame(Duration::from_secs(3));
+    let reset = post_json(server.port, "/__rust_shim/event_feed", r#"{"op":"reset_stats"}"#);
+    assert_eq!(reset.status, 200, "reset_stats body: {}", reset.body);
+
+    let created = post_json(server.port, "/api/session", "{}");
+    assert_eq!(created.status, 200, "create body: {}", created.body);
+    let frame_a = first.read_frame(Duration::from_secs(3));
+    let frame_b = second.read_frame(Duration::from_secs(3));
+    assert_contains(&frame_a, "session.created", "first subscriber session.created");
+    assert_eq!(frame_a, frame_b, "byte-identical shared frame from one encode");
+
+    let count_resp = post_json(server.port, "/__rust_shim/event_feed", r#"{"op":"encode_count"}"#);
+    assert_eq!(count_resp.status, 200, "encode_count body: {}", count_resp.body);
+    let count_start = count_resp.body.find("\"count\":").expect("count field") + "\"count\":".len();
+    let count: u64 = count_resp.body[count_start..]
+        .trim_start()
+        .trim_end_matches(['}', ' ', '\n'])
+        .parse()
+        .expect("count numeric");
+    assert_eq!(count, 1, "exactly one lazy encode for two subscribers: {}", count_resp.body);
 }
 
 /// Upstream `event-feed.test.ts` filtered subscribers + `handlers/event.ts`
@@ -1741,32 +1752,46 @@ fn event_internal_events_do_not_consume_capacity() {
     );
 }
 
-/// TS-internal. Upstream `event-feed.test.ts:176-200`: injected
-/// `encode` throws only on `evt_bad` (`:180-183`); `event-feed.ts:77-90`
-/// maps the throw to `EncodingError` (`:15-19`) and fails ALL current
-/// subscribers (`fail`, `:59-64`), then publish returns — later
-/// subscribers recover (`:191-198`, `evt_good`). The obvious wire
-/// candidate does not exist in Rust (probe vs existing binary):
-/// `POST /api/session` with raw invalid-UTF-8 bytes in the `title`
-/// string, and with a lone-surrogate `\ud800` escape, both get a 400
-/// parse rejection pre-handler (axum `Json<Value>` extractor;
-/// `title: Option<String>` in `src/main.rs` `create_session`), publish
-/// nothing, and a subsequent valid session still delivers
-/// `session.created` to the pre-connected subscriber — no disconnect,
-/// no recovery leg to observe. Deeper cause: Rust bus `Value`s are
-/// acyclic trees of valid-UTF-8 strings (`serde_json::to_string` of a
-/// `Value` cannot produce the upstream failure), and both encode sites
-/// swallow errors into a `{}` frame instead of failing streams
-/// (`src/events.rs` `encode_event` fallback; `src/main.rs`
-/// `event_stream` `json_data(v).unwrap_or_else(|_| data("{}"))`).
-/// Missing trigger: a wire-injectable throwing encoder or unencodable
-/// payload — upstream's cyclic payload exists only via the in-process
-/// `Extension.send` test (`event-feed.test.ts:217-221`; encode-drop
-/// `event-feed.ts:112-121`), with no HTTP encoder hook in Rust.
+/// Round 53: encoding failure disconnects current subscribers and later
+/// subscribers recover (`event-feed.test.ts:176-200`). The env-gated
+/// `event_feed` seam arms a one-shot failure: the next matching publish
+/// fails all current filtered subscribers (streams EOF) and is dropped;
+/// a fresh subscriber then receives the next event normally.
 #[test]
-#[ignore = "pending: TS-internal — upstream injected throwing encoder on evt_bad (event-feed.test.ts:176-200; event-feed.ts:77-90), no wire trigger; invalid-UTF8 title probes 400 pre-handler vs binary"]
 fn event_encoding_failure_disconnects_then_recovers() {
-    todo!("pending: TS-internal encoding-failure disconnect/recovery; upstream event-feed.test.ts:176-200")
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let mut first = connect_sse(server.port, "/api/event");
+    let mut second = connect_sse(server.port, "/api/event");
+    let _ = first.read_frame(Duration::from_secs(3));
+    let _ = second.read_frame(Duration::from_secs(3));
+
+    let armed = post_json(server.port, "/__rust_shim/event_feed", r#"{"op":"arm_encoding_failure"}"#);
+    assert_eq!(armed.status, 200, "arm body: {}", armed.body);
+    let created = post_json(server.port, "/api/session", "{}");
+    assert_eq!(created.status, 200, "trigger create body: {}", created.body);
+
+    for (name, conn) in [("first", &mut first), ("second", &mut second)] {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match conn.try_read_frame(Duration::from_millis(200)) {
+                None => break,
+                Some(frame) => {
+                    assert!(
+                        !frame.contains("session.created"),
+                        "{name} subscriber must not receive the failed event: {frame}"
+                    )
+                }
+            }
+            assert!(Instant::now() < deadline, "{name} stream did not end after encoding failure");
+        }
+    }
+
+    let mut recovered = connect_sse(server.port, "/api/event");
+    let _ = recovered.read_frame(Duration::from_secs(3));
+    let created2 = post_json(server.port, "/api/session", "{}");
+    assert_eq!(created2.status, 200, "recovery create body: {}", created2.body);
+    let frame = recovered.read_frame(Duration::from_secs(3));
+    assert_contains(&frame, "session.created", "recovered subscriber receives next event");
 }
 
 /// Upstream `event-feed.test.ts` live test: each stream gets its own ID
@@ -2369,38 +2394,50 @@ fn session_log_streams_stored_session_created_then_log_synced() {
     );
 }
 
-/// TS-internal. Upstream `sse-failure.test.ts:42-49` builds its OWN
-/// `HttpApi` app (`:15-38`) whose handler is
-/// `Stream.make(synced).concat(Stream.die(...))` (`:24-25`) — never
-/// the real server handler (`handlers/session.ts:671-678`, which
-/// 404s unknown sessions pre-stream via `missingSession` and only
-/// then streams `Stream.orDie`, `:677`). Rust `session_log`
-/// (`routes_misc.rs`) can emit neither leg of that fake stream:
-/// unknown sessions return 404 `SessionNotFoundError` JSON
-/// pre-stream, and known sessions get a success-only stored-events
-/// body terminated by `log.synced` — probe vs the existing binary
-/// confirms `ses_test` -> 404 `application/json` (first assertion
-/// below fails on content-type) and a known session -> stored frames
-/// + `log.synced` with no failure event. DB read errors are swallowed
-/// (`src/session.rs` log reader breaks on `Err`), so no mid-stream
-/// die is injectable over HTTP either. Missing trigger: an injectable
-/// mid-stream failure in the log reader — fake-app `Stream.die`
-/// injection (`sse-failure.test.ts:24-25`) has no Rust wire counterpart.
+/// Round 53: reserved SSE failure event on the real `session.log` route
+/// (`sse-failure.test.ts:42-49` wire leg). Upstream builds a fake app
+/// whose handler dies mid-stream; the Rust equivalent is the env-gated
+/// `session_log_failure` seam arming a one-shot failure: the next log
+/// read for that session emits stored frames then
+/// `event: effect/http-api/stream/failure` with the exact captured
+/// Cause-JSON payload, instead of `log.synced`. Divergence documented:
+/// the armed session must exist (upstream fake skips the real route's
+/// pre-stream 404), and payload bytes were captured from the upstream
+/// fake app (see docs/r53-event-feed-seams.md).
 #[test]
-#[ignore = "pending: TS-internal — upstream fake HttpApi Stream.die injection (sse-failure.test.ts:15-49), no wire trigger; Rust session_log is 404-pre-stream/stored-only"]
 fn session_log_failure_uses_reserved_failure_event() {
-    let server = start_server();
-    let mut conn = connect_sse(server.port, "/api/experimental/session/ses_test/log");
-    let ct = conn.header("content-type").unwrap_or("");
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let created = post_json(server.port, "/api/session", "{}");
+    assert_eq!(created.status, 200, "create body: {}", created.body);
+    let session_id = field_str(&created.body, "\"id\":\"");
+
+    let armed = post_json(
+        server.port,
+        "/__rust_shim/session_log_failure",
+        &format!(r#"{{"sessionID":"{session_id}","message":"log reader failed"}}"#),
+    );
+    assert_eq!(armed.status, 200, "arm body: {}", armed.body);
+
+    let log = http_request(server.port, "GET", &format!("/api/experimental/session/{session_id}/log"), None);
+    assert_eq!(log.status, 200, "armed log status body: {}", log.body);
+    let ct = log.header("content-type").unwrap_or("");
     assert!(ct.contains("text/event-stream"), "log content-type text/event-stream, got {ct:?}");
-    let mut joined = String::new();
-    for _ in 0..10 {
-        match conn.try_read_frame(Duration::from_millis(300)) {
-            Some(frame) => joined.push_str(&frame),
-            None => break,
-        }
-    }
-    assert_contains(&joined, "event: effect/http-api/stream/failure", "reserved SSE failure event");
+    let joined = &log.body;
+    assert_contains(joined, "event: effect/http-api/stream/failure", "reserved SSE failure event");
+    assert_contains(
+        joined,
+        r#"data: [{"_tag":"Die","defect":{"name":"Error","message":"log reader failed"}}]"#,
+        "failure payload exact Cause shape",
+    );
+    assert!(
+        !joined.contains("event: log.synced"),
+        "armed log must not terminate with log.synced: {joined}"
+    );
+
+    // One-shot: the next read is the success body again.
+    let plain = http_request(server.port, "GET", &format!("/api/experimental/session/{session_id}/log"), None);
+    assert_eq!(plain.status, 200, "disarmed log status body: {}", plain.body);
+    assert_contains(&plain.body, "event: log.synced", "disarmed log terminates with log.synced");
 }
 
 /// TS-internal. Upstream `sse-failure.test.ts:51-71`: generated
