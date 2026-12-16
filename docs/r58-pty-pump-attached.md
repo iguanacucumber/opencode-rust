@@ -38,7 +38,9 @@ Close is never read and the attach refuses until deadline.
 
 Remaining pump phase: daemon handler (pre-phase mini-loop + pending
 preseed, M–L) and classic (unwired; only if generic). pty-socket
-waivers unchanged.
+waivers unchanged. (r59 update: daemon phase done — all three wired
+handlers now pump `raceFirst`-style; classic remains deferred dead
+code. See `docs/r59-pty-pump-daemon.md`.)
 
 ## Verification
 

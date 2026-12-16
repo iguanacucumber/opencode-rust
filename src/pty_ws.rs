@@ -1965,18 +1965,14 @@ where
 /// Forward one input chunk to the writer-thread channel unless a
 /// terminal outcome has been recorded (same race as
 /// [`send_unless_stopped`]).
-async fn send_input_unless_stopped(
-    tx: &mpsc::Sender<Vec<u8>>,
-    bytes: Vec<u8>,
-    stopped: &mut watch::Receiver<Option<PumpOutcome>>,
-) -> PumpSend {
+async fn send_input_unless_stopped<T>(tx: &mpsc::Sender<T>, value: T, stopped: &mut watch::Receiver<Option<PumpOutcome>>) -> PumpSend {
     if stopped.borrow().is_some() {
         return PumpSend::Stopped;
     }
     tokio::select! {
         biased;
         _ = stopped.changed() => PumpSend::Stopped,
-        result = tx.send(bytes) => {
+        result = tx.send(value) => {
             if result.is_ok() { PumpSend::Sent } else { PumpSend::WriteFailed }
         }
     }
@@ -6307,13 +6303,20 @@ pub async fn ws_handler_daemon(
             .and_then(|v| v.as_u64())
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(24);
-        let mut attached_done = false;
         let mut pending_outputs: Vec<Vec<u8>> = Vec::new();
         let mut pending_events: Vec<serde_json::Value> = Vec::new();
         let mut sent_close_frame = false;
         let mut exited_sent = false;
         let mut client_close_received = false;
-        'outer: loop {
+
+        // Pre-phase (supervisor, unsplit socket; r59): collect
+        // output/events arriving before the daemon `attached`
+        // frame, mirroring the former single-loop pending handling.
+        // Input arriving now is dropped (upstream drops pre-attach
+        // input). Every exit path falls into the shared cleanup
+        // below with the former flags.
+        let mut proceed = false;
+        'pre: loop {
             tokio::select! {
                 biased;
                 close_code = close_rx.recv() => {
@@ -6321,81 +6324,27 @@ pub async fn ws_handler_daemon(
                         let _ = ws.send(pty_close_frame(code)).await;
                         sent_close_frame = true;
                     }
-                    break;
+                    break 'pre;
                 }
                 message = ws.next() => {
                     match message {
-                        Some(Ok(Message::Text(text))) => {
-                            let text = text.to_string();
-                            let converted: Option<serde_json::Value> = if params.framed_input {
-                                let bytes = text.into_bytes();
-                                parse_framed_input(&bytes).map(|(ty, cols, rows)| {
-                                    if ty == 0 {
-                                        serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows})
-                                    } else {
-                                        serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])})
-                                    }
-                                })
-                            } else if let Some(size) = parse_resize(&text) {
-                                Some(serde_json::json!({"op": "resize", "id": daemon_id, "attachment_id": params.attachment_id, "cols": size.cols, "rows": size.rows}))
-                            } else {
-                                Some(serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": fallback_cols, "rows": fallback_rows, "data_base64": base64_encode(text.as_bytes())}))
-                            };
-                            let Some(req) = converted else { continue };
-                            if attached_done {
-                                persistent_select(&params.session_id, &pty_id);
-                                if input_tx.send(req).await.is_err() { break; }
-                            }
-                            // else: drop pre-attach input (upstream
-                            // `onMessage` drops input arriving before
-                            // `attachment` is set).
-                        }
-                        Some(Ok(Message::Binary(bytes))) => {
-                            let bytes = bytes.to_vec();
-                            let converted: Option<serde_json::Value> = if params.framed_input {
-                                parse_framed_input(&bytes).map(|(ty, cols, rows)| {
-                                    if ty == 0 {
-                                        serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows})
-                                    } else {
-                                        serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])})
-                                    }
-                                })
-                            } else {
-                                Some(serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": params.attachment_id, "cols": fallback_cols, "rows": fallback_rows, "data_base64": base64_encode(&bytes)}))
-                            };
-                            let Some(req) = converted else { continue };
-                            if attached_done {
-                                persistent_select(&params.session_id, &pty_id);
-                                if input_tx.send(req).await.is_err() { break; }
-                            }
-                            // else: drop pre-attach input (see the
-                            // text branch above).
-                        }
-                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                         Some(Ok(Message::Close(_))) => {
                             client_close_received = true;
-                            break;
+                            break 'pre;
                         }
-                        None => break,
-                        Some(Err(_)) => break,
+                        Some(Ok(_)) => {}
+                        None | Some(Err(_)) => break 'pre,
                     }
                 }
                 bridge = bridge_rx.recv() => {
                     match bridge {
-                        None => {
-                            if !attached_done {
-                                let _ = ws.send(terminal_unavailable_close()).await;
-                                sent_close_frame = true;
-                            }
-                            break;
+                        None | Some(BridgeMsg::Failed) => {
+                            let _ = ws.send(terminal_unavailable_close()).await;
+                            sent_close_frame = true;
+                            break 'pre;
                         }
-                        Some(BridgeMsg::Failed) => {
-                            if !attached_done {
-                                let _ = ws.send(terminal_unavailable_close()).await;
-                                sent_close_frame = true;
-                            }
-                            break;
-                        }
+                        Some(BridgeMsg::Output(bytes)) => pending_outputs.push(bytes),
+                        Some(BridgeMsg::Event(event)) => pending_events.push(event),
                         Some(BridgeMsg::Attached { info, controller, generation, requested, available, end, truncated, replay }) => {
                             fallback_cols = info.pointer("/size/cols").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()).unwrap_or(fallback_cols);
                             fallback_rows = info.pointer("/size/rows").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()).unwrap_or(fallback_rows);
@@ -6423,14 +6372,8 @@ pub async fn ws_handler_daemon(
                             });
                             // Drain input buffered before the attach
                             // completed (upstream `onMessage` drops
-                            // pre-attach input; mirror
-                            // `ws_handler_attached`): the client sends
-                            // early frames before `attached` arrives,
-                            // and without this drain the select loop
-                            // would read them after `attached_done`
-                            // flips and forward them as post-attach
-                            // input. Zero-timeout poll consumes only
-                            // frames already buffered by now.
+                            // pre-attach input): zero-timeout poll
+                            // consumes only frames already buffered.
                             let mut drain_closed = false;
                             loop {
                                 match tokio::time::timeout(Duration::ZERO, ws.next()).await {
@@ -6448,66 +6391,261 @@ pub async fn ws_handler_daemon(
                             }
                             if drain_closed {
                                 client_close_received = true;
-                                break;
+                                break 'pre;
                             }
-                            if ws.send(ws_text_json(&frame)).await.is_err() { break; }
-                            if !replay.is_empty() && ws.send(Message::Binary(replay.into())).await.is_err() { break; }
+                            if ws.send(ws_text_json(&frame)).await.is_err() { break 'pre; }
+                            if !replay.is_empty() && ws.send(Message::Binary(replay.into())).await.is_err() { break 'pre; }
                             let complete = serde_json::json!({"type": "replay_complete", "endOffset": end});
-                            if ws.send(ws_text_json(&complete)).await.is_err() { break; }
-                            attached_done = true;
+                            if ws.send(ws_text_json(&complete)).await.is_err() { break 'pre; }
                             for bytes in pending_outputs.drain(..) {
-                                if ws.send(Message::Binary(bytes.into())).await.is_err() { break 'outer; }
+                                if ws.send(Message::Binary(bytes.into())).await.is_err() { break 'pre; }
                             }
                             let queued_events: Vec<serde_json::Value> = pending_events.drain(..).collect();
                             for event in queued_events {
                                 let is_exited = event.get("type").and_then(|v| v.as_str()) == Some("exited");
-                                if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() { break 'outer; }
+                                if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() { break 'pre; }
                                 if is_exited {
                                     exited_sent = true;
-                                    break 'outer;
+                                    break 'pre;
                                 }
                             }
-                        }
-                        Some(BridgeMsg::Output(bytes)) => {
-                            if !attached_done {
-                                pending_outputs.push(bytes);
-                                continue;
-                            }
-                            if ws.send(Message::Binary(bytes.into())).await.is_err() { break; }
-                        }
-                        Some(BridgeMsg::Event(event)) => {
-                            if !attached_done {
-                                pending_events.push(event);
-                                continue;
-                            }
-                            let is_exited = event.get("type").and_then(|v| v.as_str()) == Some("exited");
-                            if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() { break; }
-                            if is_exited {
-                                exited_sent = true;
-                                // Visible exit: upstream core removes the
-                                // terminal (daemon terminate + local meta).
-                                let _ = daemon_request_once(&registration, &serde_json::json!({"op": "terminate", "id": daemon_id}));
-                                let _ = crate::routes_misc::persistent_daemon_terminate(daemon_id);
-                                break;
-                            }
+                            proceed = true;
+                            break 'pre;
                         }
                     }
                 }
             }
         }
-        unregister_pty_socket(socket_id);
-        if exited_sent {
-            // Normal closure after the `exited` frame (upstream queues
-            // `CloseEvent(1000)` on end).
-            let _ = ws.send(normal_close_frame()).await;
-        } else if client_close_received {
-            // Drive tungstenite's queued close echo (exact peer
-            // payload) onto the wire; a `send(Close)` here would be
-            // refused as send-after-closing. See `ws_handler_attached`.
-            let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
-        } else if !sent_close_frame {
-            let _ = ws.send(Message::Close(None)).await;
+        if !proceed {
+            unregister_pty_socket(socket_id);
+            if exited_sent {
+                // Normal closure after the `exited` frame (upstream
+                // queues `CloseEvent(1000)` on end).
+                let _ = ws.send(normal_close_frame()).await;
+            } else if client_close_received {
+                // Drive tungstenite's queued close echo (exact peer
+                // payload) onto the wire; a `send(Close)` here would
+                // be refused as send-after-closing. See
+                // `ws_handler_attached`.
+                let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
+            } else if !sent_close_frame {
+                let _ = ws.send(Message::Close(None)).await;
+            }
+            drop(input_tx);
+            return;
         }
+
+        // Live phase (r59): two-task pump over the split halves.
+        // The output task owns the sink half and the bridge
+        // receiver (sequential sends); the input task owns the
+        // stream half and forwards converted ops serially. The
+        // fallback size is now immutable, so no shared watch is
+        // needed. Residual (documented): a blocked handshake send
+        // above can still delay close-notice for its few frames,
+        // same as the former loop; the live flood gets `raceFirst`.
+        let (mut write_half, read_half) = ws.split();
+        let terminal = Arc::new(PumpTerminal::new());
+
+        let out_terminal = Arc::clone(&terminal);
+        let out_registration = registration.clone();
+        let mut out_task = tokio::spawn(async move {
+            let mut bridge_rx = bridge_rx;
+            let mut stopped = out_terminal.subscribe();
+            let outcome = loop {
+                if stopped.borrow().is_some() {
+                    break stopped_outcome(&stopped, PumpOutcome::OutputEnded);
+                }
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed() => {
+                        break stopped_outcome(&stopped, PumpOutcome::OutputEnded);
+                    }
+                    bridge = bridge_rx.recv() => {
+                        match bridge {
+                            None | Some(BridgeMsg::Failed) => {
+                                out_terminal.trigger(PumpOutcome::OutputEnded);
+                                break PumpOutcome::OutputEnded;
+                            }
+                            // Duplicate attached frames cannot occur
+                            // on one subscribe stream (the reader
+                            // thread emits exactly one); drop
+                            // defensively.
+                            Some(BridgeMsg::Attached { .. }) => {}
+                            Some(BridgeMsg::Output(bytes)) => {
+                                match send_unless_stopped(&mut write_half, Message::Binary(bytes.into()), &mut stopped).await {
+                                    PumpSend::Sent => {}
+                                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
+                                    PumpSend::WriteFailed => {
+                                        out_terminal.trigger(PumpOutcome::WriteFailed);
+                                        break PumpOutcome::WriteFailed;
+                                    }
+                                }
+                            }
+                            Some(BridgeMsg::Event(event)) => {
+                                let is_exited = event.get("type").and_then(|v| v.as_str()) == Some("exited");
+                                match send_unless_stopped(&mut write_half, ws_text_json(&daemon_event_to_ws(&event)), &mut stopped).await {
+                                    PumpSend::Sent => {}
+                                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
+                                    PumpSend::WriteFailed => {
+                                        out_terminal.trigger(PumpOutcome::WriteFailed);
+                                        break PumpOutcome::WriteFailed;
+                                    }
+                                }
+                                if is_exited {
+                                    // Visible exit: upstream core
+                                    // removes the terminal (daemon
+                                    // terminate + local meta).
+                                    let _ = daemon_request_once(&out_registration, &serde_json::json!({"op": "terminate", "id": daemon_id}));
+                                    let _ = crate::routes_misc::persistent_daemon_terminate(daemon_id);
+                                    out_terminal.trigger(PumpOutcome::ProcessExited);
+                                    break PumpOutcome::ProcessExited;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            // Tail sends (verbatim former post-loop close behavior).
+            match outcome {
+                PumpOutcome::RegistryClose(code) => {
+                    let _ = write_half.send(pty_close_frame(code)).await;
+                }
+                PumpOutcome::ProcessExited => {
+                    let _ = write_half.send(normal_close_frame()).await;
+                }
+                PumpOutcome::ClientClose => {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), write_half.flush()).await;
+                }
+                PumpOutcome::OutputEnded
+                | PumpOutcome::ReadEnded
+                | PumpOutcome::InputClosed
+                | PumpOutcome::WriteFailed
+                | PumpOutcome::RegistryGone => {
+                    let _ = write_half.send(Message::Close(None)).await;
+                }
+            }
+            outcome
+        });
+
+        let in_terminal = Arc::clone(&terminal);
+        let in_tx = input_tx.clone();
+        let in_session_id = params.session_id.clone();
+        let in_attachment_id = params.attachment_id.clone();
+        let in_framed = params.framed_input;
+        let in_pty_id = pty_id.clone();
+        let in_fallback_cols = fallback_cols;
+        let in_fallback_rows = fallback_rows;
+        let mut in_task = tokio::spawn(async move {
+            let mut read_half = read_half;
+            let mut stopped = in_terminal.subscribe();
+            let outcome = loop {
+                if let Some(done) = *stopped.borrow() {
+                    break done;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed() => {
+                        break stopped_outcome(&stopped, PumpOutcome::ReadEnded);
+                    }
+                    message = read_half.next() => {
+                        match message {
+                            Some(Ok(Message::Text(text))) => {
+                                let text = text.to_string();
+                                let converted: Option<serde_json::Value> = if in_framed {
+                                    let bytes = text.into_bytes();
+                                    parse_framed_input(&bytes).map(|(ty, cols, rows)| {
+                                        if ty == 0 {
+                                            serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": in_attachment_id, "cols": cols, "rows": rows})
+                                        } else {
+                                            serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": in_attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])})
+                                        }
+                                    })
+                                } else if let Some(size) = parse_resize(&text) {
+                                    Some(serde_json::json!({"op": "resize", "id": daemon_id, "attachment_id": in_attachment_id, "cols": size.cols, "rows": size.rows}))
+                                } else {
+                                    Some(serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": in_attachment_id, "cols": in_fallback_cols, "rows": in_fallback_rows, "data_base64": base64_encode(text.as_bytes())}))
+                                };
+                                let Some(req) = converted else { continue };
+                                persistent_select(&in_session_id, &in_pty_id);
+                                match send_input_unless_stopped(&in_tx, req, &mut stopped).await {
+                                    PumpSend::Sent => {}
+                                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                    PumpSend::WriteFailed => {
+                                        in_terminal.trigger(PumpOutcome::InputClosed);
+                                        break PumpOutcome::InputClosed;
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Binary(bytes))) => {
+                                let bytes = bytes.to_vec();
+                                let converted: Option<serde_json::Value> = if in_framed {
+                                    parse_framed_input(&bytes).map(|(ty, cols, rows)| {
+                                        if ty == 0 {
+                                            serde_json::json!({"op": "control", "id": daemon_id, "attachment_id": in_attachment_id, "cols": cols, "rows": rows})
+                                        } else {
+                                            serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": in_attachment_id, "cols": cols, "rows": rows, "data_base64": base64_encode(&bytes[5..])})
+                                        }
+                                    })
+                                } else {
+                                    Some(serde_json::json!({"op": "input", "id": daemon_id, "attachment_id": in_attachment_id, "cols": in_fallback_cols, "rows": in_fallback_rows, "data_base64": base64_encode(&bytes)}))
+                                };
+                                let Some(req) = converted else { continue };
+                                persistent_select(&in_session_id, &in_pty_id);
+                                match send_input_unless_stopped(&in_tx, req, &mut stopped).await {
+                                    PumpSend::Sent => {}
+                                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                    PumpSend::WriteFailed => {
+                                        in_terminal.trigger(PumpOutcome::InputClosed);
+                                        break PumpOutcome::InputClosed;
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                            Some(Ok(Message::Close(_))) => {
+                                in_terminal.trigger(PumpOutcome::ClientClose);
+                                break PumpOutcome::ClientClose;
+                            }
+                            None => {
+                                in_terminal.trigger(PumpOutcome::ReadEnded);
+                                break PumpOutcome::ReadEnded;
+                            }
+                            Some(Err(_)) => {
+                                in_terminal.trigger(PumpOutcome::ReadEnded);
+                                break PumpOutcome::ReadEnded;
+                            }
+                        }
+                    }
+                }
+            };
+            outcome
+        });
+
+        tokio::select! {
+            biased;
+            close_code = close_rx.recv() => {
+                terminal.trigger(match close_code {
+                    Some(code) => PumpOutcome::RegistryClose(code),
+                    None => PumpOutcome::RegistryGone,
+                });
+            }
+            _ = &mut out_task => {}
+            _ = &mut in_task => {}
+        }
+        // First terminal wins: give both pumps a bounded grace to
+        // run their tails, then abort as backstop.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(out_task.is_finished() && in_task.is_finished()) {
+            if Instant::now() >= deadline {
+                out_task.abort();
+                in_task.abort();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Handles dropped here: tasks are finished (or aborted);
+        // awaiting a JoinHandle already polled to Ready in the
+        // supervisor select would hang.
+        unregister_pty_socket(socket_id);
         drop(input_tx);
     }
 }
