@@ -14,11 +14,11 @@ pristine v2.5.1 at `docs/r46-shim.diff`.
 | `cargo test --locked --tests` | **1783 passed / 0 failed** | 29 test targets |
 
 `scripts/official-full.sh --check`: 69 embedded = 69 on disk. Computed
-table now **58 runnable-unique, 11 NOT-RUN** (r49: flag-channel +
+table now **59 runnable-unique, 10 NOT-RUN** (r49: flag-channel +
 session-instances; r50: service-status + handler-policy; r51: auth +
-defect-response + request-tracing; r52: persistent-pty-handoff joined
-upstream-c; was 50/19 at r46); runner mentions
-A 23 / B 13 / C 23 / NOT-RUN 11 = 70 (`model` counted in A and B).
+defect-response + request-tracing; r52: persistent-pty-handoff +
+fetch-option joined upstream-c; was 50/19 at r46); runner mentions
+A 23 / B 13 / C 24 / NOT-RUN 10 = 70 (`model` counted in A and B).
 
 ## Rust fixes
 
@@ -144,7 +144,9 @@ graph (unchanged from the prior baseline).
   are Rust-owned via sync/seam delegation (`docs/r51-auth-defect-seams.md`);
   request-tracing is Rust-owned via verify seam + tracer proxy
   (`docs/r51-request-tracing.md`); persistent-pty-handoff is Rust-owned
-  via per-instance seam (`docs/r52-pty-handoff-seam.md`).
+  via per-instance seam (`docs/r52-pty-handoff-seam.md`); fetch-option
+  is Rust-served via reverse embedder-fetch bridge
+  (`docs/r52-fetch-option-seam.md`).
   `session-admit-location` routes now reach Rust through the r48
   `createEmbeddedRoutes` forwarder (Session create/inbox remain shim
   HTTP proxies); `artifact` is Rust-served end to end through the r48

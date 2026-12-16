@@ -3,6 +3,7 @@ mod catalog;
 mod cli_client;
 mod config;
 mod events;
+mod fetch_bridge;
 mod job;
 mod location_tracker;
 mod machine;

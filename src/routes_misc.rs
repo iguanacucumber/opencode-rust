@@ -1261,6 +1261,30 @@ async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Va
         }
     };
     refresh_active_credentials(&s);
+    // Fetch-bridge console probe (env-gated test seam +
+    // `fetch-option.test.ts`): when outbound delegation is configured, the
+    // console config fetch routes through the embedder fetch. Outcome is
+    // deliberately ignored here (credential creation already succeeded).
+    if crate::fetch_bridge::enabled() {
+        if let (Some(server), Some(key)) = (
+            body.pointer("/value/metadata/server").and_then(Value::as_str).filter(|v| !v.is_empty()),
+            body.pointer("/value/key").and_then(Value::as_str).filter(|v| !v.is_empty()),
+        ) {
+            let url = format!("{}/api/v2/config", server.trim_end_matches('/'));
+            let headers = vec![
+                ("authorization".to_string(), format!("Bearer {key}")),
+                ("accept".to_string(), "application/json".to_string()),
+            ];
+            let _ = crate::fetch_bridge::outbound_fetch(
+                "GET",
+                &url,
+                &headers,
+                &[],
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        }
+    }
     let id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
     let iid = entry.get("integrationID").and_then(Value::as_str).unwrap_or("").to_owned();
     let active = entry.get("active").and_then(Value::as_bool).unwrap_or(false);

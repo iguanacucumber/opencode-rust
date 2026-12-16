@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1207 @@
+@@ -18,14 +31,1213 @@
    readonly overrides?: LayerNode.Replacements
  }
 
@@ -143,6 +143,8 @@
 +  ptyHandoff?: { directory: string; instanceID: string; ticket: string; expiresAt: number }
 +  testSeams?: boolean
 +  globalConfigDir?: string
++  fetchBridgeUrl?: string
++  fetchBridgeToken?: string
 +}
 +
 +export async function spawnDedicatedRust(
@@ -201,6 +203,8 @@
 +      "OPENCODE_RUST_PTY_HANDOFF_EXPIRES_AT",
 +      "OPENCODE_RUST_TEST_SEAMS",
 +      "OPENCODE_RUST_GLOBAL_CONFIG_DIR",
++      "OPENCODE_RUST_FETCH_BRIDGE_URL",
++      "OPENCODE_RUST_FETCH_BRIDGE_TOKEN",
 +    ]) delete env[key]
 +    env.OPENCODE_RUST_DIRECTORY = directory
 +    env.OPENCODE_RUST_DB = dbPath
@@ -226,6 +230,8 @@
 +    }
 +    if (options.testSeams) env.OPENCODE_RUST_TEST_SEAMS = "1"
 +    if (options.globalConfigDir) env.OPENCODE_RUST_GLOBAL_CONFIG_DIR = options.globalConfigDir
++    if (options.fetchBridgeUrl) env.OPENCODE_RUST_FETCH_BRIDGE_URL = options.fetchBridgeUrl
++    if (options.fetchBridgeToken) env.OPENCODE_RUST_FETCH_BRIDGE_TOKEN = options.fetchBridgeToken
 +    const child = spawn(bin, [], {
 +      env,
 +      stdio: ["ignore", "ignore", "ignore"],
@@ -1507,7 +1513,7 @@
  import { formLocationLayer } from "./middleware/form-location"
  import { sessionLocationLayer } from "./middleware/session-location"
  import { ServerInfo } from "./server-info"
-@@ -135,11 +145,1075 @@
+@@ -135,11 +145,1160 @@
  ] as const
  const applicationServices = LayerNode.group(applicationServiceNodes)
 
@@ -1662,7 +1668,12 @@
 +
 +const rustShimRoutes = (
 +  options: ServerOptions,
-+  shimOpts?: { flagChannel?: boolean; sessionInstances?: boolean; replacements?: readonly unknown[] },
++  shimOpts?: {
++    flagChannel?: boolean
++    sessionInstances?: boolean
++    replacements?: readonly unknown[]
++    fetchOption?: (request: Request) => Promise<Response>
++  },
 +) =>
 +  Layer.effectContext(
 +    Effect.gen(function* () {
@@ -1688,6 +1699,67 @@
 +      const flagOverride = yield* Effect.serviceOption(Flag.Overrides)
 +      const flagsProvided = Option.isSome(flagOverride)
 +      const flags = flagsProvided ? ((flagOverride as any).value ?? "") : undefined
++      // Embedder-fetch bridge (fetch-option): loopback HTTP server the
++      // dedicated Rust child reverse-delegates outbound calls to; the
++      // embedder fetch receives the byte-exact request. Token-gated.
++      let fetchBridge: { url: string; token: string; server: any } | undefined
++      if (shimOpts?.fetchOption) {
++        const fetchFn = shimOpts.fetchOption
++        const token = crypto.randomUUID()
++        const http: any = yield* Effect.promise(() => import("node:http"))
++        const bridgeServer = http.createServer((req, res) => {
++          void (async () => {
++            const unauthorized = () => {
++              res.writeHead(403, { "content-type": "application/json" })
++              res.end(JSON.stringify({ error: "invalid bridge token" }))
++            }
++            if (req.method !== "POST" || req.headers["x-opencode-fetch-token"] !== token) return unauthorized()
++            try {
++              const chunks: Buffer[] = []
++              await new Promise<void>((resolve) => {
++                req.on("data", (chunk) => chunks.push(chunk as Buffer))
++                req.on("end", () => resolve())
++              })
++              const payload: any = JSON.parse(Buffer.concat(chunks).toString("utf8"))
++              const headers = new Headers()
++              for (const pair of payload.headers ?? []) headers.append(String(pair[0]), String(pair[1]))
++              const bodyBytes = payload.bodyBase64 ? Buffer.from(String(payload.bodyBase64), "base64") : undefined
++              const response = await fetchFn(
++                new Request(payload.url, {
++                  method: payload.method,
++                  headers,
++                  redirect: "manual",
++                  ...(bodyBytes && bodyBytes.length ? { body: bodyBytes } : {}),
++                }),
++              )
++              const replyHeaders: string[][] = []
++              response.headers.forEach((value, key) => replyHeaders.push([key, value]))
++              const reply = {
++                status: response.status,
++                statusText: response.statusText,
++                headers: replyHeaders,
++                bodyBase64: Buffer.from(await response.arrayBuffer()).toString("base64"),
++              }
++              res.writeHead(200, { "content-type": "application/json" })
++              res.end(JSON.stringify(reply))
++            } catch (error) {
++              res.writeHead(502, { "content-type": "application/json" })
++              res.end(JSON.stringify({ error: String(error) }))
++            }
++          })()
++        })
++        yield* Effect.promise(
++          () =>
++            new Promise<void>((resolve, reject) => {
++              bridgeServer.once("error", reject)
++              bridgeServer.listen(0, "127.0.0.1", () => resolve())
++            }),
++        )
++        const bridgeAddress: any = bridgeServer.address()
++        const bridgePort = typeof bridgeAddress === "object" && bridgeAddress ? bridgeAddress.port : 0
++        if (!bridgePort) return yield* Effect.die(new Error("fetch-option bridge failed to bind"))
++        fetchBridge = { url: `http://127.0.0.1:${bridgePort}/__embedder_fetch`, token, server: bridgeServer }
++      }
 +      const flagChannelGlobalDir = shimOpts?.flagChannel
 +        ? yield* Effect.promise(async () => {
 +            const fs = await import("node:fs")
@@ -1713,6 +1785,8 @@
 +              mediaBlob: rustShimMediaBlob(options.config?.content),
 +              trustPeer: process.env.RUST_SHIM_TRUST_PEER === "1",
 +              globalConfigDir: flagChannelGlobalDir,
++              fetchBridgeUrl: fetchBridge?.url,
++              fetchBridgeToken: fetchBridge?.token,
 +            },
 +          ),
 +        )
@@ -1727,11 +1801,20 @@
 +      if (dedicated) process.once("exit", onExit)
 +      yield* Effect.addFinalizer(() =>
 +        Effect.sync(() => process.off("exit", onExit)).pipe(
-+          Effect.andThen(Effect.promise(() => dedicated?.stop() ?? Promise.resolve())),
++          Effect.andThen(
++            Effect.promise(async () => {
++              if (fetchBridge) {
++                const server: any = fetchBridge.server
++                server.closeAllConnections?.()
++                await new Promise<void>((resolve) => server.close(() => resolve()))
++              }
++              await (dedicated?.stop() ?? Promise.resolve())
++            }),
++          ),
 +        ),
 +      )
-+      if (shimOpts?.flagChannel && !dedicated)
-+        return yield* Effect.die(new Error("flag-channel shim requires a dedicated Rust spawn"))
++      if ((shimOpts?.flagChannel || shimOpts?.fetchOption) && !dedicated)
++        return yield* Effect.die(new Error("shim requires a dedicated Rust spawn"))
 +      const base = dedicated?.base ?? server.rustTestURL()
 +      const authorization = options.password ? `Basic ${Base64.encode(`opencode:${options.password}`)}` : undefined
 +      const forwardToRust = (request: Request) => server.rustForwardTo(base, request)
@@ -2571,7 +2654,15 @@
    serviceURLs: () => ReadonlyArray<string> = () => [],
    overrides: LayerNode.Replacements = [],
  ) {
-+  if (rustShimRoutesEnabled() && !(options as any).fetch) return rustShimRoutes(options)
++  const fetchOption = (options as any).fetch as ((request: Request) => Promise<Response>) | undefined
++  if (
++    rustShimRoutesEnabled() &&
++    (!fetchOption || process.env.RUST_SHIM_FETCH_OPTION === "1")
++  )
++    return rustShimRoutes(
++      options,
++      fetchOption ? { fetchOption } : undefined,
++    )
 +  return upstreamCreateRoutes(options, serviceURLs, overrides)
 +}
 +
@@ -2583,7 +2674,7 @@
    return makeRoutes(options.password ? Option.some(options.password) : Option.none(), options, serviceURLs, overrides)
  }
 
-@@ -155,12 +1229,26 @@
+@@ -155,12 +1314,26 @@
    /** @deprecated Pass `Instance.node.replace(instances)` first in `overrides`. Removed in the next minor. */
    instances?: InstanceNode,
  ) {

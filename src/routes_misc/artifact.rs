@@ -1109,6 +1109,14 @@ pub(crate) async fn shim_client_mcp_tools(body: axum::body::Bytes) -> impl IntoR
     let Some(directory) = parsed.get("directory").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
         return err_status(StatusCode::BAD_REQUEST, json!({"message": "directory is required"})).into_response();
     };
+    // Fetch-option seam duty: with the bridge configured, proactively
+    // start configured remote servers (their exchanges delegate via the
+    // bridge) before snapshotting, mirroring mcp tools() ensure.
+    if crate::fetch_bridge::enabled() {
+        let dir = directory.to_string();
+        let _ = tokio::task::spawn_blocking(move || crate::mcp_runtime::ensure_mcp_for_location(&dir)).await;
+        crate::mcp_runtime::await_local_mcp_startup(directory, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+    }
     let mut tools: Vec<Value> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut push = |server: &str, raw: &Value, tools: &mut Vec<Value>, seen: &mut std::collections::HashSet<String>| {
