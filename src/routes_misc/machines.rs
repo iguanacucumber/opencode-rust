@@ -555,8 +555,10 @@ pub(crate) fn machines_enabled(directory: &str) -> bool {
     if raw.pointer("/experimental/all_flags").and_then(|v| v.as_bool()) == Some(true) {
         return true;
     }
-    if let Ok(text) = std::fs::read_to_string(pick_global_config_file()) {
-        let parsed = parse_jsonc_value(&text);
+    let global_file = pick_global_config_file();
+    if let Ok(text) = std::fs::read_to_string(&global_file) {
+        let config_dir = std::path::Path::new(&global_file).parent().unwrap_or_else(|| std::path::Path::new("."));
+        let parsed = crate::config::parse_config_text(&text, config_dir);
         if let Some(v) = parsed.pointer("/experimental/machines").and_then(|v| v.as_bool()) {
             return v;
         }

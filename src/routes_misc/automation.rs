@@ -226,8 +226,10 @@ pub(crate) fn automations_enabled(dir: &str) -> bool {
         return v;
     }
     // Global fallback (lowest priority).
-    if let Ok(text) = std::fs::read_to_string(crate::config::global_config_path()) {
-        let parsed = parse_jsonc_value(&text);
+    let global_path = crate::config::global_config_path();
+    if let Ok(text) = std::fs::read_to_string(&global_path) {
+        let config_dir = std::path::Path::new(&global_path).parent().unwrap_or_else(|| std::path::Path::new("."));
+        let parsed = crate::config::parse_config_text(&text, config_dir);
         if let Some(v) = parsed.get("automations").and_then(|v| v.as_bool()) {
             return v;
         }
