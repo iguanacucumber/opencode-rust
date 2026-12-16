@@ -1099,6 +1099,11 @@ struct EndpointState {
     /// false = clear), for the ML17 dedup mirror leg.
     #[cfg(test)]
     attachment_writes: Vec<bool>,
+    /// Test-only acceptWebSocket fault injection (ML16): while
+    /// positive, `accept()` refuses (decrementing) so prepare
+    /// fails without taking a claim/permit.
+    #[cfg(test)]
+    accept_failures_left: usize,
     queued_bytes: usize,
     ended: bool,
 }
@@ -1157,6 +1162,8 @@ impl WebSocketPair {
             attachment: None,
             #[cfg(test)]
             attachment_writes: Vec::new(),
+            #[cfg(test)]
+            accept_failures_left: 0,
             queued_bytes: 0,
             ended: false,
         };
@@ -1227,7 +1234,20 @@ impl WebSocketEndpoint {
     }
 
     pub fn accept(&self) {
-        lock(&self.me.state).accepted = true;
+        let mut state = lock(&self.me.state);
+        #[cfg(test)]
+        if state.accept_failures_left > 0 {
+            state.accept_failures_left -= 1;
+            return;
+        }
+        state.accepted = true;
+    }
+
+    /// Test-only fault injection: make the next `n` `accept()`
+    /// calls refuse (ML16 acceptWebSocket-throws mirror).
+    #[cfg(test)]
+    pub fn set_accept_failures(&self, failures: usize) {
+        lock(&self.me.state).accept_failures_left = failures;
     }
 
     #[must_use]
@@ -2254,6 +2274,11 @@ pub fn prepare_machine_link_pair_claimed(
 ) -> Result<PairMachineLinkServer, MachineLinkRefused> {
     server.set_binary_type("arraybuffer");
     server.accept();
+    if !server.is_accepted() {
+        // acceptWebSocket threw (ML16): the handshake place is
+        // released without ever being taken — no claim, no leak.
+        return Err(MachineLinkRefused);
+    }
     let responder = MachineLinkResponder::new(config.clone(), now_ms())?;
     let socket_id = next_pair_socket_id();
     let _claimed = claims.claim(&server, socket_id);
@@ -3590,10 +3615,56 @@ mod tests {
         assert_eq!(pair.server.closed_code(), Some(LINK_CLOSE_CODE));
         assert_eq!(pair.server.deserialize_attachment(), Value::Null);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), pair.client.wait_closed()).await.unwrap(),
+            tokio::time::timeout(Duration::from_secs(2), pair.client.wait_closed())
+                .await
+                .unwrap(),
             LINK_CLOSE_CODE,
             "peer observes the 1008 close"
         );
+    }
+
+    /// R75 mirror (workerd-machine-link.test.ts:755-779, ML16):
+    /// when acceptWebSocket throws, the handshake permit is
+    /// released — 40 failing accepts take no claims, and the
+    /// next successful prepare still serves (never a permanent
+    /// 503 from leaked places). CR-labelled: fault injection is
+    /// cfg(test) on the endpoint; the binary pair path is
+    /// unwired (r66).
+    #[tokio::test]
+    async fn serve_machine_link_pair_accept_failures_release_permit() {
+        let config = link_test_config();
+        let claims = Arc::new(PairClaims::new());
+        let mut last_failed: Option<WebSocketPair> = None;
+        for _ in 0..40 {
+            let pair = WebSocketPair::new();
+            pair.server.set_accept_failures(1);
+            let prepared = prepare_machine_link_pair_claimed(config.clone(), pair.server.clone(), Arc::clone(&claims));
+            assert!(prepared.is_err(), "prepare must fail while acceptWebSocket throws");
+            assert_eq!(claims.owner_of(&pair.server), None, "failed accept takes no claim");
+            last_failed = Some(pair);
+        }
+        assert_eq!(lock(&claims.entries).len(), 0, "40 failures leaked no claims");
+        drop(last_failed);
+
+        // Accept succeeds again: the next prepare serves normally.
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair_claimed(config.clone(), pair.server.clone(), Arc::clone(&claims)).unwrap();
+        assert!(pair.server.is_accepted());
+        assert_eq!(lock(&claims.entries).len(), 1, "exactly the successful claim is held");
+        let task = tokio::spawn(server.run());
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+        let ping = encrypt_frame(&mut transport, br#"{"type":"ping"}"#);
+        pair.client.send_bytes(&ping).unwrap();
+        let echo = recv_bytes(&pair.client).await;
+        assert_eq!(
+            decrypt_frame(&mut transport, &echo),
+            br#"{"type":"ping"}"#,
+            "post-failure link still carries frames"
+        );
+        pair.client.hang_up();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert_eq!(lock(&claims.entries).len(), 0, "claim released at link end");
     }
 
     #[tokio::test]
