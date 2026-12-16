@@ -37,9 +37,9 @@ _Auto-updated by CI (`bench` job, `scripts/bench-release.sh`) on 2026-12-15 — 
 <!-- BENCH:END -->
 
 <!-- OFFICIAL-TESTS:START -->
-### Official test suite pass rate: **100.0%** (382/382 active tests pass, 7 pending)
+### Official test suite pass rate: **100.0%** (383/383 active tests pass, 7 pending)
 
-_Auto-updated by CI (`official-tests` workflow) on 2026-12-15. Suites port upstream `packages/server/test` (v2.5.1) black-box; real upstream `bun test` A-class results are in `docs/upstream-shim.md`._
+_Auto-updated by CI (`official-tests` workflow) on 2026-12-16. Suites port upstream `packages/server/test` (v2.5.1) black-box; real upstream `bun test` A-class results are in `docs/upstream-shim.md`._
 
 | Suite | Pass | Fail | Pending |
 |---|---:|---:|---:|
@@ -54,11 +54,11 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-15. Suites port upstr
 | official_r10 | 3 | 0 | 0 |
 | official_r10b | 4 | 0 | 0 |
 | official_r10c | 2 | 0 | 0 |
-| official_security | 31 | 0 | 0 |
+| official_security | 32 | 0 | 0 |
 | official_session | 10 | 0 | 0 |
 | official_session2 | 38 | 0 | 0 |
 | official_session_stream | 7 | 0 | 0 |
-| **Total** | **382** | **0** | **7** |
+| **Total** | **383** | **0** | **7** |
 <!-- OFFICIAL-TESTS:END -->
 
 ## Performance
