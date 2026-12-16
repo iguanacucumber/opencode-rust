@@ -4150,7 +4150,11 @@ mod tests {
         let names = |defs: Vec<ToolDef>| defs.into_iter().map(|d| d.name).collect::<Vec<_>>();
         let all = names(tool_defs());
         let write_config = |policies: &str| {
-            write_fixture(&dir, "opencode.json", &format!(r#"{{"policies":[{policies}]}}"#));
+            write_fixture(
+                &dir,
+                "opencode.json",
+                &format!(r#"{{"experimental":{{"todo":true}},"policies":[{policies}]}}"#),
+            );
         };
 
         // Whole-action deny hides bash only; glob matching is upstream's.
