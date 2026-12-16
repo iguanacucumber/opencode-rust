@@ -1713,6 +1713,132 @@ pub(crate) async fn shim_request_tracing(body: axum::body::Bytes) -> impl IntoRe
     .into_response()
 }
 
+/// Per-instance handoff decision state for the `pty_handoff` seam
+/// (`persistent-pty-handoff.test.ts`): Rust owns begin/cap/reset/single-
+/// flight-role decisions; prepare/pty closures + signal run TS-side.
+#[derive(Debug, Clone)]
+pub(crate) struct PtyHandoffSeamState {
+    pub(crate) explicit_cap_ms: Option<Option<u64>>,
+    pub(crate) active: bool,
+    pub(crate) cached: bool,
+    pub(crate) in_flight: bool,
+}
+
+pub(crate) static PTY_HANDOFF_INSTANCES: std::sync::LazyLock<Mutex<HashMap<String, PtyHandoffSeamState>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Test-only seam for `makePersistentPtyHandoff`
+/// (`persistent-pty-handoff.test.ts`): per-instance begin/prepared/
+/// complete/shutdown decisions over an env-gated sync transport. The
+/// production HTTP handoff path (`pty_routes`) is untouched.
+pub(crate) async fn shim_pty_handoff(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |message: &str| {
+        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
+    };
+    let Some(id) = parsed.get("id").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+        return invalid("id is required");
+    };
+    let Some(op) = parsed.get("op").and_then(Value::as_str) else {
+        return invalid("op is required");
+    };
+    let snapshot = |state: &PtyHandoffSeamState, role: &str| {
+        json!({"role": role, "active": state.active, "cached": state.cached, "inFlight": state.in_flight})
+    };
+    match op {
+        "make" => {
+            let explicit_cap_ms = match parsed.get("timeoutKind").and_then(Value::as_str) {
+                Some("default") => None,
+                Some("null") => Some(None),
+                Some("explicit") => {
+                    let Some(ms) = parsed.get("timeoutMs").and_then(Value::as_u64) else {
+                        return invalid("explicit timeout requires timeoutMs");
+                    };
+                    Some(Some(ms))
+                }
+                _ => return invalid("timeoutKind must be default, explicit, or null"),
+            };
+            PTY_HANDOFF_INSTANCES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    id.to_string(),
+                    PtyHandoffSeamState {
+                        explicit_cap_ms,
+                        active: false,
+                        cached: false,
+                        in_flight: false,
+                    },
+                );
+            Json(json!({"ok": true})).into_response()
+        }
+        "begin" | "prepared" | "complete" | "shutdown" => {
+            let mut guard = PTY_HANDOFF_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = guard.get_mut(id) else {
+                return err_status(
+                    StatusCode::NOT_FOUND,
+                    json!({"message": format!("unknown pty handoff instance: {id}")}),
+                )
+                .into_response();
+            };
+            match op {
+                "begin" => {
+                    let role = if state.cached {
+                        "cached"
+                    } else if state.in_flight {
+                        "follower"
+                    } else {
+                        state.active = true;
+                        state.in_flight = true;
+                        "leader"
+                    };
+                    Json(snapshot(state, role)).into_response()
+                }
+                "prepared" => {
+                    let prepare_result = parsed.get("prepareResult");
+                    let cap_ms: Option<u64> = match state.explicit_cap_ms {
+                        Some(explicit) => explicit,
+                        None => {
+                            if prepare_result.and_then(Value::as_bool) == Some(true) {
+                                Some(crate::routes_misc::HANDOFF_DEFAULT_CAP_MS)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    Json(json!({
+                        "capMs": cap_ms,
+                        "message": crate::routes_misc::HANDOFF_TIMEOUT_MESSAGE,
+                    }))
+                    .into_response()
+                }
+                "complete" => {
+                    match parsed.get("outcome").and_then(Value::as_str) {
+                        Some("success") => {
+                            state.cached = true;
+                            state.in_flight = false;
+                        }
+                        Some("failure") => {
+                            state.active = false;
+                            state.cached = false;
+                            state.in_flight = false;
+                        }
+                        _ => return invalid("complete requires outcome success or failure"),
+                    }
+                    Json(snapshot(state, "complete")).into_response()
+                }
+                _ => {
+                    state.active = false;
+                    state.cached = false;
+                    state.in_flight = false;
+                    Json(snapshot(state, "shutdown")).into_response()
+                }
+            }
+        }
+        other => invalid(&format!("unknown pty handoff op: {other}")),
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1735,6 +1861,7 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/auth", post(shim_auth))
         .route("/__rust_shim/defect", post(shim_defect))
         .route("/__rust_shim/request_tracing", post(shim_request_tracing))
+        .route("/__rust_shim/pty_handoff", post(shim_pty_handoff))
 }
 
 pub(crate) async fn artifact_list(
