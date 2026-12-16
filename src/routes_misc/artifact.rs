@@ -3007,7 +3007,12 @@ pub(crate) async fn machine_link_upgrade(State(s): State<crate::AppState>, req: 
     // `machine_link_config_snapshot`); copied out before the
     // upgrade so no store lock is held across the socket's life.
     let config = machine_link_config_snapshot();
-    ws.on_upgrade(move |socket| crate::tunnel_ws::machine_link_ws_with_permit(socket, config, Some(permit)))
+    // Upstream `ws` server caps `maxPayload` at MAX_FRAME (65535):
+    // an oversized first message is refused at the WS layer with
+    // close 1009 before any Noise bytes are read
+    // (`handlers/machine.ts:323`, machine-link.test.ts:616).
+    ws.max_message_size(65_535)
+        .on_upgrade(move |socket| crate::tunnel_ws::machine_link_ws_with_permit(socket, config, Some(permit)))
         .into_response()
 }
 
