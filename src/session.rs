@@ -728,6 +728,7 @@ fn project_id_for_directory(directory: &str, server_directory: &str) -> String {
 
 impl Engine {
     pub fn new(registry: Arc<Registry>, bus: EventBus, db: Arc<Db>, directory: String) -> Self {
+        bus.attach_db(Arc::clone(&db));
         Self {
             registry,
             bus,
@@ -852,8 +853,7 @@ impl Engine {
                 messages_loaded: true,
             },
         );
-        self.bus.session_event("session.created", &id, info.clone());
-        self.record_event(&id, "session.created", &info);
+        self.emit_session_event(&id, "session.created", info.clone());
         Ok(info)
     }
 
@@ -1363,8 +1363,7 @@ impl Engine {
                 messages_loaded: true,
             },
         );
-        self.bus.session_event("session.created", &new_id, info.clone());
-        self.record_event(&new_id, "session.created", &info);
+        self.emit_session_event(&new_id, "session.created", info.clone());
         Ok(info)
     }
 
@@ -1963,8 +1962,7 @@ impl Engine {
             }
         }
         self.push_message_checked(id, msg.clone())?;
-        self.bus.session_event("session.compaction", id, msg.clone());
-        self.record_event(id, "session.compaction", &msg);
+        self.emit_session_event(id, "session.compaction", msg.clone());
         // Admit the pending compaction barrier upstream's runner would
         // settle (payload `{}`, delivery `steer`); a second compact
         // while one is still pending does not enqueue another.
@@ -2011,8 +2009,7 @@ impl Engine {
                 }
             }
         }
-        self.bus.session_event("session.updated", id, info.clone());
-        self.record_event(id, "session.updated", &info);
+        self.emit_session_event(id, "session.updated", info.clone());
         Ok(info)
     }
 
@@ -2191,8 +2188,7 @@ impl Engine {
         // the handler can surface the 500 defect shape; the message
         // is not kept in RAM in that case.
         self.push_message_checked(id, msg.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        self.bus.session_event("session.synthetic", id, msg.clone());
-        self.record_event(id, "session.synthetic", &msg);
+        self.emit_session_event(id, "session.synthetic", msg.clone());
         Ok(msg)
     }
 
@@ -2409,8 +2405,7 @@ impl Engine {
             }
         }
         let data = serde_json::json!({"inboxID": item.id, "item": item.to_wire()});
-        self.bus.session_event("session.inbox.enqueued", id, data.clone());
-        self.record_event(id, "session.inbox.enqueued", &data);
+        self.emit_session_event(id, "session.inbox.enqueued", data.clone());
         Ok(item)
     }
 
@@ -2488,8 +2483,7 @@ impl Engine {
                 tracing::error!("failed to release blob refs for cancelled inbox item {inbox_id} in session {id}: {e}");
             }
             let data = serde_json::json!({"inboxID": inbox_id});
-            self.bus.session_event("session.inbox.cancelled", id, data.clone());
-            self.record_event(id, "session.inbox.cancelled", &data);
+            self.emit_session_event(id, "session.inbox.cancelled", data.clone());
         }
         Ok(removed)
     }
@@ -2538,8 +2532,7 @@ impl Engine {
                 }
             }
             let data = serde_json::json!({"inboxID": inbox_id, "delivery": delivery});
-            self.bus.session_event("session.inbox.delivery.changed", id, data.clone());
-            self.record_event(id, "session.inbox.delivery.changed", &data);
+            self.emit_session_event(id, "session.inbox.delivery.changed", data.clone());
         }
         Ok(found)
     }
@@ -2880,9 +2873,35 @@ impl Engine {
             "time": {"created": now_ms(), "completed": now_ms()}
         });
         self.push_message(session_id, msg.clone());
-        self.bus.session_event("session.execution.failed", session_id, msg.clone());
-        self.record_event(session_id, "session.execution.failed", &msg);
+        self.emit_session_event(session_id, "session.execution.failed", msg.clone());
         msg
+    }
+
+    /// Publish a session event on the live bus and persist it in the
+    /// durable event log using the same per-aggregate sequence carried by
+    /// the live durable envelope (upstream bus.ts allocates + publishes +
+    /// persists in one step). Transport/storage failures are logged only,
+    /// matching [`Engine::record_event`].
+    pub(crate) fn emit_session_event(&self, session_id: &str, ty: &str, data: Value) {
+        let envelope = self.bus.envelope(ty, Some(session_id), data.clone());
+        let durable = envelope.get("durable").and_then(Value::as_object);
+        let durable_seq = durable.and_then(|d| d.get("seq")).and_then(Value::as_i64);
+        let durable_agg = durable
+            .and_then(|d| d.get("aggregateID"))
+            .and_then(Value::as_str)
+            .unwrap_or(session_id)
+            .to_string();
+        self.bus.publish(envelope);
+        let result = match durable_seq {
+            Some(seq) => self
+                .db
+                .insert_event_with_durable_seq(Some(session_id), ty, &data, &durable_agg, seq),
+            None => self.db.insert_event(Some(session_id), ty, &data),
+        };
+        if let Err(e) = result {
+            let code = crate::storage::primary_storage_code(&e);
+            tracing::error!("{}", format_record_event_failure(ty, session_id, code));
+        }
     }
 
     /// Persist an event row. Log-and-continue for every failure,
@@ -3397,8 +3416,7 @@ impl Engine {
         }
         self.push_message(session_id, user_msg);
         let delivered = serde_json::json!({"inboxID": user_id});
-        self.bus.session_event("session.inbox.delivered", session_id, delivered.clone());
-        self.record_event(session_id, "session.inbox.delivered", &delivered);
+        self.emit_session_event(session_id, "session.inbox.delivered", delivered.clone());
 
         // Resolve the model/provider for this step. An explicitly
         // requested but unknown model/provider settles immediately as
@@ -3559,8 +3577,7 @@ impl Engine {
                         first_token_at.get_or_insert_with(now_ms);
                         text_out.push_str(&t);
                         let data = serde_json::json!({"assistantMessageID": assistant_id, "ordinal": 0, "delta": t});
-                        self.bus.session_event("session.text.delta", session_id, data.clone());
-                        self.record_event(session_id, "session.text.delta", &data);
+                        self.emit_session_event(session_id, "session.text.delta", data.clone());
                     }
                     Ok(StreamEvent::ReasoningDelta(t)) => {
                         if !block_order.contains(&"reasoning") {
@@ -3569,8 +3586,7 @@ impl Engine {
                         first_token_at.get_or_insert_with(now_ms);
                         reasoning_out.push_str(&t);
                         let data = serde_json::json!({"assistantMessageID": assistant_id, "ordinal": 0, "delta": t});
-                        self.bus.session_event("session.reasoning.delta", session_id, data.clone());
-                        self.record_event(session_id, "session.reasoning.delta", &data);
+                        self.emit_session_event(session_id, "session.reasoning.delta", data.clone());
                     }
                     Ok(StreamEvent::ToolCallDelta {
                         index,
@@ -3676,8 +3692,7 @@ impl Engine {
                         Some(serde_json::json!({"type": "provider.transport", "message": text})),
                     );
                     self.push_message(session_id, assistant.clone());
-                    self.bus.session_event("session.execution.failed", session_id, assistant.clone());
-                    self.record_event(session_id, "session.execution.failed", &assistant);
+                    self.emit_session_event(session_id, "session.execution.failed", assistant.clone());
                     return Err(e);
                 }
                 // Malformed args: fall through without an assistant error.
@@ -3864,8 +3879,7 @@ impl Engine {
                                 // the `permission.asked` event finds the
                                 // request (and its waiter) already in place.
                                 let mut reply_rx = crate::routes_misc::register_permission_request(wire.clone());
-                                self.bus.session_event("permission.asked", session_id, wire.clone());
-                                self.record_event(session_id, "permission.asked", &wire);
+                                self.emit_session_event(session_id, "permission.asked", wire.clone());
                                 match wait_permission_reply(&self.cancelled, session_id, &mut reply_rx).await {
                                     PermissionWaitOutcome::Allowed => {}
                                     PermissionWaitOutcome::Rejected(feedback) => {
@@ -4250,8 +4264,7 @@ impl Engine {
                     "content": [{"type": "text", "text": result}],
                     "executed": false,
                 });
-                self.bus.session_event("session.tool.success", session_id, data.clone());
-                self.record_event(session_id, "session.tool.success", &data);
+                self.emit_session_event(session_id, "session.tool.success", data.clone());
             }
             for (cid, name, _input, error) in &failed_calls {
                 let data = serde_json::json!({
@@ -4261,8 +4274,7 @@ impl Engine {
                     "error": error,
                     "executed": false,
                 });
-                self.bus.session_event("session.tool.failed", session_id, data.clone());
-                self.record_event(session_id, "session.tool.failed", &data);
+                self.emit_session_event(session_id, "session.tool.failed", data.clone());
             }
 
             if finish == "content-filter" {
@@ -5666,8 +5678,7 @@ impl Engine {
         }
         self.set_revert_state(id, Some(&revert))?;
         let data = serde_json::json!({"sessionID": id, "revert": revert.clone()});
-        self.bus.session_event("session.revert.staged", id, data.clone());
-        self.record_event(id, "session.revert.staged", &data);
+        self.emit_session_event(id, "session.revert.staged", data.clone());
         Ok(revert)
     }
 
@@ -5688,8 +5699,7 @@ impl Engine {
         }
         let cleared = self.set_revert_state(id, None)?;
         let data = serde_json::json!({"sessionID": id});
-        self.bus.session_event("session.revert.cleared", id, data.clone());
-        self.record_event(id, "session.revert.cleared", &data);
+        self.emit_session_event(id, "session.revert.cleared", data.clone());
         Ok(cleared)
     }
 
@@ -5753,8 +5763,7 @@ impl Engine {
         }
         let committed = self.set_revert_state(id, None)?;
         let data = serde_json::json!({"sessionID": id, "to": message_id});
-        self.bus.session_event("session.revert.committed", id, data.clone());
-        self.record_event(id, "session.revert.committed", &data);
+        self.emit_session_event(id, "session.revert.committed", data.clone());
         Ok(committed)
     }
 
@@ -6268,7 +6277,7 @@ impl Engine {
         let mut out: Vec<Value> = Vec::new();
         let mut since: i64 = 0;
         loop {
-            let batch = match self.db.list_events(since, 512) {
+            let batch = match self.db.list_events_log(since, 512) {
                 Ok(batch) => batch,
                 Err(_) => break,
             };
@@ -6280,7 +6289,7 @@ impl Engine {
             for event in &batch {
                 if event.get("sessionID").and_then(|v| v.as_str()) == Some(id) {
                     out.push(serde_json::json!({
-                        "seq": event.get("seq").cloned().unwrap_or(Value::Null),
+                        "seq": event.get("logSeq").cloned().or_else(|| event.get("seq").cloned()).unwrap_or(Value::Null),
                         "type": event.get("type").cloned().unwrap_or(Value::Null),
                         "data": event.get("data").cloned().unwrap_or(Value::Null),
                         "time": event.get("time").cloned().unwrap_or_else(|| serde_json::json!({"created": 0})),

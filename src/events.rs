@@ -9,11 +9,14 @@
 //! `durable: {aggregateID, seq, version}`. There is no top-level
 //! `seq` on any variant — `seq` exists only inside `durable`.
 //!
-//! [`EventBus::envelope`] therefore emits exactly the common required
-//! core `id` + `created` + `type` + `data`, with `sessionID` inside
-//! `data` for session-scoped events. It omits `durable`, `metadata`
-//! and `location`: the envelope has no inputs for them, and inventing
-//! an aggregate ID or seq would fabricate durable state.
+//! [`EventBus::envelope`] emits the common core `id` + `created` +
+//! `type` + `data` (with `sessionID` inside `data` for session-scoped
+//! events) and, for the 48 durable variants, `durable:
+//! {aggregateID, seq, version}` with a persisted per-aggregate sequence
+//! (`event_sequences`, allocated through an attached `Db`; standalone
+//! buses keep an in-memory per-aggregate counter for unit tests). The
+//! `metadata` and `location` optional envelope fields are still omitted
+//! unless callers insert them explicitly (e.g. plugin RPC location).
 
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -687,6 +690,39 @@ impl Drop for FilteredSubscription {
     }
 }
 
+/// Per-aggregate durable event sequence source shared by all clones of an
+/// [`EventBus`]. Once [`EventBus::attach_db`] installs the engine's SQLite
+/// store, allocation uses the persistent `event_sequences` table (matching
+/// `/log`); standalone unit-test buses fall back to an in-memory map.
+#[derive(Default)]
+struct DurableState {
+    db: Mutex<Option<Arc<crate::storage::Db>>>,
+    memory: Mutex<HashMap<String, i64>>,
+}
+
+impl DurableState {
+    fn next_seq(&self, aggregate_id: &str) -> i64 {
+        let attached = self.db.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(db) = attached {
+            match db.next_durable_seq(aggregate_id) {
+                Ok(seq) => {
+                    let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+                    let slot = memory.entry(aggregate_id.to_string()).or_insert(0);
+                    *slot = (*slot).max(seq);
+                    return seq;
+                }
+                Err(error) => {
+                    tracing::warn!("durable event sequence allocation failed for aggregate {aggregate_id}: {error}");
+                }
+            }
+        }
+        let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = memory.entry(aggregate_id.to_string()).or_insert(0);
+        *slot += 1;
+        *slot
+    }
+}
+
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<Value>,
@@ -710,6 +746,9 @@ pub struct EventBus {
     /// [`Self::subscribe`] (and `session_event` publishers feeding
     /// them) keep the exact pre-existing broadcast shape/semantics.
     filtered: Arc<FilteredRegistry>,
+    /// Shared durable event sequence allocator (persistent when a `Db` is
+    /// attached by `Engine::new`).
+    durable: Arc<DurableState>,
 }
 
 impl Default for EventBus {
@@ -729,9 +768,34 @@ impl EventBus {
             space_bus,
             streams: Arc::new(StreamRegistry::new()),
             filtered: Arc::new(FilteredRegistry::new()),
+            durable: Arc::new(DurableState::default()),
         }
     }
-    pub fn publish(&self, event: Value) {
+
+    /// Attach the engine's persistent store for per-aggregate durable event
+    /// sequence allocation. Shared across clones of this bus.
+    pub fn attach_db(&self, db: Arc<crate::storage::Db>) {
+        *self.durable.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db);
+    }
+
+    pub fn publish(&self, mut event: Value) {
+        // Raw bus publishes (not built through `envelope`) still get the
+        // required durable block for durable variants: allocate the next
+        // per-aggregate sequence and attach `{aggregateID, seq, version}`.
+        if event.get("durable").is_none()
+            && let Some(ty) = event.get("type").and_then(Value::as_str).map(str::to_owned)
+            && let Some(version) = crate::types::durable_event_version(&ty)
+        {
+            let data = event.get("data").cloned().unwrap_or(Value::Null);
+            let aggregate = crate::types::durable_aggregate_id(&ty, None, &data);
+            let seq = self.durable.next_seq(&aggregate);
+            if let Some(obj) = event.as_object_mut() {
+                obj.insert(
+                    "durable".to_string(),
+                    serde_json::json!({"aggregateID": aggregate, "seq": seq, "version": version}),
+                );
+            }
+        }
         // Pre-offer filtering for SSE subscribers first (only
         // matching, public events are queued per subscriber, each
         // offered the same once-encoded `Arc<str>` frame), then
@@ -878,12 +942,24 @@ impl EventBus {
         if let Some(session_id) = session_id {
             inner.insert("sessionID".to_string(), Value::String(session_id.to_string()));
         }
-        serde_json::json!({
+        let data_value = Value::Object(inner);
+        let mut envelope = serde_json::json!({
             "id": event_id(),
             "created": created_ms(),
             "type": ty,
-            "data": Value::Object(inner),
-        })
+            "data": data_value,
+        });
+        if let Some(version) = crate::types::durable_event_version(ty) {
+            let aggregate = crate::types::durable_aggregate_id(ty, session_id, &data_value);
+            let seq = self.durable.next_seq(&aggregate);
+            if let Some(obj) = envelope.as_object_mut() {
+                obj.insert(
+                    "durable".to_string(),
+                    serde_json::json!({"aggregateID": aggregate, "seq": seq, "version": version}),
+                );
+            }
+        }
+        envelope
     }
 
     /// Build the initial `server.connected` payload sent as the first
@@ -1075,10 +1151,14 @@ mod tests {
         let mut rx = bus.subscribe();
         bus.session_event("session.created", "ses_9", serde_json::json!({"slug": "a"}));
         let ev = rx.try_recv().expect("session_event published");
-        assert_eq!(sorted_keys(&ev), ["created", "data", "id", "type"]);
+        assert_eq!(sorted_keys(&ev), ["created", "data", "durable", "id", "type"]);
         assert_eq!(ev["type"], "session.created");
         assert_eq!(sorted_keys(&ev["data"]), ["sessionID", "slug"]);
         assert_eq!(ev["data"]["sessionID"], "ses_9");
+        assert_eq!(
+            ev["durable"],
+            serde_json::json!({"aggregateID": "ses_9", "seq": 1, "version": 1})
+        );
     }
 
     #[test]
@@ -1548,6 +1628,115 @@ mod tests {
     }
 
     #[test]
+    fn durable_type_table_matches_spec_and_version_map() {
+        assert_eq!(crate::types::DURABLE_EVENT_TYPES.len(), 48);
+        let mut v2: Vec<&str> = crate::types::DURABLE_EVENT_TYPES
+            .iter()
+            .copied()
+            .filter(|ty| crate::types::durable_event_version(ty) == Some(2))
+            .collect();
+        v2.sort_unstable();
+        assert_eq!(
+            v2,
+            [
+                "session.deleted",
+                "session.forked",
+                "session.instructions.updated",
+                "session.tool.failed",
+                "session.tool.success",
+            ]
+        );
+        for ty in crate::types::DURABLE_EVENT_TYPES {
+            assert_eq!(crate::types::durable_event_version(ty).is_some(), true, "{ty}");
+            let envelope = EventBus::new().envelope(ty, Some("ses_v"), json!({}));
+            assert_eq!(sorted_keys(&envelope), ["created", "data", "durable", "id", "type"], "{ty}");
+            assert_eq!(envelope["durable"]["aggregateID"], "ses_v", "{ty}");
+            assert_eq!(envelope["durable"]["seq"], 1, "{ty}");
+            assert_eq!(envelope["durable"]["version"], crate::types::durable_event_version(ty).unwrap(), "{ty}");
+        }
+        for ty in [
+            "session.text.delta",
+            "session.reasoning.delta",
+            "session.tool.input.delta",
+            "session.tool.progress",
+            "session.compaction.delta",
+            "session.status",
+            "session.idle",
+            "session.updated",
+            "permission.asked",
+            "credential.updated",
+            "shell.created",
+        ] {
+            assert_eq!(crate::types::durable_event_version(ty), None, "{ty}");
+            let envelope = EventBus::new().envelope(ty, Some("ses_v"), json!({}));
+            assert_eq!(sorted_keys(&envelope), ["created", "data", "id", "type"], "{ty}");
+        }
+    }
+
+    #[test]
+    fn durable_sequences_are_per_aggregate_and_skip_transient_events() {
+        let bus = EventBus::new();
+        let first = bus.envelope("session.created", Some("ses_a"), json!({}));
+        let transient = bus.envelope("session.text.delta", Some("ses_a"), json!({"delta": "x"}));
+        let second = bus.envelope("session.renamed", Some("ses_a"), json!({"title": "t"}));
+        let other = bus.envelope("session.created", Some("ses_b"), json!({}));
+        assert_eq!(first["durable"], json!({"aggregateID": "ses_a", "seq": 1, "version": 1}));
+        assert!(transient.get("durable").is_none(), "transient event must not carry durable");
+        assert_eq!(second["durable"], json!({"aggregateID": "ses_a", "seq": 2, "version": 1}));
+        assert_eq!(other["durable"], json!({"aggregateID": "ses_b", "seq": 1, "version": 1}));
+        let v2 = bus.envelope("session.tool.success", Some("ses_a"), json!({}));
+        assert_eq!(v2["durable"], json!({"aggregateID": "ses_a", "seq": 3, "version": 2}));
+        let deleted = bus.envelope("session.deleted", Some("ses_a"), json!({}));
+        assert_eq!(deleted["durable"], json!({"aggregateID": "ses_a", "seq": 4, "version": 2}));
+        // worktree.resolved has no sessionID; its aggregate is projectID.
+        let worktree = bus.envelope("worktree.resolved", None, json!({"projectID": "prj_1"}));
+        assert_eq!(worktree["durable"], json!({"aggregateID": "prj_1", "seq": 1, "version": 1}));
+    }
+
+    #[test]
+    fn raw_publish_enriches_durable_events_once_and_filtered_frames_share_it() {
+        let bus = EventBus::new();
+        let mut sub = bus.subscribe_filtered(Some(vec!["session.created".to_string()]));
+        bus.publish(json!({"type": "session.created", "data": {"sessionID": "ses_raw"}}));
+        let frame = sub.try_recv().expect("filtered durable frame");
+        let parsed: Value = serde_json::from_str(&frame).expect("valid frame");
+        assert_eq!(
+            parsed["durable"],
+            json!({"aggregateID": "ses_raw", "seq": 1, "version": 1})
+        );
+        // Already-durable envelopes are not renumbered by publish.
+        let prepared = bus.envelope("session.created", Some("ses_raw"), json!({"already": true}));
+        assert_eq!(prepared["durable"]["seq"], 2);
+        bus.publish(prepared);
+        let frame = sub.try_recv().expect("second filtered frame");
+        let parsed: Value = serde_json::from_str(&frame).expect("valid frame");
+        assert_eq!(parsed["durable"], json!({"aggregateID": "ses_raw", "seq": 2, "version": 1}));
+        // Non-durable raw publish untouched.
+        bus.publish(json!({"type": "session.text.delta", "data": {"sessionID": "ses_raw", "delta": "x"}}));
+        let mut all = bus.subscribe();
+        bus.publish(json!({"type": "session.text.delta", "data": {"sessionID": "ses_raw", "delta": "y"}}));
+        let ev = all.try_recv().expect("raw transient");
+        assert!(ev.get("durable").is_none());
+    }
+
+    #[test]
+    fn durable_sequence_persists_across_bus_instances_via_attached_db() {
+        use std::sync::Arc;
+        let db = Arc::new(crate::storage::Db::in_memory().expect("in-memory db"));
+        let first_bus = EventBus::new();
+        first_bus.attach_db(Arc::clone(&db));
+        let ev1 = first_bus.envelope("session.created", Some("ses_db"), json!({}));
+        assert_eq!(ev1["durable"]["seq"], 1);
+        let ev2 = first_bus.envelope("session.renamed", Some("ses_db"), json!({}));
+        assert_eq!(ev2["durable"]["seq"], 2);
+        // A fresh bus (server restart) attached to the same store continues.
+        let second_bus = EventBus::new();
+        second_bus.attach_db(db);
+        let ev3 = second_bus.envelope("session.archived", Some("ses_db"), json!({}));
+        assert_eq!(ev3["durable"]["seq"], 3);
+    }
+
+    #[test]
     fn execution_helpers_emit_minimal_session_id_data() {
         let bus = EventBus::new();
         let cases = [
@@ -1558,13 +1747,18 @@ mod tests {
             // durable; see execution_failed docs).
             (bus.execution_failed("ses_1"), "session.execution.failed"),
         ];
-        for (ev, ty) in cases {
-            assert_eq!(sorted_keys(&ev), ["created", "data", "id", "type"], "{ty}");
+        for (index, (ev, ty)) in cases.into_iter().enumerate() {
+            assert_eq!(sorted_keys(&ev), ["created", "data", "durable", "id", "type"], "{ty}");
             assert!(ev["id"].as_str().expect("id is a string").starts_with("evt_"), "{ty}");
             assert!(ev["created"].is_number(), "{ty}");
             assert_eq!(ev["type"], ty);
             assert_eq!(sorted_keys(&ev["data"]), ["sessionID"], "{ty}");
             assert_eq!(ev["data"]["sessionID"], "ses_1", "{ty}");
+            assert_eq!(
+                ev["durable"],
+                serde_json::json!({"aggregateID": "ses_1", "seq": index as i64 + 1, "version": 1}),
+                "{ty}"
+            );
         }
     }
 
@@ -1837,7 +2031,10 @@ mod space_bus_tests {
         assert_eq!(space_rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
         assert_eq!(
             main_rx.try_recv().expect("main publish received"),
-            json!({"type": "session.created"})
+            json!({
+                "type": "session.created",
+                "durable": {"aggregateID": "", "seq": 1, "version": 1}
+            })
         );
 
         bus.publish_space("alpha", json!({"key": "k"}));
@@ -2459,14 +2656,16 @@ mod filtered_subscription_tests {
 
         // Public but filtered out for `creds`; delivered to `all` and broadcast.
         bus.publish(json!({"type": "session.created", "data": {}}));
-        assert_eq!(
-            decoded(&all.try_recv().expect("public delivered")),
-            json!({"type": "session.created", "data": {}})
-        );
+        let expected_created = json!({
+            "type": "session.created",
+            "data": {},
+            "durable": {"aggregateID": "", "seq": 1, "version": 1}
+        });
+        assert_eq!(decoded(&all.try_recv().expect("public delivered")), expected_created);
         assert_eq!(creds.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         assert_eq!(
             raw.try_recv().expect("broadcast unchanged"),
-            json!({"type": "session.created", "data": {}})
+            expected_created
         );
 
         // Matching type reaches both filtered subs (+ broadcast).
@@ -2493,10 +2692,10 @@ mod filtered_subscription_tests {
         let mut fast = bus.subscribe_filtered(None);
 
         for i in 0..SUBSCRIBER_CAPACITY + 8 {
-            bus.publish(json!({"type": "session.created", "data": {"i": i}}));
+            bus.publish(json!({"type": "session.status", "data": {"i": i}}));
             assert_eq!(
                 decoded(&fast.try_recv().expect("fast receiver keeps up")),
-                json!({"type": "session.created", "data": {"i": i}}),
+                json!({"type": "session.status", "data": {"i": i}}),
             );
         }
         assert!(slow.is_lagged(), "slow matching-event overflow lag-closes only it");
@@ -2508,10 +2707,10 @@ mod filtered_subscription_tests {
         );
         assert_eq!(bus.filtered_subscriber_count(), 1, "lagged subscriber unregistered at overflow");
 
-        bus.publish(json!({"type": "session.created", "data": {"sentinel": true}}));
+        bus.publish(json!({"type": "session.status", "data": {"sentinel": true}}));
         assert_eq!(
             decoded(&fast.try_recv().expect("fast unaffected")),
-            json!({"type": "session.created", "data": {"sentinel": true}}),
+            json!({"type": "session.status", "data": {"sentinel": true}}),
         );
         assert_eq!(
             slow.try_recv(),
@@ -2554,10 +2753,13 @@ mod filtered_subscription_tests {
         let mut filtered_out = bus.subscribe_filtered(Some(vec!["credential.switched".to_string()]));
 
         let ev = json!({"id": "evt_1", "created": 1, "type": "session.created", "data": {"sessionID": "ses_1"}});
-        // Byte-identical to the pre-change per-connection encode:
-        // `encode_event` is `serde_json::to_string` with `"{}"` fallback.
-        let expected = encode_event(&ev);
-        assert_eq!(expected, serde_json::to_string(&ev).expect("event serializes"));
+        // publish enriches durable variants with the per-aggregate block;
+        // encode_event remains serde_json::to_string with `"{}"` fallback.
+        let expected = encode_event(&json!({
+            "id": "evt_1", "created": 1, "type": "session.created",
+            "data": {"sessionID": "ses_1"},
+            "durable": {"aggregateID": "ses_1", "seq": 1, "version": 1}
+        }));
         bus.publish(ev);
 
         let a = unfiltered.try_recv().expect("unfiltered receives frame");

@@ -8,6 +8,33 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated, parent_id, location_json, metadata_json, permissions_json, time_archived, revert_json";
 
+fn allocate_durable_seq_on(conn: &Connection, aggregate_id: &str) -> rusqlite::Result<i64> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT seq FROM event_sequences WHERE aggregate_id = ?1",
+            [aggregate_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let next = match existing {
+        Some(seq) => seq + 1,
+        None => {
+            let recorded: Option<i64> = conn.query_row(
+                "SELECT MAX(aggregate_seq) FROM events WHERE aggregate_id = ?1",
+                [aggregate_id],
+                |r| r.get(0),
+            )?;
+            recorded.unwrap_or(0) + 1
+        }
+    };
+    conn.execute(
+        "INSERT INTO event_sequences(aggregate_id, seq) VALUES(?1, ?2) \
+         ON CONFLICT(aggregate_id) DO UPDATE SET seq = excluded.seq",
+        rusqlite::params![aggregate_id, next],
+    )?;
+    Ok(next)
+}
+
 fn next_message_seq_on(conn: &Connection, session_id: &str) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT COALESCE(MAX(COALESCE(seq, rowid)), 0) + 1 FROM messages WHERE session_id = ?1",
@@ -1466,7 +1493,9 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0, enqueued_seq INTEGER DEFAULT 0);
          CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_id, time_created);
          CREATE TABLE IF NOT EXISTS events (
-           seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
+           seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER, aggregate_id TEXT, aggregate_seq INTEGER);
+         CREATE TABLE IF NOT EXISTS event_sequences (
+           aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS blobs (
            hash TEXT PRIMARY KEY, mime TEXT, data BLOB, created INTEGER);
          CREATE TABLE IF NOT EXISTS blob_catalog (
@@ -1498,6 +1527,28 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     // so `session.revert.committed` can drop pending items from the boundary
     // onward (upstream `SessionInbox.enqueued_seq`). Legacy rows keep 0.
     let _ = conn.execute("ALTER TABLE inbox_items ADD COLUMN enqueued_seq INTEGER DEFAULT 0", []);
+    // Durable event per-aggregate sequences (upstream bus.ts event_sequences):
+    // events keep their global autoincrement `seq` for storage ordering, and
+    // carry the per-aggregate `aggregate_seq` used by `/api/event` durable
+    // envelopes and `/log`. Backfill pre-existing rows once per session.
+    for col in ["aggregate_id TEXT", "aggregate_seq INTEGER"] {
+        let _ = conn.execute(&format!("ALTER TABLE events ADD COLUMN {col}"), []);
+    }
+    let _ = conn.execute("CREATE TABLE IF NOT EXISTS event_sequences (aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)", []);
+    let _ = conn.execute_batch(
+        "WITH ordered AS (
+             SELECT seq, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq) AS rn
+             FROM events WHERE session_id IS NOT NULL AND aggregate_seq IS NULL
+         )
+         UPDATE events SET aggregate_id = COALESCE(aggregate_id, session_id),
+                           aggregate_seq = (SELECT rn FROM ordered WHERE ordered.seq = events.seq)
+         WHERE seq IN (SELECT seq FROM ordered);
+         INSERT INTO event_sequences(aggregate_id, seq)
+             SELECT aggregate_id, MAX(aggregate_seq) FROM events
+             WHERE aggregate_id IS NOT NULL AND aggregate_seq IS NOT NULL
+             GROUP BY aggregate_id
+             ON CONFLICT(aggregate_id) DO UPDATE SET seq = MAX(event_sequences.seq, excluded.seq);",
+    );
     // DBs created before the r10 blob wire columns: add them (no-op if
     // present, incl. fresh DBs whose CREATE above already has them).
     migrate_blob_catalog(conn);
@@ -2243,12 +2294,96 @@ impl Db {
             .and_then(|v| v.as_i64())
             .or_else(|| data.get("time_created").and_then(|v| v.as_i64()))
             .unwrap_or_else(now_ms);
-        let c = self.conn.lock().unwrap();
+        let durable = crate::types::durable_event_version(ty);
+        let mut c = self.conn.lock().unwrap();
+        if durable.is_some() {
+            let aggregate = crate::types::durable_aggregate_id(ty, session_id, data);
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let aggregate_seq = allocate_durable_seq_on(&tx, &aggregate)?;
+            tx.execute(
+                "INSERT INTO events(session_id, type, data_json, time_created, aggregate_id, aggregate_seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![session_id, ty, data.to_string(), created, aggregate, aggregate_seq],
+            )?;
+            let seq = tx.last_insert_rowid();
+            tx.commit()?;
+            return Ok(seq);
+        }
         c.execute(
             "INSERT INTO events(session_id, type, data_json, time_created) VALUES(?1, ?2, ?3, ?4)",
             rusqlite::params![session_id, ty, data.to_string(), created],
         )?;
         Ok(c.last_insert_rowid())
+    }
+
+    /// Next per-aggregate durable event sequence (persisted in
+    /// `event_sequences`; upstream bus.ts event sequence allocation).
+    pub fn next_durable_seq(&self, aggregate_id: &str) -> anyhow::Result<i64> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seq = allocate_durable_seq_on(&tx, aggregate_id)?;
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    /// Persist an event row with a preallocated durable aggregate sequence
+    /// (the live `EventBus` envelope already carries it, so the log and SSE
+    /// frames share one sequence). Keeps `event_sequences` at least `seq`.
+    pub fn insert_event_with_durable_seq(
+        &self,
+        session_id: Option<&str>,
+        ty: &str,
+        data: &Value,
+        aggregate_id: &str,
+        aggregate_seq: i64,
+    ) -> anyhow::Result<i64> {
+        let created = data
+            .pointer("/time/created")
+            .and_then(|v| v.as_i64())
+            .or_else(|| data.get("time_created").and_then(|v| v.as_i64()))
+            .unwrap_or_else(now_ms);
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO event_sequences(aggregate_id, seq) VALUES(?1, ?2) \
+             ON CONFLICT(aggregate_id) DO UPDATE SET seq = MAX(event_sequences.seq, excluded.seq)",
+            rusqlite::params![aggregate_id, aggregate_seq],
+        )?;
+        tx.execute(
+            "INSERT INTO events(session_id, type, data_json, time_created, aggregate_id, aggregate_seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![session_id, ty, data.to_string(), created, aggregate_id, aggregate_seq],
+        )?;
+        let seq = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    /// Event rows for `/api/experimental/session/{id}/log`: same shape as
+    /// [`Db::list_events`] plus `logSeq`, the event's durable aggregate seq
+    /// when present (fallback: global seq for legacy/non-durable rows).
+    pub fn list_events_log(&self, since_seq: i64, limit: usize) -> anyhow::Result<Vec<Value>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT seq, session_id, type, data_json, time_created, aggregate_seq FROM events \
+             WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(rusqlite::params![since_seq, limit], |r| {
+            let seq: i64 = r.get(0)?;
+            let session_id: Option<String> = r.get(1)?;
+            let ty: Option<String> = r.get(2)?;
+            let data: Value = r
+                .get::<_, Option<String>>(3)?
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or(Value::Null);
+            let created: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
+            let aggregate_seq: Option<i64> = r.get(5)?;
+            Ok(serde_json::json!({
+                "seq": seq, "logSeq": aggregate_seq.unwrap_or(seq),
+                "sessionID": session_id, "type": ty, "data": data,
+                "time": {"created": created}
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Events with `seq > since_seq`, ASC by `seq`, at most `limit` of them.

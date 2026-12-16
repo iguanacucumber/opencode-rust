@@ -648,6 +648,102 @@ fn event_sse_triggered_frame_framing_and_envelope() {
     );
 }
 
+/// Durable V2Event envelope on the live `GET /api/event` stream:
+/// per-aggregate seq starts at 1, increments across durable session events,
+/// resets for another session, and matches `/log` ordering/`after` filtering.
+#[test]
+fn event_sse_durable_envelope_per_aggregate_seq_and_version() {
+    let server = start_server();
+    let port = server.port;
+    let mut conn = connect_sse(port, "/api/event");
+    let session_id = create_session(port);
+
+    let mut frame = conn.read_frame(Duration::from_secs(5));
+    while !(frame.contains("\"type\":\"session.created\"") && frame.contains(&session_id)) {
+        frame = conn.read_frame(Duration::from_secs(5));
+    }
+    assert_contains(
+        &frame,
+        &format!("\"durable\":{{\"aggregateID\":\"{session_id}\",\"seq\":1,\"version\":1}}"),
+        "session.created durable envelope seq 1 version 1",
+    );
+
+    // Synthetic route emits two durable events on the same aggregate:
+    // session.synthetic (seq 2) then session.inbox.enqueued (seq 3).
+    let resp = post_json(
+        port,
+        &format!("/api/session/{session_id}/synthetic"),
+        "{\"text\":\"durable event\",\"resume\":false}",
+    );
+    assert_eq!(resp.status, 200, "synthetic body: {}", resp.body);
+    let mut saw_synthetic = false;
+    let mut saw_enqueued = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!saw_synthetic || !saw_enqueued) && Instant::now() < deadline {
+        let frame = conn.read_frame(Duration::from_secs(5));
+        if frame.contains("\"type\":\"session.synthetic\"") && frame.contains(&session_id) {
+            assert_contains(
+                &frame,
+                &format!("\"durable\":{{\"aggregateID\":\"{session_id}\",\"seq\":2,\"version\":1}}"),
+                "session.synthetic durable seq 2",
+            );
+            saw_synthetic = true;
+        }
+        if frame.contains("\"type\":\"session.inbox.enqueued\"") && frame.contains(&session_id) {
+            assert_contains(
+                &frame,
+                &format!("\"durable\":{{\"aggregateID\":\"{session_id}\",\"seq\":3,\"version\":1}}"),
+                "session.inbox.enqueued durable seq 3",
+            );
+            saw_enqueued = true;
+        }
+    }
+    assert!(saw_synthetic && saw_enqueued, "both durable follow-up events observed");
+
+    // A second aggregate starts its own sequence at 1.
+    let second_id = create_session(port);
+    let mut frame = conn.read_frame(Duration::from_secs(5));
+    while !(frame.contains("\"type\":\"session.created\"") && frame.contains(&second_id)) {
+        frame = conn.read_frame(Duration::from_secs(5));
+    }
+    assert_contains(
+        &frame,
+        &format!("\"durable\":{{\"aggregateID\":\"{second_id}\",\"seq\":1,\"version\":1}}"),
+        "second session aggregate seq starts at 1",
+    );
+
+    // `/log` uses the same per-aggregate sequence; `after` is exclusive.
+    let log_resp = http_request(port, "GET", &format!("/api/experimental/session/{session_id}/log"), None);
+    assert_eq!(log_resp.status, 200, "log body: {}", log_resp.body);
+    let log = log_resp.body;
+    for (seq, ty) in [(1, "session.created"), (2, "session.synthetic"), (3, "session.inbox.enqueued")] {
+        assert_contains(&log, &format!("event: {ty}\n"), "log event type");
+        assert_contains(
+            &log,
+            &format!("\"durable\":{{\"aggregateID\":\"{session_id}\",\"seq\":{seq},\"version\":1}}"),
+            "log durable seq matches live",
+        );
+    }
+    assert_contains(&log, "event: log.synced\n", "log synced marker");
+    assert_contains(
+        &log,
+        &format!("\"aggregateID\":\"{session_id}\",\"seq\":3,\"type\":\"log.synced\"}}"),
+        "log.synced seq",
+    );
+
+    let filtered_resp = http_request(
+        port,
+        "GET",
+        &format!("/api/experimental/session/{session_id}/log?after=2"),
+        None,
+    );
+    assert_eq!(filtered_resp.status, 200, "filtered log body: {}", filtered_resp.body);
+    let filtered = filtered_resp.body;
+    assert!(!filtered.contains("event: session.created\n"), "after=2 excludes seq 1: {filtered}");
+    assert!(!filtered.contains("event: session.synthetic\n"), "after=2 excludes seq 2: {filtered}");
+    assert_contains(&filtered, "event: session.inbox.enqueued\n", "after=2 keeps seq 3");
+}
+
 /// Upstream `event-feed.test.ts`: one publish reaches every subscriber.
 /// (Encode-once counting is internal; see ignored counterpart.)
 #[test]
