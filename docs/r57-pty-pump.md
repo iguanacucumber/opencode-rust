@@ -40,7 +40,10 @@ Remaining phases (same pattern, helpers shared): attached handler
 (framed input, events receiver lifetime, exited tail — with
 promotion-observable blocked-drain leg), daemon handler (pre-phase
 mini-loop + pending preseed), classic handler (currently unwired;
-only if helper proves generic). pty-socket{,.property} stay NOT-RUN
+only if helper proves generic). (r58 update: attached phase done;
+its tests exposed a supervisor JoinHandle-await hang that also
+silently skipped this handler's detach/unregister — fixed in both.
+See `docs/r58-pty-pump-attached.md`.) pty-socket{,.property} stay NOT-RUN
 waivers — this closes the product gap, does not un-waive them.
 
 ## Verification

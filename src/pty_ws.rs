@@ -2507,173 +2507,339 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
         }
     });
 
-    let events_rx = grant.events;
-    let mut last_title = attached_effective_title(&info, handle.shell_title());
-    let mut last_foreground = handle.foreground_process();
-    let mut tick_count: u64 = 0;
-    let mut sent_close_frame = false;
-    let mut exited_sent = false;
-    'outer: loop {
-        if client_close_received || ended_early {
-            break;
+    let events_rx = Arc::new(Mutex::new(grant.events));
+
+    if client_close_received || ended_early {
+        // Former main-loop immediate break: detach, echo the peer
+        // close (or attempt a close on the dead stream), done.
+        handle.detach_subscriber(&params.attachment_id);
+        unregister_pty_socket(socket_id);
+        if client_close_received {
+            let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
+        } else {
+            let _ = ws.send(Message::Close(None)).await;
         }
-        tokio::select! {
-            biased;
-            close_code = close_rx.recv() => {
-                if let Some(code) = close_code {
-                    let _ = ws.send(pty_close_frame(code)).await;
-                    sent_close_frame = true;
-                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                        while let Some(Ok(message)) = ws.next().await {
-                            if matches!(message, Message::Close(_)) {
-                                break;
-                            }
-                        }
-                    })
-                    .await;
-                }
-                break;
-            }
-            message = ws.next() => {
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        let text = text.to_string();
-                        if params.framed_input {
-                            let bytes = text.into_bytes();
-                            if let Some((ty, cols, rows)) = parse_framed_input(&bytes) {
-                                if handle.attach_control(&params.attachment_id, cols, rows).is_ok() {
-                                    persistent_select(&params.session_id, &handle.id);
-                                    if ty == 1 {
-                                        let payload = &bytes[5..];
-                                        if payload == [4] {
-                                            handle.close_stdin();
-                                        } else if input_tx.send(payload.to_vec()).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        if let Some(size) = parse_resize(&text) {
-                            handle.set_size(size);
-                            persistent_select(&params.session_id, &handle.id);
-                            continue;
-                        }
-                        let current = handle.size();
-                        if handle.attach_control(&params.attachment_id, current.cols, current.rows).is_ok() {
-                            persistent_select(&params.session_id, &handle.id);
-                        }
-                        let bytes = text.into_bytes();
-                        if bytes == [4] {
-                            handle.close_stdin();
-                        } else if input_tx.send(bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let bytes = bytes.to_vec();
-                        if params.framed_input {
-                            if let Some((ty, cols, rows)) = parse_framed_input(&bytes) {
-                                if handle.attach_control(&params.attachment_id, cols, rows).is_ok() {
-                                    persistent_select(&params.session_id, &handle.id);
-                                    if ty == 1 {
-                                        let payload = &bytes[5..];
-                                        if payload == [4] {
-                                            handle.close_stdin();
-                                        } else if input_tx.send(payload.to_vec()).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        let current = handle.size();
-                        if handle.attach_control(&params.attachment_id, current.cols, current.rows).is_ok() {
-                            persistent_select(&params.session_id, &handle.id);
-                        }
-                        if bytes == [4] {
-                            handle.close_stdin();
-                        } else if input_tx.send(bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) => {
-                        client_close_received = true;
-                        break;
-                    }
-                    None => break,
-                    Some(Err(err)) => {
-                        tracing::debug!("pty_ws: attached websocket receive ended: {err}");
-                        break;
-                    }
-                }
-            }
-            _tick = tokio::time::sleep(Duration::from_millis(10)) => {
-                tick_count = tick_count.saturating_add(1);
-                // Broadcast events (controller/resized) queued on the
-                // std channel since the last tick.
-                loop {
-                    match events_rx.try_recv() {
-                        Ok(event) => {
-                            if ws.send(ws_text_json(&daemon_event_to_ws(&event))).await.is_err() {
-                                break 'outer;
-                            }
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-                    }
-                }
-                let Some(range) = handle.read_range(last_offset) else {
-                    break;
-                };
-                if !range.bytes.is_empty() {
-                    last_offset = range.end_offset;
-                    if ws.send(Message::Binary(range.bytes.clone().into())).await.is_err() {
-                        break;
-                    }
-                }
-                let title = attached_effective_title(&info, handle.shell_title());
-                if title != last_title {
-                    last_title = title.clone();
-                    let frame = serde_json::json!({"type": "title_changed", "title": title});
-                    if ws.send(ws_text_json(&frame)).await.is_err() {
-                        break;
-                    }
-                }
-                if tick_count % 10 == 0 {
-                    let foreground = handle.foreground_process();
-                    if foreground != last_foreground {
-                        last_foreground = foreground.clone();
-                        let frame = serde_json::json!({
-                            "type": "foreground_process_changed",
-                            "process": foreground,
-                        });
-                        if ws.send(ws_text_json(&frame)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                if !handle.is_alive() && handle.output_complete() && last_offset >= handle.output_tail() {
-                    if !exited_sent {
-                        exited_sent = true;
-                        let mut frame = serde_json::json!({"type": "exited"});
-                        if let Some(code) = handle.exit_code() {
-                            frame["exitCode"] = serde_json::json!(code);
-                        }
-                        frame["finalOffset"] = serde_json::json!(last_offset);
-                        let _ = ws.send(ws_text_json(&frame)).await;
-                    }
-                    break;
-                }
-            }
-        }
+        drop(input_tx);
+        return;
     }
 
-    handle.detach_subscriber(&params.attachment_id);
-    if exited_sent {
+    // Two-task pump (r57 phase 3): same split as the ordinary
+    // handler — output task owns the sink half (10ms tick verbatim:
+    // broadcast events, binary output, title, foreground, exited),
+    // input task owns the stream half (framed/unframed delivery
+    // verbatim). The events receiver stays in an `Arc<Mutex<_>>`
+    // whose supervisor clone outlives both tasks, so the hub's
+    // lazy subscriber removal cannot drop it (and double-bump the
+    // generation) before the supervisor's detach.
+    let (mut write_half, read_half) = ws.split();
+    let terminal = Arc::new(PumpTerminal::new());
+
+    let out_terminal = Arc::clone(&terminal);
+    let out_handle = handle.clone();
+    let out_events = Arc::clone(&events_rx);
+    let out_info = info.clone();
+    let mut out_task = tokio::spawn(async move {
+        let mut stopped = out_terminal.subscribe();
+        let mut last_title = attached_effective_title(&out_info, out_handle.shell_title());
+        let mut last_foreground = out_handle.foreground_process();
+        let mut tick_count: u64 = 0;
+        let mut exited_sent = false;
+        let outcome = loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            tick_count = tick_count.saturating_add(1);
+            if stopped.borrow().is_some() {
+                break stopped_outcome(&stopped, PumpOutcome::OutputEnded);
+            }
+            // Broadcast events queued since the last tick: drain
+            // the std channel under a short lock (never held across
+            // an await), then send in order.
+            let queued: Vec<serde_json::Value> = {
+                let mut rx = lock(&out_events);
+                let mut drained = Vec::new();
+                loop {
+                    match rx.try_recv() {
+                        Ok(event) => drained.push(event),
+                        Err(std::sync::mpsc::TryRecvError::Empty | std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+                drained
+            };
+            let mut event_stop: Option<PumpOutcome> = None;
+            for event in queued {
+                match send_unless_stopped(&mut write_half, ws_text_json(&daemon_event_to_ws(&event)), &mut stopped).await {
+                    PumpSend::Sent => {}
+                    PumpSend::Stopped => {
+                        event_stop = Some(stopped_outcome(&stopped, PumpOutcome::OutputEnded));
+                        break;
+                    }
+                    PumpSend::WriteFailed => {
+                        event_stop = Some(PumpOutcome::WriteFailed);
+                        break;
+                    }
+                }
+            }
+            if let Some(stop) = event_stop {
+                if stop == PumpOutcome::WriteFailed {
+                    out_terminal.trigger(PumpOutcome::WriteFailed);
+                }
+                break stop;
+            }
+            let Some(range) = out_handle.read_range(last_offset) else {
+                out_terminal.trigger(PumpOutcome::OutputEnded);
+                break PumpOutcome::OutputEnded;
+            };
+            if !range.bytes.is_empty() {
+                last_offset = range.end_offset;
+                match send_unless_stopped(&mut write_half, Message::Binary(range.bytes.into()), &mut stopped).await {
+                    PumpSend::Sent => {}
+                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
+                    PumpSend::WriteFailed => {
+                        out_terminal.trigger(PumpOutcome::WriteFailed);
+                        break PumpOutcome::WriteFailed;
+                    }
+                }
+            }
+            let title = attached_effective_title(&out_info, out_handle.shell_title());
+            if title != last_title {
+                last_title = title.clone();
+                let frame = serde_json::json!({"type": "title_changed", "title": title});
+                match send_unless_stopped(&mut write_half, ws_text_json(&frame), &mut stopped).await {
+                    PumpSend::Sent => {}
+                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
+                    PumpSend::WriteFailed => {
+                        out_terminal.trigger(PumpOutcome::WriteFailed);
+                        break PumpOutcome::WriteFailed;
+                    }
+                }
+            }
+            if tick_count % 10 == 0 {
+                let foreground = out_handle.foreground_process();
+                if foreground != last_foreground {
+                    last_foreground = foreground.clone();
+                    let frame = serde_json::json!({
+                        "type": "foreground_process_changed",
+                        "process": foreground,
+                    });
+                    match send_unless_stopped(&mut write_half, ws_text_json(&frame), &mut stopped).await {
+                        PumpSend::Sent => {}
+                        PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
+                        PumpSend::WriteFailed => {
+                            out_terminal.trigger(PumpOutcome::WriteFailed);
+                            break PumpOutcome::WriteFailed;
+                        }
+                    }
+                }
+            }
+            if !out_handle.is_alive() && out_handle.output_complete() && last_offset >= out_handle.output_tail() {
+                if !exited_sent {
+                    exited_sent = true;
+                    let mut frame = serde_json::json!({"type": "exited"});
+                    if let Some(code) = out_handle.exit_code() {
+                        frame["exitCode"] = serde_json::json!(code);
+                    }
+                    frame["finalOffset"] = serde_json::json!(last_offset);
+                    let _ = write_half.send(ws_text_json(&frame)).await;
+                }
+                out_terminal.trigger(PumpOutcome::ProcessExited);
+                break PumpOutcome::ProcessExited;
+            }
+        };
+        // Tail sends (verbatim former post-loop close behavior).
+        match outcome {
+            PumpOutcome::RegistryClose(code) => {
+                let _ = write_half.send(pty_close_frame(code)).await;
+            }
+            PumpOutcome::ProcessExited => {
+                let _ = write_half.send(normal_close_frame()).await;
+            }
+            PumpOutcome::ClientClose => {
+                let _ = tokio::time::timeout(Duration::from_millis(500), write_half.flush()).await;
+            }
+            PumpOutcome::OutputEnded
+            | PumpOutcome::ReadEnded
+            | PumpOutcome::InputClosed
+            | PumpOutcome::WriteFailed
+            | PumpOutcome::RegistryGone => {
+                let _ = write_half.send(Message::Close(None)).await;
+            }
+        }
+        outcome
+    });
+
+    let in_terminal = Arc::clone(&terminal);
+    let in_handle = handle.clone();
+    let in_tx = input_tx.clone();
+    let in_attachment_id = params.attachment_id.clone();
+    let in_session_id = params.session_id.clone();
+    let in_framed = params.framed_input;
+    let mut in_task = tokio::spawn(async move {
+        let mut read_half = read_half;
+        let mut stopped = in_terminal.subscribe();
+        let outcome = loop {
+            if let Some(done) = *stopped.borrow() {
+                break done;
+            }
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {
+                    break stopped_outcome(&stopped, PumpOutcome::ReadEnded);
+                }
+                message = read_half.next() => {
+                    match message {
+                        Some(Ok(Message::Text(text))) => {
+                            let text = text.to_string();
+                            if in_framed {
+                                let bytes = text.into_bytes();
+                                if let Some((ty, cols, rows)) = parse_framed_input(&bytes) {
+                                    if in_handle.attach_control(&in_attachment_id, cols, rows).is_ok() {
+                                        persistent_select(&in_session_id, &in_handle.id);
+                                        if ty == 1 {
+                                            let payload = &bytes[5..];
+                                            if payload == [4] {
+                                                in_handle.close_stdin();
+                                            } else {
+                                                match send_input_unless_stopped(&in_tx, payload.to_vec(), &mut stopped).await {
+                                                    PumpSend::Sent => {}
+                                                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                                    PumpSend::WriteFailed => {
+                                                        in_terminal.trigger(PumpOutcome::InputClosed);
+                                                        break PumpOutcome::InputClosed;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Some(size) = parse_resize(&text) {
+                                in_handle.set_size(size);
+                                persistent_select(&in_session_id, &in_handle.id);
+                                continue;
+                            }
+                            let current = in_handle.size();
+                            if in_handle.attach_control(&in_attachment_id, current.cols, current.rows).is_ok() {
+                                persistent_select(&in_session_id, &in_handle.id);
+                            }
+                            let bytes = text.into_bytes();
+                            if bytes == [4] {
+                                in_handle.close_stdin();
+                            } else {
+                                match send_input_unless_stopped(&in_tx, bytes, &mut stopped).await {
+                                    PumpSend::Sent => {}
+                                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                    PumpSend::WriteFailed => {
+                                        in_terminal.trigger(PumpOutcome::InputClosed);
+                                        break PumpOutcome::InputClosed;
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Binary(bytes))) => {
+                            let bytes = bytes.to_vec();
+                            if in_framed {
+                                if let Some((ty, cols, rows)) = parse_framed_input(&bytes) {
+                                    if in_handle.attach_control(&in_attachment_id, cols, rows).is_ok() {
+                                        persistent_select(&in_session_id, &in_handle.id);
+                                        if ty == 1 {
+                                            let payload = &bytes[5..];
+                                            if payload == [4] {
+                                                in_handle.close_stdin();
+                                            } else {
+                                                match send_input_unless_stopped(&in_tx, payload.to_vec(), &mut stopped).await {
+                                                    PumpSend::Sent => {}
+                                                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                                    PumpSend::WriteFailed => {
+                                                        in_terminal.trigger(PumpOutcome::InputClosed);
+                                                        break PumpOutcome::InputClosed;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let current = in_handle.size();
+                            if in_handle.attach_control(&in_attachment_id, current.cols, current.rows).is_ok() {
+                                persistent_select(&in_session_id, &in_handle.id);
+                            }
+                            if bytes == [4] {
+                                in_handle.close_stdin();
+                            } else {
+                                match send_input_unless_stopped(&in_tx, bytes, &mut stopped).await {
+                                    PumpSend::Sent => {}
+                                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                    PumpSend::WriteFailed => {
+                                        in_terminal.trigger(PumpOutcome::InputClosed);
+                                        break PumpOutcome::InputClosed;
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) => {
+                            in_terminal.trigger(PumpOutcome::ClientClose);
+                            break PumpOutcome::ClientClose;
+                        }
+                        None => {
+                            in_terminal.trigger(PumpOutcome::ReadEnded);
+                            break PumpOutcome::ReadEnded;
+                        }
+                        Some(Err(err)) => {
+                            tracing::debug!("pty_ws: attached websocket receive ended: {err}");
+                            in_terminal.trigger(PumpOutcome::ReadEnded);
+                            break PumpOutcome::ReadEnded;
+                        }
+                    }
+                }
+            }
+        };
+        if let PumpOutcome::RegistryClose(_) = outcome {
+            // Former close-arm peer drain: let the client's close
+            // echo arrive (up to 500ms) before the output tail runs.
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                while let Some(Ok(message)) = read_half.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        outcome
+    });
+
+    tokio::select! {
+        biased;
+        close_code = close_rx.recv() => {
+            terminal.trigger(match close_code {
+                Some(code) => PumpOutcome::RegistryClose(code),
+                None => PumpOutcome::RegistryGone,
+            });
+        }
+        _ = &mut out_task => {}
+        _ = &mut in_task => {}
+    }
+    // First terminal wins: give both pumps a bounded grace to run
+    // their tails, then abort as backstop.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(out_task.is_finished() && in_task.is_finished()) {
+        if Instant::now() >= deadline {
+            out_task.abort();
+            in_task.abort();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Handles dropped here: tasks are finished (or aborted);
+    // awaiting a JoinHandle already polled to Ready in the
+    // supervisor select would hang.
+
+    let exited = *terminal.tx.borrow() == Some(PumpOutcome::ProcessExited);
+    let detach_once = DetachOnce::new();
+    detach_once.run(|| handle.detach_subscriber(&params.attachment_id));
+    if exited {
         // Upstream core removes a terminal that exits while visible
         // (attached): forget the meta (the child is already exited).
         if let Some(num) = handle.id.strip_prefix("pty_persistent_").and_then(|s| s.parse::<u64>().ok()) {
@@ -2681,19 +2847,6 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
         }
     }
     unregister_pty_socket(socket_id);
-    if exited_sent {
-        // Normal closure after the `exited` frame (upstream queues
-        // `CloseEvent(1000)` on end).
-        let _ = ws.send(normal_close_frame()).await;
-    } else if client_close_received {
-        // Tungstenite queued its close echo (exact peer payload) when
-        // the peer's close frame was read; a further `send(Close)`
-        // would be refused as send-after-closing, so drive the queued
-        // echo onto the wire with a sink flush instead.
-        let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
-    } else if !sent_close_frame {
-        let _ = ws.send(Message::Close(None)).await;
-    }
     drop(input_tx);
     // Detach only: the hub child and its captured ring survive for the
     // next attach / snapshot (persistent-terminal semantics).
@@ -2957,8 +3110,9 @@ pub async fn ws_handler_ordinary(mut ws: WebSocket, handle: PtyHandle, cursor: O
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let _ = out_task.await;
-    let _ = in_task.await;
+    // Handles dropped here: tasks are finished (or aborted);
+    // awaiting a JoinHandle already polled to Ready in the
+    // supervisor select would hang.
 
     let detach_once = DetachOnce::new();
     detach_once.run(|| handle.detach_subscriber(&attachment_id));

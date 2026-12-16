@@ -1503,6 +1503,41 @@ fn observer_promotion_controller_changed_and_detach_promotion() {
     delete_terminal(server.port, &id);
 }
 
+/// R58 blocked-drain leg (upstream pty-socket.test.ts:70): while the
+/// controller's output drain is blocked on an unread `yes` flood, a
+/// client Close still detaches server-side promptly (upstream
+/// `raceFirst` interrupts the drain) — proven by a fresh controller
+/// attach succeeding (the `attach` helper polls through 4404
+/// refusals) while the flooder socket is still unread. Under the
+/// former single-task loop the Close was never read while the send
+/// blocked, so the fresh attach would refuse until deadline.
+#[test]
+fn blocked_drain_controller_close_detaches_despite_unread_flood() {
+    let server = spawn_server(None);
+    let dir = server.directory.display().to_string();
+    let id = create_terminal(server.port, &dir, "exec yes r58-flood-marker", "flood");
+
+    let (mut a, hs_a) = attach(server.port, &id, "cursor=0&attachment_id=flood-a&input_protocol=1");
+    assert_eq!(hs_a.generation, 1);
+    assert_eq!(hs_a.role, "controller");
+
+    // Let the flood fill every buffer; do not read `a` again.
+    std::thread::sleep(Duration::from_secs(3));
+    a.send_close(1000);
+
+    // Fresh controller attach polls until the flooder's subscriber
+    // is gone; success proves the server noticed the Close while
+    // its drain was blocked.
+    let (mut c, hs_c) = attach(server.port, &id, "cursor=0&attachment_id=flood-c&input_protocol=1");
+    assert_eq!(hs_c.role, "controller", "fresh attach granted controller after blocked-drain detach");
+    assert_eq!(hs_c.generation, 3, "detach bump (2) + grant bump (3)");
+
+    c.close_clean();
+    drop(c);
+    drop(a);
+    delete_terminal(server.port, &id);
+}
+
 /// Upstream pty-socket #1+#3 (wire halves): framed input delivered in
 /// order; a clean client close (1000) ends the socket (server close
 /// frame, nothing after) and detaches only that subscriber — the
