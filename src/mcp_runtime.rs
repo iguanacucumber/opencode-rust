@@ -34,7 +34,7 @@
 
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Write as _,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -88,6 +88,12 @@ const MAX_EVENTS: usize = 2048;
 const MAX_EVENT_CURSOR_BYTES: usize = 4096;
 const EVENT_REPLAY_DEFAULT_MS: u64 = 60 * 60 * 1000;
 const EVENT_HEARTBEAT_DEFAULT: Duration = Duration::from_secs(90);
+/// Modern `subscriptions/listen` reconnection bounds and cancellation slice.
+const LISTEN_BACKOFF_INITIAL_MS: u64 = 1_000;
+const LISTEN_BACKOFF_MAX_MS: u64 = 30_000;
+const LISTEN_POLL: Duration = Duration::from_millis(50);
+/// Coalescing listener queue bound (only fixed event kinds are retained).
+const LISTEN_QUEUE_CAPACITY: usize = 16;
 
 type Key = (String, String);
 
@@ -208,6 +214,126 @@ impl ServerCapabilities {
             "events": self.events,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListKind {
+    Tools,
+    Resources,
+    Prompts,
+}
+
+impl ListKind {
+    fn notification_method(self) -> &'static str {
+        match self {
+            Self::Tools => "notifications/tools/list_changed",
+            Self::Resources => "notifications/resources/list_changed",
+            Self::Prompts => "notifications/prompts/list_changed",
+        }
+    }
+
+    fn from_notification_method(method: &str) -> Option<Self> {
+        [Self::Tools, Self::Resources, Self::Prompts]
+            .into_iter()
+            .find(|kind| kind.notification_method() == method)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ListKinds {
+    tools: bool,
+    resources: bool,
+    prompts: bool,
+}
+
+impl ListKinds {
+    fn from_capabilities(capabilities: &ServerCapabilities) -> Self {
+        Self {
+            tools: capabilities.tools && capabilities.tools_list_changed,
+            resources: capabilities.resources && capabilities.resources_list_changed,
+            prompts: capabilities.prompts && capabilities.prompts_list_changed,
+        }
+    }
+
+    fn only(kind: ListKind) -> Self {
+        match kind {
+            ListKind::Tools => Self {
+                tools: true,
+                ..Self::default()
+            },
+            ListKind::Resources => Self {
+                resources: true,
+                ..Self::default()
+            },
+            ListKind::Prompts => Self {
+                prompts: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        !(self.tools || self.resources || self.prompts)
+    }
+
+    fn contains(self, kind: ListKind) -> bool {
+        match kind {
+            ListKind::Tools => self.tools,
+            ListKind::Resources => self.resources,
+            ListKind::Prompts => self.prompts,
+        }
+    }
+
+    fn filter_json(self) -> Value {
+        let mut filter = serde_json::Map::new();
+        if self.tools {
+            filter.insert("toolsListChanged".to_string(), Value::Bool(true));
+        }
+        if self.resources {
+            filter.insert("resourcesListChanged".to_string(), Value::Bool(true));
+        }
+        if self.prompts {
+            filter.insert("promptsListChanged".to_string(), Value::Bool(true));
+        }
+        Value::Object(filter)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListListenEvent {
+    Ack,
+    Changed(ListKind),
+    Closed,
+    Cancelled,
+    Refused(String),
+    Failed(String),
+}
+
+impl ListListenEvent {
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Closed | Self::Cancelled | Self::Refused(_) | Self::Failed(_))
+    }
+
+    fn is_changed(&self) -> bool {
+        matches!(self, Self::Changed(_))
+    }
+}
+
+fn list_filter_flag(object: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
+    match object.get(key) {
+        None => Some(false),
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => None,
+    }
+}
+
+fn parse_list_filter(value: &Value) -> Option<ListKinds> {
+    let object = value.as_object()?;
+    Some(ListKinds {
+        tools: list_filter_flag(object, "toolsListChanged")?,
+        resources: list_filter_flag(object, "resourcesListChanged")?,
+        prompts: list_filter_flag(object, "promptsListChanged")?,
+    })
 }
 
 fn capability_present(value: Option<&Value>) -> bool {
@@ -340,9 +466,8 @@ fn schema_matches(schema: &Value, value: &Value) -> bool {
     {
         return false;
     }
-    let has_object_constraints = schema_obj.contains_key("properties")
-        || schema_obj.contains_key("required")
-        || schema_obj.contains_key("additionalProperties");
+    let has_object_constraints =
+        schema_obj.contains_key("properties") || schema_obj.contains_key("required") || schema_obj.contains_key("additionalProperties");
     if let Some(object) = value.as_object() {
         if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
             for key in required.iter().filter_map(Value::as_str) {
@@ -363,10 +488,7 @@ fn schema_matches(schema: &Value, value: &Value) -> bool {
         }
         if schema_obj.get("additionalProperties") == Some(&Value::Bool(false)) {
             let allowed = properties;
-            if object
-                .keys()
-                .any(|key| allowed.is_none_or(|allowed| !allowed.contains_key(key)))
-            {
+            if object.keys().any(|key| allowed.is_none_or(|allowed| !allowed.contains_key(key))) {
                 return false;
             }
         }
@@ -477,19 +599,11 @@ fn parse_event_error(error: &Value) -> (Option<i64>, String, Option<Value>) {
     (code, message, data)
 }
 
-fn parse_event_update(
-    method: &str,
-    params: &Value,
-    expected_name: &str,
-    payload_schema: &Value,
-) -> Option<(McpEventStreamUpdate, bool)> {
+fn parse_event_update(method: &str, params: &Value, expected_name: &str, payload_schema: &Value) -> Option<(McpEventStreamUpdate, bool)> {
     let kind = method.strip_prefix("notifications/events/")?;
     match kind {
         "active" => {
-            let heartbeat_ok = params
-                .get("heartbeatMs")
-                .and_then(Value::as_u64)
-                .is_some_and(|ms| ms > 0);
+            let heartbeat_ok = params.get("heartbeatMs").and_then(Value::as_u64).is_some_and(|ms| ms > 0);
             if !heartbeat_ok {
                 return None;
             }
@@ -506,11 +620,7 @@ fn parse_event_update(
             let name = params.get("name").and_then(Value::as_str)?.to_owned();
             let timestamp = params.get("timestamp").and_then(Value::as_str)?.to_owned();
             let data = params.get("data")?.clone();
-            if !data.is_object()
-                || name != expected_name
-                || !valid_event_timestamp(&timestamp)
-                || !schema_matches(payload_schema, &data)
-            {
+            if !data.is_object() || name != expected_name || !valid_event_timestamp(&timestamp) || !schema_matches(payload_schema, &data) {
                 return None;
             }
             Some((
@@ -603,15 +713,102 @@ fn event_stream_process_json(
     }
 }
 
+fn request_id_matches(value: &Value, expected: u64) -> bool {
+    match value {
+        Value::Number(number) => number.as_u64() == Some(expected),
+        Value::String(text) => text == &expected.to_string(),
+        _ => false,
+    }
+}
+
+fn json_rpc_id_matches(id: Option<&Value>, expected: u64) -> bool {
+    id.is_some_and(|id| request_id_matches(id, expected))
+}
+
+fn listen_subscription_id(params: &Value) -> Option<u64> {
+    event_subscription_id(params).or_else(|| match params.get("subscriptionId") {
+        Some(Value::Number(number)) => number.as_u64(),
+        Some(Value::String(text)) => text.parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
+fn listen_notification_matches(params: Option<&Value>, expected_id: u64) -> bool {
+    params.is_some_and(|params| listen_subscription_id(params) == Some(expected_id))
+}
+
+fn with_modern_listen_meta(kinds: ListKinds) -> Value {
+    with_modern_meta(&json!({"notifications": kinds.filter_json()}))
+}
+
+/// Route one JSON-RPC value from a `subscriptions/listen` stream. Returns
+/// true when the value belonged to this listen subscription and was consumed.
+fn list_listen_process_json(value: &Value, expected_id: u64, emit: &mut dyn FnMut(ListListenEvent)) -> bool {
+    match value {
+        Value::Array(items) => {
+            let mut consumed = false;
+            for item in items {
+                consumed |= list_listen_process_json(item, expected_id, &mut *emit);
+            }
+            consumed
+        }
+        Value::Object(object) => {
+            if let Some(method) = object.get("method").and_then(Value::as_str) {
+                let params = object.get("params");
+                if matches!(method, "notifications/subscriptions/acknowledged" | "subscriptions/acknowledged") {
+                    if !listen_notification_matches(params, expected_id) {
+                        return false;
+                    }
+                    let Some(filter) = params.and_then(|params| params.get("notifications")) else {
+                        return false;
+                    };
+                    if parse_list_filter(filter).is_none() {
+                        return false;
+                    }
+                    emit(ListListenEvent::Ack);
+                    return true;
+                }
+                if method == "notifications/cancelled" {
+                    let Some(request_id) = params.and_then(|params| params.get("requestId")) else {
+                        return false;
+                    };
+                    if !request_id_matches(request_id, expected_id) {
+                        return false;
+                    }
+                    emit(ListListenEvent::Cancelled);
+                    return true;
+                }
+                if let Some(kind) = ListKind::from_notification_method(method) {
+                    if !listen_notification_matches(params, expected_id) {
+                        return false;
+                    }
+                    emit(ListListenEvent::Changed(kind));
+                    return true;
+                }
+                return false;
+            }
+            if !json_rpc_id_matches(object.get("id"), expected_id) {
+                return false;
+            }
+            if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+                emit(ListListenEvent::Refused(format_rpc_error(error)));
+                return true;
+            }
+            if object.get("result").is_some() {
+                emit(ListListenEvent::Closed);
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn event_active_heartbeat_ms(value: &Value) -> Option<u64> {
     if value.get("method").and_then(Value::as_str) != Some("notifications/events/active") {
         return None;
     }
-    value
-        .get("params")?
-        .get("heartbeatMs")?
-        .as_u64()
-        .filter(|ms| *ms > 0)
+    value.get("params")?.get("heartbeatMs")?.as_u64().filter(|ms| *ms > 0)
 }
 
 struct LiveSseParser {
@@ -789,10 +986,7 @@ async fn remote_event_stream_loop(
         } else {
             let _ = tx.send(McpEventStreamUpdate::Rejected {
                 code: None,
-                message: format!(
-                    "MCP server '{server_name}' returned HTTP {} for events/stream",
-                    status.as_u16()
-                ),
+                message: format!("MCP server '{server_name}' returned HTTP {} for events/stream", status.as_u16()),
             });
         }
         return;
@@ -821,9 +1015,7 @@ async fn remote_event_stream_loop(
                     let _ = tx.send(McpEventStreamUpdate::End);
                 }
             }
-            Err(_) => fail(format!(
-                "MCP server '{server_name}' returned invalid JSON for events/stream"
-            )),
+            Err(_) => fail(format!("MCP server '{server_name}' returned invalid JSON for events/stream")),
         }
         return;
     }
@@ -905,6 +1097,311 @@ async fn remote_event_stream_loop(
     }
 }
 
+fn list_listen_process_frame(value: &Value, expected_id: u64, queue: &ListListenQueue) -> Option<bool> {
+    let mut terminal = false;
+    let consumed = {
+        let mut emit = |event: ListListenEvent| {
+            if matches!(
+                &event,
+                ListListenEvent::Closed | ListListenEvent::Cancelled | ListListenEvent::Refused(_)
+            ) {
+                terminal = true;
+            }
+            queue.push(event);
+        };
+        list_listen_process_json(value, expected_id, &mut emit)
+    };
+    consumed.then_some(terminal)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remote_listen_stream_loop(
+    config: RemoteServerConfig,
+    server_name: String,
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+    body: Value,
+    expected_id: u64,
+    open_timeout: Duration,
+    queue: Arc<ListListenQueue>,
+    cancel: Arc<AtomicBool>,
+) {
+    let fail = |message: String| {
+        queue.push(ListListenEvent::Failed(message));
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in &config.headers {
+        let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+            fail(format!("MCP server '{server_name}' has an invalid configured header name"));
+            return;
+        };
+        let Ok(value) = reqwest::header::HeaderValue::from_str(value) else {
+            fail(format!("MCP server '{server_name}' has an invalid configured header value"));
+            return;
+        };
+        headers.insert(name, value);
+    }
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    if let Some(version) = protocol_version.as_deref().filter(|version| !version.is_empty()) {
+        let Ok(value) = reqwest::header::HeaderValue::from_str(version) else {
+            fail(format!("MCP server '{server_name}' negotiated an invalid protocol version header"));
+            return;
+        };
+        headers.insert(reqwest::header::HeaderName::from_static("mcp-protocol-version"), value);
+    }
+    if let Some(session_id) = session_id.as_deref().filter(|session| !session.is_empty()) {
+        let Ok(value) = reqwest::header::HeaderValue::from_str(session_id) else {
+            fail(format!("MCP server '{server_name}' returned an invalid session id header"));
+            return;
+        };
+        headers.insert(reqwest::header::HeaderName::from_static("mcp-session-id"), value);
+    }
+    let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
+        Ok(client) => client,
+        Err(error) => {
+            fail(format!(
+                "failed to initialize HTTP client for MCP server '{server_name}': {}",
+                sanitize_error_text(&error.to_string())
+            ));
+            return;
+        }
+    };
+    let request = client.post(&config.url).headers(headers).json(&body).send();
+    tokio::pin!(request);
+    let started = Instant::now();
+    let response = loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let remaining = open_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            queue.push(ListListenEvent::Failed(format!(
+                "MCP subscriptions/listen to '{server_name}' timed out after {} ms",
+                open_timeout.as_millis()
+            )));
+            return;
+        }
+        tokio::select! {
+            result = &mut request => break result,
+            () = tokio::time::sleep(remaining.min(LISTEN_POLL)) => {}
+        }
+    };
+    let mut response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let message = if error.is_connect() {
+                format!("MCP server '{server_name}' connection failed while opening subscriptions/listen")
+            } else {
+                format!(
+                    "MCP subscriptions/listen to '{server_name}' failed: {}",
+                    sanitize_error_text(&error.without_url().to_string())
+                )
+            };
+            queue.push(ListListenEvent::Failed(message));
+            return;
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let bytes = read_bounded_body_async(&mut response, MAX_FRAME_BYTES).await.unwrap_or_default();
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(error) = parse_rpc_error_from_body(&bytes) {
+            queue.push(ListListenEvent::Refused(format_rpc_error(&error)));
+        } else {
+            let message = format!(
+                "MCP server '{server_name}' returned HTTP {} for subscriptions/listen",
+                status.as_u16()
+            );
+            if status.is_client_error() {
+                queue.push(ListListenEvent::Refused(message));
+            } else {
+                queue.push(ListListenEvent::Failed(message));
+            }
+        }
+        return;
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if content_type == "application/json" || content_type.ends_with("+json") {
+        let bytes = match read_bounded_body_async(&mut response, MAX_FRAME_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                fail(format!("MCP subscriptions/listen response read failed: {error}"));
+                return;
+            }
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) => {
+                fail(format!("MCP server '{server_name}' returned invalid JSON for subscriptions/listen"));
+                return;
+            }
+        };
+        match list_listen_process_frame(&value, expected_id, &queue) {
+            Some(true) => {}
+            Some(false) => fail(format!("MCP server '{server_name}' ended subscriptions/listen without a result")),
+            None => fail(format!(
+                "MCP server '{server_name}' returned no JSON-RPC response for subscriptions/listen"
+            )),
+        }
+        return;
+    }
+    if content_type != "text/event-stream" {
+        fail(format!(
+            "MCP server '{server_name}' returned unsupported content-type '{}' for subscriptions/listen",
+            sanitize_error_text(&content_type)
+        ));
+        return;
+    }
+    let mut parser = LiveSseParser::new();
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        match tokio::time::timeout(LISTEN_POLL, response.chunk()).await {
+            Err(_) => continue,
+            Ok(Err(error)) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                queue.push(ListListenEvent::Failed(format!(
+                    "MCP subscriptions/listen stream read for '{server_name}' failed: {}",
+                    sanitize_error_text(&error.without_url().to_string())
+                )));
+                return;
+            }
+            Ok(Ok(None)) => {
+                let mut data_frames = Vec::new();
+                if let Err(error) = parser.finish(&mut data_frames) {
+                    queue.push(ListListenEvent::Failed(error));
+                    return;
+                }
+                let mut terminal = false;
+                for data in data_frames {
+                    if let Ok(value) = serde_json::from_str::<Value>(&data)
+                        && list_listen_process_frame(&value, expected_id, &queue) == Some(true)
+                    {
+                        terminal = true;
+                        break;
+                    }
+                }
+                if !terminal {
+                    queue.push(ListListenEvent::Failed(format!(
+                        "MCP subscriptions/listen stream for '{server_name}' ended before a response"
+                    )));
+                }
+                return;
+            }
+            Ok(Ok(Some(chunk))) => {
+                let mut data_frames = Vec::new();
+                if let Err(error) = parser.feed(&chunk, &mut data_frames) {
+                    queue.push(ListListenEvent::Failed(error));
+                    return;
+                }
+                for data in data_frames {
+                    if let Ok(value) = serde_json::from_str::<Value>(&data)
+                        && list_listen_process_frame(&value, expected_id, &queue) == Some(true)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ListListenQueue {
+    state: Mutex<ListListenQueueState>,
+    cv: Condvar,
+}
+
+struct ListListenQueueState {
+    events: VecDeque<ListListenEvent>,
+    closed: bool,
+}
+
+impl ListListenQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ListListenQueueState {
+                events: VecDeque::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, event: ListListenEvent) {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        if (event.is_changed() || matches!(&event, ListListenEvent::Ack)) && state.events.contains(&event) {
+            return;
+        }
+        if event.is_terminal() && state.events.iter().any(|queued| queued.is_terminal()) {
+            return;
+        }
+        while state.events.len() >= LISTEN_QUEUE_CAPACITY {
+            if let Some(position) = state.events.iter().position(ListListenEvent::is_changed) {
+                state.events.remove(position);
+            } else {
+                return;
+            }
+        }
+        state.events.push_back(event);
+        self.cv.notify_all();
+    }
+
+    fn pop_timeout(&self, timeout: Duration) -> Option<ListListenEvent> {
+        let mut state = lock(&self.state);
+        if state.events.is_empty() && !state.closed {
+            let (guard, _) = self
+                .cv
+                .wait_timeout(state, timeout)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = guard;
+        }
+        state.events.pop_front()
+    }
+
+    fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+struct ListListenAttempt {
+    id: u64,
+    events: Arc<ListListenQueue>,
+    cancel: Arc<AtomicBool>,
+    remote: bool,
+}
+
 struct Inner {
     phase: Phase,
     modern: bool,
@@ -951,6 +1448,8 @@ struct ServerHandle {
     remote: Option<RemoteRuntime>,
     event_subs: Mutex<HashMap<u64, LocalEventSub>>,
     event_cancels: Mutex<HashMap<u64, EventCancel>>,
+    listen_attempt: Mutex<Option<ListListenAttempt>>,
+    listen_stopped: AtomicBool,
 }
 
 /// Upstream stdio transport capacity: a child that stops reading stdin must
@@ -1496,6 +1995,33 @@ fn with_modern_meta(params: &Value) -> Value {
     out
 }
 
+fn mix_listen_seed(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut mixed = value;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
+}
+
+fn listen_jitter_seed(name: &str, id: u64) -> u64 {
+    let mut seed = id ^ (u64::from(std::process::id()) << 32);
+    for byte in name.bytes() {
+        seed = seed.rotate_left(5) ^ u64::from(byte);
+        seed = seed.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    seed
+}
+
+fn listen_backoff_delay(attempt: u32, jitter_seed: u64) -> Duration {
+    let exponent = attempt.min(20);
+    let base_ms = LISTEN_BACKOFF_INITIAL_MS
+        .saturating_mul(1u64 << exponent)
+        .min(LISTEN_BACKOFF_MAX_MS);
+    let jitter_span = base_ms / 2;
+    let jitter = mix_listen_seed(jitter_seed ^ u64::from(attempt)) % (jitter_span + 1);
+    Duration::from_millis(base_ms - jitter_span + jitter)
+}
+
 impl ServerHandle {
     fn new(dir: &str, name: &str, config: ServerConfig) -> Arc<Self> {
         let remote = match &config {
@@ -1531,6 +2057,8 @@ impl ServerHandle {
             remote,
             event_subs: Mutex::new(HashMap::new()),
             event_cancels: Mutex::new(HashMap::new()),
+            listen_attempt: Mutex::new(None),
+            listen_stopped: AtomicBool::new(false),
         })
     }
 
@@ -1923,6 +2451,7 @@ impl ServerHandle {
         }
         let pending = std::mem::take(&mut inner.pending);
         drop(inner);
+        self.stop_list_listener();
         self.clear_event_streams(&error);
         for (_, tx) in pending {
             let _ = tx.send(Err(error.clone()));
@@ -2037,6 +2566,235 @@ impl ServerHandle {
         }
     }
 
+    fn listen_should_continue(&self) -> bool {
+        !self.listen_stopped.load(Ordering::SeqCst) && matches!(self.phase(), Phase::Connected)
+    }
+
+    fn stop_list_listener(&self) {
+        self.listen_stopped.store(true, Ordering::SeqCst);
+        let attempt = lock(&self.listen_attempt).take();
+        if let Some(attempt) = attempt {
+            attempt.cancel.store(true, Ordering::SeqCst);
+            attempt.events.close();
+            if !attempt.remote {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": attempt.id},
+                });
+                let _ = self.send_frame(&frame);
+            }
+        }
+    }
+
+    fn clear_listen_attempt(&self, id: u64) {
+        let mut attempt = lock(&self.listen_attempt);
+        if attempt.as_ref().is_some_and(|attempt| attempt.id == id) {
+            *attempt = None;
+        }
+    }
+
+    fn mark_list_kinds_dirty(&self, kinds: ListKinds) {
+        let mut inner = lock(&self.inner);
+        if inner.phase.is_active() {
+            inner.tools_dirty |= kinds.tools;
+            inner.resources_dirty |= kinds.resources;
+            inner.prompts_dirty |= kinds.prompts;
+        }
+    }
+
+    fn route_listen_json(&self, value: &Value) -> bool {
+        let active = lock(&self.listen_attempt)
+            .as_ref()
+            .map(|attempt| (attempt.id, Arc::clone(&attempt.events)));
+        let Some((id, events)) = active else {
+            return false;
+        };
+        let mut emit = |event: ListListenEvent| events.push(event);
+        list_listen_process_json(value, id, &mut emit)
+    }
+
+    fn spawn_remote_listen_attempt(
+        &self,
+        id: u64,
+        kinds: ListKinds,
+        events: Arc<ListListenQueue>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<thread::JoinHandle<()>, String> {
+        let Some(remote) = self.remote.as_ref() else {
+            return Err(format!("MCP server '{}' is not a remote server", self.name));
+        };
+        let config = match &self.config {
+            ServerConfig::Remote(config) => config.clone(),
+            ServerConfig::Local(_) => {
+                return Err(format!("MCP server '{}' is not a remote server", self.name));
+            }
+        };
+        let session_id = lock(&remote.session_id).clone();
+        let protocol_version = lock(&remote.protocol_version).clone();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "subscriptions/listen",
+            "params": with_modern_listen_meta(kinds),
+        });
+        let server_name = self.name.clone();
+        let open_timeout = self.timeouts().catalog;
+        thread::Builder::new()
+            .name(format!("mcp-listen-http-{server_name}"))
+            .spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime.block_on(remote_listen_stream_loop(
+                    config,
+                    server_name,
+                    session_id,
+                    protocol_version,
+                    body,
+                    id,
+                    open_timeout,
+                    events,
+                    cancel,
+                )),
+                Err(error) => events.push(ListListenEvent::Failed(format!(
+                    "failed to start HTTP runtime for MCP subscriptions/listen: {}",
+                    sanitize_error_text(&error.to_string())
+                ))),
+            })
+            .map_err(|error| format!("failed to start HTTP listener thread for MCP server '{}': {error}", self.name))
+    }
+
+    fn sleep_listen_backoff(&self, delay: Duration) -> bool {
+        let deadline = Instant::now() + delay;
+        loop {
+            if !self.listen_should_continue() || self.listen_stopped.load(Ordering::SeqCst) {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            thread::sleep(remaining.min(LISTEN_POLL));
+        }
+    }
+
+    fn run_list_listener(self: Arc<Self>, kinds: ListKinds) {
+        let mut backoff_attempt: u32 = 0;
+        let mut seed_counter: u64 = 0;
+        loop {
+            if !self.listen_should_continue() || self.listen_stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let events = Arc::new(ListListenQueue::new());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let remote = self.is_remote();
+            {
+                let mut slot = lock(&self.listen_attempt);
+                *slot = Some(ListListenAttempt {
+                    id,
+                    events: Arc::clone(&events),
+                    cancel: Arc::clone(&cancel),
+                    remote,
+                });
+            }
+            if !self.listen_should_continue() || cancel.load(Ordering::SeqCst) {
+                events.close();
+                self.clear_listen_attempt(id);
+                break;
+            }
+            let mut remote_thread: Option<thread::JoinHandle<()>> = None;
+            if remote {
+                match self.spawn_remote_listen_attempt(id, kinds, Arc::clone(&events), Arc::clone(&cancel)) {
+                    Ok(thread) => remote_thread = Some(thread),
+                    Err(error) => events.push(ListListenEvent::Failed(error)),
+                }
+            } else {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "subscriptions/listen",
+                    "params": with_modern_listen_meta(kinds),
+                });
+                if let Err(error) = self.send_frame(&frame) {
+                    events.push(ListListenEvent::Failed(error));
+                }
+            }
+            let ack_deadline = Instant::now() + self.timeouts().catalog;
+            let mut acked = false;
+            let mut reconnect = true;
+            loop {
+                if self.listen_stopped.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) || !matches!(self.phase(), Phase::Connected)
+                {
+                    reconnect = false;
+                    break;
+                }
+                let Some(event) = events.pop_timeout(LISTEN_POLL) else {
+                    if !acked && Instant::now() >= ack_deadline {
+                        tracing::debug!("{} subscriptions/listen acknowledgement timed out", self.log_prefix());
+                        break;
+                    }
+                    continue;
+                };
+                match event {
+                    ListListenEvent::Ack => {
+                        if !acked {
+                            acked = true;
+                            backoff_attempt = 0;
+                            self.mark_list_kinds_dirty(kinds);
+                            self.refresh_dirty_catalogs();
+                        }
+                    }
+                    ListListenEvent::Changed(kind) => {
+                        if acked && kinds.contains(kind) {
+                            self.mark_list_kinds_dirty(ListKinds::only(kind));
+                            self.refresh_dirty_catalogs();
+                        }
+                    }
+                    ListListenEvent::Closed | ListListenEvent::Cancelled => break,
+                    ListListenEvent::Refused(message) => {
+                        tracing::warn!("{} subscriptions/listen refused: {message}", self.log_prefix());
+                        self.listen_stopped.store(true, Ordering::SeqCst);
+                        reconnect = false;
+                        break;
+                    }
+                    ListListenEvent::Failed(message) => {
+                        tracing::debug!("{} subscriptions/listen failed: {message}", self.log_prefix());
+                        break;
+                    }
+                }
+            }
+            cancel.store(true, Ordering::SeqCst);
+            events.close();
+            if let Some(thread) = remote_thread.take() {
+                let _ = thread.join();
+            }
+            self.clear_listen_attempt(id);
+            if !reconnect || !self.listen_should_continue() {
+                break;
+            }
+            seed_counter = seed_counter.wrapping_add(1);
+            let seed = listen_jitter_seed(&self.name, id.wrapping_add(seed_counter));
+            let delay = listen_backoff_delay(backoff_attempt, seed);
+            backoff_attempt = backoff_attempt.saturating_add(1);
+            if !self.sleep_listen_backoff(delay) {
+                break;
+            }
+        }
+    }
+
+    fn start_list_listener(self: &Arc<Self>, kinds: ListKinds) {
+        if kinds.is_empty() || self.listen_stopped.load(Ordering::SeqCst) || !self.listen_should_continue() {
+            return;
+        }
+        let handle = Arc::clone(self);
+        let name = self.name.clone();
+        if let Err(error) = thread::Builder::new()
+            .name(format!("mcp-listen-{name}"))
+            .spawn(move || handle.run_list_listener(kinds))
+        {
+            tracing::warn!("{} failed to start subscriptions/listen worker: {error}", self.log_prefix());
+        }
+    }
+
     fn startup_handshake(self: Arc<Self>) {
         let capabilities = if self.is_remote() { json!({"roots": {}}) } else { json!({}) };
         let init_params = json!({
@@ -2060,9 +2818,7 @@ impl ServerHandle {
                     let supports_modern = discovered
                         .get("supportedVersions")
                         .and_then(Value::as_array)
-                        .is_some_and(|versions| {
-                            versions.iter().any(|version| version.as_str() == Some(MODERN_PROTOCOL_VERSION))
-                        });
+                        .is_some_and(|versions| versions.iter().any(|version| version.as_str() == Some(MODERN_PROTOCOL_VERSION)));
                     supports_modern.then(|| {
                         if let Some(remote) = &self.remote {
                             *lock(&remote.protocol_version) = Some(MODERN_PROTOCOL_VERSION.to_string());
@@ -2083,67 +2839,67 @@ impl ServerHandle {
         let (init, modern, discovered) = match discovered_first {
             Some(normalized) => (normalized, true, true),
             None => match self.request("initialize", &init_params, self.timeouts().startup) {
-            Ok(result) => {
-                if !result.is_object() {
-                    self.fail_startup("initialize failed: result was not an object".to_string());
-                    return;
+                Ok(result) => {
+                    if !result.is_object() {
+                        self.fail_startup("initialize failed: result was not an object".to_string());
+                        return;
+                    }
+                    if let Some(remote) = &self.remote {
+                        if let Err(error) = validate_remote_initialize_result(&result) {
+                            self.fail_startup(format!("initialize failed: {error}"));
+                            return;
+                        }
+                        if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
+                            *lock(&remote.protocol_version) = Some(version.to_string());
+                        }
+                    }
+                    let modern = result.get("protocolVersion").and_then(Value::as_str) == Some(MODERN_PROTOCOL_VERSION);
+                    (result, modern, false)
                 }
-                if let Some(remote) = &self.remote {
-                    if let Err(error) = validate_remote_initialize_result(&result) {
+                Err(error) => {
+                    if !initialize_supports_modern_fallback(&error) {
                         self.fail_startup(format!("initialize failed: {error}"));
                         return;
                     }
-                    if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
-                        *lock(&remote.protocol_version) = Some(version.to_string());
-                    }
-                }
-                let modern = result.get("protocolVersion").and_then(Value::as_str) == Some(MODERN_PROTOCOL_VERSION);
-                (result, modern, false)
-            }
-            Err(error) => {
-                if !initialize_supports_modern_fallback(&error) {
-                    self.fail_startup(format!("initialize failed: {error}"));
-                    return;
-                }
-                let discover_params = json!({
-                    "_meta": {
-                        "io.modelcontextprotocol/clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
-                        "io.modelcontextprotocol/clientCapabilities": {"extensions": {EVENTS_EXTENSION: {}}},
-                    }
-                });
-                let discovered = match self.request("server/discover", &discover_params, self.timeouts().startup) {
-                    Ok(result) => result,
-                    Err(discover_error) => {
-                        self.fail_startup(format!("initialize failed: {error}; server/discover failed: {discover_error}"));
+                    let discover_params = json!({
+                        "_meta": {
+                            "io.modelcontextprotocol/clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
+                            "io.modelcontextprotocol/clientCapabilities": {"extensions": {EVENTS_EXTENSION: {}}},
+                        }
+                    });
+                    let discovered = match self.request("server/discover", &discover_params, self.timeouts().startup) {
+                        Ok(result) => result,
+                        Err(discover_error) => {
+                            self.fail_startup(format!("initialize failed: {error}; server/discover failed: {discover_error}"));
+                            return;
+                        }
+                    };
+                    if !discovered.is_object() {
+                        self.fail_startup("server/discover failed: result was not an object".to_string());
                         return;
                     }
-                };
-                if !discovered.is_object() {
-                    self.fail_startup("server/discover failed: result was not an object".to_string());
-                    return;
+                    let supports_modern = discovered
+                        .get("supportedVersions")
+                        .and_then(Value::as_array)
+                        .is_some_and(|versions| versions.iter().any(|version| version.as_str() == Some(MODERN_PROTOCOL_VERSION)));
+                    if !supports_modern {
+                        self.fail_startup(format!(
+                            "server/discover failed: server does not support protocol {MODERN_PROTOCOL_VERSION}"
+                        ));
+                        return;
+                    }
+                    if let Some(remote) = &self.remote {
+                        *lock(&remote.protocol_version) = Some(MODERN_PROTOCOL_VERSION.to_string());
+                    }
+                    let mut normalized = json!({
+                        "protocolVersion": MODERN_PROTOCOL_VERSION,
+                        "capabilities": discovered.get("capabilities").cloned().unwrap_or_else(|| json!({})),
+                    });
+                    if let Some(meta) = discovered.get("_meta") {
+                        normalized["_meta"] = meta.clone();
+                    }
+                    (normalized, true, true)
                 }
-                let supports_modern = discovered
-                    .get("supportedVersions")
-                    .and_then(Value::as_array)
-                    .is_some_and(|versions| versions.iter().any(|version| version.as_str() == Some(MODERN_PROTOCOL_VERSION)));
-                if !supports_modern {
-                    self.fail_startup(format!(
-                        "server/discover failed: server does not support protocol {MODERN_PROTOCOL_VERSION}"
-                    ));
-                    return;
-                }
-                if let Some(remote) = &self.remote {
-                    *lock(&remote.protocol_version) = Some(MODERN_PROTOCOL_VERSION.to_string());
-                }
-                let mut normalized = json!({
-                    "protocolVersion": MODERN_PROTOCOL_VERSION,
-                    "capabilities": discovered.get("capabilities").cloned().unwrap_or_else(|| json!({})),
-                });
-                if let Some(meta) = discovered.get("_meta") {
-                    normalized["_meta"] = meta.clone();
-                }
-                (normalized, true, true)
-            }
             },
         };
         let _ = discovered;
@@ -2161,9 +2917,7 @@ impl ServerHandle {
         }
         if !modern {
             if self.is_remote() {
-                if let Err(error) =
-                    self.send_remote_rpc("notifications/initialized", None, None, self.timeouts().startup, None)
-                {
+                if let Err(error) = self.send_remote_rpc("notifications/initialized", None, None, self.timeouts().startup, None) {
                     self.fail_startup(format!("notifications/initialized failed: {error}"));
                     return;
                 }
@@ -2213,22 +2967,32 @@ impl ServerHandle {
         } else {
             Vec::new()
         };
-        let mut inner = lock(&self.inner);
-        if matches!(inner.phase, Phase::Starting) {
-            let (tools_dirty, resources_dirty, prompts_dirty) = (inner.tools_dirty, inner.resources_dirty, inner.prompts_dirty);
-            inner.phase = Phase::Connected;
-            inner.tools = tools;
-            inner.tools_dirty = tools_dirty;
-            inner.resources = resources;
-            inner.resource_templates = resource_templates;
-            inner.resources_dirty = resources_dirty;
-            inner.prompts = prompts;
-            inner.prompts_dirty = prompts_dirty;
-            drop(inner);
+        let connected = {
+            let mut inner = lock(&self.inner);
+            if matches!(inner.phase, Phase::Starting) {
+                let (tools_dirty, resources_dirty, prompts_dirty) = (inner.tools_dirty, inner.resources_dirty, inner.prompts_dirty);
+                inner.phase = Phase::Connected;
+                inner.tools = tools;
+                inner.tools_dirty = tools_dirty;
+                inner.resources = resources;
+                inner.resource_templates = resource_templates;
+                inner.resources_dirty = resources_dirty;
+                inner.prompts = prompts;
+                inner.prompts_dirty = prompts_dirty;
+                true
+            } else {
+                false
+            }
+        };
+        if connected {
             self.cv.notify_all();
             tracing::debug!("{} connected", self.log_prefix());
-        } else {
-            drop(inner);
+            if modern {
+                let kinds = ListKinds::from_capabilities(&capabilities);
+                if !kinds.is_empty() {
+                    self.start_list_listener(kinds);
+                }
+            }
         }
     }
 
@@ -2458,7 +3222,9 @@ impl ServerHandle {
         }
         if let Some(cursor) = &cursor {
             if cursor.len() > MAX_EVENT_CURSOR_BYTES {
-                return Err(format!("MCP event cursor for '{server_label}' exceeds {MAX_EVENT_CURSOR_BYTES} bytes"));
+                return Err(format!(
+                    "MCP event cursor for '{server_label}' exceeds {MAX_EVENT_CURSOR_BYTES} bytes"
+                ));
             }
             params["cursor"] = json!(cursor);
             params["maxAgeMs"] = json!(EVENT_REPLAY_DEFAULT_MS);
@@ -2488,29 +3254,27 @@ impl ServerHandle {
             let expected_name = event_name.to_owned();
             let weak = Arc::downgrade(self);
             let open_timeout = self.timeouts().catalog;
-            let spawned = thread::Builder::new()
-                .name(format!("mcp-events-{server_name}"))
-                .spawn(move || {
-                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                    if let Ok(runtime) = runtime {
-                        runtime.block_on(remote_event_stream_loop(
-                            config,
-                            server_name,
-                            server_label,
-                            protocol_version,
-                            body,
-                            id,
-                            open_timeout,
-                            expected_name,
-                            payload_schema,
-                            tx,
-                            cancel,
-                        ));
-                    }
-                    if let Some(handle) = weak.upgrade() {
-                        lock(&handle.event_cancels).remove(&id);
-                    }
-                });
+            let spawned = thread::Builder::new().name(format!("mcp-events-{server_name}")).spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                if let Ok(runtime) = runtime {
+                    runtime.block_on(remote_event_stream_loop(
+                        config,
+                        server_name,
+                        server_label,
+                        protocol_version,
+                        body,
+                        id,
+                        open_timeout,
+                        expected_name,
+                        payload_schema,
+                        tx,
+                        cancel,
+                    ));
+                }
+                if let Some(handle) = weak.upgrade() {
+                    lock(&handle.event_cancels).remove(&id);
+                }
+            });
             if let Err(error) = spawned {
                 lock(&self.event_cancels).remove(&id);
                 return Err(format!("failed to start MCP event stream thread: {error}"));
@@ -2543,27 +3307,25 @@ impl ServerHandle {
             let weak = Arc::downgrade(self);
             let server_name = self.name.clone();
             let watch_tx = tx.clone();
-            let watchdog = thread::Builder::new()
-                .name(format!("mcp-events-wd-{server_name}"))
-                .spawn(move || {
-                    loop {
-                        thread::sleep(Duration::from_millis(25));
-                        let Some(handle) = weak.upgrade() else {
-                            return;
-                        };
-                        if !lock(&handle.event_subs).contains_key(&id) {
-                            return;
-                        }
-                        let last = *lock(&activity);
-                        let allowed = *lock(&silence);
-                        if Instant::now().duration_since(last) >= allowed {
-                            let _ = watch_tx.send(McpEventStreamUpdate::StreamError(format!(
-                                "MCP server {server_name} stopped sending event stream heartbeats"
-                            )));
-                            return;
-                        }
+            let watchdog = thread::Builder::new().name(format!("mcp-events-wd-{server_name}")).spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_millis(25));
+                    let Some(handle) = weak.upgrade() else {
+                        return;
+                    };
+                    if !lock(&handle.event_subs).contains_key(&id) {
+                        return;
                     }
-                });
+                    let last = *lock(&activity);
+                    let allowed = *lock(&silence);
+                    if Instant::now().duration_since(last) >= allowed {
+                        let _ = watch_tx.send(McpEventStreamUpdate::StreamError(format!(
+                            "MCP server {server_name} stopped sending event stream heartbeats"
+                        )));
+                        return;
+                    }
+                }
+            });
             if let Err(error) = watchdog {
                 lock(&self.event_subs).remove(&id);
                 lock(&self.event_cancels).remove(&id);
@@ -2731,6 +3493,9 @@ impl ServerHandle {
                 };
                 let _ = self.send_frame(&response);
             } else {
+                if self.route_listen_json(&value) {
+                    return;
+                }
                 if method.starts_with("notifications/events/") {
                     self.handle_event_notification(method, object.get("params"));
                     return;
@@ -2745,6 +3510,9 @@ impl ServerHandle {
                     _ => {}
                 }
             }
+            return;
+        }
+        if self.route_listen_json(&value) {
             return;
         }
         let Some(id) = object.get("id").and_then(Value::as_u64) else {
@@ -3280,7 +4048,11 @@ async fn remote_http_exchange(
                 return fail(format!("MCP request {method} to '{server_name}' failed: {error}"), true, false);
             }
             None => {
-                return fail(format!("MCP request {method} to '{server_name}' failed: fetch bridge unavailable"), true, false);
+                return fail(
+                    format!("MCP request {method} to '{server_name}' failed: fetch bridge unavailable"),
+                    true,
+                    false,
+                );
             }
         }
     } else {
@@ -3492,6 +4264,7 @@ fn session_expired_status(status: u16, body: &[u8]) -> bool {
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
+        self.stop_list_listener();
         {
             let mut writer = lock(&self.writer_tx);
             drop(writer.take());
@@ -3714,6 +4487,7 @@ fn stop_handle(handle: Arc<ServerHandle>) {
         inner.prompts.clear();
         inner.prompts_dirty = false;
         drop(inner);
+        handle.stop_list_listener();
         let stopped = format!("MCP server '{}' stopped", handle.name);
         handle.clear_event_streams(&stopped);
         for (_, tx) in pending {
@@ -5442,7 +6216,8 @@ mod tests {
 
     /// Fake stdio MCP server used by the unit tests below. Modes via env:
     /// `FAKE_MCP_INIT_ERROR`, `FAKE_MCP_LIST_ERROR`, `FAKE_MCP_PAGINATE`,
-    /// `FAKE_MCP_INIT_SLEEP_MS`. Logs initialize/call events as JSON lines.
+    /// `FAKE_MCP_INIT_SLEEP_MS`, `FAKE_MCP_MODERN`. Logs initialize/call events
+    /// as JSON lines.
     const FAKE_MCP_PY: &str = r#"import json, os, sys, time
 log_path = sys.argv[1] if len(sys.argv) > 1 else ""
 def log(event):
@@ -5464,6 +6239,11 @@ tools = [
 ]
 paginate = os.environ.get("FAKE_MCP_PAGINATE") == "1"
 list_error = os.environ.get("FAKE_MCP_LIST_ERROR") == "1"
+modern = os.environ.get("FAKE_MCP_MODERN") == "1"
+if modern:
+    tools.append({"name": "trigger_listen_change", "description": "Adds a listen tool", "inputSchema": {"type": "object"}})
+    tools.append({"name": "close_listen", "description": "Closes the listen stream", "inputSchema": {"type": "object"}})
+listen_id = None
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -5478,11 +6258,28 @@ for line in sys.stdin:
             time.sleep(sleep_ms / 1000.0)
         if os.environ.get("FAKE_MCP_INIT_ERROR") == "1":
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "init exploded"}})
+        elif modern:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2026-07-28", "capabilities": {"tools": {"listChanged": True}, "resources": {"listChanged": True}, "prompts": {"listChanged": True}}, "serverInfo": {"name": "fake", "version": "1"}}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "fake", "version": "1"}}})
     elif method == "notifications/initialized":
         pass
+    elif method == "notifications/cancelled":
+        log({"event": "cancelled", "params": msg.get("params") or {}})
+    elif method == "subscriptions/listen":
+        listen_id = mid
+        params = msg.get("params") or {}
+        log({"event": "listen", "id": mid, "params": params})
+        notifications = {"toolsListChanged": True, "resourcesListChanged": True, "promptsListChanged": True}
+        send({"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged", "params": {"notifications": notifications, "_meta": {"io.modelcontextprotocol/subscriptionId": mid}}})
+    elif method == "resources/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"resources": []}})
+    elif method == "resources/templates/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"resourceTemplates": []}})
+    elif method == "prompts/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"prompts": []}})
     elif method == "tools/list":
+        log({"event": "tools/list", "count": len(tools)})
         cursor = (msg.get("params") or {}).get("cursor")
         if list_error:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32001, "message": "list exploded"}})
@@ -5512,6 +6309,20 @@ for line in sys.stdin:
                 tools.append({"name": "fresh_tool", "description": "Fresh", "inputSchema": {"type": "object"}})
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "changed"}]}})
             send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        elif name == "trigger_listen_change":
+            if not any(t.get("name") == "listen_fresh_tool" for t in tools):
+                tools.append({"name": "listen_fresh_tool", "description": "Fresh listen", "inputSchema": {"type": "object"}})
+            log({"event": "trigger_listen_change", "listen_id": listen_id})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "listen_changed"}]}})
+            if listen_id is not None:
+                send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": listen_id}}})
+        elif name == "close_listen":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "closed"}]}})
+            if listen_id is not None:
+                closing = listen_id
+                listen_id = None
+                log({"event": "close_listen", "id": closing})
+                send({"jsonrpc": "2.0", "id": closing, "result": {"resultType": "complete", "_meta": {"io.modelcontextprotocol/subscriptionId": closing}}})
         elif name == "slow_tool":
             time.sleep(5)
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "slow"}]}})
@@ -6033,6 +6844,538 @@ for line in sys.stdin:
         }
         cleanup(&dir_str, "shut", &root);
     }
+
+    #[test]
+    fn list_kinds_from_capabilities_and_filter_parsing() {
+        let caps = ServerCapabilities {
+            tools: true,
+            tools_list_changed: true,
+            resources: true,
+            resources_subscribe: false,
+            resources_list_changed: true,
+            prompts: true,
+            prompts_list_changed: true,
+            ..ServerCapabilities::default()
+        };
+        let kinds = ListKinds::from_capabilities(&caps);
+        assert_eq!(
+            kinds,
+            ListKinds {
+                tools: true,
+                resources: true,
+                prompts: true
+            }
+        );
+        assert_eq!(
+            kinds.filter_json(),
+            json!({
+                "toolsListChanged": true,
+                "resourcesListChanged": true,
+                "promptsListChanged": true
+            })
+        );
+        assert_eq!(parse_list_filter(&kinds.filter_json()), Some(kinds));
+        assert_eq!(
+            parse_list_filter(&json!({"promptsListChanged": true, "extension": {"x": 1}})),
+            Some(ListKinds {
+                tools: false,
+                resources: false,
+                prompts: true
+            })
+        );
+        assert_eq!(parse_list_filter(&json!({"toolsListChanged": "yes"})), None);
+        assert_eq!(parse_list_filter(&json!([])), None);
+
+        // listChanged only counts when the group capability itself is present.
+        let tools_without_changed = ServerCapabilities {
+            tools: true,
+            ..ServerCapabilities::default()
+        };
+        assert!(ListKinds::from_capabilities(&tools_without_changed).is_empty());
+        let changed_without_group = ServerCapabilities {
+            tools_list_changed: true,
+            resources_list_changed: true,
+            prompts_list_changed: true,
+            ..ServerCapabilities::default()
+        };
+        assert!(ListKinds::from_capabilities(&changed_without_group).is_empty());
+
+        let params = with_modern_listen_meta(kinds);
+        assert_eq!(
+            params["notifications"],
+            json!({
+                "toolsListChanged": true,
+                "resourcesListChanged": true,
+                "promptsListChanged": true
+            })
+        );
+        assert_eq!(params["_meta"]["io.modelcontextprotocol/protocolVersion"], MODERN_PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn list_listen_process_json_routes_ack_changes_terminal_and_mismatches() {
+        fn process(value: &Value, id: u64) -> (bool, Vec<ListListenEvent>) {
+            let mut events = Vec::new();
+            let consumed = list_listen_process_json(value, id, &mut |event| events.push(event));
+            (consumed, events)
+        }
+
+        let ack = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/subscriptions/acknowledged",
+            "params": {
+                "notifications": {"toolsListChanged": true},
+                "_meta": {"io.modelcontextprotocol/subscriptionId": 9}
+            }
+        });
+        assert_eq!(process(&ack, 9), (true, vec![ListListenEvent::Ack]));
+        assert_eq!(process(&ack, 10), (false, Vec::new()));
+
+        let changed = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/list_changed",
+            "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": "9"}}
+        });
+        assert_eq!(process(&changed, 9), (true, vec![ListListenEvent::Changed(ListKind::Resources)]));
+        let legacy_changed = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        assert_eq!(process(&legacy_changed, 9), (false, Vec::new()));
+        let other_subscription = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed",
+            "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": 7}}
+        });
+        assert_eq!(process(&other_subscription, 9), (false, Vec::new()));
+
+        let cancelled = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 9}
+        });
+        assert_eq!(process(&cancelled, 9), (true, vec![ListListenEvent::Cancelled]));
+        let cancelled_string = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": "9"}
+        });
+        assert_eq!(process(&cancelled_string, 9), (true, vec![ListListenEvent::Cancelled]));
+        assert_eq!(process(&cancelled, 10), (false, Vec::new()));
+
+        let result = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {"resultType": "complete", "_meta": {"io.modelcontextprotocol/subscriptionId": 9}}
+        });
+        assert_eq!(process(&result, 9), (true, vec![ListListenEvent::Closed]));
+        assert_eq!(process(&result, 10), (false, Vec::new()));
+
+        let error = json!({"jsonrpc": "2.0", "id": 9, "error": {"code": -32601, "message": "Method not found"}});
+        let (consumed, events) = process(&error, 9);
+        assert!(consumed);
+        assert!(matches!(
+            events.as_slice(),
+            [ListListenEvent::Refused(message)] if message.contains("Method not found")
+        ));
+        let unrelated_response = json!({"jsonrpc": "2.0", "id": 4, "result": {}});
+        assert_eq!(process(&unrelated_response, 9), (false, Vec::new()));
+    }
+
+    #[test]
+    fn listen_backoff_is_bounded_and_jittered() {
+        assert_eq!(LISTEN_BACKOFF_INITIAL_MS, 1_000);
+        assert_eq!(LISTEN_BACKOFF_MAX_MS, 30_000);
+        assert_eq!(LISTEN_POLL, Duration::from_millis(50));
+        for attempt in [0u32, 1, 2, 3, 5, 10, 100] {
+            let base_ms = LISTEN_BACKOFF_INITIAL_MS
+                .saturating_mul(1u64 << attempt.min(20))
+                .min(LISTEN_BACKOFF_MAX_MS);
+            let mut saw_different = false;
+            let first = listen_backoff_delay(attempt, listen_jitter_seed("srv", 1));
+            for seed in 0..32u64 {
+                let delay = listen_backoff_delay(attempt, listen_jitter_seed("srv", seed));
+                assert!(delay <= Duration::from_millis(LISTEN_BACKOFF_MAX_MS));
+                assert!(delay >= Duration::from_millis(base_ms / 2));
+                assert!(delay <= Duration::from_millis(base_ms));
+                saw_different |= delay != first;
+            }
+            assert!(saw_different, "jitter should vary for attempt {attempt}");
+        }
+        assert_eq!(listen_backoff_delay(3, 42), listen_backoff_delay(3, 42));
+    }
+
+    #[test]
+    fn modern_stdio_listen_auto_relists_reconnects_and_cancels() {
+        let root = unique_temp_dir("listen-stdio");
+        let dir_str = root.display().to_string();
+        let log = root.join("events.jsonl");
+        let mut server = setup_fake(&root, "listen", json!({"FAKE_MCP_MODERN": "1"}));
+        server["timeout"] = json!({"startup": 3000, "catalog": 3000, "execution": 3000});
+        write_config(&root, &json!({"mcp": {"servers": {"listen": server}}}));
+        ensure_mcp_for_location(&dir_str);
+        await_local_mcp_startup(&dir_str, DEFAULT_STARTUP_GRACE);
+        wait_connected(&dir_str, "listen");
+
+        fn wait_log_events(log: &Path, predicate: impl Fn(&Value) -> bool, expected: usize) -> Vec<Value> {
+            for _ in 0..600 {
+                let events = read_events(log);
+                if events.iter().filter(|event| predicate(*event)).count() >= expected {
+                    return events;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            read_events(log)
+        }
+        let listen_events_after =
+            |events: &[Value]| -> Vec<Value> { events.iter().filter(|event| event["event"] == "listen").cloned().collect() };
+
+        let events = wait_log_events(&log, |event| event["event"] == "listen", 1);
+        let listens = listen_events_after(&events);
+        assert_eq!(listens.len(), 1, "listen should open after modern handshake");
+        let params = &listens[0]["params"];
+        assert_eq!(params["notifications"]["toolsListChanged"], true, "params={params}");
+        assert_eq!(params["notifications"]["resourcesListChanged"], true, "params={params}");
+        assert_eq!(params["notifications"]["promptsListChanged"], true, "params={params}");
+        assert_eq!(
+            params["_meta"]["io.modelcontextprotocol/protocolVersion"], MODERN_PROTOCOL_VERSION,
+            "params={params}"
+        );
+        let listen_id = listens[0]["id"].as_u64().expect("listen id");
+
+        // Ack triggers a relist of all subscribed catalogs.
+        let events = wait_log_events(&log, |event| event["event"] == "tools/list", 2);
+        let _ = listen_events_after(&events);
+        assert!(
+            !local_mcp_tools(&dir_str)[0]
+                .1
+                .iter()
+                .any(|tool| tool["name"] == "listen_fresh_tool")
+        );
+
+        // list_changed on the listen stream auto-relists without a lazy lookup.
+        call_tool_blocking(&dir_str, "listen", "trigger_listen_change", &json!({}), None).unwrap();
+        let events = wait_log_events(&log, |event| event["event"] == "tools/list", 3);
+        assert!(
+            events.iter().filter(|event| event["event"] == "tools/list").count() >= 3,
+            "listen change should automatically relist tools"
+        );
+        let mut fresh_cached = false;
+        for _ in 0..300 {
+            if local_mcp_tools(&dir_str)
+                .first()
+                .is_some_and(|(_, tools)| tools.iter().any(|tool| tool["name"] == "listen_fresh_tool"))
+            {
+                fresh_cached = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fresh_cached, "listen change should update cached tools");
+
+        // Graceful server close reconnects and relists on the new ack.
+        call_tool_blocking(&dir_str, "listen", "close_listen", &json!({}), None).unwrap();
+        let events = wait_log_events(&log, |event| event["event"] == "listen", 2);
+        let listens = listen_events_after(&events);
+        assert_eq!(listens.len(), 2, "closed listen stream should reopen");
+        let latest_listen_id = listens[1]["id"].as_u64().expect("reopened listen id");
+        assert_ne!(latest_listen_id, listen_id);
+        let events = wait_log_events(&log, |event| event["event"] == "tools/list", 4);
+        assert!(events.iter().filter(|event| event["event"] == "tools/list").count() >= 4);
+
+        // Disconnect cancels the local listen request and stops reconnecting.
+        disconnect_server(&dir_str, "listen").unwrap();
+        let events = wait_log_events(
+            &log,
+            |event| event["event"] == "cancelled" && event["params"]["requestId"].as_u64() == Some(latest_listen_id),
+            1,
+        );
+        let cancelled = events
+            .iter()
+            .any(|event| event["event"] == "cancelled" && event["params"]["requestId"].as_u64() == Some(latest_listen_id));
+        assert!(
+            cancelled,
+            "disconnect should send notifications/cancelled for listen {latest_listen_id}: {events:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1400));
+        let listens_after = read_events(&log).iter().filter(|event| event["event"] == "listen").count();
+        assert_eq!(listens_after, 2, "stopped listener must not reconnect");
+        cleanup(&dir_str, "listen", &root);
+    }
+
+    #[derive(Default)]
+    struct MockListenState {
+        requests: Vec<Value>,
+        headers: Vec<BTreeMap<String, String>>,
+        listen_ids: Vec<u64>,
+        tools_list_count: usize,
+        fresh_tools: bool,
+        streams: HashMap<u64, std::net::TcpStream>,
+    }
+
+    fn read_mock_request(stream: &mut std::net::TcpStream) -> Option<(BTreeMap<String, String>, Vec<u8>)> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let _request_line = lines.next()?;
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        let length: usize = headers.get("content-length").and_then(|value| value.parse().ok()).unwrap_or(0);
+        let mut body = raw[header_end..].to_vec();
+        while body.len() < length {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+            }
+        }
+        body.truncate(length);
+        Some((headers, body))
+    }
+
+    fn write_mock_json(stream: &mut std::net::TcpStream, value: &Value, extra_header: Option<(&str, &str)>) {
+        let body = value.to_string();
+        let extra = extra_header.map_or_else(String::new, |(name, value)| format!("{name}: {value}\r\n"));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn start_mock_listen_server() -> (String, Arc<Mutex<MockListenState>>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock listen server");
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let addr = listener.local_addr().expect("mock addr");
+        let state = Arc::new(Mutex::new(MockListenState::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let state_for_thread = Arc::clone(&state);
+        let stop_for_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_for_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                        let Some((headers, body_bytes)) = read_mock_request(&mut stream) else {
+                            continue;
+                        };
+                        let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+                        let id = body.get("id").cloned().unwrap_or(Value::Null);
+                        {
+                            let mut guard = lock(&state_for_thread);
+                            guard.requests.push(body.clone());
+                            guard.headers.push(headers);
+                        }
+                        if method == "initialize" {
+                            write_mock_json(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found: initialize"}}),
+                                None,
+                            );
+                        } else if method == "server/discover" {
+                            write_mock_json(
+                                &mut stream,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "supportedVersions": [MODERN_PROTOCOL_VERSION],
+                                        "capabilities": {"tools": {"listChanged": true}}
+                                    }
+                                }),
+                                Some(("mcp-session-id", "sess-listen")),
+                            );
+                        } else if method == "tools/list" {
+                            let fresh = {
+                                let mut guard = lock(&state_for_thread);
+                                guard.tools_list_count += 1;
+                                guard.fresh_tools
+                            };
+                            let mut tools = vec![json!({
+                                "name": "echo", "description": "Echo", "inputSchema": {"type": "object"}
+                            })];
+                            if fresh {
+                                tools.push(json!({
+                                    "name": "http_fresh_tool", "description": "Fresh", "inputSchema": {"type": "object"}
+                                }));
+                            }
+                            write_mock_json(&mut stream, &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}}), None);
+                        } else if method == "subscriptions/listen" {
+                            let Some(listen_id) = id.as_u64() else {
+                                continue;
+                            };
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+                            if stream.write_all(head.as_bytes()).is_err() {
+                                continue;
+                            }
+                            let ack = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/subscriptions/acknowledged",
+                                "params": {
+                                    "notifications": {"toolsListChanged": true},
+                                    "_meta": {"io.modelcontextprotocol/subscriptionId": listen_id}
+                                }
+                            });
+                            let frame = format!("data: {ack}\n\n");
+                            if stream.write_all(frame.as_bytes()).is_err() {
+                                continue;
+                            }
+                            let _ = stream.flush();
+                            let mut guard = lock(&state_for_thread);
+                            guard.listen_ids.push(listen_id);
+                            guard.streams.insert(listen_id, stream);
+                        } else if id.is_null() {
+                            let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            let _ = stream.flush();
+                        } else {
+                            write_mock_json(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Method not found: {method}")}}),
+                                None,
+                            );
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}/mcp"), state, stop, handle)
+    }
+
+    fn wait_mock_until<T>(mut check: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..800 {
+            if let Some(value) = check() {
+                return value;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for mock MCP listen state");
+    }
+
+    #[test]
+    fn remote_modern_listen_sse_ack_change_reopen_and_cancel() {
+        let root = unique_temp_dir("listen-http");
+        let dir_str = root.display().to_string();
+        let (url, state, stop, thread) = start_mock_listen_server();
+        write_config(
+            &root,
+            &json!({"mcp": {"servers": {"remote": {
+                "type": "remote",
+                "url": url,
+                "headers": {"X-Test": "listen-header"},
+                "timeout": {"startup": 3000, "catalog": 3000, "execution": 3000}
+            }}}}),
+        );
+        ensure_mcp_for_location(&dir_str);
+        await_local_mcp_startup(&dir_str, DEFAULT_STARTUP_GRACE);
+        wait_connected(&dir_str, "remote");
+
+        let listen_id = wait_mock_until(|| {
+            let guard = lock(&state);
+            guard.listen_ids.first().copied()
+        });
+        let (listen_params, listen_headers) = {
+            let guard = lock(&state);
+            let index = guard
+                .requests
+                .iter()
+                .position(|request| request["method"] == "subscriptions/listen")
+                .expect("listen request recorded");
+            (guard.requests[index]["params"].clone(), guard.headers[index].clone())
+        };
+        assert_eq!(listen_params["notifications"]["toolsListChanged"], true, "params={listen_params}");
+        assert_eq!(
+            listen_params["_meta"]["io.modelcontextprotocol/protocolVersion"],
+            MODERN_PROTOCOL_VERSION
+        );
+        assert_eq!(listen_headers.get("mcp-session-id").map(String::as_str), Some("sess-listen"));
+        assert_eq!(
+            listen_headers.get("mcp-protocol-version").map(String::as_str),
+            Some(MODERN_PROTOCOL_VERSION)
+        );
+        assert_eq!(listen_headers.get("x-test").map(String::as_str), Some("listen-header"));
+
+        // Ack relists tools (initial handshake list + ack relist).
+        wait_mock_until(|| {
+            let guard = lock(&state);
+            (guard.tools_list_count >= 2).then_some(())
+        });
+        assert!(!local_mcp_tools(&dir_str)[0].1.iter().any(|tool| tool["name"] == "http_fresh_tool"));
+
+        {
+            let mut guard = lock(&state);
+            guard.fresh_tools = true;
+            let stream = guard.streams.get_mut(&listen_id).expect("listen stream");
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed",
+                "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": listen_id}}
+            });
+            let data = format!("data: {frame}\n\n");
+            stream.write_all(data.as_bytes()).expect("write changed frame");
+            stream.flush().expect("flush changed frame");
+        }
+        wait_mock_until(|| {
+            let guard = lock(&state);
+            (guard.tools_list_count >= 3).then_some(())
+        });
+        wait_mock_until(|| {
+            local_mcp_tools(&dir_str)
+                .first()
+                .and_then(|(_, tools)| tools.iter().any(|tool| tool["name"] == "http_fresh_tool").then_some(()))
+        });
+        let lists_before_close = lock(&state).tools_list_count;
+
+        {
+            let mut guard = lock(&state);
+            let mut stream = guard.streams.remove(&listen_id).expect("listen stream");
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": listen_id,
+                "result": {"resultType": "complete", "_meta": {"io.modelcontextprotocol/subscriptionId": listen_id}}
+            });
+            let data = format!("data: {frame}\n\n");
+            stream.write_all(data.as_bytes()).expect("write close frame");
+            stream.flush().expect("flush close frame");
+        }
+        let reopened_id = wait_mock_until(|| {
+            let guard = lock(&state);
+            (guard.listen_ids.len() >= 2).then(|| guard.listen_ids[1])
+        });
+        assert_ne!(reopened_id, listen_id);
+        wait_mock_until(|| {
+            let guard = lock(&state);
+            (guard.tools_list_count > lists_before_close).then_some(())
+        });
+
+        let listens_before_disconnect = lock(&state).listen_ids.len();
+        disconnect_server(&dir_str, "remote").unwrap();
+        std::thread::sleep(Duration::from_millis(1400));
+        assert_eq!(
+            lock(&state).listen_ids.len(),
+            listens_before_disconnect,
+            "cancelled remote listener must not reopen"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = thread.join();
+        cleanup(&dir_str, "remote", &root);
+    }
 }
 
 #[cfg(test)]
@@ -6068,12 +7411,15 @@ mod event_tests {
         let meta = json!({"_meta": {"io.modelcontextprotocol/subscriptionId": 7}});
         let mut active_params = json!({"cursor": "c0", "truncated": true, "heartbeatMs": 30_000});
         active_params["_meta"] = meta["_meta"].clone();
-        let (active, terminal) = parse_event_update("notifications/events/active", &active_params, "job.finished", &json!({}))
-            .expect("active update");
+        let (active, terminal) =
+            parse_event_update("notifications/events/active", &active_params, "job.finished", &json!({})).expect("active update");
         assert!(!terminal);
         assert_eq!(
             active,
-            McpEventStreamUpdate::Active { cursor: Some("c0".to_string()), truncated: true }
+            McpEventStreamUpdate::Active {
+                cursor: Some("c0".to_string()),
+                truncated: true
+            }
         );
 
         let payload_schema = json!({
@@ -6090,8 +7436,7 @@ mod event_tests {
         });
         event_params["_meta"] = meta["_meta"].clone();
         let (update, terminal) =
-            parse_event_update("notifications/events/event", &event_params, "job.finished", &payload_schema)
-                .expect("event update");
+            parse_event_update("notifications/events/event", &event_params, "job.finished", &payload_schema).expect("event update");
         assert!(!terminal);
         assert_eq!(
             update,
@@ -6115,10 +7460,7 @@ mod event_tests {
         assert!(parse_event_update("notifications/events/event", &invalid_name, "job.finished", &payload_schema).is_none());
 
         // Active grants require a positive heartbeatMs; event timestamps must be ISO-8601.
-        assert!(
-            parse_event_update("notifications/events/active", &json!({"cursor": "c0"}), "job.finished", &json!({}))
-                .is_none()
-        );
+        assert!(parse_event_update("notifications/events/active", &json!({"cursor": "c0"}), "job.finished", &json!({})).is_none());
         let mut bad_timestamp = event_params.clone();
         bad_timestamp["timestamp"] = json!("not-a-time");
         assert!(parse_event_update("notifications/events/event", &bad_timestamp, "job.finished", &payload_schema).is_none());
@@ -6129,10 +7471,7 @@ mod event_tests {
             "job.finished",
             &payload_schema,
         );
-        assert_eq!(
-            heartbeat,
-            Some((McpEventStreamUpdate::Heartbeat { cursor: None }, false))
-        );
+        assert_eq!(heartbeat, Some((McpEventStreamUpdate::Heartbeat { cursor: None }, false)));
         let terminated = parse_event_update(
             "notifications/events/terminated",
             &json!({"error": {"code": -32024, "message": "revoked", "data": {"why": "policy"}}}),
@@ -6156,9 +7495,7 @@ mod event_tests {
     fn live_sse_parser_handles_chunk_boundaries_crlf_and_multiline_data() {
         let mut parser = LiveSseParser::new();
         let mut out = Vec::new();
-        parser
-            .feed(b": keepalive\r\ndata: {\"a\":\r\n", &mut out)
-            .expect("feed partial");
+        parser.feed(b": keepalive\r\ndata: {\"a\":\r\n", &mut out).expect("feed partial");
         assert!(out.is_empty());
         parser.feed(b"data: 1}\r\n\r\ndata: second\n\n", &mut out).expect("feed complete");
         assert_eq!(out, vec!["{\"a\":\n1}".to_string(), "second".to_string()]);

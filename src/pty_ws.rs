@@ -83,7 +83,7 @@
 //! the connect-token check) is specified in `docs/r4-pty-notes.md`; this
 //! file intentionally does not touch `main.rs` or `routes_misc.rs`.
 
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -463,16 +463,47 @@ impl Dimensions for VtSize {
 /// lose escape sequences or split UTF-8: `advance` carries partial
 /// sequences across calls.
 ///
-/// Query replies (DA/DSR responses the parser generates) are discarded:
-/// `VoidListener` drops them instead of forwarding them to the child
-/// stdin. That matches the pre-emulator behaviour (no replies at all)
-/// but diverges from upstream daemon `forward_replies`; wiring replies
-/// to the stdin writer queue is a separable follow-up (r42 doc §6).
+/// Bound on parser query replies queued between output appends (DA/DSR,
+/// mode reports, etc.). Real PTYs drain this after every output chunk;
+/// store-only sessions discard replies so this caps memory even for a
+/// child that spams query sequences.
+const VT_REPLY_BUFFER_CAP: usize = 64 * 1024;
+
+/// Listener that captures parser `PtyWrite` query replies for forwarding
+/// to the child stdin (upstream daemon `forward_replies`).
+#[derive(Clone, Default)]
+struct VtEventProxy {
+    replies: Arc<Mutex<Vec<u8>>>,
+}
+
+impl EventListener for VtEventProxy {
+    fn send_event(&self, event: Event) {
+        if let Event::PtyWrite(text) = event {
+            let mut replies = lock(&self.replies);
+            let room = VT_REPLY_BUFFER_CAP.saturating_sub(replies.len());
+            if room > 0 {
+                let bytes = text.as_bytes();
+                replies.extend_from_slice(&bytes[..bytes.len().min(room)]);
+            }
+        }
+    }
+}
+
+impl VtEventProxy {
+    fn take_replies(&self) -> Vec<u8> {
+        std::mem::take(&mut *lock(&self.replies))
+    }
+}
+
+/// Query replies (DA/DSR responses the parser generates) are collected in
+/// `proxy` and drained after each output append: hub children forward
+/// them to the child stdin, store-only sessions discard them.
 /// Scrolling history is 0 (visible screen only), bounding memory to
 /// roughly `cols * rows` cells (24 B each, primary + alt grids).
 struct VtFeed {
     parser: Processor,
-    term: Term<VoidListener>,
+    term: Term<VtEventProxy>,
+    proxy: VtEventProxy,
 }
 
 impl std::fmt::Debug for VtFeed {
@@ -485,9 +516,11 @@ impl VtFeed {
     fn new(size: TerminalSize) -> Self {
         let mut config = VtConfig::default();
         config.scrolling_history = 0;
+        let proxy = VtEventProxy::default();
         Self {
             parser: Processor::new(),
-            term: Term::new(config, &VtSize::from_terminal(size), VoidListener),
+            term: Term::new(config, &VtSize::from_terminal(size), proxy.clone()),
+            proxy,
         }
     }
 
@@ -495,6 +528,10 @@ impl VtFeed {
         if !bytes.is_empty() {
             self.parser.advance(&mut self.term, bytes);
         }
+    }
+
+    fn take_replies(&self) -> Vec<u8> {
+        self.proxy.take_replies()
     }
 
     fn resize(&mut self, size: TerminalSize) {
@@ -537,7 +574,10 @@ impl SharedVtFeed {
     }
 
     fn feed(&self, bytes: &[u8]) {
-        lock(&self.0).feed(bytes);
+        let mut feed = lock(&self.0);
+        feed.feed(bytes);
+        // Store-only sessions own no child stdin; discard parser replies.
+        let _ = feed.take_replies();
     }
 
     fn resize(&self, size: TerminalSize) {
@@ -632,7 +672,7 @@ fn vt_push_sgr(out: &mut String, cell: &Cell) {
 /// recovered (alacritty_terminal keeps scroll-region/tabstops in
 /// private fields with no getters) — known losses per r42 doc §5.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-fn format_vt(term: &Term<VoidListener>) -> Vec<u8> {
+fn format_vt<L: EventListener>(term: &Term<L>) -> Vec<u8> {
     let cols = term.columns();
     let rows = term.screen_lines();
     let mode = *term.mode();
@@ -828,6 +868,11 @@ impl OutputBuffer {
             self.bytes.drain(..excess);
         }
         self.total
+    }
+
+    /// Drain parser query replies produced by output appended so far.
+    fn take_replies(&self) -> Vec<u8> {
+        self.vt.take_replies()
     }
 
     /// Oldest retained absolute offset (spec `output.head`).
@@ -1038,13 +1083,14 @@ impl PtyHandle {
         script_fallback: bool,
     ) -> Self {
         let pid = child.process_id().unwrap_or(0);
+        let stdin = Arc::new(Mutex::new(stdin));
         let output = Arc::new(Mutex::new(OutputBuffer::with_capacity_and_size(
             PERSISTENT_REPLAY_CAPACITY_BYTES,
             size,
         )));
         let mut output_readers = 0u32;
         for reader in readers {
-            spawn_buffer_reader(reader, Arc::clone(&output));
+            spawn_buffer_reader(reader, Arc::clone(&output), Arc::clone(&stdin));
             output_readers += 1;
         }
         Self {
@@ -1053,7 +1099,7 @@ impl PtyHandle {
             cmd,
             cwd,
             child: Arc::new(Mutex::new(child)),
-            stdin: Arc::new(Mutex::new(stdin)),
+            stdin,
             master,
             script_fallback,
             script_slave: Arc::new(Mutex::new(None)),
@@ -1122,7 +1168,20 @@ impl PtyHandle {
     /// for tests / callers that capture output themselves. Bytes past
     /// the 2 MiB daemon replay capacity evict from the front.
     pub fn append_output(&self, bytes: &[u8]) -> u64 {
-        lock(&self.output).append(bytes)
+        let (total, replies) = {
+            let mut output = lock(&self.output);
+            let total = output.append(bytes);
+            let replies = output.take_replies();
+            (total, replies)
+        };
+        if !replies.is_empty() {
+            let mut stdin = lock(&self.stdin);
+            if let Some(stdin) = stdin.as_mut() {
+                let _ = stdin.write_all(&replies);
+                let _ = stdin.flush();
+            }
+        }
+        total
     }
 
     /// Spec `output` offsets `(head, tail)`: `head` is the oldest
@@ -1812,8 +1871,11 @@ where
 /// [`spawn_reader`] (the per-connection WebSocket feed) this runs from
 /// spawn with no socket involved, so output produced before any attach
 /// is retained. On exit the ring's EOF-reader count is incremented.
-fn spawn_buffer_reader<R>(mut reader: R, output: Arc<Mutex<OutputBuffer>>)
-where
+fn spawn_buffer_reader<R>(
+    mut reader: R,
+    output: Arc<Mutex<OutputBuffer>>,
+    stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+) where
     R: Read + Send + 'static,
 {
     std::thread::spawn(move || {
@@ -1822,7 +1884,20 @@ where
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
-                    lock(&output).append(&buffer[..n]);
+                    let replies = {
+                        let mut output = lock(&output);
+                        output.append(&buffer[..n]);
+                        output.take_replies()
+                    };
+                    if !replies.is_empty() {
+                        let mut stdin_guard = lock(&stdin);
+                        if let Some(stdin) = stdin_guard.as_mut() {
+                            if stdin.write_all(&replies).is_err() {
+                                break;
+                            }
+                            let _ = stdin.flush();
+                        }
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
@@ -3558,6 +3633,36 @@ mod tests {
         // Empty OSC 2 clears the shell title.
         handle.append_output(b"\x1b]2;\x07");
         assert_eq!(handle.shell_title(), None);
+        assert!(hub.kill(&id));
+    }
+
+    #[test]
+    fn hub_forwards_vt_query_replies_to_child_stdin() {
+        let hub = PtyHub::new();
+        let id = hub
+            .create(
+                vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "stty raw -echo 2>/dev/null; printf '\\033[c'; dd bs=1 count=5 2>/dev/null".to_owned(),
+                ],
+                cwd(),
+            )
+            .expect("create query-reply session");
+        let handle = hub.get(&id).expect("registered");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut captured = Vec::new();
+        while Instant::now() < deadline {
+            captured = handle.retained_output();
+            if captured.windows(5).any(|window| window == b"\x1b[?6c") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            captured.windows(5).any(|window| window == b"\x1b[?6c"),
+            "child received forwarded DA reply; captured={captured:?}"
+        );
         assert!(hub.kill(&id));
     }
 
@@ -8827,7 +8932,7 @@ mod vt_checkpoint_tests {
     /// Probe plain projection (r42 §4): top row first, trailing blanks
     /// trimmed per row and trailing empty rows dropped.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn vt_plain(term: &VtTerm<VoidListener>) -> String {
+    fn vt_plain<L: EventListener>(term: &VtTerm<L>) -> String {
         let cols = term.columns();
         let rows = term.screen_lines();
         let mut lines: Vec<String> = Vec::new();
@@ -8853,13 +8958,41 @@ mod vt_checkpoint_tests {
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn vt_cell(term: &VtTerm<VoidListener>, row: usize, col: usize) -> Cell {
+    fn vt_cell<L: EventListener>(term: &VtTerm<L>, row: usize, col: usize) -> Cell {
         term.grid()[VtLine(row as i32)][VtColumn(col)].clone()
     }
 
     fn vt_cursor_of(feed: &VtFeed) -> (i32, i32) {
         let point = feed.term.grid().cursor.point;
         (point.column.0 as i32, point.line.0)
+    }
+
+    #[test]
+    fn vt_query_replies_collect_drain_and_bound_across_chunks() {
+        let mut feed = VtFeed::new(TerminalSize::default());
+        feed.feed(b"\x1b[c");
+        assert_eq!(feed.take_replies(), b"\x1b[?6c", "primary DA reply");
+        assert!(feed.take_replies().is_empty(), "drain clears replies");
+
+        // Split DSR across chunks after positioning the cursor (3;4 -> row 3, col 4).
+        feed.feed(b"\x1b[3;4H\x1b[6");
+        assert!(feed.take_replies().is_empty(), "incomplete DSR emits nothing yet");
+        feed.feed(b"n");
+        assert_eq!(feed.take_replies(), b"\x1b[3;4R", "cursor position report");
+
+        // OutputBuffer exposes the same drain through its VT feed.
+        let mut buffer = OutputBuffer::with_capacity(16);
+        buffer.append(b"\x1b[5n");
+        assert_eq!(buffer.take_replies(), b"\x1b[0n", "device status reply");
+        assert!(buffer.take_replies().is_empty());
+
+        // Repeated queries are capped instead of growing without bound.
+        let mut spam = VtFeed::new(TerminalSize::default());
+        for _ in 0..((VT_REPLY_BUFFER_CAP / 5) + 50) {
+            spam.feed(b"\x1b[c");
+        }
+        let replies = spam.take_replies();
+        assert_eq!(replies.len(), VT_REPLY_BUFFER_CAP, "reply queue capped");
     }
 
     /// Feed `input` into a fresh store session at `cols`x`rows`, mint
