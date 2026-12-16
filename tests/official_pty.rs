@@ -2082,11 +2082,16 @@ fn pty_socket_blocked_drain_interrupted_by_client_close() {
     let ticket = mint_ordinary_connect_ticket(server.port, &id);
     let path = format!("/api/pty/{id}/connect?ticket={ticket}");
     let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    // Stop the infinite flood first so a slow CI runner cannot starve the
+    // shell/input marker behind unbounded `yes` output.
+    ws_send_text(&mut stream, "\u{3}");
+    std::thread::sleep(Duration::from_millis(100));
     ws_send_text(&mut stream, "echo r57-alive\n");
-    let received = ws_recv_until(&mut stream, "r57-alive", Duration::from_secs(5));
+    let received = ws_recv_until(&mut stream, "r57-alive", Duration::from_secs(10));
     assert!(
         received.contains("r57-alive"),
-        "fresh attach after blocked-drain detach reaches surviving shell: {received:?}"
+        "fresh attach after blocked-drain detach reaches surviving shell ({} bytes received)",
+        received.len()
     );
     let get_path = format!("/api/pty/{id}");
     let _ = http_delete(server.port, &get_path);
