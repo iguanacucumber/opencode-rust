@@ -2077,6 +2077,9 @@ async fn run_pair_link_loop(
                         claims: Arc::clone(&claims),
                     });
                 }
+                // Scope closed mid-handshake: the handshake place
+                // is released and the socket closes 1008 (ML3).
+                outcome.handshake_released = true;
                 endpoint.clear_attachment();
                 endpoint.close(LINK_CLOSE_CODE);
                 outcome.close_code = Some(LINK_CLOSE_CODE);
@@ -2216,6 +2219,7 @@ async fn run_pair_link_loop(
                             if let Some(socket_id) = store.as_ref().map(|binding| binding.socket_id) {
                                 record_pair_refusal(&responder, socket_id);
                             }
+                            outcome.handshake_released = true;
                             endpoint.clear_attachment();
                             endpoint.close(LINK_CLOSE_CODE);
                             outcome.close_code = Some(LINK_CLOSE_CODE);
@@ -3547,6 +3551,49 @@ mod tests {
             .expect("server task timed out")
             .unwrap();
         assert_eq!(outcome.machine.as_deref(), Some("gpu"));
+    }
+
+    /// R74 mirror (workerd-machine-link.test.ts:211-227, ML3):
+    /// closing the serve scope mid-handshake (waiting on the
+    /// peer's third message) closes the socket 1008 and releases
+    /// the handshake place. CR-labelled (pair emulation).
+    #[tokio::test]
+    async fn serve_machine_link_pair_scope_close_mid_handshake_releases_and_closes_1008() {
+        let config = link_test_config();
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair(config.clone(), pair.server.clone()).unwrap();
+        let (suspend_tx, suspend_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(server.run_until_suspended(async move {
+            let _ = suspend_rx.await;
+        }));
+        // Drive to waiting-on-third: message 1 out, message 2 in.
+        let worker_static = generate_key_pair().unwrap();
+        let mut initiator = Handshake::new_initiator(&worker_static.private_key).unwrap();
+        let first = initiator.write_message(b"").unwrap();
+        pair.client.send_bytes(&first).unwrap();
+        let second = recv_bytes(&pair.client).await;
+        assert_eq!(second.len(), crate::machine_noise::LINK_SECOND_LEN);
+
+        // Scope closes: socket 1008, place released, attachment cleared.
+        let _ = suspend_tx.send(());
+        let end = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+        match end {
+            PairRunEnd::Finished(outcome) => {
+                assert_eq!(outcome.close_code, Some(LINK_CLOSE_CODE));
+                assert!(outcome.handshake_released, "handshake place released by scope close");
+            }
+            PairRunEnd::Suspended(_) => panic!("mid-handshake scope close must finish, not park"),
+        }
+        assert_eq!(pair.server.closed_code(), Some(LINK_CLOSE_CODE));
+        assert_eq!(pair.server.deserialize_attachment(), Value::Null);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), pair.client.wait_closed()).await.unwrap(),
+            LINK_CLOSE_CODE,
+            "peer observes the 1008 close"
+        );
     }
 
     #[tokio::test]
