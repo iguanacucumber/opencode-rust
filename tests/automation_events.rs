@@ -92,7 +92,9 @@ fn start_server_with_files(config: &Value, files: &[(&str, &str)]) -> Server {
 
 impl Server {
     fn wait_until_ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // > server CODE_ACTION_TIMEOUT_MS (30s): a cold `bun` spawn on the
+    // 2-core CI runner must not outlive the test-side deadline.
+    let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => panic!("opencode-rust exited early: {status}"),

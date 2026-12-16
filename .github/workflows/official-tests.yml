@@ -79,6 +79,11 @@ jobs:
         with:
           key: cargo-test
 
+      # Code actions spawn `bun -e` (routes_misc/automation.rs); ubuntu
+      # runners don't preinstall Bun, so those tests timed out in CI.
+      - name: Install Bun (code actions)
+        uses: oven-sh/setup-bun@v2
+
       - name: Run cargo test
         env:
           CARGO_BUILD_JOBS: "2"
