@@ -112,6 +112,8 @@ FILES=(
 	machine-iroh
 	machine-workspace-routes
 	persistent-pty-handoff
+	pty-socket
+	pty-socket.property
 	provider
 	remote-access
 	request-tracing
@@ -565,7 +567,7 @@ for f in "${FILES[@]}"; do
 	kill_server
 	rm -f "$TMP/opencode-rust.db" "$TMP/opencode-rust.db-wal" "$TMP/opencode-rust.db-shm"
 	sleep 0.3
-	if [ "$f" = "service-status" ] || [ "$f" = "handler-policy" ] || [ "$f" = "auth" ] || [ "$f" = "request-tracing" ] || [ "$f" = "persistent-pty-handoff" ]; then
+	if [ "$f" = "service-status" ] || [ "$f" = "handler-policy" ] || [ "$f" = "auth" ] || [ "$f" = "request-tracing" ] || [ "$f" = "persistent-pty-handoff" ] || [ "$f" = "pty-socket" ] || [ "$f" = "pty-socket.property" ]; then
 		export OPENCODE_RUST_TEST_SEAMS=1
 	else
 		unset OPENCODE_RUST_TEST_SEAMS
@@ -602,6 +604,9 @@ for f in "${FILES[@]}"; do
 	elif [ "$f" = "fetch-option" ]; then
 		run_rc=0
 		nice -n 10 env RUST_SHIM_FETCH_OPTION=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
+	elif [ "$f" = "pty-socket" ] || [ "$f" = "pty-socket.property" ]; then
+		run_rc=0
+		nice -n 10 env RUST_SHIM_PTY_SOCKET=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
 	elif [ "$f" = "machine-iroh" ]; then
 		run_rc=0
 		nice -n 10 env RUST_SHIM_IROH=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
