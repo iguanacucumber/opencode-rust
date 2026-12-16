@@ -45,7 +45,8 @@ key-export design. (r67 update: ML17 attachment dedup done via
 `AttachmentKeeper` — `docs/r67-workerd-keeper.md`. r68 update:
 W9 degrade shapes aligned under the profile —
 `docs/r68-workerd-degrade.md`. r69 update: ML10 busy keeper
-done — `docs/r69-workerd-busy.md`.)
+done — `docs/r69-workerd-busy.md`. r70 update: ML11 claims/routing
+done — `docs/r70-workerd-claims.md`.)
 
 Ledger rows in `scripts/official-full.sh` updated from "no
 substrate" to the substrate-exists/unwired reason. Official attrs

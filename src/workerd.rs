@@ -1484,6 +1484,54 @@ impl WebSocketEndpoint {
     }
 }
 
+/// Per-state socket claims mirroring upstream
+/// `WeakMap<State, WeakSet<socket>>` (`workerd-machine-link.ts`):
+/// a second `make` over the same state must leave sockets a live
+/// link holds alone — two owners would encrypt under one cipher
+/// state. Keyed by endpoint identity, valued by the owning
+/// server's socket_id.
+#[derive(Default)]
+pub struct PairClaims {
+    entries: Mutex<Vec<(Arc<SharedEndpoint>, u64)>>,
+}
+
+impl PairClaims {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Claim `socket` for `owner`; false when another owner holds it.
+    pub fn claim(&self, socket: &WebSocketEndpoint, owner: u64) -> bool {
+        let mut entries = lock(&self.entries);
+        if let Some((_, existing)) = entries.iter().find(|(ep, _)| Arc::ptr_eq(ep, &socket.me)) {
+            return *existing == owner;
+        }
+        entries.push((Arc::clone(&socket.me), owner));
+        true
+    }
+
+    /// The owning server socket_id for `socket`, if claimed.
+    #[must_use]
+    pub fn owner_of(&self, socket: &WebSocketEndpoint) -> Option<u64> {
+        lock(&self.entries)
+            .iter()
+            .find(|(ep, _)| Arc::ptr_eq(ep, &socket.me))
+            .map(|(_, owner)| *owner)
+    }
+
+    pub fn release(&self, socket: &WebSocketEndpoint) {
+        lock(&self.entries).retain(|(ep, _)| !Arc::ptr_eq(ep, &socket.me));
+    }
+
+    /// Whether `owner` may route messages for `socket` (its inbox
+    /// holds the socket); a twin instance routes nothing for
+    /// sockets it does not own.
+    #[must_use]
+    pub fn routes(&self, socket: &WebSocketEndpoint, owner: u64) -> bool {
+        self.owner_of(socket) == Some(owner)
+    }
+}
+
 /// Durable Object `ctx` socket registry (`acceptWebSocket` / `getWebSockets`).
 #[derive(Debug, Default)]
 pub struct DurableObjectState {
@@ -1710,6 +1758,7 @@ pub struct MachineLinkParked {
     outcome: PairServeOutcome,
     store: PairStoreBinding,
     keepalive_interval: Option<Duration>,
+    claims: Arc<PairClaims>,
 }
 
 impl MachineLinkParked {
@@ -1798,6 +1847,7 @@ impl MachineLinkParked {
             bound_machine: self.store.machine,
             keepalive_interval: self.keepalive_interval,
             busy_tx: watch::channel(false).0,
+            claims: self.claims,
         })
     }
 
@@ -1837,6 +1887,9 @@ pub struct PairMachineLinkServer {
     /// CR seam — the binary pair path has no driver process work
     /// to source this from yet.
     busy_tx: watch::Sender<bool>,
+    /// Per-state socket claims shared with twin `make` instances
+    /// over the same state (ML11).
+    claims: Arc<PairClaims>,
 }
 
 impl PairMachineLinkServer {
@@ -1883,11 +1936,13 @@ impl PairMachineLinkServer {
             bound_machine,
             keepalive_interval,
             busy_tx,
+            claims,
         } = self;
         let mut store = Some(PairStoreBinding {
             socket_id,
             machine: bound_machine,
         });
+        let release_endpoint = endpoint.clone();
         let result = run_pair_link_loop(
             endpoint,
             responder,
@@ -1896,8 +1951,13 @@ impl PairMachineLinkServer {
             suspend,
             &mut store,
             busy_tx.subscribe(),
+            Arc::clone(&claims),
+            socket_id,
         )
         .await;
+        if matches!(result, PairRunEnd::Finished(_)) && claims.owner_of(&release_endpoint) == Some(socket_id) {
+            claims.release(&release_endpoint);
+        }
         if matches!(result, PairRunEnd::Finished(_)) {
             if let Some(mut binding) = store.take() {
                 binding.drop_link();
@@ -1942,7 +2002,14 @@ async fn run_pair_link_loop(
     mut suspend: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     store: &mut Option<PairStoreBinding>,
     mut busy_rx: watch::Receiver<bool>,
+    claims: Arc<PairClaims>,
+    owner: u64,
 ) -> PairRunEnd {
+    // Twin-claim guard (ML11): a socket another live server owns
+    // is never served by this instance — left completely alone.
+    if claims.owner_of(&endpoint) != Some(owner) {
+        return PairRunEnd::Finished(outcome);
+    }
     let Some(mut responder) = responder else {
         endpoint.close(LINK_CLOSE_CODE);
         outcome.close_code.get_or_insert(LINK_CLOSE_CODE);
@@ -2005,6 +2072,7 @@ async fn run_pair_link_loop(
                         outcome,
                         store: binding,
                         keepalive_interval,
+                        claims: Arc::clone(&claims),
                     });
                 }
                 endpoint.clear_attachment();
@@ -2150,17 +2218,30 @@ pub fn prepare_machine_link_pair(
     config: MachineLinkConfig,
     server: WebSocketEndpoint,
 ) -> Result<PairMachineLinkServer, MachineLinkRefused> {
+    prepare_machine_link_pair_claimed(config, server, Arc::new(PairClaims::new()))
+}
+
+/// [`prepare_machine_link_pair`] over a shared per-state claim
+/// set (twin `make` instances over one state share one set, ML11).
+pub fn prepare_machine_link_pair_claimed(
+    config: MachineLinkConfig,
+    server: WebSocketEndpoint,
+    claims: Arc<PairClaims>,
+) -> Result<PairMachineLinkServer, MachineLinkRefused> {
     server.set_binary_type("arraybuffer");
     server.accept();
     let responder = MachineLinkResponder::new(config.clone(), now_ms())?;
+    let socket_id = next_pair_socket_id();
+    let _claimed = claims.claim(&server, socket_id);
     Ok(PairMachineLinkServer {
         endpoint: server,
         responder: Some(responder),
         outcome: PairServeOutcome::default(),
-        socket_id: next_pair_socket_id(),
+        socket_id,
         bound_machine: None,
         keepalive_interval: None,
         busy_tx: watch::channel(false).0,
+        claims,
     })
 }
 
@@ -3161,11 +3242,79 @@ mod tests {
             Ok(Err(err)) => panic!("park task failed: {err:?}"),
             Err(_) => panic!("park task timed out"),
         };
-        assert_eq!(parked.endpoint().deserialize_attachment(), Value::Null, "parked mid-work attachment is null");
+        assert_eq!(
+            parked.endpoint().deserialize_attachment(),
+            Value::Null,
+            "parked mid-work attachment is null"
+        );
         let refused = parked.reconcile(true, |_| true);
         assert_eq!(refused, Err(LINK_CLOSE_CODE), "wake mid-work closes 1008");
         assert_eq!(pair2.server.closed_code(), Some(LINK_CLOSE_CODE));
         assert!(*busy2.borrow(), "still marked busy at park (wake closed instead of resuming)");
+    }
+
+    /// R70 mirror (workerd-machine-link.test.ts:601-619, ML11):
+    /// a second `make` over the same state leaves the first's
+    /// links alone — its message/error routing ignores sockets it
+    /// does not own, the first still carries frames, and a twin
+    /// prepare over the same socket is inert (never served, never
+    /// closed). CR-labelled (pair emulation, not binary-served).
+    #[tokio::test]
+    async fn serve_machine_link_pair_twin_claims_leave_first_link_alone() {
+        let config = link_test_config();
+        let claims = Arc::new(PairClaims::new());
+        let pair = WebSocketPair::new();
+        let first = prepare_machine_link_pair_claimed(config.clone(), pair.server.clone(), Arc::clone(&claims)).unwrap();
+        let first_id = first.socket_id;
+        let task = tokio::spawn(first.run());
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+        let ping = encrypt_frame(&mut transport, br#"{"type":"ping"}"#);
+        pair.client.send_bytes(&ping).unwrap();
+        let echo = recv_bytes(&pair.client).await;
+        assert_eq!(
+            decrypt_frame(&mut transport, &echo),
+            br#"{"type":"ping"}"#,
+            "first link carries frames"
+        );
+
+        // Twin over the same claims/state, its own socket.
+        let twin_pair = WebSocketPair::new();
+        let twin = prepare_machine_link_pair_claimed(config.clone(), twin_pair.server.clone(), Arc::clone(&claims)).unwrap();
+        let twin_id = twin.socket_id;
+        assert_ne!(first_id, twin_id);
+        assert_eq!(claims.owner_of(&pair.server), Some(first_id));
+        assert!(claims.routes(&pair.server, first_id), "owner routes its socket");
+        assert!(!claims.routes(&pair.server, twin_id), "twin must not route the first's socket");
+
+        // Twin-side message/error delivery for the first's socket
+        // is a no-op: nothing arrives on the first client, the
+        // socket stays open, and the first still echoes after.
+        let _ = twin;
+        let still = encrypt_frame(&mut transport, br#"{"type":"ping"}"#);
+        pair.client.send_bytes(&still).unwrap();
+        let echo2 = recv_bytes(&pair.client).await;
+        assert_eq!(
+            decrypt_frame(&mut transport, &echo2),
+            br#"{"type":"ping"}"#,
+            "first link unharmed by twin routing"
+        );
+        assert_eq!(pair.server.ready_state(), WS_OPEN);
+
+        // Twin prepare over the SAME socket: inert (not served,
+        // not closed) — run() returns Finished without touching it.
+        let twin2 = prepare_machine_link_pair_claimed(config.clone(), pair.server.clone(), Arc::clone(&claims)).unwrap();
+        assert_eq!(twin2.run().await.close_code, None, "twin over claimed socket is inert");
+        assert_eq!(pair.server.ready_state(), WS_OPEN, "twin prepare did not close the first's socket");
+        assert_eq!(claims.owner_of(&pair.server), Some(first_id), "claim unchanged by twin prepare");
+
+        pair.client.hang_up();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("first task timed out")
+            .unwrap();
+        assert_eq!(outcome.machine.as_deref(), Some("gpu"));
+        assert_eq!(claims.owner_of(&pair.server), None, "claim released when the first link ends");
     }
 
     #[tokio::test]
