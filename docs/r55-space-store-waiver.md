@@ -61,7 +61,8 @@ in `tests/official_pty_socket.rs` (incl. the flood leg in
 `official_pty.rs`). Known real gap, recorded not hidden: Rust WS loops
 are single-task `select!`, so a blocked send delays read-failure
 noticing vs upstream `raceFirst` cancellation — product fix candidate,
-does not block the waiver. Rows updated in `scripts/official-full.sh`.
+does not block the waiver. (r57: ordinary handler ported to a
+two-task pump; attached/daemon phases remain — `docs/r57-pty-pump.md`.) Rows updated in `scripts/official-full.sh`.
 
 ## Verification
 

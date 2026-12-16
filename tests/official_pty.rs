@@ -2024,6 +2024,74 @@ fn pty_socket_abrupt_drop_detaches_and_preserves_hub_child() {
     let _ = http_delete(server.port, &get_path);
 }
 
+/// R57 blocked-drain leg (upstream pty-socket.test.ts:70): while the
+/// output drain is blocked on an unread flood, a client Close still
+/// detaches and the connection terminates — upstream `raceFirst`
+/// interrupts the blocked drain instead of waiting for its send to
+/// complete (with a slow-but-connected client the former loop's
+/// Close noticing waited on every blocked chunk). Previously
+/// excluded as flaky (official_pty_socket.rs header); strict
+/// server-side detach-timing proof rides the attached-phase
+/// promotion leg (ordinary attach has no subscriber observable).
+#[test]
+fn pty_socket_blocked_drain_interrupted_by_client_close() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    let id = create_interactive_ordinary_pty(server.port, &dir);
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+
+    // Unbounded flood; do not read, so the server drain blocks once
+    // socket buffers fill.
+    ws_send_text(&mut stream, "yes r57-flood-marker\n");
+    std::thread::sleep(Duration::from_secs(3));
+
+    // Close while the drain is blocked: the input side must win the
+    // race and the connection must terminate promptly even though
+    // the flood itself never ends.
+    ws_send_close(&mut stream);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut terminated = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match ws_recv_frame(&mut stream, remaining) {
+            Some((8, _)) => {
+                terminated = true;
+                break;
+            }
+            Some((_, _)) => {}
+            None => {
+                // `remaining` was the full budget: an early None is
+                // EOF/error (peer gone); a None at the deadline is
+                // just the timeout.
+                terminated = Instant::now() < deadline;
+                break;
+            }
+        }
+    }
+    assert!(
+        terminated,
+        "blocked drain interrupted by client close: connection terminates within 5s while flood is still unread"
+    );
+    drop(stream);
+
+    // Hub child survives the interrupted detach; a fresh attach
+    // reaches the same shell (flood output still streaming into the
+    // ring; the echo marker must appear among it).
+    let ticket = mint_ordinary_connect_ticket(server.port, &id);
+    let path = format!("/api/pty/{id}/connect?ticket={ticket}");
+    let (mut stream, _) = ws_connect(server.port, &path, &[]);
+    ws_send_text(&mut stream, "echo r57-alive\n");
+    let received = ws_recv_until(&mut stream, "r57-alive", Duration::from_secs(5));
+    assert!(
+        received.contains("r57-alive"),
+        "fresh attach after blocked-drain detach reaches surviving shell: {received:?}"
+    );
+    let get_path = format!("/api/pty/{id}");
+    let _ = http_delete(server.port, &get_path);
+}
+
 /// Upstream: pty-socket.test.ts:80 — interrupting the run detaches.
 /// Modelled as abrupt transport loss mid-session: the handler detaches
 /// only the socket, leaving the hub child running for a reconnect.
