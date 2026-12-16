@@ -25,6 +25,7 @@
 # r49 serves flag-channel from Rust via exact-shape embedded gate + stored_state seam;
 # r49 serves session-instances from Rust via Instance-selector transport + outcome seams;
 # r50 owns service-status + handler-policy via env-gated Rust seams (SUT-file shims, default-off);
+# r51 owns auth (sync curl seam) + defect-response (dedicated spawn + SQL seam + log bridge);
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -36,16 +37,16 @@
 # Runner assignment (actual delegate FILES lists, not class alone):
 #   A files -> upstream-a        (18 A + persistent-pty/process/machine-routes (C files, r26/r41/r46); upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
-#   C-runner nineteen -> upstream-c (artifact, client-mcp, codemode-api, flag-channel, handler-policy, job, machine-workspace-routes, provider,
+#   C-runner twenty-one -> upstream-c (artifact, auth, client-mcp, codemode-api, defect-response, flag-channel, handler-policy, job, machine-workspace-routes, provider,
 #                                 remote-access, rpc-handler-errors, schema-error, service-status, session-admit-location, session-instances, session-shell, vcs,
 #                                 video-generate, voice, worktree)
 #   other runnable C in upstream-b.sh FILES -> upstream-b
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; integration-policy now forwards
 #      to Rust via createRoutes r46; cors remains vacuous TS evidence)
-#   remaining C -> NOT-RUN       (15 files, structural reason per row)
+#   remaining C -> NOT-RUN       (13 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 70 for 69 files (54 unique runnable + 15 NOT-RUN; 23+13+19+15).
+# runner mentions total 70 for 69 files (56 unique runnable + 13 NOT-RUN; 23+13+21+13).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -82,14 +83,14 @@ UPSTREAM_DIR="${UPSTREAM_DIR:-/tmp/opencode/upstream}"
 # harness column, refined by docs/r10-cclass.md / r11-structural.md for C).
 ROWS=(
 	"artifact.test.ts|C|upstream-c|r48 Rust-served end to end: Rust plugin_host s3 provider + routes, env-gated transform seam removes provider, Rust PATCH 404 ProviderNotFoundError (1/1)"
-	"auth.test.ts|C|NOT-RUN|Direct ServerAuth unit import; no HTTP surface mints or forges tokens (r10 No)"
+	"auth.test.ts|C|upstream-c|r51 Rust-served: env-gated sync ServerAuth shim (curl seam) to Rust pairing ops (4/4)"
 	"automation.test.ts|A|upstream-a|Black-box HTTP via ServerFetch/startServer/ServerProcess; no injection (official A)"
 	"browser-tunnel.test.ts|C|upstream-a|ServerProcess shim + Rust plugin list/attach RPC/gateway/egress; process-shim config materialization (r42 gated 2/2)"
 	"client-mcp.test.ts|C|upstream-c|r48 Rust-served: createRoutes forwarder + shim WS-upgrade bridge (dial-first, close codes verbatim) + client_mcp_tools/call seams + lifecycle fakes; RUST_SHIM_PROCESS=1 per-file (6/6)"
 	"codemode-api.test.ts|C|upstream-c|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); CodeModeApi.fetch reaches Rust main routes directly; /api/codemode/fetch transport parity also tested"
 	"config.test.ts|A|upstream-a|Real HTTP via startServer; opencode.json on disk; schema decode assertion-side only"
 	"cors.test.ts|C|upstream-b|Direct isAllowedCorsOrigin unit (r10 No); in upstream-b.sh FILES but vacuous TS evidence, Rust not under test"
-	"defect-response.test.ts|C|NOT-RUN|serveRoutes context Database access + PRAGMA sqlite seeding to force SQLITE_FULL (r10 No)"
+	"defect-response.test.ts|C|upstream-c|r51 Rust-served: gated fixture dedicated spawn + fake Database seam (allowlisted SQL on Rust conn) + log bridge (3/3)"
 	"env-secret.test.ts|A|upstream-a|Client over ServerFetch.make handler only; gate via HTTP config update"
 	"event-feed.test.ts|C|NOT-RUN|Direct EventFeed.make with core Bus/Agent services; no HTTP server (r10 No)"
 	"fetch-option.test.ts|C|NOT-RUN|Layer.build createRoutes; embedder-provided fetch option is SUT (r10 No)"
@@ -163,7 +164,7 @@ usage() {
 	printf '  --check        verify embedded list matches upstream test dir if present\n'
 	printf '  -h, --help     this help (exit 0; delegate --help via --run-a/--run-b/--run-c exits 2 per delegate convention)\n'
 	printf 'env: UPSTREAM_DIR (default /tmp/opencode/upstream) for --check; delegate env inherited unchanged\n'
-	printf 'mapping: A -> upstream-a, B -> upstream-b, C-runner nineteen (artifact, client-mcp, codemode-api, flag-channel, handler-policy, job, machine-workspace-routes,\n'
+	printf 'mapping: A -> upstream-a, B -> upstream-b, C-runner twenty-one (artifact, auth, client-mcp, codemode-api, defect-response, flag-channel, handler-policy, job, machine-workspace-routes,\n'
 	printf '         provider, remote-access, rpc-handler-errors, schema-error, session-admit-location, session-shell, vcs, video-generate, voice, worktree) -> upstream-c,\n'
 	printf '         other runnable C in upstream-b.sh FILES -> upstream-b, remaining C -> NOT-RUN structural\n'
 	printf 'exit: 0 ok, 1 --check mismatch, 2 usage/setup; --run-* exit codes are the delegate'\''s (via exec)\n'
@@ -262,7 +263,7 @@ print_table() {
 	printf 'Runner mentions: upstream-a %s files, upstream-b %s files, upstream-c %s files, NOT-RUN %s files.\n' \
 		"$n_arun" "$n_brun" "$n_crun" "$n_notrun"
 	printf 'Note: model.test.ts is in both upstream-a.sh and upstream-b.sh FILES (counted in both mentions);\n'
-	printf '      C-runner nineteen artifact/client-mcp/codemode-api/flag-channel/handler-policy/job/machine-workspace-routes/provider/remote-access/rpc-handler-errors/schema-error/service-status/session-admit-location/session-instances/session-shell/vcs/\n'
+	printf '      C-runner twenty-one artifact/auth/client-mcp/codemode-api/defect-response/flag-channel/handler-policy/job/machine-workspace-routes/provider/remote-access/rpc-handler-errors/schema-error/service-status/session-admit-location/session-instances/session-shell/vcs/\n'
 	printf '      video-generate/voice/worktree -> upstream-c; remaining C -> NOT-RUN.\n'
 	printf '\n'
 	printf '## Per-file classification (%s)\n' "$total"

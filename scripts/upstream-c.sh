@@ -100,9 +100,11 @@ fi
 
 # Alphabetical. session-shell/voice: see shim-intercept note in header.
 FILES=(
+	auth
 	artifact
 	client-mcp
 	codemode-api
+	defect-response
 	flag-channel
 	handler-policy
 	job
@@ -559,7 +561,7 @@ for f in "${FILES[@]}"; do
 	kill_server
 	rm -f "$TMP/opencode-rust.db" "$TMP/opencode-rust.db-wal" "$TMP/opencode-rust.db-shm"
 	sleep 0.3
-	if [ "$f" = "service-status" ] || [ "$f" = "handler-policy" ]; then
+	if [ "$f" = "service-status" ] || [ "$f" = "handler-policy" ] || [ "$f" = "auth" ]; then
 		export OPENCODE_RUST_TEST_SEAMS=1
 	else
 		unset OPENCODE_RUST_TEST_SEAMS
@@ -581,6 +583,12 @@ for f in "${FILES[@]}"; do
 	elif [ "$f" = "handler-policy" ]; then
 		run_rc=0
 		nice -n 10 env RUST_SHIM_HANDLER_POLICY=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
+	elif [ "$f" = "auth" ]; then
+		run_rc=0
+		nice -n 10 env RUST_SHIM_AUTH=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
+	elif [ "$f" = "defect-response" ]; then
+		run_rc=0
+		nice -n 10 env RUST_SHIM_DEFECT_RESPONSE=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
 	else
 		run_rc=0
 		nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?

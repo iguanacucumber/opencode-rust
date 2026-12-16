@@ -1510,6 +1510,149 @@ pub(crate) async fn shim_handler_policy(body: axum::body::Bytes) -> impl IntoRes
     }
 }
 
+/// Test-only seam for `ServerAuth` (`auth.test.ts`): synchronous pure
+/// functions delegated per call (the env-gated shim in `auth.ts` uses a
+/// synchronous curl transport). Passwords in payloads are synthetic test
+/// fixtures; bodies are never logged.
+pub(crate) async fn shim_auth(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |message: &str| {
+        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
+    };
+    let password_of = |value: Option<&Value>| -> Option<String> {
+        match value {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        }
+    };
+    let required_str = |field: &str| parsed.get(field).and_then(Value::as_str).map(str::to_owned);
+    match parsed.get("op").and_then(Value::as_str) {
+        Some("required") => {
+            let password = password_of(parsed.get("password"));
+            Json(json!({"result": crate::pairing::password_required(password.as_deref())})).into_response()
+        }
+        Some("authorized") => {
+            let (Some(username), Some(presented), Some(config_username)) = (
+                required_str("username"),
+                required_str("presentedPassword"),
+                required_str("configUsername"),
+            ) else {
+                return invalid("authorized requires username, presentedPassword, configUsername");
+            };
+            let expected = password_of(parsed.get("configPassword")).unwrap_or_default();
+            Json(json!({"result": crate::pairing::authorized(&username, &presented, &config_username, &expected)}))
+                .into_response()
+        }
+        Some("issue_session") => {
+            let Some(now_ms) = parsed.get("nowMs").and_then(Value::as_i64) else {
+                return invalid("issue_session requires nowMs");
+            };
+            let password = password_of(parsed.get("configPassword")).unwrap_or_default();
+            let token = crate::pairing::issue_session(&password, now_ms);
+            Json(json!({"token": if token.is_empty() { Value::Null } else { json!(token) }})).into_response()
+        }
+        Some("verify_session") => {
+            let Some(token) = required_str("token") else {
+                return invalid("verify_session requires token");
+            };
+            let password = password_of(parsed.get("configPassword")).unwrap_or_default();
+            Json(json!({"result": crate::pairing::verify_session(&token, &password)})).into_response()
+        }
+        Some("issue_file_ticket") => {
+            let (Some(path), Some(now_ms)) = (
+                required_str("path"),
+                parsed.get("nowMs").and_then(Value::as_i64),
+            ) else {
+                return invalid("issue_file_ticket requires path and nowMs");
+            };
+            let password = password_of(parsed.get("configPassword")).unwrap_or_default();
+            if password.is_empty() {
+                return Json(json!({"ticket": Value::Null, "expires": Value::Null})).into_response();
+            }
+            let (ticket, expires) = crate::routes_misc::machine_file_ticket_mint(&password, &path, now_ms);
+            Json(json!({"ticket": ticket, "expires": expires})).into_response()
+        }
+        Some("verify_file_ticket") => {
+            let (Some(ticket), Some(path), Some(now_ms)) = (
+                required_str("ticket"),
+                required_str("path"),
+                parsed.get("nowMs").and_then(Value::as_i64),
+            ) else {
+                return invalid("verify_file_ticket requires ticket, path, and nowMs");
+            };
+            let password = password_of(parsed.get("configPassword")).unwrap_or_default();
+            let valid = !password.is_empty()
+                && crate::routes_misc::machine_ticket_valid(&ticket, &path, &password, now_ms);
+            Json(json!({"result": valid})).into_response()
+        }
+        Some(other) => invalid(&format!("unknown auth op: {other}")),
+        None => invalid("auth op is required"),
+    }
+}
+
+/// Test-only seam for `defect-response.test.ts`: executes the test's SQL
+/// defect induction on Rust's own connection (allowlisted statements
+/// only) and computes redacted routes via the production redactor.
+/// Seam failure is loud (fixture dies on non-OK).
+pub(crate) async fn shim_defect(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |message: &str| {
+        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
+    };
+    if let Some(op) = parsed.get("op").and_then(Value::as_str) {
+        return match op {
+            "redact_route" => {
+                let (Some(method), Some(url)) = (
+                    parsed.get("method").and_then(Value::as_str),
+                    parsed.get("url").and_then(Value::as_str),
+                ) else {
+                    return invalid("redact_route requires method and url");
+                };
+                let (Ok(method), Ok(uri)) = (
+                    axum::http::Method::from_bytes(method.as_bytes()),
+                    url.parse::<axum::http::Uri>(),
+                ) else {
+                    return invalid("redact_route method/url malformed");
+                };
+                Json(json!({"route": crate::defect_redacted_route(&method, &uri)})).into_response()
+            }
+            other => invalid(&format!("unknown defect op: {other}")),
+        };
+    }
+    let Some(sql_raw) = parsed.get("sql").and_then(Value::as_str) else {
+        return invalid("defect seam requires sql or op");
+    };
+    let sql = sql_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let exec = |sql: &str| -> Result<(), String> {
+        let conn = s.engine.db.conn.lock_unpoisoned();
+        conn.execute_batch(sql).map_err(|e| e.to_string())
+    };
+    let outcome = match sql.to_ascii_lowercase().as_str() {
+        "pragma max_page_count = 1" => exec("PRAGMA max_page_count = 1"),
+        "create temp table session_v2 (shadow text)" => {
+            let result = exec("CREATE TEMP TABLE sessions (shadow text)");
+            if result.is_ok() {
+                crate::routes_misc::set_defect_shadow_sessions(true);
+            }
+            result
+        }
+        "drop table temp.session_v2" => {
+            let result = exec("DROP TABLE IF EXISTS temp.sessions");
+            if result.is_ok() {
+                crate::routes_misc::set_defect_shadow_sessions(false);
+            }
+            result
+        }
+        _ => return invalid("sql is not allowlisted for the defect seam"),
+    };
+    match outcome {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) => {
+            err_status(StatusCode::INTERNAL_SERVER_ERROR, crate::types::db_error_body(&message)).into_response()
+        }
+    }
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1529,6 +1672,8 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/session_instance_override", post(shim_session_instance_override))
         .route("/__rust_shim/service_status", post(shim_service_status))
         .route("/__rust_shim/handler_policy", post(shim_handler_policy))
+        .route("/__rust_shim/auth", post(shim_auth))
+        .route("/__rust_shim/defect", post(shim_defect))
 }
 
 pub(crate) async fn artifact_list(

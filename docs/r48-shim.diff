@@ -2574,6 +2574,129 @@
 +    beginStopping: run("begin_stopping"),
 +  } satisfies Interface
 +})
+--- a/packages/server/src/auth.ts
++++ b/packages/server/src/auth.ts
+@@ -36,12 +36,12 @@
+   return timingSafeEqual(createHash("sha256").update(actual).digest(), createHash("sha256").update(expected).digest())
+ }
+
+-export function required(config: Info) {
++const requiredLocal = (config: Info) => {
+   return passwordOf(config) !== undefined
+ }
+
+ // Session tokens issued by pairing links are accepted anywhere the password is.
+-export function authorized(credentials: DecodedCredentials, config: Info) {
++const authorizedLocal = (credentials: DecodedCredentials, config: Info) => {
+   const expected = passwordOf(config)
+   if (expected === undefined || credentials.username !== config.username) return false
+   const password = Redacted.value(credentials.password)
+@@ -51,14 +51,14 @@
+ // Sessions are signed with a key derived from the server password, so rotating the password revokes every session.
+ // Keep the `<seconds>.<mac>` format with a future timestamp so already-paired tokens remain valid and newly minted
+ // tokens stay accepted if the server rolls back to an older version that still checks expiry.
+-export function issueSession(config: Info, now = Date.now()) {
++const issueSessionLocal = (config: Info, now = Date.now()) => {
+   const password = passwordOf(config)
+   if (password === undefined) return
+   const stamp = String(Math.floor(now / 1000) + SESSION_COOKIE_SECONDS)
+   return `${stamp}.${sign(password, stamp)}`
+ }
+
+-export function verifySession(token: string, config: Info) {
++const verifySessionLocal = (token: string, config: Info) => {
+   const password = passwordOf(config)
+   if (password === undefined) return false
+   return verifySignature(token, (timestamp) => sign(password, timestamp)) !== undefined
+@@ -67,7 +67,7 @@
+ // File tickets stand in for credentials on media URLs, which cannot carry a header. Each is signed with its own key
+ // over its expiry and the exact machine path, so it reads that one file, can't pass as a session or the reverse, and
+ // is revoked with the password like a session. `expires` is in milliseconds, as the API reports times.
+-export function issueFileTicket(config: Info, path: string, now = Date.now()) {
++const issueFileTicketLocal = (config: Info, path: string, now = Date.now()) => {
+   const password = passwordOf(config)
+   if (password === undefined) return
+   const expires = String(Math.floor(now / 1000) + FILE_TICKET_TTL_SECONDS)
+@@ -77,7 +77,7 @@
+   }
+ }
+
+-export function verifyFileTicket(ticket: string, path: string, config: Info, now = Date.now()) {
++const verifyFileTicketLocal = (ticket: string, path: string, config: Info, now = Date.now()) => {
+   const password = passwordOf(config)
+   if (password === undefined) return false
+   const expires = verifySignature(ticket, (timestamp) => sign(password, `${timestamp}\n${path}`, FILE_TICKET_KEY))
+@@ -108,3 +108,70 @@
+   const key = createHmac("sha256", password).update(label).digest()
+   return createHmac("sha256", key).update(payload).digest("base64url")
+ }
++
++// ---- Rust shim (test-only, env-gated): synchronous seam via curl ----
++const shimAuthEnabled = () => process.env.RUST_SHIM_AUTH === "1" && process.env.RUST_SHIM !== "0"
++
++const seamCallSync = (body: Record<string, unknown>): any => {
++  const bun = (globalThis as any).Bun
++  if (!bun?.spawnSync) throw new Error("RUST_SHIM_AUTH=1 requires Bun.spawnSync")
++  const fs = (globalThis as any).process?.getBuiltinModule?.("node:fs") ?? require("node:fs")
++  const os = (globalThis as any).process?.getBuiltinModule?.("node:os") ?? require("node:os")
++  const path = (globalThis as any).process?.getBuiltinModule?.("node:path") ?? require("node:path")
++  const base = (process.env.RUST_TEST_URL ?? "http://127.0.0.1:14301").replace(/\/+$/, "")
++  const bodyFile = path.join(os.tmpdir(), `opencode-rust-auth-${process.pid}.json`)
++  fs.writeFileSync(bodyFile, JSON.stringify(body))
++  const result = bun.spawnSync(
++    ["curl", "-sS", "-X", "POST", `${base}/__rust_shim/auth`, "-H", "content-type: application/json", "--data-binary", `@${bodyFile}`],
++    {},
++  )
++  if (result.exitCode !== 0) throw new Error(`auth seam curl failed: ${result.exitCode}`)
++  return JSON.parse(new TextDecoder().decode(result.stdout))
++}
++
++const passwordOpt = (config: Info): string | null => (Option.isNone(config.password) ? null : config.password.value)
++
++export function required(config: Info) {
++  if (!shimAuthEnabled()) return requiredLocal(config)
++  return seamCallSync({ op: "required", password: passwordOpt(config) }).result as boolean
++}
++
++export function authorized(credentials: DecodedCredentials, config: Info) {
++  if (!shimAuthEnabled()) return authorizedLocal(credentials, config)
++  return seamCallSync({
++    op: "authorized",
++    username: credentials.username,
++    presentedPassword: Redacted.value(credentials.password),
++    configUsername: config.username,
++    configPassword: passwordOpt(config),
++  }).result as boolean
++}
++
++export function issueSession(config: Info, now = Date.now()) {
++  if (!shimAuthEnabled()) return issueSessionLocal(config, now)
++  const payload = seamCallSync({ op: "issue_session", configPassword: passwordOpt(config), nowMs: now })
++  return (payload.token ?? undefined) as string | undefined
++}
++
++export function verifySession(token: string, config: Info) {
++  if (!shimAuthEnabled()) return verifySessionLocal(token, config)
++  return seamCallSync({ op: "verify_session", token, configPassword: passwordOpt(config) }).result as boolean
++}
++
++export function issueFileTicket(config: Info, path: string, now = Date.now()) {
++  if (!shimAuthEnabled()) return issueFileTicketLocal(config, path, now)
++  const payload = seamCallSync({ op: "issue_file_ticket", configPassword: passwordOpt(config), path, nowMs: now })
++  if (payload.ticket === null || payload.ticket === undefined) return undefined
++  return { ticket: payload.ticket as string, expires: payload.expires as number }
++}
++
++export function verifyFileTicket(ticket: string, path: string, config: Info, now = Date.now()) {
++  if (!shimAuthEnabled()) return verifyFileTicketLocal(ticket, path, config, now)
++  return seamCallSync({
++    op: "verify_file_ticket",
++    ticket,
++    path,
++    configPassword: passwordOpt(config),
++    nowMs: now,
++  }).result as boolean
++}
 --- a/packages/server/src/handlers/session-error.ts
 +++ b/packages/server/src/handlers/session-error.ts
 @@ -4,7 +4,27 @@
@@ -2625,8 +2748,9 @@
      Effect.annotateLogs({ ref, sessionID: error.sessionID, messageID: error.messageID }),
 --- a/packages/server/test/fixture/routes.ts
 +++ b/packages/server/test/fixture/routes.ts
-@@ -1,37 +1,222 @@
+@@ -1,37 +1,289 @@
 +import { Artifact } from "@opencode/core/artifact"
++import { Database } from "@opencode/core/database/database"
 +import { Flag } from "@opencode/core/flag"
  import { LocationServiceMap } from "@opencode/core/location-service-map"
  import { Plugin } from "@opencode/core/plugin"
@@ -2636,7 +2760,7 @@
  import type { LayerNode } from "@opencode/util/effect/layer-node"
 -import { Context, Effect, Layer } from "effect"
 -import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
-+import { Context, Effect, Layer, Option, Scope } from "effect"
++import { Context, Effect, Layer, Logger, Option, Scope } from "effect"
 +import {
 +  extractWorkspaceShim,
 +  materializeContentIntoDirectory,
@@ -2769,6 +2893,23 @@
 +  ;(locations as any).__rustShimFake = true
 +  let ctx = Context.make(LocationServiceMap.Service, locations) as Context.Context<any>
 +  if (workspace) ctx = Context.add(ctx, Workspace.Service, workspace.service) as Context.Context<any>
++  if (process.env.RUST_SHIM_DEFECT_RESPONSE === "1") {
++    const fakeDb = {
++      run: (sql: string) =>
++        Effect.promise(async () => {
++          const response = await rustForwardTo(
++            base(),
++            new Request("http://opencode.local/__rust_shim/defect", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({ sql }),
++            }),
++          )
++          if (!response.ok) throw new Error(`defect seam sql failed: ${response.status}`)
++        }),
++    }
++    ctx = Context.add(ctx, Database.Service, { db: fakeDb } as never) as Context.Context<any>
++  }
 +  return ctx
 +}
 
@@ -2831,6 +2972,25 @@
 +    )
 +    if (dedicated) base = dedicated.base
 +  }
++  const defectGated = process.env.RUST_SHIM_DEFECT_RESPONSE === "1"
++  if (defectGated) {
++    const dbPathOpt = options.database?.path
++    if (!hasScope || !dbPathOpt || dbPathOpt === ":memory:")
++      return yield* Effect.die(new Error("defect-response shim requires Scope and a file database path"))
++    const dirPath = dbPathOpt.slice(0, dbPathOpt.lastIndexOf("/")) || "."
++    const dedicated = yield* Effect.acquireRelease(
++      Effect.promise(() =>
++        spawnDedicatedRust(dirPath, dbPathOpt, options.app?.channel, options.password, flags, options.app?.version, {
++          flagsProvided,
++          appChannel: options.app?.channel,
++          testSeams: true,
++        }),
++      ),
++      (server) => (server ? Effect.promise(() => server.stop()) : Effect.void),
++    )
++    if (!dedicated) return yield* Effect.die(new Error("defect-response shim requires a dedicated Rust spawn"))
++    base = dedicated.base
++  }
 +  const sdkPluginsVcs =
 +    hasScope && overrides.length > 0
 +      ? yield* Effect.promise(async () => {
@@ -2838,7 +2998,7 @@
 +          return extractSdkPluginsVcs(overrides, directory ?? process.cwd())
 +        })
 +      : undefined
-+  const handler = async (request: Request) => {
++  const handler = async (request: Request, ctx?: any) => {
 +    const url = new URL(request.url)
 +    if (workspaceShim) {
 +      const response = await workspaceShim.handleRequest(request)
@@ -2856,7 +3016,37 @@
 +        await reportSdkPluginsVcsBase(sdkPluginsVcs, url, locationDir, base, seamAuthorization)
 +      }
 +    }
-+    return rustForwardTo(base, request)
++    const response = await rustForwardTo(base, request)
++    if (defectGated && ctx && response.status === 500) {
++      try {
++        const payload: any = await response.clone().json().catch(() => undefined)
++        const ref = typeof payload?.ref === "string" ? payload.ref : undefined
++        const loggers: any = Context.getOption(ctx, Logger.CurrentLoggers as any)
++        if (ref && Option.isSome(loggers)) {
++          const seamResponse = await rustForwardTo(
++            base,
++            new Request("http://opencode.local/__rust_shim/defect", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({ op: "redact_route", method: request.method, url: request.url }),
++            }),
++          )
++          if (seamResponse.ok) {
++            const seamPayload: any = await seamResponse.json().catch(() => undefined)
++            const route = seamPayload?.route
++            if (typeof route === "string") {
++              await Effect.runPromise(
++                Effect.logError("request failed").pipe(
++                  Effect.annotateLogs({ ref, route }),
++                  Effect.provide(Logger.layer([...loggers.value], { mergeWithExisting: false })),
++                ),
++              ).catch(() => {})
++            }
++          }
++        }
++      } catch {}
++    }
++    return response
 +  }
    return {
      context,

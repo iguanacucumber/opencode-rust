@@ -712,6 +712,18 @@ pub(crate) static SERVICE_STATUS_INSTANCES: std::sync::LazyLock<
     Mutex<HashMap<String, crate::service_status::SharedServiceStatus>>,
 > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// TEMP-shadow arm for `sessions` reads (`defect-response.test.ts` leg 2),
+/// set only via the env-gated defect seam.
+pub(crate) static DEFECT_SHADOW_SESSIONS: Mutex<bool> = Mutex::new(false);
+
+pub(crate) fn defect_shadow_sessions() -> bool {
+    *DEFECT_SHADOW_SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn set_defect_shadow_sessions(value: bool) {
+    *DEFECT_SHADOW_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
 pub(crate) fn set_usage_override(value: Option<Value>) {
     *USAGE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }

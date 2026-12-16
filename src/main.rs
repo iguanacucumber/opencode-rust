@@ -750,6 +750,12 @@ async fn list_sessions(State(s): State<AppState>, axum::extract::RawQuery(raw): 
 }
 
 async fn get_session(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    // Defect seam shadow (`defect-response.test.ts` leg 2): with the TEMP
+    // shadow armed, the DB read fails for real and the empty 500 is
+    // rewritten by the defect middleware to the generic UnknownError.
+    if crate::routes_misc::defect_shadow_sessions() && s.engine.db.get_session(&id).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, axum::body::Body::empty()).into_response();
+    }
     match s.engine.get(&id) {
         Some(v) => Json(json!({"data": crate::types::session_info_wire(&v)})).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response(),

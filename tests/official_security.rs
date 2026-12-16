@@ -1136,6 +1136,170 @@ fn remote_access_denied_seam_reports_policy() {
     assert_eq!(off.status, 405, "denied seam seams-off body: {}", off.body);
 }
 
+/// Round 51: Rust-owned `ServerAuth` operations through the env-gated
+/// `auth` seam (`auth.test.ts`): required/authorized, session issue/
+/// verify (stamp, rotation, tamper, past-minted), file tickets
+/// (expiry/path/tamper/rotation/cross-domain), empty-password and
+/// non-canonical stamp rejection.
+#[test]
+fn auth_seam_cases() {
+    let server = start_server_with_test_seams();
+    let call = |body: &str| request(server.port, "POST", "/__rust_shim/auth", Some(body), &[]);
+    let now = 1_700_000_000_000i64;
+
+    let required = call(r#"{"op":"required","password":"secret"}"#);
+    assert_contains(&required.body, "\"result\":true", "required secret");
+    let required_empty = call(r#"{"op":"required","password":""}"#);
+    assert_contains(&required_empty.body, "\"result\":false", "required empty string");
+    let required_none = call(r#"{"op":"required","password":null}"#);
+    assert_contains(&required_none.body, "\"result\":false", "required none");
+
+    let authorized = call(
+        r#"{"op":"authorized","username":"opencode","presentedPassword":"secret","configUsername":"opencode","configPassword":"secret"}"#,
+    );
+    assert_contains(&authorized.body, "\"result\":true", "authorized fixed username");
+    let wrong_user = call(
+        r#"{"op":"authorized","username":"root","presentedPassword":"secret","configUsername":"opencode","configPassword":"secret"}"#,
+    );
+    assert_contains(&wrong_user.body, "\"result\":false", "authorized wrong username");
+
+    let issued = call(&format!(r#"{{"op":"issue_session","configPassword":"secret","nowMs":{now}}}"#));
+    assert_eq!(issued.status, 200, "issue session body: {}", issued.body);
+    let token = {
+        let start = issued.body.find("\"token\":\"").expect("token field") + "\"token\":\"".len();
+        let end = issued.body[start..].find('"').expect("token end") + start;
+        issued.body[start..end].to_string()
+    };
+    let stamp: i64 = token.split('.').next().unwrap().parse().unwrap();
+    assert_eq!(stamp, now / 1000 + 34_560_000, "session stamp future seconds");
+    let verified = call(&format!(r#"{{"op":"verify_session","token":"{token}","configPassword":"secret"}}"#));
+    assert_contains(&verified.body, "\"result\":true", "verify session");
+    let rotated = call(&format!(r#"{{"op":"verify_session","token":"{token}","configPassword":"other"}}"#));
+    assert_contains(&rotated.body, "\"result\":false", "rotated password revokes");
+    let tampered = call(&format!(r#"{{"op":"verify_session","token":"{token}x","configPassword":"secret"}}"#));
+    assert_contains(&tampered.body, "\"result\":false", "tampered session");
+    let as_password = call(&format!(
+        r#"{{"op":"authorized","username":"opencode","presentedPassword":"{token}","configUsername":"opencode","configPassword":"secret"}}"#
+    ));
+    assert_contains(&as_password.body, "\"result\":true", "session token as password");
+    let no_issue = call(r#"{"op":"issue_session","configPassword":null,"nowMs":1700000000000}"#);
+    assert_contains(&no_issue.body, "\"token\":null", "issue with no password is null");
+    for bad in [
+        format!(" {token}"),
+        format!("+{token}"),
+        format!("0x{token}"),
+    ] {
+        let rejected = call(&format!(
+            r#"{{"op":"verify_session","token":"{}","configPassword":"secret"}}"#,
+            bad.replace('"', "'")
+        ));
+        assert_contains(&rejected.body, "\"result\":false", "non-canonical stamp rejected: {bad}");
+    }
+
+    let file = call(&format!(
+        r#"{{"op":"issue_file_ticket","configPassword":"secret","path":"gpu:~/clip.mp4","nowMs":{now}}}"#
+    ));
+    assert_eq!(file.status, 200, "issue file ticket body: {}", file.body);
+    let ticket = {
+        let start = file.body.find("\"ticket\":\"").expect("ticket field") + "\"ticket\":\"".len();
+        let end = file.body[start..].find('"').expect("ticket end") + start;
+        file.body[start..end].to_string()
+    };
+    assert_contains(&file.body, &format!("\"expires\":{}", (now / 1000 + 3600) * 1000), "file ticket expires ms");
+    let verify_file = |ticket: &str, path: &str, pw: &str, at: i64| {
+        call(&format!(
+            r#"{{"op":"verify_file_ticket","ticket":"{ticket}","path":"{path}","configPassword":"{pw}","nowMs":{at}}}"#
+        ))
+    };
+    assert_contains(&verify_file(&ticket, "gpu:~/clip.mp4", "secret", now).body, "\"result\":true", "verify file same path");
+    assert_contains(&verify_file(&ticket, "gpu:~/other.mp4", "secret", now).body, "\"result\":false", "verify file other path");
+    assert_contains(
+        &verify_file(&ticket, "gpu:~/clip.mp4", "secret", (now / 1000 + 3600) * 1000).body,
+        "\"result\":false",
+        "verify file at expiry",
+    );
+    assert_contains(&verify_file(&ticket, "gpu:~/clip.mp4", "other", now).body, "\"result\":false", "verify file rotated");
+    let cross = call(&format!(r#"{{"op":"verify_session","token":"{ticket}","configPassword":"secret"}}"#));
+    assert_contains(&cross.body, "\"result\":false", "file ticket is not a session");
+    let cross2 = verify_file(&token, "gpu:~/clip.mp4", "secret", now);
+    assert_contains(&cross2.body, "\"result\":false", "session is not a file ticket");
+
+    let bad_op = call(r#"{"op":"explode"}"#);
+    assert_eq!(bad_op.status, 400, "unknown op body: {}", bad_op.body);
+}
+
+/// Round 51: Rust-owned defect induction through the env-gated `defect`
+/// seam (`defect-response.test.ts` legs 1-2): TEMP shadow makes the
+/// session read fail into the generic 500; drop restores 200; page cap
+/// makes the large prompt write answer exactly Storage is full.
+#[test]
+fn defect_seam_shadow_and_page_cap() {
+    let server = start_server_with_test_seams();
+    let created = request(server.port, "POST", "/api/session", Some("{}"), &[]);
+    assert_eq!(created.status, 200, "create session body: {}", created.body);
+    let session_id = {
+        let start = created.body.find("\"id\":\"").expect("session id") + "\"id\":\"".len();
+        let end = created.body[start..].find('"').expect("id end") + start;
+        created.body[start..end].to_string()
+    };
+
+    let shadow = request(
+        server.port,
+        "POST",
+        "/__rust_shim/defect",
+        Some(r#"{"sql":"CREATE TEMP TABLE session_v2 (shadow text)"}"#),
+        &[],
+    );
+    assert_eq!(shadow.status, 204, "shadow seam body: {}", shadow.body);
+    let read = request(server.port, "GET", &format!("/api/session/{session_id}"), None, &[]);
+    assert_eq!(read.status, 500, "shadowed read body: {}", read.body);
+    assert_contains(&read.body, "\"_tag\":\"UnknownError\"", "shadowed read tag");
+    assert_contains(
+        &read.body,
+        "Server failed to handle the request. Check server logs for details.",
+        "shadowed read generic message",
+    );
+    let drop_seam = request(
+        server.port,
+        "POST",
+        "/__rust_shim/defect",
+        Some(r#"{"sql":"DROP TABLE temp.session_v2"}"#),
+        &[],
+    );
+    assert_eq!(drop_seam.status, 204, "drop seam body: {}", drop_seam.body);
+    let restored = request(server.port, "GET", &format!("/api/session/{session_id}"), None, &[]);
+    assert_eq!(restored.status, 200, "restored read body: {}", restored.body);
+
+    let cap = request(
+        server.port,
+        "POST",
+        "/__rust_shim/defect",
+        Some(r#"{"sql":"PRAGMA max_page_count = 1"}"#),
+        &[],
+    );
+    assert_eq!(cap.status, 204, "pragma seam body: {}", cap.body);
+    let large = "x".repeat(60_000);
+    let prompt = request(
+        server.port,
+        "POST",
+        &format!("/api/session/{session_id}/prompt"),
+        Some(&format!(r#"{{"text":"{large}"}}"#)),
+        &[],
+    );
+    assert_eq!(prompt.status, 500, "capped prompt body: {}", prompt.body);
+    assert_contains(&prompt.body, "\"_tag\":\"UnknownError\"", "capped prompt tag");
+    assert_contains(&prompt.body, "\"message\":\"Storage is full\"", "capped prompt storage-full message");
+
+    let rejected = request(
+        server.port,
+        "POST",
+        "/__rust_shim/defect",
+        Some(r#"{"sql":"DROP TABLE sessions"}"#),
+        &[],
+    );
+    assert_eq!(rejected.status, 400, "unallowlisted sql body: {}", rejected.body);
+}
+
 /// Upstream `defect-response.test.ts:67-80` + `schema-error.test.ts:42-48`:
 /// handler defects / response-encoding failures are 500 UnknownError with an
 /// `err_*` ref instead of an empty body. Upstream induces them in-process
