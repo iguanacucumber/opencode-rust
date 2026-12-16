@@ -102,6 +102,9 @@ fn spawn_process(
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", db_path)
         .env("OPENCODE_RUST_DIRECTORY", directory)
+        // Keep each spawn hermetic from the host's caches/config.
+        .env("XDG_CACHE_HOME", directory.join(".cache"))
+        .env("XDG_CONFIG_HOME", directory.join(".config"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -145,10 +148,21 @@ fn unique_suffix() -> String {
 }
 
 fn start_server(profile: bool, password: Option<&str>, version: Option<&str>, state: bool) -> Server {
+    start_server_with_setup(profile, password, version, state, |_| {})
+}
+
+fn start_server_with_setup(
+    profile: bool,
+    password: Option<&str>,
+    version: Option<&str>,
+    state: bool,
+    setup: impl FnOnce(&std::path::Path),
+) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-workerd-profile-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory");
+    setup(&directory);
     let db_path = std::env::temp_dir().join(format!("opencode-rust-workerd-profile-{suffix}.db"));
     let state_path = state.then(|| std::env::temp_dir().join(format!("opencode-rust-workerd-profile-{suffix}.do.json")));
     let child = spawn_process(&directory, &db_path, state_path.as_deref(), password, profile, version);
@@ -429,11 +443,98 @@ fn workerd_profile_bare_location_fs_and_pty_unavailable() {
     assert_eq!(value["_tag"], "ServiceUnavailableError");
     assert_eq!(value["service"], "filesystem");
 
+    let (status, body) = request("GET", "/api/pty?location[directory]=/", None, auth);
+    assert_eq!(status, 200, "pty list body: {body}");
+    let value: serde_json::Value = serde_json::from_str(&body).expect("pty list JSON");
+    assert_eq!(value["data"], serde_json::json!([]), "workerd pty list is empty");
+
+    let (status, body) = request("GET", "/api/pty/pty_missing?location[directory]=/", None, auth);
+    assert_eq!(status, 404, "pty get body: {body}");
+    let value: serde_json::Value = serde_json::from_str(&body).expect("pty get JSON");
+    assert_eq!(value["_tag"], "PtyNotFoundError");
+    assert_eq!(value["ptyID"], "pty_missing");
+
     let (status, body) = request("POST", "/api/pty?location[directory]=/", Some("{}"), auth);
     assert_eq!(status, 503, "pty create body: {body}");
     let value: serde_json::Value = serde_json::from_str(&body).expect("pty create JSON");
     assert_eq!(value["_tag"], "ServiceUnavailableError");
     assert_eq!(value["service"], "pty");
+    assert_eq!(value["message"], "PTY sessions are not available in this runtime");
+
+    drop(server);
+}
+
+/// R79 (workerd.test.ts:114 W3, BB-PROF labelled): the profile serves
+/// the bundled catalog snapshot — it ignores a host disk cache with live
+/// models and still merges explicit config models.
+#[test]
+fn workerd_profile_serves_bundled_models_without_host_cache() {
+    let server = start_server_with_setup(true, Some("secret"), Some("workerd-test"), false, |directory| {
+        let cache_dir = directory.join(".cache").join("opencode-rust");
+        std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+        std::fs::write(
+            cache_dir.join("models.json"),
+            r#"[{"id":"cache-sentinel","modelID":"cache-sentinel","providerID":"opencode-go","name":"Host Cache Sentinel"}]"#,
+        )
+        .expect("seed host cache sentinel");
+        std::fs::write(
+            directory.join("opencode.json"),
+            r#"{"providers":{"local":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"http://127.0.0.1:1/v1"},"models":{"explicit-model":{"name":"Explicit Model"}}}}}"#,
+        )
+        .expect("write config");
+    });
+
+    let (status, body) = request("GET", "/api/model", None, Some(AUTH));
+    assert_eq!(status, 200, "profile /api/model body: {body}");
+    let value: serde_json::Value = serde_json::from_str(&body).expect("/api/model JSON");
+    let ids: Vec<&str> = value["data"]
+        .as_array()
+        .expect("model data array")
+        .iter()
+        .filter_map(|model| model["id"].as_str())
+        .collect();
+    assert!(
+        !ids.contains(&"cache-sentinel"),
+        "profile must not load the host disk cache: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"disc-discovered"),
+        "profile must not run config-provider discovery: {ids:?}"
+    );
+    assert!(ids.contains(&"muse-ember-1.1-free"), "bundled fallback model present: {ids:?}");
+    assert!(ids.contains(&"explicit-model"), "explicit config model still merged: {ids:?}");
+
+    drop(server);
+}
+
+/// R79 (workerd.test.ts:401 W12 + :122/:430 W4/W13, BB-PROF labelled):
+/// booting the workerd profile leaves no idle timer churning DO storage,
+/// and plugin update reports the clear npm-unavailable error instead of
+/// running an installer or arming a 24-hour loop.
+#[test]
+fn workerd_profile_no_idle_timers_and_plugin_update_npm_error() {
+    let server = start_server(true, Some("secret"), Some("workerd-test"), true);
+    let state_path = server.state_path.clone().expect("state path");
+    assert!(state_path.exists(), "profile boot should write the DO storage snapshot");
+
+    // Let any startup task settle, then verify the DO snapshot is static:
+    // the default profile's 150 ms automation scheduler would rewrite its
+    // leader lease every tick.
+    std::thread::sleep(Duration::from_millis(100));
+    let before = std::fs::read(&state_path).expect("read DO snapshot before");
+    std::thread::sleep(Duration::from_millis(650));
+    let after = std::fs::read(&state_path).expect("read DO snapshot after");
+    assert_eq!(before, after, "workerd profile must not run idle timer loops that write DO storage");
+
+    let (status, body) = request("POST", "/api/plugin/update", Some(r#"{"targets":[]}"#), Some(AUTH));
+    assert_eq!(status, 204, "empty plugin targets body: {body}");
+
+    let (status, body) = request("POST", "/api/plugin/update", Some(r#"{"targets":["some-package"]}"#), Some(AUTH));
+    assert_eq!(status, 503, "plugin update npm body: {body}");
+    let value: serde_json::Value = serde_json::from_str(&body).expect("plugin update JSON");
+    assert_eq!(value["_tag"], "ServiceUnavailableError");
+    assert_eq!(value["service"], "npm");
+    assert_eq!(value["message"], "Npm.add is not supported in this runtime");
 
     drop(server);
 }

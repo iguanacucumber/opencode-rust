@@ -153,7 +153,7 @@ ROWS=(
 	"video-generate.test.ts|C|upstream-c|r48 Rust video_override seam: shim probes fake provider bytes once; Rust job/blob lifecycle, restart reads, Range/ETag (2/2)"
 	"voice.test.ts|C|upstream-c|r48 Rust voice_override seam: boot-probed fake Voice outcomes; Rust bare-data shapes + error mapping (1/1)"
 	"workerd-machine-link.test.ts|C|NOT-RUN|Permanent (r47, re-assessed r66): JS-object WebSocketPair SUT + throwing-object legs structural; Rust pair emulation exists in src/workerd.rs but unwired in binary link path, cold-boot resume crypto-structural (snow keys); CR/BB mirrors labeled in r66"
-	"workerd.test.ts|C|NOT-RUN|Permanent (r47, re-assessed r66): direct ~24-service replacement graph + TestClock legs structural; binary workerd profile boot/gates BB-covered (workerd_profile.rs + boot wire leg r66), idle-alarm CR mirror"
+	"workerd.test.ts|C|NOT-RUN|Permanent (r47, re-assessed r66/r79): direct ~24-service replacement graph + TestClock legs structural; binary workerd profile boot/gates BB-covered (workerd_profile.rs + boot wire leg r66), bundled models snapshot/no idle scheduler/plugin-update/pty shapes r79, idle-alarm CR mirror"
 	"worktree.test.ts|C|upstream-c|r48 Rust plugin-host worktree engine: plugin strategy setup/create/remove/list, delegate setup create, Rust inventory merge; upstream-c 6/6"
 )
 

@@ -126,7 +126,7 @@ pub(crate) async fn pty_create(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable(&s, "pty") {
+    if let Some(resp) = crate::profile_service_unavailable_message(&s, "pty", "PTY sessions are not available in this runtime") {
         return resp;
     }
     // No-execution-plane gate (see session_shell in main.rs): upstream this
