@@ -517,11 +517,14 @@ pub(crate) async fn vcs_status(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
-        return resp;
-    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
+    if s.workerd.is_some() {
+        // Workerd profile degrade (workerd.test.ts W9): the bare
+        // environment has no VCS, so reads answer as an empty repo
+        // instead of the former typed 503.
+        return Json(located(&dir, json!([]))).into_response();
+    }
     let Some(root) = git_toplevel(&dir) else {
         return Json(located(&dir, json!([]))).into_response();
     };
@@ -548,11 +551,14 @@ pub(crate) async fn vcs_branches(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
-        return resp;
-    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
+    if s.workerd.is_some() {
+        // Workerd profile degrade (workerd.test.ts W9): the bare
+        // environment has no VCS, so reads answer as an empty repo
+        // instead of the former typed 503.
+        return Json(located(&dir, json!([]))).into_response();
+    }
     let Some(root) = git_toplevel(&dir) else {
         return Json(located(&dir, json!([]))).into_response();
     };
@@ -581,11 +587,14 @@ pub(crate) async fn vcs_diff(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
-        return resp;
-    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
+    if s.workerd.is_some() {
+        // Workerd profile degrade (workerd.test.ts W9): the bare
+        // environment has no VCS, so reads answer as an empty repo
+        // instead of the former typed 503.
+        return Json(located(&dir, json!([]))).into_response();
+    }
     let Some(root) = git_toplevel(&dir) else {
         return Json(located(&dir, json!([]))).into_response();
     };
@@ -652,11 +661,12 @@ pub(crate) async fn vcs_base(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
-        return resp;
-    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
+    if s.workerd.is_some() {
+        // Workerd profile degrade (W9): base reads as null.
+        return Json(located(&dir, Value::Null)).into_response();
+    }
     // Injected SdkPlugins provider seam (`vcs.test.ts`): per-request
     // base() outcome reported by the shim; Rust owns bare-{data} success
     // and the 503 failure shape.

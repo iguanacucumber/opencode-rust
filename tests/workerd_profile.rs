@@ -297,6 +297,51 @@ fn workerd_profile_boots_with_password_and_info_shape() {
     drop(server);
 }
 
+/// R68 (workerd.test.ts:294 W9 degrade shapes, BB-PROF labelled):
+/// under the bare workerd profile the VCS reads degrade to their
+/// empty-repo shapes (provider null, empty status/branches/diff,
+/// null base), init flips unsupported (501
+/// VcsInitNotSupportedError), worktree list is `[]` and create
+/// fails WorktreeError 400. Snapshot has no HTTP surface in
+/// either binary (service-level upstream) — no wire leg.
+#[test]
+fn workerd_profile_vcs_and_worktree_degrade_shapes() {
+    let server = start_server(true, Some("secret"), Some("workerd-test"), false);
+    let auth = Some(AUTH);
+
+    let (status, body) = request("GET", "/api/vcs?location[directory]=/", None, auth);
+    assert_eq!(status, 200, "profile vcs info degraded body: {body}");
+    assert!(body.contains("\"provider\":null"), "profile vcs info provider null: {body}");
+
+    for path in [
+        "/api/vcs/status?location[directory]=/",
+        "/api/vcs/branch?location[directory]=/",
+        "/api/vcs/diff?mode=working&location[directory]=/",
+    ] {
+        let (status, body) = request("GET", path, None, auth);
+        assert_eq!(status, 200, "profile {path} degraded body: {body}");
+        assert!(body.contains("\"data\":[]"), "profile {path} empty data: {body}");
+    }
+
+    let (status, body) = request("GET", "/api/vcs/base?location[directory]=/", None, auth);
+    assert_eq!(status, 200, "profile vcs base degraded body: {body}");
+    assert!(body.contains("\"data\":null"), "profile vcs base null data: {body}");
+
+    let (status, body) = request("POST", "/api/vcs/init?provider=git&location[directory]=/", Some("{}"), auth);
+    assert_eq!(status, 501, "profile vcs init unsupported body: {body}");
+    assert!(body.contains("VcsInitNotSupportedError"), "profile vcs init tag: {body}");
+
+    let (status, body) = request("GET", "/api/worktree?projectID=proj_x", None, auth);
+    assert_eq!(status, 200, "profile worktree list body: {body}");
+    assert_eq!(body.trim(), "[]", "profile worktree list empty: {body}");
+
+    let (status, body) = request("POST", "/api/worktree", Some("{\"projectID\":\"proj_x\"}"), auth);
+    assert_eq!(status, 400, "profile worktree create degraded body: {body}");
+    assert!(body.contains("WorktreeError"), "profile worktree create tag: {body}");
+
+    drop(server);
+}
+
 #[test]
 fn workerd_profile_bare_location_fs_and_pty_unavailable() {
     let server = start_server(true, Some("secret"), Some("workerd-test"), false);

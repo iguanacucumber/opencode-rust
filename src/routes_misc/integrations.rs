@@ -2718,9 +2718,6 @@ pub(crate) async fn worktree_list(
 }
 
 pub(crate) async fn worktree_create_route(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable_message(&s, "worktree", "Worktrees are not available in this runtime") {
-        return resp;
-    }
     let parsed = body_json(&body);
     let Some(pid) = parsed.get("projectID").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
         return err_status(
@@ -2729,6 +2726,15 @@ pub(crate) async fn worktree_create_route(State(s): State<crate::AppState>, body
         )
         .into_response();
     };
+    if s.workerd.is_some() {
+        // Workerd profile degrade (W9): the stub Worktree service
+        // fails create with OperationError (wire: WorktreeError
+        // 400) before project resolution.
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            worktree_error_body("Worktrees are not available in this runtime"),
+        );
+    }
     if !worktree_project_known(&s, &pid) {
         return worktree_not_found(&pid);
     }
@@ -3402,11 +3408,12 @@ pub(crate) async fn vcs_info(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
-        return resp;
-    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
+    if s.workerd.is_some() {
+        // Workerd profile degrade (W9): no VCS provider.
+        return Json(located(&dir, json!({"provider": Value::Null}))).into_response();
+    }
     let provider = if find_git_root(&dir).is_some() { json!("git") } else { Value::Null };
     Json(located(&dir, json!({"provider": provider}))).into_response()
 }
@@ -3416,10 +3423,21 @@ pub(crate) async fn vcs_init(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable_message(&s, "vcs", "VCS is not available in this runtime") {
-        return resp;
-    }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    if s.workerd.is_some() {
+        // Workerd profile degrade (W9): initialize flips with the
+        // unsupported kind (the wire 501 shape the seam path uses).
+        let requested = crate::query_one(&pairs, "provider").unwrap_or_else(|| "git".to_string());
+        return err_status(
+            StatusCode::NOT_IMPLEMENTED,
+            crate::types::err_body(
+                "VcsInitNotSupportedError",
+                "VCS provider does not support initialization",
+                vec![("providerID", json!(requested))],
+            ),
+        )
+        .into_response();
+    }
     // Injected SdkPlugins provider seam (`vcs.test.ts`): a registered
     // provider without init answers Rust-owned 501; unregistered falls
     // through to native validation below.
