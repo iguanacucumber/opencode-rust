@@ -1079,6 +1079,9 @@ impl Registry {
     pub fn models_snapshot(&self) -> Vec<ModelInfo> {
         self.models.read().map(|g| g.clone()).unwrap_or_default()
     }
+    pub fn first_model(&self) -> Option<ModelInfo> {
+        self.models.read().ok()?.first().cloned()
+    }
     pub fn replace_models(&self, mut models: Vec<ModelInfo>) {
         crate::catalog::intern_models(&mut models);
         if let Ok(mut g) = self.models.write() {
@@ -1131,11 +1134,14 @@ impl Registry {
     #[must_use]
     pub fn filtered_models(&self, types: &[String]) -> Vec<ModelInfo> {
         let wanted = normalize_model_types(types);
+        let Ok(models) = self.models.read() else {
+            return Vec::new();
+        };
         if wanted.is_empty() {
-            return self.models_snapshot();
+            return models.clone();
         }
         let wanted: HashSet<String> = wanted.into_iter().collect();
-        self.models_snapshot()
+        models
             .iter()
             .filter(|model| wanted.contains(&model.model_type.to_ascii_lowercase()))
             .cloned()
@@ -1146,7 +1152,8 @@ impl Registry {
         self.providers.iter().find(|p| p.id() == provider_id).cloned()
     }
     pub fn model(&self, provider_id: &str, model_id: &str) -> Option<ModelInfo> {
-        self.models_snapshot()
+        let models = self.models.read().ok()?;
+        models
             .iter()
             .find(|m| m.provider_id == provider_id && (m.id == model_id || m.model_id == model_id))
             .cloned()

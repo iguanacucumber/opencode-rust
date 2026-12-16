@@ -1,4 +1,5 @@
 use crate::types::ModelInfo;
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -1178,6 +1179,45 @@ mod tests {
     }
 
     #[test]
+    fn models_body_sorted_serializer_matches_value_bytes() {
+        let mut models = fallback_models();
+        let mut full = models[0].clone();
+        full.family = Some("fam".into());
+        full.package = Some("@pkg/prov".into());
+        full.settings = serde_json::json!({"z": 1, "baseURL": "http://x"}).into();
+        full.capabilities = serde_json::json!({"tools": true, "input": ["text", "image"]}).into();
+        full.cost = Some(std::sync::Arc::new(
+            serde_json::json!({"input": 0.5, "output": 1.5, "cache": {"read": 0.1}}),
+        ));
+        full.limit = Some(std::sync::Arc::new(serde_json::json!({"context": 123_456, "output": 4})));
+        full.status = Some("active".into());
+        models.push(full);
+        let full2 = ModelInfo {
+            id: "weird/id\"quote".into(),
+            model_id: "weird/id\"quote".into(),
+            provider_id: "openrouter".into(),
+            model_type: "image".into(),
+            family: None,
+            name: "Weird \u{2028} name".into(),
+            package: None,
+            settings: Default::default(),
+            headers: std::sync::Arc::new(BTreeMap::from([("X-Title".into(), "opencode".into())])),
+            capabilities: Default::default(),
+            variants: std::sync::Arc::from([]),
+            cost: None,
+            limit: None,
+            enabled: false,
+            status: None,
+        };
+        models.push(full2);
+        for dir in ["/tmp/catalog-test", "/tmp/a\"b\\c"] {
+            let expected = serde_json::to_string(&json!({"location": {"directory": dir}, "data": &models})).unwrap();
+            let got = models_body(&models, dir);
+            assert_eq!(got, expected, "sorted serializer bytes differ for dir {dir}");
+        }
+    }
+
+    #[test]
     #[ignore = "temporary r19-m11 real-payload parity probe"]
     fn tmp_real_models_dev_payload_parity() {
         let bytes = std::fs::read("/tmp/opencode/models-dev-r19m11.json").expect("fixture");
@@ -1602,15 +1642,99 @@ pub fn next_refresh_delay(attempt: u32, base_secs: u64) -> std::time::Duration {
     std::time::Duration::from_secs(scaled.min(REFRESH_FAILURE_CAP_SECS))
 }
 
+/// Serializes one model with keys in the historical sorted order produced by
+/// converting `ModelInfo` to `serde_json::Value` (BTreeMap maps), without
+/// building the full intermediate `Value` tree.
+struct SortedModel<'a>(&'a ModelInfo);
+
+impl Serialize for SortedModel<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let m = self.0;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("capabilities", &m.capabilities)?;
+        if let Some(cost) = &m.cost {
+            map.serialize_entry("cost", cost)?;
+        }
+        map.serialize_entry("enabled", &m.enabled)?;
+        if let Some(family) = &m.family {
+            map.serialize_entry("family", family)?;
+        }
+        map.serialize_entry("headers", &m.headers)?;
+        map.serialize_entry("id", &m.id)?;
+        if let Some(limit) = &m.limit {
+            map.serialize_entry("limit", limit)?;
+        }
+        map.serialize_entry("modelID", &m.model_id)?;
+        map.serialize_entry("name", &m.name)?;
+        if let Some(package) = &m.package {
+            map.serialize_entry("package", package)?;
+        }
+        map.serialize_entry("providerID", &m.provider_id)?;
+        map.serialize_entry("settings", &m.settings)?;
+        if let Some(status) = &m.status {
+            map.serialize_entry("status", status)?;
+        }
+        map.serialize_entry("type", &m.model_type)?;
+        map.serialize_entry("variants", &m.variants)?;
+        map.end()
+    }
+}
+
+struct SortedModels<'a>(&'a [ModelInfo]);
+
+impl Serialize for SortedModels<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for model in self.0 {
+            seq.serialize_element(&SortedModel(model))?;
+        }
+        seq.end()
+    }
+}
+
+struct SortedLocation<'a>(&'a str);
+
+impl Serialize for SortedLocation<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("directory", self.0)?;
+        map.end()
+    }
+}
+
+struct ModelsBody<'a> {
+    models: &'a [ModelInfo],
+    location_dir: &'a str,
+}
+
+impl Serialize for ModelsBody<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("data", &SortedModels(self.models))?;
+        map.serialize_entry("location", &SortedLocation(self.location_dir))?;
+        map.end()
+    }
+}
+
 /// Pre-serialized `/api/model` response body:
 /// `{"data":[…],"location":{"directory":…}}`.
 ///
-/// Goes through [`json!`] deliberately: conversion to [`Value`] sorts each
-/// model object's keys, and that sorted order is the historical wire byte
-/// order. A borrowed `#[derive(Serialize)]` struct would emit `ModelInfo`
-/// fields in declaration order instead and change the response bytes.
-fn models_body(models: &[ModelInfo], location_dir: &str) -> String {
-    serde_json::to_string(&json!({"location": {"directory": location_dir}, "data": models})).unwrap_or_default()
+/// Keys are emitted in the historical sorted order (`Value` BTreeMap maps)
+/// via borrowed serializers, avoiding a full `Value` tree per build.
+pub(crate) fn models_body(models: &[ModelInfo], location_dir: &str) -> String {
+    serde_json::to_string(&ModelsBody { models, location_dir }).unwrap_or_default()
 }
 
 /// Refresh the live catalog forever, sleeping between attempts.
@@ -1636,7 +1760,7 @@ fn models_body(models: &[ModelInfo], location_dir: &str) -> String {
 /// registry/cache borrows' sources in the spawned task).
 pub async fn refresh_loop(
     registry: &crate::providers::Registry,
-    cache: &std::sync::RwLock<String>,
+    cache: &std::sync::RwLock<bytes::Bytes>,
     directory: String,
     location_dir: String,
 ) {
@@ -1687,7 +1811,7 @@ pub async fn refresh_loop(
                 }
                 if !body.is_empty() {
                     if let Ok(mut g) = cache.write() {
-                        *g = body;
+                        *g = bytes::Bytes::from(body);
                     }
                 }
             }

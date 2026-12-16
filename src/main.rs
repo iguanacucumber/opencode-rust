@@ -67,9 +67,9 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub bus: EventBus,
     pub directory: String,
-    /// Serialized full model list (built once; avoids cloning the whole
-    /// catalog per request).
-    pub models_json: Arc<std::sync::RwLock<String>>,
+    /// Serialized full model list (prebuilt; a `Bytes` handle clone serves
+    /// the response without copying the body per request).
+    pub models_json: Arc<std::sync::RwLock<bytes::Bytes>>,
     pub pty_hub: Arc<pty_ws::PtyHub>,
     pub pty_tickets: Arc<pty_ws::TicketStore>,
     pub pty_persistent: Arc<pty_ws::PersistentPtyHub>,
@@ -228,9 +228,14 @@ async fn info(State(s): State<AppState>) -> impl IntoResponse {
 }
 
 fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "localhost".into())
+    static HOSTNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "localhost".into())
+        })
+        .clone()
 }
 
 /// Percent-decode without `+` handling (header values use encodeURIComponent).
@@ -403,12 +408,12 @@ async fn list_models(
         return g;
     }
     if types.is_empty() && dir == s.directory {
-        // Pre-serialized cache: per-request cost is a memcpy of the body.
-        let body = s.models_json.read().map(|g| g.clone()).unwrap_or_default();
+        // Pre-serialized cache: clone one `Bytes` handle, no body copy.
+        let body = s.models_json.read().map(|g| g.clone()).unwrap_or_else(|_| bytes::Bytes::new());
         return axum::response::Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/json")
-            .body(axum::body::Body::from(body.clone()))
+            .body(axum::body::Body::from(body))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     let mut models = if dir == s.directory {
@@ -439,7 +444,7 @@ async fn default_model(
     let (pid, mid) = s.engine.default_model();
     match s.registry.model(&pid, &mid) {
         Some(m) => located(&dir, m).into_response(),
-        None => located(&dir, s.registry.models_snapshot().first().cloned()).into_response(),
+        None => located(&dir, s.registry.first_model()).into_response(),
     }
 }
 
@@ -2620,9 +2625,15 @@ async fn cors_and_site_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> impl IntoResponse {
-    let extra: Vec<String> = config::cors_origins(&s.directory);
     let host_header = effective_host(&req);
     let origin_header = req.headers().get("origin").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    // Origin-less API traffic never consults CORS origins; avoid walking and
+    // parsing config documents on every request just to build an unused list.
+    let extra: Vec<String> = if origin_header.is_some() {
+        config::cors_origins(&s.directory)
+    } else {
+        Vec::new()
+    };
     let cookie_header = req.headers().get("cookie").and_then(|v| v.to_str().ok()).map(str::to_owned);
 
     // Upstream `RemoteAccess.layer`: while the managed policy denies
@@ -3457,9 +3468,11 @@ async fn main() -> anyhow::Result<()> {
     let engine = Arc::new(session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
     routes_misc::load_automations(&engine.db);
     routes_misc::shell_cleanup_expired();
-    let models_json = Arc::new(std::sync::RwLock::new(
-        serde_json::to_string(&json!({"location": {"directory": directory}, "data": registry.models_snapshot()})).unwrap_or_default(),
-    ));
+    let models_json_body = match registry.models.read() {
+        Ok(models) => catalog::models_body(&models, &directory),
+        Err(_) => String::new(),
+    };
+    let models_json = Arc::new(std::sync::RwLock::new(bytes::Bytes::from(models_json_body)));
     let space_store = Arc::new(space::SpaceStore::with_db(engine.db.clone()));
     let state = AppState {
         registry,
@@ -3936,7 +3949,7 @@ mod tests {
                 engine,
                 bus,
                 directory,
-                models_json: Arc::new(std::sync::RwLock::new(String::new())),
+                models_json: Arc::new(std::sync::RwLock::new(bytes::Bytes::new())),
                 pty_hub: Arc::new(crate::pty_ws::PtyHub::default()),
                 pty_tickets: Arc::new(crate::pty_ws::TicketStore::default()),
                 pty_persistent: Arc::new(crate::pty_ws::PersistentPtyHub::default()),

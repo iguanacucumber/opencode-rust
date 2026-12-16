@@ -825,3 +825,19 @@ BENCH_PORT=15491): startup 56.590 ms, pre-refresh idle RSS
 `22696ad5041076603fc837379e47b2b1376ad33d0f3f2af1eaa395cd07592241`.
 Unit suite 1171 pass; official_mcp 40 (trio flipped genuine),
 official_pty browser 10 — 0 fail.
+
+## R80 — request hot path and catalog-build serializer (2026-12-16)
+
+Applied the bounded low-risk wins from the r80 audit (details
+`docs/r80-perf.md`): lazy CORS config scan only for Origin-bearing
+requests, `Bytes` zero-copy `/api/model` cache, read-guard model
+lookups (`Registry::model`/`first_model`/`filtered_models`), borrowed
+sorted-key `models_body` serializer (no startup/refresh `Value` tree
+or snapshot clone), cached hostname.
+
+Release bench (`scripts/bench-release.sh --skip-build`, single sample,
+sha `fa6d7107…` vs pre-R78 `2fb653e4…`): startup 57.014 ms (was
+57.254), idle pre-refresh 29,920 KiB (was 29,864), `/api/model` avg
+**0.213 ms** p95 0.290 (was 0.278/0.460), `/api/info` avg **0.111 ms**
+p95 0.145 (was 0.200/0.320). `cargo test --locked --tests`: 1842
+passed, 0 failed, 5 ignored.
