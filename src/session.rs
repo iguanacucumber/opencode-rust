@@ -3730,6 +3730,9 @@ impl Engine {
                     tool_defs.push(def.clone());
                 }
             }
+            if let Some(session_info) = self.find_info(session_id) {
+                append_available_subagents(&self.directory, Some(&session_info), &agent, &mut tool_defs);
+            }
             if let Err(error) = apply_session_context_hook(
                 &sess_dir,
                 session_id,
@@ -4428,6 +4431,23 @@ impl Engine {
                         Ok((text, metadata)) => {
                             successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
                             completed_tool_part_with_metadata(&call.id, &call.name, input, &text, Some(metadata), started, now_ms())
+                        }
+                        Err(message) => tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true),
+                    }
+                } else if call.name == "patch" {
+                    let patch_text = call.input.get("patchText").and_then(Value::as_str).unwrap_or("");
+                    match crate::patch_tool::apply(&cwd, patch_text) {
+                        Ok(outcome) => {
+                            successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), outcome.text.clone()));
+                            completed_tool_part_with_metadata(
+                                &call.id,
+                                &call.name,
+                                input,
+                                &outcome.text,
+                                Some(outcome.metadata),
+                                started,
+                                now_ms(),
+                            )
                         }
                         Err(message) => tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true),
                     }
@@ -6342,6 +6362,79 @@ fn execute_subagent_tool(engine: &Engine, session_id: &str, input: &Value) -> Re
     let text = background_subagent_text(&child_id);
     let metadata = serde_json::json!({"sessionID": child_id, "status": "running"});
     Ok((text, metadata))
+}
+
+fn agent_permission_effect(agent: &Value, action: &str, resource: &str) -> Option<String> {
+    let mut effect: Option<String> = None;
+    if let Some(rules) = agent.get("permissions").and_then(Value::as_array) {
+        for rule in rules {
+            let Some(rule_action) = rule.get("action").and_then(Value::as_str) else {
+                continue;
+            };
+            if rule_action != action && rule_action != "*" {
+                continue;
+            }
+            let Some(rule_resource) = rule.get("resource").and_then(Value::as_str) else {
+                continue;
+            };
+            if !crate::routes_misc::glob_match(rule_resource, resource) {
+                continue;
+            }
+            if let Some(value) = rule.get("effect").and_then(Value::as_str)
+                && matches!(value, "allow" | "ask" | "deny")
+            {
+                effect = Some(value.to_string());
+            }
+        }
+    }
+    effect
+}
+
+/// Upstream `SubagentTool` session context hook: append the sorted list of
+/// available subagents to the `subagent` tool description when non-empty.
+fn append_available_subagents(directory: &str, session: Option<&Value>, selected_agent: &str, tools: &mut [ToolDef]) {
+    let Some(subagent_def) = tools.iter_mut().find(|def| def.name == "subagent") else {
+        return;
+    };
+    let agents = crate::config::discover_agents(directory);
+    let Some(selected) = agents
+        .iter()
+        .find(|agent| agent.get("id").and_then(Value::as_str) == Some(selected_agent))
+    else {
+        return;
+    };
+    let mut available: Vec<(String, String)> = agents
+        .iter()
+        .filter_map(|agent| {
+            let id = agent.get("id").and_then(Value::as_str)?;
+            if agent.get("mode").and_then(Value::as_str) == Some("primary") || agent.get("hidden").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            if matches!(agent_permission_effect(selected, "subagent", id).as_deref(), Some("deny"))
+                || matches!(
+                    crate::routes_misc::permission_effect_for_session(session, directory, "subagent", id).as_deref(),
+                    Some("deny")
+                )
+            {
+                return None;
+            }
+            let description = agent
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|description| !description.is_empty())
+                .unwrap_or("This subagent should only be called when explicitly requested.");
+            Some((id.to_string(), description.to_string()))
+        })
+        .collect();
+    available.sort_by(|left, right| left.0.cmp(&right.0));
+    if available.is_empty() {
+        return;
+    }
+    let lines: Vec<String> = available
+        .into_iter()
+        .map(|(id, description)| format!("- {id}: {description}"))
+        .collect();
+    subagent_def.description = format!("{}\n\nAvailable subagents:\n{}", subagent_def.description, lines.join("\n"));
 }
 
 fn parse_todo_input(input: &Value) -> Result<Vec<Value>, String> {

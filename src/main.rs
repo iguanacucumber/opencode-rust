@@ -19,6 +19,7 @@ mod oauth_callback;
 mod oauth_flow;
 mod options;
 mod pairing;
+mod patch_tool;
 mod plugin_host;
 mod plugin_rpc;
 mod providers;
