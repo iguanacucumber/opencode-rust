@@ -3137,8 +3137,7 @@ pub(crate) async fn browser_tunnel(State(s): State<crate::AppState>, req: axum::
     }
 }
 
-pub(crate) async fn machine_link_upgrade(State(s): State<crate::AppState>, req: axum::extract::Request) -> axum::response::Response {
-    use axum::extract::FromRequestParts;
+pub(crate) async fn machine_link_upgrade(State(s): State<crate::AppState>, mut req: axum::extract::Request) -> axum::response::Response {
     // Upstream `makeMachineLink` gate (`handlers/machine.ts:341-347`):
     // anything but a GET WebSocket upgrade, or machines disabled,
     // answers as an unknown route — empty 404, before any upgrade
@@ -3175,27 +3174,54 @@ pub(crate) async fn machine_link_upgrade(State(s): State<crate::AppState>, req: 
         return resp;
     };
     // Upgrade-shaped but no valid WebSocket handshake (missing/invalid
-    // `Sec-WebSocket-Key`/version): the extractor's 400 is upstream's
+    // `Sec-WebSocket-Key`/version): the WS layer's 400 is upstream's
     // `ws`-layer refusal (`handleUpgrade` answers 400 itself,
     // machine-link.test.ts:528) — distinct from the non-upgrade 404
-    // above. Permit is released by drop on this early return.
-    let (mut parts, _body) = req.into_parts();
-    let ws = match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-        Ok(ws) => ws,
-        Err(e) => return e.into_response(),
+    // above. Permit is released by drop on this early return. This
+    // mirrors the axum extractor's header checks while keeping the raw
+    // upgraded IO for write-progress accounting during stalled sends.
+    let key = match req.headers().get("sec-websocket-key").and_then(|v| v.to_str().ok()) {
+        Some(key) if !key.is_empty() => key.to_owned(),
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let version_ok = req
+        .headers()
+        .get("sec-websocket-version")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "13");
+    if !version_ok {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(on_upgrade) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     // Snapshot the pending invite secrets and paired worker keys
     // for the Noise XX link handshake (see
     // `machine_link_config_snapshot`); copied out before the
     // upgrade so no store lock is held across the socket's life.
     let config = machine_link_config_snapshot();
+    let accept = crate::tunnel_ws::machine_link_websocket_accept(&key);
+    let response = axum::response::Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(axum::http::header::CONNECTION, "upgrade")
+        .header(axum::http::header::UPGRADE, "websocket")
+        .header(axum::http::HeaderName::from_static("sec-websocket-accept"), accept)
+        .body(axum::body::Body::empty())
+        .expect("machine link upgrade response builds");
     // Upstream `ws` server caps `maxPayload` at MAX_FRAME (65535):
-    // an oversized first message is refused at the WS layer with
-    // close 1009 before any Noise bytes are read
+    // applied in `machine_link_ws_upgraded` before reading Noise bytes
     // (`handlers/machine.ts:323`, machine-link.test.ts:616).
-    ws.max_message_size(65_535)
-        .on_upgrade(move |socket| crate::tunnel_ws::machine_link_ws_with_permit(socket, config, Some(permit)))
-        .into_response()
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                crate::tunnel_ws::machine_link_ws_upgraded(upgraded, config, Some(permit)).await;
+            }
+            Err(_) => {
+                drop(permit);
+            }
+        }
+    });
+    response
 }
 
 pub(crate) fn job_query_invalid(field: &str, message: &str) -> axum::response::Response {

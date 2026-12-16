@@ -56,7 +56,10 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::future::Future;
+use std::io::{self, Read};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -3872,14 +3875,8 @@ impl LinkResumeSnapshot {
     /// Decode a `Link.Resumable` attachment at `v: 1`; `None` for any
     /// malformed/foreign shape (wake closes that socket with 1008 and
     /// clears it). Nonce/restorability validation follows in
-    /// [`MachineLinkResponder::resume`].
-    #[must_use]
-    pub fn from_attachment(value: &Value) -> Option<Self> {
-        Self::from_attachment_with_rekey_interval(value, crate::machine_noise::REKEY_INTERVAL)
-    }
-
-    /// [`LinkResumeSnapshot::from_attachment`] with the server's configured
-    /// rekey interval (upstream `Link.resume` caller's `fixed.rekeyInterval`).
+    /// [`MachineLinkResponder::resume`]. `rekey_interval` is the server's
+    /// configured interval (upstream `Link.resume` caller's `fixed.rekeyInterval`).
     #[must_use]
     pub fn from_attachment_with_rekey_interval(value: &Value, rekey_interval: u64) -> Option<Self> {
         if value.get("v").and_then(Value::as_u64) != Some(1) {
@@ -4407,7 +4404,7 @@ impl MachineLinkResponder {
 /// Outcome of one stall-guarded link send.
 enum LinkSendOutcome {
     Sent,
-    /// No completion within one stall window: upstream
+    /// No progress within one stall window: upstream
     /// `transport.terminate()` — the caller drops the socket with
     /// no close frame.
     Stalled,
@@ -4415,20 +4412,216 @@ enum LinkSendOutcome {
     Failed,
 }
 
-/// Send one link frame under the stall watchdog
-/// (`handlers/machine.ts` carrier `send`): the frame must complete
-/// within `stall` or the send is stalled. Deviation from upstream,
-/// documented: upstream re-checks `bufferedAmount` progress across
-/// successive windows (a slow-progressing huge frame survives); a
-/// single send exceeding one whole window here is terminal —
-/// equivalent for the link layer's ≤64KiB–256KiB frames at a 60s
-/// window, stricter for giant frames.
-async fn link_ws_send(ws: &mut WebSocket, message: Message, stall: Duration) -> LinkSendOutcome {
-    match tokio::time::timeout(stall, ws.send(message)).await {
-        Ok(Ok(())) => LinkSendOutcome::Sent,
-        Ok(Err(_)) => LinkSendOutcome::Failed,
-        Err(_) => LinkSendOutcome::Stalled,
+/// Count bytes accepted by the underlying stream so a slow-but-progressing
+/// WebSocket send can be distinguished from a truly stalled peer
+/// (`handlers/machine.ts` carrier `send`: re-checks `bufferedAmount`
+/// progress across successive `STALL` windows). Wraps the tokio IO passed to
+/// tokio-tungstenite for the production machine-link route.
+struct CountingIo<T> {
+    inner: T,
+    written: Arc<AtomicU64>,
+}
+
+impl<T> CountingIo<T> {
+    fn new(inner: T, written: Arc<AtomicU64>) -> Self {
+        Self { inner, written }
     }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingIo<T> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &result
+            && *n > 0
+        {
+            this.written.fetch_add(u64::try_from(*n).unwrap_or(0), Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &result
+            && *n > 0
+        {
+            this.written.fetch_add(u64::try_from(*n).unwrap_or(0), Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// WebSocket stream over the production counted IO.
+struct CountedLinkSocket {
+    inner: tokio_tungstenite::WebSocketStream<CountingIo<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>>,
+    written: Arc<AtomicU64>,
+}
+
+/// One link socket: the legacy axum WebSocket (unit harness/tests) or the
+/// counted tokio-tungstenite stream used by the production upgrade route.
+enum LinkSocket {
+    Axum(WebSocket),
+    Counted(CountedLinkSocket),
+}
+
+impl LinkSocket {
+    async fn recv_link(&mut self) -> Option<Result<Message, ()>> {
+        match self {
+            Self::Axum(ws) => match ws.next().await {
+                Some(Ok(message)) => Some(Ok(message)),
+                Some(Err(_)) => Some(Err(())),
+                None => None,
+            },
+            Self::Counted(ws) => loop {
+                match ws.inner.next().await {
+                    Some(Ok(message)) => {
+                        if let Some(message) = tungstenite_message_to_axum(message) {
+                            return Some(Ok(message));
+                        }
+                    }
+                    Some(Err(_)) => return Some(Err(())),
+                    None => return None,
+                }
+            },
+        }
+    }
+
+    async fn send_link(&mut self, message: Message) -> Result<(), ()> {
+        match self {
+            Self::Axum(ws) => ws.send(message).await.map_err(|_| ()),
+            Self::Counted(ws) => {
+                let message = axum_message_to_tungstenite(message);
+                futures_util::SinkExt::send(&mut ws.inner, message).await.map_err(|_| ())
+            }
+        }
+    }
+
+    fn write_progress(&self) -> Option<Arc<AtomicU64>> {
+        match self {
+            Self::Axum(_) => None,
+            Self::Counted(ws) => Some(Arc::clone(&ws.written)),
+        }
+    }
+}
+
+type TsMessage = tokio_tungstenite::tungstenite::Message;
+type TsCloseFrame = tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
+type TsUtf8Bytes = tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
+type TsCloseCode = tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+fn axum_message_to_tungstenite(message: Message) -> TsMessage {
+    match message {
+        Message::Text(text) => TsMessage::Text(TsUtf8Bytes::from(text.as_str())),
+        Message::Binary(bytes) => TsMessage::Binary(bytes),
+        Message::Ping(bytes) => TsMessage::Ping(bytes),
+        Message::Pong(bytes) => TsMessage::Pong(bytes),
+        Message::Close(None) => TsMessage::Close(None),
+        Message::Close(Some(frame)) => TsMessage::Close(Some(TsCloseFrame {
+            code: TsCloseCode::from(frame.code),
+            reason: TsUtf8Bytes::from(frame.reason.as_str()),
+        })),
+    }
+}
+
+fn tungstenite_message_to_axum(message: TsMessage) -> Option<Message> {
+    match message {
+        TsMessage::Text(text) => Some(Message::Text(text.as_str().to_owned().into())),
+        TsMessage::Binary(bytes) => Some(Message::Binary(bytes)),
+        TsMessage::Ping(bytes) => Some(Message::Ping(bytes)),
+        TsMessage::Pong(bytes) => Some(Message::Pong(bytes)),
+        TsMessage::Close(None) => Some(Message::Close(None)),
+        TsMessage::Close(Some(frame)) => Some(Message::Close(Some(CloseFrame {
+            code: u16::from(frame.code),
+            reason: frame.reason.as_str().to_owned().into(),
+        }))),
+        TsMessage::Frame(_) => None,
+    }
+}
+
+/// RFC 6455 `Sec-WebSocket-Accept` for the server handshake: base64(SHA-1(key
+/// + GUID)) (`ws`/axum equivalent for the manual counted upgrade response).
+pub(crate) fn machine_link_websocket_accept(key: &str) -> String {
+    use base64::Engine as _;
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+}
+
+/// Send one link frame under the stall watchdog (`handlers/machine.ts`
+/// carrier `send`): the frame must complete within `stall`, or make write
+/// progress (`bufferedAmount` decreasing) at each window boundary. No
+/// progress for one whole window terminates the socket (upstream
+/// `transport.terminate()`). When no progress counter is available (axum
+/// fallback), a single send exceeding one window is terminal.
+async fn link_send_with_progress<F>(
+    send: F,
+    progress: Option<Arc<AtomicU64>>,
+    stall: Duration,
+) -> LinkSendOutcome
+where
+    F: Future<Output = Result<(), ()>>,
+{
+    let Some(progress) = progress else {
+        return match tokio::time::timeout(stall, send).await {
+            Ok(Ok(())) => LinkSendOutcome::Sent,
+            Ok(Err(())) => LinkSendOutcome::Failed,
+            Err(_) => LinkSendOutcome::Stalled,
+        };
+    };
+    tokio::pin!(send);
+    let mut last = progress.load(Ordering::Relaxed);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut send => return match result {
+                Ok(()) => LinkSendOutcome::Sent,
+                Err(()) => LinkSendOutcome::Failed,
+            },
+            () = tokio::time::sleep(stall) => {
+                let now = progress.load(Ordering::Relaxed);
+                if now > last {
+                    last = now;
+                } else {
+                    return LinkSendOutcome::Stalled;
+                }
+            }
+        }
+    }
+}
+
+async fn link_ws_send(ws: &mut LinkSocket, message: Message, stall: Duration) -> LinkSendOutcome {
+    let progress = ws.write_progress();
+    let send = ws.send_link(message);
+    link_send_with_progress(send, progress, stall).await
 }
 
 /// Close with grace (r64): send the bare 1008 close, then wait
@@ -4436,13 +4629,13 @@ async fn link_ws_send(ws: &mut WebSocket, message: Message, stall: Duration) -> 
 /// caller drops the socket — upstream's release path
 /// (`socket.close(CLOSE)`, wait `CLOSING`, then `terminate()`).
 /// Zero grace is the former immediate close (stranger refusals).
-async fn close_machine_link_grace(ws: &mut WebSocket, grace: Duration) {
+async fn close_machine_link_grace(ws: &mut LinkSocket, grace: Duration) {
     close_machine_link(ws).await;
     if grace.is_zero() {
         return;
     }
     let _ = tokio::time::timeout(grace, async {
-        while let Some(Ok(message)) = ws.next().await {
+        while let Some(Ok(message)) = ws.recv_link().await {
             if matches!(message, Message::Close(_)) {
                 break;
             }
@@ -4451,15 +4644,46 @@ async fn close_machine_link_grace(ws: &mut WebSocket, grace: Duration) {
     .await;
 }
 
-async fn close_machine_link(ws: &mut WebSocket) {
+async fn close_machine_link(ws: &mut LinkSocket) {
     // Bounded (upstream `terminate()` is immediate): a peer that
     // is not reading must not wedge refusal paths forever.
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
-        ws.send(Message::Close(Some(CloseFrame {
+        ws.send_link(Message::Close(Some(CloseFrame {
             code: LINK_CLOSE_CODE,
             reason: String::new().into(),
         }))),
+    )
+    .await;
+}
+
+/// Production machine-link socket from a hyper upgrade: wraps the upgraded
+/// IO in write-progress accounting and speaks tokio-tungstenite with the
+/// upstream `MAX_FRAME` incoming cap, then runs the shared link loop.
+pub(crate) async fn machine_link_ws_upgraded(
+    upgraded: hyper::upgrade::Upgraded,
+    config: MachineLinkConfig,
+    permit: Option<LinkHandshakePermit>,
+) {
+    let written = Arc::new(AtomicU64::new(0));
+    let io = CountingIo::new(hyper_util::rt::TokioIo::new(upgraded), Arc::clone(&written));
+    let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(65_535));
+    let inner = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        io,
+        tokio_tungstenite::tungstenite::protocol::Role::Server,
+        Some(ws_config),
+    )
+    .await;
+    let socket = LinkSocket::Counted(CountedLinkSocket { inner, written });
+    machine_link_ws_with_timeouts_impl(
+        socket,
+        config,
+        permit,
+        Duration::from_secs(LINK_PING_INTERVAL_SECS),
+        Duration::from_secs(LINK_STALL_SECS),
+        Duration::from_secs(LINK_HANDSHAKE_TIMEOUT_SECS),
+        Duration::from_secs(LINK_CLOSE_GRACE_SECS),
     )
     .await;
 }
@@ -4538,6 +4762,27 @@ pub async fn machine_link_ws_with_timeouts(
     handshake_timeout: Duration,
     close_grace_timeout: Duration,
 ) {
+    machine_link_ws_with_timeouts_impl(
+        LinkSocket::Axum(ws),
+        config,
+        permit,
+        ping_interval,
+        stall_timeout,
+        handshake_timeout,
+        close_grace_timeout,
+    )
+    .await;
+}
+
+async fn machine_link_ws_with_timeouts_impl(
+    ws: LinkSocket,
+    config: MachineLinkConfig,
+    permit: Option<LinkHandshakePermit>,
+    ping_interval: Duration,
+    stall_timeout: Duration,
+    handshake_timeout: Duration,
+    close_grace_timeout: Duration,
+) {
     let (close_tx, close_rx) = mpsc::unbounded_channel::<u16>();
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let socket_id = register_link_socket(close_tx, out_tx);
@@ -4564,7 +4809,7 @@ pub async fn machine_link_ws_with_timeouts(
 }
 
 async fn machine_link_ws_run(
-    ws: WebSocket,
+    ws: LinkSocket,
     config: MachineLinkConfig,
     mut permit: Option<LinkHandshakePermit>,
     mut close_rx: mpsc::UnboundedReceiver<u16>,
@@ -4625,7 +4870,7 @@ async fn machine_link_ws_run(
     let mut keepalive: Option<LinkKeepalive> = None;
     let mut next_ping_at: Option<tokio::time::Instant> = None;
     enum Waited {
-        Message(Option<Result<Message, axum::Error>>),
+        Message(Option<Result<Message, ()>>),
         Tick,
         Signal,
         Outbound(Vec<u8>),
@@ -4658,7 +4903,7 @@ async fn machine_link_ws_run(
                         // while this loop still runs): park forever.
                         None => Waited::Outbound(std::future::pending::<Vec<u8>>().await),
                     },
-                    next = ws.next() => Waited::Message(next),
+                    next = ws.recv_link() => Waited::Message(next),
                     () = tick => Waited::Tick,
                 }
             } else {
@@ -4672,7 +4917,7 @@ async fn machine_link_ws_run(
                             }
                             Waited::Signal
                         }
-                        next = ws.next() => Waited::Message(next),
+                        next = ws.recv_link() => Waited::Message(next),
                     }
                 })
                 .await
@@ -4757,7 +5002,7 @@ async fn machine_link_ws_run(
                 let code = shutdown_code.load(Ordering::Relaxed);
                 if code != u64::MAX {
                     let _ = ws
-                        .send(Message::Close(Some(CloseFrame {
+                        .send_link(Message::Close(Some(CloseFrame {
                             code: u16::try_from(code).unwrap_or(LINK_CLOSE_CODE),
                             reason: String::new().into(),
                         })))
@@ -4773,7 +5018,7 @@ async fn machine_link_ws_run(
                         std::time::Duration::from_millis(500)
                     };
                     let _ = tokio::time::timeout(drain_window, async {
-                        while let Some(Ok(message)) = ws.next().await {
+                        while let Some(Ok(message)) = ws.recv_link().await {
                             if matches!(message, Message::Close(_)) {
                                 break;
                             }
@@ -8372,6 +8617,84 @@ mod tests {
             "stall terminated before echoes caught up: drained {drained} of {flooded} flooded bytes"
         );
         wait_link_sockets_drained(sockets_before).await;
+    }
+
+    #[test]
+    fn machine_link_websocket_accept_matches_rfc6455_example() {
+        assert_eq!(
+            machine_link_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    /// R88 mirror (`handlers/machine.ts` carrier `send`: re-checks
+    /// `bufferedAmount` progress across `STALL` windows): a send that
+    /// exceeds one stall window but keeps writing bytes survives.
+    #[tokio::test]
+    async fn link_send_progress_extends_across_stall_windows() {
+        let progress = Arc::new(AtomicU64::new(0));
+        let writer = Arc::clone(&progress);
+        let send = async move {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                writer.fetch_add(4096, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        let outcome = link_send_with_progress(send, Some(progress), Duration::from_millis(60)).await;
+        assert!(
+            matches!(outcome, LinkSendOutcome::Sent),
+            "progressing send must survive past one stall window"
+        );
+    }
+
+    #[tokio::test]
+    async fn link_send_progress_stalls_after_progressless_window() {
+        let progress = Arc::new(AtomicU64::new(0));
+        let writer = Arc::clone(&progress);
+        let send = async move {
+            writer.fetch_add(1024, Ordering::Relaxed);
+            std::future::pending::<Result<(), ()>>().await
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            link_send_with_progress(send, Some(progress), Duration::from_millis(40)),
+        )
+        .await
+        .expect("stalled send watchdog bounded");
+        assert!(
+            matches!(outcome, LinkSendOutcome::Stalled),
+            "one progressless window terminates after progress ceases"
+        );
+    }
+
+    #[tokio::test]
+    async fn link_send_without_progress_keeps_single_window_fallback() {
+        let send = async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(())
+        };
+        let outcome = link_send_with_progress(send, None, Duration::from_millis(30)).await;
+        assert!(matches!(outcome, LinkSendOutcome::Stalled));
+        let failed = link_send_with_progress(async { Err(()) }, Some(Arc::new(AtomicU64::new(0))), Duration::from_millis(30)).await;
+        assert!(matches!(failed, LinkSendOutcome::Failed));
+    }
+
+    #[tokio::test]
+    async fn counting_io_accounts_written_bytes() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut client, server) = tokio::io::duplex(64);
+        let written = Arc::new(AtomicU64::new(0));
+        let mut counted = CountingIo::new(server, Arc::clone(&written));
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 11];
+            client.read_exact(&mut buf).await.unwrap();
+            buf
+        });
+        counted.write_all(b"hello world").await.unwrap();
+        counted.flush().await.unwrap();
+        assert_eq!(written.load(Ordering::Relaxed), 11);
+        assert_eq!(&reader.await.unwrap(), b"hello world");
     }
 
     /// R64 mirror (machine-link.test.ts:671 total-deadline leg,

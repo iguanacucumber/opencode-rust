@@ -29,6 +29,9 @@ progress across successive windows (a slow-progressing huge
 frame survives); here a single send exceeding one whole window
 is terminal. Equivalent for the link layer's ≤64KiB–256KiB
 frames at 60s; stricter for giant frames.
+(R88 update: closed — production machine-link sends count accepted
+IO bytes and re-check progress per window, terminal only on a
+progressless window; see `docs/r88-link-stall-progress.md`.)
 
 Mirror leg `link_stalled_send_terminates_socket_on_wire`
 (in-crate harness, stall shortened to 200ms): a writer task

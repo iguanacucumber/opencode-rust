@@ -1,6 +1,6 @@
 //! Std-only black-box port of the upstream event / generate / media /
 //! voice server tests (`packages/server/test/`), against the spawned
-//! `opencode-rust` binary on port 14216. No external crates.
+//! `opencode-rust` binary on ephemeral ports. No external crates.
 //!
 //! Class A (runnable): behavior the binary already implements — SSE
 //! content-type/headers, `data: ...\n\n` framing with the V2 envelope,
@@ -81,21 +81,29 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const PORT: u16 = 14216;
 const HOST: &str = "127.0.0.1";
 
-/// Serializes tests in this binary (fixed `PORT` for every server).
-static SERIAL: Mutex<()> = Mutex::new(());
+/// Ephemeral port per spawned server, so tests in this binary run in
+/// parallel (the former fixed port + SERIAL lock serialized the whole
+/// suite). Each server also gets a private `XDG_CACHE_HOME` under its
+/// temp directory: the host model cache must never leak into (or be
+/// overwritten by) a test child.
+fn free_port() -> u16 {
+    TcpListener::bind((HOST, 0))
+        .expect("bind ephemeral port")
+        .local_addr()
+        .expect("ephemeral local addr")
+        .port()
+}
 
 struct Server {
     child: Child,
     port: u16,
     directory: PathBuf,
     db_path: PathBuf,
-    _serial: MutexGuard<'static, ()>,
 }
 
 impl Drop for Server {
@@ -155,20 +163,23 @@ fn start_server_with_config_env(opencode_json: Option<&str>, env_overrides: &[(&
 }
 
 fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str], env_overrides: &[(&str, &str)]) -> Server {
-    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-official-events-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create temp directory");
+    let cache_home = directory.join(".cache");
+    std::fs::create_dir_all(&cache_home).expect("create cache directory");
+    let port = free_port();
     if let Some(content) = opencode_json {
         std::fs::write(directory.join("opencode.json"), content).expect("write fixture opencode.json");
     }
     let db_path = std::env::temp_dir().join(format!("opencode-rust-official-events-{suffix}.db"));
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
-    cmd.env("OPENCODE_RUST_PORT", PORT.to_string())
+    cmd.env("OPENCODE_RUST_PORT", port.to_string())
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("XDG_CACHE_HOME", &cache_home)
         // No provider keys: generate/text-no-key expectations need this.
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
@@ -207,13 +218,7 @@ fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str], env_ove
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let child = cmd.spawn().expect("spawn opencode-rust binary");
 
-    let mut server = Server {
-        child,
-        port: PORT,
-        directory,
-        db_path,
-        _serial: serial,
-    };
+    let mut server = Server { child, port, directory, db_path };
     server.wait_until_ready();
     server
 }
@@ -2464,8 +2469,7 @@ fn session_log_failure_propagates_to_client() {
 /// construction (so the URL can go into the server env) but only
 /// starts accepting when `start` is called *after* the server spawn —
 /// spawning the accept thread before `start_server_with_env` would
-/// burn its deadline while blocked on the `SERIAL` lock behind slow
-/// serialized tests in a full-suite run. Once started it accepts up
+/// burn its deadline while the server spawn queues behind other parallel tests. Once started it accepts up
 /// to `served` requests (60s deadline so a wedged run cannot hang the
 /// suite), captures each raw request, and answers requests whose
 /// first line starts with `expected` with 200 `content_type` + `body`;

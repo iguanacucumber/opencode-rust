@@ -73,10 +73,11 @@ request-tracing span tree; TestClock legs; VT byte-exact checkpoint
 (libghostty/Zig/MSRV blockers); workerd V8/DO hibernation (binary profile still lacks DO socket hibernation; ML9 pair cold-boot resume closed in R87);
 external `opencode-worker` data plane.
 
-Real residuals: machine-link send-stall progress across
-buffered-amount windows (`docs/r63-link-stall-watchdog.md`), voice
+Real residuals: voice
 native static catalog vs credential-derived availability, revert
-staging boundary/diffs-from-tool-inputs. Daemon PTY pre-phase
+staging boundary/diffs-from-tool-inputs. Machine-link send-stall
+bufferedAmount progress **closed in R88**
+(`docs/r88-link-stall-progress.md`); daemon PTY pre-phase
 blocked-send residual **closed in R86**
 (`docs/r86-pty-daemon-prephase-split.md`).
 
