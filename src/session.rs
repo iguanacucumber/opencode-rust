@@ -3687,6 +3687,7 @@ impl Engine {
                 name: info.id.clone(),
                 description: info.description.clone(),
                 parameters: info.parameters.clone(),
+                freeform: None,
             };
             base_tool_defs.retain(|existing| existing.name != def.name);
             base_tool_defs.push(def);
@@ -4821,6 +4822,7 @@ fn mcp_tool_from_raw(server: &str, tool: &Value, source: McpToolSource) -> Optio
             name: mapped_name,
             description: tool.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
             parameters,
+            freeform: None,
         },
     ))
 }
@@ -4948,6 +4950,7 @@ fn mcp_content_tool_defs(directory: &str) -> Vec<ToolDef> {
                 },
                 "required": ["uri"]
             }),
+            freeform: None,
         });
         defs.push(ToolDef {
             name: MCP_LIST_RESOURCES_TOOL.to_string(),
@@ -4956,6 +4959,7 @@ fn mcp_content_tool_defs(directory: &str) -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {"server": {"type": "string"}}
             }),
+            freeform: None,
         });
     }
     if has_prompts {
@@ -4971,6 +4975,7 @@ fn mcp_content_tool_defs(directory: &str) -> Vec<ToolDef> {
                 },
                 "required": ["server", "name"]
             }),
+            freeform: None,
         });
         defs.push(ToolDef {
             name: MCP_LIST_PROMPTS_TOOL.to_string(),
@@ -4979,6 +4984,7 @@ fn mcp_content_tool_defs(directory: &str) -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {"server": {"type": "string"}}
             }),
+            freeform: None,
         });
     }
     defs.retain(|def| !mcp_tool_action_denied(directory, &def.name));
@@ -7391,11 +7397,13 @@ mod local_mcp_session_tests {
                 name: "srv_echo".to_string(),
                 description: "builtin collision".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                freeform: None,
             },
             ToolDef {
                 name: "bash".to_string(),
                 description: "shell".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                freeform: None,
             },
         ];
         let merged = merge_attached_mcp_tool_defs(base, &combined);

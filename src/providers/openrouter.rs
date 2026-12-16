@@ -169,11 +169,12 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     let mut stream_options = Map::new();
     stream_options.insert("include_usage".into(), Value::Bool(true));
 
+    let customs = crate::providers::freeform::custom_tools(model, tools);
     let mut body = Map::new();
     body.insert("model".into(), Value::String(model.model_id.clone()));
     body.insert(
         "messages".into(),
-        serde_json::to_value(crate::providers::openai_compatible_messages(messages))
+        serde_json::to_value(crate::providers::openai_compatible_messages_with_custom(messages, &customs))
             .context("serialize chat messages for openrouter request")?,
     );
     body.insert("stream".into(), Value::Bool(true));
@@ -194,16 +195,7 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     if !tools.is_empty() {
         let tools: Vec<Value> = tools
             .iter()
-            .map(|tool| {
-                let mut function = Map::new();
-                function.insert("name".into(), Value::String(tool.name.clone()));
-                function.insert("description".into(), Value::String(tool.description.clone()));
-                function.insert("parameters".into(), tool.parameters.clone());
-                let mut wrapped = Map::new();
-                wrapped.insert("type".into(), Value::String("function".into()));
-                wrapped.insert("function".into(), Value::Object(function));
-                Value::Object(wrapped)
-            })
+            .map(|tool| crate::providers::freeform::chat_tool(tool, customs.get(&tool.name)))
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
@@ -481,8 +473,45 @@ fn function_call_item(call: &Value) -> anyhow::Result<Value> {
 ///   ([`function_call_item`]). The message item is omitted only when the
 ///   text is empty *and* at least one function-call item was emitted, so
 ///   tool-only assistant turns replay without a stray empty message.
-fn responses_input_items(messages: &[ChatMessage]) -> anyhow::Result<Vec<Value>> {
+fn custom_tool_call_item(call: &Value, custom: &crate::providers::freeform::CustomTool) -> anyhow::Result<Value> {
+    let function = call.get("function");
+    let call_id = call
+        .get("call_id")
+        .or_else(|| call.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("openrouter responses: tool_call missing call_id/id"))?;
+    let name = function
+        .and_then(|function| function.get("name"))
+        .or_else(|| call.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("openrouter responses: tool_call missing function name"))?;
+    let input = match function
+        .and_then(|function| function.get("arguments"))
+        .or_else(|| call.get("arguments"))
+    {
+        Some(Value::String(arguments)) if !arguments.is_empty() => {
+            serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.clone()))
+        }
+        Some(Value::String(_)) | None | Some(Value::Null) => serde_json::json!({}),
+        Some(other) => other.clone(),
+    };
+    let mut item = Map::new();
+    item.insert("type".into(), Value::String("custom_tool_call".into()));
+    item.insert("call_id".into(), Value::String(call_id.to_owned()));
+    item.insert("name".into(), Value::String(name.to_owned()));
+    item.insert("input".into(), Value::String(crate::providers::freeform::raw_input(custom, &input)));
+    item.insert("status".into(), Value::String("completed".into()));
+    Ok(Value::Object(item))
+}
+
+fn responses_input_items_with_custom(
+    messages: &[ChatMessage],
+    customs: &crate::providers::freeform::CustomTools,
+) -> anyhow::Result<Vec<Value>> {
     let mut input = Vec::new();
+    let mut custom_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for message in messages {
         if message.role == "tool" || message.role == "function" {
             let call_id = message
@@ -490,8 +519,16 @@ fn responses_input_items(messages: &[ChatMessage]) -> anyhow::Result<Vec<Value>>
                 .as_deref()
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("openrouter responses: tool message missing tool_call_id"))?;
+            let custom_output = message.name.as_deref().is_some_and(|name| customs.contains_key(name)) || custom_call_ids.contains(call_id);
             let mut item = Map::new();
-            item.insert("type".into(), Value::String("function_call_output".into()));
+            item.insert(
+                "type".into(),
+                Value::String(if custom_output {
+                    "custom_tool_call_output".into()
+                } else {
+                    "function_call_output".into()
+                }),
+            );
             item.insert("call_id".into(), Value::String(call_id.to_owned()));
             item.insert("output".into(), Value::String(chat_content_text(message.content.as_ref())));
             input.push(Value::Object(item));
@@ -504,7 +541,16 @@ fn responses_input_items(messages: &[ChatMessage]) -> anyhow::Result<Vec<Value>>
         let mut emitted_call = false;
         if let Some(tool_calls) = &message.tool_calls {
             for call in tool_call_values(tool_calls)? {
-                input.push(function_call_item(&call)?);
+                let name = crate::providers::freeform::custom_call_name(&call);
+                if let Some(custom) = name.and_then(|name| customs.get(name)) {
+                    let item = custom_tool_call_item(&call, custom)?;
+                    if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
+                        custom_call_ids.insert(call_id.to_owned());
+                    }
+                    input.push(item);
+                } else {
+                    input.push(function_call_item(&call)?);
+                }
                 emitted_call = true;
             }
         }
@@ -557,9 +603,10 @@ fn is_responses_managed_or_consumed(key: &str, value: &Value) -> bool {
 /// without a usable `call_id`/`id` or function name, or tool-call
 /// arguments that cannot be serialized.
 pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let customs = crate::providers::freeform::custom_tools(model, tools);
     let mut body = Map::new();
     body.insert("model".into(), Value::String(model.model_id.clone()));
-    body.insert("input".into(), Value::Array(responses_input_items(messages)?));
+    body.insert("input".into(), Value::Array(responses_input_items_with_custom(messages, &customs)?));
     body.insert("stream".into(), Value::Bool(true));
 
     if let Some(settings) = model.settings.as_object() {
@@ -585,14 +632,7 @@ pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
     if !tools.is_empty() {
         let tools: Vec<Value> = tools
             .iter()
-            .map(|tool| {
-                let mut wrapped = Map::new();
-                wrapped.insert("type".into(), Value::String("function".into()));
-                wrapped.insert("name".into(), Value::String(tool.name.clone()));
-                wrapped.insert("description".into(), Value::String(tool.description.clone()));
-                wrapped.insert("parameters".into(), tool.parameters.clone());
-                Value::Object(wrapped)
-            })
+            .map(|tool| crate::providers::freeform::responses_tool(tool, customs.get(&tool.name)))
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
@@ -697,10 +737,11 @@ impl Provider for OpenRouterProvider {
                 };
                 anyhow::bail!("openrouter {status}: {text}");
             }
+            let custom_fields = crate::providers::freeform::custom_fields(model, tools);
             if use_responses {
-                Ok(responses_sse_stream(resp.bytes_stream()))
+                Ok(responses_sse_stream(resp.bytes_stream(), custom_fields))
             } else {
-                Ok(crate::providers::sse_openai_stream(resp.bytes_stream()))
+                Ok(crate::providers::sse_openai_stream_with_custom(resp.bytes_stream(), custom_fields))
             }
         })
     }
@@ -749,6 +790,7 @@ mod tests {
                 "properties": {"city": {"type": "string"}},
                 "required": ["city"]
             }),
+            freeform: None,
         }
     }
 
@@ -1555,6 +1597,132 @@ mod tests {
         provider.set_integration_credential(None);
         assert_eq!(provider.resolved_api_key().as_deref(), Some("config-key"));
     }
+
+    #[test]
+    fn build_responses_body_encodes_freeform_patch_custom_tool_and_replays() {
+        let mut model = test_model(json!({}));
+        model.capabilities = json!({"tools": true, "freeform": ["lark"]}).into();
+        let grammar = "start: begin_patch hunk+ end_patch\n";
+        let tool = ToolDef {
+            name: "patch".into(),
+            description: "Patch files".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"patchText": {"type": "string"}},
+                "required": ["patchText"]
+            }),
+            freeform: Some(json!({"type": "lark", "grammar": grammar})),
+        };
+        let chat = build_body(&model, &[], std::slice::from_ref(&tool)).expect("chat body");
+        assert_eq!(chat["tools"][0]["type"], json!("custom"));
+        assert_eq!(chat["tools"][0]["custom"]["format"]["grammar"]["syntax"], json!("lark"));
+
+        let messages = [
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(json!(null)),
+                tool_calls: Some(json!([{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "patch", "arguments": "{\"patchText\":\"raw patch\"}"}
+                }])),
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(json!("ok")),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                name: Some("patch".into()),
+            },
+        ];
+        let body = build_responses_body(&model, &messages, &[tool]).expect("responses body");
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "type": "custom",
+                "name": "patch",
+                "description": "Patch files",
+                "format": {"type": "grammar", "syntax": "lark", "definition": grammar}
+            }])
+        );
+        assert_eq!(
+            body["input"][0],
+            json!({
+                "type": "custom_tool_call",
+                "call_id": "call_1",
+                "name": "patch",
+                "input": "raw patch",
+                "status": "completed"
+            })
+        );
+        assert_eq!(
+            body["input"][1],
+            json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "ok"})
+        );
+    }
+
+    #[test]
+    fn responses_parser_streams_custom_calls_as_json_arguments() {
+        let mut parser = ResponsesSseParser::default();
+        parser.calls.custom_fields.insert("patch".into(), "patchText".into());
+        let added = json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "id": "ctc_1",
+                "type": "custom_tool_call",
+                "call_id": "call_1",
+                "name": "patch",
+                "input": ""
+            }
+        });
+        let delta = json!({
+            "type": "response.custom_tool_call_input.delta",
+            "item_id": "ctc_1",
+            "output_index": 0,
+            "delta": "*** End Patch\n"
+        });
+        let done = json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "ctc_1",
+                "type": "custom_tool_call",
+                "call_id": "call_1",
+                "name": "patch",
+                "input": "*** End Patch\n"
+            }
+        });
+        let completed = json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}});
+        let sse = format!("data: {added}\n\ndata: {delta}\n\ndata: {done}\n\ndata: {completed}\n\n");
+        let mut events = Vec::new();
+        for line in sse.lines() {
+            events.extend(parser.push_line(line));
+        }
+        let mut args = String::new();
+        let mut saw_id = false;
+        let mut saw_done = false;
+        for event in events {
+            match event.expect("event parses") {
+                StreamEvent::ToolCallDelta {
+                    id, name, args_delta, ..
+                } => {
+                    if id.as_deref() == Some("call_1") && name.as_deref() == Some("patch") {
+                        saw_id = true;
+                    }
+                    args.push_str(&args_delta);
+                }
+                StreamEvent::Done { .. } => saw_done = true,
+                _ => {}
+            }
+        }
+        assert!(saw_id, "custom call announces id/name");
+        assert!(saw_done, "completed response yields Done");
+        let parsed: Value = serde_json::from_str(&args).expect("closed JSON arguments");
+        assert_eq!(parsed, json!({"patchText": "*** End Patch\n"}));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1587,16 +1755,21 @@ mod tests {
 struct ResponsesCall {
     id: Option<String>,
     name: Option<String>,
-    /// Arguments already emitted via deltas, for suffix computation.
+    /// Raw text (custom calls) or JSON arguments (function calls) already
+    /// emitted via deltas, for suffix computation.
     emitted_args: String,
     /// Whether any `ToolCallDelta` was emitted for this index.
     announced: bool,
+    custom: bool,
+    custom_field: String,
+    closed: bool,
 }
 
 #[derive(Default)]
 struct ResponsesCallTracker {
     by_index: std::collections::HashMap<usize, ResponsesCall>,
     index_by_item_id: std::collections::HashMap<String, usize>,
+    custom_fields: std::collections::HashMap<String, String>,
 }
 
 fn responses_nonempty_str(value: &Value, key: &str) -> Option<String> {
@@ -1643,16 +1816,47 @@ impl ResponsesCallTracker {
         }
     }
 
-    /// `response.output_item.added` for a `function_call` item: announces
-    /// `id`/`name` (plus any arguments carried on the item itself).
+    fn field_for_name(&self, name: Option<&str>) -> Option<String> {
+        name.and_then(|name| self.custom_fields.get(name).cloned())
+    }
+
+    /// `response.output_item.added` for a `function_call` or
+    /// `custom_tool_call` item: announces `id`/`name` plus any initial
+    /// arguments/raw input carried on the item itself.
     fn item_added(&mut self, event: &Value) -> Option<StreamEvent> {
         let item = event.get("item")?;
-        if item.get("type").and_then(Value::as_str) != Some("function_call") {
-            return None;
-        }
+        let item_type = item.get("type").and_then(Value::as_str)?;
         let index = self.index_for(event);
         let id = responses_nonempty_str(item, "call_id").or_else(|| responses_nonempty_str(item, "id"));
         let name = responses_nonempty_str(item, "name");
+        if item_type == "custom_tool_call" {
+            self.note_item_id(index, item.get("id").and_then(Value::as_str));
+            let raw = item.get("input").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let field = self.field_for_name(name.as_deref()).unwrap_or_else(|| "input".to_owned());
+            let call = self.by_index.entry(index).or_default();
+            if id.is_some() {
+                call.id.clone_from(&id);
+            }
+            if name.is_some() {
+                call.name.clone_from(&name);
+            }
+            call.custom = true;
+            call.custom_field = field;
+            call.closed = false;
+            call.emitted_args = raw.clone();
+            call.announced = true;
+            let mut args_delta = crate::providers::freeform::stream_open(&call.custom_field);
+            args_delta.push_str(&crate::providers::freeform::stream_escape(&raw));
+            return Some(StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                args_delta,
+            });
+        }
+        if item_type != "function_call" {
+            return None;
+        }
         self.note_item_id(index, item.get("id").and_then(Value::as_str));
 
         let args_delta = item.get("arguments").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -1663,6 +1867,8 @@ impl ResponsesCallTracker {
         if name.is_some() {
             call.name.clone_from(&name);
         }
+        call.custom = false;
+        call.closed = false;
         call.emitted_args.push_str(&args_delta);
         call.announced = true;
         Some(StreamEvent::ToolCallDelta {
@@ -1700,6 +1906,51 @@ impl ResponsesCallTracker {
         }
     }
 
+    /// `response.custom_tool_call_input.delta`: raw fragment re-encoded as
+    /// JSON string content inside the tool's field object.
+    fn custom_delta(&mut self, event: &Value) -> Option<StreamEvent> {
+        let index = self.index_for(event);
+        if self.by_index.get(&index).is_some_and(|call| call.closed) {
+            return None;
+        }
+        let event_id = responses_nonempty_str(event, "call_id").or_else(|| responses_nonempty_str(event, "id"));
+        let event_name = responses_nonempty_str(event, "name");
+        let raw = event.get("delta").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let existing_name = self.by_index.get(&index).and_then(|call| call.name.clone());
+        let effective_name = event_name.clone().or(existing_name);
+        let field_for_name = self.field_for_name(effective_name.as_deref());
+        let field_for_event = self.field_for_name(event_name.as_deref());
+        let call = self.by_index.entry(index).or_default();
+        let id = event_id.or_else(|| call.id.clone());
+        let name = event_name.or_else(|| call.name.clone());
+        if id.is_some() {
+            call.id.clone_from(&id);
+        }
+        if name.is_some() {
+            call.name.clone_from(&name);
+        }
+        let args_delta = if !call.custom || !call.announced {
+            call.custom = true;
+            call.closed = false;
+            if call.custom_field.is_empty() {
+                call.custom_field = field_for_event.or(field_for_name).unwrap_or_else(|| "input".to_owned());
+            }
+            call.announced = true;
+            let mut opening = crate::providers::freeform::stream_open(&call.custom_field);
+            opening.push_str(&crate::providers::freeform::stream_escape(&raw));
+            opening
+        } else {
+            crate::providers::freeform::stream_escape(&raw)
+        };
+        call.emitted_args.push_str(&raw);
+        Some(StreamEvent::ToolCallDelta {
+            index,
+            id,
+            name,
+            args_delta,
+        })
+    }
+
     /// Shared terminal handling: emit only the unstreamed argument suffix,
     /// or nothing when deltas already announced the call and streamed the
     /// full arguments.
@@ -1728,6 +1979,93 @@ impl ResponsesCallTracker {
         })
     }
 
+    fn finish_custom_call(
+        &mut self,
+        index: usize,
+        full_raw: &str,
+        id: Option<String>,
+        name: Option<String>,
+        close: bool,
+    ) -> Option<StreamEvent> {
+        if self.by_index.get(&index).is_some_and(|call| call.closed) {
+            return None;
+        }
+        let existing_name = self.by_index.get(&index).and_then(|call| call.name.clone());
+        let effective_name = name.clone().or(existing_name);
+        let field_for_name = self.field_for_name(effective_name.as_deref());
+        let call = self.by_index.entry(index).or_default();
+        let merged_id = id.or_else(|| call.id.clone());
+        let merged_name = name.or_else(|| call.name.clone());
+        if merged_id.is_some() {
+            call.id.clone_from(&merged_id);
+        }
+        if merged_name.is_some() {
+            call.name.clone_from(&merged_name);
+        }
+        let was_opened = call.custom && call.announced;
+        let suffix = responses_args_suffix(call, full_raw);
+        if call.custom_field.is_empty() {
+            call.custom_field = field_for_name.unwrap_or_else(|| "input".to_owned());
+        }
+        let args_delta = if was_opened {
+            let mut delta = String::new();
+            if !suffix.is_empty() {
+                delta.push_str(&crate::providers::freeform::stream_escape(&suffix));
+            }
+            if close {
+                delta.push_str(crate::providers::freeform::stream_close());
+            }
+            if delta.is_empty() {
+                return None;
+            }
+            delta
+        } else {
+            call.custom = true;
+            let mut delta = crate::providers::freeform::stream_open(&call.custom_field);
+            delta.push_str(&crate::providers::freeform::stream_escape(full_raw));
+            if close {
+                delta.push_str(crate::providers::freeform::stream_close());
+            }
+            delta
+        };
+        if was_opened {
+            call.emitted_args.push_str(&suffix);
+        } else {
+            call.emitted_args = full_raw.to_owned();
+        }
+        call.announced = true;
+        if close {
+            call.closed = true;
+        }
+        Some(StreamEvent::ToolCallDelta {
+            index,
+            id: merged_id,
+            name: merged_name,
+            args_delta,
+        })
+    }
+
+    fn close_custom_calls(&mut self) -> Vec<StreamEvent> {
+        let open: Vec<usize> = self
+            .by_index
+            .iter()
+            .filter_map(|(index, call)| (call.custom && !call.closed).then_some(*index))
+            .collect();
+        let mut events = Vec::new();
+        for index in open {
+            if let Some(call) = self.by_index.get_mut(&index) {
+                call.closed = true;
+                events.push(StreamEvent::ToolCallDelta {
+                    index,
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    args_delta: crate::providers::freeform::stream_close().to_owned(),
+                });
+            }
+        }
+        events
+    }
+
     /// `response.function_call_arguments.done` (`arguments` is complete).
     fn args_done(&mut self, event: &Value) -> Option<StreamEvent> {
         let index = self.index_for(event);
@@ -1737,17 +2075,32 @@ impl ResponsesCallTracker {
         self.finish_call(index, full_args, id, name)
     }
 
-    /// `response.output_item.done` for a `function_call` item.
+    /// `response.custom_tool_call_input.done` (`input` is complete).
+    fn custom_args_done(&mut self, event: &Value) -> Option<StreamEvent> {
+        let index = self.index_for(event);
+        let full_raw = event.get("input").and_then(Value::as_str)?;
+        let id = responses_nonempty_str(event, "call_id");
+        let name = responses_nonempty_str(event, "name");
+        self.finish_custom_call(index, full_raw, id, name, false)
+    }
+
+    /// `response.output_item.done` for a `function_call` or
+    /// `custom_tool_call` item.
     fn item_done(&mut self, event: &Value) -> Option<StreamEvent> {
         let item = event.get("item")?;
-        if item.get("type").and_then(Value::as_str) != Some("function_call") {
-            return None;
-        }
+        let item_type = item.get("type").and_then(Value::as_str)?;
         let index = self.index_for(event);
         let id = responses_nonempty_str(item, "call_id").or_else(|| responses_nonempty_str(item, "id"));
         let name = responses_nonempty_str(item, "name");
-        let full_args = item.get("arguments").and_then(Value::as_str).unwrap_or_default().to_owned();
         self.note_item_id(index, item.get("id").and_then(Value::as_str));
+        if item_type == "custom_tool_call" {
+            let full_raw = item.get("input").and_then(Value::as_str).unwrap_or_default().to_owned();
+            return self.finish_custom_call(index, &full_raw, id, name, true);
+        }
+        if item_type != "function_call" {
+            return None;
+        }
+        let full_args = item.get("arguments").and_then(Value::as_str).unwrap_or_default().to_owned();
         self.finish_call(index, &full_args, id, name)
     }
 }
@@ -1866,6 +2219,7 @@ impl ResponsesSseParser {
         };
         if payload == "[DONE]" {
             self.pending_event = None;
+            events.extend(self.calls.close_custom_calls().into_iter().map(Ok));
             events.push(Ok(StreamEvent::Done { finish_reason: None }));
             return events;
         }
@@ -1916,12 +2270,23 @@ impl ResponsesSseParser {
                     events.push(Ok(tool_call));
                 }
             }
+            Some("response.custom_tool_call_input.delta") => {
+                if let Some(tool_call) = self.calls.custom_delta(&event) {
+                    events.push(Ok(tool_call));
+                }
+            }
+            Some("response.custom_tool_call_input.done") => {
+                if let Some(tool_call) = self.calls.custom_args_done(&event) {
+                    events.push(Ok(tool_call));
+                }
+            }
             Some("response.output_item.done") => {
                 if let Some(tool_call) = self.calls.item_done(&event) {
                     events.push(Ok(tool_call));
                 }
             }
             Some("response.completed" | "response.incomplete") => {
+                events.extend(self.calls.close_custom_calls().into_iter().map(Ok));
                 if let Some(usage) = responses_usage(&event) {
                     events.push(Ok(StreamEvent::Usage(usage)));
                 }
@@ -1967,17 +2332,14 @@ pub fn parse_responses_sse(data: &str) -> Vec<anyhow::Result<StreamEvent>> {
 /// fed to one long-lived [`ResponsesSseParser`] (so the preceding `event:`
 /// line and function-call tracking survive chunk boundaries), and any
 /// unterminated tail is flushed at end of stream.
-fn responses_sse_stream<S>(stream: S) -> BoxStream
+fn responses_sse_stream<S>(stream: S, custom_fields: std::collections::HashMap<String, String>) -> BoxStream
 where
     S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
 {
     use futures_util::StreamExt;
-    let init = (
-        stream.boxed(),
-        String::new(),
-        ResponsesSseParser::default(),
-        std::collections::VecDeque::new(),
-    );
+    let mut parser = ResponsesSseParser::default();
+    parser.calls.custom_fields = custom_fields;
+    let init = (stream.boxed(), String::new(), parser, std::collections::VecDeque::new());
     Box::pin(futures_util::stream::unfold(
         init,
         |(mut stream, mut buf, mut parser, mut pending)| async move {
@@ -2000,13 +2362,13 @@ where
                     }
                     Some(Err(e)) => return Some((Err(e.into()), (stream, buf, parser, pending))),
                     None => {
-                        if buf.is_empty() {
-                            return None;
+                        if !buf.is_empty() {
+                            let rest = std::mem::take(&mut buf);
+                            for line in rest.lines() {
+                                pending.extend(parser.push_line(line));
+                            }
                         }
-                        let rest = std::mem::take(&mut buf);
-                        for line in rest.lines() {
-                            pending.extend(parser.push_line(line));
-                        }
+                        pending.extend(parser.calls.close_custom_calls().into_iter().map(Ok));
                         if let Some(ev) = pending.pop_front() {
                             return Some((ev, (stream, buf, parser, pending)));
                         }
@@ -3225,6 +3587,7 @@ mod body_model_tests {
         }
     }
 }
+
 
 /// Read a video API response as JSON, keeping upstream error bodies bounded
 /// so they cannot be reflected into the local API unbounded.

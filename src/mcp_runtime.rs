@@ -33,6 +33,7 @@
 //! `tokio::task::spawn_blocking` (or the async [`call_tool`] wrapper).
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Write as _,
@@ -5211,7 +5212,23 @@ pub fn unsubscribe_resource_blocking(directory: &str, server: &str, uri: &str) -
     resource_subscription_request(directory, server, uri, "resources/unsubscribe")
 }
 
-fn prompt_skill_entry(server: &str, prompt: &Value) -> Option<Value> {
+/// Version digest for an MCP-origin skill. Mirrors upstream
+/// `McpSkillPlugin.parseEntry` (`sha256:` over length-prefixed server,
+/// skill URI and sorted file digests): here the server, prompt URI and
+/// canonical prompt manifest together change the version whenever the
+/// server's prompt listing for the skill changes.
+fn prompt_skill_version(server: &str, path: &str, prompt: &Value) -> String {
+    let manifest = serde_json::to_string(prompt).unwrap_or_default();
+    let parts = [server.to_owned(), path.to_owned(), manifest];
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(format!("{}:", part.len()).as_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+fn prompt_skill_entry(server: &str, prompt: &Value) -> Option<(Value, String)> {
     let name = prompt.get("name").and_then(Value::as_str).filter(|name| !name.is_empty())?;
     let display_name = prompt
         .get("title")
@@ -5219,19 +5236,21 @@ fn prompt_skill_entry(server: &str, prompt: &Value) -> Option<Value> {
         .filter(|title| !title.is_empty())
         .unwrap_or(name);
     let description = prompt.get("description").and_then(Value::as_str).unwrap_or("");
-    Some(json!({
-        "id": format!("mcp:{server}:{name}"),
-        "name": display_name,
-        "description": description,
-        "path": format!("mcp://{server}/prompts/{name}"),
-        "content": "",
-    }))
+    let path = format!("mcp://{server}/prompts/{name}");
+    let version = prompt_skill_version(server, &path, prompt);
+    Some((
+        json!({
+            "id": format!("mcp:{server}:{name}"),
+            "name": display_name,
+            "description": description,
+            "path": path,
+            "content": "",
+        }),
+        version,
+    ))
 }
 
-/// MCP prompt-backed skills for `dir` (gated by the `mcp_skills` flag).
-/// Skills carry empty `content`; their body is fetched on demand from
-/// `prompts/get`.
-pub fn local_mcp_skills(dir: &str) -> Vec<Value> {
+fn local_mcp_skills_with_versions(dir: &str) -> Vec<(Value, String)> {
     if !crate::config::feature_flag_enabled(dir, "mcp_skills") {
         return Vec::new();
     }
@@ -5249,6 +5268,44 @@ pub fn local_mcp_skills(dir: &str) -> Vec<Value> {
         }
     }
     out
+}
+
+/// MCP prompt-backed skills for `dir` (gated by the `mcp_skills` flag).
+/// Skills carry empty `content`; their body is fetched on demand from
+/// `prompts/get`.
+pub fn local_mcp_skills(dir: &str) -> Vec<Value> {
+    local_mcp_skills_with_versions(dir).into_iter().map(|(skill, _)| skill).collect()
+}
+
+/// Version digest of the MCP-origin skill `id` when currently listed for
+/// `dir`; `None` for filesystem skills, unknown ids, or when `mcp_skills`
+/// is disabled.
+pub(crate) fn mcp_skill_version(dir: &str, id: &str) -> Option<String> {
+    local_mcp_skills_with_versions(dir)
+        .into_iter()
+        .find(|(skill, _)| skill.get("id").and_then(Value::as_str) == Some(id))
+        .map(|(_, version)| version)
+}
+
+/// Pure shape of upstream `Skill.approval`: filesystem skills assert and
+/// save their plain id; MCP-origin skills assert `[id, id@version]` and
+/// save only the exact `id@version` so a changed skill asks again.
+pub(crate) fn skill_permission_approval_with_version(id: &str, version: Option<&str>) -> (Vec<String>, Vec<String>) {
+    match version {
+        Some(version) => {
+            let versioned = format!("{id}@{version}");
+            (vec![id.to_string(), versioned.clone()], vec![versioned])
+        }
+        None => (vec![id.to_string()], vec![id.to_string()]),
+    }
+}
+
+/// Upstream `Skill.approval(skill.id)` for the skill tool's permission
+/// assertion. The directory is the server/session project directory that
+/// owns the configured MCP prompt catalog.
+pub(crate) fn skill_permission_approval(dir: &str, id: &str) -> (Vec<String>, Vec<String>) {
+    let version = mcp_skill_version(dir, id);
+    skill_permission_approval_with_version(id, version.as_deref())
 }
 
 /// Filesystem skills plus MCP prompt-backed skills (deduped by id).
@@ -5829,6 +5886,38 @@ fn child_pid_and_kill(dir: &str, name: &str) {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn mcp_skill_versions_and_permission_approval_resource_save() {
+        let prompt = json!({"name": "greet", "description": "Greeting", "arguments": [{"name": "who"}]});
+        let path = "mcp://devserver/prompts/greet";
+        let version = prompt_skill_version("devserver", path, &prompt);
+        assert_eq!(version.len(), "sha256:".len() + 64);
+        assert!(version.starts_with("sha256:"));
+        assert!(
+            version["sha256:".len()..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_eq!(version, prompt_skill_version("devserver", path, &prompt));
+        assert_ne!(
+            version,
+            prompt_skill_version("devserver", path, &json!({"name": "greet", "description": "Changed"}))
+        );
+        assert_ne!(version, prompt_skill_version("other", path, &prompt));
+
+        assert_eq!(
+            skill_permission_approval_with_version("mcp:devserver:greet", Some("sha256:abc")),
+            (
+                vec!["mcp:devserver:greet".to_string(), "mcp:devserver:greet@sha256:abc".to_string()],
+                vec!["mcp:devserver:greet@sha256:abc".to_string()]
+            )
+        );
+        assert_eq!(
+            skill_permission_approval_with_version("local-skill", None),
+            (vec!["local-skill".to_string()], vec!["local-skill".to_string()])
+        );
+    }
 
     #[test]
     fn parses_servers_map_local_only() {

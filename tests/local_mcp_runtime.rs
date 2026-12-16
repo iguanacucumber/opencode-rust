@@ -1399,3 +1399,97 @@ fn local_mcp_content_truncated_capabilities_gate_tools_only_server() {
     assert_eq!(status, 200, "resource catalog: {body}");
     assert!(body.contains("ui://app/view.html"), "body={body}");
 }
+
+#[test]
+fn local_mcp_skill_permission_approval_uses_versioned_resource_and_save() {
+    let suffix = unique_suffix();
+    let script_name = format!("content-mcp-{suffix}.py");
+    let events_name = format!("content-events-{suffix}.jsonl");
+    let responses = vec![
+        pm_tool_call_chunks(&[("call_skill", "skill", r#"{"id":"mcp:devserver:greet"}"#)]),
+        pm_stop_chunks("Done skill"),
+    ];
+    let mock = start_mock_provider(responses);
+    let mut config = provider_config(&mock.base_url);
+    config["experimental"] = json!({"mcp_apps": false, "mcp_skills": true});
+    config["policies"] = json!([
+        {"action": "experimental.tool.auto", "resource": "skill:*@sha256:*", "effect": "deny"}
+    ]);
+    config["mcp"] = json!({
+        "servers": {
+            "devserver": {
+                "type": "local",
+                "command": ["python3", script_name, events_name],
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 5000}
+            }
+        }
+    });
+    let server = spawn_server(&config.to_string(), &[(&script_name, FAKE_MCP_CONTENT_PY)]);
+    let session_id = create_session(server.port);
+    post_prompt(server.port, &session_id, "load mcp skill");
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let request = loop {
+        let (status, body) = http_get(server.port, &format!("/api/session/{session_id}/permission"));
+        assert_eq!(status, 200, "GET permission body: {body}");
+        let value: Value = serde_json::from_str(&body).expect("permission list JSON");
+        if let Some(request) = value["data"].as_array().and_then(|items| items.first()).cloned() {
+            break request;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for skill permission ask");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(request["action"], json!("skill"));
+    let resources = request["resources"].as_array().expect("resources array");
+    assert_eq!(resources.len(), 2, "plain and versioned resources: {resources:?}");
+    assert_eq!(resources[0], json!("mcp:devserver:greet"));
+    let versioned = resources[1].as_str().expect("versioned resource");
+    let version = versioned
+        .strip_prefix("mcp:devserver:greet@sha256:")
+        .expect("id@sha256:digest resource");
+    assert_eq!(version.len(), 64, "sha256 hex digest: {version}");
+    assert!(version.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert_eq!(request["save"], json!([versioned]), "save exact version only");
+
+    let request_id = request["id"].as_str().expect("request id");
+    let reply = json!({"decision": "always"}).to_string();
+    let (status, body) = http_post(
+        server.port,
+        &format!("/api/session/{session_id}/permission/{request_id}/reply"),
+        &reply,
+    );
+    assert_eq!(status, 204, "permission reply body: {body}");
+
+    wait_until(
+        || {
+            let history = messages(server.port, &session_id);
+            let parts = tool_parts(&history);
+            parts.iter().any(|part| {
+                part["name"] == "skill"
+                    && part["state"]["status"] == "completed"
+                    && part["state"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("<skill_content name=\"greet\">")
+            }) && has_stop_assistant(&history)
+        },
+        "approved MCP skill executed",
+    );
+    let history = messages(server.port, &session_id);
+    let skill_part = tool_parts(&history)
+        .into_iter()
+        .find(|part| part["name"] == "skill")
+        .expect("skill tool part");
+    assert_eq!(skill_part["state"]["metadata"]["directory"], json!("skill://mcp:devserver:greet"));
+    assert_eq!(skill_part["state"]["metadata"]["name"], json!("greet"));
+
+    let (status, body) = http_get(server.port, "/api/permission/saved");
+    assert_eq!(status, 200, "saved permissions body: {body}");
+    let saved: Value = serde_json::from_str(&body).expect("saved permissions JSON");
+    assert!(
+        saved["data"].as_array().is_some_and(|items| items.iter().any(|item| {
+            item["action"] == "skill" && item["resource"] == versioned
+        })),
+        "always approval saved exact versioned resource: {saved}"
+    );
+}

@@ -296,6 +296,9 @@ fn capabilities_for(raw: &impl RawFields) -> Value {
     insert_bool("temperature", "temperature");
     insert_bool("reasoning", "reasoning");
     insert_bool("attachment", "attachment");
+    if let Some(freeform) = raw.field("freeform").filter(|value| value.is_array()) {
+        capabilities.insert("freeform".to_owned(), freeform.clone());
+    }
     if let Some(modalities) = raw.field("modalities") {
         for side in ["input", "output"] {
             if let Some(value) = modalities.get(side).filter(|v| !v.is_null()) {

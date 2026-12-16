@@ -32,46 +32,55 @@ pub fn tool_defs() -> Vec<ToolDef> {
             name: "read".into(),
             description: "Read the contents of a file or directory. Supports text files, images, and PDFs. Each text line is prefixed by its 1-based line number as `<line>: <content>`. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"filePath":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["filePath"]}),
+            freeform: None,
         },
         ToolDef {
             name: "write".into(),
             description: "Write a file (create/overwrite)".into(),
             parameters: serde_json::json!({"type":"object","properties":{"filePath":{"type":"string"},"content":{"type":"string"}},"required":["filePath","content"]}),
+            freeform: None,
         },
         ToolDef {
             name: "edit".into(),
             description: "Replace exact text in a file. oldString must match exactly once unless replaceAll is true; if there is no exact match, the edit retries ignoring typographic quote/dash/space variants, then trailing whitespace on each line. Existing CRLF or LF line endings are preserved.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"filePath":{"type":"string"},"oldString":{"type":"string"},"newString":{"type":"string"},"replaceAll":{"type":"boolean"}},"required":["filePath","oldString","newString"]}),
+            freeform: None,
         },
         ToolDef {
             name: "bash".into(),
             description: "Run a shell command".into(),
             parameters: serde_json::json!({"type":"object","properties":{"command":{"type":"string"},"workdir":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}),
+            freeform: None,
         },
         ToolDef {
             name: "grep".into(),
             description: "Search file contents using ripgrep's regular expression syntax or literal text matching. Narrow searches with `path` or `include`. Returns matching file paths, line numbers, and line previews.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"},"literal":{"type":"boolean"},"caseSensitive":{"type":"boolean"},"limit":{"type":"integer"}},"required":["pattern"]}),
+            freeform: None,
         },
         ToolDef {
             name: "glob".into(),
             description: "Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\").".into(),
             parameters: serde_json::json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"hidden":{"type":"boolean"},"limit":{"type":"integer"}},"required":["pattern"]}),
+            freeform: None,
         },
         ToolDef {
             name: "list".into(),
             description: "List directory contents".into(),
             parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
+            freeform: None,
         },
         ToolDef {
             name: "webfetch".into(),
             description: "Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default. Use a more targeted tool when one is available. This tool is read-only.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"url":{"type":"string"},"format":{"type":"string","enum":["markdown","text","html"],"default":"markdown"},"timeout":{"type":"integer","description":"Optional timeout in seconds (default 30, maximum 120)","minimum":1,"maximum":120}},"required":["url"]}),
+            freeform: None,
         },
         ToolDef {
             name: "websearch".into(),
             description: "Search the web for a query and return matching titles, URLs, and snippets.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"count":{"type":"integer","default":5}},"required":["query"]}),
+            freeform: None,
         },
         // Native plugin tools (upstream `tool/plugin/{question,skill,todo}.ts`).
         ToolDef {
@@ -109,6 +118,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 },
                 "required": ["questions"]
             }),
+            freeform: None,
         },
         ToolDef {
             name: "skill".into(),
@@ -120,6 +130,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 },
                 "required": ["id"]
             }),
+            freeform: None,
         },
         ToolDef {
             name: "patch".into(),
@@ -163,6 +174,10 @@ It is important to remember:
                 },
                 "required": ["patchText"]
             }),
+            freeform: Some(serde_json::json!({
+                "type": "lark",
+                "grammar": crate::patch_tool::PATCH_GRAMMAR,
+            })),
         },
         ToolDef {
             name: "subagent".into(),
@@ -178,6 +193,7 @@ It is important to remember:
                 },
                 "required": ["agent", "description", "prompt"]
             }),
+            freeform: None,
         },
         ToolDef {
             name: "todowrite".into(),
@@ -204,6 +220,7 @@ It is important to remember:
                 },
                 "required": ["todos"]
             }),
+            freeform: None,
         },
         // Machine tools (round46 P3, upstream `tool/plugin/machine.ts`):
         // registered under the `machine` editor namespace upstream; the
@@ -218,26 +235,31 @@ It is important to remember:
             name: "machine_list".into(),
             description: "List the machines: each one's name (`id`) and `status`: `online` with its system, chip and worker version (`os`, `arch`, `version`), `offline`, `unpaired` while it is still waiting to join, or `incompatible` with the `reason` its worker was refused.".into(),
             parameters: serde_json::json!({"type":"object","properties":{}}),
+            freeform: None,
         },
         ToolDef {
             name: "machine_copy".into(),
             description: "Copy one file between two machines, or between a machine and this server. A path names a machine (`gpu:~/data.bin`) or this server (`/tmp/data.bin`, `local:~/data.bin`); two machines transfer directly, while a transfer with this server streams through the server. Only single files, not directories.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"from":{"type":"string","description":"The file to read: a machine path such as `gpu:~/data.bin`, or on this server such as `/tmp/data.bin`."},"to":{"type":"string","description":"Where it goes: on a machine such as `pro:/srv/data.bin`, or on this server such as `/tmp/data.bin` (or `local:~/data.bin`). Its directory must exist; a file there is replaced."}},"required":["from","to"]}),
+            freeform: None,
         },
         ToolDef {
             name: "machine_move".into(),
             description: "Move one file between two machines, or between a machine and this server. A path names a machine (`gpu:~/data.bin`) or this server (`/tmp/data.bin`, `local:~/data.bin`); two machines transfer directly, while a transfer with this server streams through the server. The source is removed once the copy is written. Only single files, not directories.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"from":{"type":"string","description":"The file to read: a machine path such as `gpu:~/data.bin`, or on this server such as `/tmp/data.bin`."},"to":{"type":"string","description":"Where it goes: on a machine such as `pro:/srv/data.bin`, or on this server such as `/tmp/data.bin` (or `local:~/data.bin`). Its directory must exist; a file there is replaced."}},"required":["from","to"]}),
+            freeform: None,
         },
         ToolDef {
             name: "machine_forward".into(),
             description: "Map a loopback port on one machine to a loopback port on another: each connection to `from` reaches `to`, directly between the two machines, until `machine_unforward` or either machine disconnects. Returns the forward's id.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"from":{"type":"object","description":"The machine and loopback port to listen on","properties":{"machine":{"type":"string"},"port":{"type":"integer","minimum":1,"maximum":65535}},"required":["machine","port"]},"to":{"type":"object","description":"The machine and loopback port each connection reaches","properties":{"machine":{"type":"string"},"port":{"type":"integer","minimum":1,"maximum":65535}},"required":["machine","port"]}},"required":["from","to"]}),
+            freeform: None,
         },
         ToolDef {
             name: "machine_unforward".into(),
             description: "End a forward `machine_forward` started.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"id":{"type":"string","description":"The id `machine.forward` returned"}},"required":["id"]}),
+            freeform: None,
         },
         // Automation tools (upstream `tool/plugin/automation.ts` namespace
         // `automation`; effective names flattened with `_`). Event-trigger
@@ -255,26 +277,31 @@ It is important to remember:
                 },
                 "required": ["name", "trigger", "action"]
             }),
+            freeform: None,
         },
         ToolDef {
             name: "automation_list".into(),
             description: "List this project's automations with their status and next run, and the current time.".into(),
             parameters: serde_json::json!({"type":"object","properties":{}}),
+            freeform: None,
         },
         ToolDef {
             name: "automation_pause".into(),
             description: "Pause an automation. It keeps its settings and does not run until resumed.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+            freeform: None,
         },
         ToolDef {
             name: "automation_resume".into(),
             description: "Resume a paused automation. A missed `at` runs once; repeating timers resume at their next slot. Event watches request replay from their saved cursor.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+            freeform: None,
         },
         ToolDef {
             name: "automation_delete".into(),
             description: "Delete an automation for good.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+            freeform: None,
         },
         ToolDef {
             name: "opencode_list_mcp_events".into(),
@@ -284,6 +311,7 @@ It is important to remember:
                 "properties": {"server": {"type": "string", "description": "MCP server name as configured"}},
                 "required": ["server"]
             }),
+            freeform: None,
         },
     ]
 }
@@ -2076,7 +2104,7 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
             (vec!["*".to_string()], save)
         }
         "skill" => match non_empty_str_arg(args, "id") {
-            Some(id) => (vec![id.to_string()], vec![id.to_string()]),
+            Some(id) => crate::mcp_runtime::skill_permission_approval(&cwd.to_string_lossy(), id),
             None => (Vec::new(), Vec::new()),
         },
         "subagent" => match non_empty_str_arg(args, "agent") {
@@ -4080,6 +4108,15 @@ mod tests {
             }
         );
         assert_eq!(req("glob", json!({"pattern": "**/*.rs"})).resources, vec!["**/*.rs".to_string()]);
+        assert_eq!(
+            req("skill", json!({"id": "local-skill"})),
+            ToolPermissionRequest {
+                action: "skill".into(),
+                resources: vec!["local-skill".into()],
+                save: vec!["local-skill".into()]
+            }
+        );
+        assert!(req("skill", json!({})).resources.is_empty());
         assert_eq!(req("websearch", json!({"query": "rust fs"})).resources, vec!["rust fs".to_string()]);
         assert!(req("read", json!({})).resources.is_empty());
         assert!(req("bash", json!({})).resources.is_empty());

@@ -48,7 +48,6 @@ Date: 2026-12-16. Base commit `cc1d800`.
 
 ## Remaining
 
-- MCP-origin skill permission versioning (`id@version` resources/save)
-  still uses plain `[id]`.
-- Patch tool has no provider `freeform` lark metadata on the wire
-  (`ToolDef` carries object schema only); JSON `patchText` calls work.
+- MCP-origin skill permission versioning (`id@version` resources/save) and
+  patch provider `freeform` lark metadata landed in
+  `docs/r96-freeform-skill-versions.md`.
