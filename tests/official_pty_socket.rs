@@ -2157,3 +2157,58 @@ fn daemon_subscribe_bridge_frame_shapes_and_framed_io() {
     wait_pid_dead(daemon_pid, "daemon after guard shutdown");
     let _ = std::fs::remove_dir_all(&pty_root);
 }
+
+/// R59 blocked-drain leg over the daemon bridge
+/// (pty-socket.test.ts:70): while the bridge output drain is
+/// blocked on an unread `yes` flood, a client Close still detaches
+/// daemon-side promptly (upstream `raceFirst` interrupts the
+/// drain) — proven by a fresh controller attach succeeding while
+/// the flooder socket stays unread (the `attach` helper polls
+/// through refusals). Under the former single-task loop the Close
+/// was never read while the send blocked.
+#[test]
+fn daemon_blocked_drain_controller_close_detaches_despite_unread_flood() {
+    let suffix = unique_suffix();
+    let pty_root = std::env::temp_dir().join(format!("opencode-rust-pty-socket-root-{suffix}"));
+    let _ = std::fs::remove_dir_all(&pty_root);
+    let server = spawn_server(Some(&pty_root));
+    let dir = server.directory.display().to_string();
+
+    let id = create_terminal(server.port, &dir, "exec yes r59-flood-marker", "daemon-flood");
+
+    // Resolve the detached daemon for cleanup (mirrors the bridge
+    // frame-shapes test): exactly one service.json under the root.
+    let entries: Vec<PathBuf> = std::fs::read_dir(&pty_root)
+        .expect("pty root exists after create")
+        .map(|e| e.expect("root entry").path())
+        .collect();
+    assert_eq!(entries.len(), 1, "exactly one daemon directory: {entries:?}");
+    let service = std::fs::read_to_string(entries[0].join("service.json")).expect("service.json");
+    let daemon_pid = field_u64(&service, "pid") as u32;
+    assert!(daemon_pid > 0 && pid_alive(daemon_pid), "daemon pid alive: {daemon_pid}");
+    let guard = DaemonGuard {
+        socket_path: PathBuf::from(field_str(&service, "socket")),
+        token: field_str(&service, "token"),
+    };
+
+    let (mut a, hs_a) = attach(server.port, &id, "cursor=0&attachment_id=daemon-flood-a&input_protocol=1");
+    assert_eq!(hs_a.role, "controller");
+
+    // Let the flood fill every buffer; do not read `a` again.
+    std::thread::sleep(Duration::from_secs(3));
+    a.send_close(1000);
+
+    // Fresh controller attach polls until the flooder's daemon-side
+    // subscriber is gone; success proves the server noticed the
+    // Close while its bridge drain was blocked.
+    let (mut c, hs_c) = attach(server.port, &id, "cursor=0&attachment_id=daemon-flood-c&input_protocol=1");
+    assert_eq!(hs_c.role, "controller", "fresh bridge attach granted controller after blocked-drain detach");
+
+    c.close_clean();
+    drop(c);
+    drop(a);
+    delete_terminal(server.port, &id);
+    drop(guard);
+    wait_pid_dead(daemon_pid, "daemon after guard shutdown");
+    let _ = std::fs::remove_dir_all(&pty_root);
+}
