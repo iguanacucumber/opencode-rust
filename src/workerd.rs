@@ -1095,6 +1095,10 @@ struct EndpointState {
     binary_type: String,
     accepted: bool,
     attachment: Option<Value>,
+    /// Test-only record of attachment writes (true = serialize,
+    /// false = clear), for the ML17 dedup mirror leg.
+    #[cfg(test)]
+    attachment_writes: Vec<bool>,
     queued_bytes: usize,
     ended: bool,
 }
@@ -1151,6 +1155,8 @@ impl WebSocketPair {
             binary_type: "blob".to_owned(),
             accepted: false,
             attachment: None,
+            #[cfg(test)]
+            attachment_writes: Vec::new(),
             queued_bytes: 0,
             ended: false,
         };
@@ -1452,6 +1458,8 @@ impl WebSocketEndpoint {
     }
 
     pub fn serialize_attachment(&self, value: Value) -> Result<(), WebSocketError> {
+        #[cfg(test)]
+        lock(&self.me.state).attachment_writes.push(true);
         let encoded = serde_json::to_string(&value).map_err(|err| WebSocketError::SerializeAttachment(err.to_string()))?;
         if encoded.len() > MAX_ATTACHMENT_BYTES {
             return Err(WebSocketError::AttachmentTooLarge {
@@ -1469,7 +1477,10 @@ impl WebSocketEndpoint {
     }
 
     pub fn clear_attachment(&self) {
-        lock(&self.me.state).attachment = None;
+        let mut state = lock(&self.me.state);
+        state.attachment = None;
+        #[cfg(test)]
+        state.attachment_writes.push(false);
     }
 }
 
@@ -1905,6 +1916,7 @@ async fn run_pair_link_loop(
     };
     let mut keepalive: Option<LinkKeepalive> = None;
     let mut next_ping_at: Option<Instant> = None;
+    let mut attachment_keeper = AttachmentKeeper::new();
     if responder.is_open() && start_pair_keepalive(&endpoint, keepalive_interval, &mut keepalive, &mut next_ping_at).is_err() {
         endpoint.clear_attachment();
         endpoint.close(LINK_CLOSE_CODE);
@@ -1938,7 +1950,7 @@ async fn run_pair_link_loop(
         match wait {
             PairWait::Suspend => {
                 if responder.is_open() {
-                    update_link_attachment(&endpoint, &responder);
+                    attachment_keeper.persist(&endpoint, &responder);
                     let Some(binding) = store.take() else {
                         endpoint.close(LINK_CLOSE_CODE);
                         outcome.close_code = Some(LINK_CLOSE_CODE);
@@ -2066,7 +2078,7 @@ async fn run_pair_link_loop(
                                         return PairRunEnd::Finished(outcome);
                                     }
                                 }
-                                update_link_attachment(&endpoint, &responder);
+                                attachment_keeper.persist(&endpoint, &responder);
                             }
                         }
                         Err(_) => {
@@ -2122,45 +2134,74 @@ pub async fn serve_machine_link_pair(config: MachineLinkConfig, server: WebSocke
     }
 }
 
-/// Build the bounded resumable attachment for `Link.Resumable`: machine,
-/// hello without processes/links, and transport counters (snow live keys are
-/// not exportable; the live transport stays in-process for resume).
-fn update_link_attachment(endpoint: &WebSocketEndpoint, responder: &MachineLinkResponder) {
-    let Some(snapshot) = responder.resume_snapshot() else {
+/// Attachment keeper mirroring upstream `keeper`
+/// (`workerd-machine-link.ts:298-322`): the resumable state is
+/// serialized on every cipher-state change while idle, and the
+/// attachment is cleared at most once per busy stretch — a
+/// `cleared` flag dedups clears so mid-message snapshots (None)
+/// never produce consecutive null writes (ML17). A failed
+/// serialize (oversized) clears and latches `cleared`, like
+/// upstream `attach` returning false.
+struct AttachmentKeeper {
+    cleared: bool,
+}
+
+impl AttachmentKeeper {
+    fn new() -> Self {
+        Self { cleared: false }
+    }
+
+    fn clear(&mut self, endpoint: &WebSocketEndpoint) {
+        if self.cleared {
+            return;
+        }
+        self.cleared = true;
         endpoint.clear_attachment();
-        return;
-    };
-    let hello = &snapshot.hello;
-    let mut hello_json = json!({
-        "type": "hello",
-        "protocol": hello.protocol,
-        "os": hello.os,
-        "arch": hello.arch,
-        "home": hello.home,
-        "instance": hello.instance,
-        "processes": [],
-    });
-    if let Some(shell) = &hello.shell {
-        hello_json["shell"] = json!(shell);
     }
-    if let Some(version) = &hello.version {
-        hello_json["version"] = json!(version);
-    }
-    let mut attachment = json!({
-        "v": 1,
-        "machine": snapshot.machine,
-        "hello": hello_json,
-        "send_nonce": snapshot.send_nonce,
-        "receive_nonce": snapshot.receive_nonce,
-        "sent_messages": snapshot.sent_messages,
-        "received_messages": snapshot.received_messages,
-        "rekey_interval": snapshot.rekey_interval,
-    });
-    if let Some(key) = snapshot.worker_key {
-        attachment["worker_key"] = json!(crate::machine_noise::base64url_encode(&key));
-    }
-    if endpoint.serialize_attachment(attachment).is_err() {
-        endpoint.clear_attachment();
+
+    /// Build the bounded resumable attachment for `Link.Resumable`:
+    /// machine, hello without processes/links, and transport
+    /// counters (snow live keys are not exportable; the live
+    /// transport stays in-process for resume).
+    fn persist(&mut self, endpoint: &WebSocketEndpoint, responder: &MachineLinkResponder) {
+        let Some(snapshot) = responder.resume_snapshot() else {
+            self.clear(endpoint);
+            return;
+        };
+        let hello = &snapshot.hello;
+        let mut hello_json = json!({
+            "type": "hello",
+            "protocol": hello.protocol,
+            "os": hello.os,
+            "arch": hello.arch,
+            "home": hello.home,
+            "instance": hello.instance,
+            "processes": [],
+        });
+        if let Some(shell) = &hello.shell {
+            hello_json["shell"] = json!(shell);
+        }
+        if let Some(version) = &hello.version {
+            hello_json["version"] = json!(version);
+        }
+        let mut attachment = json!({
+            "v": 1,
+            "machine": snapshot.machine,
+            "hello": hello_json,
+            "send_nonce": snapshot.send_nonce,
+            "receive_nonce": snapshot.receive_nonce,
+            "sent_messages": snapshot.sent_messages,
+            "received_messages": snapshot.received_messages,
+            "rekey_interval": snapshot.rekey_interval,
+        });
+        if let Some(key) = snapshot.worker_key {
+            attachment["worker_key"] = json!(crate::machine_noise::base64url_encode(&key));
+        }
+        if endpoint.serialize_attachment(attachment).is_ok() {
+            self.cleared = false;
+        } else {
+            self.clear(endpoint);
+        }
     }
 }
 
@@ -2919,6 +2960,58 @@ mod tests {
             .expect("server task timed out")
             .unwrap();
         assert_eq!(outcome.close_code, Some(LINK_CLOSE_CODE));
+    }
+
+    /// R67 mirror (workerd-machine-link.test.ts:790, ML17): across
+    /// a multi-piece transfer, attachment clears dedup — never two
+    /// null writes in a row, at most a handful total — and the
+    /// final attachment still describes the live link. Mid-message
+    /// continuation pieces have no resumable snapshot, so every
+    /// piece used to clear unconditionally.
+    #[tokio::test]
+    async fn serve_machine_link_pair_attachment_clears_dedup_across_pieces() {
+        let config = link_test_config();
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair(config.clone(), pair.server.clone()).unwrap();
+        let task = tokio::spawn(server.run());
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+        let ping = encrypt_frame(&mut transport, br#"{"type":"ping"}"#);
+        pair.client.send_bytes(&ping).unwrap();
+        let _ = recv_bytes(&pair.client).await;
+
+        let baseline = lock(&pair.server.me.state).attachment_writes.len();
+
+        // One message across continuation pieces + final: the
+        // snapshot is None for every continuation piece.
+        let payload = format!(r#"{{"type":"ping","pad":"{}"}}"#, "x".repeat(200_000));
+        let chunks: Vec<&[u8]> = payload.as_bytes().chunks(crate::machine_carrier::MAX_FRAMES_PIECE_LEN).collect();
+        let last = chunks.len() - 1;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut piece = vec![u8::from(i != last)];
+            piece.extend_from_slice(chunk);
+            let sealed = transport.encrypt(&piece).expect("encrypt piece");
+            pair.client.send_bytes(&sealed).unwrap();
+        }
+        for _ in 0..chunks.len() {
+            let _ = recv_bytes(&pair.client).await;
+        }
+
+        let writes: Vec<bool> = lock(&pair.server.me.state).attachment_writes[baseline..].to_vec();
+        let nulls = writes.iter().filter(|present| !**present).count();
+        assert!(nulls <= 4, "null clears deduped across the transfer, writes: {writes:?}");
+        for window in writes.windows(2) {
+            assert!(window[0] || window[1], "no consecutive null attachment writes: {writes:?}");
+        }
+        let attachment = pair.server.deserialize_attachment();
+        assert_eq!(attachment["v"], 1, "final attachment version: {attachment}");
+        assert_eq!(
+            attachment["machine"], "gpu",
+            "final attachment describes the live link: {attachment}"
+        );
+
+        pair.client.hang_up();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 
     #[tokio::test]
