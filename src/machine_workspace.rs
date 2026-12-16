@@ -308,6 +308,14 @@ impl WorkspaceRegistry {
 
     /// Registered root for `name`, if any.
     #[must_use]
+    /// Whether `dir` is exactly a registered workspace root
+    /// (W8 attached-workspace routing under the workerd profile).
+    #[must_use]
+    pub fn is_registered_root(&self, dir: &str) -> bool {
+        let target = normalize_lexically(Path::new(dir));
+        lock(&self.workspaces).values().any(|root| normalize_lexically(root) == target)
+    }
+
     pub fn root(&self, name: &str) -> Option<PathBuf> {
         lock(&self.workspaces).get(name).cloned()
     }

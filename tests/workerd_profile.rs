@@ -342,6 +342,57 @@ fn workerd_profile_vcs_and_worktree_degrade_shapes() {
     drop(server);
 }
 
+/// R72 (workerd.test.ts:201 W8 attached-workspace FS, BB-PROF
+/// labelled): under the workerd profile, FS routes at an
+/// attached workspace root (registered via the machine workspace
+/// route) route through to the disk driver — write/read/list/
+/// find all succeed — while bare locations keep the typed 503.
+/// Upstream drives a memory driver; Rust's registry provider is
+/// disk, so the routing is mirrored, the driver is not.
+#[test]
+fn workerd_profile_attached_workspace_fs_routes_through() {
+    let server = start_server(true, Some("secret"), Some("workerd-test"), false);
+    let auth = Some(AUTH);
+    let root = std::env::temp_dir().join(format!("opencode-rust-w8-ws-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let root_str = root.display().to_string();
+
+    let body = format!("{{\"directory\":\"{root_str}\"}}");
+    let (status, resp) = request("POST", "/api/experimental/machine/workspace", Some(&body), auth);
+    assert_eq!(status, 200, "workspace create body: {resp}");
+    assert!(resp.contains("wrk_"), "workspace id minted: {resp}");
+
+    let write_path = format!("/api/experimental/fs/write?location[directory]={root_str}&path=app.ts");
+    let (status, resp) = try_request(
+        "POST",
+        &write_path,
+        Some("export const ok = true"),
+        auth,
+        Some("application/octet-stream"),
+    )
+    .expect("attached fs write request");
+    assert_eq!(status, 200, "attached fs write body: {resp}");
+
+    let (status, resp) = request("GET", &format!("/api/fs/read/app.ts?location[directory]={root_str}"), None, auth);
+    assert_eq!(status, 200, "attached fs read body: {resp}");
+    assert_eq!(resp, "export const ok = true");
+
+    let (status, resp) = request("GET", &format!("/api/fs/list?location[directory]={root_str}&path=."), None, auth);
+    assert_eq!(status, 200, "attached fs list body: {resp}");
+    assert!(resp.contains("app.ts"), "attached list shows app.ts: {resp}");
+
+    let (status, resp) = request("GET", &format!("/api/fs/find?location[directory]={root_str}&query=app"), None, auth);
+    assert_eq!(status, 200, "attached fs find body: {resp}");
+    assert!(resp.contains("app.ts"), "attached find shows app.ts: {resp}");
+
+    let (status, resp) = request("GET", "/api/fs/read/app.ts?location[directory]=/", None, auth);
+    assert_eq!(status, 503, "bare fs read still 503: {resp}");
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn workerd_profile_bare_location_fs_and_pty_unavailable() {
     let server = start_server(true, Some("secret"), Some("workerd-test"), false);

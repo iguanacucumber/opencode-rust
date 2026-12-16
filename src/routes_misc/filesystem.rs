@@ -210,10 +210,10 @@ pub(crate) async fn fs_list(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable(&s, "filesystem") {
+    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
+    if let Some(resp) = crate::profile_fs_unavailable(&s, &root_dir) {
         return resp;
     }
-    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let mut rel = q.get("path").cloned();
     if rel.is_none() && !body.is_empty() {
         let parsed = body_json(&body);
@@ -448,10 +448,10 @@ pub(crate) async fn fs_read(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     Path(path): Path<String>,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable(&s, "filesystem") {
+    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
+    if let Some(resp) = crate::profile_fs_unavailable(&s, &root_dir) {
         return resp;
     }
-    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     // Upstream (handlers/fs.ts): missing/escape/symlink/dir all map to 404 FileNotFoundError.
     let target = match confine(&root_dir, &path) {
         Ok(p) => p,
@@ -639,10 +639,10 @@ pub(crate) async fn fs_find(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable(&s, "filesystem") {
+    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
+    if let Some(resp) = crate::profile_fs_unavailable(&s, &root_dir) {
         return resp;
     }
-    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let pattern = q
         .get("pattern")
         .or_else(|| q.get("query"))
@@ -711,14 +711,14 @@ pub(crate) async fn fs_write(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> impl IntoResponse {
-    if let Some(resp) = crate::profile_service_unavailable(&s, "filesystem") {
+    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
+    if let Some(resp) = crate::profile_fs_unavailable(&s, &root_dir) {
         return resp;
     }
     let limit = crate::upload::DEFAULT_BODY_LIMIT_BYTES;
     if crate::upload::content_length_exceeds(&headers, limit) {
         return crate::upload::payload_too_large_response(limit);
     }
-    let root_dir = crate::request_dir(&s, &crate::parse_raw_query(raw.as_deref().unwrap_or("")), &headers);
     let mut raw_path = q.get("path").cloned();
     let query_has_path = raw_path.as_deref().is_some_and(|path| !path.is_empty());
     // If ?path= is known, stream directly to a temp file in the target's

@@ -47,7 +47,10 @@ W9 degrade shapes aligned under the profile —
 `docs/r68-workerd-degrade.md`. r69 update: ML10 busy keeper
 done — `docs/r69-workerd-busy.md`. r70 update: ML11 claims/routing
 done — `docs/r70-workerd-claims.md`. r71 update: ML1 pair file-plane
-dispatch done — `docs/r71-workerd-fileplane.md`.)
+dispatch done — `docs/r71-workerd-fileplane.md`. r72 update:
+W8 attached-workspace FS routing done —
+`docs/r72-workerd-attached-fs.md`. All r66-deferred mirrors
+are now closed.)
 
 Ledger rows in `scripts/official-full.sh` updated from "no
 substrate" to the substrate-exists/unwired reason. Official attrs
