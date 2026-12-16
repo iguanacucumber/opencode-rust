@@ -51,4 +51,6 @@ as before.
 - Targeted: `voice_` tests in `official_events` **9 passed / 1 ignored**
   at 8 jobs (first run caught a test-helper segment bug — sorted keys
   put `available` before `model` — fixed and green).
-- Full suite + upstream runners: pending at draft time.
+- Full suite (R91 run, `/tmp/opencode/test-parallel.9zSFDQ`): 1872 passed /
+  0 failed / 5 ignored; `official_events` 70 passed / 2 ignored. Upstream
+  runner fixtures were wiped from `/tmp` by the host restart; not re-run.

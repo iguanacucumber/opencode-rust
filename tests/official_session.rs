@@ -632,3 +632,99 @@ fn delete_parent_deletes_children() {
     let ids = listed_ids(port, &format!("parentID={parent_id}"));
     assert!(!ids.contains(&child_id), "children of deleted parent must be gone: {ids:?}");
 }
+
+// ---- revert routes (upstream core `session-revert`, no upstream server file) ----
+
+#[test]
+fn revert_stage_clear_commit_http_semantics() {
+    let server = start_server();
+    let port = server.port;
+    let (id, _) = create_session(port, "{\"title\":\"Revert\"}");
+
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{id}/synthetic"),
+        "{\"text\":\"keep me\",\"resume\":false}",
+    );
+    assert_eq!(status, 200, "seed one body: {body}");
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{id}/synthetic"),
+        "{\"text\":\"drop me\",\"resume\":false}",
+    );
+    assert_eq!(status, 200, "seed two body: {body}");
+    let (status, messages) = http_get(port, &format!("/api/session/{id}/message"));
+    assert_eq!(status, 200, "seeded messages: {messages}");
+    let id_for_text = |text: &str| -> String {
+        let pos = messages.find(text).unwrap_or_else(|| panic!("message {text} in {messages}"));
+        let before = &messages[..pos];
+        let key = before.rfind("\"id\":\"").expect("message id before text") + 6;
+        let end = before[key..].find('"').expect("closing id quote");
+        before[key..key + end].to_string()
+    };
+    let msg_keep = id_for_text("keep me");
+    let msg_drop = id_for_text("drop me");
+    assert_ne!(msg_keep, msg_drop, "distinct seeded message ids");
+
+    // Nothing staged: clear/commit are both idempotent 204 no-ops.
+    let (status, body) = http_request("DELETE", port, &format!("/api/session/{id}/revert"), None);
+    assert_eq!(status, 204, "clear with nothing staged: {body}");
+    let (status, body) = http_request("POST", port, &format!("/api/session/{id}/revert/commit"), None);
+    assert_eq!(status, 204, "commit with nothing staged: {body}");
+
+    // Stage returns canonical `{messageID, files: []}` and persists on info.
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{id}/revert/stage"),
+        &format!("{{\"messageID\":\"{msg_drop}\"}}"),
+    );
+    assert_eq!(status, 200, "stage body: {body}");
+    assert_contains(&body, "\"messageID\":\"", "stage data messageID");
+    assert_contains(&body, &msg_drop, "stage boundary id");
+    assert_contains(&body, "\"files\":[]", "stage canonical files array");
+    let (status, body) = get_session(port, &id);
+    assert_eq!(status, 200, "get staged session: {body}");
+    assert_contains(&body, &msg_drop, "staged boundary persisted in info.revert");
+
+    // Non-boolean `files` is rejected 400; unknown boundary is 404 MessageNotFound.
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{id}/revert/stage"),
+        &format!("{{\"messageID\":\"{msg_keep}\",\"files\":\"yes\"}}"),
+    );
+    assert_eq!(status, 400, "non-bool files rejected: {body}");
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{id}/revert/stage"),
+        "{\"messageID\":\"msg_missing\"}",
+    );
+    assert_eq!(status, 404, "unknown boundary body: {body}");
+    assert_contains(&body, "\"_tag\":\"MessageNotFoundError\"", "unknown boundary tag");
+    assert_contains(&body, "\"message\":\"Message not found: msg_missing\"", "unknown boundary message");
+
+    // Clear restores no-revert state with messages untouched.
+    let (status, body) = http_request("DELETE", port, &format!("/api/session/{id}/revert"), None);
+    assert_eq!(status, 204, "clear staged body: {body}");
+    let (status, body) = http_get(port, &format!("/api/session/{id}/message"));
+    assert_eq!(status, 200, "messages after clear: {body}");
+    assert_contains(&body, &msg_keep, "first message still present after clear");
+    assert_contains(&body, &msg_drop, "second message still present after clear");
+
+    // Re-stage with explicit files:false then commit: boundary inclusive,
+    // so the boundary message and everything after it disappear.
+    let (status, body) = http_post_status_body(
+        port,
+        &format!("/api/session/{id}/revert/stage"),
+        &format!("{{\"messageID\":\"{msg_drop}\",\"files\":false}}"),
+    );
+    assert_eq!(status, 200, "restage body: {body}");
+    let (status, body) = http_request("POST", port, &format!("/api/session/{id}/revert/commit"), None);
+    assert_eq!(status, 204, "commit body: {body}");
+    let (status, body) = http_get(port, &format!("/api/session/{id}/message"));
+    assert_eq!(status, 200, "messages after commit: {body}");
+    assert_contains(&body, &msg_keep, "pre-boundary message kept");
+    assert!(!body.contains(&msg_drop), "boundary message removed: {body}");
+    let (status, body) = get_session(port, &id);
+    assert_eq!(status, 200, "session after commit: {body}");
+    assert!(!body.contains("\"revert\":"), "revert cleared from session info: {body}");
+}

@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 pub struct SessionState {
     pub info: Value,
     pub messages: Vec<Value>,
+    /// Whether `messages` holds the full persisted transcript (false for
+    /// info-only entries created by `update_info`, which lazily loads on
+    /// first transcript/fork access; avoids retaining whole transcripts for
+    /// sessions only touched by metadata/config endpoints).
+    pub messages_loaded: bool,
 }
 
 /// One pending (not yet delivered) inbox item for a session, in the
@@ -844,6 +849,7 @@ impl Engine {
             SessionState {
                 info: info.clone(),
                 messages: Vec::new(),
+                messages_loaded: true,
             },
         );
         self.bus.session_event("session.created", &id, info.clone());
@@ -871,6 +877,7 @@ impl Engine {
         lock_unpoisoned(&self.sessions).entry(id.to_string()).or_insert(SessionState {
             info: info.clone(),
             messages,
+            messages_loaded: true,
         });
         self.ensure_inbox_loaded(id);
     }
@@ -962,7 +969,12 @@ impl Engine {
     }
 
     pub fn messages(&self, id: &str) -> Vec<Value> {
-        let ram = { lock_unpoisoned(&self.sessions).get(id).map(|s| s.messages.clone()) };
+        let ram = {
+            lock_unpoisoned(&self.sessions)
+                .get(id)
+                .filter(|s| s.messages_loaded)
+                .map(|s| s.messages.clone())
+        };
         match ram {
             None => self.db.list_messages(id).unwrap_or_default(),
             Some(ram) if ram.is_empty() => self.db.list_messages(id).unwrap_or_default(),
@@ -1197,7 +1209,9 @@ impl Engine {
             .filter_map(|(_, m)| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
         let mut next_rowid = out.last().map(|(r, _)| *r).unwrap_or(0);
-        if let Some(state) = lock_unpoisoned(&self.sessions).get(session_id) {
+        if let Some(state) = lock_unpoisoned(&self.sessions).get(session_id)
+            && state.messages_loaded
+        {
             for m in &state.messages {
                 match m.get("id").and_then(|v| v.as_str()) {
                     Some(id) if !seen.insert(id.to_string()) => {}
@@ -1257,11 +1271,41 @@ impl Engine {
         }
     }
 
+    /// Materialize the transcript for an existing info-only session entry
+    /// (created by `update_info`) before a prompt/tool loop needs repeated
+    /// in-memory context reads.
+    fn ensure_messages_loaded(&self, id: &str) {
+        let needs = lock_unpoisoned(&self.sessions)
+            .get(id)
+            .is_some_and(|s| !s.messages_loaded);
+        if !needs {
+            return;
+        }
+        let messages = self.db.list_messages(id).unwrap_or_default();
+        if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(id) {
+            s.messages = messages;
+            s.messages_loaded = true;
+        }
+    }
+
     /// Load `(info, messages)` from memory, falling back to the DB and
     /// populating memory so DB-only sessions are visible to `get`/`messages`.
     fn load_or_get(&self, id: &str) -> anyhow::Result<(Value, Vec<Value>)> {
-        if let Some(s) = lock_unpoisoned(&self.sessions).get(id) {
-            return Ok((s.info.clone(), s.messages.clone()));
+        let existing = {
+            let guard = lock_unpoisoned(&self.sessions);
+            guard.get(id).map(|s| (s.info.clone(), s.messages_loaded, s.messages.clone()))
+        };
+        if let Some((info, true, messages)) = existing {
+            return Ok((info, messages));
+        }
+        if let Some((info, false, _)) = existing {
+            let messages = self.db.list_messages(id).unwrap_or_default();
+            if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(id) {
+                s.messages = messages.clone();
+                s.messages_loaded = true;
+            }
+            self.ensure_inbox_loaded(id);
+            return Ok((info, messages));
         }
         let info = self.db.get_active_session(id).unwrap_or_default().context("session not found")?;
         let messages = self.db.list_messages(id).unwrap_or_default();
@@ -1270,6 +1314,7 @@ impl Engine {
             SessionState {
                 info: info.clone(),
                 messages: messages.clone(),
+                messages_loaded: true,
             },
         );
         self.ensure_inbox_loaded(id);
@@ -1315,6 +1360,7 @@ impl Engine {
             SessionState {
                 info: info.clone(),
                 messages: copied,
+                messages_loaded: true,
             },
         );
         self.bus.session_event("session.created", &new_id, info.clone());
@@ -1933,7 +1979,11 @@ impl Engine {
     }
 
     fn update_info(&self, id: &str, mutate: impl FnOnce(&mut Value)) -> anyhow::Result<Value> {
-        let (mut info, messages) = self.load_or_get(id)?;
+        let cached = { lock_unpoisoned(&self.sessions).get(id).map(|state| state.info.clone()) };
+        let mut info = match cached {
+            Some(info) => info,
+            None => self.db.get_active_session(id).unwrap_or_default().context("session not found")?,
+        };
         mutate(&mut info);
         if !info.get("location").is_some_and(|v| v.is_object()) {
             let dir = info
@@ -1954,7 +2004,8 @@ impl Engine {
                         id.to_string(),
                         SessionState {
                             info: info.clone(),
-                            messages,
+                            messages: Vec::new(),
+                            messages_loaded: false,
                         },
                     );
                 }
@@ -2879,7 +2930,9 @@ impl Engine {
     }
 
     fn push_message_inner(&self, session_id: &str, mut msg: Value, checked: bool) -> Result<(), SessionError> {
+        let mut insert_failed = false;
         if let Err(e) = self.db.insert_message(session_id, &msg) {
+            insert_failed = true;
             let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let code = crate::storage::primary_storage_code(&e);
             tracing::error!(
@@ -2906,6 +2959,15 @@ impl Engine {
             }
         }
         if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(session_id) {
+            if !s.messages_loaded {
+                if !insert_failed {
+                    // Persisted successfully; keep the info-only entry lazy
+                    // (transcript reads fall back to the DB).
+                    return Ok(());
+                }
+                s.messages = self.db.list_messages(session_id).unwrap_or_default();
+                s.messages_loaded = true;
+            }
             s.messages.push(msg);
         }
         Ok(())
@@ -2920,6 +2982,7 @@ impl Engine {
         {
             let sessions = lock_unpoisoned(&self.sessions);
             if let Some(state) = sessions.get(session_id)
+                && state.messages_loaded
                 && !state.messages.is_empty()
             {
                 let covers = db_ids.as_ref().is_some_and(|ids| {
@@ -3190,11 +3253,11 @@ impl Engine {
         // Upstream `Session.prompt`: a staged revert is committed before new
         // work is admitted (`session.ts:184-194`).
         let info = if info.get("revert").is_some_and(|v| !v.is_null()) {
-            self.commit_revert_core(session_id, &info)
-                .map_err(anyhow::Error::new)?
+            self.commit_revert_core(session_id, &info).map_err(anyhow::Error::new)?
         } else {
             info
         };
+        self.ensure_messages_loaded(session_id);
         let agent = info.get("agent").and_then(|v| v.as_str()).unwrap_or("build").to_string();
         let (pid, mid) = {
             let m = info.get("model").cloned().unwrap_or(Value::Null);
@@ -5588,12 +5651,7 @@ impl Engine {
     /// boundary is [`SessionError::MessageNotFound`] with any prior staged
     /// boundary untouched. Emits `session.revert.staged` with
     /// `{"sessionID", "revert"}` plus the usual `session.updated`.
-    pub fn stage_revert_with_files(
-        &self,
-        id: &str,
-        message_id: &str,
-        _files: Option<bool>,
-    ) -> Result<Value, SessionError> {
+    pub fn stage_revert_with_files(&self, id: &str, message_id: &str, _files: Option<bool>) -> Result<Value, SessionError> {
         let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
         self.ensure_loaded(id, &info);
         self.ensure_not_running(id)?;
@@ -5601,10 +5659,7 @@ impl Engine {
         if !durable.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some(message_id)) {
             return Err(SessionError::MessageNotFound(message_id.to_string()));
         }
-        let previous_snapshot = info
-            .pointer("/revert/snapshot")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let previous_snapshot = info.pointer("/revert/snapshot").and_then(Value::as_str).map(str::to_owned);
         let mut revert = serde_json::json!({"messageID": message_id, "files": []});
         if let Some(snapshot) = previous_snapshot {
             revert["snapshot"] = Value::String(snapshot);
@@ -5694,6 +5749,7 @@ impl Engine {
         }
         if let Some(state) = lock_unpoisoned(&self.sessions).get_mut(id) {
             state.messages = durable[..boundary].to_vec();
+            state.messages_loaded = true;
         }
         let committed = self.set_revert_state(id, None)?;
         let data = serde_json::json!({"sessionID": id, "to": message_id});

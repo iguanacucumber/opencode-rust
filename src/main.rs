@@ -1691,6 +1691,7 @@ async fn session_import(State(s): State<AppState>, headers: axum::http::HeaderMa
                 session::SessionState {
                     info: info.clone(),
                     messages,
+                    messages_loaded: true,
                 },
             );
             Json(json!({"data": info})).into_response()
