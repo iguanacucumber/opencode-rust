@@ -108,7 +108,7 @@ ROWS=(
 	"integration-policy.test.ts|C|upstream-b|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); Rust filters integrations/providers under policies"
 	"job.test.ts|C|upstream-c|r48 Rust job_override seam: per-request backgroundJobs snapshot reported by shim; Rust filter/session/error shapes (1/1)"
 	"machine-iroh.test.ts|C|upstream-c|r54 Rust-served wire legs: gated Testing capture + listen-head emulation + /proc UDP discovery; TS worker dials Rust endpoint over real QUIC (12/12; pure-unit legs TS-fixture)"
-	"machine-link.test.ts|C|NOT-RUN|Permanent (r47): direct handlers/machine imports + TestClock legs; makeWorker dials Link over WS; JS-object pair SUT, cold-resume gap"
+	"machine-link.test.ts|C|NOT-RUN|Permanent (r47, re-assessed r62): TestClock virtual-time legs + TS-object counters (made()/sockets/waits) + direct carrier()/upgrade() pre-Noise legs are structural (no Rust ingress); live wire behavior mirrored in official_experimental (oversized/reconnect/stranger/impostor/embedded legs r62)"
 	"machine-routes.test.ts|C|upstream-a|ServerProcess process-shim dedicated spawn + real WS machine link; Rust machine file read range/symlink + ticket/smuggling auth (r46 7/7)"
 	"machine-workspace-routes.test.ts|C|upstream-c|Shim fake Workspace.Service.create materializes drivers into Rust workspace registry; tilde/list/broken intercepts (r24 2/2)"
 	"mcp-route.test.ts|A|upstream-a|Plain fetch DELETE/POST routing assertions; no MCP server spawned"

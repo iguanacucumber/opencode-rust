@@ -1375,16 +1375,11 @@ fn machine_iroh_add_join_wire_leg() {
     assert_contains(&list, "\"id\":\"gpu\"", "added machine lists");
 }
 
-/// C (+WS): `machine-link.test.ts:41-56` drives
-/// `../src/handlers/machine` (`carrier/upgrade/keepalive`) directly,
-/// `Link.connect` over WS, `TestClock` waits, fake worker process.
-/// First failing assertion (verified): a WebSocket upgrade of
-/// `MACHINE_LINK_PATH` (`/api/experimental/machine/link`) must
-/// return 101; the Rust route is `accept_empty` (l.9271) answering
-/// 200 `{location, data:{}}` — the module comment at l.7277-7278
-/// records "machine.link stays stubbed (needs-remote-transport)".
-/// Fix: WS upgrade + `Link` handshake/keepalive handler in
-/// `src/routes_misc.rs` (handlers/machine equivalent).
+/// `machine-link.test.ts` upgrade leg on a no-password (embedded)
+/// server: the link route upgrades 101 (the full WS/Noise behavior
+/// is pinned by the `machine_link_bb_*` black-box legs below; the
+/// upstream file itself stays NOT-RUN — TestClock/TS-object legs are
+/// structural, see `docs/r62-machine-link-mirrors.md`).
 #[test]
 fn machine_link_ignored() {
     let server = start_server();
@@ -1394,6 +1389,19 @@ fn machine_link_ignored() {
         status, 101,
         "machine link WS upgrade must succeed, got {status} (accept_empty stub, src/routes_misc.rs:9271)"
     );
+}
+
+/// R62 (machine-link :517 embedded half): on a no-password server
+/// the link route answers without credentials — plain GET is the
+/// unknown-route 404 and a full upgrade is 101.
+#[test]
+fn machine_link_embedded_no_password_shape() {
+    let server = start_server();
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let (status, body) = http_request("GET", server.port, "/api/experimental/machine/link", None);
+    assert_eq!(status, 404, "embedded plain GET link must be 404: {body}");
+    let status = ws_upgrade_status(server.port, "/api/experimental/machine/link");
+    assert_eq!(status, 101, "embedded link upgrade without password must be 101, got {status}");
 }
 
 /// Partial port (+WS remainder class C) of
@@ -4151,6 +4159,47 @@ fn machine_link_nonupgrade_404_shape_matrix() {
         "HTTP/1.1 404 Not Found",
         "authed HEAD impostor must be 404"
     );
+    // Impostor paths (machine-link.test.ts:65-67 BORROWED rows):
+    // authority-lookalike and dot-segment lookalikes are not the
+    // link route.
+    assert_eq!(
+        raw_status_line(
+            "GET",
+            "//evil.example/api/experimental/machine/link",
+            &format!("Connection: close\r\nAuthorization: {AUTH}\r\n")
+        ),
+        "HTTP/1.1 404 Not Found",
+        "authority-lookalike path must be 404"
+    );
+    assert_eq!(
+        raw_status_line(
+            "GET",
+            "/x/../api/experimental/machine/link",
+            &format!("Connection: close\r\nAuthorization: {AUTH}\r\n")
+        ),
+        "HTTP/1.1 404 Not Found",
+        "dot-segment lookalike path must be 404"
+    );
+    // A query string does not change the route: full upgrade -> 101.
+    assert_eq!(
+        raw_status_line(
+            "GET",
+            "/api/experimental/machine/link?from=worker",
+            &format!("{MACHINE_LINK_WS_HEADERS}Authorization: {AUTH}\r\n")
+        ),
+        "HTTP/1.1 101 Switching Protocols",
+        "link upgrade with query must be 101"
+    );
+    // Connection-token matching is case-insensitive and list-aware.
+    assert_eq!(
+        raw_status_line(
+            "GET",
+            link,
+            &format!("Connection: keep-alive, UPGRADE\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: {AUTH}\r\n")
+        ),
+        "HTTP/1.1 101 Switching Protocols",
+        "Connection: keep-alive, UPGRADE must upgrade"
+    );
 }
 
 /// Round40-4 (r38 §6e) — with `experimental.machines` off the link
@@ -4782,6 +4831,142 @@ fn machine_link_black_box_interop() {
     wrong_secret[0] ^= 0xff;
     let (mut ws2, _initiator2) = machine_link_bb_dial(server.port, &expected_home, [8u8; 32], 1, wrong_secret, "wrong-secret");
     ws2.expect_silent_close_1008("wrong-secret");
+}
+
+/// Machine add -> (join home pubkey, invite secret), the black-box
+/// setup `machine_link_bb_dial` consumes (shared by the R62 mirror
+/// legs below; mirrors the inline setup in
+/// `machine_link_black_box_interop`).
+fn machine_link_bb_add(port: u16, name: &str) -> ([u8; 32], [u8; 32]) {
+    let add_body = format!("{{\"name\":\"{name}\",\"reach\":[{{\"type\":\"url\",\"url\":\"https://{name}.test\"}}]}}");
+    let (status, body) = http_request_auth("POST", port, "/api/experimental/machine", Some(&add_body), Some(AUTH));
+    assert_eq!(status, 200, "machine_link_bb add {name} body: {body}");
+    let join = json_string_after(&body, "\"join\":\"");
+    let join_b64 = join
+        .strip_prefix("ocjoin_")
+        .unwrap_or_else(|| panic!("machine_link_bb: join must start with ocjoin_: {join}"));
+    let join_json = String::from_utf8(machine_link_bb_b64url_decode(join_b64)).expect("machine_link_bb: join payload utf8");
+    let home_b64 = json_string_after(&join_json, "\"home\":\"");
+    let secret_b64 = json_string_after(&join_json, "\"secret\":\"");
+    let home_bytes = machine_link_bb_b64url_decode(&home_b64);
+    let expected_home: [u8; 32] = home_bytes[..].try_into().expect("machine_link_bb: join home slice");
+    let secret_bytes = machine_link_bb_b64url_decode(&secret_b64);
+    let invite_secret: [u8; 32] = secret_bytes[..].try_into().expect("machine_link_bb: invite secret slice");
+    (expected_home, invite_secret)
+}
+
+/// Frames hello (protocol 3): one final piece, tag byte 0 + JSON.
+/// Pairing is persisted server-side at hello-accept, so reconnect
+/// legs must send this before dropping the socket.
+fn machine_link_bb_send_hello(ws: &mut MachineLinkBbWs, transport: &mut snow::TransportState) {
+    let hello = br#"{"type":"hello","protocol":3,"os":"linux","arch":"x86_64","home":"/home/tester","instance":"inst-1","processes":[]}"#;
+    let mut hello_frame = vec![0u8];
+    hello_frame.extend_from_slice(hello);
+    let mut sealed = vec![0u8; hello_frame.len() + 16];
+    let sn = transport
+        .write_message(&hello_frame, &mut sealed)
+        .expect("machine_link_bb: encrypt hello");
+    sealed.truncate(sn);
+    ws.send_binary(&sealed);
+}
+
+fn machine_link_bb_welcome(ws: &mut MachineLinkBbWs, transport: &mut snow::TransportState, label: &str) -> Vec<u8> {
+    let sealed = ws.recv_binary(&format!("{label} welcome"));
+    let mut welcome = vec![0u8; 65_535];
+    let wn = transport
+        .read_message(&sealed, &mut welcome)
+        .unwrap_or_else(|err| panic!("machine_link_bb {label}: decrypt welcome: {err}"));
+    welcome.truncate(wn);
+    welcome
+}
+
+/// R62 mirror (machine-link.test.ts:616 oversized leg): a first
+/// message over the 65535-byte WS cap is refused at the WS layer
+/// (upstream `ws` maxPayload -> close 1009; 1006 tolerated per the
+/// upstream assertion) before any Noise handshake bytes are read.
+#[test]
+fn machine_link_oversized_first_message_too_big_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let _ = machine_link_bb_add(server.port, "bigframe");
+    let mut ws = MachineLinkBbWs::connect(server.port);
+    // Raw masked binary frame past the client helper's own cap:
+    // the 65536-byte payload must reach the server WS layer.
+    let mut frame = vec![0x82u8, 0x80 | 127];
+    frame.extend_from_slice(&65_536u64.to_be_bytes());
+    frame.extend_from_slice(&[0x37, 0xfa, 0x21, 0x3d]);
+    frame.extend(vec![0u8; 65_536]);
+    ws.stream.write_all(&frame).expect("machine_link_bb oversized: raw send");
+    ws.stream.flush().expect("machine_link_bb oversized: raw flush");
+    // Tungstenite signals the oversized message by dropping the
+    // connection (wire 1006) where `ws` sends an explicit 1009;
+    // upstream accepts either at this leg. A prompt EOF (not a
+    // read timeout) or a 1009/1006 close passes; anything else —
+    // including the pre-fix 1008 Noise refusal — fails.
+    let started = Instant::now();
+    match ws.recv_frame() {
+        Some((8, payload)) => {
+            assert!(payload.len() >= 2, "machine_link_bb oversized: close payload carries a code: {payload:?}");
+            let code = u16::from_be_bytes([payload[0], payload[1]]);
+            assert!(
+                code == 1009 || code == 1006,
+                "machine_link_bb oversized: first message over cap closes 1009 (1006 tolerated per upstream), got {code}"
+            );
+        }
+        Some((other, _)) => panic!("machine_link_bb oversized: close frame expected, got opcode {other}"),
+        None => assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "machine_link_bb oversized: prompt EOF expected (1006), took {:?}",
+            started.elapsed()
+        ),
+    }
+}
+
+/// R62 mirror (machine-link.test.ts:407): the inviting admission
+/// spends the secret; the same worker key then reconnects with
+/// flag 0 and a zero secret (paired reconnect, welcome again),
+/// while a fresh key presenting the spent secret is refused
+/// silently (bare 1008, no frame).
+#[test]
+fn machine_link_reconnect_flag0_and_spent_secret_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let (home, secret) = machine_link_bb_add(server.port, "reconnect1");
+
+    let (mut ws, initiator) = machine_link_bb_dial(server.port, &home, [7u8; 32], 1, secret, "reconnect-first");
+    let mut transport = initiator.into_transport_mode().expect("machine_link_bb: transport split");
+    let welcome = machine_link_bb_welcome(&mut ws, &mut transport, "reconnect-first");
+    assert_eq!(welcome, b"reconnect1", "machine_link_bb: first admission welcome");
+    machine_link_bb_send_hello(&mut ws, &mut transport);
+    drop(ws);
+
+    let (mut ws2, initiator2) = machine_link_bb_dial(server.port, &home, [7u8; 32], 0, [0u8; 32], "reconnect-flag0");
+    let mut transport2 = initiator2.into_transport_mode().expect("machine_link_bb: transport split 2");
+    let welcome2 = machine_link_bb_welcome(&mut ws2, &mut transport2, "reconnect-flag0");
+    assert_eq!(welcome2, b"reconnect1", "machine_link_bb: flag-0 paired reconnect welcome");
+    drop(ws2);
+
+    let (mut ws3, _initiator3) = machine_link_bb_dial(server.port, &home, [9u8; 32], 1, secret, "reconnect-spent");
+    ws3.expect_silent_close_1008("reconnect-spent");
+}
+
+/// R62 mirror (machine-link.test.ts:435 stranger leg): an unknown
+/// worker key with flag 0 (no secret) completes the Noise handshake
+/// but is refused admission (bare silent 1008); the machine stays
+/// listed `unpaired` (no place is taken).
+#[test]
+fn machine_link_stranger_flag0_refused_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+    let (home, _secret) = machine_link_bb_add(server.port, "stranger1");
+
+    let (mut ws, _initiator) = machine_link_bb_dial(server.port, &home, [11u8; 32], 0, [0u8; 32], "stranger-flag0");
+    ws.expect_silent_close_1008("stranger-flag0");
+
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 200, "machine list after stranger refusal body: {body}");
+    assert_contains(&body, "\"id\":\"stranger1\"", "stranger machine still listed");
+    assert_contains(&body, "\"type\":\"unpaired\"", "stranger never paired");
 }
 
 // ---------------------------------------------------------------------------
