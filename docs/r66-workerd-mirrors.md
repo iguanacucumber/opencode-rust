@@ -63,7 +63,9 @@ remains structural. r79 update: workerd profile startup parity
 (bundled models snapshot ignores host cache/config discovery, no
 automation idle timer, PTY create message, plugin-update npm
 shapes) — `docs/r79-workerd-startup-parity.md`. r84 update: W7
-workspace-create idle alarm wired — `docs/r84-workerd-workspace-idle-wire.md`.)
+workspace-create idle alarm wired — `docs/r84-workerd-workspace-idle-wire.md`.
+r87 update: ML9 cold-boot resume closed with exportable transport keys
+and key-carry attachment restore — `docs/r87-workerd-cold-boot-resume.md`.)
 
 Ledger rows in `scripts/official-full.sh` updated from "no
 substrate" to the substrate-exists/unwired reason. Official attrs

@@ -25,6 +25,10 @@ bytes = "1"
 portable-pty = "0.9"
 hmac = "0.12"
 sha2 = "0.10"
+# Machine-link Noise transport cipher state (compile-time identical to the
+# AES-GCM implementation snow already pulls in): exported/resumable transport
+# keys for workerd cold-boot resume (docs/r87-*.md).
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 # Vertex AI service-account JWT assertions: RS256 signing via ring (already in
 # the rustls dependency tree) and base64url for JWT segments/form bodies.
 base64 = "0.22"
@@ -37,7 +41,7 @@ ring = "0.17"
 # snow 0.10.0 bug (its AES-GCM resolver needs the KeyInit trait that
 # 0.10.0 imports solely under the ChaCha features); the
 # Noise_XX_25519_AESGCM_SHA256 pattern never selects ChaChaPoly.
-snow = { version = "=0.10.0", default-features = false, features = ["use-aes-gcm", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+snow = { version = "=0.10.0", default-features = false, features = ["use-aes-gcm", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom", "risky-raw-split"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
 # VT emulator for segment-equivalent PTY checkpoints (src/pty_ws.rs VtFeed;
 # docs/r42-vt-checkpoint.md §6). Exact pin: 0.26.0 declares MSRV 1.85
@@ -67,7 +71,7 @@ rustix = { version = "1", features = ["process"] }
 # `machine_link_black_box_interop`): the test drives snow + ed25519-dalek
 # directly as an independent Link initiator, never via src/machine_noise.
 # Same exact pins/features as the main deps above.
-snow = { version = "=0.10.0", default-features = false, features = ["use-aes-gcm", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+snow = { version = "=0.10.0", default-features = false, features = ["use-aes-gcm", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom", "risky-raw-split"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
 
 [lints.rust]

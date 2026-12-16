@@ -44,6 +44,9 @@ Mirrors:
 With ML6/ML15 closed, every workerd-machine-link leg except ML9
 (cold-boot resume, crypto-structural: snow transport keys are not
 exportable into hibernation attachments) has a CR or BB Rust mirror.
+R87 update: ML9 is now closed too (`docs/r87-workerd-cold-boot-resume.md`)
+— raw split keys export into the upstream Resumable attachment and a
+key-carrying `Transport::restore` rebuilds both AES-GCM CipherStates.
 
 ## Verification
 
