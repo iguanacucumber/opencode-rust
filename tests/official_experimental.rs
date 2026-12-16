@@ -1655,6 +1655,44 @@ fn options_schema() {
         let _ = std::fs::remove_file(path);
     }
     let _ = std::fs::remove_dir_all(&directory);
+
+    // Out-of-range ports (upstream `options.test.ts:11-14`: -1 and
+    // 65536 decode to None) reject at process level: the child exits
+    // nonzero pre-bind instead of serving.
+    for bad_port in ["-1", "65536"] {
+        let suffix = unique_suffix();
+        let directory = std::env::temp_dir().join(format!("opencode-rust-official-experimental-badport-{suffix}"));
+        std::fs::create_dir_all(&directory).expect("create temp directory for bad-port spawn");
+        let db_path = std::env::temp_dir().join(format!("opencode-rust-official-experimental-badport-{suffix}.db"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+            .env("OPENCODE_RUST_PORT", bad_port)
+            .env("OPENCODE_RUST_HOST", HOST)
+            .env("OPENCODE_RUST_DB", &db_path)
+            .env("OPENCODE_RUST_DIRECTORY", &directory)
+            .env_remove("OPENCODE_RUST_PASSWORD")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn opencode-rust binary with invalid port");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                Ok(None) => break None,
+                Err(err) => panic!("failed to poll bad-port child: {err}"),
+            }
+        };
+        let status = status.unwrap_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("opencode-rust with OPENCODE_RUST_PORT={bad_port} did not exit within 5s")
+        });
+        assert!(!status.success(), "invalid port {bad_port} must exit nonzero, got {status}");
+        assert_eq!(status.code(), Some(2), "invalid port {bad_port} exits with usage code 2, got {status}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }
 
 /// A-class file, ported: device/session push CRUD —
