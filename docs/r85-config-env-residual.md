@@ -32,7 +32,7 @@ inline `{env:NAME}` config leg and global config fallbacks.
   **pass**.
 - `cargo test --locked --tests`: **1857 passed / 0 failed / 5 ignored**
   (`/tmp/opencode/r85a-cargo-tests.log`).
-- Upstream runners: A **64/64**, B **42/42** after the change
-  (`/tmp/opencode/r85a-upstream-a.log`,
-  `/tmp/opencode/r85a-upstream-b.log`); C unchanged **82/82**
-  (`/tmp/opencode/r84a-upstream-c.log`).
+- Upstream runners after the change: A **64/64**
+  (`/tmp/opencode/r85a-upstream-a.log`), B **42/42**
+  (`/tmp/opencode/r85a-upstream-b.log`), C **82/82**
+  (`/tmp/opencode/r85a-upstream-c.log`); no harness errors.
