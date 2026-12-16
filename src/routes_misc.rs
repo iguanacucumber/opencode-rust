@@ -317,6 +317,34 @@ async fn list_flags_out(
     let dir = crate::request_dir(&s, &pairs, &headers);
     Json(crate::config::feature_flags_response(&dir))
 }
+/// Whether a stored active credential for `provider` is a usable voice
+/// connection (upstream `findConnection`, `voice.ts:67-73`): key-type
+/// credentials always count; OAuth counts only where the caller allows it
+/// (the hosted OpenCode connection for `openai-live`).
+fn voice_stored_connection(provider: &str, allow_oauth: bool) -> bool {
+    let Some(entry) = active_credential_entry(provider) else {
+        return false;
+    };
+    let raw = entry.get("value").unwrap_or(&entry);
+    let value = match raw {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(parsed) => parsed,
+            Err(_) => json!({"type": "key", "key": text}),
+        },
+        other => other.clone(),
+    };
+    let ty = value.get("type").and_then(Value::as_str).unwrap_or("");
+    (ty == "key" || (allow_oauth && ty == "oauth")) && crate::providers::credential_entry_secret(&entry).is_some()
+}
+
+fn voice_env_connection(vars: &[&str]) -> bool {
+    vars.iter().any(|var| std::env::var(var).is_ok_and(|value| !value.is_empty()))
+}
+
+fn voice_connection(provider: &str, env_vars: &[&str], allow_oauth: bool) -> bool {
+    voice_stored_connection(provider, allow_oauth) || voice_env_connection(env_vars)
+}
+
 async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
     // Fake-service seam (`voice.test.ts`): protocol success for this route
     // is bare `{data}` with no location sibling (exact-body assertion
@@ -332,58 +360,79 @@ async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
             return Json(json!({"data": models})).into_response();
         }
     }
-    // Static catalog: OpenAPI `VoiceModel` fields for the four supported
-    // entries (engines `openai-live`/`openai-realtime`/`xai-realtime`/
-    // `gemini-live`); `default` is the first available entry.
-    // Known divergence: upstream core `voice.ts` `models()` derives
-    // `available` from each engine provider's connection (stored
-    // credential or env key; `openai-live` also falls back to the hosted
-    // OpenCode Console connection) and sets `default` to the first
-    // available model, omitting it when none is. That dynamic form is
-    // all-false/no-default under the key-stripped test/CI harness, so
-    // this keeps the upstream `voice.test.ts` fake catalog verbatim
-    // (`true,true,false,false`, default `gpt-live-1`) instead.
-    Json(located(
-        &s.directory,
-        json!({
-            "models": [
-                {
-                    "model": "gpt-live-1",
-                    "name": "GPT-Live 1",
-                    "engine": "openai-live",
-                    "provider": "openai",
-                    "transports": ["webrtc"],
-                    "available": true
-                },
-                {
-                    "model": "gpt-realtime-2.1",
-                    "name": "GPT-Realtime-2.1",
-                    "engine": "openai-realtime",
-                    "provider": "openai",
-                    "transports": ["webrtc", "websocket"],
-                    "available": true
-                },
-                {
-                    "model": "grok-voice-3.0",
-                    "name": "Grok Voice 3.0",
-                    "engine": "xai-realtime",
-                    "provider": "xai",
-                    "transports": ["websocket"],
-                    "available": false
-                },
-                {
-                    "model": "gemini-3.8-live",
-                    "name": "Gemini 3.8 Live",
-                    "engine": "gemini-live",
-                    "provider": "google",
-                    "transports": ["websocket"],
-                    "available": false
-                }
-            ],
-            "default": "gpt-live-1"
-        }),
-    ))
-    .into_response()
+    // Availability is credential-derived exactly as upstream core
+    // `voice.ts` `source()`/`offered()`: an engine is available when its
+    // provider has a connection (active stored credential first, then a
+    // non-empty env var); `openai-live` additionally falls back to the
+    // hosted OpenCode Console connection (key or OAuth sign-in), which
+    // also becomes the entry's provider. `default` is the first available
+    // model, omitted when none is. Entries remain the four supported
+    // engines from the OpenAPI `VoiceModel` fields; deriving the entry
+    // list itself from the models.dev snapshot voices stays residual.
+    let openai_conn = voice_connection("openai", &["OPENAI_API_KEY"], false);
+    let hosted_conn = voice_connection("opencode", &["OPENCODE_API_KEY"], true);
+    let xai_conn = voice_connection("xai", &["XAI_API_KEY"], false);
+    let google_conn = voice_connection(
+        "google",
+        &["GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+        false,
+    );
+    let live_provider = if openai_conn || !hosted_conn { "openai" } else { "opencode" };
+    let entries: Vec<(&str, &str, &str, &str, Value, bool)> = vec![
+        (
+            "gpt-live-1",
+            "GPT-Live 1",
+            "openai-live",
+            live_provider,
+            json!(["webrtc"]),
+            openai_conn || hosted_conn,
+        ),
+        (
+            "gpt-realtime-2.1",
+            "GPT-Realtime-2.1",
+            "openai-realtime",
+            "openai",
+            json!(["webrtc", "websocket"]),
+            openai_conn,
+        ),
+        (
+            "grok-voice-3.0",
+            "Grok Voice 3.0",
+            "xai-realtime",
+            "xai",
+            json!(["websocket"]),
+            xai_conn,
+        ),
+        (
+            "gemini-3.8-live",
+            "Gemini 3.8 Live",
+            "gemini-live",
+            "google",
+            json!(["websocket"]),
+            google_conn,
+        ),
+    ];
+    let default = entries.iter().find(|entry| entry.5).map(|entry| entry.0);
+    let models: Vec<Value> = entries
+        .into_iter()
+        .map(|(model, name, engine, provider, transports, available)| {
+            json!({
+                "model": model,
+                "name": name,
+                "engine": engine,
+                "provider": provider,
+                "transports": transports,
+                "available": available,
+            })
+        })
+        .collect();
+    let mut data = json!({"models": models});
+    if let Some(default) = default
+        && let Some(object) = data.as_object_mut()
+    {
+        object.insert("default".to_owned(), json!(default));
+    }
+    Json(located(&s.directory, data)).into_response()
 }
 /// Active stored credential entry for an integration (used by websearch
 /// providers to resolve keys and account-scoped `integration.use` policy).
@@ -500,16 +549,9 @@ async fn usage_limits(State(s): State<crate::AppState>) -> impl IntoResponse {
             }
             Some("null") => return Json(located(&s.directory, Value::Null)).into_response(),
             Some("unavailable") => {
-                let message = over
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Usage limits unavailable");
+                let message = over.get("message").and_then(Value::as_str).unwrap_or("Usage limits unavailable");
                 let (status, body) = crate::providers::usage_unavailable_wire(message);
-                return (
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-                    Json(body),
-                )
-                    .into_response();
+                return (StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE), Json(body)).into_response();
             }
             _ => {}
         }
@@ -708,9 +750,8 @@ pub(crate) fn clear_rpc_override() {
 
 /// Seam-only `Status.make()` instances (service-status.test.ts): each id
 /// maps to an independent Rust `SharedServiceStatus` state machine.
-pub(crate) static SERVICE_STATUS_INSTANCES: std::sync::LazyLock<
-    Mutex<HashMap<String, crate::service_status::SharedServiceStatus>>,
-> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+pub(crate) static SERVICE_STATUS_INSTANCES: std::sync::LazyLock<Mutex<HashMap<String, crate::service_status::SharedServiceStatus>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// TEMP-shadow arm for `sessions` reads (`defect-response.test.ts` leg 2),
 /// set only via the env-gated defect seam.
@@ -730,8 +771,7 @@ pub(crate) fn set_defect_shadow_sessions(value: bool) {
 pub(crate) static SESSION_LOG_FAILURE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 pub(crate) fn arm_session_log_failure(session_id: &str, message: &str) {
-    *SESSION_LOG_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((session_id.to_string(), message.to_string()));
+    *SESSION_LOG_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((session_id.to_string(), message.to_string()));
 }
 
 pub(crate) fn take_session_log_failure(session_id: &str) -> Option<String> {
@@ -1292,7 +1332,9 @@ async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Va
     // deliberately ignored here (credential creation already succeeded).
     if crate::fetch_bridge::enabled() {
         if let (Some(server), Some(key)) = (
-            body.pointer("/value/metadata/server").and_then(Value::as_str).filter(|v| !v.is_empty()),
+            body.pointer("/value/metadata/server")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty()),
             body.pointer("/value/key").and_then(Value::as_str).filter(|v| !v.is_empty()),
         ) {
             let url = format!("{}/api/v2/config", server.trim_end_matches('/'));
@@ -1300,14 +1342,7 @@ async fn credential_create(State(s): State<crate::AppState>, Json(body): Json<Va
                 ("authorization".to_string(), format!("Bearer {key}")),
                 ("accept".to_string(), "application/json".to_string()),
             ];
-            let _ = crate::fetch_bridge::outbound_fetch(
-                "GET",
-                &url,
-                &headers,
-                &[],
-                std::time::Duration::from_secs(5),
-            )
-            .await;
+            let _ = crate::fetch_bridge::outbound_fetch("GET", &url, &headers, &[], std::time::Duration::from_secs(5)).await;
         }
     }
     let id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_owned();

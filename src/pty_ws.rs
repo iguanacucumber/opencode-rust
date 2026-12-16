@@ -1871,11 +1871,8 @@ where
 /// [`spawn_reader`] (the per-connection WebSocket feed) this runs from
 /// spawn with no socket involved, so output produced before any attach
 /// is retained. On exit the ring's EOF-reader count is incremented.
-fn spawn_buffer_reader<R>(
-    mut reader: R,
-    output: Arc<Mutex<OutputBuffer>>,
-    stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
-) where
+fn spawn_buffer_reader<R>(mut reader: R, output: Arc<Mutex<OutputBuffer>>, stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>)
+where
     R: Read + Send + 'static,
 {
     std::thread::spawn(move || {
@@ -6994,10 +6991,7 @@ mod daemon_layout_tests {
 
     impl futures_util::Stream for TestStream {
         type Item = Result<Message, &'static str>;
-        fn poll_next(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Self::Item>> {
+        fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
             self.rx.poll_recv(cx)
         }
     }
@@ -7026,7 +7020,10 @@ mod daemon_layout_tests {
                 stream_tx.send(Ok(Message::Close(None))).expect("deliver close");
             }
         );
-        assert!(matches!(outcome, DaemonPreSend::ClientClosed), "blocked send interrupted by client close");
+        assert!(
+            matches!(outcome, DaemonPreSend::ClientClosed),
+            "blocked send interrupted by client close"
+        );
     }
 
     #[tokio::test]
@@ -7066,20 +7063,11 @@ mod daemon_layout_tests {
             block_flush: false,
         };
         let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
-        stream_tx
-            .send(Ok(Message::Text("pre-attach-input".into())))
-            .expect("queue input");
+        stream_tx.send(Ok(Message::Text("pre-attach-input".into()))).expect("queue input");
         let mut stream = TestStream { rx: stream_rx };
         let (_close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut queued = Vec::new();
-        let outcome = daemon_pre_send(
-            &mut sink,
-            &mut stream,
-            &mut close_rx,
-            &mut queued,
-            Message::Text("attached".into()),
-        )
-        .await;
+        let outcome = daemon_pre_send(&mut sink, &mut stream, &mut close_rx, &mut queued, Message::Text("attached".into())).await;
         assert!(matches!(outcome, DaemonPreSend::Sent));
         assert_eq!(queued.len(), 1, "input frame read during send is preserved for live phase");
     }
@@ -11058,26 +11046,19 @@ mod classic_handler_tests {
         let _serial = lock(&PTY_REGISTRY_TEST_SERIAL);
         let before = pty_socket_count();
         let cwd = std::env::temp_dir();
-        let app =
-            axum::Router::new().route(
-                "/classic",
-                axum::routing::get(
-                    |ws: axum::extract::ws::WebSocketUpgrade| async move {
-                        let cwd = cwd.clone();
-                        ws.on_upgrade(move |socket| {
-                            ws_handler(
-                                socket,
-                                vec![
-                                    "/bin/sh".to_string(),
-                                    "-c".to_string(),
-                                    "stty -echo; exec cat".to_string(),
-                                ],
-                                cwd,
-                            )
-                        })
-                    },
-                ),
-            );
+        let app = axum::Router::new().route(
+            "/classic",
+            axum::routing::get(|ws: axum::extract::ws::WebSocketUpgrade| async move {
+                let cwd = cwd.clone();
+                ws.on_upgrade(move |socket| {
+                    ws_handler(
+                        socket,
+                        vec!["/bin/sh".to_string(), "-c".to_string(), "stty -echo; exec cat".to_string()],
+                        cwd,
+                    )
+                })
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
         let server = tokio::spawn(async move {
@@ -11085,9 +11066,7 @@ mod classic_handler_tests {
         });
 
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
         write!(
             stream,
             "GET /classic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"

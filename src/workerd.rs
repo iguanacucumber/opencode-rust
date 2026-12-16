@@ -1905,10 +1905,8 @@ impl MachineLinkParked {
             return Err(MachineLinkRefused);
         }
         let attachment = self.endpoint.deserialize_attachment();
-        let Some(snapshot) = crate::tunnel_ws::LinkResumeSnapshot::from_attachment_with_rekey_interval(
-            &attachment,
-            self.rekey_interval,
-        ) else {
+        let Some(snapshot) = crate::tunnel_ws::LinkResumeSnapshot::from_attachment_with_rekey_interval(&attachment, self.rekey_interval)
+        else {
             self.endpoint.clear_attachment();
             self.endpoint.close(LINK_CLOSE_CODE);
             return Err(MachineLinkRefused);

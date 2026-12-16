@@ -427,11 +427,7 @@ impl JobStore {
 /// Filter snapshot/native job infos by kind/status/session (+descendants),
 /// preserving input order. Shared by [`JobStore::list`] and the env-gated
 /// job seam snapshot path.
-pub fn filter_jobs(
-    entries: Vec<JobInfo>,
-    filter: &JobFilter,
-    parent_of: &impl Fn(&str) -> Option<String>,
-) -> Vec<JobInfo> {
+pub fn filter_jobs(entries: Vec<JobInfo>, filter: &JobFilter, parent_of: &impl Fn(&str) -> Option<String>) -> Vec<JobInfo> {
     entries
         .into_iter()
         .filter(|info| {

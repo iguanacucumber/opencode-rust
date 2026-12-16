@@ -557,7 +557,9 @@ pub(crate) fn machines_enabled(directory: &str) -> bool {
     }
     let global_file = pick_global_config_file();
     if let Ok(text) = std::fs::read_to_string(&global_file) {
-        let config_dir = std::path::Path::new(&global_file).parent().unwrap_or_else(|| std::path::Path::new("."));
+        let config_dir = std::path::Path::new(&global_file)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
         let parsed = crate::config::parse_config_text(&text, config_dir);
         if let Some(v) = parsed.pointer("/experimental/machines").and_then(|v| v.as_bool()) {
             return v;

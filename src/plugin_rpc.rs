@@ -241,12 +241,7 @@ pub(crate) fn host_request(location: &str, op: &str, payload: JsonValue) -> Resu
 /// `ctx.worktree.create` using project location/roots). If the location's
 /// thread already exists the boot payload is ignored here and later
 /// `worktree_boot` host ops update the JS engine state.
-pub(crate) fn host_request_with_boot(
-    location: &str,
-    boot: Option<JsonValue>,
-    op: &str,
-    payload: JsonValue,
-) -> Result<JsonValue, String> {
+pub(crate) fn host_request_with_boot(location: &str, boot: Option<JsonValue>, op: &str, payload: JsonValue) -> Result<JsonValue, String> {
     let handle = ensure_loaded_with_boot(location, boot);
     send_host_request(&handle, op, payload)
 }
@@ -292,9 +287,18 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
     let thread_plugins = Arc::clone(&plugins);
     let thread_location = location.to_string();
     let thread_boot = boot;
-    let spawned = std::thread::Builder::new()
-        .name("plugin-rpc".to_string())
-        .spawn(move || thread_main(rx, targets, thread_meta, thread_events, thread_plugins, thread_location, thread_boot, ready_tx));
+    let spawned = std::thread::Builder::new().name("plugin-rpc".to_string()).spawn(move || {
+        thread_main(
+            rx,
+            targets,
+            thread_meta,
+            thread_events,
+            thread_plugins,
+            thread_location,
+            thread_boot,
+            ready_tx,
+        )
+    });
     match spawned {
         Ok(_) => {
             // Load-to-settlement before any lookup proceeds (§6.2).

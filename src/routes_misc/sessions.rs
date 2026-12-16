@@ -971,7 +971,7 @@ pub(crate) async fn client_mcp_token(
     let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
     let origin_ok = match (header_str(&headers, "origin"), header_str(&headers, "host")) {
         (Some(origin), Some(host)) => {
-            origin.contains(&host) || crate::is_allowed_cors_origin(&origin, &crate::config::cors_origins(&s.directory))
+            origin.contains(&host) || crate::is_allowed_cors_origin_in(&origin, &s.directory)
         }
         _ => true,
     };

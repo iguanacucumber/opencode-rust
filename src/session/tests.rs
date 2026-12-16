@@ -1979,16 +1979,17 @@ fn durable_ids(engine: &Engine, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// `stage_revert` records `{messageID}` on the session info (memory
-/// and DB), rejects unknown sessions/messages without disturbing a
-/// previously staged boundary, and `clear_revert` removes it
-/// (idempotently) without touching messages.
+/// `stage_revert` records canonical `{messageID, files: []}` on the session
+/// info (memory and DB), rejects unknown sessions/messages without disturbing
+/// a previously staged boundary, and `clear_revert` removes it (idempotently,
+/// with no write/event when nothing is staged) without touching messages.
 #[test]
 fn revert_stage_and_clear_round_trip() {
     let engine = engine_with_fixture();
     let staged = engine.stage_revert("ses_test", "msg_b").unwrap();
-    // Exact Session.Revert shape: only the required field.
-    assert_eq!(staged, serde_json::json!({"messageID": "msg_b"}));
+    // Canonical Session.Revert shape: boundary + empty files (no filesystem
+    // snapshot capture in this slice).
+    assert_eq!(staged, serde_json::json!({"messageID": "msg_b", "files": []}));
     assert_eq!(engine.get("ses_test").unwrap()["revert"], staged);
     let persisted = engine.db.get_session("ses_test").unwrap().unwrap();
     assert_eq!(persisted["revert"], staged);
@@ -2009,7 +2010,7 @@ fn revert_stage_and_clear_round_trip() {
 
     // Re-staging moves the boundary.
     let restaged = engine.stage_revert("ses_test", "msg_x").unwrap();
-    assert_eq!(restaged, serde_json::json!({"messageID": "msg_x"}));
+    assert_eq!(restaged, serde_json::json!({"messageID": "msg_x", "files": []}));
     assert_eq!(engine.get("ses_test").unwrap()["revert"], restaged);
 
     // Clear removes the key in memory and in the DB; messages stay.
@@ -2020,23 +2021,26 @@ fn revert_stage_and_clear_round_trip() {
     assert!(persisted.get("revert").is_none());
     assert_eq!(durable_ids(&engine, "ses_test").len(), 9);
 
-    // Clearing again is an idempotent Ok; unknown session is NotFound.
+    // Clearing again is an idempotent Ok no-op: persisted row unchanged;
+    // unknown session is NotFound.
+    let before = engine.db.get_session("ses_test").unwrap();
     assert!(engine.clear_revert("ses_test").unwrap().get("revert").is_none());
+    assert_eq!(engine.db.get_session("ses_test").unwrap(), before);
     let err = engine.clear_revert("ses_nope").unwrap_err();
     assert!(matches!(&err, SessionError::NotFound(mid) if mid == "ses_nope"), "err={err:?}");
 }
 
-/// `commit_revert` keeps messages up to and including the boundary
-/// (fixture order: msg_z, msg_assistant, msg_b, ...) in memory and
-/// in the DB, deletes the rest, and clears the staged state.
+/// `commit_revert` deletes the boundary message and everything after it
+/// (upstream projector `seq >= boundary.seq`; fixture order is msg_z,
+/// msg_assistant, msg_b, ...), in memory and in the DB, clears staged state.
 #[test]
-fn revert_commit_truncates_after_boundary() {
+fn revert_commit_truncates_from_boundary_inclusive() {
     let engine = engine_with_fixture();
     engine.stage_revert("ses_test", "msg_b").unwrap();
     let committed = engine.commit_revert("ses_test").unwrap();
     assert!(committed.get("revert").is_none());
 
-    let expected = vec!["msg_z".to_string(), "msg_assistant".to_string(), "msg_b".to_string()];
+    let expected = vec!["msg_z".to_string(), "msg_assistant".to_string()];
     assert_eq!(ids(&engine.messages("ses_test")), expected);
     assert_eq!(durable_ids(&engine, "ses_test"), expected);
     let (page, _, _) = engine
@@ -2046,12 +2050,18 @@ fn revert_commit_truncates_after_boundary() {
     let persisted = engine.db.get_session("ses_test").unwrap().unwrap();
     assert!(persisted.get("revert").is_none());
 
-    // Committing at the last message keeps the whole transcript.
+    // Committing at the last message removes the whole transcript.
     let engine = engine_with_fixture();
     engine.stage_revert("ses_test", "msg_idle").unwrap();
     engine.commit_revert("ses_test").unwrap();
-    assert_eq!(durable_ids(&engine, "ses_test").len(), 9);
-    assert_eq!(engine.messages("ses_test").len(), 9);
+    assert!(durable_ids(&engine, "ses_test").is_empty());
+    assert!(engine.messages("ses_test").is_empty());
+
+    // Committing at the first message keeps nothing before it.
+    let engine = engine_with_fixture();
+    engine.stage_revert("ses_test", "msg_z").unwrap();
+    engine.commit_revert("ses_test").unwrap();
+    assert!(durable_ids(&engine, "ses_test").is_empty());
 }
 
 /// `commit_revert` releases the truncated messages' blob refs
@@ -2073,7 +2083,7 @@ fn revert_commit_releases_blob_refs_of_truncated_messages() {
 
     let kept = crate::storage::sha256_hex(b"revert-kept");
     engine.db.put_blob(&kept, b"revert-kept", "image/png").unwrap();
-    engine.db.add_ref(&kept, "ses_test", "msg_b").unwrap();
+    engine.db.add_ref(&kept, "ses_test", "msg_assistant").unwrap();
 
     let catalogued = crate::storage::sha256_hex(b"revert-catalogued");
     engine.db.put_blob(&catalogued, b"revert-catalogued", "image/png").unwrap();
@@ -2096,7 +2106,7 @@ fn revert_commit_releases_blob_refs_of_truncated_messages() {
     engine.commit_revert("ses_test").unwrap();
     assert_eq!(
         durable_ids(&engine, "ses_test"),
-        vec!["msg_z".to_string(), "msg_assistant".to_string(), "msg_b".to_string()]
+        vec!["msg_z".to_string(), "msg_assistant".to_string()]
     );
 
     assert!(matches!(engine.db.get_blob(&solo), Ok(None)), "unshared truncated blob deleted");
@@ -2112,7 +2122,7 @@ fn revert_commit_releases_blob_refs_of_truncated_messages() {
     assert_eq!(shared_refs.len(), 1);
     assert_eq!(shared_refs[0]["sessionID"], serde_json::json!("ses_other"));
 
-    assert!(matches!(engine.db.get_blob(&kept), Ok(Some(_))), "boundary message blob kept");
+    assert!(matches!(engine.db.get_blob(&kept), Ok(Some(_))), "pre-boundary message blob kept");
     assert_eq!(engine.db.refcount(&kept).unwrap(), 1);
 
     assert!(
@@ -2129,19 +2139,21 @@ fn revert_commit_releases_blob_refs_of_truncated_messages() {
     assert!(engine.db.refs_for_hash(&cat_keyed).is_empty(), "truncated catalog-id ref released");
 }
 
-/// Commit errors: nothing staged, unknown session, and a staged
-/// boundary that no longer exists (state then left untouched).
+/// Commit edge cases: nothing staged is an idempotent no-op (204), unknown
+/// session is NotFound, and a staged boundary that no longer exists is an
+/// internal defect (state left untouched, never a typed MessageNotFound 404).
 #[test]
 fn revert_commit_errors_leave_state_untouched() {
     let engine = engine_with_fixture();
-    let err = engine.commit_revert("ses_test").unwrap_err();
-    assert!(matches!(&err, SessionError::NoRevertStaged), "err={err:?}");
+    let before = engine.db.get_session("ses_test").unwrap();
+    let noop = engine.commit_revert("ses_test").unwrap();
+    assert!(noop.get("revert").is_none());
+    assert_eq!(engine.db.get_session("ses_test").unwrap(), before);
     let err = engine.commit_revert("ses_nope").unwrap_err();
     assert!(matches!(&err, SessionError::NotFound(mid) if mid == "ses_nope"), "err={err:?}");
     assert_eq!(durable_ids(&engine, "ses_test").len(), 9);
 
-    // Boundary message removed from both the DB and memory after
-    // staging: commit reports MessageNotFound and changes nothing.
+    // Boundary message removed from both the DB and memory after staging.
     engine.stage_revert("ses_test", "msg_b").unwrap();
     engine
         .db
@@ -2162,9 +2174,52 @@ fn revert_commit_errors_leave_state_untouched() {
         .messages
         .retain(|m| m.get("id").and_then(|v| v.as_str()) != Some("msg_b"));
     let err = engine.commit_revert("ses_test").unwrap_err();
-    assert!(matches!(&err, SessionError::MessageNotFound(mid) if mid == "msg_b"), "err={err:?}");
+    assert!(matches!(&err, SessionError::RevertBoundaryMissing(mid) if mid == "msg_b"), "err={err:?}");
     assert_eq!(durable_ids(&engine, "ses_test").len(), 8);
-    assert_eq!(engine.get("ses_test").unwrap()["revert"], serde_json::json!({"messageID": "msg_b"}));
+    assert_eq!(
+        engine.get("ses_test").unwrap()["revert"],
+        serde_json::json!({"messageID": "msg_b", "files": []})
+    );
+}
+
+/// Pending inbox items enqueued at/after the boundary are dropped by revert
+/// commit (memory + DB), running sessions are Busy for all revert operations,
+/// and `compact` auto-commits a staged revert before appending its summary.
+#[test]
+fn revert_commit_drops_inbox_busy_checks_and_compact_auto_commits() {
+    let engine = engine_with_fixture();
+    let pending = engine.enqueue("ses_test", "user", serde_json::json!({"text": "queued"}), "steer");
+    assert!(pending.enqueued_seq > 0);
+    assert_eq!(engine.list_inbox("ses_test").len(), 1);
+    engine.stage_revert("ses_test", "msg_b").unwrap();
+    engine.commit_revert("ses_test").unwrap();
+    assert!(engine.list_inbox("ses_test").is_empty());
+    assert!(engine.db.list_inbox("ses_test").unwrap().is_empty());
+
+    // Busy: active running prompt refuses revert stage/clear/commit and
+    // compact without mutating state.
+    let engine = engine_with_fixture();
+    engine.running.lock().unwrap().insert("ses_test".to_string());
+    let err = engine.stage_revert("ses_test", "msg_b").unwrap_err();
+    assert!(matches!(&err, SessionError::Busy(id) if id == "ses_test"), "err={err:?}");
+    engine.stage_revert_with_files("ses_test", "msg_b", Some(true)).unwrap_err();
+    let err = engine.clear_revert("ses_test").unwrap_err();
+    assert!(matches!(&err, SessionError::Busy(_)), "err={err:?}");
+    let err = engine.commit_revert("ses_test").unwrap_err();
+    assert!(matches!(&err, SessionError::Busy(_)), "err={err:?}");
+    let err = engine.compact("ses_test").unwrap_err();
+    assert!(matches!(&err, SessionError::Busy(_)), "err={err:?}");
+    assert_eq!(durable_ids(&engine, "ses_test").len(), 9);
+    engine.running.lock().unwrap().remove("ses_test");
+
+    // Compact auto-commits the staged revert first, then appends compaction.
+    engine.stage_revert("ses_test", "msg_b").unwrap();
+    let compacted = engine.compact("ses_test").unwrap();
+    assert_eq!(compacted["type"], "compaction");
+    let remaining = durable_ids(&engine, "ses_test");
+    assert_eq!(remaining.len(), 3, "kept before boundary + compaction: {remaining:?}");
+    assert_eq!(&remaining[..2], &["msg_z".to_string(), "msg_assistant".to_string()]);
+    assert!(engine.get("ses_test").unwrap().get("revert").is_none());
 }
 
 /// `session_stats` returns exactly the required

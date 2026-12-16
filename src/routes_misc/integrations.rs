@@ -2666,22 +2666,14 @@ fn worktree_plugin_error_response(result: &Value) -> axum::response::Response {
     err_status(StatusCode::BAD_REQUEST, body).into_response()
 }
 
-async fn worktree_plugin_ensure(
-    s: &crate::AppState,
-    pid: &str,
-    stored: &[Value],
-) -> Option<WorktreePluginContext> {
+async fn worktree_plugin_ensure(s: &crate::AppState, pid: &str, stored: &[Value]) -> Option<WorktreePluginContext> {
     let roots = worktree_plugin_roots(stored);
     let config_root = worktree_plugin_config_root(&roots)?;
     let boot = worktree_boot_meta(s, pid, &roots, &config_root);
     match crate::plugin_host::plugin_worktree_boot_async(&config_root, &boot).await {
         Ok(state) => {
             worktree_merge_plugin_rows(pid, &state);
-            Some(WorktreePluginContext {
-                config_root,
-                boot,
-                state,
-            })
+            Some(WorktreePluginContext { config_root, boot, state })
         }
         Err(error) if error == crate::plugin_host::NO_PLUGIN_HOST => None,
         Err(error) => {
@@ -2868,21 +2860,10 @@ pub(crate) async fn worktree_create_route(State(s): State<crate::AppState>, body
                 "directory": target,
                 "sourceDirectory": source,
             });
-            if let Some(branch) = parsed
-                .get("branch")
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.trim().is_empty())
-            {
+            if let Some(branch) = parsed.get("branch").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty()) {
                 input["branch"] = json!(branch);
             }
-            match crate::plugin_host::plugin_worktree_create_async(
-                &plugin.config_root,
-                &plugin.boot,
-                &strategy_id,
-                &input,
-            )
-            .await
-            {
+            match crate::plugin_host::plugin_worktree_create_async(&plugin.config_root, &plugin.boot, &strategy_id, &input).await {
                 Ok(result) if result.get("kind").and_then(|v| v.as_str()) == Some("ok") => {
                     let directory = result
                         .get("directory")
@@ -3015,14 +2996,7 @@ pub(crate) async fn worktree_delete_route(
         let plugin = worktree_plugin_ensure(&s, &pid, &stored).await;
         if let Some(plugin) = plugin {
             let input = json!({"directory": dir, "force": force});
-            match crate::plugin_host::plugin_worktree_remove_async(
-                &plugin.config_root,
-                &plugin.boot,
-                &strategy,
-                &input,
-            )
-            .await
-            {
+            match crate::plugin_host::plugin_worktree_remove_async(&plugin.config_root, &plugin.boot, &strategy, &input).await {
                 Ok(result) if result.get("kind").and_then(|v| v.as_str()) == Some("ok") => {
                     drop_row(&pid, &dir);
                     if let Some(main) = &canonical {
@@ -3272,13 +3246,7 @@ pub(crate) async fn worktree_refresh(State(s): State<crate::AppState>, body: axu
     let all_roots = worktree_plugin_roots(&stored);
     if let Some(plugin) = worktree_plugin_ensure(&s, &pid, &stored).await {
         worktree_merge_rows_into(&mut entries, &plugin.state);
-        match crate::plugin_host::plugin_worktree_refresh_async(
-            &plugin.config_root,
-            &plugin.boot,
-            &all_roots,
-        )
-        .await
-        {
+        match crate::plugin_host::plugin_worktree_refresh_async(&plugin.config_root, &plugin.boot, &all_roots).await {
             Ok(result) => worktree_merge_rows_into(&mut entries, &result),
             Err(error) if error == crate::plugin_host::NO_PLUGIN_HOST => {}
             Err(error) => {

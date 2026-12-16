@@ -68,13 +68,9 @@ async fn fetch_via_bridge(
         .bytes()
         .await
         .map_err(|e| format!("fetch bridge response read failed: {e}"))?;
-    let reply: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("fetch bridge malformed reply: {e}"))?;
+    let reply: Value = serde_json::from_slice(&bytes).map_err(|e| format!("fetch bridge malformed reply: {e}"))?;
     if status == 502 {
-        let error = reply
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("embedder fetch failed");
+        let error = reply.get("error").and_then(Value::as_str).unwrap_or("embedder fetch failed");
         return Err(error.to_string());
     }
     let reply_status = reply.get("status").and_then(Value::as_u64).unwrap_or(status as u64) as u16;
@@ -86,15 +82,11 @@ async fn fetch_via_bridge(
                 .iter()
                 .filter_map(|pair| {
                     let pair = pair.as_array()?;
-                    Some((
-                        pair.first()?.as_str()?.to_string(),
-                        pair.get(1)?.as_str()?.to_string(),
-                    ))
+                    Some((pair.first()?.as_str()?.to_string(), pair.get(1)?.as_str()?.to_string()))
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let reply_body = crate::routes_misc::base64_decode(reply.get("bodyBase64").and_then(Value::as_str).unwrap_or(""))
-        .unwrap_or_default();
+    let reply_body = crate::routes_misc::base64_decode(reply.get("bodyBase64").and_then(Value::as_str).unwrap_or("")).unwrap_or_default();
     Ok((reply_status, reply_headers, reply_body))
 }

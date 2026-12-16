@@ -3070,10 +3070,10 @@ pub(crate) async fn browser_tunnel(State(s): State<crate::AppState>, req: axum::
     // opencode.ai rules in `is_allowed_request_origin`).
     let origin_allowed = match header_str(req.headers(), "origin") {
         None => true,
-        Some(origin) => crate::is_allowed_request_origin(
+        Some(origin) => crate::is_allowed_request_origin_in(
             &origin,
             header_str(req.headers(), "host").as_deref(),
-            &crate::config::cors_origins(&s.directory),
+            &s.directory,
         ),
     };
     if !origin_allowed {

@@ -58,11 +58,11 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{self, Read};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -4429,11 +4429,7 @@ impl<T> CountingIo<T> {
 }
 
 impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingIo<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
     }
 }
@@ -4450,11 +4446,7 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingIo<T> {
         result
     }
 
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         if let Poll::Ready(Ok(n)) = &result
@@ -4582,11 +4574,7 @@ pub(crate) fn machine_link_websocket_accept(key: &str) -> String {
 /// progress for one whole window terminates the socket (upstream
 /// `transport.terminate()`). When no progress counter is available (axum
 /// fallback), a single send exceeding one window is terminal.
-async fn link_send_with_progress<F>(
-    send: F,
-    progress: Option<Arc<AtomicU64>>,
-    stall: Duration,
-) -> LinkSendOutcome
+async fn link_send_with_progress<F>(send: F, progress: Option<Arc<AtomicU64>>, stall: Duration) -> LinkSendOutcome
 where
     F: Future<Output = Result<(), ()>>,
 {
@@ -4667,14 +4655,10 @@ pub(crate) async fn machine_link_ws_upgraded(
 ) {
     let written = Arc::new(AtomicU64::new(0));
     let io = CountingIo::new(hyper_util::rt::TokioIo::new(upgraded), Arc::clone(&written));
-    let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(65_535));
-    let inner = tokio_tungstenite::WebSocketStream::from_raw_socket(
-        io,
-        tokio_tungstenite::tungstenite::protocol::Role::Server,
-        Some(ws_config),
-    )
-    .await;
+    let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(65_535));
+    let inner =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(io, tokio_tungstenite::tungstenite::protocol::Role::Server, Some(ws_config))
+            .await;
     let socket = LinkSocket::Counted(CountedLinkSocket { inner, written });
     machine_link_ws_with_timeouts_impl(
         socket,

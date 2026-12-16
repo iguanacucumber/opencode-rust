@@ -206,7 +206,9 @@ pub(crate) async fn permission_list_for_session(
     let guard = lock_permission_requests();
     let data: Vec<Value> = guard
         .iter()
-        .filter(|e| e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str()) && crate::routes_misc::instance_matches(e, &session_id))
+        .filter(|e| {
+            e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str()) && crate::routes_misc::instance_matches(e, &session_id)
+        })
         .map(permission_wire)
         .collect();
     Json(json!({"data": data})).into_response()
